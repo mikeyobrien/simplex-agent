@@ -355,6 +355,7 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
                 .level => |effort| ctx.session.reasoning_effort = effort,
             }
             const label = if (ctx.session.reasoning_effort) |e| e.wireName() else "default";
+            ctx.app.setEffortLabel(label);
             try appendFormatted(ctx, "Effort: {s}", .{label});
             return .handled;
         },
@@ -370,6 +371,7 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
             if (maybe_model) |new_model| {
                 if (ctx.set_model) |setter| {
                     try setter.call(new_model);
+                    try ctx.app.setModelLabel(new_model);
                     try appendFormatted(ctx, "Model set to {s}", .{new_model});
                 } else {
                     try ctx.app.appendEntry(.literal, "Model switching is unavailable.");
@@ -490,13 +492,19 @@ fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) e
         },
         .tool_reasoning_lines => ctx.app.setToolReasoningLines(if (maybe_value) |val| config_mod.parseToolReasoningLines(val) else null),
         .reasoning => ctx.app.setShowReasoning(if (maybe_value) |val| (config_mod.parseBoolSetting(val) orelse false) else false),
-        .effort => ctx.session.reasoning_effort = if (maybe_value) |val| switch (config_mod.parseEffortSetting(val)) {
-            .level => |effort| effort,
-            .default, .invalid => null,
-        } else null,
+        .effort => {
+            ctx.session.reasoning_effort = if (maybe_value) |val| switch (config_mod.parseEffortSetting(val)) {
+                .level => |effort| effort,
+                .default, .invalid => null,
+            } else null;
+            ctx.app.setEffortLabel(if (ctx.session.reasoning_effort) |e| e.wireName() else "default");
+        },
         .model => {
             if (maybe_value) |val| {
-                if (ctx.set_model) |model_setter| try model_setter.call(val);
+                if (ctx.set_model) |model_setter| {
+                    try model_setter.call(val);
+                    try ctx.app.setModelLabel(val);
+                }
             }
         },
         .provider, .base_url => {},

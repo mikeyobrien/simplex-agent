@@ -881,6 +881,8 @@ pub fn main(init: std.process.Init) !void {
     app.setToolReasoningMode(opts.tool_reasoning);
     app.setToolReasoningLines(opts.tool_reasoning_lines);
     app.setShowReasoning(opts.show_reasoning);
+    try app.setModelLabel(active_provider.modelName());
+    app.setEffortLabel(if (opts.effort) |e| e.wireName() else "default");
 
     const loaded_instructions = try instructions_mod.loadForWorkspace(
         allocator,

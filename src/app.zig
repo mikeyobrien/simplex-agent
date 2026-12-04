@@ -39,7 +39,7 @@ const user_band_bg = "\x1b[48;2;24;38;54m";
 const placeholder_fg = "\x1b[38;2;111;111;111m";
 const default_fg = "\x1b[39m";
 const ansi_reset = "\x1b[0m";
-const separator_buffer_capacity = max_line * separator_char.len + 96;
+const separator_buffer_capacity = max_line * separator_char.len + 160;
 
 pub const Annotation = annotations_mod.Annotation;
 pub const DragSelection = annotations_mod.DragSelection;
@@ -165,6 +165,8 @@ pub const App = struct {
     tool_clock_ms: i64 = 0,
     last_tool_tick_sec: ?u64 = null,
     parked_count: usize = 0,
+    model_label: ?[]u8 = null,
+    effort_label: ?[]const u8 = null,
     composer: Composer = .{},
     activity: Activity = .idle,
     scratch: [max_line]u8 = undefined,
@@ -187,6 +189,7 @@ pub const App = struct {
         self.annotations.deinit(self.allocator);
         self.clearRenderedRows();
         self.rendered_rows.deinit(self.allocator);
+        if (self.model_label) |label| self.allocator.free(label);
         self.composer.deinit(self.allocator);
         self.highlight_scratch.deinit(self.allocator);
     }
@@ -272,6 +275,16 @@ pub const App = struct {
 
     pub fn setParkedCount(self: *App, count: usize) void {
         self.parked_count = count;
+    }
+
+    pub fn setModelLabel(self: *App, model: ?[]const u8) error{OutOfMemory}!void {
+        const next = if (model) |m| (if (m.len > 0) try self.allocator.dupe(u8, m) else null) else null;
+        if (self.model_label) |old| self.allocator.free(old);
+        self.model_label = next;
+    }
+
+    pub fn setEffortLabel(self: *App, effort: ?[]const u8) void {
+        self.effort_label = if (effort) |e| (if (e.len > 0) e else null) else null;
     }
 
     pub fn advanceSpinner(self: *App) void {
@@ -759,8 +772,28 @@ pub const App = struct {
         return self.renderLabeledSeparator(cols, label, self.color);
     }
 
+    fn selectRightBadge(self: *const App, buf: []u8, available_cols: usize) ?[]const u8 {
+        const model = self.model_label orelse return null;
+        if (model.len == 0) return null;
+
+        if (self.effort_label) |effort| {
+            if (effort.len > 0) {
+                if (std.fmt.bufPrint(buf, "{s} | {s}", .{ model, effort })) |full| {
+                    if (displayWidth(full) + 3 <= available_cols) return full;
+                } else |_| {}
+            }
+        }
+
+        if (displayWidth(model) + 3 <= available_cols) return model;
+        return null;
+    }
+
     fn renderLabeledSeparator(self: *App, cols: usize, label: []const u8, use_color: bool) []const u8 {
-        const min_full_cols = 1 + 1 + displayWidth(label) + 1;
+        const left_total = 1 + 1 + displayWidth(label) + 1;
+        const remaining = cols - left_total;
+        var right_buf: [128]u8 = undefined;
+        const right = if (remaining >= 1) self.selectRightBadge(&right_buf, remaining - 1) else null;
+
         var line = FixedLine{ .buf = &self.separator };
         if (use_color) line.append(working_border_style);
         line.append(separator_char);
@@ -769,7 +802,17 @@ pub const App = struct {
         line.append(label);
         if (use_color) line.append(working_border_style);
         line.append(" ");
-        line.appendRepeat(separator_char, cols - min_full_cols);
+        if (right) |badge| {
+            const badge_cols = displayWidth(badge);
+            const gap = remaining - (badge_cols + 3);
+            line.appendRepeat(separator_char, gap);
+            line.append(" ");
+            line.append(badge);
+            line.append(" ");
+            line.append(separator_char);
+        } else {
+            line.appendRepeat(separator_char, remaining);
+        }
         if (use_color) line.append(ansi_reset);
         return line.written();
     }
@@ -782,8 +825,23 @@ pub const App = struct {
     }
 
     fn plainSeparatorLine(self: *App, cols: usize) []const u8 {
+        var right_buf: [128]u8 = undefined;
+        const right = if (cols >= 2) self.selectRightBadge(&right_buf, cols - 2) else null;
+
         var line = FixedLine{ .buf = &self.separator };
-        line.appendRepeat(separator_char, cols);
+        if (right) |badge| {
+            const badge_cols = displayWidth(badge);
+            const lead = cols - (badge_cols + 3);
+            line.appendRepeat(separator_char, lead);
+            line.append(" ");
+            if (self.color) line.append(placeholder_fg);
+            line.append(badge);
+            if (self.color) line.append(default_fg);
+            line.append(" ");
+            line.append(separator_char);
+        } else {
+            line.appendRepeat(separator_char, cols);
+        }
         return line.written();
     }
 
@@ -1920,4 +1978,45 @@ test "multiline chat prompt grows with newlines and wraps while annotation note 
     try std.testing.expectEqualStrings("ab", app.pendingText());
     try std.testing.expectEqualStrings("note> ab", app.rowText(window, window.rows - 1));
     try std.testing.expectEqual(@as(usize, window.rows), app.promptCursorPos(window).row);
+}
+
+test "separator right-justifies model and effort and drops effort before model as width narrows" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.setColor(false);
+    try app.setModelLabel("gpt-6.2-sol");
+    app.setEffortLabel("high");
+
+    const wide = app.separatorLine(40);
+    try std.testing.expectEqual(@as(usize, 40), displayWidth(wide));
+    try std.testing.expect(std.mem.endsWith(u8, wide, " gpt-6.2-sol | high ─"));
+
+    const medium = app.separatorLine(20);
+    try std.testing.expectEqual(@as(usize, 20), displayWidth(medium));
+    try std.testing.expect(std.mem.endsWith(u8, medium, " gpt-6.2-sol ─"));
+    try std.testing.expect(std.mem.indexOf(u8, medium, "high") == null);
+
+    const narrow = app.separatorLine(12);
+    try std.testing.expectEqual(@as(usize, 12), displayWidth(narrow));
+    try std.testing.expectEqualStrings("────────────", narrow);
+
+    app.setBusy(true);
+    const busy_wide = try codeshape.stripAnsi(std.testing.allocator, app.separatorLine(40));
+    defer std.testing.allocator.free(busy_wide);
+    try std.testing.expectEqual(@as(usize, 40), displayWidth(busy_wide));
+    try std.testing.expect(std.mem.startsWith(u8, busy_wide, "─ ⠋ Working "));
+    try std.testing.expect(std.mem.endsWith(u8, busy_wide, " gpt-6.2-sol | high ─"));
+
+    const busy_med = try codeshape.stripAnsi(std.testing.allocator, app.separatorLine(30));
+    defer std.testing.allocator.free(busy_med);
+    try std.testing.expectEqual(@as(usize, 30), displayWidth(busy_med));
+    try std.testing.expect(std.mem.startsWith(u8, busy_med, "─ ⠋ Working "));
+    try std.testing.expect(std.mem.endsWith(u8, busy_med, " gpt-6.2-sol ─"));
+    try std.testing.expect(std.mem.indexOf(u8, busy_med, "high") == null);
+
+    const busy_narrow = try codeshape.stripAnsi(std.testing.allocator, app.separatorLine(20));
+    defer std.testing.allocator.free(busy_narrow);
+    try std.testing.expectEqual(@as(usize, 20), displayWidth(busy_narrow));
+    try std.testing.expect(std.mem.startsWith(u8, busy_narrow, "─ ⠋ Working "));
+    try std.testing.expect(std.mem.indexOf(u8, busy_narrow, "gpt-6.2-sol") == null);
 }
