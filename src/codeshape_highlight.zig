@@ -50,7 +50,6 @@ pub const RowKind = enum {
     prose,
     heading,
     list,
-    blockquote,
     parenthetical,
     fence,
     rule,
@@ -63,6 +62,7 @@ pub const ShapedRow = struct {
     kind: RowKind,
     sentence_start: bool = false,
     indent_guides: usize = 0,
+    quote_depth: usize = 0,
 };
 
 pub fn utf8SequenceLen(first_byte: u8) usize {
@@ -180,6 +180,47 @@ pub fn findClosingBacktick(text: []const u8, open_start: usize) ?usize {
     return null;
 }
 
+pub const MarkdownLink = struct {
+    label_start: usize,
+    label_end: usize,
+    url_start: usize,
+    url_end: usize,
+    end: usize,
+};
+
+pub fn matchMarkdownLink(text: []const u8, start: usize) ?MarkdownLink {
+    if (start >= text.len or text[start] != '[') return null;
+
+    var scan = start + 1;
+    while (scan < text.len and text[scan] != ']' and text[scan] != '\n') : (scan += 1) {}
+    if (scan <= start + 1 or scan + 2 >= text.len or text[scan] != ']' or text[scan + 1] != '(') {
+        return null;
+    }
+
+    const label_end = scan;
+    const url_start = scan + 2;
+    scan = url_start;
+    var depth: usize = 1;
+    while (scan < text.len and text[scan] != '\n') : (scan += 1) {
+        if (text[scan] == '(') {
+            depth += 1;
+        } else if (text[scan] == ')') {
+            depth -= 1;
+            if (depth == 0) {
+                if (scan == url_start) return null;
+                return .{
+                    .label_start = start + 1,
+                    .label_end = label_end,
+                    .url_start = url_start,
+                    .url_end = scan,
+                    .end = scan + 1,
+                };
+            }
+        }
+    }
+    return null;
+}
+
 pub fn normalizeWord(word: []const u8, buf: []u8) ?[]const u8 {
     var raw_len: usize = 0;
     var index: usize = 0;
@@ -213,12 +254,39 @@ pub fn containsWord(list: []const []const u8, candidate: []const u8) bool {
 }
 
 pub fn highlightRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
+    if (row.quote_depth > 0) {
+        return highlightQuotedRow(allocator, row);
+    }
+    return highlightInnerRow(allocator, row);
+}
+
+fn highlightQuotedRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
+    var inner_row = row;
+    inner_row.quote_depth = 0;
+    const inner = try highlightInnerRow(allocator, inner_row);
+    defer allocator.free(inner);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    for (0..row.quote_depth) |level| {
+        try out.appendSlice(allocator, palette.muted);
+        try out.appendSlice(allocator, "│");
+        try out.appendSlice(allocator, palette.default_fg);
+        if (inner.len > 0 or level + 1 < row.quote_depth) {
+            try out.append(allocator, ' ');
+        }
+    }
+    try out.appendSlice(allocator, inner);
+    return out.toOwnedSlice(allocator);
+}
+
+fn highlightInnerRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
     return switch (row.kind) {
         .blank, .literal => allocator.dupe(u8, row.text),
         .fence, .rule => wrapColor(allocator, palette.muted, row.text),
         .parenthetical => highlightWithGuides(allocator, row.text, row.indent_guides, .parenthetical, false),
         .heading => highlightHeading(allocator, row.text),
-        .blockquote => highlightBlockquote(allocator, row.text, row.sentence_start),
         .list => highlightListRow(allocator, row.text, row.sentence_start, row.indent_guides),
         .prose => highlightWithGuides(allocator, row.text, row.indent_guides, .prose, row.sentence_start),
     };
@@ -268,28 +336,20 @@ fn wrapColor(allocator: std.mem.Allocator, color: []const u8, text: []const u8) 
 }
 
 fn highlightHeading(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
-    if (std.mem.startsWith(u8, text, "# ")) {
+    var hashes: usize = 0;
+    while (hashes < text.len and hashes < 6 and text[hashes] == '#') : (hashes += 1) {}
+    if (hashes >= 1 and hashes < text.len and text[hashes] == ' ') {
         return std.mem.concat(allocator, u8, &.{
             palette.muted,
-            "#",
+            text[0..hashes],
             palette.default_fg,
             " ",
             palette.bold,
-            text[2..],
+            text[hashes + 1 ..],
             palette.normal_weight,
         });
     }
     return std.mem.concat(allocator, u8, &.{ palette.bold, text, palette.normal_weight });
-}
-
-fn highlightBlockquote(allocator: std.mem.Allocator, text: []const u8, sentence_start: bool) error{OutOfMemory}![]u8 {
-    const bar = "│ ";
-    if (!std.mem.startsWith(u8, text, bar)) {
-        return highlightProse(allocator, text, sentence_start);
-    }
-    const body = try highlightProse(allocator, text[bar.len..], sentence_start);
-    defer allocator.free(body);
-    return std.mem.concat(allocator, u8, &.{ palette.muted, "│", palette.default_fg, " ", body });
 }
 
 fn highlightListRow(
@@ -370,6 +430,19 @@ pub fn highlightProse(allocator: std.mem.Allocator, text: []const u8, starts_sen
             index = span.next_index;
             first_word = false;
             continue;
+        }
+
+        if (byte == '[') {
+            if (matchMarkdownLink(text, index)) |link| {
+                try appendColored(allocator, &out, palette.muted, "[");
+                try appendColored(allocator, &out, palette.entity, text[link.label_start..link.label_end]);
+                try appendColored(allocator, &out, palette.muted, "](");
+                try appendColored(allocator, &out, palette.entity, text[link.url_start..link.url_end]);
+                try appendColored(allocator, &out, palette.muted, ")");
+                index = link.end;
+                first_word = false;
+                continue;
+            }
         }
 
         if (matchUrl(text, index)) |url_end| {
