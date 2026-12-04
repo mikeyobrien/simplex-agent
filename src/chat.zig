@@ -17,6 +17,7 @@ const ToolDefinition = provider_mod.ToolDefinition;
 const WakePipe = wake_pipe_mod.WakePipe;
 
 const max_tool_steps: usize = 16;
+const max_parking_nudges: usize = 8;
 
 const OwnedMessage = struct {
     role: Role,
@@ -187,8 +188,9 @@ pub const Session = struct {
             try working.append(self.allocator, try msg.clone(self.allocator));
         }
 
-        var step: usize = 0;
-        while (step < max_tool_steps) : (step += 1) {
+        var tool_steps: usize = 0;
+        var parking_nudges: usize = 0;
+        while (tool_steps < max_tool_steps) {
             const messages = try toWireMessages(self.allocator, self.system_prompt, working.items);
             defer self.allocator.free(messages);
 
@@ -218,6 +220,8 @@ pub const Session = struct {
                             .content = try self.allocator.dupe(u8, response.text),
                         });
                     }
+                    parking_nudges += 1;
+                    if (parking_nudges > max_parking_nudges) break;
                     const reminder = try parking_lot.formatUnfinishedPrompt(self.allocator);
                     try working.append(self.allocator, .{
                         .role = .user,
@@ -229,6 +233,8 @@ pub const Session = struct {
                 return;
             }
             defer response.deinit(self.allocator);
+            parking_nudges = 0;
+            tool_steps += 1;
 
             if (response.reasoning) |reasoning| {
                 const trimmed_r = std.mem.trim(u8, reasoning, " \t\r\n");
@@ -705,8 +711,9 @@ const ActiveTurn = struct {
             try working.append(self.allocator, try msg.clone(self.allocator));
         }
 
-        var step: usize = 0;
-        while (step < max_tool_steps) : (step += 1) {
+        var tool_steps: usize = 0;
+        var parking_nudges: usize = 0;
+        while (tool_steps < max_tool_steps) {
             if (self.cancelled.load(.acquire)) return error.Cancelled;
 
             _ = try self.drainInboxInto(&working);
@@ -746,6 +753,8 @@ const ActiveTurn = struct {
                 }
                 if (inbox_waiting) _ = try self.drainInboxInto(&working);
                 if (lot_non_empty) {
+                    parking_nudges += 1;
+                    if (parking_nudges > max_parking_nudges) break;
                     const reminder = try parking_lot.formatUnfinishedPrompt(self.allocator);
                     errdefer self.allocator.free(reminder);
                     try working.append(self.allocator, .{ .role = .user, .content = reminder });
@@ -753,6 +762,8 @@ const ActiveTurn = struct {
                 continue;
             }
             defer response.deinit(self.allocator);
+            parking_nudges = 0;
+            tool_steps += 1;
 
             try self.flushInterimReasoning(response.reasoning);
             try self.flushInterimProse(response.text);
@@ -1548,4 +1559,101 @@ test "streaming turn shows Thinking during reasoning deltas and switches back to
     try std.testing.expectEqualStrings("Evaluating edge cases.", app.entries.items[1].text);
     try std.testing.expectEqual(app_mod.EntryKind.assistant_prose, app.entries.items[2].kind);
     try std.testing.expectEqualStrings("Here is the answer.", app.entries.items[2].text);
+}
+
+test "parking lot blocker sends an invisible nudge not shown in transcript or stored in history" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ParkNudgeProvider = struct {
+        step: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        saw_nudge: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.step.fetchAdd(1, .acq_rel);
+            if (idx == 0) {
+                const calls = try alloc.alloc(ToolCall, 1);
+                calls[0] = .{
+                    .id = try alloc.dupe(u8, "call_park_1"),
+                    .name = try alloc.dupe(u8, "park"),
+                    .arguments = try alloc.dupe(u8, "{\"reasoning\":\"park follow-up\",\"action\":\"add\",\"message\":\"check logs\"}"),
+                };
+                return .{
+                    .model = try alloc.dupe(u8, "gpt-6.2-sol"),
+                    .text = try alloc.dupe(u8, ""),
+                    .tool_calls = calls,
+                };
+            }
+            if (idx == 1) {
+                return .{
+                    .model = try alloc.dupe(u8, "gpt-6.2-sol"),
+                    .text = try alloc.dupe(u8, "Main task done."),
+                };
+            }
+            if (idx == 2) {
+                if (request.messages.len > 0 and std.mem.indexOf(u8, request.messages[request.messages.len - 1].content, "#1: check logs") != null) {
+                    self.saw_nudge.store(true, .release);
+                }
+                const calls = try alloc.alloc(ToolCall, 1);
+                calls[0] = .{
+                    .id = try alloc.dupe(u8, "call_clear_1"),
+                    .name = try alloc.dupe(u8, "park"),
+                    .arguments = try alloc.dupe(u8, "{\"reasoning\":\"done with parked item\",\"action\":\"clear\",\"id\":1}"),
+                };
+                return .{
+                    .model = try alloc.dupe(u8, "gpt-6.2-sol"),
+                    .text = try alloc.dupe(u8, ""),
+                    .tool_calls = calls,
+                };
+            }
+            return .{
+                .model = try alloc.dupe(u8, "gpt-6.2-sol"),
+                .text = try alloc.dupe(u8, "Checked logs too."),
+            };
+        }
+
+        const vtable = ChatProvider.VTable{ .complete = complete };
+
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var fake = ParkNudgeProvider{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "finish task and check logs");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+
+    var poll_fds = [1]std.posix.pollfd{.{
+        .fd = worker.wakeFd().?,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    while (worker.isBusy()) {
+        _ = try std.posix.poll(&poll_fds, 1000);
+        _ = try worker.pollCompletion(&session, &app);
+    }
+
+    try std.testing.expectEqual(@as(usize, 4), fake.step.load(.acquire));
+    try std.testing.expect(fake.saw_nudge.load(.acquire));
+    try std.testing.expectEqualStrings("Checked logs too.", app.copyLatest().?);
+
+    for (app.entries.items) |entry| {
+        try std.testing.expect(std.mem.indexOf(u8, entry.text, "The parking lot still has") == null);
+    }
+    for (session.history.items) |msg| {
+        try std.testing.expect(std.mem.indexOf(u8, msg.content, "The parking lot still has") == null);
+    }
 }

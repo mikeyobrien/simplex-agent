@@ -1178,6 +1178,14 @@ fn splitParentheticalChunks(allocator: std.mem.Allocator, sentence: []const u8) 
                 continue;
             }
         }
+        if (index == 0 or std.ascii.isWhitespace(sentence[index - 1])) {
+            var token_end = index;
+            while (token_end < sentence.len and !std.ascii.isWhitespace(sentence[token_end])) : (token_end += 1) {}
+            if (std.mem.indexOf(u8, sentence[index..token_end], "://") != null) {
+                index = token_end;
+                continue;
+            }
+        }
         if (sentence[index] == '(') {
             try stack.append(allocator, index);
         } else if (sentence[index] == ')' and stack.items.len > 0) {
@@ -1462,7 +1470,7 @@ fn appendIndentedRows(
     quote_depth: usize,
 ) error{OutOfMemory}!void {
     const body_width = @max(target_width - indent_cols, 1);
-    if (renderedProseWidth(segment) <= body_width) {
+    if (renderedProseWidth(segment) <= body_width or containsUnbreakableToken(segment)) {
         try out.append(allocator, .{
             .text = try prependSpaces(allocator, indent_cols, segment),
             .kind = kind,
@@ -1485,6 +1493,91 @@ fn appendIndentedRows(
         remaining = remaining[chunk_len..];
         first = false;
     }
+}
+
+fn containsUnbreakableToken(text: []const u8) bool {
+    var index: usize = 0;
+    while (index < text.len) {
+        while (index < text.len and std.ascii.isWhitespace(text[index])) : (index += 1) {}
+        if (index >= text.len) break;
+        const start = index;
+        while (index < text.len and !std.ascii.isWhitespace(text[index])) {
+            if (text[index] == '`') {
+                if (highlight.findClosingBacktick(text, index)) |close_end| {
+                    index = close_end;
+                    continue;
+                }
+            }
+            if (text[index] == '!' and index + 1 < text.len and text[index + 1] == '[') {
+                if (highlight.matchMarkdownImage(text, index)) |img| {
+                    index = img.end;
+                    continue;
+                }
+            }
+            if (text[index] == '[') {
+                if (highlight.matchMarkdownLink(text, index)) |link| {
+                    index = link.end;
+                    continue;
+                }
+            }
+            index += 1;
+        }
+        if (isUnbreakableToken(text[start..index])) return true;
+    }
+    return false;
+}
+
+fn isUnbreakableToken(text: []const u8) bool {
+    if (text.len == 0) return false;
+    if (std.mem.indexOf(u8, text, "://") != null) return true;
+    if (std.mem.indexOf(u8, text, "mailto:") != null) return true;
+    if (hasMarkdownLinkOrImage(text)) return true;
+
+    const core = trimTokenWrappers(text);
+    if (core.len == 0) return false;
+    if (std.ascii.startsWithIgnoreCase(core, "www.")) return true;
+    if (std.mem.startsWith(u8, core, "/") or
+        std.mem.startsWith(u8, core, "~/") or
+        std.mem.startsWith(u8, core, "./") or
+        std.mem.startsWith(u8, core, "../"))
+    {
+        return core.len > 1;
+    }
+    if (core.len >= 3 and std.ascii.isAlphabetic(core[0]) and core[1] == ':' and (core[2] == '\\' or core[2] == '/')) {
+        return true;
+    }
+    if (hasPathSeparatorBetweenChars(core, '/') or hasPathSeparatorBetweenChars(core, '\\')) {
+        return true;
+    }
+    return false;
+}
+
+fn hasMarkdownLinkOrImage(text: []const u8) bool {
+    var index: usize = 0;
+    while (index < text.len) : (index += 1) {
+        if (text[index] == '!' and index + 1 < text.len and text[index + 1] == '[') {
+            if (highlight.matchMarkdownImage(text, index) != null) return true;
+        }
+        if (text[index] == '[') {
+            if (highlight.matchMarkdownLink(text, index) != null) return true;
+        }
+    }
+    return false;
+}
+
+fn trimTokenWrappers(text: []const u8) []const u8 {
+    var start: usize = 0;
+    var end: usize = text.len;
+    while (start < end and std.mem.indexOfScalar(u8, "([{<'\"`*_~", text[start]) != null) : (start += 1) {}
+    while (end > start and std.mem.indexOfScalar(u8, ")]}>'\"`*_~.,;:!?", text[end - 1]) != null) : (end -= 1) {}
+    return text[start..end];
+}
+
+fn hasPathSeparatorBetweenChars(text: []const u8, sep: u8) bool {
+    for (text, 0..) |byte, idx| {
+        if (byte == sep and idx > 0 and idx + 1 < text.len) return true;
+    }
+    return false;
 }
 
 fn prependSpaces(allocator: std.mem.Allocator, count: usize, text: []const u8) error{OutOfMemory}![]u8 {
@@ -1620,6 +1713,10 @@ fn appendHardWrapped(
 ) error{OutOfMemory}!void {
     if (line.len == 0) {
         try out.append(allocator, try allocator.dupe(u8, ""));
+        return;
+    }
+    if (displayWidth(line) <= width or containsUnbreakableToken(line)) {
+        try out.append(allocator, try allocator.dupe(u8, line));
         return;
     }
 
@@ -1983,4 +2080,39 @@ test "displays literal payloads verbatim even when containing English sentences"
 
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     try std.testing.expectEqualStrings(input, rows[0]);
+}
+
+test "never linebreaks filepaths or links in prose and keeps inline code styling intact" {
+    const allocator = std.testing.allocator;
+    const path = "~/.local/lib/node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js";
+    const input =
+        "The template is in `" ++ path ++ "`.\n\n" ++
+        "Read https://en.wikipedia.org/wiki/Zig_(programming_language) and [the architecture reference guide](https://example.com/docs/simplex/architecture/overview.html) for details.";
+
+    const colored = try formatProseStyled(allocator, input, 100, .{ .color = true });
+    defer freeRows(allocator, colored);
+
+    var saw_full_path_styled = false;
+    var saw_full_wiki_url = false;
+    var saw_full_md_link = false;
+
+    for (colored) |row| {
+        const plain = try stripAnsi(allocator, row);
+        defer allocator.free(plain);
+        if (std.mem.indexOf(u8, plain, path) != null) {
+            try std.testing.expect(std.mem.indexOf(u8, plain, "`") == null);
+            try std.testing.expect(std.mem.indexOf(u8, row, palette.inline_code) != null);
+            saw_full_path_styled = true;
+        }
+        if (std.mem.indexOf(u8, plain, "https://en.wikipedia.org/wiki/Zig_(programming_language)") != null) {
+            saw_full_wiki_url = true;
+        }
+        if (std.mem.indexOf(u8, plain, "the architecture reference guide") != null) {
+            saw_full_md_link = true;
+        }
+    }
+
+    try std.testing.expect(saw_full_path_styled);
+    try std.testing.expect(saw_full_wiki_url);
+    try std.testing.expect(saw_full_md_link);
 }

@@ -697,18 +697,17 @@ pub const App = struct {
     }
 
     pub fn separatorLine(self: *App, width: usize) []const u8 {
-        return self.separatorLineWithScroll(width, 0, 0);
+        return self.separatorLineWithScroll(width, 0);
     }
 
     fn separatorLineFor(self: *App, window: Window) []const u8 {
         return self.separatorLineWithScroll(
             window.cols,
-            self.rowsAboveViewport(window),
             self.rowsBelowViewport(window),
         );
     }
 
-    fn separatorLineWithScroll(self: *App, width: usize, above: usize, below: usize) []const u8 {
+    fn separatorLineWithScroll(self: *App, width: usize, below: usize) []const u8 {
         const cols = @min(width, max_line);
         return switch (self.activity) {
             .idle => blk: {
@@ -717,20 +716,17 @@ pub const App = struct {
                     break :blk self.notesSeparatorLine(cols, pending_notes);
                 }
                 if (below > 0) {
-                    break :blk self.scrollSeparatorLine(cols, above, below);
+                    break :blk self.scrollSeparatorLine(cols, below);
                 }
                 break :blk self.plainSeparatorLine(cols);
             },
-            .working => |state| self.workingSeparatorLine(cols, spinner_frames[state.frame], state.phase, above, below),
+            .working => |state| self.workingSeparatorLine(cols, spinner_frames[state.frame], state.phase, below),
         };
     }
 
-    fn scrollSeparatorLine(self: *App, cols: usize, above: usize, below: usize) []const u8 {
+    fn scrollSeparatorLine(self: *App, cols: usize, below: usize) []const u8 {
         var label_buf: [64]u8 = undefined;
-        const full_label = if (above > 0)
-            std.fmt.bufPrint(&label_buf, "↑ {d} · ↓ {d} more · Esc to bottom", .{ above, below }) catch "↓ more · Esc"
-        else
-            std.fmt.bufPrint(&label_buf, "↓ {d} more · Esc to bottom", .{below}) catch "↓ more · Esc";
+        const full_label = std.fmt.bufPrint(&label_buf, "↓ {d} more · Esc to bottom", .{below}) catch "↓ more · Esc";
         if (cols >= 1 + 1 + displayWidth(full_label) + 1) {
             return self.labeledSeparatorLine(cols, full_label);
         }
@@ -777,16 +773,12 @@ pub const App = struct {
         return line.written();
     }
 
-    fn workingSeparatorLine(self: *App, cols: usize, spinner: []const u8, phase: BusyPhase, above: usize, below: usize) []const u8 {
+    fn workingSeparatorLine(self: *App, cols: usize, spinner: []const u8, phase: BusyPhase, below: usize) []const u8 {
         const status_word = if (phase == .thinking) thinking_label else working_label;
         if (below > 0) {
             var label_buf: [96]u8 = undefined;
-            const full_label = if (self.parked_count > 0 and above > 0)
-                std.fmt.bufPrint(&label_buf, "{s} {s} · {d} parked · ↑ {d} · ↓ {d} more", .{ spinner, status_word, self.parked_count, above, below }) catch status_word
-            else if (self.parked_count > 0)
+            const full_label = if (self.parked_count > 0)
                 std.fmt.bufPrint(&label_buf, "{s} {s} · {d} parked · ↓ {d} more", .{ spinner, status_word, self.parked_count, below }) catch status_word
-            else if (above > 0)
-                std.fmt.bufPrint(&label_buf, "{s} {s} · ↑ {d} · ↓ {d} more", .{ spinner, status_word, above, below }) catch status_word
             else
                 std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, status_word, below }) catch status_word;
             if (cols >= 1 + 1 + displayWidth(full_label) + 1) {
@@ -1608,6 +1600,31 @@ test "separator advertises Esc to bottom when rows lie below and clicking it jum
     try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
     try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Esc to bottom") == null);
     try std.testing.expect(!app.scrollToBottom(window));
+}
+
+test "separator shows only lines remaining below and omits top line count when scrolled mid-transcript" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.setColor(false);
+
+    try sendText(&app, "long block");
+    try app.appendEntry(.assistant_prose, "```text\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12\n13\n14\n15\n```");
+
+    const window = Window{ .rows = 8, .cols = 60 };
+    try app.prepareLayout(window.cols);
+    _ = app.scrollBy(window, 4);
+    try std.testing.expect(app.rowsAboveViewport(window) > 0);
+    try std.testing.expect(app.rowsBelowViewport(window) > 0);
+
+    const idle_sep = app.rowText(window, window.rows - 2);
+    try std.testing.expect(std.mem.indexOf(u8, idle_sep, "↓ ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, idle_sep, "↑") == null);
+
+    app.setBusy(true);
+    const busy_sep = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, window.rows - 2));
+    defer std.testing.allocator.free(busy_sep);
+    try std.testing.expect(std.mem.indexOf(u8, busy_sep, "↓ ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, busy_sep, "↑") == null);
 }
 
 test "working separator updates remaining line count live as streamed blocks grow below viewport" {

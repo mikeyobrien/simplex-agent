@@ -1,5 +1,6 @@
 const std = @import("std");
 const app_mod = @import("app.zig");
+const codeshape = @import("codeshape.zig");
 
 const App = app_mod.App;
 const Window = app_mod.Window;
@@ -182,8 +183,42 @@ fn appendCursorMove(allocator: std.mem.Allocator, out: *std.ArrayList(u8), pos: 
 
 fn appendRow(allocator: std.mem.Allocator, out: *std.ArrayList(u8), row: usize, line: []const u8, cols: usize) !void {
     try appendCursorMove(allocator, out, .{ .row = row + 1, .col = 1 });
-    try out.appendSlice(allocator, line);
-    if (app_mod.displayWidth(line) < cols) {
+    const line_cols = app_mod.displayWidth(line);
+    if (line_cols <= cols) {
+        try out.appendSlice(allocator, line);
+        if (line_cols < cols) {
+            try out.appendSlice(allocator, ansi.clear_to_eol);
+        }
+        return;
+    }
+    try appendClippedAnsi(allocator, out, line, cols);
+}
+
+fn appendClippedAnsi(allocator: std.mem.Allocator, out: *std.ArrayList(u8), line: []const u8, max_cols: usize) !void {
+    var index: usize = 0;
+    var used_cols: usize = 0;
+    var saw_ansi = false;
+    while (index < line.len) {
+        const esc_len = codeshape.escapeSequenceLen(line, index);
+        if (esc_len > 0) {
+            try out.appendSlice(allocator, line[index .. index + esc_len]);
+            index += esc_len;
+            saw_ansi = true;
+            continue;
+        }
+        const step = codeshape.utf8SequenceLen(line[index]);
+        const next = @min(index + step, line.len);
+        const glyph = line[index..next];
+        const w = codeshape.displayWidth(glyph);
+        if (used_cols + w > max_cols) break;
+        try out.appendSlice(allocator, glyph);
+        used_cols += w;
+        index = next;
+    }
+    if (saw_ansi) {
+        try out.appendSlice(allocator, "\x1b[0m");
+    }
+    if (used_cols < max_cols) {
         try out.appendSlice(allocator, ansi.clear_to_eol);
     }
 }
@@ -249,4 +284,18 @@ test "clears screen and repositions cursor on resize" {
 
     try std.testing.expect(std.mem.indexOf(u8, frame, ansi.clear_screen) != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "\x1b[15;3H") != null);
+}
+
+test "clips over-wide unbroken rows to terminal width without wrapping onto the next row" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+
+    const wide_url = "\x1b[38;2;100;160;220mhttps://example.com/very/long/unbroken/path/file.zig\x1b[0m";
+    try appendRow(std.testing.allocator, &out, 0, wide_url, 20);
+
+    const plain = try codeshape.stripAnsi(std.testing.allocator, out.items);
+    defer std.testing.allocator.free(plain);
+    try std.testing.expectEqual(@as(usize, 20), codeshape.displayWidth(plain));
+    try std.testing.expectEqualStrings("https://example.com/", plain);
+    try std.testing.expect(std.mem.endsWith(u8, out.items, "\x1b[0m"));
 }
