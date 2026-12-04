@@ -490,6 +490,7 @@ fn runAuthCommand(
             \\
             \\Usage:
             \\  simplex-agent                              Start interactive chat
+            \\  simplex-agent --help / -h                  Show this help message and exit
             \\  simplex-agent --layout <mode>              Set layout (ordinary, clause_breaks, codeshape)
             \\  simplex-agent --reasoning / --no-reasoning Show or hide model reasoning
             \\  simplex-agent --tool-reasoning <mode>      Set tool reasoning (single_line, codeshape)
@@ -506,7 +507,7 @@ fn runAuthCommand(
             \\  SIMPLEX_REASONING=on|off
             \\  SIMPLEX_TOOL_REASONING=single_line|codeshape
             \\  SIMPLEX_TOOL_REASONING_LINES=<n>
-            \\  SIMPLEX_EFFORT=default|none|minimal|low|medium|high|xhigh
+            \\  SIMPLEX_EFFORT=none|minimal|low|medium|high|xhigh
             \\  SIMPLEX_HOME=/path/to/global/simplex/dir
             \\  SIMPLEX_AGENTS_FILE=/path/to/extra/AGENTS.md
             \\
