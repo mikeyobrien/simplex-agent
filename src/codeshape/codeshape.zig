@@ -285,6 +285,45 @@ fn appendViewportFittedRows(
     }
 }
 
+pub const Osc8Kind = enum {
+    none,
+    open,
+    close,
+};
+
+pub fn classifyOsc8(seq: []const u8) Osc8Kind {
+    if (!std.mem.startsWith(u8, seq, "\x1b]8;")) return .none;
+    const without_prefix = seq[4..];
+    const body = if (std.mem.endsWith(u8, without_prefix, "\x1b\\"))
+        without_prefix[0 .. without_prefix.len - 2]
+    else if (std.mem.endsWith(u8, without_prefix, "\x07"))
+        without_prefix[0 .. without_prefix.len - 1]
+    else
+        without_prefix;
+    const sep = std.mem.indexOfScalar(u8, body, ';') orelse return .none;
+    return if (body[sep + 1 ..].len == 0) .close else .open;
+}
+
+pub fn hasUnclosedHyperlink(line: []const u8) bool {
+    if (std.mem.indexOf(u8, line, "\x1b]8;") == null) return false;
+    var in_hyperlink = false;
+    var index: usize = 0;
+    while (index < line.len) {
+        const esc_len = escapeSequenceLen(line, index);
+        if (esc_len > 0) {
+            switch (classifyOsc8(line[index .. index + esc_len])) {
+                .open => in_hyperlink = true,
+                .close => in_hyperlink = false,
+                .none => {},
+            }
+            index += esc_len;
+            continue;
+        }
+        index += 1;
+    }
+    return in_hyperlink;
+}
+
 fn appendAnsiWrapped(
     allocator: std.mem.Allocator,
     out: *std.ArrayList([]u8),
@@ -293,7 +332,11 @@ fn appendAnsiWrapped(
 ) error{OutOfMemory}!void {
     const limit = @max(max_cols, 1);
     if (line.len == 0 or displayWidth(line) <= limit) {
-        try out.append(allocator, try allocator.dupe(u8, line));
+        if (hasUnclosedHyperlink(line)) {
+            try out.append(allocator, try std.mem.concat(allocator, u8, &.{ line, "\x1b]8;;\x1b\\" }));
+        } else {
+            try out.append(allocator, try allocator.dupe(u8, line));
+        }
         return;
     }
 
@@ -305,26 +348,25 @@ fn appendAnsiWrapped(
     var index: usize = 0;
     var used_cols: usize = 0;
     var saw_ansi = false;
-    var in_hyperlink = false;
+    var active_hyperlink: ?[]const u8 = null;
 
     while (index < line.len) {
         const esc_len = escapeSequenceLen(line, index);
         if (esc_len > 0) {
             const seq = line[index .. index + esc_len];
             try current.appendSlice(allocator, seq);
-            if (std.mem.eql(u8, seq, "\x1b[0m")) {
-                active_ansi.clearRetainingCapacity();
-            } else if (std.mem.startsWith(u8, seq, "\x1b]8;;")) {
-                if (std.mem.eql(u8, seq, "\x1b]8;;\x1b\\") or std.mem.eql(u8, seq, "\x1b]8;;\x07")) {
-                    in_hyperlink = false;
-                } else {
-                    in_hyperlink = true;
-                }
-                try active_ansi.appendSlice(allocator, seq);
-            } else {
-                try active_ansi.appendSlice(allocator, seq);
+            switch (classifyOsc8(seq)) {
+                .open => active_hyperlink = seq,
+                .close => active_hyperlink = null,
+                .none => {
+                    if (std.mem.eql(u8, seq, "\x1b[0m")) {
+                        active_ansi.clearRetainingCapacity();
+                    } else if (std.mem.startsWith(u8, seq, "\x1b[")) {
+                        try active_ansi.appendSlice(allocator, seq);
+                    }
+                    saw_ansi = true;
+                },
             }
-            saw_ansi = true;
             index += esc_len;
             continue;
         }
@@ -335,13 +377,16 @@ fn appendAnsiWrapped(
         const w = displayWidth(glyph);
 
         if (used_cols > 0 and used_cols + w > limit) {
-            if (in_hyperlink) {
+            if (active_hyperlink != null) {
                 try current.appendSlice(allocator, "\x1b]8;;\x1b\\");
             }
             if (saw_ansi and active_ansi.items.len > 0) {
                 try current.appendSlice(allocator, "\x1b[0m");
             }
             try out.append(allocator, try current.toOwnedSlice(allocator));
+            if (active_hyperlink) |hyperlink| {
+                try current.appendSlice(allocator, hyperlink);
+            }
             if (active_ansi.items.len > 0) {
                 try current.appendSlice(allocator, active_ansi.items);
             }
@@ -354,6 +399,9 @@ fn appendAnsiWrapped(
     }
 
     if (current.items.len > 0) {
+        if (active_hyperlink != null) {
+            try current.appendSlice(allocator, "\x1b]8;;\x1b\\");
+        }
         try out.append(allocator, try current.toOwnedSlice(allocator));
     }
 }
@@ -2441,4 +2489,54 @@ test "calm codeprose mode keeps CodeShape layout and idiomatic Markdown styling 
     try std.testing.expect(saw_md_bold);
     try std.testing.expect(saw_md_italic);
     try std.testing.expect(saw_code_keyword);
+}
+
+test "wrapping styled prose closes and reopens active OSC 8 hyperlinks without leaking stale URLs to later lines" {
+    const allocator = std.testing.allocator;
+    const url = "https://example.com/docs/osc8-wrap";
+    const open_seq = "\x1b]8;;" ++ url ++ "\x1b\\";
+    const close_seq = "\x1b]8;;\x1b\\";
+
+    const highlighted = try highlightProse(
+        allocator,
+        "See [a very long clickable hyperlink label](" ++ url ++ ") followed by plain trailing words that keep wrapping onto later lines.",
+        false,
+    );
+    defer allocator.free(highlighted);
+
+    var rows: std.ArrayList([]u8) = .empty;
+    defer {
+        for (rows.items) |row| allocator.free(row);
+        rows.deinit(allocator);
+    }
+    try appendAnsiWrapped(allocator, &rows, highlighted, 24);
+
+    try std.testing.expect(rows.items.len >= 4);
+    for (rows.items) |row| {
+        try std.testing.expect(!hasUnclosedHyperlink(row));
+        try std.testing.expect(displayWidth(row) <= 24);
+    }
+
+    try std.testing.expect(std.mem.indexOf(u8, rows.items[0], open_seq) != null);
+    try std.testing.expect(std.mem.indexOf(u8, rows.items[0], close_seq) != null);
+    try std.testing.expect(std.mem.startsWith(u8, rows.items[1], open_seq));
+    try std.testing.expect(std.mem.indexOf(u8, rows.items[1], close_seq) != null);
+
+    for (rows.items[2..]) |later_row| {
+        try std.testing.expect(std.mem.indexOf(u8, later_row, "\x1b]8;") == null);
+    }
+
+    const sgr_reset_inside_link = open_seq ++ "\x1b[36mfirst half\x1b[0m second half still linked and long enough to wrap";
+    var reset_rows: std.ArrayList([]u8) = .empty;
+    defer {
+        for (reset_rows.items) |row| allocator.free(row);
+        reset_rows.deinit(allocator);
+    }
+    try appendAnsiWrapped(allocator, &reset_rows, sgr_reset_inside_link, 20);
+    try std.testing.expect(reset_rows.items.len >= 2);
+    for (reset_rows.items) |row| {
+        try std.testing.expect(!hasUnclosedHyperlink(row));
+    }
+    try std.testing.expect(std.mem.startsWith(u8, reset_rows.items[1], open_seq));
+    try std.testing.expect(std.mem.endsWith(u8, reset_rows.items[reset_rows.items.len - 1], close_seq));
 }

@@ -209,7 +209,11 @@ pub fn leaveAltScreenAndPrintViewport(io: std.Io, app: *App, window: Window) !vo
     try writeStdout(io, ansi.disable_bracketed_paste ++ ansi.disable_mouse ++ ansi.show_cursor ++ ansi.leave_alt_screen);
 
     for (0..window.rows) |row| {
-        try writeStdout(io, app.rowText(window, row));
+        const line = app.rowText(window, row);
+        try writeStdout(io, line);
+        if (codeshape.hasUnclosedHyperlink(line)) {
+            try writeStdout(io, "\x1b]8;;\x1b\\");
+        }
         try writeStdout(io, "\r\n");
     }
 }
@@ -243,6 +247,9 @@ fn appendRow(allocator: std.mem.Allocator, out: *std.ArrayList(u8), row: usize, 
     const line_cols = app_mod.displayWidth(line);
     if (line_cols <= cols) {
         try out.appendSlice(allocator, line);
+        if (codeshape.hasUnclosedHyperlink(line)) {
+            try out.appendSlice(allocator, "\x1b]8;;\x1b\\");
+        }
         if (line_cols < cols) {
             try out.appendSlice(allocator, ansi.clear_to_eol);
         }
@@ -261,8 +268,10 @@ fn appendClippedAnsi(allocator: std.mem.Allocator, out: *std.ArrayList(u8), line
         if (esc_len > 0) {
             const seq = line[index .. index + esc_len];
             try out.appendSlice(allocator, seq);
-            if (std.mem.startsWith(u8, seq, "\x1b]8;;")) {
-                in_hyperlink = !(std.mem.eql(u8, seq, "\x1b]8;;\x1b\\") or std.mem.eql(u8, seq, "\x1b]8;;\x07"));
+            switch (codeshape.classifyOsc8(seq)) {
+                .open => in_hyperlink = true,
+                .close => in_hyperlink = false,
+                .none => {},
             }
             index += esc_len;
             saw_ansi = true;
@@ -457,4 +466,37 @@ test "spinner-only render visits only the separator, matches normal frame output
     const simultaneous = try screen_fast.renderFrame(&app_fast, window);
     try std.testing.expectEqual(@as(u64, window.rows), metrics.frame_rows_visited);
     try std.testing.expect(std.mem.indexOf(u8, simultaneous, "more") != null);
+}
+
+test "closes unclosed OSC 8 hyperlinks on the fast path of appendRow and renderFrame before clear-to-eol and the next row" {
+    const allocator = std.testing.allocator;
+    const unclosed = "\x1b]8;;https://example.com/dangling\x1b\\click";
+
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(allocator);
+    try appendRow(allocator, &row_buf, 0, unclosed, 20);
+    try std.testing.expect(!codeshape.hasUnclosedHyperlink(row_buf.items));
+    try std.testing.expect(std.mem.endsWith(u8, row_buf.items, "\x1b]8;;\x1b\\" ++ ansi.clear_to_eol));
+
+    var exact_buf: std.ArrayList(u8) = .empty;
+    defer exact_buf.deinit(allocator);
+    try appendRow(allocator, &exact_buf, 0, unclosed, 5);
+    try std.testing.expect(!codeshape.hasUnclosedHyperlink(exact_buf.items));
+    try std.testing.expect(std.mem.endsWith(u8, exact_buf.items, "\x1b]8;;\x1b\\"));
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    try app.appendEntry(.literal, unclosed);
+    try app.appendEntry(.literal, "plain follow-up row");
+
+    const frame = try screen.renderFrame(&app, .{ .rows = 8, .cols = 30 });
+    const link_start = std.mem.indexOf(u8, frame, unclosed) orelse return error.TestUnexpectedResult;
+    const next_row_start = std.mem.indexOf(u8, frame, "plain follow-up row") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(link_start < next_row_start);
+    const between = frame[link_start + unclosed.len .. next_row_start];
+    try std.testing.expect(std.mem.startsWith(u8, between, "\x1b]8;;\x1b\\" ++ ansi.clear_to_eol));
+    try std.testing.expect(!codeshape.hasUnclosedHyperlink(frame));
 }

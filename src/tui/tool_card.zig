@@ -482,6 +482,9 @@ fn renderHeaderLine(
     const head_width = codeshape.displayWidth(head);
 
     if (head_width + 2 + tail_width <= width) {
+        if (codeshape.hasUnclosedHyperlink(head)) {
+            return std.fmt.allocPrint(allocator, "{s}\x1b]8;;\x1b\\  {s}", .{ head, tail });
+        }
         return std.fmt.allocPrint(allocator, "{s}  {s}", .{ head, tail });
     }
     if (tail_width + 3 >= width) {
@@ -660,6 +663,9 @@ fn truncateAnsi(
     color: bool,
 ) error{OutOfMemory}![]u8 {
     if (codeshape.displayWidth(text) <= max_cols) {
+        if (codeshape.hasUnclosedHyperlink(text)) {
+            return std.mem.concat(allocator, u8, &.{ text, "\x1b]8;;\x1b\\" });
+        }
         return allocator.dupe(u8, text);
     }
     if (max_cols <= 1) {
@@ -673,11 +679,18 @@ fn truncateAnsi(
     var cols: usize = 0;
     var index: usize = 0;
     var saw_ansi = false;
+    var in_hyperlink = false;
 
     while (index < text.len) {
         const esc_len = codeshape.escapeSequenceLen(text, index);
         if (esc_len > 0) {
-            try out.appendSlice(allocator, text[index .. index + esc_len]);
+            const seq = text[index .. index + esc_len];
+            try out.appendSlice(allocator, seq);
+            switch (codeshape.classifyOsc8(seq)) {
+                .open => in_hyperlink = true,
+                .close => in_hyperlink = false,
+                .none => {},
+            }
             index += esc_len;
             saw_ansi = true;
             continue;
@@ -692,6 +705,9 @@ fn truncateAnsi(
         index += step;
     }
 
+    if (in_hyperlink) {
+        try out.appendSlice(allocator, "\x1b]8;;\x1b\\");
+    }
     try out.appendSlice(allocator, ellipsis);
     if (color and saw_ansi) {
         try out.appendSlice(allocator, ansi_reset);
@@ -1029,4 +1045,56 @@ test "normalizeReasoningLead strips first-person narration openers and capitaliz
     const plain = try codeshape.stripAnsi(allocator, rows[0]);
     defer allocator.free(plain);
     try std.testing.expect(std.mem.startsWith(u8, plain, "λ Check TASKS.md"));
+}
+
+test "truncating a tool card mid-URL closes the OSC 8 hyperlink before the ellipsis" {
+    const allocator = std.testing.allocator;
+    const url = "https://antigravity.google/docs/ide/extensions/very/long/url/path";
+    const card = ToolCard{
+        .tool_name = @constCast("bash"),
+        .reasoning = @constCast("curl -fsSL " ++ url),
+        .command = @constCast("curl -fsSL " ++ url),
+        .output = @constCast(""),
+        .state = .success,
+        .exit_code = 0,
+        .elapsed_ms = 1200,
+    };
+
+    const single_rows = try renderCard(allocator, card, 40, true, false, 0, .single_line, null);
+    defer codeshape.freeRows(allocator, single_rows);
+    try std.testing.expectEqual(@as(usize, 1), single_rows.len);
+    try std.testing.expect(codeshape.displayWidth(single_rows[0]) <= 40);
+    try std.testing.expect(!codeshape.hasUnclosedHyperlink(single_rows[0]));
+
+    const open_pos = std.mem.indexOf(u8, single_rows[0], "\x1b]8;;" ++ url ++ "\x1b\\") orelse return error.TestUnexpectedResult;
+    const close_pos = std.mem.indexOf(u8, single_rows[0], "\x1b]8;;\x1b\\") orelse return error.TestUnexpectedResult;
+    const ellipsis_pos = std.mem.indexOf(u8, single_rows[0], ellipsis) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(open_pos < close_pos);
+    try std.testing.expect(close_pos < ellipsis_pos);
+
+    var open_count: usize = 0;
+    var close_count: usize = 0;
+    var idx: usize = 0;
+    while (idx < single_rows[0].len) {
+        const esc_len = codeshape.escapeSequenceLen(single_rows[0], idx);
+        if (esc_len > 0) {
+            switch (codeshape.classifyOsc8(single_rows[0][idx .. idx + esc_len])) {
+                .open => open_count += 1,
+                .close => close_count += 1,
+                .none => {},
+            }
+            idx += esc_len;
+            continue;
+        }
+        idx += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), open_count);
+    try std.testing.expectEqual(open_count, close_count);
+
+    const shaped_rows = try renderCard(allocator, card, 40, true, false, 0, .codeshape, 1);
+    defer codeshape.freeRows(allocator, shaped_rows);
+    for (shaped_rows) |row| {
+        try std.testing.expect(codeshape.displayWidth(row) <= 40);
+        try std.testing.expect(!codeshape.hasUnclosedHyperlink(row));
+    }
 }
