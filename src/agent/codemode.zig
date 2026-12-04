@@ -70,6 +70,7 @@ pub const HostObserver = struct {
 
 pub const HostOptions = struct {
     workspace: ?std.Io.Dir = null,
+    environ_map: ?*const std.process.Environ.Map = null,
     journal: ?*event_log.SessionWriter = null,
     execution_offset: ?event_log.Offset = null,
     call_id: []const u8 = "",
@@ -279,6 +280,10 @@ const HostContext = struct {
 
         if (std.mem.eql(u8, name, "bash")) {
             self.handleBash(args, out);
+        } else if (std.mem.eql(u8, name, "readFile")) {
+            self.handleReadFile(args, out);
+        } else if (std.mem.eql(u8, name, "writeFile")) {
+            self.handleWriteFile(args, out);
         } else if (std.mem.eql(u8, name, "recall")) {
             self.handleRecall(args, out);
         } else if (std.mem.eql(u8, name, "mcp.servers")) {
@@ -294,13 +299,66 @@ const HostContext = struct {
         }
     }
 
+    fn parseNonNegativeMs(val: std.json.Value) ?u64 {
+        return switch (val) {
+            .integer => |n| if (n >= 0) @intCast(n) else null,
+            .float => |f| if (f >= 0 and std.math.isFinite(f)) @intFromFloat(f) else null,
+            else => null,
+        };
+    }
+
     fn handleBash(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
         if (args.len < 1 or args[0] != .string) {
-            self.setCallError(out, "bash(command) requires a string command", true);
+            self.setCallError(out, "bash(command, opts?) requires a string command", true);
             return;
         }
         const command = args[0].string;
-        const reasoning_raw: []const u8 = if (args.len >= 2 and args[1] == .string) args[1].string else "";
+        var reasoning_raw: []const u8 = "";
+        var stdin_data: ?[]const u8 = null;
+        var timeout_ms: ?u64 = null;
+        var idle_timeout_ms: ?u64 = null;
+
+        if (args.len >= 2) {
+            switch (args[1]) {
+                .string => |s| reasoning_raw = s,
+                .null => {},
+                .object => |obj| {
+                    if (obj.get("reasoning")) |r| {
+                        if (r == .string) reasoning_raw = r.string;
+                    }
+                    if (obj.get("stdin")) |s| {
+                        switch (s) {
+                            .string => |str| stdin_data = str,
+                            .null => {},
+                            else => {
+                                self.setCallError(out, "bash opts.stdin must be a string", true);
+                                return;
+                            },
+                        }
+                    }
+                    if (obj.get("timeoutMs")) |t| {
+                        if (t != .null) {
+                            timeout_ms = parseNonNegativeMs(t) orelse {
+                                self.setCallError(out, "bash opts.timeoutMs must be a non-negative number", true);
+                                return;
+                            };
+                        }
+                    }
+                    if (obj.get("idleTimeoutMs")) |t| {
+                        if (t != .null) {
+                            idle_timeout_ms = parseNonNegativeMs(t) orelse {
+                                self.setCallError(out, "bash opts.idleTimeoutMs must be a non-negative number", true);
+                                return;
+                            };
+                        }
+                    }
+                },
+                else => {
+                    self.setCallError(out, "bash second argument must be an options object or string", true);
+                    return;
+                },
+            }
+        }
         const reasoning = std.mem.trim(u8, reasoning_raw, " \t\r\n");
         const started = std.Io.Clock.awake.now(self.io);
 
@@ -323,12 +381,18 @@ const HostContext = struct {
 
         self.emitNestedBashStart(command, started.toMilliseconds());
 
-        const bash_result = tools_mod.runBashWithWorkspace(
+        const bash_result = tools_mod.runBashWithOptions(
             self.allocator,
             self.io,
             command,
             self.opts.cancelled,
-            self.effectiveWorkspace(),
+            .{
+                .workspace = self.effectiveWorkspace(),
+                .environ_map = self.opts.environ_map,
+                .stdin_data = stdin_data,
+                .timeout_ms = timeout_ms,
+                .idle_timeout_ms = idle_timeout_ms,
+            },
         ) catch |err| switch (err) {
             error.Cancelled => {
                 out.*.fatal_error = fatal_cancelled;
@@ -369,6 +433,117 @@ const HostContext = struct {
         self.bash_calls += 1;
 
         const encoded = encodeBashResultJson(self.allocator, bash_result) catch {
+            out.*.fatal_error = fatal_oom;
+            return;
+        };
+        self.setCallJson(out, encoded);
+    }
+
+    fn handleReadFile(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
+        if (args.len < 1 or args[0] != .string or args[0].string.len == 0) {
+            self.setCallError(out, "readFile(path) requires a non-empty string path", true);
+            return;
+        }
+        const path = args[0].string;
+        const base_dir = self.effectiveWorkspace() orelse std.Io.Dir.cwd();
+        const file = (if (std.fs.path.isAbsolute(path))
+            std.Io.Dir.openFileAbsolute(self.io, path, .{})
+        else
+            base_dir.openFile(self.io, path, .{})) catch |err| {
+            var msg_buf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "readFile failed for {s}: {s}", .{ path, @errorName(err) }) catch "readFile failed";
+            self.setCallError(out, msg, false);
+            return;
+        };
+        defer file.close(self.io);
+
+        var content: std.ArrayList(u8) = .empty;
+        defer content.deinit(self.allocator);
+        var read_buf: [8192]u8 = undefined;
+        var reader = file.reader(self.io, &read_buf);
+        while (content.items.len < tools_mod.max_memory_capture_bytes) {
+            const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => {
+                    self.setCallError(out, "readFile read error", false);
+                    return;
+                },
+            };
+            const room = tools_mod.max_memory_capture_bytes - content.items.len;
+            const take = @min(chunk.len, room);
+            content.appendSlice(self.allocator, chunk[0..take]) catch {
+                out.*.fatal_error = fatal_oom;
+                return;
+            };
+            reader.interface.toss(take);
+            if (take < chunk.len) break;
+        }
+
+        const safe = event_log.sanitizeUtf8Alloc(self.allocator, content.items) catch {
+            out.*.fatal_error = fatal_oom;
+            return;
+        };
+        defer self.allocator.free(safe);
+
+        const encoded = std.json.Stringify.valueAlloc(self.allocator, safe, .{}) catch {
+            out.*.fatal_error = fatal_oom;
+            return;
+        };
+        self.setCallJson(out, encoded);
+    }
+
+    fn handleWriteFile(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
+        if (args.len < 2 or args[0] != .string or args[0].string.len == 0 or args[1] != .string) {
+            self.setCallError(out, "writeFile(path, content) requires string path and content", true);
+            return;
+        }
+        const path = args[0].string;
+        const content = args[1].string;
+        const base_dir = self.effectiveWorkspace() orelse std.Io.Dir.cwd();
+
+        if (std.fs.path.dirname(path)) |parent| {
+            if (parent.len > 0) {
+                if (std.fs.path.isAbsolute(path)) {
+                    std.Io.Dir.cwd().createDirPath(self.io, parent) catch |err| {
+                        var msg_buf: [256]u8 = undefined;
+                        const msg = std.fmt.bufPrint(&msg_buf, "writeFile mkdir failed for {s}: {s}", .{ parent, @errorName(err) }) catch "writeFile mkdir failed";
+                        self.setCallError(out, msg, false);
+                        return;
+                    };
+                } else {
+                    base_dir.createDirPath(self.io, parent) catch |err| {
+                        var msg_buf: [256]u8 = undefined;
+                        const msg = std.fmt.bufPrint(&msg_buf, "writeFile mkdir failed for {s}: {s}", .{ parent, @errorName(err) }) catch "writeFile mkdir failed";
+                        self.setCallError(out, msg, false);
+                        return;
+                    };
+                }
+            }
+        }
+
+        const file = (if (std.fs.path.isAbsolute(path))
+            std.Io.Dir.createFileAbsolute(self.io, path, .{ .truncate = true })
+        else
+            base_dir.createFile(self.io, path, .{ .truncate = true })) catch |err| {
+            var msg_buf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "writeFile failed for {s}: {s}", .{ path, @errorName(err) }) catch "writeFile failed";
+            self.setCallError(out, msg, false);
+            return;
+        };
+        defer file.close(self.io);
+
+        var write_buf: [4096]u8 = undefined;
+        var writer = file.writer(self.io, &write_buf);
+        writer.interface.writeAll(content) catch {
+            self.setCallError(out, "writeFile write error", false);
+            return;
+        };
+        writer.interface.flush() catch {
+            self.setCallError(out, "writeFile flush error", false);
+            return;
+        };
+
+        const encoded = std.fmt.allocPrint(self.allocator, "{{\"bytesWritten\":{d}}}", .{content.len}) catch {
             out.*.fatal_error = fatal_oom;
             return;
         };
@@ -704,6 +879,11 @@ fn encodeBashResultJson(allocator: std.mem.Allocator, res: tools_mod.BashResult)
     jw.beginObject() catch return error.OutOfMemory;
     jw.objectField("exitCode") catch return error.OutOfMemory;
     jw.write(res.exit_code) catch return error.OutOfMemory;
+    jw.objectField("timedOut") catch return error.OutOfMemory;
+    jw.write(res.timed_out) catch return error.OutOfMemory;
+    jw.objectField("timeoutReason") catch return error.OutOfMemory;
+    const reason_str: ?[]const u8 = if (res.timeout_reason) |r| r.name() else null;
+    jw.write(reason_str) catch return error.OutOfMemory;
     jw.objectField("stdout") catch return error.OutOfMemory;
     jw.write(clean_out) catch return error.OutOfMemory;
     jw.objectField("stderr") catch return error.OutOfMemory;
@@ -1251,4 +1431,64 @@ test "codemode returns completion values for expression, trailing identifier, II
     defer pure_undef.deinit(allocator);
     try std.testing.expect(!pure_undef.failed);
     try std.testing.expectEqualStrings("undefined", pure_undef.value);
+}
+
+test "codemode writeFile, readFile, and bash stdin handle quotes, backslashes, and backticks without escaping" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var never_cancel = std.atomic.Value(bool).init(false);
+    const opts = HostOptions{
+        .workspace = tmp.dir,
+        .cancelled = &never_cancel,
+    };
+
+    const script =
+        \\const py = [
+        \\  'msg = "single \' and double \\" and \\\\ and `tick`"',
+        \\  'print(msg)'
+        \\].join('\n') + '\n';
+        \\const w = writeFile('nested/demo.py', py);
+        \\const back = readFile('nested/demo.py');
+        \\const run = bash('python3 nested/demo.py');
+        \\const piped = bash('python3 -', { stdin: 'print("stdin_ok:" + repr("a\'b\\"c\\\\`"))' });
+        \\return { bytesWritten: w.bytesWritten, same: back === py, runOut: run.stdout.trim(), pipeOut: piped.stdout.trim(), timedOut: piped.timedOut };
+    ;
+    const res = try execute(allocator, io, script, opts);
+    defer res.deinit(allocator);
+    try std.testing.expect(!res.failed);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.value, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expect(obj.get("same").?.bool);
+    try std.testing.expect(obj.get("bytesWritten").?.integer > 0);
+    try std.testing.expect(!obj.get("timedOut").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, obj.get("runOut").?.string, "`tick`") != null);
+    try std.testing.expect(std.mem.startsWith(u8, obj.get("pipeOut").?.string, "stdin_ok:"));
+}
+
+test "codemode bash timeoutMs and idleTimeoutMs return timedOut metadata and partial stdout" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var never_cancel = std.atomic.Value(bool).init(false);
+    const res = try execute(allocator, io, "return bash('echo partial_cm; sleep 30', { idleTimeoutMs: 150, timeoutMs: 3000 });", .{
+        .workspace = tmp.dir,
+        .cancelled = &never_cancel,
+    });
+    defer res.deinit(allocator);
+    try std.testing.expect(!res.failed);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.value, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqual(@as(i64, 124), obj.get("exitCode").?.integer);
+    try std.testing.expect(obj.get("timedOut").?.bool);
+    try std.testing.expectEqualStrings("idle", obj.get("timeoutReason").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, obj.get("stdout").?.string, "partial_cm") != null);
 }

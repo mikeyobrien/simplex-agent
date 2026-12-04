@@ -9,9 +9,12 @@ pub const inline_stream_bytes = bash_mod.inline_stream_bytes;
 pub const max_stream_bytes = bash_mod.max_stream_bytes;
 pub const max_memory_capture_bytes = bash_mod.max_memory_capture_bytes;
 pub const BashError = bash_mod.BashError;
+pub const BashOptions = bash_mod.BashOptions;
 pub const BashResult = bash_mod.BashResult;
+pub const TimeoutReason = bash_mod.TimeoutReason;
 pub const runBash = bash_mod.runBash;
 pub const runBashWithWorkspace = bash_mod.runBashWithWorkspace;
+pub const runBashWithOptions = bash_mod.runBashWithOptions;
 pub const max_command_display_cols: usize = 72;
 
 const bash_primary_command =
@@ -52,11 +55,11 @@ pub const codemode_codeshape_parameters_json = codemodeParametersJson(
 fn codemodeParametersJson(comptime reasoning_description: []const u8) []const u8 {
     return "{\"type\":\"object\",\"properties\":{\"reasoning\":{\"type\":\"string\",\"description\":\"" ++
         reasoning_description ++
-        "\"},\"code\":{\"type\":\"string\",\"description\":\"JavaScript function body executed in a sandboxed QuickJS context with synchronous bash(command) and recall(query, limit) host functions. Return a value to send back as the tool result.\"}},\"required\":[\"code\"],\"additionalProperties\":false}";
+        "\"},\"code\":{\"type\":\"string\",\"description\":\"Synchronous JavaScript function body (do not use await) executed in a sandboxed QuickJS context with bash(command, {stdin?, timeoutMs?, idleTimeoutMs?}?), readFile(path), writeFile(path, content), and recall(query, limit) host functions. Return a value to send back as the tool result.\"}},\"required\":[\"code\"],\"additionalProperties\":false}";
 }
 
 const codemode_description =
-    "Run a JavaScript function body in a fresh QuickJS sandbox. Provide clear Markdown `reasoning` on the `codemode` call stating the action and, when useful, its purpose or the decision it informs. Available synchronous host functions: bash(command) -> {exitCode, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob}, recall(query, limit = 5) -> [{sessionId, offset, seq, turnId, timestampMs, kind, score, text, stdoutBlob, stderrBlob}], and mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}. Nested commands display automatically as compact single-line rows under the script reasoning. Return a value to pass back as the tool result. Prefer short, focused calls with simple commands. Call codemode at most once per reply. When a later step depends on an earlier result, run the first step in a focused call and inspect its result before making the next call. Group closely related commands when simple; avoid deeply nested shell and language quoting.";
+    "Run a synchronous JavaScript function body in a fresh QuickJS sandbox (never use `await`). Provide clear Markdown `reasoning` on the `codemode` call stating the action and, when useful, its purpose or the decision it informs. Available synchronous host functions: bash(command, opts?) where opts = {stdin?, timeoutMs?, idleTimeoutMs?} -> {exitCode, timedOut, timeoutReason, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob}; readFile(path) -> string; writeFile(path, content) -> {bytesWritten}; recall(query, limit = 5) -> [{sessionId, offset, seq, turnId, timestampMs, kind, score, text, stdoutBlob, stderrBlob}]; and mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}. Nested commands display automatically as compact single-line rows under the script reasoning. Return a value to pass back as the tool result. Prefer `writeFile(path, content)` or `bash(cmd, {stdin})` with JS template literals (`...`) for multiline files or scripts instead of nested shell quoting. Call codemode at most once per reply.";
 
 const park_description =
     "Manage the turn's parking lot for follow-up user messages. When a new user message arrives mid-turn (or a secondary request should wait), either address it right away or park it with action=\"add\". Clear each parked item with action=\"clear\" once addressed.";
@@ -112,12 +115,13 @@ pub fn toolsForMode(mode: tool_card_mod.ToolReasoningMode) []const provider_mod.
 }
 
 pub const default_system_prompt =
-    "You are simplex, a terminal coding agent. Your primary execution tool is `codemode`, which runs a JavaScript function body `{ \"reasoning\": \"...\", \"code\": \"...\" }` in a fresh QuickJS sandbox with synchronous host functions:\n" ++
-    "- `bash(command)` runs a shell command in the workspace and returns `{ exitCode, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob }`. Large or binary outputs are saved losslessly to `stdoutBlob`/`stderrBlob` under `.simplex/blobs/`.\n" ++
+    "You are simplex, a terminal coding agent. Your primary execution tool is `codemode`, which runs a synchronous JavaScript function body `{ \"reasoning\": \"...\", \"code\": \"...\" }` in a fresh QuickJS sandbox (never use `await`) with synchronous host functions:\n" ++
+    "- `bash(command, opts?)` runs a shell command in the workspace (`opts`: `{ stdin?, timeoutMs?, idleTimeoutMs? }`) and returns `{ exitCode, timedOut, timeoutReason, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob }`. Large or binary outputs are saved losslessly to `stdoutBlob`/`stderrBlob` under `.simplex/blobs/`.\n" ++
+    "- `readFile(path)` and `writeFile(path, content)` read and write files directly (creating parent directories automatically) without shell escaping. Prefer `writeFile(...)` or `bash('python3 -', { stdin: `...` })` with JS template literals over nested shell quoting.\n" ++
     "- `recall(query, limit = 5)` searches earlier workspace session logs under `.simplex/sessions/*.jsonl` and returns matching events.\n" ++
     "- `mcp` exposes configured MCP servers lazily with `mcp.servers()`, `mcp.search(query, { server?, limit? })`, `mcp.describe(server, tool)`, and `mcp.call(server, tool, args?)`.\n\n" ++
     "Always include concise, imperative Markdown `reasoning` on every `codemode` call—start directly with an action verb (never `I'll`, `I will`, `Let me`, or `We'll`), wrap key commands/files in backticks like `git diff` or `src/config.zig`, and use **bold** sparingly. State the action; for routine calls that is enough. When the purpose is not obvious, explain it or name the decision the result will inform. Do not merely repeat the nested command rows. Use 'and' for independent steps, 'then' for ordered steps, and 'in parallel' only for concurrent work. Nested `bash()` and `recall()` calls render automatically as compact single-line rows under the script reasoning.\n" ++
-    "When working in a repository, read `AGENTS.md` via `bash(\"cat AGENTS.md\")` inside a `codemode` script before making changes, inspect relevant files, run build/test/lint checks, and inspect `git diff`.\n" ++
+    "When working in a repository, read `AGENTS.md` via `readFile(\"AGENTS.md\")` or `bash(\"cat AGENTS.md\")` inside a `codemode` script before making changes, inspect relevant files, run build/test/lint checks, and inspect `git diff`.\n" ++
     "You also have `park` (`action`: `add` | `clear` | `list`) to defer mid-turn follow-up user messages until you finish the current task; address and clear every parked item before ending your turn.\n" ++
     "Only structured `codemode` and `park` tool calls execute; assistant prose, tags, and fenced code blocks are never executed. Call at most one tool per reply and return a concise result from the script. Keep final answers clear and grounded in observed tool output.";
 

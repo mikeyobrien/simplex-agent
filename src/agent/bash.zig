@@ -1,11 +1,34 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const event_log = @import("../journal/event_log.zig");
 
 pub const inline_stream_bytes: usize = 32 * 1024;
 pub const max_stream_bytes: usize = inline_stream_bytes;
 pub const max_memory_capture_bytes: usize = 16 * 1024 * 1024;
+pub const default_timeout_ms: u64 = 600_000;
+pub const default_idle_timeout_ms: u64 = 120_000;
 
 pub const BashError = error{BashOutcomeUnknown};
+
+pub const TimeoutReason = enum {
+    idle,
+    wall,
+
+    pub fn name(self: TimeoutReason) []const u8 {
+        return switch (self) {
+            .idle => "idle",
+            .wall => "wall",
+        };
+    }
+};
+
+pub const BashOptions = struct {
+    workspace: ?std.Io.Dir = null,
+    environ_map: ?*const std.process.Environ.Map = null,
+    stdin_data: ?[]const u8 = null,
+    timeout_ms: ?u64 = null,
+    idle_timeout_ms: ?u64 = null,
+};
 
 pub const BashResult = struct {
     exit_code: i32,
@@ -17,6 +40,8 @@ pub const BashResult = struct {
     stderr_blob: ?[]u8 = null,
     stdout_truncated: bool = false,
     stderr_truncated: bool = false,
+    timed_out: bool = false,
+    timeout_reason: ?TimeoutReason = null,
 
     pub fn deinit(self: BashResult, allocator: std.mem.Allocator) void {
         allocator.free(self.stdout);
@@ -226,7 +251,7 @@ pub fn runBash(
     command: []const u8,
     cancelled: *const std.atomic.Value(bool),
 ) !BashResult {
-    return runBashWithWorkspace(allocator, io, command, cancelled, null);
+    return runBashWithOptions(allocator, io, command, cancelled, .{});
 }
 
 pub fn runBashWithWorkspace(
@@ -236,22 +261,132 @@ pub fn runBashWithWorkspace(
     cancelled: *const std.atomic.Value(bool),
     workspace: ?std.Io.Dir,
 ) !BashResult {
+    return runBashWithOptions(allocator, io, command, cancelled, .{
+        .workspace = workspace,
+    });
+}
+
+const noninteractive_env_defaults = [_]struct { key: []const u8, val: []const u8 }{
+    .{ .key = "DEBIAN_FRONTEND", .val = "noninteractive" },
+    .{ .key = "GIT_TERMINAL_PROMPT", .val = "0" },
+    .{ .key = "GIT_EDITOR", .val = "true" },
+    .{ .key = "PAGER", .val = "cat" },
+};
+
+extern "c" fn _NSGetEnviron() *?[*:null]?[*:0]u8;
+extern "c" var environ: ?[*:null]?[*:0]u8;
+
+fn currentProcessEnviron() ?[*:null]?[*:0]u8 {
+    if (builtin.os.tag == .macos) {
+        return _NSGetEnviron().*;
+    }
+    return environ;
+}
+
+fn buildChildEnviron(
+    allocator: std.mem.Allocator,
+    host_environ: ?*const std.process.Environ.Map,
+) error{OutOfMemory}!std.process.Environ.Map {
+    var env_map = if (host_environ) |host|
+        try host.clone(allocator)
+    else blk: {
+        var map = std.process.Environ.Map.init(allocator);
+        errdefer map.deinit();
+        if (currentProcessEnviron()) |envp| {
+            var idx: usize = 0;
+            while (envp[idx]) |entry_ptr| : (idx += 1) {
+                const entry = std.mem.sliceTo(entry_ptr, 0);
+                if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
+                    try map.put(entry[0..eq], entry[eq + 1 ..]);
+                }
+            }
+        }
+        break :blk map;
+    };
+    errdefer env_map.deinit();
+
+    for (noninteractive_env_defaults) |pair| {
+        if (env_map.get(pair.key) == null) {
+            try env_map.put(pair.key, pair.val);
+        }
+    }
+    return env_map;
+}
+
+fn resolveTimeoutMs(
+    override: ?u64,
+    env_map: *const std.process.Environ.Map,
+    env_key: []const u8,
+    default_ms: u64,
+) u64 {
+    if (override) |ms| return ms;
+    if (env_map.get(env_key)) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.fmt.parseInt(u64, trimmed, 10)) |parsed| {
+            return parsed;
+        } else |_| {}
+    }
+    return default_ms;
+}
+
+fn elapsedMsSince(io: std.Io, started: std.Io.Timestamp) u64 {
+    const signed = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    return if (signed > 0) @intCast(signed) else 0;
+}
+
+fn setNonBlocking(fd: std.posix.fd_t) void {
+    const status_flags = std.c.fcntl(fd, std.posix.F.GETFL);
+    if (status_flags >= 0) {
+        const nonblock: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+        _ = std.c.fcntl(fd, std.posix.F.SETFL, status_flags | nonblock);
+    }
+}
+
+pub fn runBashWithOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    command: []const u8,
+    cancelled: *const std.atomic.Value(bool),
+    opts: BashOptions,
+) !BashResult {
     if (cancelled.load(.acquire)) return error.Cancelled;
 
+    const workspace = opts.workspace;
     const spawn_cwd: std.process.Child.Cwd = if (workspace) |ws|
         (if (ws.handle != std.Io.Dir.cwd().handle) .{ .dir = ws } else .inherit)
     else
         .inherit;
 
+    var child_env = try buildChildEnviron(allocator, opts.environ_map);
+    defer child_env.deinit();
+
+    const effective_timeout_ms = resolveTimeoutMs(opts.timeout_ms, &child_env, "SIMPLEX_BASH_TIMEOUT_MS", default_timeout_ms);
+    const effective_idle_ms = resolveTimeoutMs(opts.idle_timeout_ms, &child_env, "SIMPLEX_BASH_IDLE_TIMEOUT_MS", default_idle_timeout_ms);
+
+    const has_stdin = opts.stdin_data != null;
     var child = try std.process.spawn(io, .{
         .argv = &.{ "/bin/bash", "-c", command },
         .cwd = spawn_cwd,
-        .stdin = .ignore,
+        .environ_map = &child_env,
+        .stdin = if (has_stdin) .pipe else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = 0,
     });
     errdefer terminateProcessGroup(&child, io);
+
+    var stdin_bytes: []const u8 = opts.stdin_data orelse "";
+    var stdin_offset: usize = 0;
+    var stdin_open = child.stdin != null;
+    if (stdin_open) {
+        if (stdin_bytes.len == 0) {
+            child.stdin.?.close(io);
+            child.stdin = null;
+            stdin_open = false;
+        } else {
+            setNonBlocking(child.stdin.?.handle);
+        }
+    }
 
     var stdout_cap: StreamCapture = .{};
     errdefer stdout_cap.deinit(allocator, io);
@@ -261,13 +396,32 @@ pub fn runBashWithWorkspace(
     var stdout_open = child.stdout != null;
     var stderr_open = child.stderr != null;
 
-    while (stdout_open or stderr_open) {
+    const started = std.Io.Clock.awake.now(io);
+    var last_activity = started;
+    var timed_out = false;
+    var timeout_reason: ?TimeoutReason = null;
+
+    while (stdout_open or stderr_open or stdin_open) {
         if (cancelled.load(.acquire)) return error.Cancelled;
 
-        var poll_fds: [2]std.posix.pollfd = undefined;
+        if (effective_timeout_ms > 0 and elapsedMsSince(io, started) >= effective_timeout_ms) {
+            timed_out = true;
+            timeout_reason = .wall;
+            terminateProcessGroup(&child, io);
+            break;
+        }
+        if (effective_idle_ms > 0 and elapsedMsSince(io, last_activity) >= effective_idle_ms) {
+            timed_out = true;
+            timeout_reason = .idle;
+            terminateProcessGroup(&child, io);
+            break;
+        }
+
+        var poll_fds: [3]std.posix.pollfd = undefined;
         var poll_len: usize = 0;
         var stdout_slot: ?usize = null;
         var stderr_slot: ?usize = null;
+        var stdin_slot: ?usize = null;
 
         if (stdout_open) {
             stdout_slot = poll_len;
@@ -287,29 +441,77 @@ pub fn runBashWithWorkspace(
             };
             poll_len += 1;
         }
+        if (stdin_open) {
+            stdin_slot = poll_len;
+            poll_fds[poll_len] = .{
+                .fd = child.stdin.?.handle,
+                .events = std.posix.POLL.OUT,
+                .revents = 0,
+            };
+            poll_len += 1;
+        }
 
         const ready = std.posix.poll(poll_fds[0..poll_len], 25) catch 0;
         if (ready == 0) continue;
 
+        var had_activity = false;
+        if (stdin_slot) |slot| {
+            const rev = poll_fds[slot].revents;
+            if ((rev & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
+                child.stdin.?.close(io);
+                child.stdin = null;
+                stdin_open = false;
+            } else if ((rev & std.posix.POLL.OUT) != 0) {
+                const remaining = stdin_bytes[stdin_offset..];
+                const rc = std.c.write(child.stdin.?.handle, remaining.ptr, remaining.len);
+                if (rc > 0) {
+                    stdin_offset += @intCast(rc);
+                    had_activity = true;
+                    if (stdin_offset >= stdin_bytes.len and stdin_open) {
+                        child.stdin.?.close(io);
+                        child.stdin = null;
+                        stdin_open = false;
+                    }
+                } else if (rc < 0) {
+                    const err = std.posix.errno(rc);
+                    if (err != .AGAIN and err != .INTR) {
+                        child.stdin.?.close(io);
+                        child.stdin = null;
+                        stdin_open = false;
+                    }
+                }
+            }
+        }
         if (stdout_slot) |slot| {
             if ((poll_fds[slot].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                const prev_bytes = stdout_cap.total_bytes;
                 stdout_open = try drainPipe(allocator, io, workspace, child.stdout.?.handle, &stdout_cap);
+                if (stdout_cap.total_bytes > prev_bytes) had_activity = true;
             }
         }
         if (stderr_slot) |slot| {
             if ((poll_fds[slot].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                const prev_bytes = stderr_cap.total_bytes;
                 stderr_open = try drainPipe(allocator, io, workspace, child.stderr.?.handle, &stderr_cap);
+                if (stderr_cap.total_bytes > prev_bytes) had_activity = true;
             }
+        }
+        if (had_activity) {
+            last_activity = std.Io.Clock.awake.now(io);
         }
     }
 
     if (cancelled.load(.acquire)) return error.Cancelled;
 
-    const term = try child.wait(io);
-    const exit_code: i32 = switch (term) {
-        .exited => |code| @intCast(code),
-        .signal => |sig| 128 + @as(i32, @intCast(@backingInt(sig))),
-        else => 1,
+    const exit_code: i32 = if (timed_out)
+        124
+    else blk: {
+        const term = try child.wait(io);
+        break :blk switch (term) {
+            .exited => |code| @intCast(code),
+            .signal => |sig| 128 + @as(i32, @intCast(@backingInt(sig))),
+            else => 1,
+        };
     };
 
     const stdout_done = try stdout_cap.finish(allocator, io, workspace);
@@ -333,6 +535,8 @@ pub fn runBashWithWorkspace(
         .stderr_blob = stderr_done.blob_path,
         .stdout_truncated = stdout_done.truncated,
         .stderr_truncated = stderr_done.truncated,
+        .timed_out = timed_out,
+        .timeout_reason = timeout_reason,
     };
 }
 
@@ -461,4 +665,99 @@ test "standalone runBash captures output larger than 32 KiB without truncating" 
     try std.testing.expectEqual(@as(u64, 45003), res.stdout_bytes);
     try std.testing.expectEqual(@as(usize, 45003), res.stdout.len);
     try std.testing.expect(std.mem.endsWith(u8, res.stdout, "END"));
+}
+
+test "silent hang triggers idle timeout with exit code 124 and partial output" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    const started = std.Io.Clock.awake.now(io);
+    const res = try runBashWithOptions(allocator, io, "echo partial; sleep 30", &cancelled, .{
+        .idle_timeout_ms = 180,
+        .timeout_ms = 3000,
+    });
+    defer res.deinit(allocator);
+    const elapsed_ms = elapsedMsSince(io, started);
+
+    try std.testing.expectEqual(@as(i32, 124), res.exit_code);
+    try std.testing.expect(res.timed_out);
+    try std.testing.expectEqual(TimeoutReason.idle, res.timeout_reason.?);
+    try std.testing.expect(std.mem.indexOf(u8, res.stdout, "partial") != null);
+    try std.testing.expect(elapsed_ms < 2000);
+}
+
+test "active output stays alive past idle timeout until hitting wall-clock timeout" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    const started = std.Io.Clock.awake.now(io);
+    const res = try runBashWithOptions(
+        allocator,
+        io,
+        "while true; do echo tick; sleep 0.04; done",
+        &cancelled,
+        .{
+            .idle_timeout_ms = 200,
+            .timeout_ms = 450,
+        },
+    );
+    defer res.deinit(allocator);
+    const elapsed_ms = elapsedMsSince(io, started);
+
+    try std.testing.expectEqual(@as(i32, 124), res.exit_code);
+    try std.testing.expect(res.timed_out);
+    try std.testing.expectEqual(TimeoutReason.wall, res.timeout_reason.?);
+    try std.testing.expect(std.mem.indexOf(u8, res.stdout, "tick") != null);
+    try std.testing.expect(elapsed_ms >= 350 and elapsed_ms < 2500);
+}
+
+test "non-interactive env defaults are set unless overridden by caller env" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    var empty_env = std.process.Environ.Map.init(allocator);
+    defer empty_env.deinit();
+    try empty_env.put("PATH", "/usr/bin:/bin");
+
+    const default_res = try runBashWithOptions(
+        allocator,
+        io,
+        "printf '%s|%s|%s|%s' \"$DEBIAN_FRONTEND\" \"$GIT_TERMINAL_PROMPT\" \"$GIT_EDITOR\" \"$PAGER\"",
+        &cancelled,
+        .{ .environ_map = &empty_env },
+    );
+    defer default_res.deinit(allocator);
+    try std.testing.expectEqual(@as(i32, 0), default_res.exit_code);
+    try std.testing.expectEqualStrings("noninteractive|0|true|cat", default_res.stdout);
+
+    try empty_env.put("PAGER", "less");
+    try empty_env.put("GIT_TERMINAL_PROMPT", "1");
+    const override_res = try runBashWithOptions(
+        allocator,
+        io,
+        "printf '%s|%s|%s|%s' \"$DEBIAN_FRONTEND\" \"$GIT_TERMINAL_PROMPT\" \"$GIT_EDITOR\" \"$PAGER\"",
+        &cancelled,
+        .{ .environ_map = &empty_env },
+    );
+    defer override_res.deinit(allocator);
+    try std.testing.expectEqual(@as(i32, 0), override_res.exit_code);
+    try std.testing.expectEqualStrings("noninteractive|1|true|less", override_res.stdout);
+}
+
+test "bash pipes stdin data verbatim without shell escaping" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    const payload = "line1 'single' \"double\"\nline2 \\backslash\\ `backtick` $HOME\n";
+    const res = try runBashWithOptions(allocator, io, "cat", &cancelled, .{
+        .stdin_data = payload,
+    });
+    defer res.deinit(allocator);
+
+    try std.testing.expectEqual(@as(i32, 0), res.exit_code);
+    try std.testing.expectEqualStrings(payload, res.stdout);
 }

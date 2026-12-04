@@ -980,6 +980,8 @@ pub fn main(init: std.process.Init) !u8 {
     session.provider_name = initial_provider_name;
     session.tools = tools_mod.toolsForMode(opts.tool_reasoning);
     session.reasoning_effort = opts.effort;
+    session.max_steps = opts.max_steps;
+    session.environ_map = init.environ_map;
     session.mcp = &mcp_mgr;
     session.acp = &acp_client;
     session.use_acp = wants_agy;

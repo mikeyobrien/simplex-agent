@@ -64,6 +64,276 @@ const BlockStreamBuffer = struct {
     }
 };
 
+const StepSig = struct {
+    call_hash: u64,
+    outcome_hash: u64,
+
+    fn eql(a: StepSig, b: StepSig) bool {
+        return a.call_hash == b.call_hash and a.outcome_hash == b.outcome_hash;
+    }
+};
+
+const GuardAction = enum {
+    none,
+    nudge_repeat,
+    abort_repeat,
+    nudge_oscillation,
+    abort_oscillation,
+    nudge_js_error,
+    abort_js_error,
+};
+
+const LoopGuard = struct {
+    const window_size: usize = 8;
+    const repeat_nudge_threshold: usize = 3;
+    const repeat_abort_threshold: usize = 6;
+    const oscillation_nudge_len: usize = 4;
+    const oscillation_abort_len: usize = 8;
+    const js_error_nudge_step: usize = 3;
+    const js_error_abort_threshold: usize = 8;
+
+    ring: [window_size]StepSig = undefined,
+    len: usize = 0,
+    consecutive_js_errors: usize = 0,
+
+    fn reset(self: *LoopGuard) void {
+        self.len = 0;
+        self.consecutive_js_errors = 0;
+    }
+
+    fn hashCall(tool_name: []const u8, arguments: []const u8) u64 {
+        var h = std.hash.Wyhash.init(0x51a7_c0de_1009_0001);
+        h.update(tool_name);
+        h.update(&.{0});
+        const trimmed = std.mem.trim(u8, arguments, " \t\r\n");
+        for (trimmed) |b| {
+            if (b != '\r') h.update(&.{b});
+        }
+        return h.final();
+    }
+
+    fn hashOutcome(failed: bool, output: []const u8) u64 {
+        var h = std.hash.Wyhash.init(0x51a7_c0de_1009_0002);
+        h.update(&.{@intFromBool(failed)});
+        h.update(output);
+        return h.final();
+    }
+
+    fn push(self: *LoopGuard, sig: StepSig) void {
+        if (self.len < window_size) {
+            self.ring[self.len] = sig;
+            self.len += 1;
+            return;
+        }
+        for (0..window_size - 1) |i| {
+            self.ring[i] = self.ring[i + 1];
+        }
+        self.ring[window_size - 1] = sig;
+    }
+
+    fn trailingRepeatCount(self: *const LoopGuard) usize {
+        if (self.len == 0) return 0;
+        const latest = self.ring[self.len - 1];
+        var count: usize = 1;
+        var idx = self.len - 1;
+        while (idx > 0) {
+            idx -= 1;
+            if (!self.ring[idx].eql(latest)) break;
+            count += 1;
+        }
+        return count;
+    }
+
+    fn hasTwoCycleOfLen(self: *const LoopGuard, check_len: usize) bool {
+        if (self.len < check_len or check_len < 4) return false;
+        const start = self.len - check_len;
+        const a = self.ring[start];
+        const b = self.ring[start + 1];
+        if (a.eql(b)) return false;
+        var offset: usize = 2;
+        while (offset < check_len) : (offset += 1) {
+            const expected = if (offset % 2 == 0) a else b;
+            if (!self.ring[start + offset].eql(expected)) return false;
+        }
+        return true;
+    }
+
+    fn recordStep(self: *LoopGuard, sig: StepSig, is_js_error: bool) GuardAction {
+        if (is_js_error) {
+            self.consecutive_js_errors += 1;
+            if (self.consecutive_js_errors >= js_error_abort_threshold) return .abort_js_error;
+        } else {
+            self.consecutive_js_errors = 0;
+        }
+
+        self.push(sig);
+
+        const repeats = self.trailingRepeatCount();
+        if (repeats >= repeat_abort_threshold) return .abort_repeat;
+        if (self.hasTwoCycleOfLen(oscillation_abort_len)) return .abort_oscillation;
+
+        if (is_js_error and self.consecutive_js_errors > 0 and self.consecutive_js_errors % js_error_nudge_step == 0) {
+            return .nudge_js_error;
+        }
+        if (repeats == repeat_nudge_threshold) return .nudge_repeat;
+        if (self.hasTwoCycleOfLen(oscillation_nudge_len)) return .nudge_oscillation;
+        return .none;
+    }
+};
+
+const repeat_nudge_text =
+    "[loop-guard] You have executed this exact call 3 times in a row with the identical result. Change your approach, inspect different state, or stop and report what is blocking you.";
+const oscillation_nudge_text =
+    "[loop-guard] You are alternating between the same two calls with identical results. Break the cycle by trying a different strategy or reporting what is blocking you.";
+const js_error_nudge_text =
+    "[loop-guard] Consecutive JavaScript errors in codemode. Remember codemode is synchronous (do not use await), and avoid nested shell quotes by using writeFile(path, content), bash(cmd, { stdin }), or JS template literals (`...`).";
+const repeat_abort_message =
+    "Stopped after repeating the exact same tool call 6 times in a row with identical results.";
+const oscillation_abort_message =
+    "Stopped after oscillating between the same two tool calls 4 full cycles with identical results.";
+const js_error_abort_message =
+    "Stopped after 8 consecutive codemode JavaScript/validation errors without progress.";
+
+const max_overflow_compactions: usize = 4;
+const proactive_compact_bytes: usize = 900 * 1024;
+const tool_trim_threshold_bytes: usize = 512;
+const tool_trim_preview_bytes: usize = 240;
+
+fn totalWorkingBytes(working: []const OwnedMessage) usize {
+    var total: usize = 0;
+    for (working) |msg| {
+        total += msg.contentSlice().len;
+        for (msg.payload.tool_calls) |tc| {
+            total += tc.name.len + tc.arguments.len;
+        }
+    }
+    return total;
+}
+
+fn utf8SafePrefix(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var end = max_bytes;
+    while (end > 0 and (text[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return text[0..end];
+}
+
+fn compactWorkingHistory(
+    allocator: std.mem.Allocator,
+    working: *std.ArrayList(OwnedMessage),
+) error{OutOfMemory}!bool {
+    if (working.items.len == 0) return false;
+    const before_bytes = totalWorkingBytes(working.items);
+
+    const protect_tail: usize = @min(working.items.len, 2);
+    const trim_end = working.items.len - protect_tail;
+    var trimmed_bytes: usize = 0;
+    for (0..trim_end) |idx| {
+        const msg = working.items[idx];
+        if (msg.role != .tool) continue;
+        const content = msg.contentSlice();
+        if (content.len <= tool_trim_threshold_bytes) continue;
+        const preview = utf8SafePrefix(content, tool_trim_preview_bytes);
+        const replacement_text = try std.fmt.allocPrint(
+            allocator,
+            "{s}\n... [compacted {d} bytes; full output preserved in .simplex/sessions/ and .simplex/blobs/ — use recall() if needed]",
+            .{ preview, content.len },
+        );
+        errdefer allocator.free(replacement_text);
+        const call_id = if (msg.payload.tool_call_id) |id| try allocator.dupe(u8, id) else null;
+        errdefer if (call_id) |id| allocator.free(id);
+        const tool_name = if (msg.payload.tool_name) |name| try allocator.dupe(u8, name) else null;
+        errdefer if (tool_name) |name| allocator.free(name);
+        const replacement = try OwnedMessage.create(allocator, .tool, replacement_text, &.{}, call_id, tool_name);
+        if (content.len > replacement_text.len) {
+            trimmed_bytes += content.len - replacement_text.len;
+        }
+        working.items[idx].deinit(allocator);
+        working.items[idx] = replacement;
+    }
+
+    if (trimmed_bytes > 0 and (trimmed_bytes * 5 >= before_bytes or trimmed_bytes >= 2048)) {
+        return true;
+    }
+
+    const head_end: usize = if (working.items[0].role == .user) 1 else 0;
+    if (working.items.len > head_end + 3) {
+        const keep_tail: usize = if (working.items.len > head_end + 8) 6 else if (working.items.len > head_end + 4) 2 else 1;
+        var tail_start = working.items.len - keep_tail;
+        if (tail_start <= head_end) tail_start = head_end + 1;
+
+        while (tail_start > head_end and tail_start < working.items.len and working.items[tail_start].role == .tool) {
+            tail_start -= 1;
+        }
+        if (tail_start <= head_end) {
+            tail_start = head_end + 1;
+            while (tail_start < working.items.len and working.items[tail_start].role == .tool) {
+                tail_start += 1;
+            }
+        }
+
+        if (tail_start > head_end and tail_start <= working.items.len) {
+            const drop_count = tail_start - head_end;
+            const already_single_marker = drop_count == 1 and
+                working.items[head_end].role == .user and
+                std.mem.startsWith(u8, working.items[head_end].contentSlice(), "[context compacted:");
+            if (!already_single_marker) {
+                var dropped_tool_calls: usize = 0;
+                for (working.items[head_end..tail_start]) |msg| {
+                    dropped_tool_calls += msg.payload.tool_calls.len;
+                }
+                const summary_text = try std.fmt.allocPrint(
+                    allocator,
+                    "[context compacted: omitted {d} earlier messages ({d} tool calls) to fit the model context window. Full history and large outputs remain saved in .simplex/sessions/ and .simplex/blobs/ — use recall(query) if you need earlier details. Continue from the recent steps below.]",
+                    .{ drop_count, dropped_tool_calls },
+                );
+                errdefer allocator.free(summary_text);
+                const summary_msg = try OwnedMessage.create(allocator, .user, summary_text, &.{}, null, null);
+
+                for (working.items[head_end..tail_start]) |msg| {
+                    msg.deinit(allocator);
+                }
+                working.items[head_end] = summary_msg;
+                const shift = drop_count - 1;
+                if (shift > 0) {
+                    const tail_len = working.items.len - tail_start;
+                    std.mem.copyForwards(
+                        OwnedMessage,
+                        working.items[head_end + 1 .. head_end + 1 + tail_len],
+                        working.items[tail_start..working.items.len],
+                    );
+                    working.items.len -= shift;
+                }
+                return true;
+            }
+        }
+    }
+
+    var tail_trimmed = false;
+    for (0..working.items.len) |idx| {
+        const msg = working.items[idx];
+        if (msg.role != .tool) continue;
+        const content = msg.contentSlice();
+        if (content.len <= 2048) continue;
+        const preview = utf8SafePrefix(content, 1024);
+        const replacement_text = try std.fmt.allocPrint(
+            allocator,
+            "{s}\n... [compacted {d} bytes; full output preserved in .simplex/sessions/ and .simplex/blobs/]",
+            .{ preview, content.len },
+        );
+        errdefer allocator.free(replacement_text);
+        const call_id = if (msg.payload.tool_call_id) |id| try allocator.dupe(u8, id) else null;
+        errdefer if (call_id) |id| allocator.free(id);
+        const tool_name = if (msg.payload.tool_name) |name| try allocator.dupe(u8, name) else null;
+        errdefer if (tool_name) |name| allocator.free(name);
+        const replacement = try OwnedMessage.create(allocator, .tool, replacement_text, &.{}, call_id, tool_name);
+        working.items[idx].deinit(allocator);
+        working.items[idx] = replacement;
+        tail_trimmed = true;
+    }
+
+    return tail_trimmed or trimmed_bytes > 0;
+}
+
 const ActiveTurn = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -72,6 +342,8 @@ const ActiveTurn = struct {
     tools: []const ToolDefinition,
     provider_name: ?[]const u8 = null,
     reasoning_effort: ?provider_mod.ReasoningEffort = null,
+    max_steps: ?usize = null,
+    environ_map: ?*const std.process.Environ.Map = null,
     messages: []OwnedMessage,
     produced_messages: std.ArrayList(OwnedMessage) = .empty,
     journal: ?*event_log.SessionWriter,
@@ -449,12 +721,18 @@ const ActiveTurn = struct {
         try self.appendTurnMessage(working, message);
     }
 
+    const CodemodeStepOutcome = struct {
+        sig: StepSig,
+        failed: bool,
+    };
+
     fn executeCodemodeCall(
         self: *ActiveTurn,
         working: *std.ArrayList(OwnedMessage),
         call: provider_mod.ToolCall,
         reply: ?event_log.Offset,
-    ) TurnError!void {
+        loop_guard: *LoopGuard,
+    ) TurnError!GuardAction {
         const code = (try codemode_mod.extractCodemodeCode(self.allocator, call.arguments)).?;
         defer self.allocator.free(code);
 
@@ -468,6 +746,7 @@ const ActiveTurn = struct {
 
         const exec_res = try codemode_mod.execute(self.allocator, self.io, code, .{
             .workspace = if (self.journal) |writer| writer.workspace else null,
+            .environ_map = self.environ_map,
             .journal = self.journal,
             .execution_offset = exec_off,
             .call_id = call.id,
@@ -503,17 +782,39 @@ const ActiveTurn = struct {
         });
         if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
 
-        try self.appendToolResultMessage(working, call, output_json);
+        const sig = StepSig{
+            .call_hash = LoopGuard.hashCall(call.name, code),
+            .outcome_hash = LoopGuard.hashOutcome(exec_res.failed, output_json),
+        };
+        const action = loop_guard.recordStep(sig, exec_res.failed);
+        const maybe_nudge: ?[]const u8 = switch (action) {
+            .nudge_repeat => repeat_nudge_text,
+            .nudge_oscillation => oscillation_nudge_text,
+            .nudge_js_error => js_error_nudge_text,
+            else => null,
+        };
+        if (maybe_nudge) |nudge| {
+            const combined = try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ output_json, nudge });
+            defer self.allocator.free(combined);
+            try self.appendToolResultMessage(working, call, combined);
+        } else {
+            try self.appendToolResultMessage(working, call, output_json);
+        }
+        return action;
     }
 
-    fn makeParkingLimitResponse(self: *const ActiveTurn, model_name: []const u8) error{OutOfMemory}!ChatResponse {
+    fn makeNoticeResponse(self: *const ActiveTurn, model_name: []const u8, text: []const u8) error{OutOfMemory}!ChatResponse {
         const model_copy = try self.allocator.dupe(u8, model_name);
         errdefer self.allocator.free(model_copy);
-        const text_copy = try self.allocator.dupe(u8, parking_limit_message);
+        const text_copy = try self.allocator.dupe(u8, text);
         return .{
             .model = model_copy,
             .text = text_copy,
         };
+    }
+
+    fn makeParkingLimitResponse(self: *const ActiveTurn, model_name: []const u8) error{OutOfMemory}!ChatResponse {
+        return self.makeNoticeResponse(model_name, parking_limit_message);
     }
 
     fn runLoop(self: *ActiveTurn, model_calls: *usize) TurnError!ChatResponse {
@@ -533,20 +834,37 @@ const ActiveTurn = struct {
             try working.append(self.allocator, try msg.clone(self.allocator));
         }
 
+        var loop_guard: LoopGuard = .{};
+        var overflow_compactions: usize = 0;
         var parking_nudges: usize = 0;
         var used_call_ids: std.StringHashMapUnmanaged(void) = .empty;
         defer freeUsedCallIds(self.allocator, &used_call_ids);
         while (true) {
             if (self.cancelled.load(.acquire)) return error.Cancelled;
 
-            _ = try self.drainInboxInto(&working, parking_lot.count());
+            if (try self.drainInboxInto(&working, parking_lot.count())) {
+                loop_guard.reset();
+            }
+
+            if (self.max_steps) |limit| {
+                if (model_calls.* >= limit) {
+                    var msg_buf: [96]u8 = undefined;
+                    const stop_msg = std.fmt.bufPrint(&msg_buf, "Stopped after reaching --max-steps ({d}).", .{limit}) catch "Stopped after reaching --max-steps.";
+                    return self.makeNoticeResponse("simplex", stop_msg);
+                }
+            }
+
+            if (totalWorkingBytes(working.items) > proactive_compact_bytes) {
+                _ = try compactWorkingHistory(self.allocator, &working);
+            }
+
             const call_started = self.beginModelCall(model_calls);
 
             const wire = try toWireMessages(self.allocator, self.system_prompt, working.items);
             defer self.allocator.free(wire);
 
             self.last_error_detail.clear();
-            const response = try self.provider.complete(self.allocator, self.io, .{
+            const response = self.provider.complete(self.allocator, self.io, .{
                 .messages = wire,
                 .tools = self.tools,
                 .reasoning_effort = self.reasoning_effort,
@@ -560,7 +878,18 @@ const ActiveTurn = struct {
                     .onDelta = ActiveTurn.onReasoningDelta,
                 },
                 .error_detail = &self.last_error_detail,
-            });
+            }) catch |err| {
+                if (err == error.InvalidResponse and
+                    overflow_compactions < max_overflow_compactions and
+                    provider_mod.isContextOverflowError(self.last_error_detail.slice()))
+                {
+                    if (try compactWorkingHistory(self.allocator, &working)) {
+                        overflow_compactions += 1;
+                        continue;
+                    }
+                }
+                return err;
+            };
             const reply_elapsed_ms = provider_mod.elapsedMsSince(self.io, call_started);
             self.mutex.lockUncancelable(self.io);
             const reply_ttft_ms = self.first_token_ms;
@@ -592,7 +921,11 @@ const ActiveTurn = struct {
                     const content = try self.allocator.dupe(u8, response.text);
                     try self.appendTurnMessage(&working, try OwnedMessage.create(self.allocator, .assistant, content, &.{}, null, null));
                 }
-                if (inbox_waiting) _ = try self.drainInboxInto(&working, parking_lot.count());
+                if (inbox_waiting) {
+                    if (try self.drainInboxInto(&working, parking_lot.count())) {
+                        loop_guard.reset();
+                    }
+                }
                 if (lot_non_empty) {
                     parking_nudges += 1;
                     if (parking_nudges > max_parking_nudges) break;
@@ -619,16 +952,44 @@ const ActiveTurn = struct {
             if (isCodemodeTools(self.tools)) {
                 if (try codemodeValidationError(self.allocator, response.tool_calls)) |err_json| {
                     defer self.allocator.free(err_json);
-                    for (response.tool_calls) |call| {
-                        try self.appendToolResultMessage(&working, call, err_json);
+                    const first_call = response.tool_calls[0];
+                    const sig = StepSig{
+                        .call_hash = LoopGuard.hashCall(first_call.name, first_call.arguments),
+                        .outcome_hash = LoopGuard.hashOutcome(true, err_json),
+                    };
+                    const action = loop_guard.recordStep(sig, true);
+                    const maybe_nudge: ?[]const u8 = switch (action) {
+                        .nudge_repeat => repeat_nudge_text,
+                        .nudge_oscillation => oscillation_nudge_text,
+                        .nudge_js_error => js_error_nudge_text,
+                        else => null,
+                    };
+                    for (response.tool_calls, 0..) |call, call_idx| {
+                        if (call_idx == 0 and maybe_nudge != null) {
+                            const combined = try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ err_json, maybe_nudge.? });
+                            defer self.allocator.free(combined);
+                            try self.appendToolResultMessage(&working, call, combined);
+                        } else {
+                            try self.appendToolResultMessage(&working, call, err_json);
+                        }
                     }
-                    continue;
+                    switch (action) {
+                        .abort_repeat => return self.makeNoticeResponse(response.model, repeat_abort_message),
+                        .abort_oscillation => return self.makeNoticeResponse(response.model, oscillation_abort_message),
+                        .abort_js_error => return self.makeNoticeResponse(response.model, js_error_abort_message),
+                        else => continue,
+                    }
                 }
 
                 const call = response.tool_calls[0];
                 if (std.mem.eql(u8, call.name, "codemode")) {
-                    try self.executeCodemodeCall(&working, call, reply);
-                    continue;
+                    const action = try self.executeCodemodeCall(&working, call, reply, &loop_guard);
+                    switch (action) {
+                        .abort_repeat => return self.makeNoticeResponse(response.model, repeat_abort_message),
+                        .abort_oscillation => return self.makeNoticeResponse(response.model, oscillation_abort_message),
+                        .abort_js_error => return self.makeNoticeResponse(response.model, js_error_abort_message),
+                        else => continue,
+                    }
                 }
             }
 
@@ -1375,6 +1736,8 @@ pub const TurnWorker = struct {
             .tools = session.tools,
             .provider_name = session.provider_name,
             .reasoning_effort = session.reasoning_effort,
+            .max_steps = session.max_steps,
+            .environ_map = session.environ_map,
             .messages = snapshot,
             .journal = session.journal,
             .mcp = session.mcp,
@@ -2399,7 +2762,7 @@ test "codemode allows more than 16 consecutive executions in one turn until the 
         calls[i] = .{.{
             .id = std.fmt.comptimePrint("cm_step_{d}", .{i}),
             .name = "codemode",
-            .arguments = "{\"code\":\"return 'step';\"}",
+            .arguments = std.fmt.comptimePrint("{{\"code\":\"return 'step_{d}';\"}}", .{i}),
         }};
         steps[i] = .{ .tool_calls = .{ .text = "", .tool_calls = &calls[i] } };
     }
@@ -3336,4 +3699,416 @@ test "ACP codemode streams live nested bash and mcp sub-tool cards under the par
     try std.testing.expect(bash_idx != null);
     try std.testing.expect(mcp_idx != null);
     try std.testing.expect(cm_idx.? < bash_idx.? and bash_idx.? < mcp_idx.?);
+}
+
+fn runWorkerToCompletion(
+    worker: *TurnWorker,
+    session: *Session,
+    app: *App,
+) !void {
+    var poll_fds = [1]std.posix.pollfd{.{
+        .fd = worker.wakeFd().?,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    while (worker.isBusy()) {
+        _ = try std.posix.poll(&poll_fds, 1000);
+        _ = try worker.pollCompletion(session, app);
+    }
+}
+
+test "loop guard nudges after 3 identical repeats and allows recovery" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const repeat_call = [_]provider_mod.ToolCall{.{
+        .id = @constCast("c1"),
+        .name = @constCast("codemode"),
+        .arguments = @constCast("{\"reasoning\":\"Check value\",\"code\":\"return 'same_val';\"}"),
+    }};
+    const repeat_call2 = [_]provider_mod.ToolCall{.{
+        .id = @constCast("c2"),
+        .name = @constCast("codemode"),
+        .arguments = @constCast("{\"reasoning\":\"Check value\",\"code\":\"return 'same_val';\"}"),
+    }};
+    const repeat_call3 = [_]provider_mod.ToolCall{.{
+        .id = @constCast("c3"),
+        .name = @constCast("codemode"),
+        .arguments = @constCast("{\"reasoning\":\"Check value\",\"code\":\"return 'same_val';\"}"),
+    }};
+
+    const InspectProvider = struct {
+        step: usize = 0,
+        saw_nudge_on_step4: bool = false,
+        calls: [3][]const provider_mod.ToolCall,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            req: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.step += 1;
+            if (self.step <= 3) {
+                return .{
+                    .model = try alloc.dupe(u8, "fake"),
+                    .text = try alloc.dupe(u8, ""),
+                    .tool_calls = try provider_mod.cloneToolCalls(alloc, self.calls[self.step - 1]),
+                };
+            }
+            const last = req.messages[req.messages.len - 1];
+            if (last.role == .tool and std.mem.indexOf(u8, last.content, "[loop-guard]") != null) {
+                self.saw_nudge_on_step4 = true;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, "Recovered cleanly."),
+            };
+        }
+    };
+
+    var prov = InspectProvider{ .calls = .{ &repeat_call, &repeat_call2, &repeat_call3 } };
+    const chat_prov = ChatProvider{ .ptr = &prov, .vtable = &.{ .complete = InspectProvider.complete } };
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "start");
+    try std.testing.expect(try worker.start(io, &session, &app, chat_prov));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expect(prov.saw_nudge_on_step4);
+    try std.testing.expectEqual(@as(usize, 4), prov.step);
+    try std.testing.expectEqualStrings("Recovered cleanly.", app.copyLatest().?);
+}
+
+test "loop guard aborts 1-cycle repeats at 6 calls and 2-cycle oscillations at 8 calls" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const RepeatingProvider = struct {
+        step: usize = 0,
+        oscillate: bool = false,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            _: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.step += 1;
+            const id = try std.fmt.allocPrint(alloc, "rep_{d}", .{self.step});
+            const code = if (self.oscillate and self.step % 2 == 0)
+                "{\"reasoning\":\"Step B\",\"code\":\"return 'B';\"}"
+            else
+                "{\"reasoning\":\"Step A\",\"code\":\"return 'A';\"}";
+            const calls = try alloc.alloc(provider_mod.ToolCall, 1);
+            calls[0] = .{
+                .id = id,
+                .name = try alloc.dupe(u8, "codemode"),
+                .arguments = try alloc.dupe(u8, code),
+            };
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, ""),
+                .tool_calls = calls,
+            };
+        }
+    };
+
+    {
+        var prov = RepeatingProvider{ .oscillate = false };
+        const chat_prov = ChatProvider{ .ptr = &prov, .vtable = &.{ .complete = RepeatingProvider.complete } };
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+
+        typeText(&app, "loop1");
+        try std.testing.expect(try worker.start(io, &session, &app, chat_prov));
+        try runWorkerToCompletion(&worker, &session, &app);
+
+        try std.testing.expectEqual(@as(usize, 6), prov.step);
+        try std.testing.expectEqualStrings(repeat_abort_message, app.copyLatest().?);
+    }
+
+    {
+        var prov = RepeatingProvider{ .oscillate = true };
+        const chat_prov = ChatProvider{ .ptr = &prov, .vtable = &.{ .complete = RepeatingProvider.complete } };
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+
+        typeText(&app, "loop2");
+        try std.testing.expect(try worker.start(io, &session, &app, chat_prov));
+        try runWorkerToCompletion(&worker, &session, &app);
+
+        try std.testing.expectEqual(@as(usize, 8), prov.step);
+        try std.testing.expectEqualStrings(oscillation_abort_message, app.copyLatest().?);
+    }
+}
+
+test "loop guard has zero false positives when polling output changes and stops consecutive JS errors at 8" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+
+    const PollingProvider = struct {
+        step: usize = 0,
+        saw_nudge: bool = false,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            req: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.step += 1;
+            for (req.messages) |m| {
+                if (m.role == .tool and std.mem.indexOf(u8, m.content, "[loop-guard]") != null) {
+                    self.saw_nudge = true;
+                }
+            }
+            if (self.step <= 8) {
+                const calls = try alloc.alloc(provider_mod.ToolCall, 1);
+                calls[0] = .{
+                    .id = try std.fmt.allocPrint(alloc, "poll_{d}", .{self.step}),
+                    .name = try alloc.dupe(u8, "codemode"),
+                    .arguments = try alloc.dupe(u8, "{\"reasoning\":\"Poll counter\",\"code\":\"const n = bash('echo x >> c.txt && wc -l < c.txt').stdout.trim(); return n;\"}"),
+                };
+                return .{
+                    .model = try alloc.dupe(u8, "fake"),
+                    .text = try alloc.dupe(u8, ""),
+                    .tool_calls = calls,
+                };
+            }
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, "Polling done."),
+            };
+        }
+    };
+
+    var poll_prov = PollingProvider{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "poll");
+    try std.testing.expect(try worker.start(io, &session, &app, .{
+        .ptr = &poll_prov,
+        .vtable = &.{ .complete = PollingProvider.complete },
+    }));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expect(!poll_prov.saw_nudge);
+    try std.testing.expectEqual(@as(usize, 9), poll_prov.step);
+    try std.testing.expectEqualStrings("Polling done.", app.copyLatest().?);
+
+    const JsErrorProvider = struct {
+        step: usize = 0,
+        saw_js_hint: bool = false,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            req: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.step += 1;
+            for (req.messages) |m| {
+                if (m.role == .tool and std.mem.indexOf(u8, m.content, "Consecutive JavaScript errors") != null) {
+                    self.saw_js_hint = true;
+                }
+            }
+            const calls = try alloc.alloc(provider_mod.ToolCall, 1);
+            calls[0] = .{
+                .id = try std.fmt.allocPrint(alloc, "js_{d}", .{self.step}),
+                .name = try alloc.dupe(u8, "codemode"),
+                .arguments = try std.fmt.allocPrint(alloc, "{{\"reasoning\":\"Bad JS {d}\",\"code\":\"const x_{d} = (;\"}}", .{ self.step, self.step }),
+            };
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, ""),
+                .tool_calls = calls,
+            };
+        }
+    };
+
+    var js_prov = JsErrorProvider{};
+    var app2 = App.init(allocator);
+    defer app2.deinit();
+    var session2 = Session.init(allocator);
+    defer session2.deinit();
+    var worker2 = TurnWorker.init(allocator);
+    defer worker2.deinit();
+
+    typeText(&app2, "bad js");
+    try std.testing.expect(try worker2.start(io, &session2, &app2, .{
+        .ptr = &js_prov,
+        .vtable = &.{ .complete = JsErrorProvider.complete },
+    }));
+    try runWorkerToCompletion(&worker2, &session2, &app2);
+
+    try std.testing.expect(js_prov.saw_js_hint);
+    try std.testing.expectEqual(@as(usize, 8), js_prov.step);
+    try std.testing.expectEqualStrings(js_error_abort_message, app2.copyLatest().?);
+}
+
+test "max_steps budget stops multi-step turn cleanly at configured limit" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const InfiniteDistinctProvider = struct {
+        step: usize = 0,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            _: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.step += 1;
+            const calls = try alloc.alloc(provider_mod.ToolCall, 1);
+            calls[0] = .{
+                .id = try std.fmt.allocPrint(alloc, "s_{d}", .{self.step}),
+                .name = try alloc.dupe(u8, "codemode"),
+                .arguments = try std.fmt.allocPrint(alloc, "{{\"reasoning\":\"Step {d}\",\"code\":\"return {d};\"}}", .{ self.step, self.step }),
+            };
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, ""),
+                .tool_calls = calls,
+            };
+        }
+    };
+
+    var prov = InfiniteDistinctProvider{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.max_steps = 4;
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "many steps");
+    try std.testing.expect(try worker.start(io, &session, &app, .{
+        .ptr = &prov,
+        .vtable = &.{ .complete = InfiniteDistinctProvider.complete },
+    }));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 4), prov.step);
+    try std.testing.expectEqualStrings("Stopped after reaching --max-steps (4).", app.copyLatest().?);
+}
+
+test "context-length overflow triggers working-history compaction while preserving journal and completes cleanly on retry" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+
+    const OverflowProvider = struct {
+        step: usize = 0,
+        overflowed_once: bool = false,
+        saw_compacted_retry: bool = false,
+        saw_initial_prompt_after_compact: bool = false,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            req: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.step += 1;
+            if (self.step <= 4) {
+                const calls = try alloc.alloc(provider_mod.ToolCall, 1);
+                calls[0] = .{
+                    .id = try std.fmt.allocPrint(alloc, "ov_{d}", .{self.step}),
+                    .name = try alloc.dupe(u8, "codemode"),
+                    .arguments = try std.fmt.allocPrint(alloc, "{{\"reasoning\":\"Emit big chunk {d}\",\"code\":\"return 'X'.repeat(1200) + '_{d}';\"}}", .{ self.step, self.step }),
+                };
+                return .{
+                    .model = try alloc.dupe(u8, "fake"),
+                    .text = try alloc.dupe(u8, ""),
+                    .tool_calls = calls,
+                };
+            }
+            if (!self.overflowed_once) {
+                self.overflowed_once = true;
+                if (req.error_detail) |d| {
+                    d.set("HTTP 400: This model's maximum context length is 32768 tokens");
+                }
+                return error.InvalidResponse;
+            }
+            for (req.messages) |m| {
+                if (m.role == .user and std.mem.indexOf(u8, m.content, "ORIGINAL_TASK_SPEC") != null) {
+                    self.saw_initial_prompt_after_compact = true;
+                }
+                if (std.mem.indexOf(u8, m.content, "compacted") != null) {
+                    self.saw_compacted_retry = true;
+                }
+            }
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, "Finished after compaction."),
+            };
+        }
+    };
+
+    var prov = OverflowProvider{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "ORIGINAL_TASK_SPEC: solve task");
+    try std.testing.expect(try worker.start(io, &session, &app, .{
+        .ptr = &prov,
+        .vtable = &.{ .complete = OverflowProvider.complete },
+    }));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expect(prov.overflowed_once);
+    try std.testing.expect(prov.saw_compacted_retry);
+    try std.testing.expect(prov.saw_initial_prompt_after_compact);
+    try std.testing.expectEqualStrings("Finished after compaction.", app.copyLatest().?);
+
+    const entries = try journal.entriesSnapshot(allocator);
+    defer allocator.free(entries);
+    var exec_results: usize = 0;
+    for (entries) |entry| {
+        if (entry.kind == .execution_result) exec_results += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), exec_results);
 }

@@ -203,6 +203,7 @@ pub const ChatFlags = struct {
     model: ?[]const u8 = null,
     region: ?[]const u8 = null,
     prompt: ?[]const u8 = null,
+    max_steps: ?usize = null,
 };
 
 pub const EffectiveOptions = struct {
@@ -211,6 +212,7 @@ pub const EffectiveOptions = struct {
     tool_reasoning_lines: ?usize,
     show_reasoning: bool,
     effort: provider_mod.ReasoningEffort,
+    max_steps: ?usize = null,
 };
 
 pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
@@ -303,6 +305,12 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
             flags.prompt = raw;
             continue;
         }
+        if (consumeFlagValue(args, &i, "--max-steps")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            const parsed = std.fmt.parseInt(usize, trimmed, 10) catch return null;
+            flags.max_steps = parsed;
+            continue;
+        }
         if (std.mem.eql(u8, args[i], "--reasoning")) {
             flags.show_reasoning = true;
             continue;
@@ -368,12 +376,22 @@ pub fn resolveEffectiveOptions(
         break :blk cfg.reasoning orelse false;
     };
 
+    const raw_max_steps = flags.max_steps orelse blk: {
+        if (environ_map.get("SIMPLEX_MAX_STEPS")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (std.fmt.parseInt(usize, trimmed, 10)) |parsed| break :blk parsed else |_| {}
+        }
+        break :blk null;
+    };
+    const max_steps: ?usize = if (raw_max_steps) |n| (if (n > 0) n else null) else null;
+
     return .{
         .layout = layout,
         .tool_reasoning = tool_reasoning,
         .tool_reasoning_lines = tool_reasoning_lines,
         .show_reasoning = show_reasoning,
         .effort = effort,
+        .max_steps = max_steps,
     };
 }
 
@@ -898,6 +916,7 @@ pub fn runAuthCommand(
             \\  simplex-agent -m, --model <id>             Set model ID
             \\  simplex-agent --region <region>            Set AWS region for Bedrock
             \\  simplex-agent -p, --prompt <text>          Run a single prompt headlessly and exit
+            \\  simplex-agent --max-steps <n>              Max model steps per turn (0 = unlimited)
             \\  simplex-agent mcp serve                    Run Simplex stdio MCP server (codemode, recall, proxied MCPs)
             \\  simplex-agent config [set|unset] [...]     Show or edit .simplex/config.json
             \\  simplex-agent login                        Sign in with ChatGPT OAuth
@@ -920,6 +939,7 @@ pub fn runAuthCommand(
             \\  SIMPLEX_TOOL_REASONING=single_line|codeshape
             \\  SIMPLEX_TOOL_REASONING_LINES=<n>
             \\  SIMPLEX_EFFORT=none|minimal|low|medium|high|xhigh
+            \\  SIMPLEX_MAX_STEPS=<n>
             \\  SIMPLEX_HOME=/path/to/global/simplex/dir
             \\  SIMPLEX_AGENTS_FILE=/path/to/extra/AGENTS.md
             \\
@@ -1101,4 +1121,29 @@ test "selectProviderWithOptions returns unconfigured when no provider or model i
     });
     defer bedrock_profile.deinit();
     try std.testing.expectEqualStrings("eu-central-1", bedrock_profile.inner.bedrock.config.region);
+}
+
+test "parseChatFlags and resolveEffectiveOptions handle --max-steps and SIMPLEX_MAX_STEPS" {
+    const allocator = std.testing.allocator;
+    const empty_cfg = config_mod.LoadedConfig{};
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+
+    const default_opts = resolveEffectiveOptions(.{}, &env, &empty_cfg);
+    try std.testing.expectEqual(@as(?usize, null), default_opts.max_steps);
+
+    try env.put("SIMPLEX_MAX_STEPS", "42");
+    const env_opts = resolveEffectiveOptions(.{}, &env, &empty_cfg);
+    try std.testing.expectEqual(@as(?usize, 42), env_opts.max_steps);
+
+    const flag_args = [_][:0]const u8{ "--max-steps", "12" };
+    const flags = parseChatFlags(&flag_args).?;
+    const flag_opts = resolveEffectiveOptions(flags, &env, &empty_cfg);
+    try std.testing.expectEqual(@as(?usize, 12), flag_opts.max_steps);
+
+    const zero_args = [_][:0]const u8{ "--max-steps", "0" };
+    const zero_flags = parseChatFlags(&zero_args).?;
+    const zero_opts = resolveEffectiveOptions(zero_flags, &env, &empty_cfg);
+    try std.testing.expectEqual(@as(?usize, null), zero_opts.max_steps);
 }

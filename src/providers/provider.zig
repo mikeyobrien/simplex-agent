@@ -541,6 +541,38 @@ pub fn checkHttpResponseStatus(
     try mapHttpStatus(status);
 }
 
+pub fn isContextOverflowError(detail: []const u8) bool {
+    if (detail.len == 0) return false;
+    const patterns = [_][]const u8{
+        "maximum context length",
+        "context_length_exceeded",
+        "context length",
+        "context window",
+        "prompt is too long",
+        "input is too long",
+        "too many tokens",
+        "max_model_len",
+        "exceeds the maximum",
+        "reduce the length of the messages",
+        "token limit",
+        "input length and `max_tokens` exceed",
+    };
+    for (patterns) |pat| {
+        if (containsAsciiIgnoreCase(detail, pat)) return true;
+    }
+    return false;
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
 pub fn mapRequestError(err: std.http.Client.RequestError) ChatProvider.Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,

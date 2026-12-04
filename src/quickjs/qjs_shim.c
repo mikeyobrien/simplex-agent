@@ -153,6 +153,8 @@ static void capture_exception(JSContext *ctx, SimplexQjsExecResult *out) {
 static const char *host_prelude =
     "(function(h){"
     "globalThis.bash=function(){return h('bash',Array.prototype.slice.call(arguments));};"
+    "globalThis.readFile=function(){return h('readFile',Array.prototype.slice.call(arguments));};"
+    "globalThis.writeFile=function(){return h('writeFile',Array.prototype.slice.call(arguments));};"
     "globalThis.recall=function(){return h('recall',Array.prototype.slice.call(arguments));};"
     "globalThis.mcp={"
     "servers:function(){return h('mcp.servers',[]);},"
