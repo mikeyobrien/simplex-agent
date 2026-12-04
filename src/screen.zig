@@ -169,9 +169,10 @@ pub fn writeStdout(io: std.Io, bytes: []const u8) !void {
 }
 
 fn promptCursorPosition(app: *App, window: Window) CursorPosition {
+    const pos = app.promptCursorPos(window);
     return .{
-        .row = window.rows,
-        .col = app.promptCursorCol(window.cols),
+        .row = pos.row,
+        .col = pos.col,
     };
 }
 

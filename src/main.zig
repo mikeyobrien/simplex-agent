@@ -633,17 +633,27 @@ const Runtime = struct {
                 }
             },
             .scroll => |direction| {
-                const moved = switch (direction) {
-                    .up_line => self.app.scrollBy(self.window, -1),
-                    .down_line => self.app.scrollBy(self.window, 1),
-                    .up_wheel => self.app.smoothScrollBy(self.window, -wheel_scroll_lines),
-                    .down_wheel => self.app.smoothScrollBy(self.window, wheel_scroll_lines),
-                    .up_page => self.app.scrollPage(self.window, false),
-                    .down_page => self.app.scrollPage(self.window, true),
-                    .top => self.app.scrollToTop(self.window),
-                    .bottom => self.app.scrollToBottom(self.window),
-                };
-                if (moved) outcome.dirty = true;
+                if ((direction == .up_line or direction == .down_line) and
+                    !self.app.hasSelection() and
+                    self.app.isChatMultiline(self.window))
+                {
+                    const delta: isize = if (direction == .up_line) -1 else 1;
+                    if (self.app.moveCursorVertical(self.window, delta)) {
+                        outcome.dirty = true;
+                    }
+                } else {
+                    const moved = switch (direction) {
+                        .up_line => self.app.scrollBy(self.window, -1),
+                        .down_line => self.app.scrollBy(self.window, 1),
+                        .up_wheel => self.app.smoothScrollBy(self.window, -wheel_scroll_lines),
+                        .down_wheel => self.app.smoothScrollBy(self.window, wheel_scroll_lines),
+                        .up_page => self.app.scrollPage(self.window, false),
+                        .down_page => self.app.scrollPage(self.window, true),
+                        .top => self.app.scrollToTop(self.window),
+                        .bottom => self.app.scrollToBottom(self.window),
+                    };
+                    if (moved) outcome.dirty = true;
+                }
             },
             .wake => {
                 if (try self.worker.pollCompletion(self.session, self.app)) {
@@ -693,7 +703,9 @@ const Runtime = struct {
                 outcome.dirty = true;
             },
             .submit => {
-                if (self.worker.isBusy()) {
+                if (!self.app.hasSelection() and self.app.replaceTrailingBackslashWithNewline()) {
+                    outcome.dirty = true;
+                } else if (self.worker.isBusy()) {
                     const pending = std.mem.trim(u8, self.app.pendingText(), " \t\r\n");
                     if (pending.len > 0 and pending[0] != '/') {
                         const expanded = try self.app.expandPendingText(self.allocator);
@@ -745,6 +757,27 @@ const Runtime = struct {
             .backspace => {
                 self.app.backspace();
                 outcome.dirty = true;
+            },
+            .delete_forward => {
+                if (self.app.deleteForward()) outcome.dirty = true;
+            },
+            .delete_word => {
+                if (self.app.deleteWordBackward()) outcome.dirty = true;
+            },
+            .kill_line => {
+                if (self.app.killToLineStart()) outcome.dirty = true;
+            },
+            .cursor_left => {
+                if (self.app.moveCursorLeft()) outcome.dirty = true;
+            },
+            .cursor_right => {
+                if (self.app.moveCursorRight()) outcome.dirty = true;
+            },
+            .cursor_home => {
+                if (self.app.moveCursorLineStart()) outcome.dirty = true;
+            },
+            .cursor_end => {
+                if (self.app.moveCursorLineEnd()) outcome.dirty = true;
             },
             .char => |byte| {
                 self.app.addPendingByte(byte);

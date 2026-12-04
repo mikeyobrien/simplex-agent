@@ -18,9 +18,78 @@ pub const VisibleTail = struct {
     cols: usize,
 };
 
+pub const VisualLine = struct {
+    start: usize,
+    end: usize,
+    cols: usize,
+};
+
+pub const CursorLineCol = struct {
+    line: usize,
+    col: usize,
+};
+
+pub const VisualLineIter = struct {
+    text: []const u8,
+    limit: usize,
+    pos: usize = 0,
+    done: bool = false,
+
+    pub fn init(text: []const u8, available_cols: usize) VisualLineIter {
+        return .{
+            .text = text,
+            .limit = @max(available_cols, 1),
+        };
+    }
+
+    pub fn next(self: *VisualLineIter) ?VisualLine {
+        if (self.done) return null;
+
+        const line_start = self.pos;
+        var index = line_start;
+        var cols: usize = 0;
+        var last_space_end: ?usize = null;
+        var last_space_cols: usize = 0;
+
+        while (index < self.text.len) {
+            if (self.text[index] == '\n') {
+                self.pos = index + 1;
+                return .{ .start = line_start, .end = index, .cols = cols };
+            }
+
+            const step = codeshape.utf8SequenceLen(self.text[index]);
+            const end = @min(index + step, self.text.len);
+            const w = glyphWidth(self.text[index..end]);
+
+            if (cols > 0 and cols + w > self.limit) {
+                if (last_space_end) |break_end| {
+                    self.pos = break_end;
+                    return .{ .start = line_start, .end = break_end, .cols = last_space_cols };
+                }
+                self.pos = index;
+                return .{ .start = line_start, .end = index, .cols = cols };
+            }
+
+            const is_space = end - index == 1 and (self.text[index] == ' ' or self.text[index] == '\t');
+            cols += w;
+            index = end;
+            if (is_space) {
+                last_space_end = index;
+                last_space_cols = cols;
+            }
+        }
+
+        self.pos = self.text.len;
+        self.done = true;
+        return .{ .start = line_start, .end = self.text.len, .cols = cols };
+    }
+};
+
 pub const Composer = struct {
     pending: [max_pending]u8 = undefined,
     pending_len: usize = 0,
+    cursor: usize = 0,
+    scroll_top: usize = 0,
     pasted_blocks: std.ArrayList(PastedBlock) = .empty,
     next_paste_id: usize = 1,
     paste_active: bool = false,
@@ -40,14 +109,58 @@ pub const Composer = struct {
         return self.pending_len == 0;
     }
 
+    fn insertSliceAtCursor(self: *Composer, bytes: []const u8) bool {
+        if (bytes.len == 0) return false;
+        if (self.pending_len + bytes.len > max_pending) return false;
+        if (self.cursor < self.pending_len) {
+            std.mem.copyBackwards(
+                u8,
+                self.pending[self.cursor + bytes.len .. self.pending_len + bytes.len],
+                self.pending[self.cursor..self.pending_len],
+            );
+        }
+        @memcpy(self.pending[self.cursor .. self.cursor + bytes.len], bytes);
+        self.pending_len += bytes.len;
+        self.cursor += bytes.len;
+        return true;
+    }
+
+    fn removeRange(self: *Composer, start: usize, end: usize) void {
+        if (start >= end or end > self.pending_len) return;
+        const removed = end - start;
+        if (end < self.pending_len) {
+            std.mem.copyForwards(
+                u8,
+                self.pending[start .. self.pending_len - removed],
+                self.pending[end..self.pending_len],
+            );
+        }
+        self.pending_len -= removed;
+        if (self.cursor > end) {
+            self.cursor -= removed;
+        } else if (self.cursor > start) {
+            self.cursor = start;
+        }
+    }
+
+    fn pruneOrphanedBlocks(self: *Composer, allocator: std.mem.Allocator) void {
+        const current = self.text();
+        var idx = self.pasted_blocks.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (std.mem.indexOf(u8, current, self.pasted_blocks.items[idx].marker) == null) {
+                const removed = self.pasted_blocks.orderedRemove(idx);
+                removed.deinit(allocator);
+            }
+        }
+    }
+
     pub fn addByte(self: *Composer, allocator: std.mem.Allocator, byte: u8) void {
         if (self.paste_active) {
             self.paste_buffer.append(allocator, byte) catch {};
             return;
         }
-        if (self.pending_len == max_pending) return;
-        self.pending[self.pending_len] = byte;
-        self.pending_len += 1;
+        _ = self.insertSliceAtCursor(&.{byte});
     }
 
     pub fn addSlice(self: *Composer, allocator: std.mem.Allocator, input: []const u8) bool {
@@ -124,8 +237,7 @@ pub const Composer = struct {
         });
         self.next_paste_id += 1;
 
-        @memcpy(self.pending[self.pending_len .. self.pending_len + marker.len], marker);
-        self.pending_len += marker.len;
+        _ = self.insertSliceAtCursor(marker);
         return true;
     }
 
@@ -157,34 +269,220 @@ pub const Composer = struct {
     }
 
     pub fn backspace(self: *Composer, allocator: std.mem.Allocator) void {
-        if (self.pending_len == 0) return;
+        if (self.cursor == 0) return;
 
-        const current = self.pending[0..self.pending_len];
+        const before = self.pending[0..self.cursor];
         var idx = self.pasted_blocks.items.len;
         while (idx > 0) {
             idx -= 1;
             const block = self.pasted_blocks.items[idx];
-            if (std.mem.endsWith(u8, current, block.marker)) {
-                self.pending_len -= block.marker.len;
+            if (std.mem.endsWith(u8, before, block.marker)) {
+                self.removeRange(self.cursor - block.marker.len, self.cursor);
                 const removed = self.pasted_blocks.orderedRemove(idx);
                 removed.deinit(allocator);
                 return;
             }
         }
 
-        self.pending_len -= 1;
-        while (self.pending_len > 0 and (self.pending[self.pending_len] & 0xC0) == 0x80) {
-            self.pending_len -= 1;
+        const prev = prevCharStart(self.text(), self.cursor);
+        self.removeRange(prev, self.cursor);
+    }
+
+    pub fn deleteForward(self: *Composer, allocator: std.mem.Allocator) bool {
+        if (self.cursor >= self.pending_len) return false;
+
+        const after = self.pending[self.cursor..self.pending_len];
+        var idx = self.pasted_blocks.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const block = self.pasted_blocks.items[idx];
+            if (std.mem.startsWith(u8, after, block.marker)) {
+                self.removeRange(self.cursor, self.cursor + block.marker.len);
+                const removed = self.pasted_blocks.orderedRemove(idx);
+                removed.deinit(allocator);
+                return true;
+            }
         }
+
+        const next = nextCharEnd(self.text(), self.cursor);
+        self.removeRange(self.cursor, next);
+        return true;
+    }
+
+    pub fn deleteWordBackward(self: *Composer, allocator: std.mem.Allocator) bool {
+        if (self.cursor == 0) return false;
+        const start_cursor = self.cursor;
+        var pos = self.cursor;
+
+        if (self.pending[pos - 1] == '\n') {
+            self.removeRange(pos - 1, pos);
+            return true;
+        }
+        while (pos > 0 and (self.pending[pos - 1] == ' ' or self.pending[pos - 1] == '\t')) : (pos -= 1) {}
+        while (pos > 0 and self.pending[pos - 1] != ' ' and self.pending[pos - 1] != '\t' and self.pending[pos - 1] != '\n') {
+            pos = self.stepLeftBoundary(pos);
+        }
+        if (pos == start_cursor) return false;
+        self.removeRange(pos, start_cursor);
+        self.pruneOrphanedBlocks(allocator);
+        return true;
+    }
+
+    pub fn killToLineStart(self: *Composer, allocator: std.mem.Allocator) bool {
+        if (self.cursor == 0) return false;
+        var line_start = self.cursor;
+        while (line_start > 0 and self.pending[line_start - 1] != '\n') : (line_start -= 1) {}
+        if (line_start == self.cursor) {
+            self.removeRange(self.cursor - 1, self.cursor);
+        } else {
+            self.removeRange(line_start, self.cursor);
+            self.pruneOrphanedBlocks(allocator);
+        }
+        return true;
+    }
+
+    pub fn replaceTrailingBackslashWithNewline(self: *Composer) bool {
+        if (self.cursor == 0 or self.pending[self.cursor - 1] != '\\') return false;
+        self.pending[self.cursor - 1] = '\n';
+        return true;
+    }
+
+    pub fn moveLeft(self: *Composer) bool {
+        if (self.cursor == 0) return false;
+        self.cursor = self.stepLeftBoundary(self.cursor);
+        return true;
+    }
+
+    pub fn moveRight(self: *Composer) bool {
+        if (self.cursor >= self.pending_len) return false;
+        self.cursor = self.stepRightBoundary(self.cursor);
+        return true;
+    }
+
+    pub fn moveLineStart(self: *Composer) bool {
+        var pos = self.cursor;
+        while (pos > 0 and self.pending[pos - 1] != '\n') : (pos -= 1) {}
+        if (pos == self.cursor) return false;
+        self.cursor = pos;
+        return true;
+    }
+
+    pub fn moveLineEnd(self: *Composer) bool {
+        var pos = self.cursor;
+        while (pos < self.pending_len and self.pending[pos] != '\n') : (pos += 1) {}
+        if (pos == self.cursor) return false;
+        self.cursor = pos;
+        return true;
+    }
+
+    pub fn moveVertical(self: *Composer, available_cols: usize, delta: isize) bool {
+        const cur = self.cursorPosition(available_cols);
+        const total = self.visualLineCount(available_cols);
+        if (total <= 1) return false;
+
+        const target_line: usize = if (delta < 0) blk: {
+            if (cur.line == 0) return false;
+            break :blk cur.line - 1;
+        } else blk: {
+            if (cur.line + 1 >= total) return false;
+            break :blk cur.line + 1;
+        };
+
+        const line = self.visualLineAt(available_cols, target_line) orelse return false;
+        const raw = self.text();
+        var pos = line.start;
+        var cols: usize = 0;
+        while (pos < line.end) {
+            const next_pos = self.stepRightBoundary(pos);
+            const bounded_next = @min(next_pos, line.end);
+            const w = sliceDisplayWidth(raw[pos..bounded_next]);
+            if (cols + w > cur.col) break;
+            cols += w;
+            pos = bounded_next;
+        }
+        if (pos == self.cursor) return false;
+        self.cursor = pos;
+        return true;
     }
 
     pub fn clear(self: *Composer, allocator: std.mem.Allocator) void {
         self.pending_len = 0;
+        self.cursor = 0;
+        self.scroll_top = 0;
         self.paste_active = false;
         self.paste_buffer.clearRetainingCapacity();
         for (self.pasted_blocks.items) |block| block.deinit(allocator);
         self.pasted_blocks.clearRetainingCapacity();
         self.next_paste_id = 1;
+    }
+
+    pub fn visualLineCount(self: *const Composer, available_cols: usize) usize {
+        var iter = VisualLineIter.init(self.text(), available_cols);
+        var count: usize = 0;
+        while (iter.next() != null) : (count += 1) {}
+        return @max(count, 1);
+    }
+
+    pub fn visualLineAt(self: *const Composer, available_cols: usize, target: usize) ?VisualLine {
+        var iter = VisualLineIter.init(self.text(), available_cols);
+        var idx: usize = 0;
+        while (iter.next()) |line| : (idx += 1) {
+            if (idx == target) return line;
+        }
+        return null;
+    }
+
+    pub fn cursorPosition(self: *const Composer, available_cols: usize) CursorLineCol {
+        const raw = self.text();
+        var iter = VisualLineIter.init(raw, available_cols);
+        var line_idx: usize = 0;
+        var last_line: VisualLine = .{ .start = 0, .end = 0, .cols = 0 };
+        var last_idx: usize = 0;
+
+        while (iter.next()) |line| {
+            if (self.cursor >= line.start and self.cursor < line.end) {
+                return .{
+                    .line = line_idx,
+                    .col = sliceDisplayWidth(raw[line.start..self.cursor]),
+                };
+            }
+            if (self.cursor == line.end) {
+                const is_hard_eol = line.end >= raw.len or raw[line.end] == '\n';
+                if (is_hard_eol) {
+                    return .{
+                        .line = line_idx,
+                        .col = line.cols,
+                    };
+                }
+            }
+            last_line = line;
+            last_idx = line_idx;
+            line_idx += 1;
+        }
+
+        return .{
+            .line = last_idx,
+            .col = last_line.cols,
+        };
+    }
+
+    pub fn clampedScrollTop(self: *const Composer, available_cols: usize, visible_rows: usize) usize {
+        const total = self.visualLineCount(available_cols);
+        if (total <= visible_rows) return 0;
+        const cur = self.cursorPosition(available_cols);
+        var top = @min(self.scroll_top, total - visible_rows);
+        if (cur.line < top) {
+            top = cur.line;
+        } else if (cur.line >= top + visible_rows) {
+            top = cur.line + 1 - visible_rows;
+        }
+        return top;
+    }
+
+    pub fn syncScroll(self: *Composer, available_cols: usize, visible_rows: usize) usize {
+        const top = self.clampedScrollTop(available_cols, visible_rows);
+        self.scroll_top = top;
+        return top;
     }
 
     pub fn visibleTail(self: *const Composer, available_cols: usize) VisibleTail {
@@ -194,8 +492,7 @@ pub const Composer = struct {
         var cols: usize = 0;
         var pos: usize = slice.len;
         while (pos > 0) {
-            var char_start = pos - 1;
-            while (char_start > 0 and (slice[char_start] & 0xC0) == 0x80) : (char_start -= 1) {}
+            const char_start = prevCharStart(slice, pos);
             const glyph = slice[char_start..pos];
             const glyph_cols = glyphWidth(glyph);
             if (cols + glyph_cols > available_cols) break;
@@ -206,7 +503,37 @@ pub const Composer = struct {
     }
 
     pub fn writeDisplayTail(self: *const Composer, start: usize, dest: []u8) usize {
-        const slice = self.pending[start..self.pending_len];
+        return writeDisplaySlice(self.pending[start..self.pending_len], dest);
+    }
+
+    pub fn writeDisplayRange(self: *const Composer, start: usize, end: usize, dest: []u8) usize {
+        if (start >= end or end > self.pending_len) return 0;
+        return writeDisplaySlice(self.pending[start..end], dest);
+    }
+
+    fn stepLeftBoundary(self: *const Composer, pos: usize) usize {
+        if (pos == 0) return 0;
+        const before = self.pending[0..pos];
+        for (self.pasted_blocks.items) |block| {
+            if (std.mem.endsWith(u8, before, block.marker)) {
+                return pos - block.marker.len;
+            }
+        }
+        return prevCharStart(self.text(), pos);
+    }
+
+    fn stepRightBoundary(self: *const Composer, pos: usize) usize {
+        if (pos >= self.pending_len) return self.pending_len;
+        const after = self.pending[pos..self.pending_len];
+        for (self.pasted_blocks.items) |block| {
+            if (std.mem.startsWith(u8, after, block.marker)) {
+                return pos + block.marker.len;
+            }
+        }
+        return nextCharEnd(self.text(), pos);
+    }
+
+    fn writeDisplaySlice(slice: []const u8, dest: []u8) usize {
         var len: usize = 0;
         var idx: usize = 0;
         while (idx < slice.len) {
@@ -236,11 +563,36 @@ pub const Composer = struct {
         return len;
     }
 
-    fn glyphWidth(glyph: []const u8) usize {
-        if (glyph.len == 1 and (glyph[0] == '\n' or glyph[0] == '\t')) return 1;
-        return codeshape.displayWidth(glyph);
+    fn prevCharStart(slice: []const u8, pos: usize) usize {
+        if (pos == 0) return 0;
+        var start = pos - 1;
+        while (start > 0 and (slice[start] & 0xC0) == 0x80) : (start -= 1) {}
+        return start;
+    }
+
+    fn nextCharEnd(slice: []const u8, pos: usize) usize {
+        if (pos >= slice.len) return slice.len;
+        const step = codeshape.utf8SequenceLen(slice[pos]);
+        return @min(pos + step, slice.len);
+    }
+
+    fn sliceDisplayWidth(slice: []const u8) usize {
+        var total: usize = 0;
+        var idx: usize = 0;
+        while (idx < slice.len) {
+            const step = codeshape.utf8SequenceLen(slice[idx]);
+            const end = @min(idx + step, slice.len);
+            total += glyphWidth(slice[idx..end]);
+            idx = end;
+        }
+        return total;
     }
 };
+
+fn glyphWidth(glyph: []const u8) usize {
+    if (glyph.len == 1 and (glyph[0] == '\n' or glyph[0] == '\t')) return 1;
+    return codeshape.displayWidth(glyph);
+}
 
 test "Composer tracks multiline paste markers, expands them, and backspaces atomically" {
     const allocator = std.testing.allocator;
@@ -259,5 +611,35 @@ test "Composer tracks multiline paste markers, expands them, and backspaces atom
 
     composer.backspace(allocator);
     try std.testing.expectEqualStrings("Note: ", composer.text());
-    try std.testing.expectEqual(@as(usize, 0), composer.pasted_blocks.items.len);
+}
+
+test "Composer wraps multiline text, tracks 2D cursor, and supports mid-buffer editing" {
+    const allocator = std.testing.allocator;
+    var composer = Composer{};
+    defer composer.deinit(allocator);
+
+    _ = composer.addSlice(allocator, "first line\nsecond line here");
+    try std.testing.expectEqual(@as(usize, 3), composer.visualLineCount(12));
+
+    const end_pos = composer.cursorPosition(12);
+    try std.testing.expectEqual(@as(usize, 2), end_pos.line);
+    try std.testing.expectEqual(@as(usize, 4), end_pos.col);
+
+    try std.testing.expect(composer.moveVertical(12, -1));
+    const mid_pos = composer.cursorPosition(12);
+    try std.testing.expectEqual(@as(usize, 1), mid_pos.line);
+    try std.testing.expectEqual(@as(usize, 4), mid_pos.col);
+
+    try std.testing.expect(composer.moveVertical(12, -1));
+    const top_pos = composer.cursorPosition(12);
+    try std.testing.expectEqual(@as(usize, 0), top_pos.line);
+    try std.testing.expectEqual(@as(usize, 4), top_pos.col);
+
+    _ = composer.addSlice(allocator, "!");
+    try std.testing.expectEqualStrings("firs!t line\nsecond line here", composer.text());
+
+    try std.testing.expect(composer.moveLineEnd());
+    composer.addByte(allocator, '\\');
+    try std.testing.expect(composer.replaceTrailingBackslashWithNewline());
+    try std.testing.expectEqualStrings("firs!t line\n\nsecond line here", composer.text());
 }

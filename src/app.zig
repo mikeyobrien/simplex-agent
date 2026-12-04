@@ -15,7 +15,9 @@ pub const max_pending = composer_mod.max_pending;
 pub const max_viewport_rows = 1024;
 pub const separator_char = "─";
 pub const prompt_prefix = "> ";
+pub const prompt_cont_prefix = "  ";
 pub const note_prompt_prefix = "note> ";
+const max_prompt_rows: usize = 8;
 pub const user_gutter = " ";
 pub const spinner_frames = [_][]const u8{
     "⠋",
@@ -87,12 +89,18 @@ const Activity = union(enum) {
     },
 };
 
+pub const CursorPos = struct {
+    row: usize,
+    col: usize,
+};
+
 const Layout = struct {
     header_rows: usize,
     history_rows: usize,
     first_message_row: usize,
     separator_row: ?usize,
-    prompt_row: usize,
+    prompt_start_row: usize,
+    prompt_rows: usize,
 };
 
 const FixedLine = struct {
@@ -685,7 +693,7 @@ pub const App = struct {
         self.prepareLayout(window.cols) catch {};
 
         const layout = self.layoutFor(window);
-        if (row == layout.prompt_row) return self.pendingLine(window.cols);
+        if (row >= layout.prompt_start_row) return self.promptRowLine(window, layout, row - layout.prompt_start_row);
         if (layout.separator_row) |separator_row| {
             if (row == separator_row) return self.separatorLineFor(window);
         }
@@ -838,14 +846,84 @@ pub const App = struct {
         return line.written();
     }
 
+    fn chatPromptAvailableCols(width: usize) usize {
+        const capped = @min(@max(width, 1), max_line);
+        return if (capped > prompt_prefix.len) capped - prompt_prefix.len else 1;
+    }
+
+    pub fn isChatMultiline(self: *const App, window: Window) bool {
+        if (self.hasSelection() or self.composer.isEmpty()) return false;
+        return self.composer.visualLineCount(chatPromptAvailableCols(window.cols)) > 1;
+    }
+
+    fn promptRowCount(self: *const App, window: Window) usize {
+        if (window.rows <= 2 or self.hasSelection() or self.composer.isEmpty()) return 1;
+        const avail = chatPromptAvailableCols(window.cols);
+        const total = self.composer.visualLineCount(avail);
+        const cap = @min(max_prompt_rows, @min(@max(window.rows / 3, 1), window.rows - 2));
+        return @min(@max(total, 1), cap);
+    }
+
+    pub fn promptCursorPos(self: *App, window: Window) CursorPos {
+        if (window.rows == 0) return .{ .row = 1, .col = 1 };
+        if (self.hasSelection() or self.composer.isEmpty()) {
+            return .{
+                .row = window.rows,
+                .col = self.promptCursorCol(window.cols),
+            };
+        }
+
+        const layout = self.layoutFor(window);
+        const capped_width = @min(@max(window.cols, 1), max_line);
+        if (capped_width <= prompt_prefix.len) {
+            return .{ .row = window.rows, .col = capped_width };
+        }
+        const avail = capped_width - prompt_prefix.len;
+        const scroll_top = self.composer.syncScroll(avail, layout.prompt_rows);
+        const cur = self.composer.cursorPosition(avail);
+        const rel_row = cur.line -| scroll_top;
+        return .{
+            .row = @min(layout.prompt_start_row + rel_row + 1, window.rows),
+            .col = @min(prompt_prefix.len + cur.col + 1, capped_width),
+        };
+    }
+
     pub fn promptCursorCol(self: *const App, width: usize) usize {
         const prefix = if (self.hasSelection()) note_prompt_prefix else prompt_prefix;
         const capped_width = @min(@max(width, 1), max_line);
         if (capped_width <= prefix.len) return capped_width;
 
         const available_cols = capped_width - prefix.len;
-        const tail = self.composer.visibleTail(available_cols);
-        return @min(prefix.len + tail.cols + 1, capped_width);
+        if (self.hasSelection() or self.composer.isEmpty()) {
+            const tail = self.composer.visibleTail(available_cols);
+            return @min(prefix.len + tail.cols + 1, capped_width);
+        }
+        const cur = self.composer.cursorPosition(available_cols);
+        return @min(prefix.len + cur.col + 1, capped_width);
+    }
+
+    fn promptRowLine(self: *App, window: Window, layout: Layout, offset: usize) []const u8 {
+        if (self.hasSelection() or self.composer.isEmpty()) {
+            return self.pendingLine(window.cols);
+        }
+        const capped_width = @min(window.cols, max_line);
+        if (capped_width <= prompt_prefix.len) {
+            const prefix = if (offset == 0) prompt_prefix else prompt_cont_prefix;
+            return prefix[0..capped_width];
+        }
+
+        const avail = capped_width - prompt_prefix.len;
+        const scroll_top = self.composer.syncScroll(avail, layout.prompt_rows);
+        const vis_idx = scroll_top + offset;
+        const prefix = if (vis_idx == 0) prompt_prefix else prompt_cont_prefix;
+
+        var line = FixedLine{ .buf = &self.scratch };
+        line.append(prefix);
+        if (self.composer.visualLineAt(avail, vis_idx)) |vis| {
+            line.len += self.composer.writeDisplayRange(vis.start, vis.end, line.buf[line.len..]);
+        }
+        self.scratch_len = line.len;
+        return line.written();
     }
 
     pub fn pendingLine(self: *App, width: usize) []const u8 {
@@ -886,7 +964,46 @@ pub const App = struct {
     }
 
     pub fn addPendingByte(self: *App, byte: u8) void {
+        if (self.hasSelection() and byte == '\n') return;
         self.composer.addByte(self.allocator, byte);
+    }
+
+    pub fn moveCursorLeft(self: *App) bool {
+        return self.composer.moveLeft();
+    }
+
+    pub fn moveCursorRight(self: *App) bool {
+        return self.composer.moveRight();
+    }
+
+    pub fn moveCursorLineStart(self: *App) bool {
+        return self.composer.moveLineStart();
+    }
+
+    pub fn moveCursorLineEnd(self: *App) bool {
+        return self.composer.moveLineEnd();
+    }
+
+    pub fn moveCursorVertical(self: *App, window: Window, delta: isize) bool {
+        if (self.hasSelection()) return false;
+        return self.composer.moveVertical(chatPromptAvailableCols(window.cols), delta);
+    }
+
+    pub fn deleteForward(self: *App) bool {
+        return self.composer.deleteForward(self.allocator);
+    }
+
+    pub fn deleteWordBackward(self: *App) bool {
+        return self.composer.deleteWordBackward(self.allocator);
+    }
+
+    pub fn killToLineStart(self: *App) bool {
+        return self.composer.killToLineStart(self.allocator);
+    }
+
+    pub fn replaceTrailingBackslashWithNewline(self: *App) bool {
+        if (self.hasSelection()) return false;
+        return self.composer.replaceTrailingBackslashWithNewline();
     }
 
     pub fn beginPaste(self: *App) void {
@@ -1121,19 +1238,21 @@ pub const App = struct {
     }
 
     fn layoutFor(self: *const App, window: Window) Layout {
-        const prompt_row = window.rows - 1;
-        if (window.rows == 1) {
+        const prompt_rows = self.promptRowCount(window);
+        const prompt_start_row = window.rows - prompt_rows;
+        if (prompt_start_row == 0) {
             return .{
                 .header_rows = 0,
                 .history_rows = 0,
                 .first_message_row = 0,
                 .separator_row = null,
-                .prompt_row = prompt_row,
+                .prompt_start_row = 0,
+                .prompt_rows = prompt_rows,
             };
         }
 
-        const separator_row = window.rows - 2;
-        const content_rows = window.rows - 2;
+        const separator_row = prompt_start_row - 1;
+        const content_rows = separator_row;
         const total_visual_rows = self.rendered_rows.items.len;
         const header_fits = content_rows >= header.len and total_visual_rows <= content_rows - header.len;
         const header_rows: usize = if (header_fits) header.len else 0;
@@ -1145,7 +1264,8 @@ pub const App = struct {
             .history_rows = history_rows,
             .first_message_row = header_rows + history_rows - visible_rows,
             .separator_row = separator_row,
-            .prompt_row = prompt_row,
+            .prompt_start_row = prompt_start_row,
+            .prompt_rows = prompt_rows,
         };
     }
 
@@ -1268,7 +1388,7 @@ test "hides the header when formatted rows overflow the viewport" {
     try std.testing.expectEqualStrings("", app.rowText(window, 0));
 }
 
-test "handles small terminals and long pending input safely" {
+test "handles small terminals and wraps long pending chat input safely" {
     var app = App.init(std.testing.allocator);
     defer app.deinit();
 
@@ -1276,19 +1396,23 @@ test "handles small terminals and long pending input safely" {
 
     try std.testing.expectEqualStrings("> efghij", app.pendingLine(8));
     try std.testing.expectEqualStrings(">", app.pendingLine(1));
-    try std.testing.expectEqualStrings("> efghij", app.rowText(.{ .rows = 1, .cols = 8 }, 0));
+    try std.testing.expectEqualStrings("  ghij", app.rowText(.{ .rows = 1, .cols = 8 }, 0));
     try std.testing.expectEqualStrings("────────", app.rowText(.{ .rows = 2, .cols = 8 }, 0));
-    try std.testing.expectEqualStrings("> efghij", app.rowText(.{ .rows = 2, .cols = 8 }, 1));
+    try std.testing.expectEqualStrings("  ghij", app.rowText(.{ .rows = 2, .cols = 8 }, 1));
+    try std.testing.expectEqualStrings("> abcdef", app.rowText(.{ .rows = 6, .cols = 8 }, 4));
+    try std.testing.expectEqualStrings("  ghij", app.rowText(.{ .rows = 6, .cols = 8 }, 5));
 }
 
-test "renders multiline UTF-8 pasted input safely on one prompt row and backspaces whole codepoints" {
+test "renders multiline UTF-8 chat input across prompt rows and backspaces whole codepoints" {
     var app = App.init(std.testing.allocator);
     defer app.deinit();
 
     try std.testing.expect(app.addPendingSlice("line 1\r\n“café”"));
     try std.testing.expectEqualStrings("line 1\n“café”", app.pendingText());
-    try std.testing.expectEqualStrings("> line 1↵“café”", app.pendingLine(40));
-    try std.testing.expectEqual(@as(usize, 16), app.promptCursorCol(40));
+    const window = Window{ .rows = 8, .cols = 40 };
+    try std.testing.expectEqualStrings("> line 1", app.rowText(window, 6));
+    try std.testing.expectEqualStrings("  “café”", app.rowText(window, 7));
+    try std.testing.expectEqual(@as(usize, 9), app.promptCursorCol(40));
 
     app.backspace();
     try std.testing.expectEqualStrings("line 1\n“café", app.pendingText());
@@ -1756,4 +1880,44 @@ test "viewport invariant holds so no rendered row ever exceeds window width acro
             }
         }
     }
+}
+
+test "multiline chat prompt grows with newlines and wraps while annotation note prompt stays single-line" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.setColor(false);
+
+    const window = Window{ .rows = 15, .cols = 20 };
+    _ = app.addPendingSlice("line one\nline two\nline three");
+
+    try std.testing.expectEqualStrings("────────────────────", app.rowText(window, 11));
+    try std.testing.expectEqualStrings("> line one", app.rowText(window, 12));
+    try std.testing.expectEqualStrings("  line two", app.rowText(window, 13));
+    try std.testing.expectEqualStrings("  line three", app.rowText(window, 14));
+
+    const end_cursor = app.promptCursorPos(window);
+    try std.testing.expectEqual(@as(usize, 15), end_cursor.row);
+    try std.testing.expectEqual(@as(usize, 13), end_cursor.col);
+
+    try std.testing.expect(app.moveCursorVertical(window, -1));
+    const mid_cursor = app.promptCursorPos(window);
+    try std.testing.expectEqual(@as(usize, 14), mid_cursor.row);
+    try std.testing.expectEqual(@as(usize, 11), mid_cursor.col);
+
+    app.clearPending();
+    try app.appendEntry(.assistant_prose, "Pick a span to annotate.");
+    try app.prepareLayout(window.cols);
+    app.selection = .{
+        .entry_index = 0,
+        .anchor_row = 0,
+        .anchor_col = 0,
+        .focus_row = 0,
+        .focus_col = 4,
+    };
+    app.addPendingByte('a');
+    app.addPendingByte('\n');
+    app.addPendingByte('b');
+    try std.testing.expectEqualStrings("ab", app.pendingText());
+    try std.testing.expectEqualStrings("note> ab", app.rowText(window, window.rows - 1));
+    try std.testing.expectEqual(@as(usize, window.rows), app.promptCursorPos(window).row);
 }

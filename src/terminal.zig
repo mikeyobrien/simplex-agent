@@ -6,8 +6,12 @@ const WakePipe = wake_pipe_mod.WakePipe;
 const Window = app_mod.Window;
 
 const key = struct {
+    const ctrl_a: u8 = 1;
     const ctrl_c: u8 = 3;
+    const ctrl_e: u8 = 5;
     const ctrl_o: u8 = 15;
+    const ctrl_u: u8 = 21;
+    const ctrl_w: u8 = 23;
     const backspace_bs: u8 = 8;
     const escape: u8 = 27;
     const first_printable: u8 = 32;
@@ -53,6 +57,13 @@ pub const Event = union(enum) {
     scroll: ScrollDirection,
     char: u8,
     backspace,
+    delete_forward,
+    delete_word,
+    kill_line,
+    cursor_left,
+    cursor_right,
+    cursor_home,
+    cursor_end,
     submit,
     toggle_tools,
     paste_start,
@@ -249,10 +260,15 @@ pub const Terminal = struct {
         }
 
         return switch (byte) {
+            key.ctrl_a => .cursor_home,
             key.ctrl_c => .quit,
+            key.ctrl_e => .cursor_end,
             key.ctrl_o => .toggle_tools,
+            key.ctrl_u => .kill_line,
+            key.ctrl_w => .delete_word,
             key.escape => decodeEscapeEvent(&self.input, self.stdin_fd, &self.in_paste),
-            '\r', '\n' => .submit,
+            '\r' => .submit,
+            '\n' => if (self.saved_termios != null) .{ .char = '\n' } else .submit,
             '\t' => .{ .char = ' ' },
             key.backspace_del, key.backspace_bs => .backspace,
             key.first_printable...key.last_printable, 0x80...0xFF => .{ .char = byte },
@@ -326,6 +342,8 @@ fn decodePasteEscape(input: *InputBuffer, stdin_fd: std.posix.fd_t) bool {
 fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t, in_paste: *bool) Event {
     const lead = input.nextByteWithTimeout(stdin_fd, escape_followup_timeout_ms) orelse return .escape;
 
+    if (lead == '\r' or lead == '\n') return .{ .char = '\n' };
+
     if (lead == '[') {
         var params: [max_csi_bytes]u8 = undefined;
         var param_len: usize = 0;
@@ -362,6 +380,8 @@ fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t, in_paste: *b
         return switch (byte) {
             'A' => .{ .scroll = .up_line },
             'B' => .{ .scroll = .down_line },
+            'C' => .cursor_right,
+            'D' => .cursor_left,
             'H' => .{ .scroll = .top },
             'F' => .{ .scroll = .bottom },
             else => .ignored,
@@ -376,6 +396,8 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         return switch (final_byte) {
             'A' => .{ .scroll = .up_line },
             'B' => .{ .scroll = .down_line },
+            'C' => .cursor_right,
+            'D' => .cursor_left,
             'H' => .{ .scroll = .top },
             'F' => .{ .scroll = .bottom },
             else => null,
@@ -384,9 +406,11 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
 
     if (final_byte == '~') {
         if (std.mem.eql(u8, params, "1") or std.mem.eql(u8, params, "7")) return .{ .scroll = .top };
+        if (std.mem.eql(u8, params, "3")) return .delete_forward;
         if (std.mem.eql(u8, params, "4") or std.mem.eql(u8, params, "8")) return .{ .scroll = .bottom };
         if (std.mem.eql(u8, params, "5")) return .{ .scroll = .up_page };
         if (std.mem.eql(u8, params, "6")) return .{ .scroll = .down_page };
+        if (std.mem.eql(u8, params, "27;2;13") or std.mem.eql(u8, params, "27;3;13")) return .{ .char = '\n' };
         if (std.mem.eql(u8, params, "27;5;99") or std.mem.eql(u8, params, "27;5;67")) return .quit;
         if (std.mem.eql(u8, params, "27;5;111") or std.mem.eql(u8, params, "27;5;79")) return .toggle_tools;
         return null;
@@ -421,8 +445,13 @@ fn parseCsiUEvent(params: []const u8) ?Event {
     const has_ctrl = (mods & 4) != 0;
     const has_super = (mods & 8) != 0;
 
+    if (has_ctrl and (codepoint == 'a' or codepoint == 'A')) return .cursor_home;
     if (has_ctrl and (codepoint == 'c' or codepoint == 'C')) return .quit;
+    if (has_ctrl and (codepoint == 'e' or codepoint == 'E')) return .cursor_end;
+    if (has_ctrl and (codepoint == 'j' or codepoint == 'J')) return .{ .char = '\n' };
     if (has_ctrl and (codepoint == 'o' or codepoint == 'O')) return .toggle_tools;
+    if (has_ctrl and (codepoint == 'u' or codepoint == 'U')) return .kill_line;
+    if (has_ctrl and (codepoint == 'w' or codepoint == 'W')) return .delete_word;
     if (has_super and (codepoint == 'v' or codepoint == 'V')) return .paste_clipboard;
     if (codepoint == 13 and (mods == 1 or mods == 2)) return .{ .char = '\n' };
     if (mods == 0) {
@@ -663,4 +692,12 @@ test "decodes bracketed paste with multiline CRLF, UTF-8, and embedded Ctrl-C wi
     try std.testing.expectEqualStrings("hello\n“café”\nend", collected.items);
     try std.testing.expectEqual(Event.paste_clipboard, parseCsiEvent("118;9", 'u').?);
     try std.testing.expectEqual(Event{ .char = '\n' }, parseCsiEvent("13;2", 'u').?);
+    try std.testing.expectEqual(Event{ .char = '\n' }, parseCsiEvent("13;3", 'u').?);
+    try std.testing.expectEqual(Event{ .char = '\n' }, parseCsiEvent("27;2;13", '~').?);
+    try std.testing.expectEqual(Event{ .char = '\n' }, parseCsiEvent("106;5", 'u').?);
+    try std.testing.expectEqual(Event.cursor_left, parseCsiEvent("", 'D').?);
+    try std.testing.expectEqual(Event.cursor_right, parseCsiEvent("", 'C').?);
+    try std.testing.expectEqual(Event.delete_forward, parseCsiEvent("3", '~').?);
+    try std.testing.expectEqual(Event.cursor_home, parseCsiEvent("97;5", 'u').?);
+    try std.testing.expectEqual(Event.cursor_end, parseCsiEvent("101;5", 'u').?);
 }
