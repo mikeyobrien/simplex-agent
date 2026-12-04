@@ -93,7 +93,7 @@ pub const ToolCard = struct {
         defer allocator.free(reason);
 
         var elapsed_buf: [24]u8 = undefined;
-        const elapsed = formatElapsed(&elapsed_buf, self.elapsed_ms);
+        const elapsed = formatElapsed(&elapsed_buf, self.elapsed_ms, self.state != .running);
         const glyph = toolGlyph(self.tool_name);
 
         return switch (self.state) {
@@ -115,8 +115,12 @@ pub fn toolGlyph(name: []const u8) []const u8 {
     return "·";
 }
 
-pub fn formatElapsed(buf: []u8, milliseconds: u64) []const u8 {
-    if (milliseconds < 1000) return "<1s";
+pub fn formatElapsed(buf: []u8, milliseconds: u64, subsecond_ms: bool) []const u8 {
+    if (milliseconds < 1000) {
+        if (!subsecond_ms) return "<1s";
+        if (milliseconds == 0) return "<1ms";
+        return std.fmt.bufPrint(buf, "{d}ms", .{milliseconds}) catch "<1s";
+    }
     const seconds = milliseconds / 1000;
     if (seconds < 60) {
         return std.fmt.bufPrint(buf, "{d}s", .{seconds}) catch "<1s";
@@ -149,7 +153,7 @@ pub fn renderCard(
     defer allocator.free(reason);
 
     var elapsed_buf: [24]u8 = undefined;
-    const elapsed = formatElapsed(&elapsed_buf, card.effectiveElapsedMs(now_ms));
+    const elapsed = formatElapsed(&elapsed_buf, card.effectiveElapsedMs(now_ms), card.state != .running);
 
     var rows: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -663,4 +667,13 @@ test "renders multiline CodeShape tool reasoning with clause indentation, semant
     defer codeshape.freeRows(allocator, expanded_capped);
     try std.testing.expectEqual(@as(usize, 5), expanded_capped.len);
     try std.testing.expectEqualStrings("      because duplicate appends break replay.  2s", expanded_capped[2]);
+}
+
+test "formats sub-second completed tool durations in milliseconds while keeping running state under 1s quiet" {
+    var buf: [24]u8 = undefined;
+    try std.testing.expectEqualStrings("<1ms", formatElapsed(&buf, 0, true));
+    try std.testing.expectEqualStrings("42ms", formatElapsed(&buf, 42, true));
+    try std.testing.expectEqualStrings("999ms", formatElapsed(&buf, 999, true));
+    try std.testing.expectEqualStrings("1s", formatElapsed(&buf, 1000, true));
+    try std.testing.expectEqualStrings("<1s", formatElapsed(&buf, 250, false));
 }
