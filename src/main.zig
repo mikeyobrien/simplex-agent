@@ -3,6 +3,8 @@ const annotations_mod = @import("annotations.zig");
 const app_mod = @import("app.zig");
 const block_stream_mod = @import("block_stream.zig");
 const chat_mod = @import("chat.zig");
+const chatgpt_oauth_mod = @import("chatgpt_oauth.zig");
+const chatgpt_provider_mod = @import("chatgpt_provider.zig");
 const codeshape_mod = @import("codeshape.zig");
 const codeshape_highlight_mod = @import("codeshape_highlight.zig");
 const openai_compat_mod = @import("openai_compat.zig");
@@ -13,6 +15,7 @@ const terminal_mod = @import("terminal.zig");
 const wake_pipe_mod = @import("wake_pipe.zig");
 
 const App = app_mod.App;
+const ChatGptProvider = chatgpt_provider_mod.ChatGptProvider;
 const OpenAiCompatProvider = openai_compat_mod.OpenAiCompatProvider;
 const Screen = screen_mod.Screen;
 const Session = chat_mod.Session;
@@ -31,6 +34,211 @@ fn loadProviderConfig(environ_map: *const std.process.Environ.Map) openai_compat
         .model = environ_map.get("SIMPLEX_MODEL") orelse environ_map.get("SIMPLE_AGENT_MODEL") orelse default_model,
         .api_key = environ_map.get("SIMPLEX_API_KEY") orelse environ_map.get("SIMPLE_AGENT_API_KEY"),
     };
+}
+
+fn loadOAuthConfig(environ_map: *const std.process.Environ.Map) chatgpt_oauth_mod.OAuthConfig {
+    const port: u16 = if (environ_map.get("SIMPLEX_OAUTH_CALLBACK_PORT")) |raw|
+        std.fmt.parseInt(u16, raw, 10) catch chatgpt_oauth_mod.default_callback_port
+    else
+        chatgpt_oauth_mod.default_callback_port;
+
+    return .{
+        .authorize_url = environ_map.get("SIMPLEX_OAUTH_AUTHORIZE_URL") orelse chatgpt_oauth_mod.default_authorize_url,
+        .token_url = environ_map.get("SIMPLEX_OAUTH_TOKEN_URL") orelse chatgpt_oauth_mod.default_token_url,
+        .redirect_uri = environ_map.get("SIMPLEX_OAUTH_REDIRECT_URI") orelse chatgpt_oauth_mod.default_redirect_uri,
+        .callback_port = port,
+    };
+}
+
+const CliCommand = enum {
+    chat,
+    login,
+    login_no_browser,
+    logout,
+    status,
+    help,
+};
+
+fn parseCliCommand(args: []const [:0]const u8) CliCommand {
+    if (args.len <= 1) return .chat;
+    const first = args[1];
+
+    if (std.mem.eql(u8, first, "login")) {
+        return if (hasFlag(args[2..], "--no-browser")) .login_no_browser else .login;
+    }
+    if (std.mem.eql(u8, first, "logout")) return .logout;
+    if (std.mem.eql(u8, first, "status")) return .status;
+    if (std.mem.eql(u8, first, "help") or std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "-h")) {
+        return .help;
+    }
+    if (std.mem.eql(u8, first, "auth") and args.len >= 3) {
+        const sub = args[2];
+        if (std.mem.eql(u8, sub, "login")) {
+            return if (hasFlag(args[3..], "--no-browser")) .login_no_browser else .login;
+        }
+        if (std.mem.eql(u8, sub, "logout")) return .logout;
+        if (std.mem.eql(u8, sub, "status")) return .status;
+    }
+    return .help;
+}
+
+fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, flag)) return true;
+    }
+    return false;
+}
+
+const ActiveProvider = union(enum) {
+    openai: OpenAiCompatProvider,
+    chatgpt: ChatGptProvider,
+
+    fn chatProvider(self: *ActiveProvider) provider_mod.ChatProvider {
+        return switch (self.*) {
+            .openai => |*p| p.chatProvider(),
+            .chatgpt => |*p| p.chatProvider(),
+        };
+    }
+
+    fn deinit(self: *ActiveProvider) void {
+        switch (self.*) {
+            .openai => {},
+            .chatgpt => |*p| p.deinit(),
+        }
+    }
+};
+
+fn selectProvider(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    auth_path: ?[]const u8,
+) !ActiveProvider {
+    const requested = environ_map.get("SIMPLEX_PROVIDER");
+    const has_explicit_base_url = environ_map.get("SIMPLEX_BASE_URL") != null or environ_map.get("SIMPLE_AGENT_BASE_URL") != null;
+
+    const want_chatgpt = if (requested) |name|
+        std.ascii.eqlIgnoreCase(name, "chatgpt")
+    else
+        !has_explicit_base_url;
+
+    if (want_chatgpt) {
+        if (auth_path) |path| {
+            if (try chatgpt_oauth_mod.loadCredentials(allocator, io, path)) |creds| {
+                const model = environ_map.get("SIMPLEX_MODEL") orelse environ_map.get("SIMPLE_AGENT_MODEL") orelse chatgpt_provider_mod.default_model;
+                const endpoint = environ_map.get("SIMPLEX_CHATGPT_ENDPOINT") orelse chatgpt_provider_mod.default_endpoint;
+                return .{ .chatgpt = ChatGptProvider.init(allocator, .{
+                    .endpoint = endpoint,
+                    .model = model,
+                    .oauth_config = loadOAuthConfig(environ_map),
+                    .auth_path = path,
+                }, creds) };
+            }
+        }
+        if (requested != null) {
+            try printStderr(io, "Not logged in to ChatGPT. Run `simplex-agent login` first.\n");
+            return error.NotLoggedIn;
+        }
+    }
+
+    return .{ .openai = OpenAiCompatProvider.init(loadProviderConfig(environ_map)) };
+}
+
+fn printStdout(io: std.Io, text: []const u8) !void {
+    const stdout = std.Io.File.stdout();
+    var buf: [1024]u8 = undefined;
+    var writer = stdout.writer(io, &buf);
+    try writer.interface.writeAll(text);
+    try writer.interface.flush();
+}
+
+fn printStderr(io: std.Io, text: []const u8) !void {
+    const stderr = std.Io.File.stderr();
+    var buf: [1024]u8 = undefined;
+    var writer = stderr.writer(io, &buf);
+    try writer.interface.writeAll(text);
+    try writer.interface.flush();
+}
+
+fn runAuthCommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    command: CliCommand,
+) !void {
+    if (command == .help) {
+        try printStdout(io,
+            \\simplex-agent - terminal AI chat
+            \\
+            \\Usage:
+            \\  simplex-agent                    Start interactive chat
+            \\  simplex-agent login              Sign in with ChatGPT OAuth
+            \\  simplex-agent login --no-browser Print OAuth URL without opening browser
+            \\  simplex-agent status             Show ChatGPT OAuth status
+            \\  simplex-agent logout             Remove stored ChatGPT credentials
+            \\
+        );
+        return;
+    }
+
+    const auth_path = try chatgpt_oauth_mod.resolveAuthPath(allocator, environ_map);
+    defer allocator.free(auth_path);
+
+    switch (command) {
+        .login, .login_no_browser => {
+            const oauth_config = loadOAuthConfig(environ_map);
+            const creds = try chatgpt_oauth_mod.loginInteractive(
+                allocator,
+                io,
+                oauth_config,
+                auth_path,
+                command == .login,
+            );
+            defer creds.deinit(allocator);
+
+            const summary = if (creds.email) |email|
+                try std.fmt.allocPrint(allocator, "Signed in to ChatGPT as {s}. Credentials saved to {s}\n", .{ email, auth_path })
+            else if (creds.account_id) |account_id|
+                try std.fmt.allocPrint(allocator, "Signed in to ChatGPT (account {s}). Credentials saved to {s}\n", .{ account_id, auth_path })
+            else
+                try std.fmt.allocPrint(allocator, "Signed in to ChatGPT. Credentials saved to {s}\n", .{auth_path});
+            defer allocator.free(summary);
+            try printStdout(io, summary);
+        },
+        .logout => {
+            const removed = try chatgpt_oauth_mod.deleteCredentials(io, auth_path);
+            if (removed) {
+                const msg = try std.fmt.allocPrint(allocator, "Removed ChatGPT credentials at {s}\n", .{auth_path});
+                defer allocator.free(msg);
+                try printStdout(io, msg);
+            } else {
+                try printStdout(io, "Not signed in.\n");
+            }
+        },
+        .status => {
+            const maybe_creds = try chatgpt_oauth_mod.loadCredentials(allocator, io, auth_path);
+            if (maybe_creds) |creds| {
+                defer creds.deinit(allocator);
+                const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
+                const token_state = if (creds.isExpired(now_ms, chatgpt_oauth_mod.refresh_leeway_ms)) "expired (will auto-refresh)" else "active";
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ChatGPT OAuth: signed in ({s})\nAccount: {s}\nEmail: {s}\nFile: {s}\n",
+                    .{
+                        token_state,
+                        creds.account_id orelse "unknown",
+                        creds.email orelse "unknown",
+                        auth_path,
+                    },
+                );
+                defer allocator.free(msg);
+                try printStdout(io, msg);
+            } else {
+                try printStdout(io, "ChatGPT OAuth: not signed in. Run `simplex-agent login`.\n");
+            }
+        },
+        .chat, .help => unreachable,
+    }
 }
 
 fn loadLayoutMode(environ_map: *const std.process.Environ.Map) app_mod.LayoutMode {
@@ -178,8 +386,19 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const allocator = init.gpa;
 
-    var concrete_provider = OpenAiCompatProvider.init(loadProviderConfig(init.environ_map));
-    const provider = concrete_provider.chatProvider();
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const command = parseCliCommand(args);
+    if (command != .chat) {
+        try runAuthCommand(allocator, io, init.environ_map, command);
+        return;
+    }
+
+    const auth_path = chatgpt_oauth_mod.resolveAuthPath(allocator, init.environ_map) catch null;
+    defer if (auth_path) |path| allocator.free(path);
+
+    var active_provider = try selectProvider(allocator, io, init.environ_map, auth_path);
+    defer active_provider.deinit();
+    const provider = active_provider.chatProvider();
 
     var terminal = try Terminal.init();
     defer terminal.deinit();
@@ -291,6 +510,8 @@ test {
     std.testing.refAllDecls(app_mod);
     std.testing.refAllDecls(block_stream_mod);
     std.testing.refAllDecls(chat_mod);
+    std.testing.refAllDecls(chatgpt_oauth_mod);
+    std.testing.refAllDecls(chatgpt_provider_mod);
     std.testing.refAllDecls(codeshape_mod);
     std.testing.refAllDecls(codeshape_highlight_mod);
     std.testing.refAllDecls(openai_compat_mod);
