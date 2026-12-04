@@ -32,7 +32,7 @@ pub const foreground_system_prompt =
     "For investigations, multi-step jobs, or uncertain work, call codemode with delegate.start({ title, goal, recipient, nextAction, isolation }) " ++
     "and immediately acknowledge the handoff using the returned [[delegation:<id>]] reference token so control returns to the composer. " ++
     "Use isolation: 'worktree' for parallel code-editing jobs so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'readonly' for audits. " ++
-    "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
+    "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.done(id) (for contact_lost, failed, or paused jobs), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
     "Report delegation_ready results in your final response with their exact [[delegation:id]] reference. Ready jobs clear only after that report is displayed. Use delegate.steer(id, instruction) for rework. Report delegation_failed without hiding it. Worker questions appear directly for the user; never infer or submit approval. " ++
     "Cite delegations in prose using exact [[delegation:<id>]] tokens (never inside code spans when linking, never fabricate IDs). " ++
     "If a user steer is ambiguous across multiple active jobs, ask which job they mean instead of guessing. " ++
@@ -969,8 +969,19 @@ pub const Orchestrator = struct {
         if (args.len < 1 or args[0] != .string) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.done(idOrHandle) requires a string"), .is_type_error = true } };
         }
-        _ = self;
-        return .{ .err = .{ .message = try allocator.dupe(u8, "Report the result in your final response with its exact [[delegation:id]] reference; the Work bar updates after the report.") } };
+        const handled_id = self.store.markHandledByAgent(args[0].string) catch |err| {
+            if (err == error.ReportRequired) {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "Report the result in your final response with its exact [[delegation:id]] reference; the Work bar updates after the report.") } };
+            }
+            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "done failed: {s}", .{@errorName(err)}) } };
+        };
+        defer self.allocator.free(handled_id);
+        self.signalWake();
+        return .{ .json = try std.json.Stringify.valueAlloc(allocator, .{
+            .ok = true,
+            .id = handled_id,
+            .state = "handled",
+        }, .{}) };
     }
 
     fn handleDelegateCancel(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
@@ -2180,4 +2191,59 @@ test "worktree isolation runs worker inside a dedicated git worktree without pol
     const isolated_data = try tmp.dir.readFileAlloc(io, ".simplex/orchestrator/worktrees/dlg_1/wt_only.txt", allocator, .limited(64));
     defer allocator.free(isolated_data);
     try std.testing.expectEqualStrings("isolated", isolated_data);
+}
+
+test "delegate.done clears contact_lost jobs while still refusing ready jobs" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{.{ .reply = "Finished cleanly." }};
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer orch.deinit();
+
+    const lost_ref = try orch.store.createJob(.{ .title = "Lost worker", .goal = "Stall" });
+    defer lost_ref.deinit(allocator);
+    const claimed = (try orch.store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    try io.sleep(.fromMilliseconds(2), .awake);
+    const stale = try orch.store.markStaleRunningJobs(1);
+    defer {
+        for (stale) |id| allocator.free(id);
+        allocator.free(stale);
+    }
+    try std.testing.expectEqual(@as(usize, 1), stale.len);
+
+    const ready_ref = try orch.store.createJob(.{ .title = "Finished worker", .goal = "Finish" });
+    defer ready_ref.deinit(allocator);
+    try std.testing.expect(try orch.stepOnce());
+
+    const bridge = orch.foregroundBridge();
+
+    const done_lost_args = [_]std.json.Value{.{ .string = "#1" }};
+    const done_lost = try bridge.onCall(bridge.ctx, allocator, "done", &done_lost_args);
+    switch (done_lost) {
+        .json => |buf| {
+            defer allocator.free(buf);
+            try std.testing.expect(std.mem.indexOf(u8, buf, "\"state\":\"handled\"") != null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    const done_ready_args = [_]std.json.Value{.{ .string = "#2" }};
+    const done_ready = try bridge.onCall(bridge.ctx, allocator, "done", &done_ready_args);
+    switch (done_ready) {
+        .err => |err_res| {
+            defer allocator.free(err_res.message);
+            try std.testing.expect(std.mem.indexOf(u8, err_res.message, "Report the result") != null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    const snap = try orch.store.summarySnapshot();
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), snap.counts.contact_lost);
+    try std.testing.expectEqual(@as(usize, 1), snap.counts.ready);
 }

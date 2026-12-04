@@ -1100,6 +1100,7 @@ const ActiveTurn = struct {
                 .onToolUpdate = AcpTurnTracker.onToolUpdate,
                 .onNestedToolStarted = AcpTurnTracker.onNestedToolStarted,
                 .onNestedToolFinished = AcpTurnTracker.onNestedToolFinished,
+                .onDelegationQueued = AcpTurnTracker.onDelegationQueued,
                 .pollSteerMessage = AcpTurnTracker.pollSteerMessage,
             }) catch |err| {
                 return switch (err) {
@@ -1340,6 +1341,11 @@ const AcpTurnTracker = struct {
     fn onNestedToolFinished(ctx: *anyopaque, card: tools_mod.ToolCard) void {
         const self: *AcpTurnTracker = @ptrCast(@alignCast(ctx));
         ActiveTurn.onNestedToolFinished(self.turn, card);
+    }
+
+    fn onDelegationQueued(ctx: *anyopaque, queued: codemode_mod.DelegationQueued) void {
+        const self: *AcpTurnTracker = @ptrCast(@alignCast(ctx));
+        ActiveTurn.onDelegationQueued(self.turn, queued);
     }
 
     fn onToolUpdate(ctx: *anyopaque, _: bool, ev: acp_protocol.ToolEvent) void {

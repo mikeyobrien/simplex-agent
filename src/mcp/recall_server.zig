@@ -20,6 +20,7 @@ pub const ServerContext = struct {
     mcp_manager: ?*mcp_manager_mod.Manager = null,
     parking_lot: ?*tools_mod.ParkingLot = null,
     event_sender: ?*event_bus.EventSender = null,
+    delegation: ?codemode_mod.DelegationBridge = null,
     cancelled: ?*const std.atomic.Value(bool) = null,
 };
 
@@ -344,11 +345,15 @@ pub fn runStdio(
     var event_sender = try event_bus.EventSender.initFromEnv(allocator, io, environ_map);
     defer if (event_sender) |*sender| sender.deinit();
 
+    var delegation_client = try event_bus.DelegationClient.initFromEnv(allocator, io, environ_map);
+    defer if (delegation_client) |*client| client.deinit();
+
     const ctx: ServerContext = .{
         .workspace = workspace,
         .mcp_manager = &mcp_mgr,
         .parking_lot = &parking_lot,
         .event_sender = if (event_sender != null) &event_sender.? else null,
+        .delegation = if (delegation_client) |*client| client.bridge() else null,
     };
 
     const stdout_fd = Io.File.stdout().handle;
@@ -504,6 +509,11 @@ const SocketObserver = struct {
         defer card.deinit(self_obs.allocator);
         self_obs.sender.send(.finished, card);
     }
+
+    fn onDelegationQueued(raw_ctx: *anyopaque, queued: codemode_mod.DelegationQueued) void {
+        const self_obs: *SocketObserver = @ptrCast(@alignCast(raw_ctx));
+        self_obs.sender.sendDelegationQueued(queued);
+    }
 };
 
 fn handleCodemodeTool(
@@ -526,6 +536,7 @@ fn handleCodemodeTool(
             .ctx = &sock_obs,
             .onToolStarted = SocketObserver.onStart,
             .onToolFinished = SocketObserver.onFinish,
+            .onDelegationQueued = SocketObserver.onDelegationQueued,
         };
     }
     var cancelled = std.atomic.Value(bool).init(false);
@@ -534,6 +545,7 @@ fn handleCodemodeTool(
         .cancelled = ctx.cancelled orelse &cancelled,
         .mcp = ctx.mcp_manager,
         .observer = host_obs,
+        .delegation = ctx.delegation,
     });
     return .{
         .text = exec_res.value,
@@ -1039,4 +1051,84 @@ test "mcp serve codemode streams nested bash and recall cards over SIMPLEX_EVENT
     try std.testing.expectEqual(event_bus.EventKind.finished, events.items[2].kind);
     try std.testing.expectEqualStrings("recall", events.items[2].card.tool_name);
     try std.testing.expectEqual(@as(u8, 1), events.items[2].card.depth);
+}
+
+test "mcp serve codemode bridges delegate.start and delegate.done over SIMPLEX_DELEGATE_SOCKET" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const orchestrator_mod = @import("../orchestrator/runner.zig");
+    const provider_mod = @import("../providers/provider.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{.{ .reply = "Done." }};
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var orch = orchestrator_mod.Orchestrator.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer orch.deinit();
+
+    const dlg_server = try event_bus.DelegationServer.init(allocator, io, orch.foregroundBridge());
+    defer dlg_server.deinit();
+
+    var dlg_client = try event_bus.DelegationClient.initFromPath(allocator, io, dlg_server.socketPath());
+    defer dlg_client.deinit();
+
+    var ev_server = try event_bus.EventServer.init(allocator, io);
+    defer ev_server.deinit();
+    var ev_sender = try event_bus.EventSender.initFromPath(allocator, io, ev_server.socketPath());
+    defer ev_sender.deinit();
+
+    const ctx: ServerContext = .{
+        .workspace = tmp.dir,
+        .event_sender = &ev_sender,
+        .delegation = dlg_client.bridge(),
+    };
+
+    const start_req =
+        \\{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"codemode","arguments":{"reasoning":"Delegate audit","code":"return delegate.start({ title: 'Audit logs', goal: 'Inspect logs', isolation: 'readonly' });"}}}
+    ;
+    const start_reply = (try handleRequestLineWithContext(allocator, io, ctx, start_req)).?;
+    defer allocator.free(start_reply);
+    try std.testing.expect(std.mem.indexOf(u8, start_reply, "dlg_1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, start_reply, "\"isError\":false") != null);
+
+    var events: std.ArrayList(event_bus.NestedToolEvent) = .empty;
+    defer {
+        for (events.items) |ev| ev.deinit(allocator);
+        events.deinit(allocator);
+    }
+    var tries: usize = 0;
+    while (events.items.len < 1 and tries < 50) : (tries += 1) {
+        var fds: [8]std.posix.pollfd = undefined;
+        const n = ev_server.appendPollFds(&fds, 0);
+        _ = std.posix.poll(fds[0..n], 20) catch 0;
+        try ev_server.drainEvents(&events);
+    }
+    try std.testing.expect(events.items.len >= 1);
+    try std.testing.expectEqual(event_bus.EventKind.delegation_queued, events.items[0].kind);
+    try std.testing.expectEqualStrings("dlg_1", events.items[0].queued.?.id);
+
+    const claimed = (try orch.store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    try io.sleep(.fromMilliseconds(2), .awake);
+    const stale = try orch.store.markStaleRunningJobs(1);
+    defer {
+        for (stale) |id| allocator.free(id);
+        allocator.free(stale);
+    }
+    try std.testing.expectEqual(@as(usize, 1), stale.len);
+
+    const done_req =
+        \\{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"codemode","arguments":{"reasoning":"Clear lost worker","code":"return delegate.done('#1');"}}}
+    ;
+    const done_reply = (try handleRequestLineWithContext(allocator, io, ctx, done_req)).?;
+    defer allocator.free(done_reply);
+    try std.testing.expect(std.mem.indexOf(u8, done_reply, "handled") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done_reply, "\"isError\":false") != null);
+
+    const snap = try orch.store.summarySnapshot();
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), snap.counts.contact_lost);
 }

@@ -1493,6 +1493,22 @@ pub const Store = struct {
         return self.markHandledLocked(j);
     }
 
+    pub fn markHandledByAgent(self: *Store, id_or_handle: []const u8) ![]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id_or_handle) orelse return error.DelegationUnavailable;
+        const j = &self.jobs.items[idx];
+        if (!j.authorized) return error.DelegationUnavailable;
+        if (j.parent_id != null and j.recipient_kind == .job) return error.NotUserFacing;
+        if (j.state == .ready) return error.ReportRequired;
+        if (j.state != .failed and j.state != .paused and j.state != .contact_lost) {
+            return error.JobNotReady;
+        }
+        _ = try self.markHandledLocked(j);
+        return try self.allocator.dupe(u8, j.id);
+    }
+
     fn markHandledLocked(self: *Store, j: *JobRecord) !bool {
         const now_ms = self.nowMs();
         j.state = .handled;

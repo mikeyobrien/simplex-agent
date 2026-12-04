@@ -1,4 +1,5 @@
 const std = @import("std");
+const codemode_mod = @import("../agent/codemode.zig");
 const event_bus = @import("event_bus.zig");
 const protocol = @import("protocol.zig");
 const provider_mod = @import("../providers/provider.zig");
@@ -32,6 +33,7 @@ pub const PromptObserver = struct {
     onToolUpdate: ?*const fn (ctx: *anyopaque, is_update: bool, ev: protocol.ToolEvent) void = null,
     onNestedToolStarted: ?*const fn (ctx: *anyopaque, card: tool_card_mod.ToolCard) void = null,
     onNestedToolFinished: ?*const fn (ctx: *anyopaque, card: tool_card_mod.ToolCard) void = null,
+    onDelegationQueued: ?*const fn (ctx: *anyopaque, queued: codemode_mod.DelegationQueued) void = null,
     pollSteerMessage: ?*const fn (ctx: *anyopaque, allocator: Allocator) error{OutOfMemory}!?[]u8 = null,
 };
 
@@ -71,6 +73,7 @@ pub const Config = struct {
     system_prompt_append: ?[]const u8 = null,
     ensure_agent_profile: bool = false,
     agent_profile_dir: ?[]const u8 = null,
+    delegation_bridge: ?codemode_mod.DelegationBridge = null,
 };
 
 pub const AcpClient = struct {
@@ -86,6 +89,8 @@ pub const AcpClient = struct {
     agent_profile_dir: ?[]u8 = null,
     child: ?std.process.Child = null,
     event_server: ?event_bus.EventServer = null,
+    delegation_bridge: ?codemode_mod.DelegationBridge = null,
+    delegation_server: ?*event_bus.DelegationServer = null,
     next_id: u64 = 1,
     stdout_buf: std.ArrayList(u8) = .empty,
     stderr_ring: [stderr_ring_capacity]u8 = undefined,
@@ -133,6 +138,7 @@ pub const AcpClient = struct {
             .system_prompt_append = prompt_append,
             .ensure_agent_profile = cfg.ensure_agent_profile,
             .agent_profile_dir = profile_dir,
+            .delegation_bridge = cfg.delegation_bridge,
             .current_model = default_model,
         };
     }
@@ -368,7 +374,7 @@ pub const AcpClient = struct {
         }
 
         var mcp_specs: [1]protocol.McpServerSpec = undefined;
-        var mcp_env: [1]protocol.McpEnvVar = undefined;
+        var mcp_env: [2]protocol.McpEnvVar = undefined;
         const recall_args = [_][]const u8{ "mcp", "serve" };
         const mcp_slice = self.buildMcpServerSpecsLocked(&mcp_specs, &mcp_env, &recall_args);
 
@@ -414,18 +420,25 @@ pub const AcpClient = struct {
     fn buildMcpServerSpecsLocked(
         self: *AcpClient,
         specs_buf: *[1]protocol.McpServerSpec,
-        env_buf: *[1]protocol.McpEnvVar,
+        env_buf: *[2]protocol.McpEnvVar,
         recall_args: []const []const u8,
     ) []const protocol.McpServerSpec {
         const exe_path = self.mcp_recall_exe orelse return &.{};
         if (exe_path.len == 0) return &.{};
         var env_len: usize = 0;
         if (self.event_server) |*ev_srv| {
-            env_buf[0] = .{
+            env_buf[env_len] = .{
                 .name = event_bus.env_var_name,
                 .value = ev_srv.socketPath(),
             };
-            env_len = 1;
+            env_len += 1;
+        }
+        if (self.delegation_server) |dlg_srv| {
+            env_buf[env_len] = .{
+                .name = event_bus.delegate_env_var_name,
+                .value = dlg_srv.socketPath(),
+            };
+            env_len += 1;
         }
         specs_buf[0] = .{
             .name = "simplex",
@@ -503,17 +516,27 @@ pub const AcpClient = struct {
         if (self.event_server == null) {
             self.event_server = event_bus.EventServer.init(self.allocator, self.io) catch null;
         }
+        if (self.delegation_server == null) {
+            if (self.delegation_bridge) |dlg_bridge| {
+                self.delegation_server = event_bus.DelegationServer.init(self.allocator, self.io, dlg_bridge) catch null;
+            }
+        }
 
         var spawn_env_opt: ?std.process.Environ.Map = null;
         defer if (spawn_env_opt) |*env| env.deinit();
         var effective_env = self.host_environ;
-        if (self.event_server) |*ev_srv| {
+        if (self.event_server != null or self.delegation_server != null) {
             var cloned = if (self.host_environ) |host|
                 try host.clone(self.allocator)
             else
                 std.process.Environ.Map.init(self.allocator);
             errdefer cloned.deinit();
-            try cloned.put(event_bus.env_var_name, ev_srv.socketPath());
+            if (self.event_server) |*ev_srv| {
+                try cloned.put(event_bus.env_var_name, ev_srv.socketPath());
+            }
+            if (self.delegation_server) |dlg_srv| {
+                try cloned.put(event_bus.delegate_env_var_name, dlg_srv.socketPath());
+            }
             spawn_env_opt = cloned;
             effective_env = &spawn_env_opt.?;
         }
@@ -586,6 +609,10 @@ pub const AcpClient = struct {
         if (self.event_server) |*ev_srv| {
             ev_srv.deinit();
             self.event_server = null;
+        }
+        if (self.delegation_server) |dlg_srv| {
+            dlg_srv.deinit();
+            self.delegation_server = null;
         }
         self.stdout_buf.clearRetainingCapacity();
     }
@@ -849,6 +876,9 @@ pub const AcpClient = struct {
                         cb(obs.ctx, ev.card);
                         delivered = true;
                     },
+                    .delegation_queued => if (obs.onDelegationQueued) |cb| {
+                        if (ev.queued) |q| cb(obs.ctx, q);
+                    },
                 }
             }
             if (!delivered) ev.deinit(self.allocator);
@@ -986,6 +1016,7 @@ pub fn renderSimplexAgentProfile(allocator: Allocator, exe_path: []const u8) err
         \\  - `bash(command)` -> `{{ exitCode, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob }}`. Large or binary outputs spill losslessly under `.simplex/blobs/`.
         \\  - `recall(query, limit = 5)` -> searches earlier workspace session logs under `.simplex/sessions/*.jsonl`. It is fast and local—reach for it early and often (bundled in the same `codemode` script as file/shell inspection) whenever prior decisions, preferences, bugs, commands, or unfinished work might exist, then verify against current files.
         \\  - `mcp.{{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}}` -> lazily discovers and invokes configured MCP servers.
+        \\  - `delegate.{{start(optsOrGoal), list(), status(), open(id), steer(id, instruction), done(id), cancel(id)}}` -> available when Simplex orchestrator mode is active to start, inspect, steer, cancel, or clear (`contact_lost`/`failed`/`paused`) background delegations.
         \\  Return a value from the JS body to send it back as the tool result. Always include concise, imperative Markdown `reasoning` on every `codemode` call.
         \\- `park`: `{{"action": "add"|"clear"|"list", "message"?: string, "id"?: number, "reasoning"?: string}}` — manages the turn's parking lot for mid-turn follow-up messages.
         \\- `recall_search`: `{{"query"?: string, "limit"?: number, "kind"?: string, "git_branch"?: string, "session_id"?: string}}` — searches past Simplex session logs in this workspace.

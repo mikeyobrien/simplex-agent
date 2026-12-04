@@ -1179,13 +1179,38 @@ pub fn main(init: std.process.Init) !u8 {
     const mcp_inventory = try mcp_mgr.formatPromptInventory(allocator);
     defer if (mcp_inventory) |inv| allocator.free(inv);
 
+    var maybe_orchestrator: ?orchestrator_runner_mod.Orchestrator = if (opts.orchestrator)
+        try orchestrator_runner_mod.Orchestrator.init(allocator, io, .cwd(), .{
+            .provider = provider,
+            .model_name = active_provider.displayModelLabel(),
+            .workspace = .cwd(),
+            .environ_map = init.environ_map,
+            .mcp = &mcp_mgr,
+            .reasoning_effort = opts.effort,
+        })
+    else
+        null;
+    defer if (maybe_orchestrator) |*orch| orch.deinit();
+
+    const acp_prompt_append_owned: ?[]u8 = if (opts.orchestrator) blk: {
+        if (mcp_inventory) |inv| {
+            break :blk try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{
+                inv,
+                orchestrator_runner_mod.foreground_system_prompt,
+            });
+        }
+        break :blk try allocator.dupe(u8, orchestrator_runner_mod.foreground_system_prompt);
+    } else null;
+    defer if (acp_prompt_append_owned) |p| allocator.free(p);
+
     var acp_client = try acp_client_mod.AcpClient.init(allocator, io, .{
         .binary = init.environ_map.get("SIMPLEX_AGY_BIN") orelse "agy",
         .cwd = cwd_path,
         .host_environ = init.environ_map,
         .mcp_recall_exe = self_exe,
-        .system_prompt_append = mcp_inventory,
+        .system_prompt_append = acp_prompt_append_owned orelse mcp_inventory,
         .ensure_agent_profile = true,
+        .delegation_bridge = if (maybe_orchestrator) |*orch| orch.foregroundBridge() else null,
     });
     defer acp_client.deinit();
     acp_client.setEffort(opts.effort.wireName()) catch {};
@@ -1239,19 +1264,6 @@ pub fn main(init: std.process.Init) !u8 {
         if (opts.orchestrator) orchestrator_runner_mod.foreground_system_prompt else null,
     );
     defer if (system_prompt_owned) |p| allocator.free(p);
-
-    var maybe_orchestrator: ?orchestrator_runner_mod.Orchestrator = if (opts.orchestrator)
-        try orchestrator_runner_mod.Orchestrator.init(allocator, io, .cwd(), .{
-            .provider = provider,
-            .model_name = initial_model_name,
-            .workspace = .cwd(),
-            .environ_map = init.environ_map,
-            .mcp = &mcp_mgr,
-            .reasoning_effort = opts.effort,
-        })
-    else
-        null;
-    defer if (maybe_orchestrator) |*orch| orch.deinit();
 
     var session = Session.init(allocator);
     defer session.deinit();
