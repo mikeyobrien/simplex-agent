@@ -1851,14 +1851,11 @@ pub const App = struct {
         if (self.color) try line.appendSlice(self.allocator, "\x1b[2m");
 
         const text_cols = displayWidth(text);
-        if (text_cols + 6 <= safe_width) {
+        if (text_cols + 3 <= safe_width) {
             try line.appendSlice(self.allocator, separator_char);
             try line.appendSlice(self.allocator, separator_char);
             try line.append(self.allocator, ' ');
             try line.appendSlice(self.allocator, text);
-            try line.append(self.allocator, ' ');
-            const trail = safe_width - text_cols - 4;
-            for (0..trail) |_| try line.appendSlice(self.allocator, separator_char);
         } else {
             var cols: usize = 0;
             var i: usize = 0;
@@ -3263,7 +3260,7 @@ test "setShowReasoning preserves bottom position after full relayout" {
     try std.testing.expectEqualStrings("FINAL_PROSE", bottom);
 }
 
-test "appendTurnSummary renders full-width worked-for rule, stays within narrow widths, and is skipped by copyLatest" {
+test "appendTurnSummary renders left-anchored worked-for line, stays within narrow widths, and is skipped by copyLatest" {
     const allocator = std.testing.allocator;
     var app = App.init(allocator);
     defer app.deinit();
@@ -3276,8 +3273,7 @@ test "appendTurnSummary renders full-width worked-for rule, stays within narrow 
 
     try app.prepareLayout(40);
     const last_row = app.rendered_rows.items[app.rendered_rows.items.len - 1].text;
-    try std.testing.expectEqual(@as(usize, 40), displayWidth(last_row));
-    try std.testing.expect(std.mem.startsWith(u8, last_row, "── Worked for 12s ─"));
+    try std.testing.expectEqualStrings("── Worked for 12s", last_row);
 
     for ([_]usize{ 1, 4, 12, 20 }) |narrow| {
         app.needs_full_layout = true;
