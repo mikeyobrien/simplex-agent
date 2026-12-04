@@ -4,30 +4,24 @@ The proposed design uses one Zig process to host the terminal chat, the agent lo
 
 ## Architecture invariants
 
-- **The LLM chooses the next action.** At each inference step the configured decider can answer, submit a codemode block, or request skill and context injection. Zig durably records each accepted decision before acting on it. Replay reads those decisions and their recorded outcomes without invoking the model or running the tools again.
+- **The chat model drives the agent loop directly.** At each step the configured model either answers the user or submits a codemode block. Zig durably records each accepted model reply before acting on it. Replay reads those recorded replies and their outcomes without invoking the model or running the tools again.
 - **An acknowledged append is durable.** One writer per workspace assigns event offsets in append order. `append(event)` returns success only after writing the complete record and completing the platform’s durable flush, including any directory updates needed to make a newly created log recoverable. A write or flush error propagates to the caller.
 - **Recovery preserves order.** After a crash or power loss, every acknowledged event is recoverable at its original offset. An interrupted final append leaves the earlier records intact. Recovery discards an incomplete tail before accepting new appends. Corruption within the log stops recovery with an error. A complete event can survive even if its caller never received the acknowledgment.
 - **Bash execution is bracketed by durable events.** The agent acknowledges the call record before starting the command and acknowledges its linked result record before returning the result to codemode. On recovery, a call without a result has an unknown outcome. The command may already have changed the workspace. Recovery surfaces the call for inspection and never automatically retries it.
 - **Search indexes are rebuildable.** The log is the source of truth. An index can lag or be rebuilt from recorded events without changing their offsets or delaying append acknowledgment.
 
-## LLM decider
+## Chat model and embeddings
 
-The decider is the chat model selected for the session. Its input is the current conversation, including the previous action’s result. Its output is one action. Store the accepted model reply as a decision event with the model name, action kind, and exact reply text. Link each code execution or injection result to the offset of the decision that requested it.
+The chat model selected for the session receives the current conversation, including any previous codemode result, and returns either a final answer or a `<codemode>` block. Store each accepted model reply with the model name, reply kind, and exact reply text. Link each code execution result to the offset of the reply that requested it.
 
 Send plain text messages to an OpenAI-compatible `POST /v1/chat/completions` endpoint. Configure the server’s base URL, including `/v1`, the model name it serves, and an optional bearer token. For example, a local Ollama server uses `http://localhost:11434/v1`. Both Ollama and vLLM support this interface. [Ollama compatibility](https://docs.ollama.com/api/openai-compatibility) · [vLLM compatibility](https://docs.vllm.ai/en/latest/serving/openai_compatible_server/)
 
 For semantic search, send embedding requests to `/embeddings` under the same base URL. Configure the embedding model separately and allow its base URL to be overridden so chat and embeddings can run on different machines.
 
-### Skill and context injection
-
-Zig gives the decider a short catalog of available skills and workspace context, with an ID and description for each item. The decider can select any combination in one request. It can also select a workspace event by an offset it already knows, for example from a previous `recall` result.
-
-Zig resolves the selected references and supplies the material in the next model request, labeling skill instructions and context separately and identifying each source. It records the exact material supplied, or a lookup error, before continuing. Replay uses this record even if a source later changes. Injection is part of the agent loop and requires no codemode tool call.
-
 ## Agent loop
 
 1. When the user presses Enter, Zig appends the message to the event log and sends the current session’s conversation to the chat endpoint.
-2. Zig requests a complete response with streaming disabled. The model returns one action. A reply wrapped in `<inject>` and `</inject>` requests an ordered list of source IDs for the next inference step. A reply wrapped in `<codemode>` and `</codemode>` requests execution. Once a final answer is durable, Zig displays it in one update using the default [CodeShape prose layout](codeshape.md). Code examples keep their original formatting. Malformed requests receive a correction message.
+2. Zig requests a complete response with streaming disabled. A reply wrapped in `<codemode>` and `</codemode>` requests execution. Once a final answer is durable, Zig displays it in one update using the default [CodeShape prose layout](codeshape.md). Code examples keep their original formatting. Malformed requests receive a correction message.
 3. Zig executes the block as a function body in a fresh QuickJS context. The code can call either tool, inspect its result, branch, and call another tool in the same execution. Zig sends the block’s return value or execution error back to the model. For example, a block can read a long build log and return just the first error.
 4. The loop continues until the model answers. The terminal handles one turn at a time. Ctrl-C cancels active work, including the running shell process group. After 16 consecutive code executions in one turn, Zig returns control to the user.
 
@@ -50,8 +44,7 @@ The first search after a long session pays the cost of embedding new events. Ord
 
 ## Verification
 
-- Have the decider select one skill and one context item. Check that its next request contains the selected content with source labels and omits the bodies of unselected items. Edit the skill, then replay and verify that the original text appears. Exercise a missing reference and verify the decider receives a lookup error.
-- With a scripted decider, return a block and then an answer. Verify the decision records and the link from the execution to its decision. Replay with the endpoint offline and verify the same history appears without repeating the command. If the decision append fails, verify the block never starts.
+- With a scripted model, return a codemode block and then an answer. Verify the recorded reply and the link from the execution to that reply. Replay with the endpoint offline and verify the same history appears without repeating the command. If the reply append fails, verify the block never starts.
 - Inject write and flush failures and verify that append never reports success. Interrupt a final record, reopen the log, and verify that all previously acknowledged records replay in order at their original offsets. Corrupt a middle record and verify that recovery reports the error.
 - Fail the Bash call append and verify that the command never starts. Then interrupt a command after its side effect and before its result is recorded. Verify that restart surfaces the unknown outcome and leaves the command unexecuted on replay.
 - Delete the embedding cache, rebuild it through recall, and verify that matches still resolve to the original event offsets.

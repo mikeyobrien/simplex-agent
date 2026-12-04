@@ -1,0 +1,16 @@
+# Bootstrap simplex
+
+**Done when:** from the simplex terminal, a developer can ask for a small change to simplex itself. The running agent reads the relevant source, edits it, runs the checks, inspects its diff, and reports what it verified. The developer can then launch the rebuilt binary and observe the change.
+
+The terminal, CodeShape renderer, configurable chat provider, in-memory conversation history, and scripted provider for tests already exist. Today a turn ends after one model reply. The missing path is from a model `<codemode>` block to a real workspace change and back to the model with the result.
+
+## Build in order (P0)
+
+- [ ] **1. Persist the minimum execution history.** Implement the single-writer log in `.simplex/` with durable appends and stable offsets. Record the user request, model reply, execution, and linked Bash calls and results. **Check:** interrupt a final append and reopen the log. Earlier acknowledged records retain their offsets and order. A call with no recorded result surfaces as an unknown outcome and is never automatically retried.
+- [ ] **2. Execute one codemode block.** Embed QuickJS and expose synchronous `bash(command)` in the launch workspace. A block can inspect `exitCode`, `stdout`, and `stderr`, branch, and return a value. Persist the model reply and call before starting Bash, then persist the result before returning it to JavaScript. **Check:** in a temporary checkout, a block reads a fixture, edits it, and branches on a failing check. Assert the file contents and returned diagnostic. Inject a call-record failure and verify the file stays untouched.
+- [ ] **3. Close the agent loop.** Teach the configured chat model the `<codemode>` contract and how to read the repository’s `AGENTS.md` through Bash. Route a complete `<codemode>` reply to the executor, feed the block’s return value or error back into the conversation, and repeat until a durable final answer is ready for display. Handle malformed requests, enforce the 16-execution limit, and propagate Ctrl-C to active JavaScript and the shell process group. **Check:** a scripted model sees a real compiler or test diagnostic, issues a correction, and reports a passing rerun. A fenced Bash example in an ordinary answer stays literal. Cancelling a command stops its children and returns control to the terminal.
+- [ ] **4. Use simplex to ship its first change.** In a clean checkout, start the bootstrap binary with the configured model. Ask it to add a `--help` option that prints usage and exits successfully before opening the terminal UI. Have simplex read `AGENTS.md`, inspect the entry point, make the edit, and verify the behavior with redirected stdin. Have it run `zig build`, `zig build test`, and `zig build lint-check`, then inspect `git diff`. **Done:** the developer can run `zig-out/bin/simplex-agent --help </dev/null` and see the usage text from the rebuilt program. The source edit and verification commands were performed through simplex.
+
+## First work to hand back to simplex
+
+The first coding turn gets its context from the checkout through Bash. Use the bootstrapped agent to build semantic `recall` next. Its contract and verification scenarios are in [docs/architecture.md](docs/architecture.md).
