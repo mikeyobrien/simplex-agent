@@ -977,14 +977,7 @@ pub const App = struct {
                     .tool_card = owned_card,
                 };
                 self.version += 1;
-                if (index + 1 == self.entries.items.len and
-                    self.rendered_entry_count == self.entries.items.len and
-                    !self.needs_full_layout)
-                {
-                    self.truncateRenderedFromEntry(index);
-                } else {
-                    self.needs_full_layout = true;
-                }
+                self.invalidateEntryLayout(index);
                 return index;
             }
         }
@@ -1021,14 +1014,7 @@ pub const App = struct {
         self.tool_clock_ms = now_ms;
         self.last_tool_tick_sec = elapsed_sec;
         self.version += 1;
-        if (active_idx + 1 == self.entries.items.len and
-            self.rendered_entry_count == self.entries.items.len and
-            !self.needs_full_layout)
-        {
-            self.truncateRenderedFromEntry(active_idx);
-        } else {
-            self.needs_full_layout = true;
-        }
+        self.invalidateEntryLayout(active_idx);
         return true;
     }
 
@@ -1080,7 +1066,10 @@ pub const App = struct {
         self.allocator.free(self.entries.items[index].text);
         self.entries.items[index].text = owned;
         self.version += 1;
+        self.invalidateEntryLayout(index);
+    }
 
+    fn invalidateEntryLayout(self: *App, index: usize) void {
         if (index + 1 == self.entries.items.len and
             self.entries.items[index].kind != .user_prose and
             self.rendered_entry_count == self.entries.items.len and

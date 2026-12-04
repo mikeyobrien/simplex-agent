@@ -18,6 +18,7 @@ const WakePipe = wake_pipe_mod.WakePipe;
 
 const max_tool_steps: usize = 16;
 const max_parking_nudges: usize = 8;
+const step_limit_message = "Stopped after 16 consecutive tool steps.";
 
 const OwnedMessage = struct {
     role: Role,
@@ -130,15 +131,11 @@ pub const Session = struct {
             message.deinit(self.allocator);
         }
         self.history.clearRetainingCapacity();
-        self.reasoning_entry_index = null;
-        self.streaming_entry_index = null;
-        self.active_tool_entry_index = null;
+        self.resetTurnEntries();
     }
 
     pub fn beginTurn(self: *Session, app: *App) error{OutOfMemory}!bool {
-        self.reasoning_entry_index = null;
-        self.streaming_entry_index = null;
-        self.active_tool_entry_index = null;
+        self.resetTurnEntries();
         const pending_notes = app.pendingAnnotationCount();
         if (pending_notes > 0) {
             const expanded_pending = try app.expandPendingText(self.allocator);
@@ -208,10 +205,7 @@ pub const Session = struct {
             if (response.tool_calls.len == 0) {
                 if (parking_lot.count() > 0) {
                     defer response.deinit(self.allocator);
-                    if (response.reasoning) |reasoning| {
-                        const trimmed_r = std.mem.trim(u8, reasoning, " \t\r\n");
-                        if (trimmed_r.len > 0) try app.appendEntry(.assistant_reasoning, trimmed_r);
-                    }
+                    try appendTrimmedReasoning(app, response.reasoning);
                     if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
                         try app.appendEntry(.assistant_prose, response.text);
                         try self.appendHistory(.assistant, response.text);
@@ -236,10 +230,7 @@ pub const Session = struct {
             parking_nudges = 0;
             tool_steps += 1;
 
-            if (response.reasoning) |reasoning| {
-                const trimmed_r = std.mem.trim(u8, reasoning, " \t\r\n");
-                if (trimmed_r.len > 0) try app.appendEntry(.assistant_reasoning, trimmed_r);
-            }
+            try appendTrimmedReasoning(app, response.reasoning);
             if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
                 try app.appendEntry(.assistant_prose, response.text);
             }
@@ -281,9 +272,20 @@ pub const Session = struct {
         }
 
         defer app.setBusy(false);
-        const limit_msg = "Stopped after 16 consecutive tool steps.";
-        try self.appendHistory(.assistant, limit_msg);
-        try app.appendEntry(.assistant_prose, limit_msg);
+        try self.appendHistory(.assistant, step_limit_message);
+        try app.appendEntry(.assistant_prose, step_limit_message);
+    }
+
+    fn resetTurnEntries(self: *Session) void {
+        self.reasoning_entry_index = null;
+        self.streaming_entry_index = null;
+        self.active_tool_entry_index = null;
+    }
+
+    fn appendTrimmedReasoning(app: *App, reasoning: ?[]const u8) error{OutOfMemory}!void {
+        const raw = reasoning orelse return;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) try app.appendEntry(.assistant_reasoning, trimmed);
     }
 
     pub fn applyReasoningPrefix(self: *Session, app: *App, text: []const u8) error{OutOfMemory}!void {
@@ -345,9 +347,7 @@ pub const Session = struct {
         defer app.setBusy(false);
         const reasoning_index = self.reasoning_entry_index;
         const stream_index = self.streaming_entry_index;
-        self.reasoning_entry_index = null;
-        self.streaming_entry_index = null;
-        self.active_tool_entry_index = null;
+        self.resetTurnEntries();
 
         const response = result catch |err| {
             self.popLastMessage();
@@ -376,9 +376,7 @@ pub const Session = struct {
     }
 
     pub fn cancelPendingTurn(self: *Session, app: *App) error{OutOfMemory}!void {
-        self.reasoning_entry_index = null;
-        self.streaming_entry_index = null;
-        self.active_tool_entry_index = null;
+        self.resetTurnEntries();
         self.popLastMessage();
         app.setBusy(false);
         try app.appendEntry(.literal, "[cancelled]");
@@ -798,7 +796,7 @@ const ActiveTurn = struct {
 
         const model_copy = try self.allocator.dupe(u8, "simplex");
         errdefer self.allocator.free(model_copy);
-        const text_copy = try self.allocator.dupe(u8, "Stopped after 16 consecutive tool steps.");
+        const text_copy = try self.allocator.dupe(u8, step_limit_message);
         return .{
             .model = model_copy,
             .text = text_copy,

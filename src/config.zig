@@ -13,6 +13,21 @@ pub const Scope = enum {
     local,
 };
 
+pub const Key = enum {
+    layout,
+    tool_reasoning,
+    tool_reasoning_lines,
+    reasoning,
+    effort,
+    provider,
+    model,
+    base_url,
+
+    pub fn parse(name: []const u8) ?Key {
+        return std.meta.stringToEnum(Key, name);
+    }
+};
+
 pub const max_tool_reasoning_lines: usize = 64;
 
 pub const RawConfig = struct {
@@ -203,48 +218,21 @@ pub fn parseEffortSetting(text: []const u8) union(enum) { default, level: Reason
 }
 
 pub fn validateKeyValue(key: []const u8, value: []const u8) UpdateError!void {
-    if (std.mem.eql(u8, key, "layout")) {
-        if (LayoutMode.parse(value) == null) return error.InvalidValue;
-        return;
-    }
-    if (std.mem.eql(u8, key, "tool_reasoning")) {
-        if (ToolReasoningMode.parse(value) == null) return error.InvalidValue;
-        return;
-    }
-    if (std.mem.eql(u8, key, "tool_reasoning_lines")) {
-        if (parseToolReasoningLines(value) == null) return error.InvalidValue;
-        return;
-    }
-    if (std.mem.eql(u8, key, "reasoning")) {
-        if (parseBoolSetting(value) == null) return error.InvalidValue;
-        return;
-    }
-    if (std.mem.eql(u8, key, "effort")) {
-        if (parseEffortSetting(value) == .invalid) return error.InvalidValue;
-        return;
-    }
-    if (std.mem.eql(u8, key, "provider")) {
-        if (!std.ascii.eqlIgnoreCase(value, "chatgpt") and !std.ascii.eqlIgnoreCase(value, "openai")) {
-            return error.InvalidValue;
-        }
-        return;
-    }
-    if (std.mem.eql(u8, key, "model") or std.mem.eql(u8, key, "base_url")) {
-        if (std.mem.trim(u8, value, " \t\r\n").len == 0) return error.InvalidValue;
-        return;
-    }
-    return error.UnknownKey;
+    const parsed = Key.parse(key) orelse return error.UnknownKey;
+    const valid = switch (parsed) {
+        .layout => LayoutMode.parse(value) != null,
+        .tool_reasoning => ToolReasoningMode.parse(value) != null,
+        .tool_reasoning_lines => parseToolReasoningLines(value) != null,
+        .reasoning => parseBoolSetting(value) != null,
+        .effort => parseEffortSetting(value) != .invalid,
+        .provider => std.ascii.eqlIgnoreCase(value, "chatgpt") or std.ascii.eqlIgnoreCase(value, "openai"),
+        .model, .base_url => std.mem.trim(u8, value, " \t\r\n").len > 0,
+    };
+    if (!valid) return error.InvalidValue;
 }
 
 pub fn isKnownKey(key: []const u8) bool {
-    return std.mem.eql(u8, key, "layout") or
-        std.mem.eql(u8, key, "tool_reasoning") or
-        std.mem.eql(u8, key, "tool_reasoning_lines") or
-        std.mem.eql(u8, key, "reasoning") or
-        std.mem.eql(u8, key, "effort") or
-        std.mem.eql(u8, key, "provider") or
-        std.mem.eql(u8, key, "model") or
-        std.mem.eql(u8, key, "base_url");
+    return Key.parse(key) != null;
 }
 
 pub fn setKeyInFile(
@@ -254,10 +242,9 @@ pub fn setKeyInFile(
     key: []const u8,
     maybe_value: ?[]const u8,
 ) !void {
+    const parsed_key = Key.parse(key) orelse return error.UnknownKey;
     if (maybe_value) |val| {
         try validateKeyValue(key, val);
-    } else if (!isKnownKey(key)) {
-        return error.UnknownKey;
     }
 
     var current = LoadedConfig{};
@@ -273,25 +260,18 @@ pub fn setKeyInFile(
         } else |_| {}
     }
 
-    if (std.mem.eql(u8, key, "layout")) {
-        current.layout = if (maybe_value) |v| LayoutMode.parse(v) else null;
-    } else if (std.mem.eql(u8, key, "tool_reasoning")) {
-        current.tool_reasoning = if (maybe_value) |v| ToolReasoningMode.parse(v) else null;
-    } else if (std.mem.eql(u8, key, "tool_reasoning_lines")) {
-        current.tool_reasoning_lines = if (maybe_value) |v| parseToolReasoningLines(v) else null;
-    } else if (std.mem.eql(u8, key, "reasoning")) {
-        current.reasoning = if (maybe_value) |v| parseBoolSetting(v) else null;
-    } else if (std.mem.eql(u8, key, "effort")) {
-        current.effort = if (maybe_value) |v| switch (parseEffortSetting(v)) {
+    switch (parsed_key) {
+        .layout => current.layout = if (maybe_value) |v| LayoutMode.parse(v) else null,
+        .tool_reasoning => current.tool_reasoning = if (maybe_value) |v| ToolReasoningMode.parse(v) else null,
+        .tool_reasoning_lines => current.tool_reasoning_lines = if (maybe_value) |v| parseToolReasoningLines(v) else null,
+        .reasoning => current.reasoning = if (maybe_value) |v| parseBoolSetting(v) else null,
+        .effort => current.effort = if (maybe_value) |v| switch (parseEffortSetting(v)) {
             .level => |effort| effort,
             .default, .invalid => null,
-        } else null;
-    } else if (std.mem.eql(u8, key, "provider")) {
-        try replaceOwned(allocator, &current.provider, maybe_value);
-    } else if (std.mem.eql(u8, key, "model")) {
-        try replaceOwned(allocator, &current.model, maybe_value);
-    } else if (std.mem.eql(u8, key, "base_url")) {
-        try replaceOwned(allocator, &current.base_url, maybe_value);
+        } else null,
+        .provider => try replaceOwned(allocator, &current.provider, maybe_value),
+        .model => try replaceOwned(allocator, &current.model, maybe_value),
+        .base_url => try replaceOwned(allocator, &current.base_url, maybe_value),
     }
 
     try writeConfigFile(allocator, io, path, current);
@@ -310,7 +290,7 @@ fn writeConfigFile(
     }
 
     const raw = RawConfig{
-        .layout = if (cfg.layout) |m| layoutName(m) else null,
+        .layout = if (cfg.layout) |m| @tagName(m) else null,
         .tool_reasoning = if (cfg.tool_reasoning) |m| m.name() else null,
         .tool_reasoning_lines = cfg.tool_reasoning_lines,
         .reasoning = cfg.reasoning,
@@ -387,14 +367,6 @@ fn replaceOwned(
     const next = if (maybe_val) |val| try allocator.dupe(u8, val) else null;
     if (slot.*) |old| allocator.free(old);
     slot.* = next;
-}
-
-fn layoutName(mode: LayoutMode) []const u8 {
-    return switch (mode) {
-        .ordinary => "ordinary",
-        .clause_breaks => "clause_breaks",
-        .codeshape => "codeshape",
-    };
 }
 
 fn findGitRoot(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8) ?[]u8 {

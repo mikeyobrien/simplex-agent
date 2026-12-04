@@ -266,7 +266,7 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
                     ctx.model_name,
                     if (ctx.session.reasoning_effort) |e| e.wireName() else "default",
                     if (ctx.app.show_reasoning) "on" else "off",
-                    layoutName(ctx.app.layout_mode),
+                    @tagName(ctx.app.layout_mode),
                     ctx.app.tool_reasoning_mode.name(),
                     ctx.session.history.items.len,
                     ctx.app.pendingAnnotationCount(),
@@ -315,7 +315,7 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
         },
         .layout => |maybe_mode| {
             if (maybe_mode) |mode| ctx.app.setLayoutMode(mode);
-            try appendFormatted(ctx, "Layout: {s}", .{layoutName(ctx.app.layout_mode)});
+            try appendFormatted(ctx, "Layout: {s}", .{@tagName(ctx.app.layout_mode)});
             return .handled;
         },
         .invalid_layout => |raw| {
@@ -409,7 +409,7 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
                 ctx.allocator,
                 "Config:\n  layout = {s}\n  reasoning = {s}\n  tool_reasoning = {s}\n  tool_reasoning_lines = {s}\n  effort = {s}\n  provider = {s}\n  model = {s}",
                 .{
-                    layoutName(ctx.app.layout_mode),
+                    @tagName(ctx.app.layout_mode),
                     if (ctx.app.show_reasoning) "on" else "off",
                     ctx.app.tool_reasoning_mode.name(),
                     lines_label,
@@ -473,39 +473,34 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
 }
 
 fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) error{OutOfMemory}!void {
-    if (std.mem.eql(u8, key, "layout")) {
-        if (maybe_value) |val| {
-            if (LayoutMode.parse(val)) |mode| ctx.app.setLayoutMode(mode);
-        }
-    } else if (std.mem.eql(u8, key, "tool_reasoning")) {
-        if (maybe_value) |val| {
-            if (ToolReasoningMode.parse(val)) |mode| {
-                ctx.app.setToolReasoningMode(mode);
-                ctx.session.tools = tools_mod.toolsForMode(mode);
+    const parsed = config_mod.Key.parse(key) orelse return;
+    switch (parsed) {
+        .layout => {
+            if (maybe_value) |val| {
+                if (LayoutMode.parse(val)) |mode| ctx.app.setLayoutMode(mode);
             }
-        }
-    } else if (std.mem.eql(u8, key, "tool_reasoning_lines")) {
-        ctx.app.setToolReasoningLines(if (maybe_value) |val| config_mod.parseToolReasoningLines(val) else null);
-    } else if (std.mem.eql(u8, key, "reasoning")) {
-        ctx.app.setShowReasoning(if (maybe_value) |val| (config_mod.parseBoolSetting(val) orelse false) else false);
-    } else if (std.mem.eql(u8, key, "effort")) {
-        ctx.session.reasoning_effort = if (maybe_value) |val| switch (config_mod.parseEffortSetting(val)) {
+        },
+        .tool_reasoning => {
+            if (maybe_value) |val| {
+                if (ToolReasoningMode.parse(val)) |mode| {
+                    ctx.app.setToolReasoningMode(mode);
+                    ctx.session.tools = tools_mod.toolsForMode(mode);
+                }
+            }
+        },
+        .tool_reasoning_lines => ctx.app.setToolReasoningLines(if (maybe_value) |val| config_mod.parseToolReasoningLines(val) else null),
+        .reasoning => ctx.app.setShowReasoning(if (maybe_value) |val| (config_mod.parseBoolSetting(val) orelse false) else false),
+        .effort => ctx.session.reasoning_effort = if (maybe_value) |val| switch (config_mod.parseEffortSetting(val)) {
             .level => |effort| effort,
             .default, .invalid => null,
-        } else null;
-    } else if (std.mem.eql(u8, key, "model")) {
-        if (maybe_value) |val| {
-            if (ctx.set_model) |model_setter| try model_setter.call(val);
-        }
+        } else null,
+        .model => {
+            if (maybe_value) |val| {
+                if (ctx.set_model) |model_setter| try model_setter.call(val);
+            }
+        },
+        .provider, .base_url => {},
     }
-}
-
-fn layoutName(mode: LayoutMode) []const u8 {
-    return switch (mode) {
-        .ordinary => "ordinary",
-        .clause_breaks => "clause_breaks",
-        .codeshape => "codeshape",
-    };
 }
 
 test "parses slash commands case-insensitively and leaves regular prompts untouched" {
