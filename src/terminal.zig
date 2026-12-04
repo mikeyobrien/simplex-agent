@@ -1,6 +1,8 @@
 const std = @import("std");
 const app_mod = @import("app.zig");
+const wake_pipe_mod = @import("wake_pipe.zig");
 
+const WakePipe = wake_pipe_mod.WakePipe;
 const Window = app_mod.Window;
 
 const key = struct {
@@ -20,11 +22,45 @@ const max_csi_bytes: usize = 32;
 
 pub const Event = union(enum) {
     resized: Window,
+    wake,
+    tick,
     char: u8,
     backspace,
     submit,
     quit,
     ignored,
+};
+
+const PollSet = struct {
+    fds: [3]std.posix.pollfd = undefined,
+    len: usize = 0,
+
+    fn add(self: *PollSet, fd: ?std.posix.fd_t) ?usize {
+        const valid_fd = fd orelse return null;
+        if (valid_fd < 0) return null;
+        const index = self.len;
+        self.fds[index] = .{
+            .fd = valid_fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        };
+        self.len += 1;
+        return index;
+    }
+
+    fn wait(self: *PollSet, timeout_ms: i32) !usize {
+        return std.posix.poll(self.fds[0..self.len], timeout_ms);
+    }
+
+    fn isReadable(self: *const PollSet, slot: ?usize) bool {
+        const index = slot orelse return false;
+        return (self.fds[index].revents & std.posix.POLL.IN) != 0;
+    }
+
+    fn hasActivity(self: *const PollSet, index: usize) bool {
+        const mask = std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL;
+        return (self.fds[index].revents & mask) != 0;
+    }
 };
 
 pub const Terminal = struct {
@@ -56,33 +92,22 @@ pub const Terminal = struct {
         return self.last_window;
     }
 
-    pub fn nextEvent(self: *Terminal) !?Event {
-        var poll_fds: [2]std.posix.pollfd = undefined;
-        poll_fds[0] = .{
-            .fd = self.stdin_fd,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        };
-        const fd_count: usize = if (self.resize_watcher.read_fd >= 0) blk: {
-            poll_fds[1] = .{
-                .fd = self.resize_watcher.read_fd,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            };
-            break :blk 2;
-        } else 1;
+    pub fn nextEvent(self: *Terminal, wake_fd: ?std.posix.fd_t, timeout_ms: i32) !?Event {
+        var poll_set = PollSet{};
+        const stdin_slot = poll_set.add(self.stdin_fd).?;
+        const resize_slot = poll_set.add(self.resize_watcher.readFd());
+        const wake_slot = poll_set.add(wake_fd);
 
-        _ = try std.posix.poll(poll_fds[0..fd_count], -1);
+        if (try poll_set.wait(timeout_ms) == 0) return .tick;
 
-        if (fd_count == 2 and (poll_fds[1].revents & std.posix.POLL.IN) != 0) {
+        if (poll_set.isReadable(resize_slot)) {
             self.resize_watcher.drain();
             self.last_window = detectWindow();
             return .{ .resized = self.last_window };
         }
 
-        const stdin_events = poll_fds[0].revents;
-        const stdin_ready = (stdin_events & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0;
-        if (!stdin_ready) return .ignored;
+        if (poll_set.isReadable(wake_slot)) return .wake;
+        if (!poll_set.hasActivity(stdin_slot)) return .ignored;
 
         const current_window = detectWindow();
         if (!current_window.eql(self.last_window)) {
@@ -181,42 +206,22 @@ fn readByteWithTimeout(fd: std.posix.fd_t, timeout_ms: i32) ?u8 {
 var sigwinch_write_fd = std.atomic.Value(std.posix.fd_t).init(-1);
 
 fn handleSigwinch(_: std.posix.SIG) callconv(.c) void {
-    const fd = sigwinch_write_fd.load(.monotonic);
-    if (fd >= 0) {
-        const marker = [1]u8{'w'};
-        _ = std.c.write(fd, &marker, 1);
-    }
-}
-
-fn setNonBlockingAndCloexec(fd: std.posix.fd_t) void {
-    const status_flags = std.c.fcntl(fd, std.posix.F.GETFL);
-    if (status_flags >= 0) {
-        const nonblock: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
-        _ = std.c.fcntl(fd, std.posix.F.SETFL, status_flags | nonblock);
-    }
-    const fd_flags = std.c.fcntl(fd, std.posix.F.GETFD);
-    if (fd_flags >= 0) {
-        _ = std.c.fcntl(fd, std.posix.F.SETFD, fd_flags | @as(c_int, std.posix.FD_CLOEXEC));
-    }
+    WakePipe.notifyFd(sigwinch_write_fd.load(.monotonic));
 }
 
 const ResizeWatcher = struct {
-    read_fd: std.posix.fd_t = -1,
-    write_fd: std.posix.fd_t = -1,
+    pipe: WakePipe = .{},
     previous_action: std.posix.Sigaction = undefined,
     installed: bool = false,
 
     fn init() ResizeWatcher {
-        var pipe_fds: [2]std.posix.fd_t = undefined;
-        if (std.c.pipe(&pipe_fds) != 0) return .{};
+        const pipe = WakePipe.init();
+        if (pipe.readFd() == null) return .{};
 
-        setNonBlockingAndCloexec(pipe_fds[0]);
-        setNonBlockingAndCloexec(pipe_fds[1]);
-        sigwinch_write_fd.store(pipe_fds[1], .release);
+        sigwinch_write_fd.store(pipe.write_fd, .release);
 
         var watcher = ResizeWatcher{
-            .read_fd = pipe_fds[0],
-            .write_fd = pipe_fds[1],
+            .pipe = pipe,
             .installed = true,
         };
         const action = std.posix.Sigaction{
@@ -234,19 +239,14 @@ const ResizeWatcher = struct {
             sigwinch_write_fd.store(-1, .release);
             self.installed = false;
         }
-        if (self.read_fd >= 0) {
-            _ = std.c.close(self.read_fd);
-            self.read_fd = -1;
-        }
-        if (self.write_fd >= 0) {
-            _ = std.c.close(self.write_fd);
-            self.write_fd = -1;
-        }
+        self.pipe.deinit();
     }
 
-    fn drain(self: *ResizeWatcher) void {
-        if (self.read_fd < 0) return;
-        var discard: [64]u8 = undefined;
-        while (std.c.read(self.read_fd, &discard, discard.len) > 0) {}
+    fn readFd(self: *const ResizeWatcher) ?std.posix.fd_t {
+        return self.pipe.readFd();
+    }
+
+    fn drain(self: *const ResizeWatcher) void {
+        self.pipe.drain();
     }
 };

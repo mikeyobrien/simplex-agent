@@ -57,6 +57,7 @@ pub const Screen = struct {
     }
 
     pub fn renderFrame(self: *Screen, app: *App, window: Window) ![]const u8 {
+        try app.prepareLayout(window.cols);
         try self.syncRowCapacity(window.rows);
         self.frame_buffer.clearRetainingCapacity();
 
@@ -181,27 +182,29 @@ fn appendRow(allocator: std.mem.Allocator, out: *std.ArrayList(u8), row: usize, 
     }
 }
 
-test "redraws history after max_messages overflow with same-length messages" {
-    var app = App{};
+test "redraws history when new same-length entries scroll viewport" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
     var screen = Screen.init(std.testing.allocator);
     defer screen.deinit();
 
     const window = Window{ .rows = 6, .cols = 20 };
     var buf: [16]u8 = undefined;
-    for (0..app_mod.max_messages) |i| {
+    for (0..70) |i| {
         const label = try std.fmt.bufPrint(&buf, "msg-{d:0>3}", .{i});
-        app_mod.sendText(&app, label);
+        try app_mod.sendText(&app, label);
     }
     _ = try screen.renderFrame(&app, window);
 
-    app_mod.sendText(&app, "msg-999");
+    try app_mod.sendText(&app, "msg-999");
     const frame = try screen.renderFrame(&app, window);
 
     try std.testing.expect(std.mem.indexOf(u8, frame, "> msg-999") != null);
 }
 
 test "does not emit clear-to-eol after full-width rows" {
-    var app = App{};
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
     var screen = Screen.init(std.testing.allocator);
     defer screen.deinit();
 
@@ -215,7 +218,8 @@ test "does not emit clear-to-eol after full-width rows" {
 }
 
 test "clears screen and repositions cursor on resize" {
-    var app = App{};
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
     var screen = Screen.init(std.testing.allocator);
     defer screen.deinit();
 

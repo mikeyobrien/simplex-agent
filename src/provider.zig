@@ -1,0 +1,249 @@
+const std = @import("std");
+
+pub const Role = enum {
+    system,
+    user,
+    assistant,
+
+    pub fn wireName(self: Role) []const u8 {
+        return switch (self) {
+            .system => "system",
+            .user => "user",
+            .assistant => "assistant",
+        };
+    }
+};
+
+pub const Message = struct {
+    role: Role,
+    content: []const u8,
+};
+
+pub const ChatRequest = struct {
+    messages: []const Message,
+};
+
+pub const ChatResponse = struct {
+    model: []u8,
+    text: []u8,
+
+    pub fn deinit(self: ChatResponse, allocator: std.mem.Allocator) void {
+        allocator.free(self.model);
+        allocator.free(self.text);
+    }
+};
+
+pub const ChatProvider = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const Error = error{
+        Unavailable,
+        Unauthorized,
+        RateLimited,
+        InvalidResponse,
+        Cancelled,
+        OutOfMemory,
+    };
+
+    pub const VTable = struct {
+        complete: *const fn (
+            ptr: *anyopaque,
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            request: ChatRequest,
+        ) Error!ChatResponse,
+    };
+
+    pub fn complete(
+        self: ChatProvider,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        request: ChatRequest,
+    ) Error!ChatResponse {
+        return self.vtable.complete(self.ptr, allocator, io, request);
+    }
+};
+
+pub const EmbeddingProvider = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const Error = error{
+        Unavailable,
+        Unauthorized,
+        RateLimited,
+        InvalidResponse,
+        Cancelled,
+        OutOfMemory,
+    };
+
+    pub const VTable = struct {
+        modelName: *const fn (ptr: *anyopaque) []const u8,
+        embed: *const fn (
+            ptr: *anyopaque,
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            inputs: []const []const u8,
+        ) Error![][]f32,
+    };
+
+    pub fn modelName(self: EmbeddingProvider) []const u8 {
+        return self.vtable.modelName(self.ptr);
+    }
+
+    pub fn embed(
+        self: EmbeddingProvider,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        inputs: []const []const u8,
+    ) Error![][]f32 {
+        return self.vtable.embed(self.ptr, allocator, io, inputs);
+    }
+
+    pub fn freeEmbeddings(allocator: std.mem.Allocator, vectors: [][]f32) void {
+        for (vectors) |vector| {
+            allocator.free(vector);
+        }
+        allocator.free(vectors);
+    }
+};
+
+pub const ScriptedChatProvider = struct {
+    pub const Step = union(enum) {
+        reply: []const u8,
+        err: ChatProvider.Error,
+    };
+
+    pub const RecordedMessage = struct {
+        role: Role,
+        content: []u8,
+    };
+
+    allocator: std.mem.Allocator,
+    model: []const u8,
+    steps: []const Step,
+    next_index: usize = 0,
+    recorded_requests: std.ArrayList([]RecordedMessage) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, model: []const u8, steps: []const Step) ScriptedChatProvider {
+        return .{
+            .allocator = allocator,
+            .model = model,
+            .steps = steps,
+        };
+    }
+
+    pub fn deinit(self: *ScriptedChatProvider) void {
+        for (self.recorded_requests.items) |messages| {
+            for (messages) |message| {
+                self.allocator.free(message.content);
+            }
+            self.allocator.free(messages);
+        }
+        self.recorded_requests.deinit(self.allocator);
+    }
+
+    pub fn chatProvider(self: *ScriptedChatProvider) ChatProvider {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .complete = completeErased,
+            },
+        };
+    }
+
+    pub fn recordedCount(self: *const ScriptedChatProvider) usize {
+        return self.recorded_requests.items.len;
+    }
+
+    pub fn recordedMessages(self: *const ScriptedChatProvider, call_index: usize) []const RecordedMessage {
+        return self.recorded_requests.items[call_index];
+    }
+
+    fn completeErased(
+        ptr: *anyopaque,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        request: ChatRequest,
+    ) ChatProvider.Error!ChatResponse {
+        _ = io;
+        const self: *ScriptedChatProvider = @ptrCast(@alignCast(ptr));
+        try self.recordRequest(request);
+
+        if (self.next_index >= self.steps.len) return error.Unavailable;
+        const step = self.steps[self.next_index];
+        self.next_index += 1;
+
+        return switch (step) {
+            .reply => |text| .{
+                .model = try allocator.dupe(u8, self.model),
+                .text = try allocator.dupe(u8, text),
+            },
+            .err => |err| err,
+        };
+    }
+
+    fn recordRequest(self: *ScriptedChatProvider, request: ChatRequest) error{OutOfMemory}!void {
+        const copies = try self.allocator.alloc(RecordedMessage, request.messages.len);
+        var copied: usize = 0;
+        errdefer {
+            for (copies[0..copied]) |message| {
+                self.allocator.free(message.content);
+            }
+            self.allocator.free(copies);
+        }
+
+        for (request.messages, 0..) |message, index| {
+            copies[index] = .{
+                .role = message.role,
+                .content = try self.allocator.dupe(u8, message.content),
+            };
+            copied += 1;
+        }
+
+        try self.recorded_requests.append(self.allocator, copies);
+    }
+};
+
+test "scripted provider replays replies and errors in order and records sent messages" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const steps = [_]ScriptedChatProvider.Step{
+        .{ .reply = "```bash\necho hi\n```" },
+        .{ .err = error.RateLimited },
+    };
+    var fake = ScriptedChatProvider.init(allocator, "test-model", &steps);
+    defer fake.deinit();
+
+    const provider = fake.chatProvider();
+    const first_messages = [_]Message{
+        .{ .role = .system, .content = "be concise" },
+        .{ .role = .user, .content = "show echo example" },
+    };
+
+    const first_response = try provider.complete(allocator, io, .{ .messages = &first_messages });
+    defer first_response.deinit(allocator);
+
+    try std.testing.expectEqualStrings("test-model", first_response.model);
+    try std.testing.expectEqualStrings("```bash\necho hi\n```", first_response.text);
+
+    const second_messages = [_]Message{
+        .{ .role = .user, .content = "retry" },
+    };
+    try std.testing.expectError(
+        error.RateLimited,
+        provider.complete(allocator, io, .{ .messages = &second_messages }),
+    );
+    try std.testing.expectError(
+        error.Unavailable,
+        provider.complete(allocator, io, .{ .messages = &second_messages }),
+    );
+
+    try std.testing.expectEqual(@as(usize, 3), fake.recordedCount());
+    try std.testing.expectEqual(@as(usize, 2), fake.recordedMessages(0).len);
+    try std.testing.expectEqual(Role.system, fake.recordedMessages(0)[0].role);
+    try std.testing.expectEqualStrings("show echo example", fake.recordedMessages(0)[1].content);
+    try std.testing.expectEqualStrings("retry", fake.recordedMessages(1)[0].content);
+}
