@@ -147,6 +147,43 @@ pub const OpenAiCompatProvider = struct {
         return response;
     }
 
+    pub fn fetchModels(
+        self: *const OpenAiCompatProvider,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+    ) ChatProvider.Error![][]u8 {
+        if (self.config.base_url.len == 0) return error.InvalidResponse;
+        const url = try modelsUrl(allocator, self.config.base_url);
+        defer allocator.free(url);
+
+        const auth_header = try bearerHeaderValue(allocator, self.config.api_key);
+        defer if (auth_header) |header| allocator.free(header);
+
+        var client: std.http.Client = .{
+            .allocator = allocator,
+            .io = io,
+        };
+        defer client.deinit();
+
+        var response_body: std.Io.Writer.Allocating = .init(allocator);
+        defer response_body.deinit();
+
+        const fetch_result = client.fetch(.{
+            .location = .{ .url = url },
+            .method = .GET,
+            .headers = .{
+                .authorization = if (auth_header) |header| .{ .override = header } else .omit,
+            },
+            .extra_headers = &.{
+                .{ .name = "accept", .value = "application/json" },
+            },
+            .response_writer = &response_body.writer,
+        }) catch |err| return provider_mod.mapFetchError(err);
+
+        try mapHttpStatus(fetch_result.status);
+        return parseModelsResponse(allocator, response_body.written());
+    }
+
     fn completeErased(
         ptr: *anyopaque,
         allocator: std.mem.Allocator,
@@ -161,6 +198,32 @@ pub const OpenAiCompatProvider = struct {
 pub fn chatCompletionsUrl(allocator: std.mem.Allocator, base_url: []const u8) error{OutOfMemory}![]u8 {
     const trimmed = std.mem.trimEnd(u8, base_url, "/");
     return std.fmt.allocPrint(allocator, "{s}/chat/completions", .{trimmed});
+}
+
+pub fn modelsUrl(allocator: std.mem.Allocator, base_url: []const u8) error{OutOfMemory}![]u8 {
+    const trimmed = std.mem.trimEnd(u8, base_url, "/");
+    return std.fmt.allocPrint(allocator, "{s}/models", .{trimmed});
+}
+
+pub fn parseModelsResponse(allocator: std.mem.Allocator, body: []const u8) ChatProvider.Error![][]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return error.InvalidResponse;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidResponse;
+    const data = parsed.value.object.get("data") orelse return error.InvalidResponse;
+    if (data != .array) return error.InvalidResponse;
+
+    var ids: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (ids.items) |id| allocator.free(id);
+        ids.deinit(allocator);
+    }
+    for (data.array.items) |item| {
+        if (item != .object) continue;
+        const id_val = item.object.get("id") orelse continue;
+        if (id_val != .string or id_val.string.len == 0) continue;
+        try ids.append(allocator, try allocator.dupe(u8, id_val.string));
+    }
+    return try ids.toOwnedSlice(allocator);
 }
 
 pub fn encodeChatRequest(
@@ -590,7 +653,7 @@ pub const SseAccumulator = struct {
     }
 };
 
-fn isEventStreamContentType(content_type: ?[]const u8) bool {
+pub fn isEventStreamContentType(content_type: ?[]const u8) bool {
     const raw = content_type orelse return false;
     return std.ascii.startsWithIgnoreCase(std.mem.trimStart(u8, raw, " \t"), "text/event-stream");
 }

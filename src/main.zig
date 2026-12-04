@@ -6,6 +6,7 @@ const acp_protocol_mod = @import("acp/protocol.zig");
 const annotations_mod = @import("tui/annotations.zig");
 const app_mod = @import("tui/app.zig");
 const bash_mod = @import("agent/bash.zig");
+const bedrock_provider_mod = @import("providers/bedrock_provider.zig");
 const block_stream_mod = @import("codeshape/block_stream.zig");
 const chat_mod = @import("agent/chat.zig");
 const cli_mod = @import("cli.zig");
@@ -52,8 +53,6 @@ const Session = chat_mod.Session;
 const Terminal = terminal_mod.Terminal;
 const TurnWorker = turn_worker_mod.TurnWorker;
 
-pub const default_base_url = cli_mod.default_base_url;
-pub const default_model = cli_mod.default_model;
 const spinner_tick_ms: i64 = 80;
 const smooth_scroll_tick_ms: i32 = 16;
 const wheel_scroll_lines: isize = 3;
@@ -390,6 +389,7 @@ const Runtime = struct {
             .quit => outcome.quit = true,
             .prompt => |expanded| {
                 defer expanded.deinit(self.allocator);
+                if (try self.blockIfUnconfigured(outcome)) return;
                 if (try self.worker.startWithPrompt(
                     self.io,
                     self.session,
@@ -404,6 +404,7 @@ const Runtime = struct {
                 }
             },
             .not_a_command => {
+                if (try self.blockIfUnconfigured(outcome)) return;
                 if (try self.worker.start(self.io, self.session, self.app, self.provider)) {
                     self.persistPromptHistory(submitted_snapshot);
                     self.last_spinner_ms = self.nowMs();
@@ -523,6 +524,20 @@ const Runtime = struct {
         try self.screen.render(self.io, self.app, self.window);
     }
 
+    fn setupNotice(self: *const Runtime) ?[]const u8 {
+        if (self.session.use_acp) return null;
+        const active = self.active_provider orelse return null;
+        return providerSetupNotice(active);
+    }
+
+    fn blockIfUnconfigured(self: *Runtime, outcome: *LoopOutcome) !bool {
+        const notice = self.setupNotice() orelse return false;
+        self.app.clearPending();
+        try self.app.appendNotice(notice);
+        outcome.dirty = true;
+        return true;
+    }
+
     fn currentProviderName(self: *const Runtime) []const u8 {
         if (self.session.use_acp) return "agy";
         if (self.active_provider) |p| return p.providerName();
@@ -534,8 +549,8 @@ const Runtime = struct {
             if (self.acp_client) |acp| return acp.modelName();
             return "agy";
         }
-        if (self.active_provider) |p| return p.modelName();
-        return default_model;
+        if (self.active_provider) |p| return p.displayModelLabel();
+        return "no model";
     }
 
     fn setModelErased(ctx: *anyopaque, new_model: []const u8) anyerror!void {
@@ -575,25 +590,46 @@ const Runtime = struct {
             if (acp.effortName()) |eff| self.app.setEffortLabel(eff);
             return std.fmt.allocPrint(allocator, "Switched provider to agy · Model: {s}", .{acp.modelName()});
         }
-        if (!std.ascii.eqlIgnoreCase(target, "chatgpt") and !std.ascii.eqlIgnoreCase(target, "openai")) {
+        if (!std.ascii.eqlIgnoreCase(target, "chatgpt") and
+            !std.ascii.eqlIgnoreCase(target, "openai") and
+            !cli_mod.isBedrockProviderName(target))
+        {
             return error.InvalidProvider;
         }
         const active = self.active_provider orelse return error.Unavailable;
         if (!std.ascii.eqlIgnoreCase(active.providerName(), target)) {
             const env = self.environ_map orelse return error.Unavailable;
-            const cfg = self.loaded_config orelse return error.Unavailable;
-            const replacement = try cli_mod.selectProviderWithOverride(self.allocator, self.io, env, cfg, self.auth_path, target);
+            var fresh_cfg = config_mod.loadForWorkspace(self.allocator, self.io, env) catch null;
+            defer if (fresh_cfg) |*c| c.deinit(self.allocator);
+            const cfg = if (fresh_cfg) |*c| c else (self.loaded_config orelse return error.Unavailable);
+            const replacement = try cli_mod.selectProviderWithOptions(self.allocator, self.io, env, cfg, self.auth_path, .{
+                .provider_override = target,
+            });
             active.deinit();
             active.* = replacement;
             self.provider = active.chatProvider();
         }
         self.session.use_acp = false;
         self.session.provider_name = active.providerName();
-        try self.app.setModelLabel(active.modelName());
+        try self.app.setModelLabel(active.displayModelLabel());
         if (self.session.reasoning_effort) |eff| self.app.setEffortLabel(eff.wireName());
-        return std.fmt.allocPrint(allocator, "Switched provider to {s} · Model: {s}", .{ active.providerName(), active.modelName() });
+        return std.fmt.allocPrint(allocator, "Switched provider to {s} · Model: {s}", .{ active.providerName(), active.displayModelLabel() });
     }
 };
+
+fn providerSetupNotice(active: *const ActiveProvider) ?[]const u8 {
+    if (active.isReady()) return null;
+    if (!active.isConfiguredProvider()) {
+        return "No provider or model configured.\n" ++
+            "Configure a provider before sending prompts:\n" ++
+            "  Bedrock: export AWS_REGION=us-east-1 (with AWS credentials or AWS_BEARER_TOKEN_BEDROCK), then /provider bedrock\n" ++
+            "  OpenAI-compatible: /config set base_url <url>, then /provider openai\n" ++
+            "  ChatGPT: run `simplex-agent login`, then /provider chatgpt\n" ++
+            "  ACP: /provider agy\n" ++
+            "Then run /models and /model <name> (or /config set model <name>).";
+    }
+    return "No model selected for the active provider. Run /models to list available models, then /model <name> (or /config set model <name>).";
+}
 
 fn runHeadlessPrompt(
     allocator: std.mem.Allocator,
@@ -759,13 +795,17 @@ pub fn main(init: std.process.Init) !u8 {
 
     const wants_agy = cli_mod.wantsAgyProvider(chat_flags, init.environ_map, &loaded_config);
 
-    var active_provider = try cli_mod.selectProviderWithOverride(
+    var active_provider = try cli_mod.selectProviderWithOptions(
         allocator,
         io,
         init.environ_map,
         &loaded_config,
         auth_path,
-        chat_flags.provider,
+        .{
+            .provider_override = chat_flags.provider,
+            .model_override = chat_flags.model,
+            .region_override = chat_flags.region,
+        },
     );
     defer active_provider.deinit();
     const provider = active_provider.chatProvider();
@@ -805,7 +845,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer acp_client.deinit();
     acp_client.setEffort(opts.effort.wireName()) catch {};
     if (wants_agy) {
-        if (init.environ_map.get("SIMPLEX_MODEL") orelse init.environ_map.get("SIMPLE_AGENT_MODEL") orelse loaded_config.model) |explicit_model| {
+        if (chat_flags.model orelse init.environ_map.get("SIMPLEX_MODEL") orelse init.environ_map.get("SIMPLE_AGENT_MODEL") orelse loaded_config.model) |explicit_model| {
             acp_client.setModel(explicit_model) catch {};
         }
         acp_client.connect() catch |err| {
@@ -819,7 +859,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     const initial_provider_name: []const u8 = if (wants_agy) "agy" else active_provider.providerName();
-    const initial_model_name: []const u8 = if (wants_agy) acp_client.modelName() else active_provider.modelName();
+    const initial_model_name: []const u8 = if (wants_agy) acp_client.modelName() else active_provider.displayModelLabel();
     const initial_effort_name: []const u8 = if (wants_agy) (acp_client.effortName() orelse opts.effort.wireName()) else opts.effort.wireName();
 
     var app = App.init(allocator);
@@ -879,7 +919,24 @@ pub fn main(init: std.process.Init) !u8 {
     defer worker.deinit();
 
     if (chat_flags.prompt) |prompt_text| {
+        if (!wants_agy) {
+            if (providerSetupNotice(&active_provider)) |notice| {
+                const stderr = std.Io.File.stderr();
+                var err_buf: [1024]u8 = undefined;
+                var err_writer = stderr.writer(io, &err_buf);
+                try err_writer.interface.writeAll(notice);
+                try err_writer.interface.writeByte('\n');
+                try err_writer.interface.flush();
+                return 1;
+            }
+        }
         return try runHeadlessPrompt(allocator, io, init.environ_map, &session, &app, &worker, provider, prompt_text);
+    }
+
+    if (!wants_agy) {
+        if (providerSetupNotice(&active_provider)) |notice| {
+            try app.appendNotice(notice);
+        }
     }
 
     var screen = Screen.init(allocator);
@@ -961,8 +1018,8 @@ test "escape clears selection, discards annotations, jumps back to bottom, and n
     defer screen.deinit();
 
     var concrete = OpenAiCompatProvider.init(.{
-        .base_url = default_base_url,
-        .model = default_model,
+        .base_url = "http://localhost:8000/v1",
+        .model = "test-model",
     });
     const window = app_mod.Window{ .rows = 8, .cols = 60 };
     try app.prepareLayout(window.cols);
@@ -1023,8 +1080,8 @@ test "Ctrl-G expands pasted prompt into external editor, pipes edits back, and p
     defer screen.deinit();
 
     var concrete = OpenAiCompatProvider.init(.{
-        .base_url = default_base_url,
-        .model = default_model,
+        .base_url = "http://localhost:8000/v1",
+        .model = "test-model",
     });
 
     var runtime = Runtime{
@@ -1102,7 +1159,7 @@ test "switching to agy provider connects eagerly, exposes real model, and preser
     defer screen.deinit();
 
     var concrete = OpenAiCompatProvider.init(.{
-        .base_url = default_base_url,
+        .base_url = "http://localhost:8000/v1",
         .model = "gpt-5",
     });
 
@@ -1149,8 +1206,8 @@ test "double Ctrl-C when idle arms exit with timeout, clears draft, disarms on o
     defer screen.deinit();
 
     var concrete = OpenAiCompatProvider.init(.{
-        .base_url = default_base_url,
-        .model = default_model,
+        .base_url = "http://localhost:8000/v1",
+        .model = "test-model",
     });
     const window = app_mod.Window{ .rows = 10, .cols = 60 };
 
@@ -1477,6 +1534,64 @@ test "Runtime /skill:<name> shows concise invocation in TUI, sends expanded SKIL
     try std.testing.expectEqualStrings("/skill:audit inspect scroll.zig", app.pendingText());
 }
 
+test "unconfigured runtime blocks prompt submission with setup notice until provider and model are selected" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var empty_env = std.process.Environ.Map.init(allocator);
+    defer empty_env.deinit();
+    const empty_cfg = config_mod.LoadedConfig{};
+
+    var active = try cli_mod.selectProviderWithOptions(allocator, io, &empty_env, &empty_cfg, null, .{});
+    defer active.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = active.chatProvider(),
+        .active_provider = &active,
+        .environ_map = &empty_env,
+        .loaded_config = &empty_cfg,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 24, .cols = 80 },
+        .last_spinner_ms = 0,
+    };
+
+    _ = app.addPendingSlice("hello world");
+    const blocked = try runtime.handleEvent(.submit);
+    try std.testing.expect(blocked.dirty and !blocked.quit);
+    try std.testing.expect(!worker.isBusy());
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "No provider or model configured") != null);
+
+    try empty_env.put("AWS_REGION", "us-east-1");
+    try empty_env.put("AWS_BEARER_TOKEN_BEDROCK", "test-key");
+    const switched = try Runtime.switchProviderErased(&runtime, allocator, "bedrock");
+    defer allocator.free(switched);
+    try std.testing.expectEqualStrings("Switched provider to bedrock · Model: no model", switched);
+
+    _ = app.addPendingSlice("still no model");
+    const blocked_model = try runtime.handleEvent(.submit);
+    try std.testing.expect(blocked_model.dirty and !blocked_model.quit);
+    try std.testing.expect(!worker.isBusy());
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "No model selected") != null);
+
+    try Runtime.setModelErased(&runtime, "us.anthropic.claude-sonnet-4-6");
+    try std.testing.expect(runtime.setupNotice() == null);
+    try std.testing.expectEqualStrings("us.anthropic.claude-sonnet-4-6", runtime.currentModelName());
+}
+
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(acp_client_mod);
@@ -1485,6 +1600,7 @@ test {
     std.testing.refAllDecls(annotations_mod);
     std.testing.refAllDecls(app_mod);
     std.testing.refAllDecls(bash_mod);
+    std.testing.refAllDecls(bedrock_provider_mod);
     std.testing.refAllDecls(block_stream_mod);
     std.testing.refAllDecls(chat_mod);
     std.testing.refAllDecls(cli_mod);

@@ -22,6 +22,7 @@ pub const Key = enum {
     provider,
     model,
     base_url,
+    region,
 
     pub fn parse(name: []const u8) ?Key {
         return std.meta.stringToEnum(Key, name);
@@ -40,6 +41,7 @@ pub const RawConfig = struct {
     provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
     base_url: ?[]const u8 = null,
+    region: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
 };
 
@@ -52,6 +54,7 @@ pub const LoadedConfig = struct {
     provider: ?[]u8 = null,
     model: ?[]u8 = null,
     base_url: ?[]u8 = null,
+    region: ?[]u8 = null,
     api_key: ?[]u8 = null,
     paths: [][]u8 = &.{},
 
@@ -59,6 +62,7 @@ pub const LoadedConfig = struct {
         if (self.provider) |v| allocator.free(v);
         if (self.model) |v| allocator.free(v);
         if (self.base_url) |v| allocator.free(v);
+        if (self.region) |v| allocator.free(v);
         if (self.api_key) |v| allocator.free(v);
         for (self.paths) |p| allocator.free(p);
         if (self.paths.len > 0) allocator.free(self.paths);
@@ -228,9 +232,10 @@ pub fn validateKeyValue(key: []const u8, value: []const u8) UpdateError!void {
         .effort => parseEffortSetting(value) != .invalid,
         .provider => std.ascii.eqlIgnoreCase(value, "chatgpt") or
             std.ascii.eqlIgnoreCase(value, "openai") or
+            std.ascii.eqlIgnoreCase(value, "bedrock") or
             std.ascii.eqlIgnoreCase(value, "agy") or
             std.ascii.eqlIgnoreCase(value, "agy-acp"),
-        .model, .base_url => std.mem.trim(u8, value, " \t\r\n").len > 0,
+        .model, .base_url, .region => std.mem.trim(u8, value, " \t\r\n").len > 0,
     };
     if (!valid) return error.InvalidValue;
 }
@@ -276,6 +281,7 @@ pub fn setKeyInFile(
         .provider => try replaceOwned(allocator, &current.provider, maybe_value),
         .model => try replaceOwned(allocator, &current.model, maybe_value),
         .base_url => try replaceOwned(allocator, &current.base_url, maybe_value),
+        .region => try replaceOwned(allocator, &current.region, maybe_value),
     }
 
     try writeConfigFile(allocator, io, path, current);
@@ -302,6 +308,7 @@ fn writeConfigFile(
         .provider = cfg.provider,
         .model = cfg.model,
         .base_url = cfg.base_url,
+        .region = cfg.region,
         .api_key = cfg.api_key,
     };
 
@@ -357,6 +364,9 @@ fn mergeLayer(
     }
     if (src.base_url) |val| {
         if (val.len > 0) try replaceOwned(allocator, &dst.base_url, val);
+    }
+    if (src.region) |val| {
+        if (val.len > 0) try replaceOwned(allocator, &dst.region, val);
     }
     if (src.api_key) |val| {
         if (val.len > 0) try replaceOwned(allocator, &dst.api_key, val);

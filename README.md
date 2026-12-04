@@ -13,10 +13,19 @@ zig build run
 
 Zig downloads the pinned QuickJS-ng source on the first build with an empty cache. Subsequent builds reuse the cached source. The compiled executable is written to `zig-out/bin/simplex-agent`.
 
-## Providers & configuration
+## Providers & model selection
 
-Configure a provider via environment variables, CLI flags, or `.simplex/config.json` (`simplex-agent config`):
+Simplex ships with **no hardcoded default model or endpoint**. Configure a provider and select a model via environment variables, CLI flags, `.simplex/config.json` (`simplex-agent config`), or interactively inside the TUI (`/provider`, `/models`, `/model <id>`):
 
+- **Amazon Bedrock (`--provider bedrock`)**
+  Unified provider supporting both Bedrock Runtime (`ConverseStream`: Anthropic Claude, Amazon Nova, Meta Llama, Cohere, Mistral, cross-region inference profiles `us.*`/`eu.*`/`global.*`) and Bedrock Mantle (OpenAI-compatible open-weight models like GPT-OSS, Qwen, GLM, DeepSeek, Kimi) automatically behind one interface. `/models` merges both catalogs and routes each model to the right Bedrock surface automatically. Authenticates with `AWS_BEARER_TOKEN_BEDROCK` or standard AWS IAM/CLI credentials (`aws login`, `AWS_PROFILE`, env keys) via SigV4, with explicit `maxTokens` (`SIMPLEX_BEDROCK_MAX_TOKENS`, default `8192`).
+  ```sh
+  export AWS_REGION=us-east-1
+  # Authenticate with a Bedrock API key OR standard AWS IAM/CLI credentials:
+  export AWS_BEARER_TOKEN_BEDROCK=your-bedrock-api-key
+  simplex-agent --provider bedrock
+  # Inside the TUI: /models then /model <id> (or pass -m <model-id>)
+  ```
 - **OpenAI-compatible endpoint (`--provider openai`)**
   ```sh
   export SIMPLEX_BASE_URL=http://localhost:8000/v1
@@ -27,6 +36,7 @@ Configure a provider via environment variables, CLI flags, or `.simplex/config.j
   ```sh
   simplex-agent login        # or: simplex-agent login --no-browser
   simplex-agent --provider chatgpt
+  # Inside the TUI: /models then /model <id>
   ```
 - **ACP frontend (`--provider agy`)**
   ```sh
@@ -36,12 +46,13 @@ Configure a provider via environment variables, CLI flags, or `.simplex/config.j
 ## Usage
 
 ```sh
-simplex-agent                           # Interactive TUI
-simplex-agent -p "summarize git status" # Single-turn headless run
-simplex-agent --effort high             # none|minimal|low|medium|high|xhigh
-simplex-agent --layout calm             # ordinary|clause_breaks|codeshape|calm
-simplex-agent mcp serve                 # Expose Simplex codemode & recall over stdio MCP
-simplex-agent --help                    # Full CLI and environment reference
+simplex-agent                                      # Interactive TUI
+simplex-agent -p "summarize git status"            # Single-turn headless run
+simplex-agent --provider bedrock -m <model-id>     # Explicit provider and model
+simplex-agent --effort high                        # none|minimal|low|medium|high|xhigh
+simplex-agent --layout calm                        # ordinary|clause_breaks|codeshape|calm
+simplex-agent mcp serve                            # Expose Simplex codemode & recall over stdio MCP
+simplex-agent --help                               # Full CLI and environment reference
 ```
 
 ### Codemode, MCP, and durable journals

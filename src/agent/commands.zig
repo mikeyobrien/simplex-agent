@@ -171,7 +171,7 @@ pub const help_text =
     \\  /tool-reasoning [mode]                   Show or switch tool reasoning (single_line, codeshape)
     \\  /effort [level]                          Show or switch reasoning effort (none, minimal, low, medium, high, xhigh)
     \\  /config [set|unset] [--local] <k> [v]    Show or edit .simplex/config.json
-    \\  /provider [agy|chatgpt|openai]           Show or switch active provider mid-session
+    \\  /provider [agy|bedrock|chatgpt|openai]   Show or switch active provider mid-session
     \\  /acp reset                               Restart the agy ACP subprocess and start a fresh ACP session
     \\  /model [name]                            Show or switch the active model
     \\  /models                                  List available models from the active provider
@@ -291,7 +291,7 @@ fn parseMcpAction(arg: []const u8) McpAction {
     return .usage;
 }
 
-const known_keys_hint = "layout, reasoning, tool_reasoning, tool_reasoning_lines, effort, provider, model, base_url";
+const known_keys_hint = "layout, reasoning, tool_reasoning, tool_reasoning_lines, effort, provider, model, base_url, region";
 
 fn consumeConfigScope(tokens: []const []const u8, idx: *usize) config_mod.Scope {
     if (idx.* < tokens.len) {
@@ -585,7 +585,7 @@ fn executeEffortCommand(ctx: Context, arg: EffortArg) error{OutOfMemory}!void {
 
 fn executeProviderCommand(ctx: Context, maybe_target: ?[]const u8) error{OutOfMemory}!void {
     const target = maybe_target orelse {
-        try appendFormatted(ctx, "Provider: {s} · Model: {s} (use /provider agy|chatgpt|openai)", .{ ctx.provider_name, ctx.model_name });
+        try appendFormatted(ctx, "Provider: {s} · Model: {s} (use /provider agy|bedrock|chatgpt|openai)", .{ ctx.provider_name, ctx.model_name });
         return;
     };
     const switcher = ctx.switch_provider orelse {
@@ -1120,7 +1120,7 @@ fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) e
                 }
             }
         },
-        .provider, .base_url => {},
+        .provider, .base_url, .region => {},
     }
 }
 

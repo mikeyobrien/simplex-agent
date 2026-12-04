@@ -10,14 +10,13 @@ const StreamSink = provider_mod.StreamSink;
 
 pub const default_endpoint = "https://chatgpt.com/backend-api/codex/responses";
 pub const default_models_endpoint = "https://chatgpt.com/backend-api/codex/models?client_version=1.0.0";
-pub const default_model = "gpt-6.2-sol";
 pub const default_user_agent = "codex_cli_rs/1.0.0";
 pub const default_instructions = "You are a helpful assistant.";
 
 pub const Config = struct {
     endpoint: []const u8 = default_endpoint,
     models_endpoint: []const u8 = default_models_endpoint,
-    model: []const u8 = default_model,
+    model: []const u8 = "",
     oauth_config: oauth.OAuthConfig = .{},
     auth_path: ?[]const u8 = null,
 };
@@ -55,6 +54,7 @@ pub const ChatGptProvider = struct {
         io: std.Io,
         request: ChatRequest,
     ) ChatProvider.Error!ChatResponse {
+        if (self.config.model.len == 0) return error.InvalidResponse;
         var active_creds = try self.acquireValidCredentials(allocator, io, false);
         defer active_creds.deinit(allocator);
 
@@ -1006,20 +1006,20 @@ test "encodes reasoning.effort in ChatGPT Responses requests only when configure
     const allocator = std.testing.allocator;
     const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
 
-    const with_effort = try encodeResponsesRequest(allocator, default_model, .{
+    const with_effort = try encodeResponsesRequest(allocator, "test-codex-model", .{
         .messages = &msgs,
         .reasoning_effort = .high,
     });
     defer allocator.free(with_effort);
     try std.testing.expect(std.mem.indexOf(u8, with_effort, "\"reasoning\":{\"effort\":\"high\"}") != null);
 
-    const without_effort = try encodeResponsesRequest(allocator, default_model, .{
+    const without_effort = try encodeResponsesRequest(allocator, "test-codex-model", .{
         .messages = &msgs,
     });
     defer allocator.free(without_effort);
     try std.testing.expect(std.mem.indexOf(u8, without_effort, "\"reasoning\"") == null);
 
-    const with_summary = try encodeResponsesRequest(allocator, default_model, .{
+    const with_summary = try encodeResponsesRequest(allocator, "test-codex-model", .{
         .messages = &msgs,
         .reasoning_effort = .medium,
         .include_reasoning_summary = true,

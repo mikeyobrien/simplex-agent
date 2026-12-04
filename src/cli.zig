@@ -1,4 +1,5 @@
 const std = @import("std");
+const bedrock_provider_mod = @import("providers/bedrock_provider.zig");
 const chatgpt_oauth_mod = @import("providers/chatgpt_oauth.zig");
 const chatgpt_provider_mod = @import("providers/chatgpt_provider.zig");
 const codeshape_mod = @import("codeshape/codeshape.zig");
@@ -7,21 +8,67 @@ const openai_compat_mod = @import("providers/openai_compat.zig");
 const provider_mod = @import("providers/provider.zig");
 const tool_card_mod = @import("tui/tool_card.zig");
 
+const BedrockProvider = bedrock_provider_mod.BedrockProvider;
 const ChatGptProvider = chatgpt_provider_mod.ChatGptProvider;
 const OpenAiCompatProvider = openai_compat_mod.OpenAiCompatProvider;
 
-pub const default_base_url = "http://localhost:8000/v1";
-pub const default_model = "inkling-2-mini";
-
-fn loadProviderConfig(
+fn resolveExplicitModel(
     environ_map: *const std.process.Environ.Map,
     cfg: *const config_mod.LoadedConfig,
-) openai_compat_mod.Config {
+    model_override: ?[]const u8,
+) []const u8 {
+    return model_override orelse
+        environ_map.get("SIMPLEX_MODEL") orelse
+        environ_map.get("SIMPLE_AGENT_MODEL") orelse
+        cfg.model orelse
+        "";
+}
+
+fn resolveExplicitBaseUrl(
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
+) ?[]const u8 {
+    return environ_map.get("SIMPLEX_BASE_URL") orelse
+        environ_map.get("SIMPLE_AGENT_BASE_URL") orelse
+        cfg.base_url;
+}
+
+fn resolveExplicitRegion(
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
+    region_override: ?[]const u8,
+) ?[]const u8 {
+    return region_override orelse
+        environ_map.get("SIMPLEX_BEDROCK_REGION") orelse
+        environ_map.get("AWS_REGION") orelse
+        environ_map.get("AWS_DEFAULT_REGION") orelse
+        cfg.region;
+}
+
+fn parseBedrockMaxTokens(environ_map: *const std.process.Environ.Map) u32 {
+    if (environ_map.get("SIMPLEX_BEDROCK_MAX_TOKENS")) |raw| {
+        const parsed = std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return bedrock_provider_mod.default_max_tokens;
+        if (parsed > 0) return parsed;
+    }
+    return bedrock_provider_mod.default_max_tokens;
+}
+
+fn loadBedrockAuth(environ_map: *const std.process.Environ.Map) bedrock_provider_mod.Auth {
     return .{
-        .base_url = environ_map.get("SIMPLEX_BASE_URL") orelse environ_map.get("SIMPLE_AGENT_BASE_URL") orelse cfg.base_url orelse default_base_url,
-        .model = environ_map.get("SIMPLEX_MODEL") orelse environ_map.get("SIMPLE_AGENT_MODEL") orelse cfg.model orelse default_model,
-        .api_key = environ_map.get("SIMPLEX_API_KEY") orelse environ_map.get("SIMPLE_AGENT_API_KEY") orelse cfg.api_key,
+        .bearer_token = environ_map.get("AWS_BEARER_TOKEN_BEDROCK") orelse environ_map.get("SIMPLEX_BEDROCK_API_KEY"),
+        .access_key_id = environ_map.get("AWS_ACCESS_KEY_ID"),
+        .secret_access_key = environ_map.get("AWS_SECRET_ACCESS_KEY"),
+        .session_token = environ_map.get("AWS_SESSION_TOKEN"),
+        .aws_profile = environ_map.get("AWS_PROFILE"),
     };
+}
+
+fn hasBedrockEnvSignal(environ_map: *const std.process.Environ.Map) bool {
+    if (environ_map.get("AWS_BEARER_TOKEN_BEDROCK") != null) return true;
+    if (environ_map.get("SIMPLEX_BEDROCK_API_KEY") != null) return true;
+    if (environ_map.get("SIMPLEX_BEDROCK_REGION") != null) return true;
+    if (environ_map.get("SIMPLEX_BEDROCK_ENDPOINT") != null) return true;
+    return false;
 }
 
 fn loadOAuthConfig(environ_map: *const std.process.Environ.Map) chatgpt_oauth_mod.OAuthConfig {
@@ -61,6 +108,8 @@ pub const ChatFlags = struct {
     show_reasoning: ?bool = null,
     effort: ?EffortFlag = null,
     provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    region: ?[]const u8 = null,
     prompt: ?[]const u8 = null,
 };
 
@@ -142,6 +191,16 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
         if (consumeFlagValue(args, &i, "--provider")) |raw| {
             if (!isValidProviderName(raw)) return null;
             flags.provider = raw;
+            continue;
+        }
+        if (consumeFlagValue(args, &i, "--model") orelse consumeFlagValue(args, &i, "-m")) |raw| {
+            if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return null;
+            flags.model = raw;
+            continue;
+        }
+        if (consumeFlagValue(args, &i, "--region")) |raw| {
+            if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return null;
+            flags.region = raw;
             continue;
         }
         if (consumeFlagValue(args, &i, "--prompt") orelse consumeFlagValue(args, &i, "-p")) |raw| {
@@ -230,34 +289,74 @@ fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
     return false;
 }
 
+fn unconfiguredComplete(
+    _: *anyopaque,
+    _: std.mem.Allocator,
+    _: std.Io,
+    _: provider_mod.ChatRequest,
+) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+    return error.Unauthorized;
+}
+
 pub const ActiveProvider = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     owned_model: ?[]u8 = null,
+    owned_region: ?[]u8 = null,
+    owned_base_url: ?[]u8 = null,
     inner: union(enum) {
+        unconfigured,
         openai: OpenAiCompatProvider,
         chatgpt: ChatGptProvider,
+        bedrock: BedrockProvider,
     },
 
     pub fn chatProvider(self: *ActiveProvider) provider_mod.ChatProvider {
         return switch (self.inner) {
+            .unconfigured => .{
+                .ptr = self,
+                .vtable = &.{ .complete = unconfiguredComplete },
+            },
             .openai => |*p| p.chatProvider(),
             .chatgpt => |*p| p.chatProvider(),
+            .bedrock => |*p| p.chatProvider(),
+        };
+    }
+
+    pub fn isConfiguredProvider(self: *const ActiveProvider) bool {
+        return self.inner != .unconfigured;
+    }
+
+    pub fn isReady(self: *const ActiveProvider) bool {
+        return switch (self.inner) {
+            .unconfigured => false,
+            .openai => |*p| p.config.base_url.len > 0 and p.config.model.len > 0,
+            .chatgpt => |*p| p.config.model.len > 0,
+            .bedrock => |*p| p.config.region.len > 0 and p.config.model.len > 0,
         };
     }
 
     pub fn providerName(self: *const ActiveProvider) []const u8 {
         return switch (self.inner) {
+            .unconfigured => "none",
             .openai => "openai",
             .chatgpt => "chatgpt",
+            .bedrock => "bedrock",
         };
     }
 
     pub fn modelName(self: *const ActiveProvider) []const u8 {
         return switch (self.inner) {
+            .unconfigured => "",
             .openai => |*p| p.config.model,
             .chatgpt => |*p| p.config.model,
+            .bedrock => |*p| p.config.model,
         };
+    }
+
+    pub fn displayModelLabel(self: *const ActiveProvider) []const u8 {
+        const name = self.modelName();
+        return if (name.len > 0) name else "no model";
     }
 
     pub fn setModel(self: *ActiveProvider, new_model: []const u8) error{OutOfMemory}!void {
@@ -265,8 +364,10 @@ pub const ActiveProvider = struct {
         if (self.owned_model) |prev| self.allocator.free(prev);
         self.owned_model = duped;
         switch (self.inner) {
+            .unconfigured => {},
             .openai => |*p| p.config.model = duped,
             .chatgpt => |*p| p.config.model = duped,
+            .bedrock => |*p| p.config.model = duped,
         }
     }
 
@@ -278,8 +379,16 @@ pub const ActiveProvider = struct {
     pub fn listModelsErased(ctx: *anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
         const self: *ActiveProvider = @ptrCast(@alignCast(ctx));
         return switch (self.inner) {
-            .openai => null,
+            .unconfigured => null,
+            .openai => |*p| p.fetchModels(allocator, self.io) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            },
             .chatgpt => |*p| p.fetchModels(allocator, self.io) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            },
+            .bedrock => |*p| p.fetchModels(allocator, self.io) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => null,
             },
@@ -288,9 +397,12 @@ pub const ActiveProvider = struct {
 
     pub fn deinit(self: *ActiveProvider) void {
         if (self.owned_model) |prev| self.allocator.free(prev);
+        if (self.owned_region) |prev| self.allocator.free(prev);
+        if (self.owned_base_url) |prev| self.allocator.free(prev);
         switch (self.inner) {
-            .openai => {},
+            .unconfigured, .openai => {},
             .chatgpt => |*p| p.deinit(),
+            .bedrock => |*p| p.deinit(),
         }
     }
 };
@@ -299,8 +411,13 @@ pub fn isAgyProviderName(name: []const u8) bool {
     return std.ascii.eqlIgnoreCase(name, "agy") or std.ascii.eqlIgnoreCase(name, "agy-acp");
 }
 
+pub fn isBedrockProviderName(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "bedrock");
+}
+
 pub fn isValidProviderName(name: []const u8) bool {
     return isAgyProviderName(name) or
+        isBedrockProviderName(name) or
         std.ascii.eqlIgnoreCase(name, "chatgpt") or
         std.ascii.eqlIgnoreCase(name, "openai") or
         std.ascii.eqlIgnoreCase(name, "auto");
@@ -315,6 +432,12 @@ pub fn wantsAgyProvider(
     return isAgyProviderName(raw);
 }
 
+pub const SelectOptions = struct {
+    provider_override: ?[]const u8 = null,
+    model_override: ?[]const u8 = null,
+    region_override: ?[]const u8 = null,
+};
+
 pub fn selectProvider(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -322,7 +445,7 @@ pub fn selectProvider(
     cfg: *const config_mod.LoadedConfig,
     auth_path: ?[]const u8,
 ) !ActiveProvider {
-    return selectProviderWithOverride(allocator, io, environ_map, cfg, auth_path, null);
+    return selectProviderWithOptions(allocator, io, environ_map, cfg, auth_path, .{});
 }
 
 pub fn selectProviderWithOverride(
@@ -333,47 +456,165 @@ pub fn selectProviderWithOverride(
     auth_path: ?[]const u8,
     provider_override: ?[]const u8,
 ) !ActiveProvider {
-    const raw_requested = provider_override orelse environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider;
+    return selectProviderWithOptions(allocator, io, environ_map, cfg, auth_path, .{
+        .provider_override = provider_override,
+    });
+}
+
+pub fn selectProviderWithOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
+    auth_path: ?[]const u8,
+    options: SelectOptions,
+) !ActiveProvider {
+    const raw_requested = options.provider_override orelse environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider;
     const requested: ?[]const u8 = if (raw_requested) |name|
         if (isAgyProviderName(name) or std.ascii.eqlIgnoreCase(name, "auto")) null else name
     else
         null;
-    const has_explicit_base_url = environ_map.get("SIMPLEX_BASE_URL") != null or
-        environ_map.get("SIMPLE_AGENT_BASE_URL") != null or
-        cfg.base_url != null;
 
-    const want_chatgpt = if (requested) |name|
-        std.ascii.eqlIgnoreCase(name, "chatgpt")
-    else
-        !has_explicit_base_url;
+    const explicit_model = resolveExplicitModel(environ_map, cfg, options.model_override);
+    const explicit_base_url = resolveExplicitBaseUrl(environ_map, cfg);
+    const explicit_region = resolveExplicitRegion(environ_map, cfg, options.region_override);
 
-    if (want_chatgpt) {
-        if (auth_path) |path| {
-            if (try chatgpt_oauth_mod.loadCredentials(allocator, io, path)) |creds| {
-                const model = environ_map.get("SIMPLEX_MODEL") orelse environ_map.get("SIMPLE_AGENT_MODEL") orelse cfg.model orelse chatgpt_provider_mod.default_model;
-                const endpoint = environ_map.get("SIMPLEX_CHATGPT_ENDPOINT") orelse chatgpt_provider_mod.default_endpoint;
-                return .{
-                    .allocator = allocator,
-                    .io = io,
-                    .inner = .{ .chatgpt = ChatGptProvider.init(allocator, .{
-                        .endpoint = endpoint,
-                        .model = model,
-                        .oauth_config = loadOAuthConfig(environ_map),
-                        .auth_path = path,
-                    }, creds) },
-                };
-            }
+    if (requested) |name| {
+        if (isBedrockProviderName(name)) {
+            const region = explicit_region orelse {
+                try printStderr(io, "Bedrock requires a region. Set AWS_REGION (or --region / `simplex-agent config set region <region>`).\n");
+                return error.MissingRegion;
+            };
+            return try initBedrockProvider(
+                allocator,
+                io,
+                environ_map,
+                cfg,
+                region,
+                explicit_model,
+            );
         }
-        if (requested != null) {
+        if (std.ascii.eqlIgnoreCase(name, "chatgpt")) {
+            if (auth_path) |path| {
+                if (try chatgpt_oauth_mod.loadCredentials(allocator, io, path)) |creds| {
+                    return try initChatGptProvider(allocator, io, environ_map, path, creds, explicit_model);
+                }
+            }
             try printStderr(io, "Not logged in to ChatGPT. Run `simplex-agent login` first.\n");
             return error.NotLoggedIn;
+        }
+        if (std.ascii.eqlIgnoreCase(name, "openai")) {
+            const base_url = explicit_base_url orelse {
+                try printStderr(io, "OpenAI-compatible provider requires SIMPLEX_BASE_URL (or `simplex-agent config set base_url <url>`).\n");
+                return error.MissingBaseUrl;
+            };
+            return try initOpenAiProvider(allocator, io, environ_map, cfg, base_url, explicit_model);
+        }
+        return error.InvalidProvider;
+    }
+
+    if (explicit_base_url) |base_url| {
+        return try initOpenAiProvider(allocator, io, environ_map, cfg, base_url, explicit_model);
+    }
+
+    if (explicit_region) |region| {
+        if (hasBedrockEnvSignal(environ_map)) {
+            return try initBedrockProvider(allocator, io, environ_map, cfg, region, explicit_model);
+        }
+    }
+
+    if (auth_path) |path| {
+        if (try chatgpt_oauth_mod.loadCredentials(allocator, io, path)) |creds| {
+            return try initChatGptProvider(allocator, io, environ_map, path, creds, explicit_model);
         }
     }
 
     return .{
         .allocator = allocator,
         .io = io,
-        .inner = .{ .openai = OpenAiCompatProvider.init(loadProviderConfig(environ_map, cfg)) },
+        .inner = .unconfigured,
+    };
+}
+
+fn initOpenAiProvider(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
+    base_url: []const u8,
+    model: []const u8,
+) error{OutOfMemory}!ActiveProvider {
+    const owned_base = try allocator.dupe(u8, base_url);
+    errdefer allocator.free(owned_base);
+    const owned_model = if (model.len > 0) try allocator.dupe(u8, model) else null;
+    return .{
+        .allocator = allocator,
+        .io = io,
+        .owned_model = owned_model,
+        .owned_base_url = owned_base,
+        .inner = .{ .openai = OpenAiCompatProvider.init(.{
+            .base_url = owned_base,
+            .model = owned_model orelse "",
+            .api_key = environ_map.get("SIMPLEX_API_KEY") orelse environ_map.get("SIMPLE_AGENT_API_KEY") orelse cfg.api_key,
+        }) },
+    };
+}
+
+fn initChatGptProvider(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    auth_path: []const u8,
+    creds: chatgpt_oauth_mod.Credentials,
+    model: []const u8,
+) error{OutOfMemory}!ActiveProvider {
+    const owned_model = if (model.len > 0) try allocator.dupe(u8, model) else null;
+    const endpoint = environ_map.get("SIMPLEX_CHATGPT_ENDPOINT") orelse chatgpt_provider_mod.default_endpoint;
+    return .{
+        .allocator = allocator,
+        .io = io,
+        .owned_model = owned_model,
+        .inner = .{ .chatgpt = ChatGptProvider.init(allocator, .{
+            .endpoint = endpoint,
+            .model = owned_model orelse "",
+            .oauth_config = loadOAuthConfig(environ_map),
+            .auth_path = auth_path,
+        }, creds) },
+    };
+}
+
+fn initBedrockProvider(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
+    region: []const u8,
+    model: []const u8,
+) error{OutOfMemory}!ActiveProvider {
+    const owned_region = try allocator.dupe(u8, region);
+    errdefer allocator.free(owned_region);
+    const owned_model = if (model.len > 0) try allocator.dupe(u8, model) else null;
+    errdefer if (owned_model) |m| allocator.free(m);
+    const raw_endpoint = environ_map.get("SIMPLEX_BEDROCK_ENDPOINT") orelse cfg.base_url;
+    const owned_endpoint = if (raw_endpoint) |ep| try allocator.dupe(u8, ep) else null;
+    const api_mode: bedrock_provider_mod.ApiMode = if (environ_map.get("SIMPLEX_BEDROCK_API")) |raw|
+        bedrock_provider_mod.ApiMode.parse(raw) orelse .auto
+    else
+        .auto;
+    return .{
+        .allocator = allocator,
+        .io = io,
+        .owned_model = owned_model,
+        .owned_region = owned_region,
+        .owned_base_url = owned_endpoint,
+        .inner = .{ .bedrock = BedrockProvider.init(allocator, .{
+            .region = owned_region,
+            .model = owned_model orelse "",
+            .api_mode = api_mode,
+            .runtime_endpoint = owned_endpoint,
+            .max_tokens = parseBedrockMaxTokens(environ_map),
+            .auth = loadBedrockAuth(environ_map),
+        }) },
     };
 }
 
@@ -414,16 +655,17 @@ pub fn runConfigCommand(
         defer out.deinit(allocator);
         const header = try std.fmt.allocPrint(
             allocator,
-            "layout = {s}\nreasoning = {s}\ntool_reasoning = {s}\ntool_reasoning_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\n",
+            "layout = {s}\nreasoning = {s}\ntool_reasoning = {s}\ntool_reasoning_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\nregion = {s}\n",
             .{
                 @tagName(opts.layout),
                 if (opts.show_reasoning) "on" else "off",
                 opts.tool_reasoning.name(),
                 lines_label,
                 opts.effort.wireName(),
-                environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider orelse "auto",
-                environ_map.get("SIMPLEX_MODEL") orelse cfg.model orelse "default",
-                environ_map.get("SIMPLEX_BASE_URL") orelse cfg.base_url orelse default_base_url,
+                environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider orelse "(unset)",
+                environ_map.get("SIMPLEX_MODEL") orelse cfg.model orelse "(unset)",
+                environ_map.get("SIMPLEX_BASE_URL") orelse cfg.base_url orelse "(unset)",
+                resolveExplicitRegion(environ_map, &cfg, null) orelse "(unset)",
             },
         );
         defer allocator.free(header);
@@ -523,7 +765,9 @@ pub fn runAuthCommand(
             \\  simplex-agent --tool-reasoning <mode>      Set tool reasoning (single_line, codeshape)
             \\  simplex-agent --tool-reasoning-lines <n>   Max collapsed reasoning lines (0 = unlimited)
             \\  simplex-agent --effort <level>             Set reasoning effort (none, minimal, low, medium, high, xhigh)
-            \\  simplex-agent --provider <name>            Set provider (agy, chatgpt, openai, auto)
+            \\  simplex-agent --provider <name>            Set provider (agy, bedrock, chatgpt, openai, auto)
+            \\  simplex-agent -m, --model <id>             Set model ID
+            \\  simplex-agent --region <region>            Set AWS region for Bedrock
             \\  simplex-agent -p, --prompt <text>          Run a single prompt headlessly and exit
             \\  simplex-agent mcp serve                    Run Simplex stdio MCP server (codemode, recall, proxied MCPs)
             \\  simplex-agent config [set|unset] [...]     Show or edit .simplex/config.json
@@ -533,7 +777,14 @@ pub fn runAuthCommand(
             \\  simplex-agent logout                       Remove stored ChatGPT credentials
             \\
             \\Environment:
-            \\  SIMPLEX_PROVIDER=agy|chatgpt|openai|auto
+            \\  SIMPLEX_PROVIDER=agy|bedrock|chatgpt|openai|auto
+            \\  SIMPLEX_MODEL=<model-id>
+            \\  SIMPLEX_BASE_URL=https://...
+            \\  SIMPLEX_API_KEY=<token>
+            \\  AWS_REGION / SIMPLEX_BEDROCK_REGION=us-east-1
+            \\  AWS_BEARER_TOKEN_BEDROCK / AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY / AWS_PROFILE
+            \\  SIMPLEX_BEDROCK_MAX_TOKENS=8192
+            \\  SIMPLEX_BEDROCK_ENDPOINT=https://...
             \\  SIMPLEX_AGY_BIN=/path/to/agy
             \\  SIMPLEX_LAYOUT=ordinary|clause_breaks|codeshape|calm
             \\  SIMPLEX_REASONING=on|off
@@ -639,4 +890,44 @@ test "parses --tool-reasoning CLI flags for chat mode and rejects invalid values
     const parsed_prompt = parseChatFlags(prompt_args[1..]).?;
     try std.testing.expectEqualStrings("openai", parsed_prompt.provider.?);
     try std.testing.expectEqualStrings("solve task", parsed_prompt.prompt.?);
+
+    const bedrock_args = [_][:0]const u8{ "simplex-agent", "--provider", "bedrock", "--region", "us-east-1", "-m", "us.anthropic.claude-sonnet-4-6" };
+    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&bedrock_args));
+    const parsed_bedrock = parseChatFlags(bedrock_args[1..]).?;
+    try std.testing.expectEqualStrings("bedrock", parsed_bedrock.provider.?);
+    try std.testing.expectEqualStrings("us-east-1", parsed_bedrock.region.?);
+    try std.testing.expectEqualStrings("us.anthropic.claude-sonnet-4-6", parsed_bedrock.model.?);
+}
+
+test "selectProviderWithOptions returns unconfigured when no provider or model is configured and selects Bedrock cleanly" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var empty_env = std.process.Environ.Map.init(allocator);
+    defer empty_env.deinit();
+    const empty_cfg = config_mod.LoadedConfig{};
+
+    var unconf = try selectProviderWithOptions(allocator, io, &empty_env, &empty_cfg, null, .{});
+    defer unconf.deinit();
+    try std.testing.expect(!unconf.isConfiguredProvider());
+    try std.testing.expect(!unconf.isReady());
+    try std.testing.expectEqualStrings("none", unconf.providerName());
+    try std.testing.expectEqualStrings("", unconf.modelName());
+    try std.testing.expectEqualStrings("no model", unconf.displayModelLabel());
+
+    var bedrock_env = std.process.Environ.Map.init(allocator);
+    defer bedrock_env.deinit();
+    try bedrock_env.put("AWS_REGION", "us-west-2");
+    try bedrock_env.put("AWS_BEARER_TOKEN_BEDROCK", "tok-123");
+
+    var bedrock_no_model = try selectProviderWithOptions(allocator, io, &bedrock_env, &empty_cfg, null, .{});
+    defer bedrock_no_model.deinit();
+    try std.testing.expect(bedrock_no_model.isConfiguredProvider());
+    try std.testing.expect(!bedrock_no_model.isReady());
+    try std.testing.expectEqualStrings("bedrock", bedrock_no_model.providerName());
+    try std.testing.expectEqualStrings("no model", bedrock_no_model.displayModelLabel());
+
+    try bedrock_no_model.setModel("us.anthropic.claude-sonnet-4-6");
+    try std.testing.expect(bedrock_no_model.isReady());
+    try std.testing.expectEqualStrings("us.anthropic.claude-sonnet-4-6", bedrock_no_model.modelName());
 }
