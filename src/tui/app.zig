@@ -44,6 +44,8 @@ const working_border_style = "\x1b[2;36m";
 const working_label_style = "\x1b[0;36m";
 const exit_armed_border_style = "\x1b[2;33m";
 const exit_armed_label_style = "\x1b[0;33m";
+const done_border_style = "\x1b[2m" ++ codeshape.palette.string;
+const done_label_style = "\x1b[0m" ++ codeshape.palette.string;
 const user_band_bg = "\x1b[48;2;24;38;54m";
 const placeholder_fg = "\x1b[38;2;111;111;111m";
 const default_fg = "\x1b[39m";
@@ -1385,6 +1387,9 @@ pub const App = struct {
                     break :blk self.notesSeparatorLine(cols, pending_notes);
                 }
                 if (below > 0) {
+                    if (self.hasCompletedPinnedTurn()) {
+                        break :blk self.doneScrollSeparatorLine(cols, below);
+                    }
                     break :blk self.scrollSeparatorLine(cols, below);
                 }
                 break :blk self.plainSeparatorLine(cols);
@@ -1395,6 +1400,45 @@ pub const App = struct {
 
     fn fitsLabeledSeparator(cols: usize, label: []const u8) bool {
         return cols >= 1 + 1 + displayWidth(label) + 1;
+    }
+
+    fn hasCompletedPinnedTurn(self: *const App) bool {
+        if (self.scroll != .auto) return false;
+        var idx = self.entries.items.len;
+        var saw_response = false;
+        while (idx > 0) {
+            idx -= 1;
+            if (self.entries.items[idx].kind == .user_prose) {
+                return saw_response;
+            }
+            saw_response = true;
+        }
+        return false;
+    }
+
+    fn doneScrollSeparatorLine(self: *App, cols: usize, below: usize) []const u8 {
+        var label_buf: [80]u8 = undefined;
+        const full_label = std.fmt.bufPrint(&label_buf, "● Done · ↓ {d} more · click or End", .{below}) catch "● Done · ↓ more";
+        if (fitsLabeledSeparator(cols, full_label)) {
+            return self.renderStyledLabeledSeparator(cols, full_label, self.color, done_border_style, done_label_style);
+        }
+
+        const short_label = std.fmt.bufPrint(&label_buf, "● Done · ↓ {d} more · End", .{below}) catch "● Done · ↓ more";
+        if (fitsLabeledSeparator(cols, short_label)) {
+            return self.renderStyledLabeledSeparator(cols, short_label, self.color, done_border_style, done_label_style);
+        }
+
+        const compact_label = std.fmt.bufPrint(&label_buf, "● Done · ↓ {d} more", .{below}) catch "● Done";
+        if (fitsLabeledSeparator(cols, compact_label)) {
+            return self.renderStyledLabeledSeparator(cols, compact_label, self.color, done_border_style, done_label_style);
+        }
+
+        const minimal_label = std.fmt.bufPrint(&label_buf, "● Done · ↓ {d}", .{below}) catch "● Done";
+        if (fitsLabeledSeparator(cols, minimal_label)) {
+            return self.renderStyledLabeledSeparator(cols, minimal_label, self.color, done_border_style, done_label_style);
+        }
+
+        return self.scrollSeparatorLine(cols, below);
     }
 
     fn scrollSeparatorLine(self: *App, cols: usize, below: usize) []const u8 {
@@ -4197,4 +4241,36 @@ test "appendTurnSummary renders left-anchored worked-for line, stays within narr
             try std.testing.expect(displayWidth(row.text) <= narrow);
         }
     }
+}
+
+test "auto-pinned completed turn embeds green Done before remaining lines and omits it during manual scroll" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+
+    try sendText(&app, "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8");
+    const window = Window{ .rows = 8, .cols = 56 };
+    try app.prepareLayout(window.cols);
+    const before_reply = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, window.rows - 3));
+    defer std.testing.allocator.free(before_reply);
+    try std.testing.expect(std.mem.indexOf(u8, before_reply, "Done") == null);
+
+    try app.appendEntry(.assistant_prose, "```text\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n```");
+    try app.prepareLayout(window.cols);
+    const below = app.rowsBelowViewport(window);
+    try std.testing.expect(below > 0);
+
+    const done_sep_ansi = app.rowText(window, window.rows - 3);
+    try std.testing.expect(std.mem.indexOf(u8, done_sep_ansi, done_label_style) != null);
+    const done_sep = try codeshape.stripAnsi(std.testing.allocator, done_sep_ansi);
+    defer std.testing.allocator.free(done_sep);
+    var expected_buf: [64]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&expected_buf, "● Done · ↓ {d} more · click or End", .{below});
+    try std.testing.expect(std.mem.indexOf(u8, done_sep, expected) != null);
+
+    _ = app.scrollBy(window, 2);
+    try std.testing.expect(app.rowsBelowViewport(window) > 0);
+    const manual_sep = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, window.rows - 3));
+    defer std.testing.allocator.free(manual_sep);
+    try std.testing.expect(std.mem.indexOf(u8, manual_sep, "Done") == null);
+    try std.testing.expect(std.mem.indexOf(u8, manual_sep, "↓ ") != null);
 }

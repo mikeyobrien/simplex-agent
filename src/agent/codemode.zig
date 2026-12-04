@@ -222,7 +222,7 @@ const HostContext = struct {
     ) void {
         const obs = self.opts.observer orelse return;
         const noun = if (hits.len == 1) "match" else "matches";
-        const reason_copy = std.fmt.allocPrint(self.allocator, "\"{s}\" ({d} {s})", .{ query, hits.len, noun }) catch return;
+        const reason_copy = std.fmt.allocPrint(self.allocator, "recall \"{s}\" ({d} {s})", .{ query, hits.len, noun }) catch return;
         const out_copy = formatRecallPreview(self.allocator, query, hits) catch {
             self.allocator.free(reason_copy);
             return;

@@ -3212,12 +3212,12 @@ test "codemode displays script reasoning and live nested bash and recall cards w
             saw_parent = true;
             try std.testing.expect(std.mem.indexOf(u8, row.text, codeshape_mod.palette.bold) != null);
         }
-        if (std.mem.startsWith(u8, row.plain, "  $ echo nested_ok")) {
+        if (std.mem.startsWith(u8, row.plain, "  ● echo nested_ok")) {
             saw_nested_bash = true;
             try std.testing.expect(codeshape_mod.displayWidth(row.plain) <= 52);
             try std.testing.expect(std.mem.indexOf(u8, row.plain, "…") != null);
         }
-        if (std.mem.indexOf(u8, row.plain, "  ? \"xyzzymarker\" (1 match)") != null) {
+        if (std.mem.indexOf(u8, row.plain, "  ● recall \"xyzzymarker\" (1 match)") != null) {
             saw_nested_recall = true;
         }
     }
@@ -3228,7 +3228,7 @@ test "codemode displays script reasoning and live nested bash and recall cards w
     try app.prepareLayout(100);
     var saw_literal_stars = false;
     for (app.rendered_rows.items) |row| {
-        if (std.mem.indexOf(u8, row.plain, "  $ echo nested_ok --long-arg-for-truncation **keep_stars**") != null) {
+        if (std.mem.indexOf(u8, row.plain, "  ● echo nested_ok --long-arg-for-truncation **keep_stars**") != null) {
             saw_literal_stars = true;
         }
     }

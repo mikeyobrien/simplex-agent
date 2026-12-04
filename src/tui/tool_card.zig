@@ -5,6 +5,7 @@ const metrics = @import("../metrics.zig");
 const ansi_reset = "\x1b[0m";
 const ansi_dim = "\x1b[2m";
 const ansi_cyan = "\x1b[36m";
+const ansi_green = codeshape.palette.string;
 const ansi_red = "\x1b[38;2;255;77;141m";
 const ansi_reason_fg = "\x1b[38;2;136;136;136m";
 const ansi_failed_reason_fg = "\x1b[38;2;168;168;168m";
@@ -116,7 +117,7 @@ pub const ToolCard = struct {
         const reason = try collapseOneLine(allocator, cleaned_reason orelse self.command);
         defer allocator.free(reason);
 
-        const glyph = toolGlyph(self.tool_name);
+        const glyph = cardGlyph(self);
 
         return switch (self.state) {
             .running, .success => std.fmt.allocPrint(allocator, "{s} {s}", .{ glyph, reason }),
@@ -136,6 +137,17 @@ pub fn toolGlyph(name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, "codemode")) return "λ";
     if (std.mem.eql(u8, name, "delegate")) return "⋔";
     return "·";
+}
+
+fn usesNestedStatusDot(card: ToolCard) bool {
+    return card.depth > 0 and !std.mem.eql(u8, card.tool_name, "delegate");
+}
+
+pub fn cardGlyph(card: ToolCard) []const u8 {
+    if (usesNestedStatusDot(card)) {
+        return if (card.state == .running) "○" else "●";
+    }
+    return toolGlyph(card.tool_name);
 }
 
 pub fn formatElapsed(buf: []u8, milliseconds: u64, subsecond_ms: bool) []const u8 {
@@ -247,11 +259,11 @@ fn appendCodeShapeHeaderLines(
     color: bool,
     max_lines: ?usize,
 ) error{OutOfMemory}!void {
-    const glyph = toolGlyph(card.tool_name);
+    const glyph = cardGlyph(card);
     const tail = try buildTail(allocator, card, color);
     defer allocator.free(tail);
 
-    const glyph_prefix = try buildGlyphPrefix(allocator, card.state, glyph, color);
+    const glyph_prefix = try buildGlyphPrefix(allocator, card.state, glyph, color, usesNestedStatusDot(card));
     defer allocator.free(glyph_prefix);
     const prefix_cols = codeshape.displayWidth(glyph_prefix);
     if (width <= prefix_cols) {
@@ -502,11 +514,15 @@ fn buildGlyphPrefix(
     state: ToolState,
     glyph: []const u8,
     color: bool,
+    nested: bool,
 ) error{OutOfMemory}![]u8 {
     if (!color) return std.fmt.allocPrint(allocator, "{s} ", .{glyph});
     return switch (state) {
         .running => std.fmt.allocPrint(allocator, "{s}{s}{s} ", .{ ansi_cyan, glyph, ansi_reset }),
-        .success => std.fmt.allocPrint(allocator, "{s}{s}{s} ", .{ ansi_dim, glyph, ansi_reset }),
+        .success => if (nested)
+            std.fmt.allocPrint(allocator, "{s}{s}{s}{s} ", .{ ansi_dim, ansi_green, glyph, ansi_reset })
+        else
+            std.fmt.allocPrint(allocator, "{s}{s}{s} ", .{ ansi_dim, glyph, ansi_reset }),
         .failed => std.fmt.allocPrint(allocator, "{s}{s}{s} ", .{ ansi_red, glyph, ansi_reset }),
     };
 }
@@ -519,11 +535,11 @@ fn renderHeaderLine(
     color: bool,
     literal_text: bool,
 ) error{OutOfMemory}![]u8 {
-    const glyph = toolGlyph(card.tool_name);
+    const glyph = cardGlyph(card);
     const tail = try buildTail(allocator, card, color);
     defer allocator.free(tail);
 
-    const head = try buildHead(allocator, card.state, glyph, reason, color, literal_text);
+    const head = try buildHead(allocator, card.state, glyph, reason, color, literal_text, usesNestedStatusDot(card));
     defer allocator.free(head);
 
     const tail_width = codeshape.displayWidth(tail);
@@ -562,19 +578,23 @@ fn buildHead(
     reason: []const u8,
     color: bool,
     literal_text: bool,
+    nested: bool,
 ) error{OutOfMemory}![]u8 {
     if (reason.len == 0) {
         if (!color) return allocator.dupe(u8, glyph);
         return switch (state) {
             .running => std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_cyan, glyph, ansi_reset }),
-            .success => std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_dim, glyph, ansi_reset }),
+            .success => if (nested)
+                std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ ansi_dim, ansi_green, glyph, ansi_reset })
+            else
+                std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_dim, glyph, ansi_reset }),
             .failed => std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_red, glyph, ansi_reset }),
         };
     }
 
     if (literal_text) {
         if (!color) return std.fmt.allocPrint(allocator, "{s} {s}", .{ glyph, reason });
-        const glyph_prefix = try buildGlyphPrefix(allocator, state, glyph, true);
+        const glyph_prefix = try buildGlyphPrefix(allocator, state, glyph, true, nested);
         defer allocator.free(glyph_prefix);
         const body_fg = if (state == .failed) ansi_failed_reason_fg else ansi_dim ++ ansi_reason_fg;
         return std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ glyph_prefix, body_fg, reason, ansi_reset });
@@ -589,7 +609,7 @@ fn buildHead(
         return std.fmt.allocPrint(allocator, "{s} {s}", .{ glyph, plain });
     }
 
-    const glyph_prefix = try buildGlyphPrefix(allocator, state, glyph, true);
+    const glyph_prefix = try buildGlyphPrefix(allocator, state, glyph, true, nested);
     defer allocator.free(glyph_prefix);
     const toned = try applyToolReasoningTone(allocator, highlighted, state);
     defer allocator.free(toned);
@@ -1181,4 +1201,50 @@ test "renders codemode reasoning brighter (dim default fg) and nested literal to
     defer codeshape.freeRows(allocator, bash_rows);
     try std.testing.expectEqual(@as(usize, 1), bash_rows.len);
     try std.testing.expect(std.mem.indexOf(u8, bash_rows[0], ansi_dim ++ ansi_reason_fg ++ "git status -sb") != null);
+}
+
+test "nested tool cards render state-colored status dots instead of per-tool glyphs" {
+    const allocator = std.testing.allocator;
+
+    const running_bash = ToolCard{
+        .tool_name = @constCast("bash"),
+        .reasoning = @constCast(""),
+        .command = @constCast("zig build test"),
+        .output = @constCast(""),
+        .state = .running,
+        .depth = 1,
+    };
+    const ok_mcp = ToolCard{
+        .tool_name = @constCast("mcp"),
+        .reasoning = @constCast(""),
+        .command = @constCast("hindsight.search_pages"),
+        .output = @constCast(""),
+        .state = .success,
+        .depth = 1,
+    };
+    const fail_bash = ToolCard{
+        .tool_name = @constCast("bash"),
+        .reasoning = @constCast(""),
+        .command = @constCast("zig build lint-check"),
+        .output = @constCast(""),
+        .state = .failed,
+        .exit_code = 1,
+        .depth = 1,
+    };
+
+    const run_rows = try renderCard(allocator, running_bash, 80, true, false, 0, .codeshape, null);
+    defer codeshape.freeRows(allocator, run_rows);
+    try std.testing.expectEqual(@as(usize, 1), run_rows.len);
+    try std.testing.expect(std.mem.startsWith(u8, run_rows[0], "  " ++ ansi_cyan ++ "○" ++ ansi_reset ++ " "));
+
+    const ok_rows = try renderCard(allocator, ok_mcp, 80, true, false, 0, .codeshape, null);
+    defer codeshape.freeRows(allocator, ok_rows);
+    try std.testing.expectEqual(@as(usize, 1), ok_rows.len);
+    try std.testing.expect(std.mem.startsWith(u8, ok_rows[0], "  " ++ ansi_dim ++ ansi_green ++ "●" ++ ansi_reset ++ " "));
+
+    const fail_rows = try renderCard(allocator, fail_bash, 80, true, false, 0, .codeshape, null);
+    defer codeshape.freeRows(allocator, fail_rows);
+    try std.testing.expectEqual(@as(usize, 1), fail_rows.len);
+    try std.testing.expect(std.mem.startsWith(u8, fail_rows[0], "  " ++ ansi_red ++ "●" ++ ansi_reset ++ " "));
+    try std.testing.expect(std.mem.indexOf(u8, fail_rows[0], "✗ exit 1") != null);
 }
