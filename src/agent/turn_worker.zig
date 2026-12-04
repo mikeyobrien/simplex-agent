@@ -3113,13 +3113,13 @@ test "codemode displays script reasoning and live nested bash and recall cards w
     }
     try std.testing.expect(saw_nested_output);
 
-    const offsets = try journal.log.offsets(allocator, journal.session);
+    const offsets = try journal.log.?.offsets(allocator, journal.session);
     defer allocator.free(offsets);
     var saw_turn_end = false;
     var saw_exec_bash_calls = false;
     var saw_tz = false;
     for (offsets) |off| {
-        const rec = try journal.log.read(allocator, off);
+        const rec = try journal.log.?.read(allocator, off);
         defer rec.deinit();
         switch (rec.value.event) {
             .session_start => |s| {
@@ -3219,12 +3219,12 @@ test "TurnWorker runs ACP turns with journal mirroring and hands off delta conte
     try std.testing.expectEqualStrings("Second question on agy", native_second_call[2].content);
     try std.testing.expect(std.mem.indexOf(u8, native_second_call[3].content, "Second question on agy") != null);
 
-    const offsets = try journal.log.offsets(allocator, journal.session);
+    const offsets = try journal.log.?.offsets(allocator, journal.session);
     defer allocator.free(offsets);
     var saw_agy_reply = false;
     var saw_mirrored_bash = false;
     for (offsets) |off| {
-        const rec = try journal.log.read(allocator, off);
+        const rec = try journal.log.?.read(allocator, off);
         defer rec.deinit();
         switch (rec.value.event) {
             .model_reply => |mr| {
@@ -3336,11 +3336,11 @@ test "ACP call_mcp_tool maps simplex codemode and recall to native tool cards an
     }};
     try mirrorAcpToolsToJournal(allocator, io, &writer, rep_off, &tracked, 42);
 
-    const offsets = try writer.log.offsets(allocator, writer.session);
+    const offsets = try writer.log.?.offsets(allocator, writer.session);
     defer allocator.free(offsets);
     var saw_simplex_codemode = false;
     for (offsets) |off| {
-        var rec = try writer.log.read(allocator, off);
+        var rec = try writer.log.?.read(allocator, off);
         defer rec.deinit();
         switch (rec.value.event) {
             .mcp_call => |mc| {
@@ -4112,4 +4112,97 @@ test "context-length overflow triggers working-history compaction while preservi
         if (entry.kind == .execution_result) exec_results += 1;
     }
     try std.testing.expectEqual(@as(usize, 4), exec_results);
+}
+
+test "forked lazy session sends inherited history and mints forked session file only on turn submission" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var parent_id: []u8 = &.{};
+    defer allocator.free(parent_id);
+    {
+        var parent = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "stub" });
+        defer parent.close();
+        parent_id = try allocator.dupe(u8, parent.currentSessionId());
+        const req = try parent.append(.{ .user_request = .{ .text = "remember the codename cobalt" } });
+        _ = try parent.append(.{ .model_reply = .{
+            .model = "stub",
+            .kind = .answer,
+            .text = "Noted codename cobalt.",
+            .request = req,
+            .final = true,
+        } });
+    }
+
+    const fork = (try event_log.loadLatestSessionFork(allocator, io, tmp.dir)).?;
+    defer fork.deinit(allocator);
+
+    const ForkInspectProvider = struct {
+        saw_count: usize = 0,
+        saw_inherited: bool = false,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            req: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.saw_count = req.messages.len;
+            if (req.messages.len == 3 and
+                std.mem.eql(u8, req.messages[0].content, "remember the codename cobalt") and
+                std.mem.eql(u8, req.messages[1].content, "Noted codename cobalt.") and
+                std.mem.eql(u8, req.messages[2].content, "what was the codename?"))
+            {
+                self.saw_inherited = true;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "stub"),
+                .text = try alloc.dupe(u8, "The codename is cobalt."),
+            };
+        }
+    };
+
+    var prov = ForkInspectProvider{};
+    const chat_prov = ChatProvider{ .ptr = &prov, .vtable = &.{ .complete = ForkInspectProvider.complete } };
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.tools = &.{};
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var journal = try event_log.SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{
+        .provider = "openai",
+        .model = "stub",
+        .forked_from = fork.parent_session_id,
+    });
+    defer journal.close();
+    try session.attachFork(&app, fork);
+    try session.attachJournal(&app, &journal);
+
+    try std.testing.expect(!journal.isMaterialized());
+    const ids_before = try event_log.listSessionIds(allocator, io, tmp.dir);
+    defer {
+        for (ids_before) |id| allocator.free(id);
+        allocator.free(ids_before);
+    }
+    try std.testing.expectEqual(@as(usize, 1), ids_before.len);
+
+    typeText(&app, "what was the codename?");
+    try std.testing.expect(try worker.start(io, &session, &app, chat_prov));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expect(journal.isMaterialized());
+    try std.testing.expect(!std.mem.eql(u8, parent_id, journal.currentSessionId()));
+    try std.testing.expectEqual(@as(usize, 3), prov.saw_count);
+    try std.testing.expect(prov.saw_inherited);
+
+    const start_rec = try journal.readRecord(allocator, journal.session);
+    defer start_rec.deinit();
+    try std.testing.expectEqualStrings(parent_id, start_rec.value.event.session_start.forked_from.?);
 }

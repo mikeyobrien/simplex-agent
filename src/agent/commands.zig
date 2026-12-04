@@ -386,7 +386,7 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
             ctx.session.clearHistory();
             ctx.app.clearTranscript();
             if (ctx.session.journal) |journal| {
-                _ = journal.startNewSession(.{
+                journal.prepareNewSession(.{
                     .provider = ctx.provider_name,
                     .model = ctx.model_name,
                     .effort = (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName(),
@@ -529,7 +529,17 @@ fn executeStatusCommand(ctx: Context) error{OutOfMemory}!void {
         const sid = journal.currentSessionId();
         if (sid.len > 0) {
             const short_sid = sid[0..@min(sid.len, 8)];
-            try out.print(ctx.allocator, " · Session: {s}", .{short_sid});
+            if (journal.forkParentSessionId()) |parent| {
+                const short_parent = parent[0..@min(parent.len, 8)];
+                try out.print(ctx.allocator, " · Session: {s} (fork of {s})", .{ short_sid, short_parent });
+            } else {
+                try out.print(ctx.allocator, " · Session: {s}", .{short_sid});
+            }
+        } else if (journal.forkParentSessionId()) |parent| {
+            const short_parent = parent[0..@min(parent.len, 8)];
+            try out.print(ctx.allocator, " · Session: fork of {s} (pending)", .{short_parent});
+        } else {
+            try out.appendSlice(ctx.allocator, " · Session: pending");
         }
     }
 
@@ -707,8 +717,8 @@ fn executeRecallCommand(ctx: Context, query: []const u8) error{OutOfMemory}!void
         try ctx.app.appendEntry(.literal, "Event log is unavailable.");
         return;
     };
-    const started = std.Io.Clock.awake.now(journal.log.io);
-    const hits = recall_mod.search(ctx.allocator, journal.log.io, journal.workspace, .{
+    const started = std.Io.Clock.awake.now(journal.io);
+    const hits = recall_mod.search(ctx.allocator, journal.io, journal.workspace, .{
         .query = query,
         .limit = 5,
     }) catch |err| {
@@ -725,7 +735,7 @@ fn executeRecallCommand(ctx: Context, query: []const u8) error{OutOfMemory}!void
             if (query.len == 0) "recent" else query,
             output_text,
             .failed,
-            elapsedMsSince(journal.log.io, started),
+            elapsedMsSince(journal.io, started),
         );
         return;
     };
@@ -763,7 +773,7 @@ fn executeRecallCommand(ctx: Context, query: []const u8) error{OutOfMemory}!void
         }
     }
 
-    try appendRecallCard(ctx, reasoning, "", out.items, .success, elapsedMsSince(journal.log.io, started));
+    try appendRecallCard(ctx, reasoning, "", out.items, .success, elapsedMsSince(journal.io, started));
 }
 
 fn executeHotspotsCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!void {
@@ -775,7 +785,7 @@ fn executeHotspotsCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemor
         const promote_prefix = "promote ";
         if (std.mem.startsWith(u8, arg, promote_prefix)) {
             const skill_name = std.mem.trim(u8, arg[promote_prefix.len..], " \t");
-            const written = hotspots_mod.promoteHotspotsToSkill(ctx.allocator, journal.log.io, journal.workspace, skill_name, 2) catch |err| {
+            const written = hotspots_mod.promoteHotspotsToSkill(ctx.allocator, journal.io, journal.workspace, skill_name, 2) catch |err| {
                 try appendFormatted(ctx, "Hotspot skill promotion failed: {s}", .{@errorName(err)});
                 return;
             };
@@ -787,8 +797,8 @@ fn executeHotspotsCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemor
         return;
     }
 
-    const started = std.Io.Clock.awake.now(journal.log.io);
-    const report = hotspots_mod.analyzeHotspots(ctx.allocator, journal.log.io, journal.workspace, 2) catch |err| {
+    const started = std.Io.Clock.awake.now(journal.io);
+    const report = hotspots_mod.analyzeHotspots(ctx.allocator, journal.io, journal.workspace, 2) catch |err| {
         try appendFormatted(ctx, "Hotspot analysis failed: {s}", .{@errorName(err)});
         return;
     };
@@ -816,15 +826,15 @@ fn executeHotspotsCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemor
     const noun = if (report.totalPatterns() == 1) "pattern" else "patterns";
     const reasoning = try std.fmt.allocPrint(ctx.allocator, "hotspots across {d} sessions ({d} {s})", .{ report.sessions_scanned, report.totalPatterns(), noun });
     defer ctx.allocator.free(reasoning);
-    try appendRecallCard(ctx, reasoning, "", out.items, .success, elapsedMsSince(journal.log.io, started));
+    try appendRecallCard(ctx, reasoning, "", out.items, .success, elapsedMsSince(journal.io, started));
 }
 
 fn executeStatsCommand(ctx: Context, scope: stats_mod.Scope) error{OutOfMemory}!void {
     const journal = ctx.session.journal;
     const report = if (journal) |j|
-        stats_mod.collect(ctx.allocator, j.log.io, j.workspace, .{
+        stats_mod.collect(ctx.allocator, j.io, j.workspace, .{
             .scope = scope,
-            .active_session_id = j.currentSessionId(),
+            .active_session_id = if (j.currentSessionId().len > 0) j.currentSessionId() else null,
             .registry_path = ctx.stats_registry_path,
         }) catch |err| {
             try appendFormatted(ctx, "Stats unavailable: {s}", .{@errorName(err)});
@@ -1671,4 +1681,79 @@ test "models filter, login command, api_key redaction, and provider/model persis
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/login")));
     try std.testing.expect(fake.login_called);
     try std.testing.expectEqualStrings("Signed in to ChatGPT.", app.copyLatest().?);
+}
+
+test "/new and /clear drop forked session context without minting a session file until interaction" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const event_log_mod = @import("../journal/event_log.zig");
+    var parent_id: []u8 = &.{};
+    defer allocator.free(parent_id);
+    {
+        var parent = try event_log_mod.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "stub" });
+        defer parent.close();
+        parent_id = try allocator.dupe(u8, parent.currentSessionId());
+        const req = try parent.append(.{ .user_request = .{ .text = "prior context question" } });
+        _ = try parent.append(.{ .model_reply = .{
+            .model = "stub",
+            .kind = .answer,
+            .text = "prior context answer",
+            .request = req,
+            .final = true,
+        } });
+    }
+
+    const fork = (try event_log_mod.loadLatestSessionFork(allocator, io, tmp.dir)).?;
+    defer fork.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    var journal = try event_log_mod.SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{
+        .provider = "openai",
+        .model = "stub",
+        .forked_from = fork.parent_session_id,
+    });
+    defer journal.close();
+
+    try session.attachFork(&app, fork);
+    try session.attachJournal(&app, &journal);
+    try std.testing.expectEqual(@as(usize, 2), session.history.items.len);
+    try std.testing.expect(!journal.isMaterialized());
+    try std.testing.expectEqualStrings(parent_id, journal.forkParentSessionId().?);
+
+    const sample_paths = [_][]const u8{};
+    const ctx = Context{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "openai",
+        .model_name = "stub",
+        .instruction_paths = &sample_paths,
+        .io = io,
+    };
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/new")));
+
+    try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.entryCount());
+    try std.testing.expect(!journal.isMaterialized());
+    try std.testing.expect(journal.forkParentSessionId() == null);
+
+    const ids_before_prompt = try event_log_mod.listSessionIds(allocator, io, tmp.dir);
+    defer {
+        for (ids_before_prompt) |id| allocator.free(id);
+        allocator.free(ids_before_prompt);
+    }
+    try std.testing.expectEqual(@as(usize, 1), ids_before_prompt.len);
+
+    _ = try journal.append(.{ .user_request = .{ .text = "brand new root prompt" } });
+    try std.testing.expect(journal.isMaterialized());
+    const start_rec = try journal.readRecord(allocator, journal.session);
+    defer start_rec.deinit();
+    try std.testing.expect(start_rec.value.event.session_start.forked_from == null);
 }

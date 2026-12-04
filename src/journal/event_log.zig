@@ -28,6 +28,7 @@ pub const Usage = struct {
 
 pub const SessionStart = struct {
     session_id: []const u8 = "",
+    forked_from: ?[]const u8 = null,
     cwd: []const u8 = "",
     provider: []const u8 = "",
     model: []const u8 = "",
@@ -1095,13 +1096,282 @@ pub fn detectWorkspaceMeta(allocator: Allocator, io: Io, workspace: Dir) error{O
     };
 }
 
+pub const ForkRole = enum {
+    user,
+    assistant,
+};
+
+pub const ForkedMessage = struct {
+    role: ForkRole,
+    text: []u8,
+
+    pub fn deinit(self: ForkedMessage, allocator: Allocator) void {
+        allocator.free(self.text);
+    }
+};
+
+pub const ForkSnapshot = struct {
+    parent_session_id: []u8,
+    messages: []ForkedMessage,
+
+    pub fn deinit(self: ForkSnapshot, allocator: Allocator) void {
+        allocator.free(self.parent_session_id);
+        for (self.messages) |m| m.deinit(allocator);
+        allocator.free(self.messages);
+    }
+};
+
+const max_fork_chain_depth: usize = 16;
+const max_fork_messages: usize = 40;
+
+const SessionTranscriptScan = struct {
+    allocator: Allocator,
+    forked_from: ?[]u8 = null,
+    saw_user_request: bool = false,
+    messages: std.ArrayList(ForkedMessage) = .empty,
+
+    fn deinit(self: *SessionTranscriptScan) void {
+        if (self.forked_from) |f| self.allocator.free(f);
+        for (self.messages.items) |m| m.deinit(self.allocator);
+        self.messages.deinit(self.allocator);
+    }
+
+    fn onRecord(self: *SessionTranscriptScan, _: Offset, rec: Record) anyerror!void {
+        switch (rec.event) {
+            .session_start => |meta| {
+                if (self.forked_from == null) {
+                    if (meta.forked_from) |parent| {
+                        if (isValidSessionId(parent)) {
+                            self.forked_from = try self.allocator.dupe(u8, parent);
+                        }
+                    }
+                }
+            },
+            .user_request => |req| {
+                const trimmed = std.mem.trim(u8, req.text, " \t\r\n");
+                if (trimmed.len > 0) {
+                    self.saw_user_request = true;
+                    try self.messages.append(self.allocator, .{
+                        .role = .user,
+                        .text = try self.allocator.dupe(u8, req.text),
+                    });
+                }
+            },
+            .model_reply => |reply| {
+                if (reply.kind == .answer) {
+                    const trimmed = std.mem.trim(u8, reply.text, " \t\r\n");
+                    if (trimmed.len > 0) {
+                        try self.messages.append(self.allocator, .{
+                            .role = .assistant,
+                            .text = try self.allocator.dupe(u8, reply.text),
+                        });
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+};
+
+fn scanSessionTranscript(
+    allocator: Allocator,
+    io: Io,
+    sessions_dir: Dir,
+    session_id: []const u8,
+    read_buf: *std.ArrayList(u8),
+    line_arena: *std.heap.ArenaAllocator,
+) !SessionTranscriptScan {
+    var scan = SessionTranscriptScan{ .allocator = allocator };
+    errdefer scan.deinit();
+    try Log.scanSessionFile(
+        allocator,
+        io,
+        sessions_dir,
+        session_id,
+        read_buf,
+        line_arena,
+        &scan,
+        SessionTranscriptScan.onRecord,
+    );
+    return scan;
+}
+
+pub fn loadLatestSessionFork(allocator: Allocator, io: Io, workspace: Dir) !?ForkSnapshot {
+    const ids = try listSessionIds(allocator, io, workspace);
+    defer {
+        for (ids) |id| allocator.free(id);
+        allocator.free(ids);
+    }
+    if (ids.len == 0) return null;
+
+    const sessions_dir = Log.openSessionsDirReadOnly(io, workspace) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer sessions_dir.close(io);
+
+    var read_buf: std.ArrayList(u8) = .empty;
+    defer read_buf.deinit(allocator);
+    var line_arena = std.heap.ArenaAllocator.init(allocator);
+    defer line_arena.deinit();
+
+    var latest_sid: ?[]const u8 = null;
+    var latest_scan: ?SessionTranscriptScan = null;
+    defer if (latest_scan) |*s| s.deinit();
+
+    var idx = ids.len;
+    while (idx > 0) {
+        idx -= 1;
+        var scan = scanSessionTranscript(allocator, io, sessions_dir, ids[idx], &read_buf, &line_arena) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        if (scan.saw_user_request) {
+            latest_sid = ids[idx];
+            latest_scan = scan;
+            break;
+        }
+        scan.deinit();
+    }
+
+    const parent_id = latest_sid orelse return null;
+    var segments: std.ArrayList(std.ArrayList(ForkedMessage)) = .empty;
+    defer {
+        for (segments.items) |*seg| {
+            for (seg.items) |m| m.deinit(allocator);
+            seg.deinit(allocator);
+        }
+        segments.deinit(allocator);
+    }
+
+    var visited: std.ArrayList([]u8) = .empty;
+    defer {
+        for (visited.items) |v| allocator.free(v);
+        visited.deinit(allocator);
+    }
+
+    try visited.append(allocator, try allocator.dupe(u8, parent_id));
+    var next_parent: ?[]u8 = latest_scan.?.forked_from;
+    latest_scan.?.forked_from = null;
+    defer if (next_parent) |p| allocator.free(p);
+
+    try segments.append(allocator, latest_scan.?.messages);
+    latest_scan.?.messages = .empty;
+
+    var depth: usize = 1;
+    while (next_parent) |ancestor_id| : (depth += 1) {
+        if (depth >= max_fork_chain_depth) break;
+        var seen = false;
+        for (visited.items) |v| {
+            if (std.mem.eql(u8, v, ancestor_id)) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) break;
+        try visited.append(allocator, try allocator.dupe(u8, ancestor_id));
+
+        var ancestor_scan = scanSessionTranscript(allocator, io, sessions_dir, ancestor_id, &read_buf, &line_arena) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => break,
+        };
+        const older_parent = ancestor_scan.forked_from;
+        ancestor_scan.forked_from = null;
+        try segments.append(allocator, ancestor_scan.messages);
+        ancestor_scan.messages = .empty;
+        ancestor_scan.deinit();
+
+        allocator.free(ancestor_id);
+        next_parent = older_parent;
+    }
+
+    var combined: std.ArrayList(ForkedMessage) = .empty;
+    errdefer {
+        for (combined.items) |m| m.deinit(allocator);
+        combined.deinit(allocator);
+    }
+
+    var seg_idx = segments.items.len;
+    while (seg_idx > 0) {
+        seg_idx -= 1;
+        const seg = &segments.items[seg_idx];
+        for (seg.items) |m| {
+            try combined.append(allocator, m);
+        }
+        seg.clearRetainingCapacity();
+    }
+
+    if (combined.items.len > max_fork_messages) {
+        const drop = combined.items.len - max_fork_messages;
+        for (combined.items[0..drop]) |m| m.deinit(allocator);
+        std.mem.copyForwards(ForkedMessage, combined.items[0..max_fork_messages], combined.items[drop..]);
+        combined.shrinkRetainingCapacity(max_fork_messages);
+    }
+
+    const owned_parent = try allocator.dupe(u8, parent_id);
+    errdefer allocator.free(owned_parent);
+    const messages = try combined.toOwnedSlice(allocator);
+    return .{
+        .parent_session_id = owned_parent,
+        .messages = messages,
+    };
+}
+
+const OwnedPendingMeta = struct {
+    custom_session_id: ?[]u8 = null,
+    forked_from: ?[]u8 = null,
+    cwd: ?[]u8 = null,
+    provider: ?[]u8 = null,
+    model: ?[]u8 = null,
+    effort: ?[]u8 = null,
+    layout: ?[]u8 = null,
+    tz_offset_min: ?i16 = null,
+    git_branch: ?[]u8 = null,
+    git_head: ?[]u8 = null,
+
+    fn fromSessionStart(allocator: Allocator, meta: SessionStart) error{OutOfMemory}!OwnedPendingMeta {
+        var out: OwnedPendingMeta = .{
+            .tz_offset_min = meta.tz_offset_min,
+        };
+        errdefer out.deinit(allocator);
+        if (meta.session_id.len > 0) out.custom_session_id = try allocator.dupe(u8, meta.session_id);
+        if (meta.forked_from) |v| {
+            if (v.len > 0) out.forked_from = try allocator.dupe(u8, v);
+        }
+        if (meta.cwd.len > 0) out.cwd = try allocator.dupe(u8, meta.cwd);
+        if (meta.provider.len > 0) out.provider = try allocator.dupe(u8, meta.provider);
+        if (meta.model.len > 0) out.model = try allocator.dupe(u8, meta.model);
+        if (meta.effort) |v| out.effort = try allocator.dupe(u8, v);
+        if (meta.layout) |v| out.layout = try allocator.dupe(u8, v);
+        if (meta.git_branch) |v| out.git_branch = try allocator.dupe(u8, v);
+        if (meta.git_head) |v| out.git_head = try allocator.dupe(u8, v);
+        return out;
+    }
+
+    fn deinit(self: *OwnedPendingMeta, allocator: Allocator) void {
+        if (self.custom_session_id) |v| allocator.free(v);
+        if (self.forked_from) |v| allocator.free(v);
+        if (self.cwd) |v| allocator.free(v);
+        if (self.provider) |v| allocator.free(v);
+        if (self.model) |v| allocator.free(v);
+        if (self.effort) |v| allocator.free(v);
+        if (self.layout) |v| allocator.free(v);
+        if (self.git_branch) |v| allocator.free(v);
+        if (self.git_head) |v| allocator.free(v);
+        self.* = .{};
+    }
+};
+
 pub const SessionWriter = struct {
+    allocator: Allocator,
+    io: Io,
     workspace: Dir,
-    log: Log,
-    session: Offset,
+    log: ?Log = null,
+    session: Offset = 0,
     cwd: []u8 = &.{},
     git_branch: ?[]u8 = null,
     git_head: ?[]u8 = null,
+    pending_meta: OwnedPendingMeta = .{},
     mutex: Io.Mutex = .init,
 
     pub fn open(allocator: Allocator, io: Io, workspace: Dir) !SessionWriter {
@@ -1109,119 +1379,168 @@ pub const SessionWriter = struct {
     }
 
     pub fn openWithMeta(allocator: Allocator, io: Io, workspace: Dir, meta: SessionStart) !SessionWriter {
+        var writer = try openLazyWithMeta(allocator, io, workspace, meta);
+        errdefer writer.close();
+        try writer.materializeLocked();
+        return writer;
+    }
+
+    pub fn openLazyWithMeta(allocator: Allocator, io: Io, workspace: Dir, meta: SessionStart) !SessionWriter {
         const ws_dir = try workspace.openDir(io, ".", .{ .iterate = true });
         errdefer ws_dir.close(io);
-
-        const custom_sid: ?[]const u8 = if (meta.session_id.len > 0) meta.session_id else null;
-        var log = try Log.create(allocator, io, ws_dir, custom_sid);
-        errdefer log.close();
 
         const ws = try detectWorkspaceMeta(allocator, io, ws_dir);
         errdefer ws.deinit(allocator);
 
-        var merged = meta;
-        merged.session_id = log.session_id;
-        if (merged.cwd.len == 0) merged.cwd = ws.cwd;
-        if (merged.git_branch == null) merged.git_branch = ws.git_branch;
-        if (merged.git_head == null) merged.git_head = ws.git_head;
-        if (merged.tz_offset_min == null) merged.tz_offset_min = detectLocalTzOffsetMin(io);
-
-        const session_off = try log.startSessionWithMeta(merged);
+        const pending = try OwnedPendingMeta.fromSessionStart(allocator, meta);
         return .{
+            .allocator = allocator,
+            .io = io,
             .workspace = ws_dir,
-            .log = log,
-            .session = session_off,
+            .log = null,
+            .session = 0,
             .cwd = ws.cwd,
             .git_branch = ws.git_branch,
             .git_head = ws.git_head,
+            .pending_meta = pending,
         };
     }
 
+    fn materializeLocked(self: *SessionWriter) !void {
+        if (self.log != null) return;
+
+        var next_log = try Log.create(self.allocator, self.io, self.workspace, self.pending_meta.custom_session_id);
+        errdefer next_log.close();
+
+        const merged = SessionStart{
+            .session_id = next_log.session_id,
+            .forked_from = self.pending_meta.forked_from,
+            .cwd = self.pending_meta.cwd orelse self.cwd,
+            .provider = self.pending_meta.provider orelse "",
+            .model = self.pending_meta.model orelse "",
+            .effort = self.pending_meta.effort,
+            .layout = self.pending_meta.layout,
+            .tz_offset_min = self.pending_meta.tz_offset_min orelse detectLocalTzOffsetMin(self.io),
+            .git_branch = self.pending_meta.git_branch orelse self.git_branch,
+            .git_head = self.pending_meta.git_head orelse self.git_head,
+        };
+
+        const session_off = try next_log.startSessionWithMeta(merged);
+        self.log = next_log;
+        self.session = session_off;
+    }
+
     pub fn close(self: *SessionWriter) void {
-        const allocator = self.log.allocator;
-        const io = self.log.io;
-        if (self.cwd.len > 0) allocator.free(self.cwd);
-        if (self.git_branch) |b| allocator.free(b);
-        if (self.git_head) |h| allocator.free(h);
-        self.log.close();
-        self.workspace.close(io);
+        if (self.cwd.len > 0) self.allocator.free(self.cwd);
+        if (self.git_branch) |b| self.allocator.free(b);
+        if (self.git_head) |h| self.allocator.free(h);
+        self.pending_meta.deinit(self.allocator);
+        if (self.log) |*l| {
+            l.close();
+            self.log = null;
+        }
+        self.workspace.close(self.io);
+    }
+
+    pub fn isMaterialized(self: *const SessionWriter) bool {
+        return self.log != null;
+    }
+
+    pub fn forkParentSessionId(self: *const SessionWriter) ?[]const u8 {
+        return self.pending_meta.forked_from;
     }
 
     pub fn currentSessionId(self: *const SessionWriter) []const u8 {
-        return self.log.session_id;
+        if (self.log) |l| return l.session_id;
+        return "";
     }
 
     pub fn sessionFilePath(self: *const SessionWriter, allocator: Allocator) error{OutOfMemory}![]u8 {
+        const sid = self.currentSessionId();
+        if (sid.len == 0) return allocator.dupe(u8, "");
         return std.fmt.allocPrint(allocator, "{s}/{s}/{s}{s}", .{
             simplex_dir_name,
             sessions_dir_name,
-            self.log.session_id,
+            sid,
             session_file_ext,
         });
     }
 
+    pub fn prepareNewSession(self: *SessionWriter, meta: SessionStart) error{OutOfMemory}!void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const next_pending = try OwnedPendingMeta.fromSessionStart(self.allocator, meta);
+        if (self.log) |*l| {
+            l.close();
+            self.log = null;
+        }
+        self.session = 0;
+        self.pending_meta.deinit(self.allocator);
+        self.pending_meta = next_pending;
+    }
+
     pub fn startNewSession(self: *SessionWriter, meta: SessionStart) WriteError!Offset {
-        self.mutex.lockUncancelable(self.log.io);
-        defer self.mutex.unlock(self.log.io);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
-        const allocator = self.log.allocator;
-        const io = self.log.io;
-        const custom_sid: ?[]const u8 = if (meta.session_id.len > 0) meta.session_id else null;
-        var next_log = Log.create(allocator, io, self.workspace, custom_sid) catch return error.EventLogWriteFailed;
-        errdefer next_log.close();
+        const next_pending = OwnedPendingMeta.fromSessionStart(self.allocator, meta) catch return error.EventLogWriteFailed;
+        if (self.log) |*l| {
+            l.close();
+            self.log = null;
+        }
+        self.session = 0;
+        self.pending_meta.deinit(self.allocator);
+        self.pending_meta = next_pending;
 
-        var merged = meta;
-        merged.session_id = next_log.session_id;
-        if (merged.cwd.len == 0) merged.cwd = self.cwd;
-        if (merged.git_branch == null) merged.git_branch = self.git_branch;
-        if (merged.git_head == null) merged.git_head = self.git_head;
-        if (merged.tz_offset_min == null) merged.tz_offset_min = detectLocalTzOffsetMin(io);
-
-        const next_session = next_log.startSessionWithMeta(merged) catch return error.EventLogWriteFailed;
-        self.log.close();
-        self.log = next_log;
-        self.session = next_session;
-        return next_session;
+        self.materializeLocked() catch return error.EventLogWriteFailed;
+        return self.session;
     }
 
     pub fn unknownBashCalls(self: *SessionWriter, allocator: Allocator) ![]UnknownBashCall {
-        self.mutex.lockUncancelable(self.log.io);
-        defer self.mutex.unlock(self.log.io);
-        return workspaceUnknownBashCalls(allocator, self.log.io, self.workspace, self.log.session_id);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const exclude: ?[]const u8 = if (self.log) |l| l.session_id else null;
+        return workspaceUnknownBashCalls(allocator, self.io, self.workspace, exclude);
     }
 
     pub fn unknownMcpCalls(self: *SessionWriter, allocator: Allocator) ![]UnknownMcpCall {
-        self.mutex.lockUncancelable(self.log.io);
-        defer self.mutex.unlock(self.log.io);
-        return workspaceUnknownMcpCalls(allocator, self.log.io, self.workspace, self.log.session_id);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const exclude: ?[]const u8 = if (self.log) |l| l.session_id else null;
+        return workspaceUnknownMcpCalls(allocator, self.io, self.workspace, exclude);
     }
 
     pub fn entriesSnapshot(self: *SessionWriter, allocator: Allocator) ![]Entry {
-        self.mutex.lockUncancelable(self.log.io);
-        defer self.mutex.unlock(self.log.io);
-        return self.log.entriesSnapshot(allocator);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.log) |*l| return l.entriesSnapshot(allocator);
+        return allocator.alloc(Entry, 0);
     }
 
     pub fn readRecord(self: *SessionWriter, allocator: Allocator, offset: Offset) !std.json.Parsed(Record) {
-        self.mutex.lockUncancelable(self.log.io);
-        defer self.mutex.unlock(self.log.io);
-        return self.log.read(allocator, offset);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.log) |*l| return l.read(allocator, offset);
+        return error.OffsetNotFound;
     }
 
     pub fn writeBlob(self: *SessionWriter, allocator: Allocator, bytes: []const u8) ![]u8 {
-        return @import("event_log.zig").writeBlob(allocator, self.log.io, self.workspace, bytes);
+        return @import("event_log.zig").writeBlob(allocator, self.io, self.workspace, bytes);
     }
 
     pub fn readBlob(self: *SessionWriter, allocator: Allocator, blob_path: []const u8, max_bytes: ?usize) ![]u8 {
-        return @import("event_log.zig").readBlob(allocator, self.log.io, self.workspace, blob_path, max_bytes);
+        return @import("event_log.zig").readBlob(allocator, self.io, self.workspace, blob_path, max_bytes);
     }
 
     pub fn append(self: *SessionWriter, event: Event) WriteError!Offset {
-        self.mutex.lockUncancelable(self.log.io);
-        defer self.mutex.unlock(self.log.io);
-        return self.log.append(.{
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.materializeLocked() catch return error.EventLogWriteFailed;
+        var l = &self.log.?;
+        return l.append(.{
             .session = self.session,
-            .session_id = self.log.session_id,
+            .session_id = l.session_id,
             .event = event,
         }) catch error.EventLogWriteFailed;
     }
@@ -1863,4 +2182,121 @@ test "unresolved mcp_call surfaces on reopen and resolves once linked mcp_result
         allocator.free(resolved);
     }
     try std.testing.expectEqual(@as(usize, 0), resolved.len);
+}
+
+test "openLazyWithMeta mints session id and fork lineage only on first append" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var unused = try SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{
+            .provider = "openai",
+            .model = "stub",
+            .forked_from = "01900000-0000-7000-8000-000000000001",
+        });
+        defer unused.close();
+
+        try std.testing.expect(!unused.isMaterialized());
+        try std.testing.expectEqualStrings("", unused.currentSessionId());
+        try std.testing.expectEqualStrings("01900000-0000-7000-8000-000000000001", unused.forkParentSessionId().?);
+
+        const ids_before = try listSessionIds(allocator, io, tmp.dir);
+        defer {
+            for (ids_before) |id| allocator.free(id);
+            allocator.free(ids_before);
+        }
+        try std.testing.expectEqual(@as(usize, 0), ids_before.len);
+    }
+
+    const ids_after_close = try listSessionIds(allocator, io, tmp.dir);
+    defer {
+        for (ids_after_close) |id| allocator.free(id);
+        allocator.free(ids_after_close);
+    }
+    try std.testing.expectEqual(@as(usize, 0), ids_after_close.len);
+
+    var writer = try SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{
+        .provider = "openai",
+        .model = "stub",
+        .forked_from = "01900000-0000-7000-8000-000000000001",
+    });
+    defer writer.close();
+
+    _ = try writer.append(.{ .user_request = .{ .text = "first forked prompt" } });
+    try std.testing.expect(writer.isMaterialized());
+    try std.testing.expect(writer.currentSessionId().len > 0);
+
+    const start_rec = try writer.readRecord(allocator, writer.session);
+    defer start_rec.deinit();
+    try std.testing.expectEqualStrings("01900000-0000-7000-8000-000000000001", start_rec.value.event.session_start.forked_from.?);
+}
+
+test "loadLatestSessionFork skips empty sessions, follows fork chain, and replays only user and final answer turns" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var root = try SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+            .session_id = "01900000-0000-7000-8000-000000000010",
+            .model = "stub",
+        });
+        defer root.close();
+        const req1 = try root.append(.{ .user_request = .{ .text = "first root question" } });
+        _ = try root.append(.{ .model_reply = .{
+            .model = "stub",
+            .kind = .codemode,
+            .text = "intermediate narration",
+            .request = req1,
+        } });
+        _ = try root.append(.{ .model_reply = .{
+            .model = "stub",
+            .kind = .answer,
+            .text = "first root answer",
+            .request = req1,
+            .final = true,
+        } });
+    }
+
+    {
+        var child = try SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+            .session_id = "01900000-0000-7000-8000-000000000020",
+            .forked_from = "01900000-0000-7000-8000-000000000010",
+            .model = "stub",
+        });
+        defer child.close();
+        const req2 = try child.append(.{ .user_request = .{ .text = "follow up in fork" } });
+        _ = try child.append(.{ .model_reply = .{
+            .model = "stub",
+            .kind = .answer,
+            .text = "fork answer",
+            .request = req2,
+            .final = true,
+        } });
+    }
+
+    {
+        var empty_newer = try SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+            .session_id = "01900000-0000-7000-8000-000000000030",
+            .model = "stub",
+        });
+        defer empty_newer.close();
+    }
+
+    const snap = (try loadLatestSessionFork(allocator, io, tmp.dir)).?;
+    defer snap.deinit(allocator);
+
+    try std.testing.expectEqualStrings("01900000-0000-7000-8000-000000000020", snap.parent_session_id);
+    try std.testing.expectEqual(@as(usize, 4), snap.messages.len);
+    try std.testing.expectEqual(ForkRole.user, snap.messages[0].role);
+    try std.testing.expectEqualStrings("first root question", snap.messages[0].text);
+    try std.testing.expectEqual(ForkRole.assistant, snap.messages[1].role);
+    try std.testing.expectEqualStrings("first root answer", snap.messages[1].text);
+    try std.testing.expectEqual(ForkRole.user, snap.messages[2].role);
+    try std.testing.expectEqualStrings("follow up in fork", snap.messages[2].text);
+    try std.testing.expectEqual(ForkRole.assistant, snap.messages[3].role);
+    try std.testing.expectEqualStrings("fork answer", snap.messages[3].text);
 }

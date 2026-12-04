@@ -740,7 +740,7 @@ test "analyzeHotspots ranks repeated recall queries, retrieved hits, and bash er
         const fail_call = try writer.append(.{ .bash_call = .{ .execution = exec, .command = "zig test src/main.zig" } });
         const fail_res = try writer.append(.{ .bash_result = .{ .call = fail_call, .exit_code = 1, .stdout = "", .stderr = "missing quickjs" } });
         {
-            const p = try writer.log.read(allocator, fail_res);
+            const p = try writer.log.?.read(allocator, fail_res);
             defer p.deinit();
             fail_seqs[i] = p.value.seq;
         }
@@ -748,7 +748,7 @@ test "analyzeHotspots ranks repeated recall queries, retrieved hits, and bash er
         const fix_call = try writer.append(.{ .bash_call = .{ .execution = exec, .command = "zig build test" } });
         const fix_res = try writer.append(.{ .bash_result = .{ .call = fix_call, .exit_code = 0, .stdout = "all tests passed", .stderr = "" } });
         {
-            const p = try writer.log.read(allocator, fix_res);
+            const p = try writer.log.?.read(allocator, fix_res);
             defer p.deinit();
             fix_seqs[i] = p.value.seq;
             hit_target_seqs[i] = fix_seqs[i];
@@ -756,7 +756,7 @@ test "analyzeHotspots ranks repeated recall queries, retrieved hits, and bash er
 
         const rc_off = try writer.append(.{ .recall_call = .{ .execution = exec, .query = "QuickJS build flags", .limit = 5 } });
         {
-            const p = try writer.log.read(allocator, rc_off);
+            const p = try writer.log.?.read(allocator, rc_off);
             defer p.deinit();
             recall_seqs[i] = p.value.seq;
         }

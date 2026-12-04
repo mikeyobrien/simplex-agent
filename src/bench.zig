@@ -689,22 +689,22 @@ fn benchRecallEfficiency(allocator: std.mem.Allocator, io: std.Io) !void {
             else
                 "Routine workspace check and build verification";
 
-            const req_off = try writer.log.append(.{
+            const req_off = try writer.log.?.append(.{
                 .session = writer.session,
                 .timestamp_ms = ts_ms,
                 .event = .{ .user_request = .{ .text = req_text } },
             });
-            const rep_off = try writer.log.append(.{
+            const rep_off = try writer.log.?.append(.{
                 .session = writer.session,
                 .timestamp_ms = ts_ms + 10,
                 .event = .{ .model_reply = .{ .model = "bench-model", .kind = .tool_calls, .text = "", .request = req_off } },
             });
-            const exec_off = try writer.log.append(.{
+            const exec_off = try writer.log.?.append(.{
                 .session = writer.session,
                 .timestamp_ms = ts_ms + 20,
                 .event = .{ .execution = .{ .reply = rep_off } },
             });
-            const call_off = try writer.log.append(.{
+            const call_off = try writer.log.?.append(.{
                 .session = writer.session,
                 .timestamp_ms = ts_ms + 30,
                 .event = .{ .bash_call = .{
@@ -715,7 +715,7 @@ fn benchRecallEfficiency(allocator: std.mem.Allocator, io: std.Io) !void {
 
             if (is_target) {
                 target_blob_path = try event_log.writeBlob(allocator, io, tmp_dir, big_stdout.items);
-                target_res_off = try writer.log.append(.{
+                target_res_off = try writer.log.?.append(.{
                     .session = writer.session,
                     .timestamp_ms = ts_ms + 40,
                     .event = .{ .bash_result = .{
@@ -729,14 +729,14 @@ fn benchRecallEfficiency(allocator: std.mem.Allocator, io: std.Io) !void {
                         .stdout_truncated = true,
                     } },
                 });
-                const p = try writer.log.read(allocator, target_res_off);
+                const p = try writer.log.?.read(allocator, target_res_off);
                 defer p.deinit();
                 target_res_seq = p.value.seq;
                 target_sid = try allocator.dupe(u8, sid);
                 target_turn_id = req_off;
                 target_ts_ms = ts_ms;
             } else {
-                _ = try writer.log.append(.{
+                _ = try writer.log.?.append(.{
                     .session = writer.session,
                     .timestamp_ms = ts_ms + 40,
                     .event = .{ .bash_result = .{
@@ -748,7 +748,7 @@ fn benchRecallEfficiency(allocator: std.mem.Allocator, io: std.Io) !void {
                 });
             }
 
-            _ = try writer.log.append(.{
+            _ = try writer.log.?.append(.{
                 .session = writer.session,
                 .timestamp_ms = ts_ms + 50,
                 .event = .{ .model_reply = .{

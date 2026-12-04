@@ -986,16 +986,26 @@ pub fn main(init: std.process.Init) !u8 {
     session.acp = &acp_client;
     session.use_acp = wants_agy;
 
-    var journal = event_log_mod.SessionWriter.openWithMeta(allocator, io, .cwd(), .{
+    const maybe_fork = event_log_mod.loadLatestSessionFork(allocator, io, .cwd()) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    };
+    defer if (maybe_fork) |fork| fork.deinit(allocator);
+
+    var journal = event_log_mod.SessionWriter.openLazyWithMeta(allocator, io, .cwd(), .{
         .provider = initial_provider_name,
         .model = initial_model_name,
         .effort = initial_effort_name,
         .layout = @tagName(opts.layout),
+        .forked_from = if (maybe_fork) |fork| fork.parent_session_id else null,
     }) catch |err| {
         std.log.err("cannot open .simplex/sessions/: {s}", .{@errorName(err)});
         return err;
     };
     defer journal.close();
+    if (maybe_fork) |fork| {
+        try session.attachFork(&app, fork);
+    }
     try session.attachJournal(&app, &journal);
 
     var worker = TurnWorker.init(allocator);

@@ -257,6 +257,22 @@ pub const Session = struct {
         self.journal = journal;
     }
 
+    pub fn attachFork(self: *Session, app: *App, fork: event_log.ForkSnapshot) error{OutOfMemory}!void {
+        for (fork.messages) |msg| {
+            switch (msg.role) {
+                .user => {
+                    try self.appendHistory(.user, msg.text);
+                    try app.appendEntry(.user_prose, msg.text);
+                },
+                .assistant => {
+                    try self.appendHistory(.assistant, msg.text);
+                    try app.appendEntry(.assistant_prose, msg.text);
+                },
+            }
+        }
+        app.scroll.pinAuto();
+    }
+
     pub fn deinit(self: *Session) void {
         for (self.history.items) |message| {
             message.deinit(self.allocator);
