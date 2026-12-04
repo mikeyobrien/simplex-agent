@@ -13,8 +13,7 @@ pub const max_viewport_rows = 1024;
 pub const separator_char = "─";
 pub const prompt_prefix = "> ";
 pub const note_prompt_prefix = "note> ";
-pub const user_bar = "▎";
-pub const user_gutter = user_bar ++ " ";
+pub const user_gutter = " ";
 pub const spinner_frames = [_][]const u8{
     "⠋",
     "⠙",
@@ -31,7 +30,6 @@ const working_label = "Working";
 const working_border_style = "\x1b[2;36m";
 const working_label_style = "\x1b[0;36m";
 const user_band_bg = "\x1b[48;2;24;38;54m";
-const user_bar_fg = "\x1b[36m";
 const placeholder_fg = "\x1b[38;2;111;111;111m";
 const default_fg = "\x1b[39m";
 const ansi_reset = "\x1b[0m";
@@ -1092,19 +1090,12 @@ pub const App = struct {
 fn styleUserRow(allocator: std.mem.Allocator, plain_row: []const u8, width: usize) error{OutOfMemory}![]u8 {
     const visible_cols = displayWidth(plain_row);
     const pad_cols = width -| visible_cols;
-    const has_bar = std.mem.startsWith(u8, plain_row, user_bar);
-    const body = if (has_bar) plain_row[user_bar.len..] else plain_row;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     try out.appendSlice(allocator, user_band_bg);
-    if (has_bar) {
-        try out.appendSlice(allocator, user_bar_fg);
-        try out.appendSlice(allocator, user_bar);
-        try out.appendSlice(allocator, default_fg);
-    }
-    try out.appendSlice(allocator, body);
+    try out.appendSlice(allocator, plain_row);
     try out.appendNTimes(allocator, ' ', pad_cols);
     try out.appendSlice(allocator, ansi_reset);
     return out.toOwnedSlice(allocator);
@@ -1120,7 +1111,7 @@ pub fn sendText(app: *App, text: []const u8) error{OutOfMemory}!void {
     try app.send();
 }
 
-test "renders submitted user messages in a full-width shaded band with a left bar" {
+test "renders submitted user messages in a full-width shaded band without a vertical bar" {
     var app = App.init(std.testing.allocator);
     defer app.deinit();
 
@@ -1130,8 +1121,8 @@ test "renders submitted user messages in a full-width shaded band with a left ba
     const row = app.rowText(window, 3);
     try std.testing.expectEqualStrings("hi", app.entryText(0));
     try std.testing.expectEqual(@as(usize, 20), displayWidth(row));
-    try std.testing.expect(std.mem.startsWith(u8, row, user_band_bg));
-    try std.testing.expect(std.mem.indexOf(u8, row, user_bar_fg ++ user_bar ++ default_fg ++ " hi") != null);
+    try std.testing.expect(std.mem.startsWith(u8, row, user_band_bg ++ " hi"));
+    try std.testing.expect(std.mem.indexOf(u8, row, "▎") == null);
     try std.testing.expect(std.mem.endsWith(u8, row, ansi_reset));
 }
 
@@ -1227,7 +1218,7 @@ test "replays stored answer at a narrower width without mutating original text" 
     try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 5), codeshape.palette.keyword ++ "because") != null);
     const r8 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(wide, 8));
     defer std.testing.allocator.free(r8);
-    try std.testing.expectEqualStrings("│   echo \"keep\"", r8);
+    try std.testing.expectEqualStrings("  echo \"keep\"", r8);
 
     const narrow = Window{ .rows = 14, .cols = 32 };
     try app.prepareLayout(narrow.cols);
@@ -1239,7 +1230,7 @@ test "replays stored answer at a narrower width without mutating original text" 
     for (0..narrow.rows) |row| {
         const plain_row = try codeshape.stripAnsi(std.testing.allocator, app.rowText(narrow, row));
         defer std.testing.allocator.free(plain_row);
-        if (std.mem.eql(u8, plain_row, "│   echo \"keep\"")) {
+        if (std.mem.eql(u8, plain_row, "  echo \"keep\"")) {
             found_literal = true;
         }
     }
@@ -1297,7 +1288,7 @@ test "preserves nested block quote structure across narrow and wide resizes and 
         try std.testing.expect(displayWidth(text) <= narrow.cols);
         const plain = try codeshape.stripAnsi(std.testing.allocator, text);
         defer std.testing.allocator.free(plain);
-        if (std.mem.eql(u8, plain, "│ │ │     echo \"nested\"")) {
+        if (std.mem.eql(u8, plain, "        echo \"nested\"")) {
             found_narrow_code = true;
         }
     }
@@ -1311,7 +1302,7 @@ test "preserves nested block quote structure across narrow and wide resizes and 
     for (0..wide.rows - 2) |row| {
         const plain = try codeshape.stripAnsi(std.testing.allocator, app.rowText(wide, row));
         defer std.testing.allocator.free(plain);
-        if (std.mem.eql(u8, plain, "│ │ First line with break")) {
+        if (std.mem.eql(u8, plain, "    First line with break")) {
             found_explicit_break_first_line = true;
         }
     }
@@ -1383,20 +1374,20 @@ test "pins long assistant response to the user's last message at row 0 and scrol
     try std.testing.expect(std.mem.indexOf(u8, top_row, "give me 10 lines") != null);
     const row3_initial = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 3));
     defer std.testing.allocator.free(row3_initial);
-    try std.testing.expectEqualStrings("│ line 01", row3_initial);
+    try std.testing.expectEqualStrings("line 01", row3_initial);
     try std.testing.expect(app.rowsBelowViewport(window) > 0);
     try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "more") != null);
 
     try std.testing.expect(app.scrollBy(window, 4));
     const row3_scrolled = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 3));
     defer std.testing.allocator.free(row3_scrolled);
-    try std.testing.expectEqualStrings("│ line 05", row3_scrolled);
+    try std.testing.expectEqualStrings("line 05", row3_scrolled);
 
     try std.testing.expect(app.scrollBy(window, 100));
     try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
     const row4_bottom = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 4));
     defer std.testing.allocator.free(row4_bottom);
-    try std.testing.expectEqualStrings("│ line 10", row4_bottom);
+    try std.testing.expectEqualStrings("line 10", row4_bottom);
     const last_row = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 5));
     defer std.testing.allocator.free(last_row);
     try std.testing.expect(std.mem.startsWith(u8, last_row, "────"));

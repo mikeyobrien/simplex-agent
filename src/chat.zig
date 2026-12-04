@@ -797,7 +797,8 @@ test "shapes explanatory prose and keeps fenced bash answer verbatim in the term
     try std.testing.expect(std.mem.indexOf(u8, frame, codeshape_mod.palette.keyword ++ "before") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, codeshape_mod.palette.keyword ++ "because") != null);
     try std.testing.expect(std.mem.indexOf(u8, plain_frame, "─ bash ─") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plain_frame, "│     echo hello") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_frame, "    echo hello") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_frame, "│") == null);
     try std.testing.expectEqualStrings(reply, app.entryText(1));
 }
 

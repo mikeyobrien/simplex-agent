@@ -396,18 +396,16 @@ fn highlightQuotedRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfM
     const inner = try highlightInnerRow(allocator, inner_row);
     defer allocator.free(inner);
 
+    if (inner.len == 0) return try allocator.dupe(u8, "");
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
-    for (0..row.quote_depth) |level| {
-        try out.appendSlice(allocator, palette.muted);
-        try out.appendSlice(allocator, "│");
-        try out.appendSlice(allocator, palette.default_fg);
-        if (inner.len > 0 or level + 1 < row.quote_depth) {
-            try out.append(allocator, ' ');
-        }
-    }
+    try out.appendNTimes(allocator, ' ', row.quote_depth * 2);
+    const italicize = row.kind == .prose or row.kind == .parenthetical or row.kind == .list;
+    if (italicize) try out.appendSlice(allocator, palette.italic);
     try out.appendSlice(allocator, inner);
+    if (italicize) try out.appendSlice(allocator, palette.no_italic);
     return out.toOwnedSlice(allocator);
 }
 
@@ -455,10 +453,6 @@ fn highlightDiffRow(allocator: std.mem.Allocator, text: []const u8) error{OutOfM
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
-    try out.appendSlice(allocator, palette.guide);
-    try out.appendSlice(allocator, "│ ");
-    try out.appendSlice(allocator, palette.default_fg);
-
     if (std.mem.startsWith(u8, text, "+++") or
         std.mem.startsWith(u8, text, "---") or
         std.mem.startsWith(u8, text, "diff --git") or
@@ -491,10 +485,6 @@ const code_keywords = [_][]const u8{
 fn highlightCodeRow(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-
-    try out.appendSlice(allocator, palette.guide);
-    try out.appendSlice(allocator, "│ ");
-    try out.appendSlice(allocator, palette.default_fg);
 
     var index: usize = 0;
     while (index < text.len) {

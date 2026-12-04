@@ -169,18 +169,14 @@ pub fn formatProseStyled(
 }
 
 fn formatPlainRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
+    if (row.quote_depth == 0 or row.text.len == 0) {
+        return allocator.dupe(u8, row.text);
+    }
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
-    for (0..row.quote_depth) |level| {
-        try out.appendSlice(allocator, "│");
-        if (row.text.len > 0 or row.kind == .code or row.kind == .diff or level + 1 < row.quote_depth) {
-            try out.append(allocator, ' ');
-        }
-    }
-    if (row.kind == .code or row.kind == .diff) {
-        try out.appendSlice(allocator, "│ ");
-    }
+    try out.appendNTimes(allocator, ' ', row.quote_depth * 2);
     try out.appendSlice(allocator, row.text);
     return out.toOwnedSlice(allocator);
 }
@@ -210,7 +206,6 @@ fn shapeLines(
             try appendBlankSeparator(allocator, out, start_len, quote_depth);
             try appendCodeFenceHeader(allocator, out, fence.language, @min(target_width, viewport_width), quote_depth);
             index += 1;
-            const code_width = if (viewport_width > 2) viewport_width - 2 else 1;
             const code_kind: RowKind = if (std.ascii.eqlIgnoreCase(fence.language, "diff") or
                 std.ascii.eqlIgnoreCase(fence.language, "patch")) .diff else .code;
             while (index < lines.len) {
@@ -225,7 +220,7 @@ fn shapeLines(
                     allocator,
                     out,
                     code_line,
-                    code_width,
+                    viewport_width,
                     code_kind,
                     quote_depth,
                 );
@@ -1707,22 +1702,23 @@ test "preserves nested block quote depth with ordinary wrapping, explicit breaks
     const wide = try formatProse(allocator, input, 80);
     defer freeRows(allocator, wide);
 
-    try std.testing.expectEqualStrings("│ │ First quoted line", wide[0]);
-    try std.testing.expect(std.mem.startsWith(u8, wide[1], "│ │ The agent records the command"));
-    try std.testing.expect(!std.mem.startsWith(u8, wide[2], "│ │   before"));
-    try std.testing.expect(std.mem.startsWith(u8, wide[2], "│ │ "));
+    try std.testing.expectEqualStrings("    First quoted line", wide[0]);
+    try std.testing.expect(std.mem.startsWith(u8, wide[1], "    The agent records the command"));
+    try std.testing.expect(!std.mem.startsWith(u8, wide[2], "      before"));
+    try std.testing.expect(std.mem.startsWith(u8, wide[2], "    "));
 
     const narrow = try formatProse(allocator, input, 34);
     defer freeRows(allocator, narrow);
 
     for (narrow) |row| {
         try std.testing.expect(displayWidth(row) <= 34);
-        try std.testing.expect(std.mem.startsWith(u8, row, "│ │"));
+        if (row.len > 0) try std.testing.expect(std.mem.startsWith(u8, row, "    "));
+        try std.testing.expect(std.mem.indexOf(u8, row, "│") == null);
     }
 
     var found_code = false;
     for (narrow) |row| {
-        if (std.mem.eql(u8, row, "│ │ │     echo \"keep indent\"")) found_code = true;
+        if (std.mem.eql(u8, row, "        echo \"keep indent\"")) found_code = true;
     }
     try std.testing.expect(found_code);
 }
@@ -1777,9 +1773,9 @@ test "shapes explanatory prose while keeping fenced bash blocks and indentation 
     try std.testing.expectEqualStrings("    because replay needs the original decision.", rows[2]);
     try std.testing.expectEqualStrings("", rows[3]);
     try std.testing.expect(std.mem.startsWith(u8, rows[4], "─ bash ─"));
-    try std.testing.expectEqualStrings("│ if true; then", rows[5]);
-    try std.testing.expectEqualStrings("│     echo \"hello because world\"", rows[6]);
-    try std.testing.expectEqualStrings("│ fi", rows[7]);
+    try std.testing.expectEqualStrings("if true; then", rows[5]);
+    try std.testing.expectEqualStrings("    echo \"hello because world\"", rows[6]);
+    try std.testing.expectEqualStrings("fi", rows[7]);
     try std.testing.expect(std.mem.startsWith(u8, rows[8], "────"));
 }
 
@@ -1802,7 +1798,7 @@ test "rewraps prose to narrower viewport while keeping literal code intact" {
 
     var found_literal = false;
     for (rows) |row| {
-        if (std.mem.eql(u8, row, "│   echo \"ok\"")) found_literal = true;
+        if (std.mem.eql(u8, row, "  echo \"ok\"")) found_literal = true;
     }
     try std.testing.expect(found_literal);
 }
@@ -1852,7 +1848,7 @@ test "highlights connectors, negations, numbers, strings, and dims fences withou
     try std.testing.expect(std.mem.startsWith(u8, colored[colored.len - 3], palette.muted ++ "─ bash ─"));
     const plain_code = try stripAnsi(allocator, colored[colored.len - 2]);
     defer allocator.free(plain_code);
-    try std.testing.expectEqualStrings("│ echo \"not and 42\"", plain_code);
+    try std.testing.expectEqualStrings("echo \"not and 42\"", plain_code);
     try std.testing.expect(std.mem.indexOf(u8, colored[colored.len - 2], palette.string ++ "\"not and 42\"" ++ palette.default_fg) != null);
     try std.testing.expect(std.mem.startsWith(u8, colored[colored.len - 1], palette.muted ++ "────"));
 }
