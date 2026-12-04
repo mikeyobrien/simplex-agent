@@ -20,7 +20,7 @@ const key = struct {
 const escape_followup_timeout_ms: i32 = 25;
 const csi_byte_timeout_ms: i32 = 10;
 const max_csi_bytes: usize = 32;
-const input_buffer_capacity: usize = 512;
+const input_buffer_capacity: usize = 4096;
 
 pub const MouseKind = enum {
     press,
@@ -55,6 +55,7 @@ pub const Event = union(enum) {
     backspace,
     submit,
     toggle_tools,
+    paste_clipboard,
     escape,
     quit,
     ignored,
@@ -157,6 +158,8 @@ pub const Terminal = struct {
     resize_watcher: ResizeWatcher,
     last_window: Window,
     input: InputBuffer = .{},
+    in_paste: bool = false,
+    paste_saw_cr: bool = false,
 
     pub fn init() !Terminal {
         const stdin_fd = std.posix.STDIN_FILENO;
@@ -215,13 +218,41 @@ pub const Terminal = struct {
 
     fn decodeBufferedEvent(self: *Terminal) Event {
         const byte = self.input.popByte() orelse return .ignored;
+
+        if (self.in_paste) {
+            if (byte == key.escape) {
+                self.paste_saw_cr = false;
+                if (decodePasteEscape(&self.input, self.stdin_fd)) {
+                    self.in_paste = false;
+                }
+                return .ignored;
+            }
+            if (byte == '\r') {
+                self.paste_saw_cr = true;
+                return .{ .char = '\n' };
+            }
+            if (byte == '\n') {
+                if (self.paste_saw_cr) {
+                    self.paste_saw_cr = false;
+                    return .ignored;
+                }
+                return .{ .char = '\n' };
+            }
+            self.paste_saw_cr = false;
+            if (byte == '\t' or (byte >= key.first_printable and byte <= key.last_printable) or byte >= 0x80) {
+                return .{ .char = byte };
+            }
+            return .ignored;
+        }
+
         return switch (byte) {
             key.ctrl_c => .quit,
             key.ctrl_o => .toggle_tools,
-            key.escape => decodeEscapeEvent(&self.input, self.stdin_fd),
+            key.escape => decodeEscapeEvent(&self.input, self.stdin_fd, &self.in_paste),
             '\r', '\n' => .submit,
+            '\t' => .{ .char = ' ' },
             key.backspace_del, key.backspace_bs => .backspace,
-            key.first_printable...key.last_printable => .{ .char = byte },
+            key.first_printable...key.last_printable, 0x80...0xFF => .{ .char = byte },
             else => .ignored,
         };
     }
@@ -253,6 +284,7 @@ fn enterRawModeIfTty(fd: std.posix.fd_t) !?std.posix.termios {
     };
 
     var raw = original;
+    raw.iflag.ICRNL = false;
     raw.iflag.IXON = false;
     raw.lflag.ICANON = false;
     raw.lflag.ECHO = false;
@@ -265,7 +297,30 @@ fn enterRawModeIfTty(fd: std.posix.fd_t) !?std.posix.termios {
     return original;
 }
 
-fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t) Event {
+fn decodePasteEscape(input: *InputBuffer, stdin_fd: std.posix.fd_t) bool {
+    const lead = input.nextByteWithTimeout(stdin_fd, csi_byte_timeout_ms) orelse return false;
+    if (lead != '[') return false;
+
+    var params: [max_csi_bytes]u8 = undefined;
+    var param_len: usize = 0;
+    var final_byte: u8 = 0;
+
+    for (0..max_csi_bytes) |_| {
+        const byte = input.nextByteWithTimeout(stdin_fd, csi_byte_timeout_ms) orelse break;
+        if (byte >= key.csi_final_min and byte <= key.csi_final_max) {
+            final_byte = byte;
+            break;
+        }
+        if (param_len < params.len) {
+            params[param_len] = byte;
+            param_len += 1;
+        }
+    }
+
+    return final_byte == '~' and std.mem.eql(u8, params[0..param_len], "201");
+}
+
+fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t, in_paste: *bool) Event {
     const lead = input.nextByteWithTimeout(stdin_fd, escape_followup_timeout_ms) orelse return .escape;
 
     if (lead == '[') {
@@ -282,6 +337,17 @@ fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t) Event {
             if (param_len < params.len) {
                 params[param_len] = byte;
                 param_len += 1;
+            }
+        }
+
+        if (final_byte == '~') {
+            if (std.mem.eql(u8, params[0..param_len], "200")) {
+                in_paste.* = true;
+                return .ignored;
+            }
+            if (std.mem.eql(u8, params[0..param_len], "201")) {
+                in_paste.* = false;
+                return .ignored;
             }
         }
 
@@ -350,16 +416,23 @@ fn parseCsiUEvent(params: []const u8) ?Event {
     }
     const mods = modifier -| 1;
     const has_ctrl = (mods & 4) != 0;
+    const has_super = (mods & 8) != 0;
 
     if (has_ctrl and (codepoint == 'c' or codepoint == 'C')) return .quit;
     if (has_ctrl and (codepoint == 'o' or codepoint == 'O')) return .toggle_tools;
+    if (has_super and (codepoint == 'v' or codepoint == 'V')) return .paste_clipboard;
+    if (codepoint == 13 and (mods == 1 or mods == 2)) return .{ .char = '\n' };
     if (mods == 0) {
         return switch (codepoint) {
             27 => .escape,
             13 => .submit,
             127, 8 => .backspace,
+            key.first_printable...key.last_printable => .{ .char = @intCast(codepoint) },
             else => null,
         };
+    }
+    if (mods == 1 and codepoint >= key.first_printable and codepoint <= key.last_printable) {
+        return .{ .char = @intCast(codepoint) };
     }
     return null;
 }
@@ -548,4 +621,37 @@ test "decodes burst of buffered SGR scroll events without extra reads" {
     try std.testing.expectEqual(Event{ .scroll = .down_wheel }, terminal.tryNextBufferedEvent().?);
     try std.testing.expectEqual(Event{ .scroll = .up_wheel }, terminal.tryNextBufferedEvent().?);
     try std.testing.expect(terminal.tryNextBufferedEvent() == null);
+}
+
+test "decodes bracketed paste with multiline CRLF, UTF-8, and embedded Ctrl-C without premature submit or quit" {
+    var terminal = Terminal{
+        .stdin_fd = -1,
+        .saved_termios = null,
+        .resize_watcher = .{},
+        .last_window = .{},
+    };
+    const payload = "\x1b[200~hello\r\n“café”\x03\nend\x1b[201~\r";
+    @memcpy(terminal.input.data[0..payload.len], payload);
+    terminal.input.end = payload.len;
+
+    var collected: std.ArrayList(u8) = .empty;
+    defer collected.deinit(std.testing.allocator);
+    var saw_submit = false;
+    var saw_quit = false;
+
+    while (terminal.tryNextBufferedEvent()) |ev| {
+        switch (ev) {
+            .char => |b| try collected.append(std.testing.allocator, b),
+            .submit => saw_submit = true,
+            .quit => saw_quit = true,
+            else => {},
+        }
+    }
+
+    try std.testing.expect(!saw_quit);
+    try std.testing.expect(saw_submit);
+    try std.testing.expect(!terminal.in_paste);
+    try std.testing.expectEqualStrings("hello\n“café”\nend", collected.items);
+    try std.testing.expectEqual(Event.paste_clipboard, parseCsiEvent("118;9", 'u').?);
+    try std.testing.expectEqual(Event{ .char = '\n' }, parseCsiEvent("13;2", 'u').?);
 }

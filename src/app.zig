@@ -9,7 +9,7 @@ pub const ToolCard = tool_card_mod.ToolCard;
 pub const ToolReasoningMode = tool_card_mod.ToolReasoningMode;
 
 pub const max_line = 512;
-pub const max_pending = 4096;
+pub const max_pending = 16384;
 pub const max_viewport_rows = 1024;
 pub const separator_char = "─";
 pub const prompt_prefix = "> ";
@@ -775,8 +775,8 @@ pub const App = struct {
         if (capped_width <= prefix.len) return capped_width;
 
         const available_cols = capped_width - prefix.len;
-        const visible_len = @min(self.pending_len, available_cols);
-        return @min(prefix.len + visible_len + 1, capped_width);
+        const tail = self.visiblePendingTail(available_cols);
+        return @min(prefix.len + tail.cols + 1, capped_width);
     }
 
     pub fn pendingLine(self: *App, width: usize) []const u8 {
@@ -789,9 +789,8 @@ pub const App = struct {
         line.append(prefix);
 
         if (self.pending_len > 0) {
-            const visible_len = @min(self.pending_len, available_cols);
-            const start = self.pending_len - visible_len;
-            line.append(self.pending[start..self.pending_len]);
+            const tail = self.visiblePendingTail(available_cols);
+            appendPendingDisplay(&line, self.pending[tail.start..self.pending_len]);
         } else if (self.hasSelection()) {
             self.appendPlaceholder(&line, "Add a note…", available_cols);
         } else {
@@ -806,6 +805,54 @@ pub const App = struct {
 
         self.scratch_len = line.len;
         return line.written();
+    }
+
+    const PendingTail = struct {
+        start: usize,
+        cols: usize,
+    };
+
+    fn visiblePendingTail(self: *const App, available_cols: usize) PendingTail {
+        const slice = self.pending[0..self.pending_len];
+        if (slice.len == 0 or available_cols == 0) return .{ .start = slice.len, .cols = 0 };
+
+        var cols: usize = 0;
+        var pos: usize = slice.len;
+        while (pos > 0) {
+            var char_start = pos - 1;
+            while (char_start > 0 and (slice[char_start] & 0xC0) == 0x80) : (char_start -= 1) {}
+            const glyph = slice[char_start..pos];
+            const glyph_cols = pendingGlyphWidth(glyph);
+            if (cols + glyph_cols > available_cols) break;
+            cols += glyph_cols;
+            pos = char_start;
+        }
+        return .{ .start = pos, .cols = cols };
+    }
+
+    fn pendingGlyphWidth(glyph: []const u8) usize {
+        if (glyph.len == 1 and (glyph[0] == '\n' or glyph[0] == '\t')) return 1;
+        return displayWidth(glyph);
+    }
+
+    fn appendPendingDisplay(line: *FixedLine, slice: []const u8) void {
+        var idx: usize = 0;
+        while (idx < slice.len) {
+            if (slice[idx] == '\n') {
+                line.append("↵");
+                idx += 1;
+                continue;
+            }
+            if (slice[idx] == '\t') {
+                line.append(" ");
+                idx += 1;
+                continue;
+            }
+            const step = codeshape.utf8SequenceLen(slice[idx]);
+            const end = @min(idx + step, slice.len);
+            line.append(slice[idx..end]);
+            idx = end;
+        }
     }
 
     fn appendPlaceholder(self: *const App, line: *FixedLine, text: []const u8, available_cols: usize) void {
@@ -823,8 +870,29 @@ pub const App = struct {
         self.pending_len += 1;
     }
 
+    pub fn addPendingSlice(self: *App, text: []const u8) bool {
+        var added = false;
+        var index: usize = 0;
+        while (index < text.len and self.pending_len < max_pending) : (index += 1) {
+            const byte = text[index];
+            if (byte == '\r') {
+                if (index + 1 < text.len and text[index + 1] == '\n') index += 1;
+                self.addPendingByte('\n');
+                added = true;
+            } else if (byte == '\n' or byte == '\t' or (byte >= 32 and byte <= 126) or byte >= 0x80) {
+                self.addPendingByte(byte);
+                added = true;
+            }
+        }
+        return added;
+    }
+
     pub fn backspace(self: *App) void {
-        if (self.pending_len > 0) self.pending_len -= 1;
+        if (self.pending_len == 0) return;
+        self.pending_len -= 1;
+        while (self.pending_len > 0 and (self.pending[self.pending_len] & 0xC0) == 0x80) {
+            self.pending_len -= 1;
+        }
     }
 
     pub fn clearPending(self: *App) void {
@@ -1198,6 +1266,21 @@ test "handles small terminals and long pending input safely" {
     try std.testing.expectEqualStrings("> efghij", app.rowText(.{ .rows = 1, .cols = 8 }, 0));
     try std.testing.expectEqualStrings("────────", app.rowText(.{ .rows = 2, .cols = 8 }, 0));
     try std.testing.expectEqualStrings("> efghij", app.rowText(.{ .rows = 2, .cols = 8 }, 1));
+}
+
+test "renders multiline UTF-8 pasted input safely on one prompt row and backspaces whole codepoints" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+
+    try std.testing.expect(app.addPendingSlice("line 1\r\n“café”"));
+    try std.testing.expectEqualStrings("line 1\n“café”", app.pendingText());
+    try std.testing.expectEqualStrings("> line 1↵“café”", app.pendingLine(40));
+    try std.testing.expectEqual(@as(usize, 16), app.promptCursorCol(40));
+
+    app.backspace();
+    try std.testing.expectEqualStrings("line 1\n“café", app.pendingText());
+    app.backspace();
+    try std.testing.expectEqualStrings("line 1\n“caf", app.pendingText());
 }
 
 test "replays stored answer at a narrower width without mutating original text" {

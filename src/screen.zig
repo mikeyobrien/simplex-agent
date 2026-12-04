@@ -9,6 +9,8 @@ pub const ansi = struct {
     pub const leave_alt_screen = "\x1b[?1049l";
     pub const enable_mouse = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
     pub const disable_mouse = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+    pub const enable_bracketed_paste = "\x1b[?2004h";
+    pub const disable_bracketed_paste = "\x1b[?2004l";
     pub const begin_sync_update = "\x1b[?2026h";
     pub const end_sync_update = "\x1b[?2026l";
     pub const hide_cursor = "\x1b[?25l";
@@ -143,11 +145,11 @@ pub const Screen = struct {
 };
 
 pub fn enterAltScreen(io: std.Io) !void {
-    try writeStdout(io, ansi.enter_alt_screen ++ ansi.enable_mouse);
+    try writeStdout(io, ansi.enter_alt_screen ++ ansi.enable_mouse ++ ansi.enable_bracketed_paste);
 }
 
 pub fn leaveAltScreenAndPrintViewport(io: std.Io, app: *App, window: Window) !void {
-    try writeStdout(io, ansi.disable_mouse ++ ansi.show_cursor ++ ansi.leave_alt_screen);
+    try writeStdout(io, ansi.disable_bracketed_paste ++ ansi.disable_mouse ++ ansi.show_cursor ++ ansi.leave_alt_screen);
 
     for (0..window.rows) |row| {
         try writeStdout(io, app.rowText(window, row));

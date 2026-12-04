@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const annotations_mod = @import("annotations.zig");
 const app_mod = @import("app.zig");
 const block_stream_mod = @import("block_stream.zig");
@@ -606,6 +607,16 @@ const Runtime = struct {
                     outcome.dirty = true;
                 }
             },
+            .paste_clipboard => {
+                if (!self.worker.isBusy()) {
+                    if (readClipboard(self.allocator, self.io)) |text| {
+                        defer self.allocator.free(text);
+                        if (self.app.addPendingSlice(text)) {
+                            outcome.dirty = true;
+                        }
+                    }
+                }
+            },
             .resized => |new_window| {
                 self.window = new_window;
                 self.screen.invalidate();
@@ -675,6 +686,48 @@ const Runtime = struct {
         try self.screen.render(self.io, self.app, self.window);
     }
 };
+
+fn readClipboard(allocator: std.mem.Allocator, io: std.Io) ?[]u8 {
+    const argv: []const []const u8 = switch (builtin.os.tag) {
+        .macos => &.{"pbpaste"},
+        .linux => &.{ "xclip", "-o", "-selection", "clipboard" },
+        else => return null,
+    };
+
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    }) catch return null;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    if (child.stdout) |stdout_file| {
+        var read_buf: [4096]u8 = undefined;
+        var reader = stdout_file.reader(io, &read_buf);
+        while (out.items.len < app_mod.max_pending) {
+            const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => break,
+            };
+            const take = @min(chunk.len, app_mod.max_pending - out.items.len);
+            out.appendSlice(allocator, chunk[0..take]) catch break;
+            reader.interface.toss(take);
+        }
+    }
+
+    _ = child.wait(io) catch {};
+    if (out.items.len == 0) {
+        out.deinit(allocator);
+        return null;
+    }
+    return out.toOwnedSlice(allocator) catch {
+        out.deinit(allocator);
+        return null;
+    };
+}
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
