@@ -85,10 +85,12 @@ pub const Screen = struct {
 
     pub fn render(self: *Screen, io: std.Io, app: *App, window: Window) !void {
         const frame = try self.renderFrame(app, window);
+        errdefer self.invalidate();
         try writeStdout(io, frame);
     }
 
     pub fn renderFrame(self: *Screen, app: *App, window: Window) ![]const u8 {
+        errdefer self.invalidate();
         self.frame_buffer.clearRetainingCapacity();
 
         const current_key = app.frameStateKey();
@@ -523,4 +525,31 @@ test "Screen re-renders separator when exit-armed state toggles on and off" {
     const cleared_frame = try screen.renderFrame(&app, window);
     try std.testing.expect(cleared_frame.len > 0);
     try std.testing.expect(std.mem.indexOf(u8, cleared_frame, "Press Ctrl+C again to exit") == null);
+}
+
+test "retry after an allocation failure redraws the new message and draft" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var screen = Screen.init(failing.allocator());
+    defer screen.deinit();
+
+    const window = Window{ .rows = 10, .cols = 300 };
+    try app_mod.sendText(&app, "old message");
+    _ = try screen.renderFrame(&app, window);
+
+    try app_mod.sendText(&app, "new message");
+    const draft: [256]u8 = @splat('x');
+    _ = app.addPendingSlice(&draft);
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expectError(error.OutOfMemory, screen.renderFrame(&app, window));
+
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    const frame = try screen.renderFrame(&app, window);
+    try std.testing.expect(std.mem.indexOf(u8, frame, ansi.clear_screen) != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "new message") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, &draft) != null);
+    try std.testing.expectEqualStrings("", try screen.renderFrame(&app, window));
 }
