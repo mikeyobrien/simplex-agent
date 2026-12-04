@@ -153,6 +153,7 @@ pub const App = struct {
     tools_expanded: bool = false,
     tool_clock_ms: i64 = 0,
     last_tool_tick_sec: ?u64 = null,
+    parked_count: usize = 0,
     pending: [max_pending]u8 = undefined,
     pending_len: usize = 0,
     pasted_blocks: std.ArrayList(PastedBlock) = .empty,
@@ -244,9 +245,14 @@ pub const App = struct {
     pub fn setBusy(self: *App, is_busy: bool) void {
         if (!is_busy) {
             self.activity = .idle;
+            self.parked_count = 0;
         } else if (self.activity == .idle) {
             self.activity = .{ .working = 0 };
         }
+    }
+
+    pub fn setParkedCount(self: *App, count: usize) void {
+        self.parked_count = count;
     }
 
     pub fn advanceSpinner(self: *App) void {
@@ -739,8 +745,12 @@ pub const App = struct {
 
     fn workingSeparatorLine(self: *App, cols: usize, spinner: []const u8, above: usize, below: usize) []const u8 {
         if (below > 0) {
-            var label_buf: [64]u8 = undefined;
-            const full_label = if (above > 0)
+            var label_buf: [96]u8 = undefined;
+            const full_label = if (self.parked_count > 0 and above > 0)
+                std.fmt.bufPrint(&label_buf, "{s} {s} · {d} parked · ↑ {d} · ↓ {d} more", .{ spinner, working_label, self.parked_count, above, below }) catch working_label
+            else if (self.parked_count > 0)
+                std.fmt.bufPrint(&label_buf, "{s} {s} · {d} parked · ↓ {d} more", .{ spinner, working_label, self.parked_count, below }) catch working_label
+            else if (above > 0)
                 std.fmt.bufPrint(&label_buf, "{s} {s} · ↑ {d} · ↓ {d} more", .{ spinner, working_label, above, below }) catch working_label
             else
                 std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, working_label, below }) catch working_label;
@@ -751,6 +761,14 @@ pub const App = struct {
             const short_label = std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, working_label, below }) catch working_label;
             if (cols >= 1 + 1 + displayWidth(short_label) + 1) {
                 return self.styledWorkingLabelLine(cols, short_label);
+            }
+        }
+
+        if (self.parked_count > 0) {
+            var parked_buf: [64]u8 = undefined;
+            const parked_label = std.fmt.bufPrint(&parked_buf, "{s} {s} · {d} parked", .{ spinner, working_label, self.parked_count }) catch working_label;
+            if (cols >= 1 + 1 + displayWidth(parked_label) + 1) {
+                return self.styledWorkingLabelLine(cols, parked_label);
             }
         }
 

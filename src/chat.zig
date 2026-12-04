@@ -89,11 +89,13 @@ const UiUpdate = union(enum) {
     finish_stream: []u8,
     tool_started: tools_mod.ToolCard,
     tool_finished: tools_mod.ToolCard,
+    parked_count: usize,
 
     fn deinit(self: UiUpdate, allocator: std.mem.Allocator) void {
         switch (self) {
             .stream_prefix, .finish_stream => |text| allocator.free(text),
             .tool_started, .tool_finished => |card| card.deinit(allocator),
+            .parked_count => {},
         }
     }
 };
@@ -167,9 +169,21 @@ pub const Session = struct {
 
     pub fn finishTurn(self: *Session, io: std.Io, app: *App, provider: ChatProvider) error{OutOfMemory}!void {
         var never_cancelled = std.atomic.Value(bool).init(false);
+        var parking_lot = tools_mod.ParkingLot{};
+        defer parking_lot.deinit(self.allocator);
+
+        var working: std.ArrayList(OwnedMessage) = .empty;
+        defer {
+            for (working.items) |msg| msg.deinit(self.allocator);
+            working.deinit(self.allocator);
+        }
+        for (self.history.items) |msg| {
+            try working.append(self.allocator, try msg.clone(self.allocator));
+        }
+
         var step: usize = 0;
         while (step < max_tool_steps) : (step += 1) {
-            const messages = try toWireMessages(self.allocator, self.system_prompt, self.history.items);
+            const messages = try toWireMessages(self.allocator, self.system_prompt, working.items);
             defer self.allocator.free(messages);
 
             const result = provider.complete(self.allocator, io, .{
@@ -183,6 +197,23 @@ pub const Session = struct {
             };
 
             if (response.tool_calls.len == 0) {
+                if (parking_lot.count() > 0) {
+                    defer response.deinit(self.allocator);
+                    if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
+                        try app.appendEntry(.assistant_prose, response.text);
+                        try self.appendHistory(.assistant, response.text);
+                        try working.append(self.allocator, .{
+                            .role = .assistant,
+                            .content = try self.allocator.dupe(u8, response.text),
+                        });
+                    }
+                    const reminder = try parking_lot.formatUnfinishedPrompt(self.allocator);
+                    try working.append(self.allocator, .{
+                        .role = .user,
+                        .content = reminder,
+                    });
+                    continue;
+                }
                 try self.applyResult(app, response);
                 return;
             }
@@ -192,21 +223,39 @@ pub const Session = struct {
                 try app.appendEntry(.assistant_prose, response.text);
             }
             try self.appendAssistantToolCalls(response.text, response.tool_calls);
+            try working.append(self.allocator, .{
+                .role = .assistant,
+                .content = try self.allocator.dupe(u8, response.text),
+                .tool_calls = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls),
+            });
 
             for (response.tool_calls) |call| {
                 const start_card = try tools_mod.makeRunningCard(self.allocator, io, call);
                 const tool_idx = try app.upsertToolCard(null, start_card);
 
-                const exec = tools_mod.executeToolCall(self.allocator, io, call, &never_cancelled) catch |err| {
+                const exec = tools_mod.executeToolCallWithParkingLot(
+                    self.allocator,
+                    io,
+                    call,
+                    &never_cancelled,
+                    &parking_lot,
+                ) catch |err| {
                     try self.applyResult(app, err);
                     return;
                 };
                 defer exec.deinit(self.allocator);
 
+                app.setParkedCount(parking_lot.count());
                 const done_card = try tools_mod.makeFinishedCard(self.allocator, call, exec);
                 _ = try app.upsertToolCard(tool_idx, done_card);
 
                 try self.appendToolResult(call.id, call.name, exec.output_json);
+                try working.append(self.allocator, .{
+                    .role = .tool,
+                    .content = try self.allocator.dupe(u8, exec.output_json),
+                    .tool_call_id = try self.allocator.dupe(u8, call.id),
+                    .tool_name = try self.allocator.dupe(u8, call.name),
+                });
             }
         }
 
@@ -239,6 +288,7 @@ pub const Session = struct {
                 self.active_tool_entry_index = try app.upsertToolCard(self.active_tool_entry_index, try card.clone(app.allocator));
                 self.active_tool_entry_index = null;
             },
+            .parked_count => |count| app.setParkedCount(count),
         }
     }
 
@@ -351,6 +401,7 @@ const ActiveTurn = struct {
     reasoning_effort: ?provider_mod.ReasoningEffort = null,
     messages: []OwnedMessage,
     produced_messages: std.ArrayList(OwnedMessage) = .empty,
+    inbox: std.ArrayList([]u8) = .empty,
     notify_write_fd: std.posix.fd_t,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -418,11 +469,46 @@ const ActiveTurn = struct {
         self.committed_len = 0;
     }
 
+    fn drainInboxInto(
+        self: *ActiveTurn,
+        working: *std.ArrayList(OwnedMessage),
+    ) error{OutOfMemory}!bool {
+        self.mutex.lockUncancelable(self.io);
+        const drained = self.inbox.toOwnedSlice(self.allocator) catch |err| {
+            self.mutex.unlock(self.io);
+            return err;
+        };
+        self.mutex.unlock(self.io);
+
+        defer self.allocator.free(drained);
+        if (drained.len == 0) return false;
+
+        for (drained, 0..) |text, idx| {
+            errdefer {
+                for (drained[idx..]) |rem| self.allocator.free(rem);
+            }
+            const copy = try self.allocator.dupe(u8, text);
+            errdefer self.allocator.free(copy);
+            try working.append(self.allocator, .{ .role = .user, .content = text });
+            try self.produced_messages.append(self.allocator, .{ .role = .user, .content = copy });
+        }
+        return true;
+    }
+
+    fn hasPendingInbox(self: *ActiveTurn) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.inbox.items.len > 0;
+    }
+
     fn run(self: *ActiveTurn) void {
         defer {
             self.completed.store(true, .release);
             WakePipe.notifyFd(self.notify_write_fd);
         }
+
+        var parking_lot = tools_mod.ParkingLot{};
+        defer parking_lot.deinit(self.allocator);
 
         var working: std.ArrayList(OwnedMessage) = .empty;
         defer {
@@ -449,6 +535,11 @@ const ActiveTurn = struct {
                 return;
             }
 
+            _ = self.drainInboxInto(&working) catch {
+                self.result = error.OutOfMemory;
+                return;
+            };
+
             self.resetStreamBuffer();
 
             const wire = toWireMessages(self.allocator, self.system_prompt, working.items) catch {
@@ -472,8 +563,64 @@ const ActiveTurn = struct {
             };
 
             if (response.tool_calls.len == 0) {
-                self.result = response;
-                return;
+                const inbox_waiting = self.hasPendingInbox();
+                const lot_non_empty = parking_lot.count() > 0;
+
+                if (!inbox_waiting and !lot_non_empty) {
+                    self.result = response;
+                    return;
+                }
+                defer response.deinit(self.allocator);
+
+                if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
+                    const prose = self.allocator.dupe(u8, response.text) catch {
+                        self.result = error.OutOfMemory;
+                        return;
+                    };
+                    if (!self.pushUiUpdate(.{ .finish_stream = prose })) {
+                        self.result = error.OutOfMemory;
+                        return;
+                    }
+                    const assistant_text = self.allocator.dupe(u8, response.text) catch {
+                        self.result = error.OutOfMemory;
+                        return;
+                    };
+                    const assistant_copy = self.allocator.dupe(u8, response.text) catch {
+                        self.allocator.free(assistant_text);
+                        self.result = error.OutOfMemory;
+                        return;
+                    };
+                    working.append(self.allocator, .{ .role = .assistant, .content = assistant_text }) catch {
+                        self.allocator.free(assistant_text);
+                        self.allocator.free(assistant_copy);
+                        self.result = error.OutOfMemory;
+                        return;
+                    };
+                    self.produced_messages.append(self.allocator, .{ .role = .assistant, .content = assistant_copy }) catch {
+                        self.allocator.free(assistant_copy);
+                        self.result = error.OutOfMemory;
+                        return;
+                    };
+                }
+
+                if (inbox_waiting) {
+                    _ = self.drainInboxInto(&working) catch {
+                        self.result = error.OutOfMemory;
+                        return;
+                    };
+                }
+                if (lot_non_empty) {
+                    const reminder = parking_lot.formatUnfinishedPrompt(self.allocator) catch {
+                        self.result = error.OutOfMemory;
+                        return;
+                    };
+                    working.append(self.allocator, .{ .role = .user, .content = reminder }) catch {
+                        self.allocator.free(reminder);
+                        self.result = error.OutOfMemory;
+                        return;
+                    };
+                }
+                continue;
             }
             defer response.deinit(self.allocator);
 
@@ -531,11 +678,24 @@ const ActiveTurn = struct {
                     return;
                 }
 
-                const exec = tools_mod.executeToolCall(self.allocator, self.io, call, &self.cancelled) catch |err| {
+                const exec = tools_mod.executeToolCallWithParkingLot(
+                    self.allocator,
+                    self.io,
+                    call,
+                    &self.cancelled,
+                    &parking_lot,
+                ) catch |err| {
                     self.result = err;
                     return;
                 };
                 defer exec.deinit(self.allocator);
+
+                if (std.mem.eql(u8, call.name, "park")) {
+                    if (!self.pushUiUpdate(.{ .parked_count = parking_lot.count() })) {
+                        self.result = error.OutOfMemory;
+                        return;
+                    }
+                }
 
                 const done_card = tools_mod.makeFinishedCard(self.allocator, call, exec) catch {
                     self.result = error.OutOfMemory;
@@ -606,6 +766,8 @@ const ActiveTurn = struct {
         self.ui_updates.deinit(self.allocator);
         for (self.produced_messages.items) |msg| msg.deinit(self.allocator);
         self.produced_messages.deinit(self.allocator);
+        for (self.inbox.items) |msg| self.allocator.free(msg);
+        self.inbox.deinit(self.allocator);
         self.stream_buffer.deinit(self.allocator);
         freeOwnedMessages(self.allocator, self.messages);
         self.allocator.destroy(self);
@@ -683,6 +845,23 @@ pub const TurnWorker = struct {
 
         turn.thread = try std.Thread.spawn(.{}, ActiveTurn.run, .{turn});
         self.active = turn;
+        return true;
+    }
+
+    pub fn enqueueUserMessage(self: *TurnWorker, text: []const u8) error{OutOfMemory}!bool {
+        const turn = self.active orelse return false;
+        if (turn.completed.load(.acquire)) return false;
+
+        const duped = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(duped);
+
+        turn.mutex.lockUncancelable(turn.io);
+        defer turn.mutex.unlock(turn.io);
+        if (turn.completed.load(.acquire)) {
+            self.allocator.free(duped);
+            return false;
+        }
+        try turn.inbox.append(self.allocator, duped);
         return true;
     }
 
@@ -1132,4 +1311,123 @@ test "executes scripted multi-step bash tool call, feeds output back to model, a
     }
     try std.testing.expect(saw_tool_card);
     try std.testing.expectEqual(@as(usize, 4), session.history.items.len);
+}
+
+test "turn cannot end until parked items in the parking lot are cleared" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const add_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
+        .{
+            .id = "park_1",
+            .name = "park",
+            .arguments = "{\"reasoning\":\"finish primary task first\",\"action\":\"add\",\"message\":\"check zig version\"}",
+        },
+    };
+    const clear_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
+        .{
+            .id = "park_2",
+            .name = "park",
+            .arguments = "{\"reasoning\":\"zig version addressed\",\"action\":\"clear\",\"id\":1}",
+        },
+    };
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .text = "", .tool_calls = &add_calls } },
+        .{ .reply = "Finished the primary task." },
+        .{ .tool_calls = .{ .text = "", .tool_calls = &clear_calls } },
+        .{ .reply = "Zig version is 0.17.1." },
+    };
+
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "gpt-6.2-sol", &steps);
+    defer fake.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    typeText(&app, "do primary task and check zig version");
+    try std.testing.expect(try session.beginTurn(&app));
+    try session.finishTurn(io, &app, fake.chatProvider());
+
+    try std.testing.expectEqual(@as(usize, 4), fake.recordedCount());
+    const third_call = fake.recordedMessages(2);
+    try std.testing.expect(std.mem.indexOf(u8, third_call[third_call.len - 1].content, "#1: check zig version") != null);
+    try std.testing.expectEqualStrings("Zig version is 0.17.1.", app.copyLatest().?);
+    try std.testing.expectEqual(@as(usize, 0), app.parked_count);
+}
+
+test "mid-turn user message is delivered to the active turn before it can finish" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const GatedMidTurnProvider = struct {
+        step: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        in_step_one: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release_step_one: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        saw_mid_turn: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            call_io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.step.fetchAdd(1, .acq_rel);
+            if (idx == 0) {
+                self.in_step_one.store(true, .release);
+                while (!self.release_step_one.load(.acquire)) {
+                    call_io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+                }
+                return .{
+                    .model = try alloc.dupe(u8, "gpt-6.2-sol"),
+                    .text = try alloc.dupe(u8, "First part done."),
+                };
+            }
+            if (request.messages.len > 0 and std.mem.eql(u8, request.messages[request.messages.len - 1].content, "also answer this mid-turn")) {
+                self.saw_mid_turn.store(true, .release);
+            }
+            return .{
+                .model = try alloc.dupe(u8, "gpt-6.2-sol"),
+                .text = try alloc.dupe(u8, "Addressed your mid-turn follow-up too."),
+            };
+        }
+
+        const vtable = ChatProvider.VTable{ .complete = complete };
+
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var fake = GatedMidTurnProvider{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "start first task");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+    while (!fake.in_step_one.load(.acquire)) {
+        io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expect(try worker.enqueueUserMessage("also answer this mid-turn"));
+    fake.release_step_one.store(true, .release);
+
+    var poll_fds = [1]std.posix.pollfd{.{
+        .fd = worker.wakeFd().?,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    while (worker.isBusy()) {
+        _ = try std.posix.poll(&poll_fds, 1000);
+        _ = try worker.pollCompletion(&session, &app);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), fake.step.load(.acquire));
+    try std.testing.expect(fake.saw_mid_turn.load(.acquire));
+    try std.testing.expectEqualStrings("Addressed your mid-turn follow-up too.", app.copyLatest().?);
 }

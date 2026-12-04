@@ -715,9 +715,7 @@ const Runtime = struct {
                 }
             },
             .paste_start => {
-                if (!self.worker.isBusy()) {
-                    self.app.beginPaste();
-                }
+                self.app.beginPaste();
             },
             .paste_end => {
                 if (try self.app.finishPaste()) {
@@ -725,12 +723,10 @@ const Runtime = struct {
                 }
             },
             .paste_clipboard => {
-                if (!self.worker.isBusy()) {
-                    if (readClipboard(self.allocator, self.io)) |text| {
-                        defer self.allocator.free(text);
-                        if (try self.app.addPastedText(text)) {
-                            outcome.dirty = true;
-                        }
+                if (readClipboard(self.allocator, self.io)) |text| {
+                    defer self.allocator.free(text);
+                    if (try self.app.addPastedText(text)) {
+                        outcome.dirty = true;
                     }
                 }
             },
@@ -740,7 +736,24 @@ const Runtime = struct {
                 outcome.dirty = true;
             },
             .submit => {
-                if (!self.worker.isBusy()) {
+                if (self.worker.isBusy()) {
+                    const pending = std.mem.trim(u8, self.app.pendingText(), " \t\r\n");
+                    if (pending.len > 0 and pending[0] != '/') {
+                        const expanded = try self.app.expandPendingText(self.allocator);
+                        defer self.allocator.free(expanded);
+                        if (try self.worker.enqueueUserMessage(expanded)) {
+                            self.session.streaming_entry_index = null;
+                            try self.app.send();
+                            outcome.dirty = true;
+                        } else {
+                            _ = try self.worker.pollCompletion(self.session, self.app);
+                            if (try self.worker.start(self.io, self.session, self.app, self.provider)) {
+                                self.last_spinner_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+                                outcome.dirty = true;
+                            }
+                        }
+                    }
+                } else {
                     if (self.app.hasSelection()) {
                         if (try self.app.pinSelectionNote()) {
                             outcome.dirty = true;
@@ -772,16 +785,12 @@ const Runtime = struct {
                 }
             },
             .backspace => {
-                if (!self.worker.isBusy()) {
-                    self.app.backspace();
-                    outcome.dirty = true;
-                }
+                self.app.backspace();
+                outcome.dirty = true;
             },
             .char => |byte| {
-                if (!self.worker.isBusy()) {
-                    self.app.addPendingByte(byte);
-                    outcome.dirty = true;
-                }
+                self.app.addPendingByte(byte);
+                outcome.dirty = true;
             },
             .ignored => {},
         }
