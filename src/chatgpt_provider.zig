@@ -10,11 +10,14 @@ const Message = provider_mod.Message;
 const StreamSink = provider_mod.StreamSink;
 
 pub const default_endpoint = "https://chatgpt.com/backend-api/codex/responses";
-pub const default_model = "gpt-5.3-codex";
+pub const default_models_endpoint = "https://chatgpt.com/backend-api/codex/models?client_version=1.0.0";
+pub const default_model = "gpt-6.2-sol";
+pub const default_user_agent = "codex_cli_rs/1.0.0";
 pub const default_instructions = "You are a helpful assistant.";
 
 pub const Config = struct {
     endpoint: []const u8 = default_endpoint,
+    models_endpoint: []const u8 = default_models_endpoint,
     model: []const u8 = default_model,
     oauth_config: oauth.OAuthConfig = .{},
     auth_path: ?[]const u8 = null,
@@ -112,13 +115,15 @@ pub const ChatGptProvider = struct {
         const bearer = try std.fmt.allocPrint(allocator, "Bearer {s}", .{creds.access_token});
         defer allocator.free(bearer);
 
-        var extra_headers_buf: [4]std.http.Header = undefined;
+        var extra_headers_buf: [5]std.http.Header = undefined;
         var extra_len: usize = 0;
         extra_headers_buf[extra_len] = .{ .name = "accept", .value = "text/event-stream" };
         extra_len += 1;
         extra_headers_buf[extra_len] = .{ .name = "openai-beta", .value = "responses=experimental" };
         extra_len += 1;
         extra_headers_buf[extra_len] = .{ .name = "originator", .value = self.config.oauth_config.originator };
+        extra_len += 1;
+        extra_headers_buf[extra_len] = .{ .name = "user-agent", .value = default_user_agent };
         extra_len += 1;
         if (creds.account_id) |account_id| {
             if (account_id.len > 0) {
@@ -195,6 +200,56 @@ pub const ChatGptProvider = struct {
         const elapsed_ms_signed = started_at.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
         response.duration_ms = if (elapsed_ms_signed > 0) @intCast(elapsed_ms_signed) else 0;
         return response;
+    }
+
+    pub fn fetchModels(self: *ChatGptProvider, allocator: std.mem.Allocator, io: std.Io) ChatProvider.Error![][]u8 {
+        var creds = try self.acquireValidCredentials(allocator, io, false);
+        defer creds.deinit(allocator);
+
+        const bearer = try std.fmt.allocPrint(allocator, "Bearer {s}", .{creds.access_token});
+        defer allocator.free(bearer);
+
+        var extra_headers_buf: [5]std.http.Header = undefined;
+        var extra_len: usize = 0;
+        extra_headers_buf[extra_len] = .{ .name = "accept", .value = "application/json" };
+        extra_len += 1;
+        extra_headers_buf[extra_len] = .{ .name = "openai-beta", .value = "responses=experimental" };
+        extra_len += 1;
+        extra_headers_buf[extra_len] = .{ .name = "originator", .value = self.config.oauth_config.originator };
+        extra_len += 1;
+        extra_headers_buf[extra_len] = .{ .name = "user-agent", .value = default_user_agent };
+        extra_len += 1;
+        if (creds.account_id) |account_id| {
+            if (account_id.len > 0) {
+                extra_headers_buf[extra_len] = .{ .name = "chatgpt-account-id", .value = account_id };
+                extra_len += 1;
+            }
+        }
+
+        var client: std.http.Client = .{
+            .allocator = allocator,
+            .io = io,
+        };
+        defer client.deinit();
+
+        var response_body: std.Io.Writer.Allocating = .init(allocator);
+        defer response_body.deinit();
+
+        const fetch_result = client.fetch(.{
+            .location = .{ .url = self.config.models_endpoint },
+            .method = .GET,
+            .headers = .{
+                .authorization = .{ .override = bearer },
+            },
+            .extra_headers = extra_headers_buf[0..extra_len],
+            .response_writer = &response_body.writer,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Unavailable,
+        };
+
+        try openai_compat.mapHttpStatus(fetch_result.status);
+        return parseModelSlugs(allocator, response_body.written());
     }
 
     fn completeErased(
@@ -637,6 +692,32 @@ fn getUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
     const val = obj.get(key) orelse return null;
     if (val != .integer or val.integer < 0) return null;
     return @intCast(val.integer);
+}
+
+pub fn parseModelSlugs(allocator: std.mem.Allocator, body: []const u8) ChatProvider.Error![][]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidResponse,
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return error.InvalidResponse;
+    const models_val = parsed.value.object.get("models") orelse return error.InvalidResponse;
+    if (models_val != .array) return error.InvalidResponse;
+
+    var slugs: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (slugs.items) |slug| allocator.free(slug);
+        slugs.deinit(allocator);
+    }
+
+    for (models_val.array.items) |item| {
+        if (item != .object) continue;
+        const slug = getString(item.object, "slug") orelse getString(item.object, "id") orelse continue;
+        if (slug.len == 0) continue;
+        try slugs.append(allocator, try allocator.dupe(u8, slug));
+    }
+    return slugs.toOwnedSlice(allocator);
 }
 
 fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {

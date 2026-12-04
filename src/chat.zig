@@ -116,6 +116,15 @@ pub const Session = struct {
         self.history.deinit(self.allocator);
     }
 
+    pub fn clearHistory(self: *Session) void {
+        for (self.history.items) |message| {
+            message.deinit(self.allocator);
+        }
+        self.history.clearRetainingCapacity();
+        self.streaming_entry_index = null;
+        self.active_tool_entry_index = null;
+    }
+
     pub fn beginTurn(self: *Session, app: *App) error{OutOfMemory}!bool {
         self.streaming_entry_index = null;
         self.active_tool_entry_index = null;

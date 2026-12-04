@@ -1,0 +1,296 @@
+const std = @import("std");
+const app_mod = @import("app.zig");
+const chat_mod = @import("chat.zig");
+
+const App = app_mod.App;
+const LayoutMode = app_mod.LayoutMode;
+const Session = chat_mod.Session;
+
+pub const Command = union(enum) {
+    help,
+    clear,
+    quit,
+    status,
+    models,
+    layout: ?LayoutMode,
+    invalid_layout: []const u8,
+    model: ?[]const u8,
+    unknown: []const u8,
+};
+
+pub const Result = enum {
+    not_a_command,
+    handled,
+    quit,
+};
+
+pub const ModelSetter = struct {
+    ctx: *anyopaque,
+    set: *const fn (ctx: *anyopaque, new_model: []const u8) error{OutOfMemory}!void,
+
+    pub fn call(self: ModelSetter, new_model: []const u8) error{OutOfMemory}!void {
+        try self.set(self.ctx, new_model);
+    }
+};
+
+pub const ModelLister = struct {
+    ctx: *anyopaque,
+    list: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8,
+
+    pub fn call(self: ModelLister, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
+        return self.list(self.ctx, allocator);
+    }
+};
+
+pub const Context = struct {
+    allocator: std.mem.Allocator,
+    app: *App,
+    session: *Session,
+    provider_name: []const u8,
+    model_name: []const u8,
+    set_model: ?ModelSetter = null,
+    list_models: ?ModelLister = null,
+};
+
+pub const help_text =
+    \\Slash commands:
+    \\  /help, /?           Show available commands
+    \\  /clear, /new        Clear transcript and start a fresh conversation
+    \\  /layout [mode]      Show or switch layout (ordinary, clause_breaks, codeshape)
+    \\  /model [name]       Show or switch the active model
+    \\  /models             List available models from the active provider
+    \\  /status             Show provider, model, layout, and session counts
+    \\  /quit, /exit        Exit simplex
+;
+
+pub fn parse(input: []const u8) ?Command {
+    const trimmed = std.mem.trim(u8, input, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] != '/') return null;
+
+    const rest = trimmed[1..];
+    const space_idx = std.mem.indexOfAny(u8, rest, " \t");
+    const name = if (space_idx) |idx| rest[0..idx] else rest;
+    const arg = if (space_idx) |idx| std.mem.trim(u8, rest[idx + 1 ..], " \t") else "";
+
+    if (std.ascii.eqlIgnoreCase(name, "help") or std.mem.eql(u8, name, "?")) return .help;
+    if (std.ascii.eqlIgnoreCase(name, "clear") or std.ascii.eqlIgnoreCase(name, "new")) return .clear;
+    if (std.ascii.eqlIgnoreCase(name, "quit") or std.ascii.eqlIgnoreCase(name, "exit")) return .quit;
+    if (std.ascii.eqlIgnoreCase(name, "status")) return .status;
+    if (std.ascii.eqlIgnoreCase(name, "models")) return .models;
+
+    if (std.ascii.eqlIgnoreCase(name, "layout")) {
+        if (arg.len == 0) return .{ .layout = null };
+        if (LayoutMode.parse(arg)) |mode| return .{ .layout = mode };
+        return .{ .invalid_layout = arg };
+    }
+
+    if (std.ascii.eqlIgnoreCase(name, "model")) {
+        return .{ .model = if (arg.len > 0) arg else null };
+    }
+
+    return .{ .unknown = name };
+}
+
+pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
+    const command = parse(input) orelse return .not_a_command;
+    ctx.app.clearPending();
+
+    switch (command) {
+        .help => {
+            try ctx.app.appendEntry(.literal, help_text);
+            return .handled;
+        },
+        .clear => {
+            ctx.session.clearHistory();
+            ctx.app.clearTranscript();
+            return .handled;
+        },
+        .quit => return .quit,
+        .status => {
+            const msg = try std.fmt.allocPrint(
+                ctx.allocator,
+                "Provider: {s} · Model: {s} · Layout: {s} · Messages: {d} · Pending notes: {d}",
+                .{
+                    ctx.provider_name,
+                    ctx.model_name,
+                    layoutName(ctx.app.layout_mode),
+                    ctx.session.history.items.len,
+                    ctx.app.pendingAnnotationCount(),
+                },
+            );
+            defer ctx.allocator.free(msg);
+            try ctx.app.appendEntry(.literal, msg);
+            return .handled;
+        },
+        .models => {
+            if (ctx.list_models) |lister| {
+                if (try lister.call(ctx.allocator)) |slugs| {
+                    defer {
+                        for (slugs) |slug| ctx.allocator.free(slug);
+                        ctx.allocator.free(slugs);
+                    }
+                    if (slugs.len > 0) {
+                        var out: std.ArrayList(u8) = .empty;
+                        defer out.deinit(ctx.allocator);
+                        try out.appendSlice(ctx.allocator, "Available models (active: ");
+                        try out.appendSlice(ctx.allocator, ctx.model_name);
+                        try out.appendSlice(ctx.allocator, "):");
+                        for (slugs) |slug| {
+                            try out.appendSlice(ctx.allocator, "\n  ");
+                            try out.appendSlice(ctx.allocator, slug);
+                        }
+                        try ctx.app.appendEntry(.literal, out.items);
+                        return .handled;
+                    }
+                }
+            }
+            const msg = try std.fmt.allocPrint(
+                ctx.allocator,
+                "Active model: {s} (use /model <name> to switch)",
+                .{ctx.model_name},
+            );
+            defer ctx.allocator.free(msg);
+            try ctx.app.appendEntry(.literal, msg);
+            return .handled;
+        },
+        .layout => |maybe_mode| {
+            if (maybe_mode) |mode| {
+                ctx.app.setLayoutMode(mode);
+            }
+            const msg = try std.fmt.allocPrint(
+                ctx.allocator,
+                "Layout: {s}",
+                .{layoutName(ctx.app.layout_mode)},
+            );
+            defer ctx.allocator.free(msg);
+            try ctx.app.appendEntry(.literal, msg);
+            return .handled;
+        },
+        .invalid_layout => |raw| {
+            const msg = try std.fmt.allocPrint(
+                ctx.allocator,
+                "Unknown layout \"{s}\". Choose: ordinary, clause_breaks, codeshape",
+                .{raw},
+            );
+            defer ctx.allocator.free(msg);
+            try ctx.app.appendEntry(.literal, msg);
+            return .handled;
+        },
+        .model => |maybe_model| {
+            if (maybe_model) |new_model| {
+                if (ctx.set_model) |setter| {
+                    try setter.call(new_model);
+                    const msg = try std.fmt.allocPrint(ctx.allocator, "Model set to {s}", .{new_model});
+                    defer ctx.allocator.free(msg);
+                    try ctx.app.appendEntry(.literal, msg);
+                } else {
+                    try ctx.app.appendEntry(.literal, "Model switching is unavailable.");
+                }
+            } else {
+                const msg = try std.fmt.allocPrint(
+                    ctx.allocator,
+                    "Provider: {s} · Model: {s}",
+                    .{ ctx.provider_name, ctx.model_name },
+                );
+                defer ctx.allocator.free(msg);
+                try ctx.app.appendEntry(.literal, msg);
+            }
+            return .handled;
+        },
+        .unknown => |name| {
+            const msg = try std.fmt.allocPrint(
+                ctx.allocator,
+                "Unknown command: /{s}. Type /help for available commands.",
+                .{name},
+            );
+            defer ctx.allocator.free(msg);
+            try ctx.app.appendEntry(.literal, msg);
+            return .handled;
+        },
+    }
+}
+
+fn layoutName(mode: LayoutMode) []const u8 {
+    return switch (mode) {
+        .ordinary => "ordinary",
+        .clause_breaks => "clause_breaks",
+        .codeshape => "codeshape",
+    };
+}
+
+test "parses slash commands case-insensitively and leaves regular prompts untouched" {
+    try std.testing.expect(parse("hello world") == null);
+    try std.testing.expect(parse("   ") == null);
+    try std.testing.expectEqual(Command.help, parse("/help").?);
+    try std.testing.expectEqual(Command.help, parse(" /? ").?);
+    try std.testing.expectEqual(Command.clear, parse("/CLEAR").?);
+    try std.testing.expectEqual(Command.clear, parse("/new").?);
+    try std.testing.expectEqual(Command.quit, parse("/quit").?);
+    try std.testing.expectEqual(Command.quit, parse("/exit").?);
+    try std.testing.expectEqual(Command.status, parse("/status").?);
+    try std.testing.expectEqual(Command{ .layout = .ordinary }, parse("/layout ordinary").?);
+    try std.testing.expectEqual(Command{ .layout = null }, parse("/layout").?);
+
+    const invalid = parse("/layout bogus").?;
+    try std.testing.expectEqualStrings("bogus", invalid.invalid_layout);
+
+    const model_cmd = parse("/model gpt-5.3-codex").?;
+    try std.testing.expectEqualStrings("gpt-5.3-codex", model_cmd.model.?);
+
+    const unknown = parse("/foo bar").?;
+    try std.testing.expectEqualStrings("foo", unknown.unknown);
+}
+
+test "executes /layout, /model, /status, /clear, /quit, and rejects unknown commands without sending to model" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    const ModelBox = struct {
+        current: []const u8 = "inkling-2-mini",
+
+        fn set(ctx: *anyopaque, next: []const u8) error{OutOfMemory}!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.current = next;
+        }
+    };
+    var box = ModelBox{};
+
+    const makeCtx = struct {
+        fn build(alloc: std.mem.Allocator, a: *App, s: *Session, b: *ModelBox) Context {
+            return .{
+                .allocator = alloc,
+                .app = a,
+                .session = s,
+                .provider_name = "chatgpt",
+                .model_name = b.current,
+                .set_model = .{ .ctx = b, .set = ModelBox.set },
+            };
+        }
+    }.build;
+
+    try std.testing.expectEqual(Result.not_a_command, try tryExecute(makeCtx(allocator, &app, &session, &box), "normal prompt"));
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/layout ordinary"));
+    try std.testing.expectEqual(LayoutMode.ordinary, app.layout_mode);
+    try std.testing.expectEqualStrings("Layout: ordinary", app.copyLatest().?);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/model gpt-5.3-codex"));
+    try std.testing.expectEqualStrings("gpt-5.3-codex", box.current);
+    try std.testing.expectEqualStrings("Model set to gpt-5.3-codex", app.copyLatest().?);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/status"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Provider: chatgpt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Model: gpt-5.3-codex") != null);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/nope"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Unknown command: /nope") != null);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/clear"));
+    try std.testing.expectEqual(@as(usize, 0), app.entryCount());
+    try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
+
+    try std.testing.expectEqual(Result.quit, try tryExecute(makeCtx(allocator, &app, &session, &box), "/quit"));
+}

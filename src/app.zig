@@ -803,6 +803,25 @@ pub const App = struct {
         self.pending_len = 0;
     }
 
+    pub fn clearTranscript(self: *App) void {
+        for (self.entries.items) |entry| {
+            self.allocator.free(entry.text);
+        }
+        self.entries.clearRetainingCapacity();
+        for (self.annotations.items) |annotation| {
+            annotation.deinit(self.allocator);
+        }
+        self.annotations.clearRetainingCapacity();
+        self.next_annotation_id = 1;
+        self.selection = null;
+        self.clearRenderedRows();
+        self.rendered_entry_count = 0;
+        self.last_user_start = null;
+        self.scroll.pinAuto();
+        self.needs_full_layout = true;
+        self.version += 1;
+    }
+
     pub fn send(self: *App) error{OutOfMemory}!void {
         if (self.pending_len == 0) return;
         try self.appendEntry(.user_prose, self.pendingText());

@@ -7,6 +7,7 @@ const chatgpt_oauth_mod = @import("chatgpt_oauth.zig");
 const chatgpt_provider_mod = @import("chatgpt_provider.zig");
 const codeshape_mod = @import("codeshape.zig");
 const codeshape_highlight_mod = @import("codeshape_highlight.zig");
+const commands_mod = @import("commands.zig");
 const openai_compat_mod = @import("openai_compat.zig");
 const provider_mod = @import("provider.zig");
 const screen_mod = @import("screen.zig");
@@ -90,19 +91,65 @@ fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
     return false;
 }
 
-const ActiveProvider = union(enum) {
-    openai: OpenAiCompatProvider,
-    chatgpt: ChatGptProvider,
+const ActiveProvider = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    owned_model: ?[]u8 = null,
+    inner: union(enum) {
+        openai: OpenAiCompatProvider,
+        chatgpt: ChatGptProvider,
+    },
 
     fn chatProvider(self: *ActiveProvider) provider_mod.ChatProvider {
-        return switch (self.*) {
+        return switch (self.inner) {
             .openai => |*p| p.chatProvider(),
             .chatgpt => |*p| p.chatProvider(),
         };
     }
 
+    fn providerName(self: *const ActiveProvider) []const u8 {
+        return switch (self.inner) {
+            .openai => "openai",
+            .chatgpt => "chatgpt",
+        };
+    }
+
+    fn modelName(self: *const ActiveProvider) []const u8 {
+        return switch (self.inner) {
+            .openai => |*p| p.config.model,
+            .chatgpt => |*p| p.config.model,
+        };
+    }
+
+    fn setModel(self: *ActiveProvider, new_model: []const u8) error{OutOfMemory}!void {
+        const duped = try self.allocator.dupe(u8, new_model);
+        if (self.owned_model) |prev| self.allocator.free(prev);
+        self.owned_model = duped;
+        switch (self.inner) {
+            .openai => |*p| p.config.model = duped,
+            .chatgpt => |*p| p.config.model = duped,
+        }
+    }
+
+    fn setModelErased(ctx: *anyopaque, new_model: []const u8) error{OutOfMemory}!void {
+        const self: *ActiveProvider = @ptrCast(@alignCast(ctx));
+        try self.setModel(new_model);
+    }
+
+    fn listModelsErased(ctx: *anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
+        const self: *ActiveProvider = @ptrCast(@alignCast(ctx));
+        return switch (self.inner) {
+            .openai => null,
+            .chatgpt => |*p| p.fetchModels(allocator, self.io) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            },
+        };
+    }
+
     fn deinit(self: *ActiveProvider) void {
-        switch (self.*) {
+        if (self.owned_model) |prev| self.allocator.free(prev);
+        switch (self.inner) {
             .openai => {},
             .chatgpt => |*p| p.deinit(),
         }
@@ -128,12 +175,16 @@ fn selectProvider(
             if (try chatgpt_oauth_mod.loadCredentials(allocator, io, path)) |creds| {
                 const model = environ_map.get("SIMPLEX_MODEL") orelse environ_map.get("SIMPLE_AGENT_MODEL") orelse chatgpt_provider_mod.default_model;
                 const endpoint = environ_map.get("SIMPLEX_CHATGPT_ENDPOINT") orelse chatgpt_provider_mod.default_endpoint;
-                return .{ .chatgpt = ChatGptProvider.init(allocator, .{
-                    .endpoint = endpoint,
-                    .model = model,
-                    .oauth_config = loadOAuthConfig(environ_map),
-                    .auth_path = path,
-                }, creds) };
+                return .{
+                    .allocator = allocator,
+                    .io = io,
+                    .inner = .{ .chatgpt = ChatGptProvider.init(allocator, .{
+                        .endpoint = endpoint,
+                        .model = model,
+                        .oauth_config = loadOAuthConfig(environ_map),
+                        .auth_path = path,
+                    }, creds) },
+                };
             }
         }
         if (requested != null) {
@@ -142,7 +193,11 @@ fn selectProvider(
         }
     }
 
-    return .{ .openai = OpenAiCompatProvider.init(loadProviderConfig(environ_map)) };
+    return .{
+        .allocator = allocator,
+        .io = io,
+        .inner = .{ .openai = OpenAiCompatProvider.init(loadProviderConfig(environ_map)) },
+    };
 }
 
 fn printStdout(io: std.Io, text: []const u8) !void {
@@ -261,8 +316,10 @@ const LoopOutcome = struct {
 };
 
 const Runtime = struct {
+    allocator: std.mem.Allocator,
     io: std.Io,
     provider: provider_mod.ChatProvider,
+    active_provider: ?*ActiveProvider = null,
     app: *App,
     session: *Session,
     worker: *TurnWorker,
@@ -344,9 +401,26 @@ const Runtime = struct {
                         if (try self.app.pinSelectionNote()) {
                             outcome.dirty = true;
                         }
-                    } else if (try self.worker.start(self.io, self.session, self.app, self.provider)) {
-                        self.last_spinner_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-                        outcome.dirty = true;
+                    } else {
+                        const cmd_ctx = commands_mod.Context{
+                            .allocator = self.allocator,
+                            .app = self.app,
+                            .session = self.session,
+                            .provider_name = if (self.active_provider) |p| p.providerName() else "custom",
+                            .model_name = if (self.active_provider) |p| p.modelName() else default_model,
+                            .set_model = if (self.active_provider) |p| .{ .ctx = p, .set = ActiveProvider.setModelErased } else null,
+                            .list_models = if (self.active_provider) |p| .{ .ctx = p, .list = ActiveProvider.listModelsErased } else null,
+                        };
+                        switch (try commands_mod.tryExecute(cmd_ctx, self.app.pendingText())) {
+                            .handled => outcome.dirty = true,
+                            .quit => outcome.quit = true,
+                            .not_a_command => {
+                                if (try self.worker.start(self.io, self.session, self.app, self.provider)) {
+                                    self.last_spinner_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+                                    outcome.dirty = true;
+                                }
+                            },
+                        }
                     }
                 }
             },
@@ -421,8 +495,10 @@ pub fn main(init: std.process.Init) !void {
         defer terminal.deinit();
 
         var runtime = Runtime{
+            .allocator = allocator,
             .io = io,
             .provider = provider,
+            .active_provider = &active_provider,
             .app = &app,
             .session = &session,
             .worker = &worker,
@@ -473,6 +549,7 @@ test "escape clears selection, discards annotations, jumps back to bottom, and n
     try std.testing.expect(app.rowsBelowViewport(window) > 0);
 
     var runtime = Runtime{
+        .allocator = allocator,
         .io = std.testing.io,
         .provider = concrete.chatProvider(),
         .app = &app,
@@ -523,6 +600,7 @@ test {
     std.testing.refAllDecls(chatgpt_provider_mod);
     std.testing.refAllDecls(codeshape_mod);
     std.testing.refAllDecls(codeshape_highlight_mod);
+    std.testing.refAllDecls(commands_mod);
     std.testing.refAllDecls(openai_compat_mod);
     std.testing.refAllDecls(provider_mod);
     std.testing.refAllDecls(screen_mod);
