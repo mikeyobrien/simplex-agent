@@ -19,6 +19,7 @@ const key = struct {
 const escape_followup_timeout_ms: i32 = 25;
 const csi_byte_timeout_ms: i32 = 10;
 const max_csi_bytes: usize = 32;
+const input_buffer_capacity: usize = 512;
 
 pub const MouseKind = enum {
     press,
@@ -87,11 +88,71 @@ const PollSet = struct {
     }
 };
 
+const InputBuffer = struct {
+    data: [input_buffer_capacity]u8 = undefined,
+    start: usize = 0,
+    end: usize = 0,
+
+    fn len(self: *const InputBuffer) usize {
+        return self.end - self.start;
+    }
+
+    fn isEmpty(self: *const InputBuffer) bool {
+        return self.start == self.end;
+    }
+
+    fn popByte(self: *InputBuffer) ?u8 {
+        if (self.isEmpty()) return null;
+        const byte = self.data[self.start];
+        self.start += 1;
+        if (self.start == self.end) {
+            self.start = 0;
+            self.end = 0;
+        }
+        return byte;
+    }
+
+    fn compact(self: *InputBuffer) void {
+        if (self.start == 0) return;
+        const remaining = self.len();
+        if (remaining > 0) {
+            std.mem.copyForwards(u8, self.data[0..remaining], self.data[self.start..self.end]);
+        }
+        self.start = 0;
+        self.end = remaining;
+    }
+
+    fn fillFromFd(self: *InputBuffer, fd: std.posix.fd_t) !usize {
+        self.compact();
+        if (self.end == self.data.len) return 0;
+        const bytes_read = try std.posix.read(fd, self.data[self.end..]);
+        self.end += bytes_read;
+        return bytes_read;
+    }
+
+    fn nextByteWithTimeout(self: *InputBuffer, fd: std.posix.fd_t, timeout_ms: i32) ?u8 {
+        if (self.popByte()) |byte| return byte;
+
+        var poll_fds = [1]std.posix.pollfd{.{
+            .fd = fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&poll_fds, timeout_ms) catch return null;
+        if (ready == 0 or (poll_fds[0].revents & std.posix.POLL.IN) == 0) return null;
+
+        const filled = self.fillFromFd(fd) catch return null;
+        if (filled == 0) return null;
+        return self.popByte();
+    }
+};
+
 pub const Terminal = struct {
     stdin_fd: std.posix.fd_t,
     saved_termios: ?std.posix.termios,
     resize_watcher: ResizeWatcher,
     last_window: Window,
+    input: InputBuffer = .{},
 
     pub fn init() !Terminal {
         const stdin_fd = std.posix.STDIN_FILENO;
@@ -116,7 +177,16 @@ pub const Terminal = struct {
         return self.last_window;
     }
 
+    pub fn tryNextBufferedEvent(self: *Terminal) ?Event {
+        if (self.input.isEmpty()) return null;
+        return self.decodeBufferedEvent();
+    }
+
     pub fn nextEvent(self: *Terminal, wake_fd: ?std.posix.fd_t, timeout_ms: i32) !?Event {
+        if (!self.input.isEmpty()) {
+            return self.decodeBufferedEvent();
+        }
+
         var poll_set = PollSet{};
         const stdin_slot = poll_set.add(self.stdin_fd).?;
         const resize_slot = poll_set.add(self.resize_watcher.readFd());
@@ -133,26 +203,20 @@ pub const Terminal = struct {
         if (poll_set.isReadable(wake_slot)) return .wake;
         if (!poll_set.hasActivity(stdin_slot)) return .ignored;
 
-        const current_window = detectWindow();
-        if (!current_window.eql(self.last_window)) {
-            self.last_window = current_window;
-            return .{ .resized = current_window };
-        }
+        const filled = try self.input.fillFromFd(self.stdin_fd);
+        if (filled == 0) return null;
 
-        return try self.readInputEvent();
+        return self.decodeBufferedEvent();
     }
 
-    fn readInputEvent(self: *Terminal) !?Event {
-        var byte: [1]u8 = undefined;
-        const bytes_read = try std.posix.read(self.stdin_fd, &byte);
-        if (bytes_read == 0) return null;
-
-        return switch (byte[0]) {
+    fn decodeBufferedEvent(self: *Terminal) Event {
+        const byte = self.input.popByte() orelse return .ignored;
+        return switch (byte) {
             key.ctrl_c => .quit,
-            key.escape => decodeEscapeEvent(self.stdin_fd),
+            key.escape => decodeEscapeEvent(&self.input, self.stdin_fd),
             '\r', '\n' => .submit,
             key.backspace_del, key.backspace_bs => .backspace,
-            key.first_printable...key.last_printable => .{ .char = byte[0] },
+            key.first_printable...key.last_printable => .{ .char = byte },
             else => .ignored,
         };
     }
@@ -196,8 +260,8 @@ fn enterRawModeIfTty(fd: std.posix.fd_t) !?std.posix.termios {
     return original;
 }
 
-fn decodeEscapeEvent(stdin_fd: std.posix.fd_t) Event {
-    const lead = readByteWithTimeout(stdin_fd, escape_followup_timeout_ms) orelse return .escape;
+fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t) Event {
+    const lead = input.nextByteWithTimeout(stdin_fd, escape_followup_timeout_ms) orelse return .escape;
 
     if (lead == '[') {
         var params: [max_csi_bytes]u8 = undefined;
@@ -205,7 +269,7 @@ fn decodeEscapeEvent(stdin_fd: std.posix.fd_t) Event {
         var final_byte: u8 = 0;
 
         for (0..max_csi_bytes) |_| {
-            const byte = readByteWithTimeout(stdin_fd, csi_byte_timeout_ms) orelse break;
+            const byte = input.nextByteWithTimeout(stdin_fd, csi_byte_timeout_ms) orelse break;
             if (byte >= key.csi_final_min and byte <= key.csi_final_max) {
                 final_byte = byte;
                 break;
@@ -220,7 +284,7 @@ fn decodeEscapeEvent(stdin_fd: std.posix.fd_t) Event {
             return event;
         }
     } else if (lead == 'O') {
-        const byte = readByteWithTimeout(stdin_fd, csi_byte_timeout_ms) orelse return .ignored;
+        const byte = input.nextByteWithTimeout(stdin_fd, csi_byte_timeout_ms) orelse return .ignored;
         return switch (byte) {
             'A' => .{ .scroll = .up_line },
             'B' => .{ .scroll = .down_line },
@@ -312,22 +376,6 @@ pub fn parseSgrMouse(params: []const u8, final_byte: u8) ?MouseEvent {
     };
 }
 
-fn readByteWithTimeout(fd: std.posix.fd_t, timeout_ms: i32) ?u8 {
-    var poll_fds = [1]std.posix.pollfd{.{
-        .fd = fd,
-        .events = std.posix.POLL.IN,
-        .revents = 0,
-    }};
-
-    const ready = std.posix.poll(&poll_fds, timeout_ms) catch return null;
-    if (ready == 0 or (poll_fds[0].revents & std.posix.POLL.IN) == 0) return null;
-
-    var byte: [1]u8 = undefined;
-    const bytes_read = std.posix.read(fd, &byte) catch return null;
-    if (bytes_read == 0) return null;
-    return byte[0];
-}
-
 var sigwinch_write_fd = std.atomic.Value(std.posix.fd_t).init(-1);
 
 fn handleSigwinch(_: std.posix.SIG) callconv(.c) void {
@@ -405,4 +453,21 @@ test "parses SGR mouse wheel and keyboard navigation into scroll events" {
     try std.testing.expectEqual(Event{ .scroll = .down_line }, parseCsiEvent("", 'B').?);
     try std.testing.expectEqual(Event{ .scroll = .up_page }, parseCsiEvent("5", '~').?);
     try std.testing.expectEqual(Event{ .scroll = .down_page }, parseCsiEvent("6", '~').?);
+}
+
+test "decodes burst of buffered SGR scroll events without extra reads" {
+    var terminal = Terminal{
+        .stdin_fd = -1,
+        .saved_termios = null,
+        .resize_watcher = .{},
+        .last_window = .{},
+    };
+    const burst = "\x1b[<65;10;5M\x1b[<65;10;5M\x1b[<64;10;5M";
+    @memcpy(terminal.input.data[0..burst.len], burst);
+    terminal.input.end = burst.len;
+
+    try std.testing.expectEqual(Event{ .scroll = .down_wheel }, terminal.tryNextBufferedEvent().?);
+    try std.testing.expectEqual(Event{ .scroll = .down_wheel }, terminal.tryNextBufferedEvent().?);
+    try std.testing.expectEqual(Event{ .scroll = .up_wheel }, terminal.tryNextBufferedEvent().?);
+    try std.testing.expect(terminal.tryNextBufferedEvent() == null);
 }
