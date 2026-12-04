@@ -192,6 +192,7 @@ pub const StepOutcome = union(enum) {
 pub const StepApplyResult = enum {
     applied,
     stale_requeued,
+    discarded,
     not_found,
 };
 
@@ -1135,10 +1136,13 @@ pub const Store = struct {
         defer self.mutex.unlock(self.io);
 
         const idx = self.findJobIndexLocked(job_id) orelse return .not_found;
+        const job = &self.jobs.items[idx];
+        if (job.state != .running) return .discarded;
         const now_ms = self.nowMs();
 
-        if (self.jobs.items[idx].rev != captured_rev) {
-            const j = &self.jobs.items[idx];
+        if (job.rev != captured_rev) {
+            if (captured_rev < job.ack_rev) return .discarded;
+            const j = job;
             const msg = try std.fmt.allocPrint(
                 self.allocator,
                 "Scope changed during step (rev {d} -> {d}); discarding pre-steer result and reconsidering.",
@@ -1151,9 +1155,7 @@ pub const Store = struct {
                 .rev = j.rev,
                 .text = msg,
             });
-            if (j.state != .needs_you) {
-                j.state = .queued;
-            }
+            j.state = .queued;
             j.updated_at_ms = now_ms;
             j.last_contact_ms = now_ms;
             try self.persistEventLocked(j.id, .status, now_ms, j.rev, msg);
@@ -2504,6 +2506,20 @@ test "stale-contact watchdog marks hung running jobs contact_lost and failed mai
     const tr1 = (try store.snapshotTranscript(hung.id)).?;
     defer tr1.deinit(allocator);
     try std.testing.expectEqual(JobState.contact_lost, tr1.state);
+    try std.testing.expectEqual(StepApplyResult.discarded, try store.applyStepOutcome(c1.id, c1.rev, .{ .failed = "Late timeout" }));
+    const still_lost = (try store.snapshotTranscript(hung.id)).?;
+    defer still_lost.deinit(allocator);
+    try std.testing.expectEqual(JobState.contact_lost, still_lost.state);
+    try std.testing.expectEqualStrings("", still_lost.outcome);
+
+    const resumed = try store.steer(hung.id, "Resume after reviewing worktree changes.");
+    defer resumed.deinit(allocator);
+    const fresh = (try store.claimNextQueued()).?;
+    defer fresh.deinit(allocator);
+    try std.testing.expectEqual(StepApplyResult.discarded, try store.applyStepOutcome(c1.id, c1.rev, .{ .finish = "Old worker" }));
+    const still_running = (try store.snapshotTranscript(hung.id)).?;
+    defer still_running.deinit(allocator);
+    try std.testing.expectEqual(JobState.running, still_running.state);
 
     const doomed = try store.createJob(.{ .title = "Failing task", .goal = "Hit provider error" });
     defer doomed.deinit(allocator);

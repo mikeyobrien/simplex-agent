@@ -23,6 +23,7 @@ pub const default_max_workers: usize = 4;
 pub const default_foreground_budget_ms: u64 = 15_000;
 pub const default_max_transient_retries: usize = 3;
 pub const default_transient_retry_base_ms: u64 = 1_000;
+pub const default_provider_request_timeout_ms: i64 = 8 * 60 * 1000;
 pub const default_stale_contact_ms: i64 = 10 * 60 * 1000;
 
 pub const foreground_system_prompt =
@@ -56,11 +57,8 @@ pub const RunnerOptions = struct {
     max_transient_retries: usize = default_max_transient_retries,
     transient_retry_base_ms: u64 = default_transient_retry_base_ms,
     stale_contact_ms: i64 = default_stale_contact_ms,
+    provider_request_timeout_ms: i64 = default_provider_request_timeout_ms,
 };
-
-fn isTransientProviderError(err: provider_mod.ChatProvider.Error) bool {
-    return err == error.Unavailable or err == error.RateLimited;
-}
 
 const ActiveJobSlot = struct {
     job_id: []const u8,
@@ -1161,14 +1159,23 @@ pub const Orchestrator = struct {
             self.signalWake();
 
             var err_detail = provider_mod.ErrorDetail{};
-            const resp = self.completeProvider(.{
+            const resp = self.completeProviderBounded(snap, &job_cancel, .{
                 .messages = wire,
                 .tools = tools_mod.toolsForMode(.single_line),
                 .reasoning_effort = step_effort,
                 .error_detail = &err_detail,
             }) catch |err| {
                 if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
-                if (isTransientProviderError(err) and transient_retries < self.opts.max_transient_retries) {
+                if (!self.store.isRevCurrent(snap.id, snap.rev)) {
+                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                    return;
+                }
+                if (err == error.WorkerInterrupted) return;
+                if (err == error.WorkerProviderTimeout) {
+                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Provider request timed out." });
+                    return;
+                }
+                if ((err == error.Unavailable or err == error.RateLimited) and transient_retries < self.opts.max_transient_retries) {
                     transient_retries += 1;
                     const note = try std.fmt.allocPrint(
                         self.allocator,
@@ -1206,6 +1213,11 @@ pub const Orchestrator = struct {
                 return;
             };
             defer resp.deinit(self.allocator);
+            if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
+            if (!self.store.isRevCurrent(snap.id, snap.rev)) {
+                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                return;
+            }
             transient_retries = 0;
             if (resp.model.len > 0) {
                 _ = self.store.setJobModel(snap.id, resp.model, effort_name) catch {};
@@ -1373,9 +1385,34 @@ pub const Orchestrator = struct {
         }
     }
 
-    fn completeProvider(self: *Orchestrator, request: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+    fn completeProviderBounded(
+        self: *Orchestrator,
+        snap: WorkSnapshot,
+        job_cancel: *const std.atomic.Value(bool),
+        request: provider_mod.ChatRequest,
+    ) (provider_mod.ChatProvider.Error || error{ WorkerInterrupted, WorkerProviderTimeout, ConcurrencyUnavailable })!provider_mod.ChatResponse {
+        const deadline = Io.Clock.awake.now(self.io).toMilliseconds() + self.opts.provider_request_timeout_ms;
+        var done: Io.Event = .unset;
+        var future = try self.io.concurrent(completeProvider, .{ self, request, &done });
+        errdefer if (future.cancel(self.io)) |resp| resp.deinit(self.allocator) else |_| {};
+        while (true) {
+            if (self.shutdown.load(.acquire) or job_cancel.load(.acquire) or !self.store.isRevCurrent(snap.id, snap.rev)) {
+                return error.WorkerInterrupted;
+            }
+            const left_ms = deadline - Io.Clock.awake.now(self.io).toMilliseconds();
+            if (left_ms <= 0) return error.WorkerProviderTimeout;
+            done.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@min(left_ms, 25)) } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => return error.WorkerInterrupted,
+            };
+            return future.await(self.io);
+        }
+    }
+
+    fn completeProvider(self: *Orchestrator, request: provider_mod.ChatRequest, done: *Io.Event) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+        defer done.set(self.io);
         if (self.serialize_provider_calls) {
-            self.provider_mutex.lockUncancelable(self.io);
+            self.provider_mutex.lock(self.io) catch return error.Cancelled;
             defer self.provider_mutex.unlock(self.io);
             return self.opts.provider.complete(self.allocator, self.io, request);
         }
@@ -1925,6 +1962,106 @@ test "worker retries transient Unavailable and RateLimited provider errors befor
         if (ev.kind == .status and std.mem.indexOf(u8, ev.text, "retrying") != null) retry_notes += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), retry_notes);
+}
+
+test "silent provider stream reports a timeout and frees the worker before contact goes stale" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const chatgpt_mod = @import("../providers/chatgpt_provider.zig");
+
+    const Backend = struct {
+        saw_request: std.atomic.Value(bool) = .init(false),
+        saw_eof: std.atomic.Value(bool) = .init(false),
+
+        fn serve(self: *@This(), server: *Io.net.Server, io_: Io) Io.Cancelable!void {
+            const stream = server.accept(io_) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return,
+            };
+            defer stream.close(io_);
+            var read_buf: [4096]u8 = undefined;
+            var write_buf: [256]u8 = undefined;
+            var reader = stream.reader(io_, &read_buf);
+            var writer = stream.writer(io_, &write_buf);
+            var http = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = http.receiveHead() catch return;
+            var body_buf: [1024]u8 = undefined;
+            _ = request.readerExpectNone(&body_buf).discardRemaining() catch return;
+
+            writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n") catch return;
+            writer.interface.flush() catch return;
+            self.saw_request.store(true, .release);
+            if (reader.interface.takeByte()) |_| {} else |err| {
+                if (err == error.EndOfStream) self.saw_eof.store(true, .release);
+            }
+        }
+    };
+    var server = try (try Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{});
+    defer server.deinit(io);
+    var backend = Backend{};
+
+    var endpoint_buf: [64]u8 = undefined;
+    const endpoint = try std.fmt.bufPrint(&endpoint_buf, "http://127.0.0.1:{d}/responses", .{server.socket.address.getPort()});
+    var provider = chatgpt_mod.ChatGptProvider.init(allocator, .{
+        .endpoint = endpoint,
+        .model = "test",
+    }, .{
+        .access_token = try allocator.dupe(u8, "test-token"),
+        .refresh_token = try allocator.dupe(u8, "test-refresh"),
+        .expires_at_ms = Io.Clock.real.now(io).toMilliseconds() + 3_600_000,
+        .account_id = null,
+    });
+    defer provider.deinit();
+
+    const replies = [_]provider_mod.ScriptedChatProvider.Step{.{ .reply = "Next job succeeded." }};
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "test", &replies);
+    defer scripted.deinit();
+    var orch = Orchestrator.initInMemory(allocator, io, .{
+        .provider = provider.chatProvider(),
+        .max_workers = 1,
+        .stale_contact_ms = 3000,
+        .provider_request_timeout_ms = 750,
+    });
+    defer orch.deinit();
+    var serving = try io.concurrent(Backend.serve, .{ &backend, &server, io });
+    defer serving.cancel(io) catch {};
+    const first = try orch.store.createJob(.{ .title = "Stalled", .goal = "Wait for provider" });
+    defer first.deinit(allocator);
+    try orch.startWorkers();
+
+    const deadline = Io.Clock.awake.now(io).toMilliseconds() + 5000;
+    while (true) {
+        _ = try orch.sweepStaleJobs();
+        const tr = (try orch.store.snapshotTranscript(first.id)).?;
+        defer tr.deinit(allocator);
+        if (tr.state != .running and tr.state != .queued) {
+            try std.testing.expect(backend.saw_request.load(.acquire));
+            try std.testing.expectEqual(store_mod.JobState.failed, tr.state);
+            try std.testing.expectEqualStrings("Provider request timed out.", tr.outcome);
+            break;
+        }
+        if (Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+
+    while (!backend.saw_eof.load(.acquire)) {
+        if (Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    orch.setProvider(scripted.chatProvider());
+    const next = try orch.store.createJob(.{ .title = "Next job", .goal = "Use same worker" });
+    defer next.deinit(allocator);
+    const next_deadline = Io.Clock.awake.now(io).toMilliseconds() + 5000;
+    while (true) {
+        const tr = (try orch.store.snapshotTranscript(next.id)).?;
+        defer tr.deinit(allocator);
+        if (tr.state == .ready) {
+            try std.testing.expectEqualStrings("Next job succeeded.", tr.outcome);
+            break;
+        }
+        if (Io.Clock.awake.now(io).toMilliseconds() >= next_deadline) return error.TimedOut;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
 }
 
 test "per-job cancelJob aborts an in-flight bash command promptly without hanging" {
