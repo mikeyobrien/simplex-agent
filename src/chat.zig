@@ -85,6 +85,9 @@ fn toWireMessages(
 }
 
 const UiUpdate = union(enum) {
+    thinking_started,
+    reasoning_prefix: []u8,
+    finish_reasoning: []u8,
     stream_prefix: []u8,
     finish_stream: []u8,
     tool_started: tools_mod.ToolCard,
@@ -93,9 +96,9 @@ const UiUpdate = union(enum) {
 
     fn deinit(self: UiUpdate, allocator: std.mem.Allocator) void {
         switch (self) {
-            .stream_prefix, .finish_stream => |text| allocator.free(text),
+            .reasoning_prefix, .finish_reasoning, .stream_prefix, .finish_stream => |text| allocator.free(text),
             .tool_started, .tool_finished => |card| card.deinit(allocator),
-            .parked_count => {},
+            .thinking_started, .parked_count => {},
         }
     }
 };
@@ -106,6 +109,7 @@ pub const Session = struct {
     tools: []const ToolDefinition = tools_mod.default_tools[0..],
     system_prompt: ?[]const u8 = null,
     reasoning_effort: ?provider_mod.ReasoningEffort = null,
+    reasoning_entry_index: ?usize = null,
     streaming_entry_index: ?usize = null,
     active_tool_entry_index: ?usize = null,
 
@@ -125,11 +129,13 @@ pub const Session = struct {
             message.deinit(self.allocator);
         }
         self.history.clearRetainingCapacity();
+        self.reasoning_entry_index = null;
         self.streaming_entry_index = null;
         self.active_tool_entry_index = null;
     }
 
     pub fn beginTurn(self: *Session, app: *App) error{OutOfMemory}!bool {
+        self.reasoning_entry_index = null;
         self.streaming_entry_index = null;
         self.active_tool_entry_index = null;
         const pending_notes = app.pendingAnnotationCount();
@@ -190,6 +196,7 @@ pub const Session = struct {
                 .messages = messages,
                 .tools = self.tools,
                 .reasoning_effort = self.reasoning_effort,
+                .include_reasoning_summary = true,
             });
             const response = result catch |err| {
                 try self.applyResult(app, err);
@@ -199,6 +206,10 @@ pub const Session = struct {
             if (response.tool_calls.len == 0) {
                 if (parking_lot.count() > 0) {
                     defer response.deinit(self.allocator);
+                    if (response.reasoning) |reasoning| {
+                        const trimmed_r = std.mem.trim(u8, reasoning, " \t\r\n");
+                        if (trimmed_r.len > 0) try app.appendEntry(.assistant_reasoning, trimmed_r);
+                    }
                     if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
                         try app.appendEntry(.assistant_prose, response.text);
                         try self.appendHistory(.assistant, response.text);
@@ -219,6 +230,10 @@ pub const Session = struct {
             }
             defer response.deinit(self.allocator);
 
+            if (response.reasoning) |reasoning| {
+                const trimmed_r = std.mem.trim(u8, reasoning, " \t\r\n");
+                if (trimmed_r.len > 0) try app.appendEntry(.assistant_reasoning, trimmed_r);
+            }
             if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
                 try app.appendEntry(.assistant_prose, response.text);
             }
@@ -265,6 +280,12 @@ pub const Session = struct {
         try app.appendEntry(.assistant_prose, limit_msg);
     }
 
+    pub fn applyReasoningPrefix(self: *Session, app: *App, text: []const u8) error{OutOfMemory}!void {
+        const trimmed = std.mem.trimEnd(u8, text, "\r\n");
+        if (trimmed.len == 0) return;
+        self.reasoning_entry_index = try app.upsertStreamingReasoning(self.reasoning_entry_index, trimmed);
+    }
+
     pub fn applyStreamingPrefix(self: *Session, app: *App, text: []const u8) error{OutOfMemory}!void {
         const trimmed = std.mem.trimEnd(u8, text, "\r\n");
         if (trimmed.len == 0) return;
@@ -273,14 +294,32 @@ pub const Session = struct {
 
     fn applyUiUpdate(self: *Session, app: *App, update: UiUpdate) error{OutOfMemory}!void {
         switch (update) {
-            .stream_prefix => |text| try self.applyStreamingPrefix(app, text),
+            .thinking_started => app.setBusyPhase(.thinking),
+            .reasoning_prefix => |text| {
+                app.setBusyPhase(.thinking);
+                try self.applyReasoningPrefix(app, text);
+            },
+            .finish_reasoning => |text| {
+                if (std.mem.trim(u8, text, " \t\r\n").len > 0) {
+                    try self.applyReasoningPrefix(app, text);
+                }
+                app.setBusyPhase(.working);
+            },
+            .stream_prefix => |text| {
+                app.setBusyPhase(.working);
+                try self.applyStreamingPrefix(app, text);
+            },
             .finish_stream => |text| {
+                app.setBusyPhase(.working);
                 if (std.mem.trim(u8, text, " \t\r\n").len > 0) {
                     try self.applyStreamingPrefix(app, text);
                 }
+                self.reasoning_entry_index = null;
                 self.streaming_entry_index = null;
             },
             .tool_started => |card| {
+                app.setBusyPhase(.working);
+                self.reasoning_entry_index = null;
                 self.streaming_entry_index = null;
                 self.active_tool_entry_index = try app.upsertToolCard(null, try card.clone(app.allocator));
             },
@@ -298,7 +337,9 @@ pub const Session = struct {
         result: ChatProvider.Error!ChatResponse,
     ) error{OutOfMemory}!void {
         defer app.setBusy(false);
+        const reasoning_index = self.reasoning_entry_index;
         const stream_index = self.streaming_entry_index;
+        self.reasoning_entry_index = null;
         self.streaming_entry_index = null;
         self.active_tool_entry_index = null;
 
@@ -309,6 +350,17 @@ pub const Session = struct {
         };
         defer response.deinit(self.allocator);
 
+        if (response.reasoning) |reasoning| {
+            const trimmed = std.mem.trim(u8, reasoning, " \t\r\n");
+            if (trimmed.len > 0) {
+                if (reasoning_index) |index| {
+                    try app.setEntryText(index, trimmed);
+                } else {
+                    try app.appendEntry(.assistant_reasoning, trimmed);
+                }
+            }
+        }
+
         try self.appendHistory(.assistant, response.text);
         if (stream_index) |index| {
             try app.setEntryText(index, response.text);
@@ -318,6 +370,7 @@ pub const Session = struct {
     }
 
     pub fn cancelPendingTurn(self: *Session, app: *App) error{OutOfMemory}!void {
+        self.reasoning_entry_index = null;
         self.streaming_entry_index = null;
         self.active_tool_entry_index = null;
         self.popLastMessage();
@@ -406,6 +459,9 @@ const ActiveTurn = struct {
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     mutex: std.Io.Mutex = .init,
+    reasoning_buffer: std.ArrayList(u8) = .empty,
+    reasoning_committed_len: usize = 0,
+    notified_thinking: bool = false,
     stream_buffer: std.ArrayList(u8) = .empty,
     committed_len: usize = 0,
     ui_updates: std.ArrayList(UiUpdate) = .empty,
@@ -425,6 +481,39 @@ const ActiveTurn = struct {
         return true;
     }
 
+    fn onReasoningDelta(ctx: *anyopaque, chunk: []const u8) bool {
+        const self: *ActiveTurn = @ptrCast(@alignCast(ctx));
+        if (self.cancelled.load(.acquire)) return false;
+
+        var should_notify = false;
+        self.mutex.lockUncancelable(self.io);
+        {
+            defer self.mutex.unlock(self.io);
+            if (!self.notified_thinking) {
+                self.ui_updates.append(self.allocator, .thinking_started) catch return false;
+                self.notified_thinking = true;
+                should_notify = true;
+            }
+            if (chunk.len > 0) {
+                self.reasoning_buffer.appendSlice(self.allocator, chunk) catch return false;
+                const next_committed = block_stream.completedPrefixLen(self.reasoning_buffer.items);
+                if (next_committed > self.reasoning_committed_len) {
+                    const copy = self.allocator.dupe(u8, self.reasoning_buffer.items[0..next_committed]) catch return false;
+                    self.ui_updates.append(self.allocator, .{ .reasoning_prefix = copy }) catch {
+                        self.allocator.free(copy);
+                        return false;
+                    };
+                    self.reasoning_committed_len = next_committed;
+                    should_notify = true;
+                }
+            }
+        }
+        if (should_notify) {
+            WakePipe.notifyFd(self.notify_write_fd);
+        }
+        return !self.cancelled.load(.acquire);
+    }
+
     fn onStreamDelta(ctx: *anyopaque, chunk: []const u8) bool {
         const self: *ActiveTurn = @ptrCast(@alignCast(ctx));
         if (self.cancelled.load(.acquire)) return false;
@@ -433,6 +522,17 @@ const ActiveTurn = struct {
         self.mutex.lockUncancelable(self.io);
         {
             defer self.mutex.unlock(self.io);
+            if (self.notified_thinking or self.reasoning_buffer.items.len > 0) {
+                const reasoning_copy = self.allocator.dupe(u8, self.reasoning_buffer.items) catch return false;
+                self.ui_updates.append(self.allocator, .{ .finish_reasoning = reasoning_copy }) catch {
+                    self.allocator.free(reasoning_copy);
+                    return false;
+                };
+                self.reasoning_buffer.clearRetainingCapacity();
+                self.reasoning_committed_len = 0;
+                self.notified_thinking = false;
+                should_notify = true;
+            }
             self.stream_buffer.appendSlice(self.allocator, chunk) catch return false;
             const next_committed = block_stream.completedPrefixLen(self.stream_buffer.items);
             if (next_committed > self.committed_len) {
@@ -465,6 +565,9 @@ const ActiveTurn = struct {
     fn resetStreamBuffer(self: *ActiveTurn) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.reasoning_buffer.clearRetainingCapacity();
+        self.reasoning_committed_len = 0;
+        self.notified_thinking = false;
         self.stream_buffer.clearRetainingCapacity();
         self.committed_len = 0;
     }
@@ -521,6 +624,22 @@ const ActiveTurn = struct {
         try working.append(self.allocator, owned);
         owned = .{ .role = .user, .content = &.{} };
         try self.produced_messages.append(self.allocator, copy);
+    }
+
+    fn flushInterimReasoning(self: *ActiveTurn, reasoning: ?[]const u8) error{OutOfMemory}!void {
+        const text = reasoning orelse "";
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        var had_thinking = false;
+        self.mutex.lockUncancelable(self.io);
+        had_thinking = self.notified_thinking or self.reasoning_buffer.items.len > 0;
+        self.reasoning_buffer.clearRetainingCapacity();
+        self.reasoning_committed_len = 0;
+        self.notified_thinking = false;
+        self.mutex.unlock(self.io);
+
+        if (trimmed.len == 0 and !had_thinking) return;
+        const copy = try self.allocator.dupe(u8, trimmed);
+        if (!self.pushUiUpdate(.{ .finish_reasoning = copy })) return error.OutOfMemory;
     }
 
     fn flushInterimProse(self: *ActiveTurn, text: []const u8) error{OutOfMemory}!void {
@@ -600,9 +719,14 @@ const ActiveTurn = struct {
                 .messages = wire,
                 .tools = self.tools,
                 .reasoning_effort = self.reasoning_effort,
+                .include_reasoning_summary = true,
                 .stream_sink = .{
                     .ctx = self,
                     .onDelta = ActiveTurn.onStreamDelta,
+                },
+                .reasoning_sink = .{
+                    .ctx = self,
+                    .onDelta = ActiveTurn.onReasoningDelta,
                 },
             });
 
@@ -612,6 +736,7 @@ const ActiveTurn = struct {
                 if (!inbox_waiting and !lot_non_empty) return response;
 
                 defer response.deinit(self.allocator);
+                try self.flushInterimReasoning(response.reasoning);
                 if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
                     try self.flushInterimProse(response.text);
                     try self.appendTurnMessage(&working, .{
@@ -629,6 +754,7 @@ const ActiveTurn = struct {
             }
             defer response.deinit(self.allocator);
 
+            try self.flushInterimReasoning(response.reasoning);
             try self.flushInterimProse(response.text);
 
             const assistant_content = try self.allocator.dupe(u8, response.text);
@@ -666,6 +792,7 @@ const ActiveTurn = struct {
         self.produced_messages.deinit(self.allocator);
         for (self.inbox.items) |msg| self.allocator.free(msg);
         self.inbox.deinit(self.allocator);
+        self.reasoning_buffer.deinit(self.allocator);
         self.stream_buffer.deinit(self.allocator);
         freeOwnedMessages(self.allocator, self.messages);
         self.allocator.destroy(self);
@@ -1328,4 +1455,97 @@ test "mid-turn user message is delivered to the active turn before it can finish
     try std.testing.expectEqual(@as(usize, 2), fake.step.load(.acquire));
     try std.testing.expect(fake.saw_mid_turn.load(.acquire));
     try std.testing.expectEqualStrings("Addressed your mid-turn follow-up too.", app.copyLatest().?);
+}
+
+test "streaming turn shows Thinking during reasoning deltas and switches back to Working on output" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ThinkingProvider = struct {
+        saw_reasoning_stage: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release_answer: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        saw_answer_stage: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release_finish: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            call_io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (request.reasoning_sink) |rs| {
+                _ = rs.emit("");
+                _ = rs.emit("Evaluating edge cases.\n\n");
+            }
+            self.saw_reasoning_stage.store(true, .release);
+            while (!self.release_answer.load(.acquire)) {
+                call_io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+            }
+            if (request.stream_sink) |ss| {
+                _ = ss.emit("Here is the answer.\n\n");
+            }
+            self.saw_answer_stage.store(true, .release);
+            while (!self.release_finish.load(.acquire)) {
+                call_io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+            }
+            return .{
+                .model = try alloc.dupe(u8, "gpt-6.2-sol"),
+                .text = try alloc.dupe(u8, "Here is the answer."),
+                .reasoning = try alloc.dupe(u8, "Evaluating edge cases."),
+            };
+        }
+
+        const vtable = ChatProvider.VTable{ .complete = complete };
+
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var fake = ThinkingProvider{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setShowReasoning(true);
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    const window = app_mod.Window{ .rows = 10, .cols = 60 };
+    typeText(&app, "explain");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+
+    while (!fake.saw_reasoning_stage.load(.acquire)) {
+        io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+    }
+    var poll_fds = [1]std.posix.pollfd{.{
+        .fd = worker.wakeFd().?,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    _ = try std.posix.poll(&poll_fds, 1000);
+    _ = try worker.pollCompletion(&session, &app);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Thinking") != null);
+
+    fake.release_answer.store(true, .release);
+    while (!fake.saw_answer_stage.load(.acquire)) {
+        io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+    }
+    _ = try std.posix.poll(&poll_fds, 1000);
+    _ = try worker.pollCompletion(&session, &app);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Working") != null);
+
+    fake.release_finish.store(true, .release);
+    while (worker.isBusy()) {
+        _ = try std.posix.poll(&poll_fds, 1000);
+        _ = try worker.pollCompletion(&session, &app);
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), app.entryCount());
+    try std.testing.expectEqual(app_mod.EntryKind.assistant_reasoning, app.entries.items[1].kind);
+    try std.testing.expectEqualStrings("Evaluating edge cases.", app.entries.items[1].text);
+    try std.testing.expectEqual(app_mod.EntryKind.assistant_prose, app.entries.items[2].kind);
+    try std.testing.expectEqualStrings("Here is the answer.", app.entries.items[2].text);
 }

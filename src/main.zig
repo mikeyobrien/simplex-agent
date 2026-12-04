@@ -80,6 +80,7 @@ const ChatFlags = struct {
     layout: ?app_mod.LayoutMode = null,
     tool_reasoning: ?tool_card_mod.ToolReasoningMode = null,
     tool_reasoning_lines: ?usize = null,
+    show_reasoning: ?bool = null,
     effort: ?EffortFlag = null,
 };
 
@@ -87,6 +88,7 @@ const EffectiveOptions = struct {
     layout: app_mod.LayoutMode,
     tool_reasoning: tool_card_mod.ToolReasoningMode,
     tool_reasoning_lines: ?usize,
+    show_reasoning: bool,
     effort: ?provider_mod.ReasoningEffort,
 };
 
@@ -153,6 +155,18 @@ fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
             };
             continue;
         }
+        if (std.mem.eql(u8, args[i], "--reasoning")) {
+            flags.show_reasoning = true;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--no-reasoning")) {
+            flags.show_reasoning = false;
+            continue;
+        }
+        if (std.mem.startsWith(u8, args[i], "--reasoning=")) {
+            flags.show_reasoning = config_mod.parseBoolSetting(args[i]["--reasoning=".len..]) orelse return null;
+            continue;
+        }
         return null;
     }
     return flags;
@@ -199,10 +213,18 @@ fn resolveEffectiveOptions(
     else
         cfg.effort;
 
+    const show_reasoning = flags.show_reasoning orelse blk: {
+        if (environ_map.get("SIMPLEX_REASONING")) |raw| {
+            if (config_mod.parseBoolSetting(raw)) |enabled| break :blk enabled;
+        }
+        break :blk cfg.reasoning orelse false;
+    };
+
     return .{
         .layout = layout,
         .tool_reasoning = tool_reasoning,
         .tool_reasoning_lines = tool_reasoning_lines,
+        .show_reasoning = show_reasoning,
         .effort = effort,
     };
 }
@@ -363,9 +385,10 @@ fn runConfigCommand(
         defer out.deinit(allocator);
         const header = try std.fmt.allocPrint(
             allocator,
-            "layout = {s}\ntool_reasoning = {s}\ntool_reasoning_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\n",
+            "layout = {s}\nreasoning = {s}\ntool_reasoning = {s}\ntool_reasoning_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\n",
             .{
                 @tagName(opts.layout),
+                if (opts.show_reasoning) "on" else "off",
                 opts.tool_reasoning.name(),
                 lines_label,
                 if (opts.effort) |e| e.wireName() else "default",
@@ -466,6 +489,7 @@ fn runAuthCommand(
             \\Usage:
             \\  simplex-agent                              Start interactive chat
             \\  simplex-agent --layout <mode>              Set layout (ordinary, clause_breaks, codeshape)
+            \\  simplex-agent --reasoning / --no-reasoning Show or hide model reasoning
             \\  simplex-agent --tool-reasoning <mode>      Set tool reasoning (single_line, codeshape)
             \\  simplex-agent --tool-reasoning-lines <n>   Max collapsed reasoning lines (0 = unlimited)
             \\  simplex-agent --effort <level>             Set reasoning effort (default, none, minimal, low, medium, high, xhigh)
@@ -477,6 +501,7 @@ fn runAuthCommand(
             \\
             \\Environment:
             \\  SIMPLEX_LAYOUT=ordinary|clause_breaks|codeshape
+            \\  SIMPLEX_REASONING=on|off
             \\  SIMPLEX_TOOL_REASONING=single_line|codeshape
             \\  SIMPLEX_TOOL_REASONING_LINES=<n>
             \\  SIMPLEX_EFFORT=default|none|minimal|low|medium|high|xhigh
@@ -674,6 +699,7 @@ const Runtime = struct {
                         const expanded = try self.app.expandPendingText(self.allocator);
                         defer self.allocator.free(expanded);
                         if (try self.worker.enqueueUserMessage(expanded)) {
+                            self.session.reasoning_entry_index = null;
                             self.session.streaming_entry_index = null;
                             try self.app.send();
                             outcome.dirty = true;
@@ -821,6 +847,7 @@ pub fn main(init: std.process.Init) !void {
     app.setLayoutMode(opts.layout);
     app.setToolReasoningMode(opts.tool_reasoning);
     app.setToolReasoningLines(opts.tool_reasoning_lines);
+    app.setShowReasoning(opts.show_reasoning);
 
     const loaded_instructions = try instructions_mod.loadForWorkspace(
         allocator,

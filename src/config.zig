@@ -19,6 +19,7 @@ pub const RawConfig = struct {
     layout: ?[]const u8 = null,
     tool_reasoning: ?[]const u8 = null,
     tool_reasoning_lines: ?usize = null,
+    reasoning: ?bool = null,
     effort: ?[]const u8 = null,
     provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
@@ -30,6 +31,7 @@ pub const LoadedConfig = struct {
     layout: ?LayoutMode = null,
     tool_reasoning: ?ToolReasoningMode = null,
     tool_reasoning_lines: ?usize = null,
+    reasoning: ?bool = null,
     effort: ?ReasoningEffort = null,
     provider: ?[]u8 = null,
     model: ?[]u8 = null,
@@ -170,6 +172,27 @@ pub fn parseToolReasoningLines(text: []const u8) ?usize {
     return parsed;
 }
 
+pub fn parseBoolSetting(text: []const u8) ?bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(trimmed, "on") or
+        std.ascii.eqlIgnoreCase(trimmed, "true") or
+        std.ascii.eqlIgnoreCase(trimmed, "yes") or
+        std.ascii.eqlIgnoreCase(trimmed, "1") or
+        std.ascii.eqlIgnoreCase(trimmed, "show"))
+    {
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(trimmed, "off") or
+        std.ascii.eqlIgnoreCase(trimmed, "false") or
+        std.ascii.eqlIgnoreCase(trimmed, "no") or
+        std.ascii.eqlIgnoreCase(trimmed, "0") or
+        std.ascii.eqlIgnoreCase(trimmed, "hide"))
+    {
+        return false;
+    }
+    return null;
+}
+
 pub fn parseEffortSetting(text: []const u8) union(enum) { default, level: ReasoningEffort, invalid } {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (std.ascii.eqlIgnoreCase(trimmed, "default") or std.ascii.eqlIgnoreCase(trimmed, "auto")) {
@@ -190,6 +213,10 @@ pub fn validateKeyValue(key: []const u8, value: []const u8) UpdateError!void {
     }
     if (std.mem.eql(u8, key, "tool_reasoning_lines")) {
         if (parseToolReasoningLines(value) == null) return error.InvalidValue;
+        return;
+    }
+    if (std.mem.eql(u8, key, "reasoning")) {
+        if (parseBoolSetting(value) == null) return error.InvalidValue;
         return;
     }
     if (std.mem.eql(u8, key, "effort")) {
@@ -213,6 +240,7 @@ pub fn isKnownKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "layout") or
         std.mem.eql(u8, key, "tool_reasoning") or
         std.mem.eql(u8, key, "tool_reasoning_lines") or
+        std.mem.eql(u8, key, "reasoning") or
         std.mem.eql(u8, key, "effort") or
         std.mem.eql(u8, key, "provider") or
         std.mem.eql(u8, key, "model") or
@@ -251,6 +279,8 @@ pub fn setKeyInFile(
         current.tool_reasoning = if (maybe_value) |v| ToolReasoningMode.parse(v) else null;
     } else if (std.mem.eql(u8, key, "tool_reasoning_lines")) {
         current.tool_reasoning_lines = if (maybe_value) |v| parseToolReasoningLines(v) else null;
+    } else if (std.mem.eql(u8, key, "reasoning")) {
+        current.reasoning = if (maybe_value) |v| parseBoolSetting(v) else null;
     } else if (std.mem.eql(u8, key, "effort")) {
         current.effort = if (maybe_value) |v| switch (parseEffortSetting(v)) {
             .level => |effort| effort,
@@ -283,6 +313,7 @@ fn writeConfigFile(
         .layout = if (cfg.layout) |m| layoutName(m) else null,
         .tool_reasoning = if (cfg.tool_reasoning) |m| m.name() else null,
         .tool_reasoning_lines = cfg.tool_reasoning_lines,
+        .reasoning = cfg.reasoning,
         .effort = if (cfg.effort) |e| e.wireName() else null,
         .provider = cfg.provider,
         .model = cfg.model,
@@ -323,6 +354,9 @@ fn mergeLayer(
     }
     if (src.tool_reasoning_lines) |limit| {
         if (limit <= max_tool_reasoning_lines) dst.tool_reasoning_lines = limit;
+    }
+    if (src.reasoning) |show| {
+        dst.reasoning = show;
     }
     if (src.effort) |raw| {
         switch (parseEffortSetting(raw)) {
@@ -485,10 +519,12 @@ test "setKeyInFile persists valid keys, preserves sibling keys, unsets cleanly, 
 
     try setKeyInFile(allocator, io, cfg_path, "tool_reasoning", "codeshape");
     try setKeyInFile(allocator, io, cfg_path, "tool_reasoning_lines", "3");
+    try setKeyInFile(allocator, io, cfg_path, "reasoning", "on");
     try setKeyInFile(allocator, io, cfg_path, "effort", "high");
     try setKeyInFile(allocator, io, cfg_path, "model", "gpt-6.2-sol");
     try std.testing.expectError(error.InvalidValue, setKeyInFile(allocator, io, cfg_path, "tool_reasoning", "bogus"));
     try std.testing.expectError(error.InvalidValue, setKeyInFile(allocator, io, cfg_path, "tool_reasoning_lines", "999"));
+    try std.testing.expectError(error.InvalidValue, setKeyInFile(allocator, io, cfg_path, "reasoning", "maybe"));
     try std.testing.expectError(error.InvalidValue, setKeyInFile(allocator, io, cfg_path, "effort", "turbo"));
     try std.testing.expectError(error.UnknownKey, setKeyInFile(allocator, io, cfg_path, "unknown_key", "x"));
 
@@ -496,16 +532,19 @@ test "setKeyInFile persists valid keys, preserves sibling keys, unsets cleanly, 
     defer after_set.deinit(allocator);
     try std.testing.expectEqual(ToolReasoningMode.codeshape, after_set.tool_reasoning.?);
     try std.testing.expectEqual(@as(usize, 3), after_set.tool_reasoning_lines.?);
+    try std.testing.expectEqual(true, after_set.reasoning.?);
     try std.testing.expectEqual(ReasoningEffort.high, after_set.effort.?);
     try std.testing.expectEqualStrings("gpt-6.2-sol", after_set.model.?);
 
     try setKeyInFile(allocator, io, cfg_path, "model", null);
     try setKeyInFile(allocator, io, cfg_path, "tool_reasoning_lines", null);
+    try setKeyInFile(allocator, io, cfg_path, "reasoning", null);
     try setKeyInFile(allocator, io, cfg_path, "effort", "default");
     const after_unset = try load(allocator, io, .{ .cwd = root_buf[0..root_len] });
     defer after_unset.deinit(allocator);
     try std.testing.expectEqual(ToolReasoningMode.codeshape, after_unset.tool_reasoning.?);
     try std.testing.expect(after_unset.tool_reasoning_lines == null);
+    try std.testing.expect(after_unset.reasoning == null);
     try std.testing.expect(after_unset.effort == null);
     try std.testing.expect(after_unset.model == null);
 }

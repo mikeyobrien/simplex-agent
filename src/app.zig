@@ -30,6 +30,7 @@ pub const spinner_frames = [_][]const u8{
     "⠏",
 };
 const working_label = "Working";
+const thinking_label = "Thinking";
 const working_border_style = "\x1b[2;36m";
 const working_label_style = "\x1b[0;36m";
 const user_band_bg = "\x1b[48;2;24;38;54m";
@@ -62,6 +63,7 @@ pub const Window = struct {
 pub const EntryKind = enum {
     user_prose,
     assistant_prose,
+    assistant_reasoning,
     literal,
     tool_card,
 };
@@ -72,9 +74,17 @@ pub const Entry = struct {
     tool_card: ?ToolCard = null,
 };
 
+pub const BusyPhase = enum {
+    working,
+    thinking,
+};
+
 const Activity = union(enum) {
     idle,
-    working: usize,
+    working: struct {
+        frame: usize = 0,
+        phase: BusyPhase = .working,
+    },
 };
 
 const Layout = struct {
@@ -142,6 +152,7 @@ pub const App = struct {
     layout_mode: LayoutMode = .codeshape,
     tool_reasoning_mode: ToolReasoningMode = .single_line,
     tool_reasoning_lines: ?usize = null,
+    show_reasoning: bool = false,
     tools_expanded: bool = false,
     tool_clock_ms: i64 = 0,
     last_tool_tick_sec: ?u64 = null,
@@ -227,12 +238,27 @@ pub const App = struct {
         }
     }
 
+    pub fn setShowReasoning(self: *App, show: bool) void {
+        if (self.show_reasoning != show) {
+            self.show_reasoning = show;
+            self.needs_full_layout = true;
+            self.version += 1;
+        }
+    }
+
     pub fn setBusy(self: *App, is_busy: bool) void {
         if (!is_busy) {
             self.activity = .idle;
             self.parked_count = 0;
         } else if (self.activity == .idle) {
-            self.activity = .{ .working = 0 };
+            self.activity = .{ .working = .{} };
+        }
+    }
+
+    pub fn setBusyPhase(self: *App, phase: BusyPhase) void {
+        switch (self.activity) {
+            .idle => {},
+            .working => |*state| state.phase = phase,
         }
     }
 
@@ -243,7 +269,7 @@ pub const App = struct {
     pub fn advanceSpinner(self: *App) void {
         switch (self.activity) {
             .idle => {},
-            .working => |*frame| frame.* = (frame.* + 1) % spinner_frames.len,
+            .working => |*state| state.frame = (state.frame + 1) % spinner_frames.len,
         }
     }
 
@@ -472,9 +498,14 @@ pub const App = struct {
         var entry_index = self.rendered_entry_count;
         while (entry_index < self.entries.items.len) : (entry_index += 1) {
             const entry = self.entries.items[entry_index];
-            const prev_is_tool = entry_index > 0 and self.entries.items[entry_index - 1].kind == .tool_card;
+            if (entry.kind == .assistant_reasoning and !self.show_reasoning) continue;
+
+            const prev_is_tool = self.rendered_rows.items.len > 0 and blk: {
+                const last_entry_idx = self.rendered_rows.items[self.rendered_rows.items.len - 1].entry_index orelse break :blk false;
+                break :blk self.entries.items[last_entry_idx].kind == .tool_card;
+            };
             const tight_tools = prev_is_tool and entry.kind == .tool_card and !self.tools_expanded and self.tool_reasoning_mode == .single_line;
-            const needs_gap = entry_index > 0 and !tight_tools;
+            const needs_gap = self.rendered_rows.items.len > 0 and !tight_tools;
             if (needs_gap) {
                 try self.rendered_rows.append(self.allocator, .{
                     .text = try self.allocator.dupe(u8, ""),
@@ -536,6 +567,7 @@ pub const App = struct {
                 .color = self.color,
                 .layout = self.layout_mode,
             }),
+            .assistant_reasoning => self.formatReasoningEntry(entry.text, width),
             .literal => codeshape.formatLiteral(self.allocator, entry.text, width),
             .tool_card => tool_card_mod.renderCard(
                 self.allocator,
@@ -548,6 +580,23 @@ pub const App = struct {
                 self.tool_reasoning_lines,
             ),
         };
+    }
+
+    fn formatReasoningEntry(self: *App, text: []const u8, width: usize) error{OutOfMemory}![][]u8 {
+        if (!self.show_reasoning) return try self.allocator.alloc([]u8, 0);
+        const rows = try codeshape.formatProseStyled(self.allocator, text, width, .{
+            .color = self.color,
+            .layout = self.layout_mode,
+        });
+        if (!self.color) return rows;
+        errdefer codeshape.freeRows(self.allocator, rows);
+
+        for (rows) |*row| {
+            const toned = try tool_card_mod.applyReasoningTone(self.allocator, row.*);
+            self.allocator.free(row.*);
+            row.* = toned;
+        }
+        return rows;
     }
 
     fn formatUserEntry(self: *App, text: []const u8, width: usize) error{OutOfMemory}![][]u8 {
@@ -672,7 +721,7 @@ pub const App = struct {
                 }
                 break :blk self.plainSeparatorLine(cols);
             },
-            .working => |frame| self.workingSeparatorLine(cols, spinner_frames[frame], above, below),
+            .working => |state| self.workingSeparatorLine(cols, spinner_frames[state.frame], state.phase, above, below),
         };
     }
 
@@ -728,22 +777,23 @@ pub const App = struct {
         return line.written();
     }
 
-    fn workingSeparatorLine(self: *App, cols: usize, spinner: []const u8, above: usize, below: usize) []const u8 {
+    fn workingSeparatorLine(self: *App, cols: usize, spinner: []const u8, phase: BusyPhase, above: usize, below: usize) []const u8 {
+        const status_word = if (phase == .thinking) thinking_label else working_label;
         if (below > 0) {
             var label_buf: [96]u8 = undefined;
             const full_label = if (self.parked_count > 0 and above > 0)
-                std.fmt.bufPrint(&label_buf, "{s} {s} · {d} parked · ↑ {d} · ↓ {d} more", .{ spinner, working_label, self.parked_count, above, below }) catch working_label
+                std.fmt.bufPrint(&label_buf, "{s} {s} · {d} parked · ↑ {d} · ↓ {d} more", .{ spinner, status_word, self.parked_count, above, below }) catch status_word
             else if (self.parked_count > 0)
-                std.fmt.bufPrint(&label_buf, "{s} {s} · {d} parked · ↓ {d} more", .{ spinner, working_label, self.parked_count, below }) catch working_label
+                std.fmt.bufPrint(&label_buf, "{s} {s} · {d} parked · ↓ {d} more", .{ spinner, status_word, self.parked_count, below }) catch status_word
             else if (above > 0)
-                std.fmt.bufPrint(&label_buf, "{s} {s} · ↑ {d} · ↓ {d} more", .{ spinner, working_label, above, below }) catch working_label
+                std.fmt.bufPrint(&label_buf, "{s} {s} · ↑ {d} · ↓ {d} more", .{ spinner, status_word, above, below }) catch status_word
             else
-                std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, working_label, below }) catch working_label;
+                std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, status_word, below }) catch status_word;
             if (cols >= 1 + 1 + displayWidth(full_label) + 1) {
                 return self.styledWorkingLabelLine(cols, full_label);
             }
 
-            const short_label = std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, working_label, below }) catch working_label;
+            const short_label = std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, status_word, below }) catch status_word;
             if (cols >= 1 + 1 + displayWidth(short_label) + 1) {
                 return self.styledWorkingLabelLine(cols, short_label);
             }
@@ -751,19 +801,19 @@ pub const App = struct {
 
         if (self.parked_count > 0) {
             var parked_buf: [64]u8 = undefined;
-            const parked_label = std.fmt.bufPrint(&parked_buf, "{s} {s} · {d} parked", .{ spinner, working_label, self.parked_count }) catch working_label;
+            const parked_label = std.fmt.bufPrint(&parked_buf, "{s} {s} · {d} parked", .{ spinner, status_word, self.parked_count }) catch status_word;
             if (cols >= 1 + 1 + displayWidth(parked_label) + 1) {
                 return self.styledWorkingLabelLine(cols, parked_label);
             }
         }
 
-        const min_full_cols = 1 + 1 + 1 + 1 + working_label.len + 1;
+        const min_full_cols = 1 + 1 + 1 + 1 + status_word.len + 1;
         if (cols < min_full_cols) {
-            return self.compactWorkingSeparatorLine(cols, spinner);
+            return self.compactWorkingSeparatorLine(cols, spinner, status_word);
         }
 
         var label_buf: [32]u8 = undefined;
-        const label = std.fmt.bufPrint(&label_buf, "{s} {s}", .{ spinner, working_label }) catch working_label;
+        const label = std.fmt.bufPrint(&label_buf, "{s} {s}", .{ spinner, status_word }) catch status_word;
         return self.styledWorkingLabelLine(cols, label);
     }
 
@@ -782,7 +832,7 @@ pub const App = struct {
         return line.written();
     }
 
-    fn compactWorkingSeparatorLine(self: *App, cols: usize, spinner: []const u8) []const u8 {
+    fn compactWorkingSeparatorLine(self: *App, cols: usize, spinner: []const u8, status_word: []const u8) []const u8 {
         if (cols == 0) return "";
 
         var line = FixedLine{ .buf = &self.separator };
@@ -793,8 +843,8 @@ pub const App = struct {
         if (cols >= 2) {
             line.append(" ");
             used_cols += 1;
-            const label_fit = @min(working_label.len, cols - used_cols);
-            line.append(working_label[0..label_fit]);
+            const label_fit = @min(status_word.len, cols - used_cols);
+            line.append(status_word[0..label_fit]);
             used_cols += label_fit;
         }
 
@@ -1037,6 +1087,10 @@ pub const App = struct {
 
     pub fn upsertStreamingAssistant(self: *App, existing_index: ?usize, text: []const u8) error{OutOfMemory}!usize {
         return self.upsertStreamingEntry(existing_index, .assistant_prose, text);
+    }
+
+    pub fn upsertStreamingReasoning(self: *App, existing_index: ?usize, text: []const u8) error{OutOfMemory}!usize {
+        return self.upsertStreamingEntry(existing_index, .assistant_reasoning, text);
     }
 
     pub fn setEntryText(self: *App, index: usize, text: []const u8) error{OutOfMemory}!void {
@@ -1583,4 +1637,59 @@ test "working separator updates remaining line count live as streamed blocks gro
     var expected2: [32]u8 = undefined;
     const expected2_str = try std.fmt.bufPrint(&expected2, "Working · ↓ {d} more", .{below2});
     try std.testing.expect(std.mem.indexOf(u8, sep_after_block2, expected2_str) != null);
+}
+
+test "separator displays Thinking during thinking phase and switches back to Working" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.setColor(false);
+
+    try sendText(&app, "think hard");
+    app.setBusy(true);
+    const window = Window{ .rows = 8, .cols = 60 };
+
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Working") != null);
+
+    app.setBusyPhase(.thinking);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Thinking") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Working") == null);
+
+    app.setBusyPhase(.working);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Working") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Thinking") == null);
+}
+
+test "model reasoning entries are hidden by default and render in muted tool reasoning tone when enabled" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.setColor(true);
+
+    try sendText(&app, "solve it");
+    try app.appendEntry(.assistant_reasoning, "Comparing two candidate paths.");
+    try app.appendEntry(.assistant_prose, "Final answer.");
+
+    const window = Window{ .rows = 12, .cols = 60 };
+    try app.prepareLayout(window.cols);
+    var saw_reasoning_hidden = false;
+    var saw_answer_hidden = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.indexOf(u8, row.text, "Comparing two candidate paths.") != null) saw_reasoning_hidden = true;
+        if (std.mem.indexOf(u8, row.text, "Final answer.") != null) saw_answer_hidden = true;
+    }
+    try std.testing.expect(!saw_reasoning_hidden);
+    try std.testing.expect(saw_answer_hidden);
+
+    app.setShowReasoning(true);
+    try app.prepareLayout(window.cols);
+    const expected_tone = try tool_card_mod.applyReasoningTone(std.testing.allocator, "Comparing two candidate paths.");
+    defer std.testing.allocator.free(expected_tone);
+
+    var saw_muted_reasoning = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.indexOf(u8, row.text, "Comparing two candidate paths.") != null) {
+            try std.testing.expectEqualStrings(expected_tone, row.text);
+            saw_muted_reasoning = true;
+        }
+    }
+    try std.testing.expect(saw_muted_reasoning);
 }

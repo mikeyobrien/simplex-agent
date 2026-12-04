@@ -190,7 +190,7 @@ pub const ChatGptProvider = struct {
 
             const line = std.mem.trimEnd(u8, line_buf.written(), "\r");
             if (line.len > 0) {
-                const status = try sse.feedLine(line, request.stream_sink);
+                const status = try sse.feedLine(line, request.stream_sink, request.reasoning_sink);
                 if (status == .done) break;
             }
             if (!hit_delimiter) break;
@@ -382,11 +382,17 @@ pub fn encodeResponsesRequest(
         jw.endArray() catch return error.OutOfMemory;
     }
 
-    if (request.reasoning_effort) |effort| {
+    if (request.reasoning_effort != null or request.include_reasoning_summary) {
         jw.objectField("reasoning") catch return error.OutOfMemory;
         jw.beginObject() catch return error.OutOfMemory;
-        jw.objectField("effort") catch return error.OutOfMemory;
-        jw.write(effort.wireName()) catch return error.OutOfMemory;
+        if (request.reasoning_effort) |effort| {
+            jw.objectField("effort") catch return error.OutOfMemory;
+            jw.write(effort.wireName()) catch return error.OutOfMemory;
+        }
+        if (request.include_reasoning_summary) {
+            jw.objectField("summary") catch return error.OutOfMemory;
+            jw.write("auto") catch return error.OutOfMemory;
+        }
         jw.endObject() catch return error.OutOfMemory;
     }
 
@@ -444,6 +450,7 @@ pub const ResponsesSseAccumulator = struct {
         self: *ResponsesSseAccumulator,
         line: []const u8,
         sink: ?StreamSink,
+        reasoning_sink: ?StreamSink,
     ) ChatProvider.Error!SseStatus {
         const trimmed = std.mem.trimEnd(u8, line, "\r");
         if (trimmed.len == 0 or trimmed[0] == ':') return .more;
@@ -476,10 +483,25 @@ pub const ResponsesSseAccumulator = struct {
             return .more;
         }
 
-        if (std.mem.eql(u8, event_type, "response.reasoning_summary_text.delta")) {
+        if (std.mem.eql(u8, event_type, "response.reasoning_summary_text.delta") or
+            std.mem.eql(u8, event_type, "response.reasoning_text.delta"))
+        {
             if (getString(root, "delta")) |delta| {
                 if (delta.len > 0) {
                     try self.reasoning.appendSlice(self.allocator, delta);
+                    if (reasoning_sink) |r_sink| {
+                        if (!r_sink.emit(delta)) return error.Cancelled;
+                    }
+                }
+            }
+            return .more;
+        }
+
+        if (std.mem.eql(u8, event_type, "response.reasoning_summary_part.done")) {
+            if (self.reasoning.items.len > 0 and !std.mem.endsWith(u8, self.reasoning.items, "\n\n")) {
+                try self.reasoning.appendSlice(self.allocator, "\n\n");
+                if (reasoning_sink) |r_sink| {
+                    if (!r_sink.emit("\n\n")) return error.Cancelled;
                 }
             }
             return .more;
@@ -488,6 +510,15 @@ pub const ResponsesSseAccumulator = struct {
         if (std.mem.eql(u8, event_type, "response.output_item.added") or std.mem.eql(u8, event_type, "response.output_item.done")) {
             if (root.get("item")) |item_val| {
                 if (item_val == .object) {
+                    if (std.mem.eql(u8, event_type, "response.output_item.added")) {
+                        if (getString(item_val.object, "type")) |item_type| {
+                            if (std.mem.eql(u8, item_type, "reasoning")) {
+                                if (reasoning_sink) |r_sink| {
+                                    if (!r_sink.emit("")) return error.Cancelled;
+                                }
+                            }
+                        }
+                    }
                     const out_idx = getUsize(root, "output_index");
                     try self.recordFunctionCallItem(item_val.object, out_idx);
                 }
@@ -820,7 +851,7 @@ test "parses ChatGPT Responses SSE deltas, reasoning, usage, and propagates sink
     };
 
     for (lines) |line| {
-        const status = try sse.feedLine(line, .{ .ctx = &collector, .onDelta = Collector.onDelta });
+        const status = try sse.feedLine(line, .{ .ctx = &collector, .onDelta = Collector.onDelta }, null);
         if (status == .done) break;
     }
 
@@ -1002,7 +1033,7 @@ test "encodes Responses API function tools and call outputs and parses streamed 
         "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.3-codex\"}}",
     };
     for (lines) |line| {
-        if (try sse.feedLine(line, null) == .done) break;
+        if (try sse.feedLine(line, null, null) == .done) break;
     }
     const response = try sse.toResponse(allocator, "fallback");
     defer response.deinit(allocator);
@@ -1028,4 +1059,52 @@ test "encodes reasoning.effort in ChatGPT Responses requests only when configure
     });
     defer allocator.free(without_effort);
     try std.testing.expect(std.mem.indexOf(u8, without_effort, "\"reasoning\"") == null);
+
+    const with_summary = try encodeResponsesRequest(allocator, default_model, .{
+        .messages = &msgs,
+        .reasoning_effort = .medium,
+        .include_reasoning_summary = true,
+    });
+    defer allocator.free(with_summary);
+    try std.testing.expect(std.mem.indexOf(u8, with_summary, "\"reasoning\":{\"effort\":\"medium\",\"summary\":\"auto\"}") != null);
+}
+
+test "streams ChatGPT Responses reasoning summary deltas to reasoning_sink and final response" {
+    const allocator = std.testing.allocator;
+    const Collector = struct {
+        events: usize = 0,
+        buf: std.ArrayList(u8) = .empty,
+        alloc: std.mem.Allocator,
+
+        fn onDelta(ctx: *anyopaque, chunk: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.events += 1;
+            self.buf.appendSlice(self.alloc, chunk) catch return false;
+            return true;
+        }
+    };
+    var collector = Collector{ .alloc = allocator };
+    defer collector.buf.deinit(allocator);
+
+    var sse = ResponsesSseAccumulator.init(allocator);
+    defer sse.deinit();
+    const lines = [_][]const u8{
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Checking \"}",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"inputs.\"}",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done.\"}",
+        "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-sol\"}}",
+    };
+    const r_sink = provider_mod.StreamSink{ .ctx = &collector, .onDelta = Collector.onDelta };
+    for (lines) |line| {
+        if (try sse.feedLine(line, null, r_sink) == .done) break;
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), collector.events);
+    try std.testing.expectEqualStrings("Checking inputs.", collector.buf.items);
+
+    const response = try sse.toResponse(allocator, "fallback");
+    defer response.deinit(allocator);
+    try std.testing.expectEqualStrings("Checking inputs.", response.reasoning.?);
+    try std.testing.expectEqualStrings("Done.", response.text);
 }

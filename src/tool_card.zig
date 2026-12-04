@@ -259,6 +259,13 @@ fn appendCodeShapeHeaderLines(
     }
 }
 
+pub fn applyReasoningTone(
+    allocator: std.mem.Allocator,
+    line: []const u8,
+) error{OutOfMemory}![]u8 {
+    return applyMutedTone(allocator, line, .success);
+}
+
 fn applyMutedTone(
     allocator: std.mem.Allocator,
     line: []const u8,

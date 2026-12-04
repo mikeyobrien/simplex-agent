@@ -111,7 +111,9 @@ pub const ChatRequest = struct {
     messages: []const Message,
     tools: []const ToolDefinition = &.{},
     reasoning_effort: ?ReasoningEffort = null,
+    include_reasoning_summary: bool = false,
     stream_sink: ?StreamSink = null,
+    reasoning_sink: ?StreamSink = null,
 };
 
 pub const Usage = struct {

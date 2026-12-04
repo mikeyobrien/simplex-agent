@@ -45,7 +45,7 @@ pub const OpenAiCompatProvider = struct {
         defer if (auth_header) |header| allocator.free(header);
 
         if (request.stream_sink) |sink| {
-            return self.completeStreaming(allocator, io, url, body, auth_header, sink);
+            return self.completeStreaming(allocator, io, url, body, auth_header, sink, request.reasoning_sink);
         }
 
         var client: std.http.Client = .{
@@ -85,6 +85,7 @@ pub const OpenAiCompatProvider = struct {
         body: []const u8,
         auth_header: ?[]const u8,
         sink: provider_mod.StreamSink,
+        reasoning_sink: ?provider_mod.StreamSink,
     ) ChatProvider.Error!ChatResponse {
         const uri = std.Uri.parse(url) catch return error.InvalidResponse;
 
@@ -166,7 +167,7 @@ pub const OpenAiCompatProvider = struct {
 
             const line = std.mem.trimEnd(u8, line_buf.written(), "\r");
             if (line.len > 0) {
-                const status = try sse.feedLine(line, sink);
+                const status = try sse.feedLine(line, sink, reasoning_sink);
                 if (status == .done) break;
             }
 
@@ -484,6 +485,7 @@ pub const SseAccumulator = struct {
         self: *SseAccumulator,
         line: []const u8,
         sink: ?provider_mod.StreamSink,
+        reasoning_sink: ?provider_mod.StreamSink,
     ) ChatProvider.Error!SseLineStatus {
         const trimmed = std.mem.trimEnd(u8, line, "\r");
         if (trimmed.len == 0 or trimmed[0] == ':') return .more;
@@ -522,6 +524,9 @@ pub const SseAccumulator = struct {
                 if (delta.reasoning orelse delta.reasoning_content) |reasoning_chunk| {
                     if (reasoning_chunk.len > 0) {
                         try self.reasoning.appendSlice(self.allocator, reasoning_chunk);
+                        if (reasoning_sink) |r_sink| {
+                            if (!r_sink.emit(reasoning_chunk)) return error.Cancelled;
+                        }
                     }
                 }
                 if (delta.content) |content_chunk| {
@@ -967,7 +972,7 @@ test "SSE accumulator streams content deltas, preserves reasoning, and honors si
         "data: [DONE]",
     };
     for (lines) |line| {
-        const status = try sse.feedLine(line, sink);
+        const status = try sse.feedLine(line, sink, null);
         if (status == .done) break;
     }
 
@@ -989,7 +994,7 @@ test "SSE accumulator streams content deltas, preserves reasoning, and honors si
     defer cancel_sse.deinit();
     try std.testing.expectError(
         error.Cancelled,
-        cancel_sse.feedLine("data: {\"choices\":[{\"delta\":{\"content\":\"abort\"}}]}", cancel_sink),
+        cancel_sse.feedLine("data: {\"choices\":[{\"delta\":{\"content\":\"abort\"}}]}", cancel_sink, null),
     );
 }
 
@@ -1102,7 +1107,7 @@ test "encodes OpenAI tool schemas and tool messages and parses streaming tool_ca
         "data: [DONE]",
     };
     for (lines) |line| {
-        if (try sse.feedLine(line, null) == .done) break;
+        if (try sse.feedLine(line, null, null) == .done) break;
     }
     const response = try sse.toResponse(allocator, "fallback");
     defer response.deinit(allocator);
