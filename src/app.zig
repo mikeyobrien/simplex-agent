@@ -1,4 +1,5 @@
 const std = @import("std");
+const annotations_mod = @import("annotations.zig");
 const codeshape = @import("codeshape.zig");
 
 pub const max_line = 512;
@@ -6,6 +7,7 @@ pub const max_pending = 4096;
 pub const max_viewport_rows = 1024;
 pub const separator_char = "─";
 pub const prompt_prefix = "> ";
+pub const note_prompt_prefix = "note> ";
 pub const user_bar = "▎";
 pub const user_gutter = user_bar ++ " ";
 pub const spinner_frames = [_][]const u8{
@@ -27,8 +29,10 @@ const user_band_bg = "\x1b[48;2;24;38;54m";
 const user_bar_fg = "\x1b[36m";
 const default_fg = "\x1b[39m";
 const ansi_reset = "\x1b[0m";
-const separator_buffer_capacity = max_line * separator_char.len + 64;
+const separator_buffer_capacity = max_line * separator_char.len + 96;
 
+pub const Annotation = annotations_mod.Annotation;
+pub const DragSelection = annotations_mod.DragSelection;
 pub const LayoutMode = codeshape.LayoutMode;
 pub const displayWidth = codeshape.displayWidth;
 
@@ -90,6 +94,18 @@ const FixedLine = struct {
     }
 };
 
+const RenderedRow = struct {
+    text: []u8,
+    plain: []u8,
+    entry_index: ?usize,
+};
+
+pub const MouseAction = enum {
+    press,
+    drag,
+    release,
+};
+
 pub const App = struct {
     pub const header = [2][]const u8{
         "simplex chat",
@@ -99,7 +115,10 @@ pub const App = struct {
     allocator: std.mem.Allocator,
     separator: [separator_buffer_capacity]u8 = undefined,
     entries: std.ArrayList(Entry) = .empty,
-    rendered_rows: std.ArrayList([]u8) = .empty,
+    annotations: std.ArrayList(Annotation) = .empty,
+    next_annotation_id: usize = 1,
+    selection: ?DragSelection = null,
+    rendered_rows: std.ArrayList(RenderedRow) = .empty,
     rendered_width: usize = 0,
     rendered_version: u64 = 0,
     version: u64 = 0,
@@ -110,6 +129,7 @@ pub const App = struct {
     activity: Activity = .idle,
     scratch: [max_line]u8 = undefined,
     scratch_len: usize = 0,
+    highlight_scratch: std.ArrayList(u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) App {
         return .{ .allocator = allocator };
@@ -120,8 +140,13 @@ pub const App = struct {
             self.allocator.free(entry.text);
         }
         self.entries.deinit(self.allocator);
+        for (self.annotations.items) |annotation| {
+            annotation.deinit(self.allocator);
+        }
+        self.annotations.deinit(self.allocator);
         self.clearRenderedRows();
         self.rendered_rows.deinit(self.allocator);
+        self.highlight_scratch.deinit(self.allocator);
     }
 
     pub fn entryCount(self: *const App) usize {
@@ -175,24 +200,245 @@ pub const App = struct {
         }
     }
 
+    pub fn hasSelection(self: *const App) bool {
+        const sel = self.selection orelse return false;
+        return !sel.isCollapsed();
+    }
+
+    pub fn clearSelection(self: *App) bool {
+        if (self.selection == null) return false;
+        self.selection = null;
+        return true;
+    }
+
+    pub fn pendingAnnotationCount(self: *const App) usize {
+        var count: usize = 0;
+        for (self.annotations.items) |annotation| {
+            if (!annotation.submitted) count += 1;
+        }
+        return count;
+    }
+
+    pub fn discardPendingAnnotations(self: *App) bool {
+        var removed = false;
+        var index = self.annotations.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (!self.annotations.items[index].submitted) {
+                const item = self.annotations.orderedRemove(index);
+                item.deinit(self.allocator);
+                removed = true;
+            }
+        }
+        if (removed) self.version += 1;
+        return removed;
+    }
+
+    pub fn handleMouse(self: *App, window: Window, action: MouseAction, row: usize, col: usize) bool {
+        self.prepareLayout(window.cols) catch {};
+
+        switch (action) {
+            .press => {
+                const rendered_index = self.renderedIndexAt(window, row) orelse {
+                    return self.clearSelection();
+                };
+                const target = self.rendered_rows.items[rendered_index];
+                const entry_index = target.entry_index orelse return self.clearSelection();
+                const plain_cols = displayWidth(target.plain);
+                if (plain_cols == 0) return self.clearSelection();
+                const clamped_col = @min(col, plain_cols - 1);
+
+                self.selection = .{
+                    .entry_index = entry_index,
+                    .anchor_row = rendered_index,
+                    .anchor_col = clamped_col,
+                    .focus_row = rendered_index,
+                    .focus_col = clamped_col,
+                    .dragging = true,
+                };
+                return true;
+            },
+            .drag => {
+                var sel = self.selection orelse return false;
+                if (!sel.dragging) return false;
+                const rendered_index = self.renderedIndexAt(window, row) orelse return false;
+                const target = self.rendered_rows.items[rendered_index];
+                if (target.entry_index != sel.entry_index) return false;
+
+                const plain_cols = displayWidth(target.plain);
+                const clamped_col = if (plain_cols > 0) @min(col, plain_cols - 1) else 0;
+                if (sel.focus_row == rendered_index and sel.focus_col == clamped_col) return false;
+
+                sel.focus_row = rendered_index;
+                sel.focus_col = clamped_col;
+                self.selection = sel;
+                return true;
+            },
+            .release => {
+                var sel = self.selection orelse return false;
+                if (!sel.dragging) return false;
+                if (self.renderedIndexAt(window, row)) |rendered_index| {
+                    const target = self.rendered_rows.items[rendered_index];
+                    if (target.entry_index == sel.entry_index) {
+                        const plain_cols = displayWidth(target.plain);
+                        sel.focus_row = rendered_index;
+                        sel.focus_col = if (plain_cols > 0) @min(col, plain_cols - 1) else 0;
+                    }
+                }
+                sel.dragging = false;
+                self.selection = sel;
+
+                if (sel.isCollapsed()) {
+                    self.selection = null;
+                    return true;
+                }
+                const excerpt = self.extractSelectedExcerpt(self.allocator) catch null;
+                if (excerpt) |text| {
+                    defer self.allocator.free(text);
+                    if (text.len == 0) {
+                        self.selection = null;
+                    }
+                } else {
+                    self.selection = null;
+                }
+                return true;
+            },
+        }
+    }
+
+    pub fn pinSelectionNote(self: *App) error{OutOfMemory}!bool {
+        const sel = self.selection orelse return false;
+        if (sel.isCollapsed()) return false;
+
+        const note_text = std.mem.trim(u8, self.pendingText(), " \t\r\n");
+        if (note_text.len == 0) return false;
+
+        const quote = (try self.extractSelectedExcerpt(self.allocator)) orelse return false;
+        errdefer self.allocator.free(quote);
+        if (quote.len == 0) {
+            self.allocator.free(quote);
+            return false;
+        }
+
+        const owned_note = try self.allocator.dupe(u8, note_text);
+        errdefer self.allocator.free(owned_note);
+
+        try self.annotations.append(self.allocator, .{
+            .id = self.next_annotation_id,
+            .entry_index = sel.entry_index,
+            .quote = quote,
+            .note = owned_note,
+            .submitted = false,
+        });
+        self.next_annotation_id += 1;
+        self.selection = null;
+        self.clearPending();
+        self.version += 1;
+        return true;
+    }
+
+    pub fn takePendingReview(self: *App, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+        if (self.pendingAnnotationCount() == 0) return null;
+
+        const prompt = try annotations_mod.formatReviewPrompt(allocator, self.annotations.items, self.pendingText());
+        errdefer allocator.free(prompt);
+
+        for (self.annotations.items) |*annotation| {
+            if (!annotation.submitted) annotation.submitted = true;
+        }
+        self.selection = null;
+        self.clearPending();
+        self.version += 1;
+        return prompt;
+    }
+
+    fn extractSelectedExcerpt(self: *const App, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+        const sel = self.selection orelse return null;
+        if (sel.isCollapsed()) return null;
+
+        const bounds = sel.normalized();
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+
+        var row = bounds.start_row;
+        while (row <= bounds.end_row and row < self.rendered_rows.items.len) : (row += 1) {
+            const rendered = self.rendered_rows.items[row];
+            if (rendered.entry_index != sel.entry_index) continue;
+            const plain_cols = displayWidth(rendered.plain);
+            const range = sel.rangeForRow(row, plain_cols) orelse continue;
+
+            const raw = try annotations_mod.extractVisibleColumns(allocator, rendered.plain, range.start_col, range.end_col);
+            defer allocator.free(raw);
+
+            const cleaned = annotations_mod.cleanExcerptLine(raw);
+            if (cleaned.len == 0) continue;
+
+            if (out.items.len > 0) try out.append(allocator, ' ');
+            try out.appendSlice(allocator, cleaned);
+        }
+
+        if (out.items.len == 0) {
+            out.deinit(allocator);
+            return null;
+        }
+        return try out.toOwnedSlice(allocator);
+    }
+
     pub fn prepareLayout(self: *App, width: usize) error{OutOfMemory}!void {
         const safe_width = @max(width, 1);
         if (self.rendered_width == safe_width and self.rendered_version == self.version) return;
 
+        if (self.rendered_width != safe_width) {
+            self.selection = null;
+        }
+
         self.clearRenderedRows();
+        var entry_notes: std.ArrayList(Annotation) = .empty;
+        defer entry_notes.deinit(self.allocator);
+
         for (self.entries.items, 0..) |entry, entry_index| {
             if (entry_index > 0) {
-                try self.rendered_rows.append(self.allocator, try self.allocator.dupe(u8, ""));
+                try self.rendered_rows.append(self.allocator, .{
+                    .text = try self.allocator.dupe(u8, ""),
+                    .plain = try self.allocator.dupe(u8, ""),
+                    .entry_index = null,
+                });
             }
 
-            const rows = try self.formatEntry(entry, safe_width);
-            errdefer codeshape.freeRows(self.allocator, rows);
+            const base_rows = try self.formatEntry(entry, safe_width);
+            defer codeshape.freeRows(self.allocator, base_rows);
 
-            try self.rendered_rows.ensureUnusedCapacity(self.allocator, rows.len);
-            for (rows) |row| {
-                self.rendered_rows.appendAssumeCapacity(row);
+            entry_notes.clearRetainingCapacity();
+            for (self.annotations.items) |annotation| {
+                if (annotation.entry_index == entry_index) {
+                    try entry_notes.append(self.allocator, annotation);
+                }
             }
-            self.allocator.free(rows);
+
+            const composed = try annotations_mod.composeEntryWithAnnotations(
+                self.allocator,
+                base_rows,
+                entry_notes.items,
+                safe_width,
+                self.color,
+            );
+            errdefer {
+                for (composed) |row| {
+                    self.allocator.free(row.text);
+                    self.allocator.free(row.plain);
+                }
+                self.allocator.free(composed);
+            }
+
+            try self.rendered_rows.ensureUnusedCapacity(self.allocator, composed.len);
+            for (composed) |row| {
+                self.rendered_rows.appendAssumeCapacity(.{
+                    .text = row.text,
+                    .plain = row.plain,
+                    .entry_index = entry_index,
+                });
+            }
+            self.allocator.free(composed);
         }
 
         self.rendered_width = safe_width;
@@ -252,9 +498,38 @@ pub const App = struct {
     pub fn separatorLine(self: *App, width: usize) []const u8 {
         const cols = @min(width, max_line);
         return switch (self.activity) {
-            .idle => self.plainSeparatorLine(cols),
+            .idle => blk: {
+                const pending_notes = self.pendingAnnotationCount();
+                if (pending_notes > 0) {
+                    break :blk self.notesSeparatorLine(cols, pending_notes);
+                }
+                break :blk self.plainSeparatorLine(cols);
+            },
             .working => |frame| self.workingSeparatorLine(cols, spinner_frames[frame]),
         };
+    }
+
+    fn notesSeparatorLine(self: *App, cols: usize, note_count: usize) []const u8 {
+        var label_buf: [40]u8 = undefined;
+        const suffix = if (note_count == 1) "note" else "notes";
+        const label = std.fmt.bufPrint(&label_buf, "{d} {s} · Enter sends", .{ note_count, suffix }) catch "notes";
+        const label_cols = displayWidth(label);
+        const min_full_cols = 1 + 1 + label_cols + 1;
+        if (cols < min_full_cols) {
+            return self.plainSeparatorLine(cols);
+        }
+
+        var line = FixedLine{ .buf = &self.separator };
+        if (self.color) line.append(working_border_style);
+        line.append(separator_char);
+        line.append(" ");
+        if (self.color) line.append(working_label_style);
+        line.append(label);
+        if (self.color) line.append(working_border_style);
+        line.append(" ");
+        line.appendRepeat(separator_char, cols - min_full_cols);
+        if (self.color) line.append(ansi_reset);
+        return line.written();
     }
 
     fn plainSeparatorLine(self: *App, cols: usize) []const u8 {
@@ -310,16 +585,17 @@ pub const App = struct {
     }
 
     pub fn pendingLine(self: *App, width: usize) []const u8 {
+        const prefix = if (self.hasSelection()) note_prompt_prefix else prompt_prefix;
         const capped_width = @min(width, max_line);
-        if (capped_width <= prompt_prefix.len) return prompt_prefix[0..capped_width];
+        if (capped_width <= prefix.len) return prefix[0..capped_width];
 
-        const available_cols = capped_width - prompt_prefix.len;
+        const available_cols = capped_width - prefix.len;
         const visible_len = @min(self.pending_len, available_cols);
         const start = self.pending_len - visible_len;
-        const text = self.scratch[0 .. prompt_prefix.len + visible_len];
+        const text = self.scratch[0 .. prefix.len + visible_len];
 
-        @memcpy(text[0..prompt_prefix.len], prompt_prefix);
-        @memcpy(text[prompt_prefix.len..], self.pending[start..self.pending_len]);
+        @memcpy(text[0..prefix.len], prefix);
+        @memcpy(text[prefix.len..], self.pending[start..self.pending_len]);
         self.scratch_len = text.len;
         return self.scratch[0..self.scratch_len];
     }
@@ -356,9 +632,23 @@ pub const App = struct {
 
     fn clearRenderedRows(self: *App) void {
         for (self.rendered_rows.items) |row| {
-            self.allocator.free(row);
+            self.allocator.free(row.text);
+            self.allocator.free(row.plain);
         }
         self.rendered_rows.clearRetainingCapacity();
+    }
+
+    fn renderedIndexAt(self: *const App, window: Window, viewport_row: usize) ?usize {
+        if (window.rows == 0 or viewport_row >= window.rows) return null;
+        const layout = self.layoutFor(window);
+        if (viewport_row < layout.first_message_row) return null;
+        if (viewport_row >= layout.header_rows + layout.history_rows) return null;
+
+        const total = self.rendered_rows.items.len;
+        const first_visible = if (total <= layout.history_rows) 0 else total - layout.history_rows;
+        const index = first_visible + (viewport_row - layout.first_message_row);
+        if (index >= total) return null;
+        return index;
     }
 
     fn layoutFor(self: *const App, window: Window) Layout {
@@ -390,12 +680,34 @@ pub const App = struct {
         };
     }
 
-    fn visibleRenderedRow(self: *const App, history_rows: usize, offset: usize) []const u8 {
+    fn visibleRenderedRow(self: *App, history_rows: usize, offset: usize) []const u8 {
         const total = self.rendered_rows.items.len;
         const first_visible = if (total <= history_rows) 0 else total - history_rows;
         const index = first_visible + offset;
         if (index >= total) return "";
-        return self.rendered_rows.items[index];
+
+        const rendered = self.rendered_rows.items[index];
+        if (self.selection) |sel| {
+            if (!sel.isCollapsed() and rendered.entry_index == sel.entry_index) {
+                const plain_cols = displayWidth(rendered.plain);
+                if (sel.rangeForRow(index, plain_cols)) |range| {
+                    const highlighted = annotations_mod.applyBackgroundRange(
+                        self.allocator,
+                        rendered.text,
+                        range,
+                        annotations_mod.active_selection_bg,
+                    ) catch return rendered.text;
+                    self.highlight_scratch.clearRetainingCapacity();
+                    self.highlight_scratch.appendSlice(self.allocator, highlighted) catch {
+                        self.allocator.free(highlighted);
+                        return rendered.text;
+                    };
+                    self.allocator.free(highlighted);
+                    return self.highlight_scratch.items;
+                }
+            }
+        }
+        return rendered.text;
     }
 };
 
@@ -623,4 +935,43 @@ test "preserves nested block quote structure across narrow and wide resizes and 
     }
     try std.testing.expect(found_explicit_break_first_line);
     try std.testing.expectEqualStrings(quotation, app.copyLatest().?);
+}
+
+test "mouse drag highlights text, pins Tufte margin notes, and batches them into one review prompt" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+
+    const reply = "The agent records the command before it starts the shell because replay needs the original decision.";
+    try app.appendEntry(.assistant_prose, reply);
+
+    const window = Window{ .rows = 10, .cols = 100 };
+    try app.prepareLayout(window.cols);
+
+    const clause_row: usize = 6;
+    try std.testing.expect(app.handleMouse(window, .press, clause_row, 2));
+    try std.testing.expect(app.handleMouse(window, .drag, clause_row, 27));
+    try std.testing.expect(app.handleMouse(window, .release, clause_row, 27));
+    try std.testing.expect(app.hasSelection());
+    try std.testing.expectEqualStrings("note> ", app.pendingLine(window.cols));
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, clause_row), annotations_mod.active_selection_bg) != null);
+
+    for ("what if fsync fails?") |byte| app.addPendingByte(byte);
+    try std.testing.expect(try app.pinSelectionNote());
+    try std.testing.expect(!app.hasSelection());
+    try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
+
+    const sep = app.rowText(window, window.rows - 2);
+    try std.testing.expect(std.mem.indexOf(u8, sep, "1 note · Enter sends") != null);
+    try std.testing.expectEqual(@as(usize, 100), displayWidth(sep));
+
+    const annotated_row = app.rowText(window, clause_row);
+    try std.testing.expect(std.mem.indexOf(u8, annotated_row, "¹") != null);
+    try std.testing.expect(std.mem.indexOf(u8, annotated_row, "what if fsync fails?") != null);
+
+    const review = (try app.takePendingReview(std.testing.allocator)) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(review);
+    try std.testing.expect(std.mem.indexOf(u8, review, "Regarding \"before it starts the shell\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, review, "what if fsync fails?") != null);
+    try std.testing.expectEqual(@as(usize, 0), app.pendingAnnotationCount());
+    try std.testing.expectEqualStrings(reply, app.copyEntry(0).?);
 }

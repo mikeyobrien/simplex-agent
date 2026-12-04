@@ -1,4 +1,5 @@
 const std = @import("std");
+const annotations_mod = @import("annotations.zig");
 const app_mod = @import("app.zig");
 const chat_mod = @import("chat.zig");
 const codeshape_mod = @import("codeshape.zig");
@@ -114,6 +115,7 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(annotations_mod);
     std.testing.refAllDecls(app_mod);
     std.testing.refAllDecls(chat_mod);
     std.testing.refAllDecls(codeshape_mod);
