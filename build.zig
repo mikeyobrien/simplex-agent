@@ -20,6 +20,9 @@ pub fn build(b: *std.Build) void {
         .name = "simplex-agent",
         .root_module = root_module,
     });
+    if (target.result.os.tag == .linux and target.result.abi.isMusl()) {
+        executable.link_z_relro = false;
+    }
     b.installArtifact(executable);
 
     const run = b.addRunArtifact(executable);
