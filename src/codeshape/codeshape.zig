@@ -884,7 +884,7 @@ fn parseListItem(line: []const u8) ?ListItem {
 fn isJoinableProseLine(prev_line: []const u8) bool {
     if (displayWidth(prev_line) < 40) return false;
     const last = prev_line[prev_line.len - 1];
-    return !std.mem.containsAtLeastScalar(u8, ".!?:;)]\"", 1, last);
+    return std.mem.indexOfScalar(u8, ".!?:;)]\"", last) == null;
 }
 
 fn shapeListItem(
@@ -1235,8 +1235,10 @@ fn splitParentheticalChunks(allocator: std.mem.Allocator, sentence: []const u8) 
         if (before.len > 0) {
             try result.append(allocator, .{ .text = try allocator.dupe(u8, before), .is_parenthetical = false });
         }
-        try result.append(allocator, .{ .text = try allocator.dupe(u8, sentence[pair.start..pair.end]), .is_parenthetical = true });
-        last = pair.end;
+        var chunk_end = pair.end;
+        while (chunk_end < sentence.len and isTrailingPunctuationByte(sentence[chunk_end])) : (chunk_end += 1) {}
+        try result.append(allocator, .{ .text = try allocator.dupe(u8, sentence[pair.start..chunk_end]), .is_parenthetical = true });
+        last = chunk_end;
     }
 
     const tail = std.mem.trim(u8, sentence[last..], " \t");
@@ -1258,9 +1260,13 @@ fn spanLessThan(_: void, a: Span, b: Span) bool {
     return a.start < b.start;
 }
 
+fn isTrailingPunctuationByte(byte: u8) bool {
+    return std.mem.indexOfScalar(u8, ".,;:!?", byte) != null;
+}
+
 fn isOnlyPunctuation(text: []const u8) bool {
     for (text) |byte| {
-        if (!std.mem.containsAtLeastScalar(u8, ".,;:!?", 1, byte)) return false;
+        if (!isTrailingPunctuationByte(byte)) return false;
     }
     return text.len > 0;
 }
@@ -1589,14 +1595,26 @@ fn appendHardChunkedRow(
     var remaining = segment;
     var first = true;
     while (remaining.len > 0) {
-        const chunk_len = nextColumnEnd(remaining, max_body_width);
+        var chunk_len = nextColumnEnd(remaining, max_body_width);
+        var next_start = chunk_len;
+        if (chunk_len < remaining.len) {
+            if (remaining[chunk_len] == ' ') {
+                while (next_start < remaining.len and remaining[next_start] == ' ') : (next_start += 1) {}
+            } else if (std.mem.lastIndexOfScalar(u8, remaining[0..chunk_len], ' ')) |space_idx| {
+                if (space_idx > 0) {
+                    chunk_len = space_idx;
+                    next_start = space_idx + 1;
+                    while (next_start < remaining.len and remaining[next_start] == ' ') : (next_start += 1) {}
+                }
+            }
+        }
         try out.append(allocator, .{
             .text = try prependSpaces(allocator, indent_cols, remaining[0..chunk_len]),
             .kind = kind,
             .sentence_start = is_sentence_start and first,
             .quote_depth = quote_depth,
         });
-        remaining = remaining[chunk_len..];
+        remaining = remaining[next_start..];
         first = false;
     }
 }
@@ -2541,4 +2559,37 @@ test "wrapping styled prose closes and reopens active OSC 8 hyperlinks without l
     }
     try std.testing.expect(std.mem.startsWith(u8, reset_rows.items[1], open_seq));
     try std.testing.expect(std.mem.endsWith(u8, reset_rows.items[reset_rows.items.len - 1], close_seq));
+}
+
+test "keeps trailing punctuation attached to parentheticals and wraps long backticked spans on word boundaries" {
+    const allocator = std.testing.allocator;
+    const commit_line = "Committed as `eef1f1f` (`Use status dots on nested tools, show Done on pinned overflow, and add Omarchy preview workflow`):";
+    const rows = try formatProseStyled(allocator, commit_line, 67, .{ .color = false, .layout = .codeshape });
+    defer freeRows(allocator, rows);
+
+    try std.testing.expectEqual(@as(usize, 3), rows.len);
+    try std.testing.expectEqualStrings("Committed as `eef1f1f`", rows[0]);
+    try std.testing.expectEqualStrings("  (`Use status dots on nested tools, show Done on pinned", rows[1]);
+    try std.testing.expectEqualStrings("  overflow, and add Omarchy preview workflow`):", rows[2]);
+
+    const narrow = try formatProseStyled(allocator, commit_line, 48, .{ .color = false, .layout = .codeshape });
+    defer freeRows(allocator, narrow);
+    for (narrow) |row| {
+        const trimmed = std.mem.trim(u8, row, " ");
+        try std.testing.expect(!std.mem.eql(u8, trimmed, ":"));
+        try std.testing.expect(displayWidth(row) <= 48);
+    }
+    try std.testing.expect(std.mem.endsWith(u8, narrow[narrow.len - 1], "workflow`):"));
+
+    const comma_after_paren = "Updated the parser (handling trailing punctuation cleanly), and added regression coverage for narrow widths.";
+    const comma_rows = try formatProseStyled(allocator, comma_after_paren, 60, .{ .color = false, .layout = .codeshape });
+    defer freeRows(allocator, comma_rows);
+    for (comma_rows) |row| {
+        const trimmed = std.mem.trimStart(u8, row, " ");
+        try std.testing.expect(!std.mem.startsWith(u8, trimmed, ","));
+    }
+
+    try std.testing.expect(!isJoinableProseLine("This line ends with a period and is plenty long enough."));
+    try std.testing.expect(!isJoinableProseLine("This line ends with a colon and is plenty long enough:"));
+    try std.testing.expect(isJoinableProseLine("This line wraps naturally mid sentence without ending"));
 }
