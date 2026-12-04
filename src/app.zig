@@ -29,6 +29,7 @@ const default_fg = "\x1b[39m";
 const ansi_reset = "\x1b[0m";
 const separator_buffer_capacity = max_line * separator_char.len + 64;
 
+pub const LayoutMode = codeshape.LayoutMode;
 pub const displayWidth = codeshape.displayWidth;
 
 pub const Window = struct {
@@ -103,6 +104,7 @@ pub const App = struct {
     rendered_version: u64 = 0,
     version: u64 = 0,
     color: bool = true,
+    layout_mode: LayoutMode = .codeshape,
     pending: [max_pending]u8 = undefined,
     pending_len: usize = 0,
     activity: Activity = .idle,
@@ -130,6 +132,16 @@ pub const App = struct {
         return self.entries.items[index].text;
     }
 
+    pub fn copyEntry(self: *const App, index: usize) ?[]const u8 {
+        if (index >= self.entries.items.len) return null;
+        return self.entries.items[index].text;
+    }
+
+    pub fn copyLatest(self: *const App) ?[]const u8 {
+        if (self.entries.items.len == 0) return null;
+        return self.entries.items[self.entries.items.len - 1].text;
+    }
+
     pub fn pendingText(self: *const App) []const u8 {
         return self.pending[0..self.pending_len];
     }
@@ -137,6 +149,13 @@ pub const App = struct {
     pub fn setColor(self: *App, enabled: bool) void {
         if (self.color != enabled) {
             self.color = enabled;
+            self.version += 1;
+        }
+    }
+
+    pub fn setLayoutMode(self: *App, mode: LayoutMode) void {
+        if (self.layout_mode != mode) {
+            self.layout_mode = mode;
             self.version += 1;
         }
     }
@@ -185,6 +204,7 @@ pub const App = struct {
             .user_prose => self.formatUserEntry(entry.text, width),
             .assistant_prose => codeshape.formatProseStyled(self.allocator, entry.text, width, .{
                 .color = self.color,
+                .layout = self.layout_mode,
             }),
             .literal => codeshape.formatLiteral(self.allocator, entry.text, width),
         };
@@ -193,6 +213,7 @@ pub const App = struct {
     fn formatUserEntry(self: *App, text: []const u8, width: usize) error{OutOfMemory}![][]u8 {
         const plain_rows = try codeshape.formatProseStyled(self.allocator, text, width, .{
             .color = self.color,
+            .layout = self.layout_mode,
             .first_prefix = user_gutter,
             .rest_prefix = user_gutter,
         });
@@ -553,4 +574,53 @@ test "renders animated working indicator inside top separator line at exact colu
 
     app.setBusy(false);
     try std.testing.expectEqualStrings("──────────────────────────────", app.rowText(window, window.rows - 2));
+}
+
+test "preserves nested block quote structure across narrow and wide resizes and copies original markdown" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+
+    const quotation =
+        \\> > First line with break  
+        \\> > The agent records the command before it starts the shell because replay needs the original decision.
+        \\> >
+        \\> > ```bash
+        \\> >     echo "nested"
+        \\> > ```
+    ;
+    try app.appendEntry(.assistant_prose, quotation);
+
+    const wide = Window{ .rows = 16, .cols = 80 };
+    try app.prepareLayout(wide.cols);
+    const copied_before = app.copyEntry(0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(quotation, copied_before);
+
+    const narrow = Window{ .rows = 18, .cols = 34 };
+    try app.prepareLayout(narrow.cols);
+    var found_narrow_code = false;
+    for (0..narrow.rows - 2) |row| {
+        const text = app.rowText(narrow, row);
+        try std.testing.expect(displayWidth(text) <= narrow.cols);
+        const plain = try codeshape.stripAnsi(std.testing.allocator, text);
+        defer std.testing.allocator.free(plain);
+        if (std.mem.eql(u8, plain, "│ │     echo \"nested\"")) {
+            found_narrow_code = true;
+        }
+    }
+    try std.testing.expect(found_narrow_code);
+
+    const copied_after_narrow = app.copyEntry(0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(quotation, copied_after_narrow);
+
+    try app.prepareLayout(wide.cols);
+    var found_explicit_break_first_line = false;
+    for (0..wide.rows - 2) |row| {
+        const plain = try codeshape.stripAnsi(std.testing.allocator, app.rowText(wide, row));
+        defer std.testing.allocator.free(plain);
+        if (std.mem.eql(u8, plain, "│ │ First line with break")) {
+            found_explicit_break_first_line = true;
+        }
+    }
+    try std.testing.expect(found_explicit_break_first_line);
+    try std.testing.expectEqualStrings(quotation, app.copyLatest().?);
 }

@@ -28,6 +28,11 @@ fn loadProviderConfig(environ_map: *const std.process.Environ.Map) openai_compat
     };
 }
 
+fn loadLayoutMode(environ_map: *const std.process.Environ.Map) app_mod.LayoutMode {
+    const raw = environ_map.get("SIMPLEX_LAYOUT") orelse return .codeshape;
+    return app_mod.LayoutMode.parse(raw) orelse .codeshape;
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const allocator = init.gpa;
@@ -41,6 +46,7 @@ pub fn main(init: std.process.Init) !void {
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(init.environ_map.get("NO_COLOR") == null);
+    app.setLayoutMode(loadLayoutMode(init.environ_map));
 
     var session = Session.init(allocator);
     defer session.deinit();
