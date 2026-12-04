@@ -7,11 +7,11 @@ pub const max_stream_bytes: usize = 32 * 1024;
 pub const max_command_display_cols: usize = 72;
 
 pub const bash_parameters_json =
-    \\{"type":"object","properties":{"reasoning":{"type":"string","description":"Short phrase (<=12 words) stating the GOAL behind this call — the why-in-context, not the what. Do not restate the command; give the intent or what you expect to find or confirm. Present-tense, no period."},"command":{"type":"string","description":"Shell command to execute with bash -c"}},"required":["reasoning","command"],"additionalProperties":false}
+    \\{"type":"object","properties":{"reasoning":{"type":"string","description":"Short phrase (<=12 words). Start with the primary command (executable and subcommand only, like git status; omit flags and arguments), then say why you are running it. Name only the primary command. Do not name or explain setup or output-processing commands, even if the user supplied the full pipeline. Example: for cd src && rg -l needle | head -n 1, write: rg to find matching files. Present-tense, no period."},"command":{"type":"string","description":"Shell command to execute with bash -c"}},"required":["reasoning","command"],"additionalProperties":false}
 ;
 
 pub const bash_codeshape_parameters_json =
-    \\{"type":"object","properties":{"reasoning":{"type":"string","description":"Clear 1-2 sentence explanation of the GOAL and reasoning behind this call — why it matters in context and what you expect to find or confirm. Write natural prose (clause structure works well) and do not restate the raw command."},"command":{"type":"string","description":"Shell command to execute with bash -c"}},"required":["reasoning","command"],"additionalProperties":false}
+    \\{"type":"object","properties":{"reasoning":{"type":"string","description":"In 1-2 sentences, start by naming the primary command (executable and subcommand only, like git status; omit flags and arguments), then explain why you are running it or what you expect to confirm. Name only the primary command. Do not name or explain setup or output-processing commands, even if the user supplied the full pipeline. Example: for cd src && rg -l needle | head -n 1, write: rg to find matching files."},"command":{"type":"string","description":"Shell command to execute with bash -c"}},"required":["reasoning","command"],"additionalProperties":false}
 ;
 
 pub const park_parameters_json =
@@ -56,8 +56,13 @@ pub fn toolsForMode(mode: tool_card_mod.ToolReasoningMode) []const provider_mod.
 }
 
 pub const default_system_prompt =
-    "You are Simplex, a concise coding assistant running in the user's local workspace. " ++
-    "Use the bash tool when you need to inspect files, edit code, run builds or tests, or verify git diffs. " ++
+    "You are Simplex, an assistant running in the user's local workspace.\n\n" ++
+    "Use the bash tool to run command-line tools. Prefer these commands when they fit:\n" ++
+    "- Find files or search text: `rg --files` or `rg -n`.\n" ++
+    "- Read specific lines or show line numbers: `sed -n` or `nl -ba`.\n" ++
+    "- Inspect workspace changes: `git status --short` and `git diff`.\n" ++
+    "- Build and test: follow the workspace instructions in `AGENTS.md` when available.\n" ++
+    "These are defaults, not requirements. Use an available equivalent when needed, and check local help before guessing flags.\n\n" ++
     "If a new user message arrives mid-turn, decide whether to address it immediately or call the park tool (action=\"add\") to hold it in the parking lot while you finish your current step. " ++
     "Your turn cannot end while any items remain in the parking lot; address each parked item and call park (action=\"clear\") before finishing. " ++
     "Check AGENTS.md before making repository changes if it exists. " ++

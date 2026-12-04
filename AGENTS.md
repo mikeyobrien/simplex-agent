@@ -1,3 +1,7 @@
+## Tools
+
+- Use `zig build` to build the agent, `zig build test` to run the tests, and `zig build lint-check` to check formatting and lint. See Live Preview Pane below for Rex commands.
+
 # Testing
 
 - Test observable behavior through the smallest interface that exposes it. Name each test for the scenario and the outcome a caller relies on. A refactor that preserves that behavior should keep the test green.
