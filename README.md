@@ -11,6 +11,8 @@ zig build
 zig build run
 ```
 
+Zig downloads the pinned QuickJS-ng source on the first build with an empty cache. Subsequent builds reuse the cached source.
+
 The compiled executable is available at `zig-out/bin/simplex-agent`.
 
 Configure the model endpoint with `SIMPLEX_BASE_URL`, `SIMPLEX_MODEL`, and optionally `SIMPLEX_AGENT_API_KEY`.

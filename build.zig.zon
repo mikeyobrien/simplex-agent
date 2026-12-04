@@ -1,0 +1,17 @@
+.{
+    .name = .simplex_agent,
+    .version = "0.0.0",
+    .fingerprint = 0x3012cd778c6894a0,
+    .dependencies = .{
+        .quickjs = .{
+            .url = "git+https://github.com/quickjs-ng/quickjs#3c9afc9943323ee9c7dbd123c0cd991448f4b6c2",
+            .hash = "N-V-__8AAAIHPACETf0-OAZkJJtbhcPd_rMjP_tgrszOAmNS",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tools",
+    },
+}

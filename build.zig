@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const quickjs = b.dependency("quickjs", .{});
 
     const root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -10,26 +11,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    root_module.addIncludePath(b.path("vendor/quickjs"));
-    root_module.addCSourceFiles(.{
-        .root = b.path("vendor/quickjs"),
-        .files = &.{
-            "cutils.c",
-            "libregexp.c",
-            "libunicode.c",
-            "quickjs.c",
-            "xsum.c",
-            "qjs_shim.c",
-        },
-        .flags = &.{
-            "-std=c11",
-            "-D_GNU_SOURCE",
-            "-Wno-implicit-const-int-float-conversion",
-            "-Wno-unused-parameter",
-            "-Wno-sign-compare",
-            "-Wno-array-bounds",
-        },
-    });
+    addQuickJs(b, root_module, quickjs);
 
     const executable = b.addExecutable(.{
         .name = "simplex-agent",
@@ -46,26 +28,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    bench_module.addIncludePath(b.path("vendor/quickjs"));
-    bench_module.addCSourceFiles(.{
-        .root = b.path("vendor/quickjs"),
-        .files = &.{
-            "cutils.c",
-            "libregexp.c",
-            "libunicode.c",
-            "quickjs.c",
-            "xsum.c",
-            "qjs_shim.c",
-        },
-        .flags = &.{
-            "-std=c11",
-            "-D_GNU_SOURCE",
-            "-Wno-implicit-const-int-float-conversion",
-            "-Wno-unused-parameter",
-            "-Wno-sign-compare",
-            "-Wno-array-bounds",
-        },
-    });
+    addQuickJs(b, bench_module, quickjs);
     const bench_exe = b.addExecutable(.{
         .name = "simplex-bench",
         .root_module = bench_module,
@@ -128,4 +91,33 @@ pub fn build(b: *std.Build) void {
     const lint_check_step = b.step("lint-check", "Verify zero code comments and canonical Zig formatting");
     lint_check_step.dependOn(&check_comments_run.step);
     lint_check_step.dependOn(&fmt_check.step);
+}
+
+fn addQuickJs(b: *std.Build, module: *std.Build.Module, quickjs: *std.Build.Dependency) void {
+    const flags: []const []const u8 = &.{
+        "-std=c11",
+        "-D_GNU_SOURCE",
+        "-Wno-implicit-const-int-float-conversion",
+        "-Wno-unused-parameter",
+        "-Wno-sign-compare",
+        "-Wno-array-bounds",
+    };
+    const upstream = quickjs.path("");
+    module.addIncludePath(upstream);
+    module.addIncludePath(b.path("src/quickjs"));
+    module.addCSourceFiles(.{
+        .root = upstream,
+        .files = &.{
+            "cutils.c",
+            "libregexp.c",
+            "libunicode.c",
+            "quickjs.c",
+            "xsum.c",
+        },
+        .flags = flags,
+    });
+    module.addCSourceFile(.{
+        .file = b.path("src/quickjs/qjs_shim.c"),
+        .flags = flags,
+    });
 }
