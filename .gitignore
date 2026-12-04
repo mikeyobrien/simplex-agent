@@ -13,6 +13,8 @@
 .env
 .env.*
 
+GEMINI.local.md
+
 .DS_Store
 *.swp
 *~

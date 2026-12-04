@@ -4,7 +4,7 @@ Use two short tasks to check whether simplex preserves conversation history and 
 
 ## Run an attempt
 
-Build once from the repository root. These are simplex’s default endpoint and model. Set `SIMPLEX_AGENT_API_KEY` if your server requires a bearer token.
+Build once from the repository root. Set `SIMPLEX_BASE_URL`, `SIMPLEX_MODEL`, and optionally `SIMPLEX_API_KEY` if your server requires a bearer token.
 
 ```sh
 zig build
