@@ -37,12 +37,28 @@ pub const LayoutMode = enum {
     ordinary,
     clause_breaks,
     codeshape,
+    calm,
 
     pub fn parse(text: []const u8) ?LayoutMode {
         if (std.ascii.eqlIgnoreCase(text, "ordinary")) return .ordinary;
         if (std.ascii.eqlIgnoreCase(text, "clause_breaks")) return .clause_breaks;
         if (std.ascii.eqlIgnoreCase(text, "codeshape")) return .codeshape;
+        if (std.ascii.eqlIgnoreCase(text, "calm") or
+            std.ascii.eqlIgnoreCase(text, "calm_codeprose") or
+            std.ascii.eqlIgnoreCase(text, "calm-codeprose") or
+            std.ascii.eqlIgnoreCase(text, "codeprose"))
+        {
+            return .calm;
+        }
         return null;
+    }
+
+    pub fn usesCodeShapeIndent(self: LayoutMode) bool {
+        return self == .codeshape or self == .calm;
+    }
+
+    pub fn calmProseColors(self: LayoutMode) bool {
+        return self == .calm;
     }
 };
 
@@ -191,11 +207,14 @@ pub fn formatProseStyled(
         try highlight.balanceInlineSpans(allocator, shaped_rows.items);
     }
 
+    const highlight_opts: highlight.HighlightOptions = .{
+        .calm_prose = options.layout.calmProseColors(),
+    };
     const has_prefix = options.first_prefix.len > 0 or options.rest_prefix.len > 0;
     var emitted_index: usize = 0;
     for (shaped_rows.items) |row| {
         const body = if (options.color)
-            try highlight.highlightRow(allocator, row)
+            try highlight.highlightRowWithOptions(allocator, row, highlight_opts)
         else
             try formatPlainRow(allocator, row);
         defer allocator.free(body);
@@ -1461,7 +1480,7 @@ fn shapeProseParagraph(
 
         for (sentence_chunks) |chunk| {
             if (chunk.is_parenthetical) {
-                const depth = if (layout == .codeshape) @min(last_depth + 1, max_subordinate_depth) else 0;
+                const depth = if (layout.usesCodeShapeIndent()) @min(last_depth + 1, max_subordinate_depth) else 0;
                 try appendWrappedLine(allocator, out, chunk.text, depth, viewport_width, target_width, .parenthetical, false, quote_depth);
                 continue;
             }
@@ -1470,11 +1489,11 @@ fn shapeProseParagraph(
             defer freeClauses(allocator, segments);
 
             for (segments) |segment| {
-                const depth = if (layout == .codeshape)
+                const depth = if (layout.usesCodeShapeIndent())
                     (if (first_segment) 0 else @max(@as(usize, 1), segment.depth))
                 else
                     0;
-                const indent_wraps = layout == .codeshape;
+                const indent_wraps = layout.usesCodeShapeIndent();
                 try appendWrappedClause(
                     allocator,
                     out,
@@ -2922,4 +2941,63 @@ test "renders GFM tables aligned by display width with inline markdown and wide 
             try std.testing.expect(std.mem.indexOf(u8, combined.items, "420") != null);
         }
     }
+}
+
+test "calm codeprose mode keeps CodeShape layout and idiomatic Markdown styling while stripping word-level prose colors" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\## Overview
+        \\
+        \\The agent logs each command before running Bash because duplicate writes never replay 42 "records" safely.
+        \\
+        \\Use `zig build test` and **verify** *every* [link](https://example.com) first.
+        \\
+        \\```zig
+        \\const count = 42;
+        \\```
+    ;
+
+    const calm_rows = try formatProseStyled(allocator, input, 80, .{ .color = true, .layout = .calm });
+    defer freeRows(allocator, calm_rows);
+    const shaped_rows = try formatProseStyled(allocator, input, 80, .{ .color = true, .layout = .codeshape });
+    defer freeRows(allocator, shaped_rows);
+
+    try std.testing.expectEqual(shaped_rows.len, calm_rows.len);
+    for (shaped_rows, calm_rows) |s_row, c_row| {
+        const s_plain = try stripAnsi(allocator, s_row);
+        defer allocator.free(s_plain);
+        const c_plain = try stripAnsi(allocator, c_row);
+        defer allocator.free(c_plain);
+        try std.testing.expectEqualStrings(s_plain, c_plain);
+    }
+
+    try std.testing.expect(std.mem.indexOf(u8, calm_rows[0], palette.bold) != null);
+    try std.testing.expect(std.mem.indexOf(u8, calm_rows[0], palette.muted ++ "##") != null);
+
+    var saw_before_plain = false;
+    var saw_because_plain = false;
+    var saw_md_code = false;
+    var saw_md_bold = false;
+    var saw_md_italic = false;
+    var saw_code_keyword = false;
+    for (calm_rows) |row| {
+        if (std.mem.indexOf(u8, row, "before running") != null) {
+            saw_before_plain = true;
+            try std.testing.expect(std.mem.indexOf(u8, row, "\x1b[") == null);
+        }
+        if (std.mem.indexOf(u8, row, "because duplicate") != null) {
+            saw_because_plain = true;
+            try std.testing.expect(std.mem.indexOf(u8, row, "\x1b[") == null);
+        }
+        if (std.mem.indexOf(u8, row, palette.inline_code ++ "zig build test") != null) saw_md_code = true;
+        if (std.mem.indexOf(u8, row, palette.bold ++ "verify" ++ palette.normal_weight) != null) saw_md_bold = true;
+        if (std.mem.indexOf(u8, row, palette.italic ++ "every" ++ palette.no_italic) != null) saw_md_italic = true;
+        if (std.mem.indexOf(u8, row, palette.keyword ++ "const") != null) saw_code_keyword = true;
+    }
+    try std.testing.expect(saw_before_plain);
+    try std.testing.expect(saw_because_plain);
+    try std.testing.expect(saw_md_code);
+    try std.testing.expect(saw_md_bold);
+    try std.testing.expect(saw_md_italic);
+    try std.testing.expect(saw_code_keyword);
 }

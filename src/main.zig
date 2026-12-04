@@ -493,7 +493,7 @@ fn runAuthCommand(
             \\Usage:
             \\  simplex-agent                              Start interactive chat
             \\  simplex-agent --help / -h                  Show this help message and exit
-            \\  simplex-agent --layout <mode>              Set layout (ordinary, clause_breaks, codeshape)
+            \\  simplex-agent --layout <mode>              Set layout (ordinary, clause_breaks, codeshape, calm)
             \\  simplex-agent --reasoning / --no-reasoning Show or hide model reasoning
             \\  simplex-agent --tool-reasoning <mode>      Set tool reasoning (single_line, codeshape)
             \\  simplex-agent --tool-reasoning-lines <n>   Max collapsed reasoning lines (0 = unlimited)
@@ -505,7 +505,7 @@ fn runAuthCommand(
             \\  simplex-agent logout                       Remove stored ChatGPT credentials
             \\
             \\Environment:
-            \\  SIMPLEX_LAYOUT=ordinary|clause_breaks|codeshape
+            \\  SIMPLEX_LAYOUT=ordinary|clause_breaks|codeshape|calm
             \\  SIMPLEX_REASONING=on|off
             \\  SIMPLEX_TOOL_REASONING=single_line|codeshape
             \\  SIMPLEX_TOOL_REASONING_LINES=<n>

@@ -542,17 +542,29 @@ fn balanceBlockSpans(allocator: std.mem.Allocator, block: []ShapedRow) error{Out
     }
 }
 
+pub const HighlightOptions = struct {
+    calm_prose: bool = false,
+};
+
 pub fn highlightRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
-    if (row.quote_depth > 0) {
-        return highlightQuotedRow(allocator, row);
-    }
-    return highlightInnerRow(allocator, row);
+    return highlightRowWithOptions(allocator, row, .{});
 }
 
-fn highlightQuotedRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
+pub fn highlightRowWithOptions(
+    allocator: std.mem.Allocator,
+    row: ShapedRow,
+    opts: HighlightOptions,
+) error{OutOfMemory}![]u8 {
+    if (row.quote_depth > 0) {
+        return highlightQuotedRow(allocator, row, opts);
+    }
+    return highlightInnerRow(allocator, row, opts);
+}
+
+fn highlightQuotedRow(allocator: std.mem.Allocator, row: ShapedRow, opts: HighlightOptions) error{OutOfMemory}![]u8 {
     var inner_row = row;
     inner_row.quote_depth = 0;
-    const inner = try highlightInnerRow(allocator, inner_row);
+    const inner = try highlightInnerRow(allocator, inner_row, opts);
     defer allocator.free(inner);
 
     if (inner.len == 0) return try allocator.dupe(u8, "");
@@ -568,22 +580,27 @@ fn highlightQuotedRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfM
     return out.toOwnedSlice(allocator);
 }
 
-fn highlightInnerRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
+fn highlightInnerRow(allocator: std.mem.Allocator, row: ShapedRow, opts: HighlightOptions) error{OutOfMemory}![]u8 {
     return switch (row.kind) {
         .blank, .literal => allocator.dupe(u8, row.text),
         .fence, .rule => wrapColor(allocator, palette.muted, row.text),
         .code => highlightCodeRow(allocator, row.text),
         .diff => highlightDiffRow(allocator, row.text),
-        .table_header => highlightTableRow(allocator, row.text, true),
-        .table_row => highlightTableRow(allocator, row.text, false),
-        .parenthetical => highlightIndentedRow(allocator, row.text, .parenthetical, false),
-        .heading => highlightHeading(allocator, row.text),
-        .list => highlightListRow(allocator, row.text, row.sentence_start),
-        .prose => highlightIndentedRow(allocator, row.text, .prose, row.sentence_start),
+        .table_header => highlightTableRow(allocator, row.text, true, opts),
+        .table_row => highlightTableRow(allocator, row.text, false, opts),
+        .parenthetical => highlightIndentedRow(allocator, row.text, .parenthetical, false, opts),
+        .heading => highlightHeading(allocator, row.text, opts),
+        .list => highlightListRow(allocator, row.text, row.sentence_start, opts),
+        .prose => highlightIndentedRow(allocator, row.text, .prose, row.sentence_start, opts),
     };
 }
 
-fn highlightTableRow(allocator: std.mem.Allocator, text: []const u8, is_header: bool) error{OutOfMemory}![]u8 {
+fn highlightTableRow(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    is_header: bool,
+    opts: HighlightOptions,
+) error{OutOfMemory}![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
@@ -598,7 +615,7 @@ fn highlightTableRow(allocator: std.mem.Allocator, text: []const u8, is_header: 
         }
         first = false;
 
-        const colored = try highlightProse(allocator, cell, false);
+        const colored = try highlightProseWithOptions(allocator, cell, false, opts);
         defer allocator.free(colored);
         if (is_header) try out.appendSlice(allocator, palette.bold);
         try out.appendSlice(allocator, colored);
@@ -708,15 +725,16 @@ fn highlightIndentedRow(
     text: []const u8,
     kind: RowKind,
     sentence_start: bool,
+    opts: HighlightOptions,
 ) error{OutOfMemory}![]u8 {
     var prefix_spaces: usize = 0;
     while (prefix_spaces < text.len and text[prefix_spaces] == ' ') : (prefix_spaces += 1) {}
     const body = text[prefix_spaces..];
 
-    const colored_body = if (kind == .parenthetical)
+    const colored_body = if (kind == .parenthetical and !opts.calm_prose)
         try wrapColor(allocator, palette.muted, body)
     else
-        try highlightProse(allocator, body, sentence_start);
+        try highlightProseWithOptions(allocator, body, sentence_start, opts);
     defer allocator.free(colored_body);
 
     if (prefix_spaces == 0) return try allocator.dupe(u8, colored_body);
@@ -727,11 +745,11 @@ fn wrapColor(allocator: std.mem.Allocator, color: []const u8, text: []const u8) 
     return std.mem.concat(allocator, u8, &.{ color, text, palette.default_fg });
 }
 
-fn highlightHeading(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+fn highlightHeading(allocator: std.mem.Allocator, text: []const u8, opts: HighlightOptions) error{OutOfMemory}![]u8 {
     var hashes: usize = 0;
     while (hashes < text.len and hashes < 6 and text[hashes] == '#') : (hashes += 1) {}
     if (hashes >= 1 and hashes < text.len and text[hashes] == ' ') {
-        const inner = try highlightProse(allocator, text[hashes + 1 ..], true);
+        const inner = try highlightProseWithOptions(allocator, text[hashes + 1 ..], true, opts);
         defer allocator.free(inner);
         return std.mem.concat(allocator, u8, &.{
             palette.muted,
@@ -743,7 +761,7 @@ fn highlightHeading(allocator: std.mem.Allocator, text: []const u8) error{OutOfM
             palette.normal_weight,
         });
     }
-    const inner = try highlightProse(allocator, text, true);
+    const inner = try highlightProseWithOptions(allocator, text, true, opts);
     defer allocator.free(inner);
     return std.mem.concat(allocator, u8, &.{ palette.bold, inner, palette.normal_weight });
 }
@@ -752,23 +770,24 @@ fn highlightListRow(
     allocator: std.mem.Allocator,
     text: []const u8,
     sentence_start: bool,
+    opts: HighlightOptions,
 ) error{OutOfMemory}![]u8 {
     if (!sentence_start) {
-        return highlightIndentedRow(allocator, text, .prose, false);
+        return highlightIndentedRow(allocator, text, .prose, false, opts);
     }
 
     var indent_end: usize = 0;
     while (indent_end < text.len and text[indent_end] == ' ') : (indent_end += 1) {}
     const after_indent = text[indent_end..];
     const space_idx = std.mem.indexOfScalar(u8, after_indent, ' ') orelse {
-        return highlightProse(allocator, text, sentence_start);
+        return highlightProseWithOptions(allocator, text, sentence_start, opts);
     };
 
     const marker = after_indent[0..space_idx];
     const body = after_indent[space_idx + 1 ..];
 
     if (std.mem.startsWith(u8, body, "[ ] ")) {
-        const colored_body = try highlightProse(allocator, body[4..], true);
+        const colored_body = try highlightProseWithOptions(allocator, body[4..], true, opts);
         defer allocator.free(colored_body);
         return std.mem.concat(allocator, u8, &.{
             text[0..indent_end],
@@ -780,7 +799,7 @@ fn highlightListRow(
         });
     }
     if (std.mem.startsWith(u8, body, "[x] ") or std.mem.startsWith(u8, body, "[X] ")) {
-        const colored_body = try highlightProse(allocator, body[4..], true);
+        const colored_body = try highlightProseWithOptions(allocator, body[4..], true, opts);
         defer allocator.free(colored_body);
         return std.mem.concat(allocator, u8, &.{
             text[0..indent_end],
@@ -796,12 +815,13 @@ fn highlightListRow(
         });
     }
 
-    const colored_body = try highlightProse(allocator, body, true);
+    const colored_body = try highlightProseWithOptions(allocator, body, true, opts);
     defer allocator.free(colored_body);
 
+    const marker_color = if (opts.calm_prose) palette.muted else palette.keyword;
     return std.mem.concat(allocator, u8, &.{
         text[0..indent_end],
-        palette.keyword,
+        marker_color,
         marker,
         palette.default_fg,
         " ",
@@ -810,6 +830,15 @@ fn highlightListRow(
 }
 
 pub fn highlightProse(allocator: std.mem.Allocator, text: []const u8, starts_sentence: bool) error{OutOfMemory}![]u8 {
+    return highlightProseWithOptions(allocator, text, starts_sentence, .{});
+}
+
+pub fn highlightProseWithOptions(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    starts_sentence: bool,
+    opts: HighlightOptions,
+) error{OutOfMemory}![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
@@ -848,7 +877,7 @@ pub fn highlightProse(allocator: std.mem.Allocator, text: []const u8, starts_sen
         }
 
         if (matchEmphasisSpan(text, index)) |span| {
-            const inner = try highlightProse(allocator, text[span.inner_start..span.inner_end], first_word);
+            const inner = try highlightProseWithOptions(allocator, text[span.inner_start..span.inner_end], first_word, opts);
             defer allocator.free(inner);
             switch (span.kind) {
                 .strikethrough => {
@@ -924,18 +953,20 @@ pub fn highlightProse(allocator: std.mem.Allocator, text: []const u8, starts_sen
             continue;
         }
 
-        if (matchQuotedString(text, index)) |quote_end| {
-            try appendColored(allocator, &out, palette.string, text[index..quote_end]);
-            index = quote_end;
-            first_word = false;
-            continue;
-        }
+        if (!opts.calm_prose) {
+            if (matchQuotedString(text, index)) |quote_end| {
+                try appendColored(allocator, &out, palette.string, text[index..quote_end]);
+                index = quote_end;
+                first_word = false;
+                continue;
+            }
 
-        if (matchNumber(text, index)) |num_end| {
-            try appendColored(allocator, &out, palette.number, text[index..num_end]);
-            index = num_end;
-            first_word = false;
-            continue;
+            if (matchNumber(text, index)) |num_end| {
+                try appendColored(allocator, &out, palette.number, text[index..num_end]);
+                index = num_end;
+                first_word = false;
+                continue;
+            }
         }
 
         if (std.ascii.isAlphabetic(byte)) {
@@ -950,8 +981,12 @@ pub fn highlightProse(allocator: std.mem.Allocator, text: []const u8, starts_sen
                 }
             }
             const word = text[start..index];
-            if (wordColor(word, first_word)) |color| {
-                try appendColored(allocator, &out, color, word);
+            if (!opts.calm_prose) {
+                if (wordColor(word, first_word)) |color| {
+                    try appendColored(allocator, &out, color, word);
+                } else {
+                    try out.appendSlice(allocator, word);
+                }
             } else {
                 try out.appendSlice(allocator, word);
             }
@@ -962,7 +997,7 @@ pub fn highlightProse(allocator: std.mem.Allocator, text: []const u8, starts_sen
         const step = utf8SequenceLen(byte);
         const end = @min(index + step, text.len);
         const glyph = text[index..end];
-        if (isPunctuationGlyph(glyph)) {
+        if (!opts.calm_prose and isPunctuationGlyph(glyph)) {
             try appendColored(allocator, &out, palette.muted, glyph);
         } else {
             try out.appendSlice(allocator, glyph);

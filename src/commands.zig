@@ -124,7 +124,7 @@ pub const help_text =
     \\Slash commands:
     \\  /help, /?                                Show available commands
     \\  /clear, /new                             Clear transcript and start a fresh conversation
-    \\  /layout [mode]                           Show or switch layout (ordinary, clause_breaks, codeshape)
+    \\  /layout [mode]                           Show or switch layout (ordinary, clause_breaks, codeshape, calm)
     \\  /reasoning [on|off]                      Toggle or set model reasoning display
     \\  /tool-reasoning [mode]                   Show or switch tool reasoning (single_line, codeshape)
     \\  /effort [level]                          Show or switch reasoning effort (none, minimal, low, medium, high, xhigh)
@@ -132,7 +132,7 @@ pub const help_text =
     \\  /model [name]                            Show or switch the active model
     \\  /models                                  List available models from the active provider
     \\  /recall [query]                          Search past session events across this workspace
-    \\  /hotspots [promote <skill-name>]         Analyze recurring cross-session hotspots or curate a skill
+    \\  /hotspots [promote <skill-name>]         Analyze recurring cross-session hotspots or promote a skill
     \\  /stats [session|project|global]          Show read-only RPG-style historical stats (default: project)
     \\  /status                                  Show provider, model, layout, and session counts
     \\  /quit, /exit                             Exit simplex
@@ -360,7 +360,7 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
             return .handled;
         },
         .invalid_layout => |raw| {
-            try appendFormatted(ctx, "Unknown layout \"{s}\". Choose: ordinary, clause_breaks, codeshape", .{raw});
+            try appendFormatted(ctx, "Unknown layout \"{s}\". Choose: ordinary, clause_breaks, codeshape, calm", .{raw});
             return .handled;
         },
         .tool_reasoning => |maybe_mode| {
@@ -795,6 +795,9 @@ test "parses slash commands case-insensitively and leaves regular prompts untouc
     try std.testing.expectEqual(Command.quit, parse("/exit").?);
     try std.testing.expectEqual(Command.status, parse("/status").?);
     try std.testing.expectEqual(Command{ .layout = .ordinary }, parse("/layout ordinary").?);
+    try std.testing.expectEqual(Command{ .layout = .calm }, parse("/layout calm").?);
+    try std.testing.expectEqual(Command{ .layout = .calm }, parse("/layout codeprose").?);
+    try std.testing.expectEqual(Command{ .hotspots = null }, parse("/hotspots").?);
     try std.testing.expectEqual(Command{ .layout = null }, parse("/layout").?);
     try std.testing.expectEqual(Command{ .tool_reasoning = .codeshape }, parse("/tool-reasoning codeshape").?);
     try std.testing.expectEqual(Command{ .tool_reasoning = .single_line }, parse("/tool_reasoning single_line").?);

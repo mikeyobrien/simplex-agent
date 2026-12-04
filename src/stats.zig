@@ -41,6 +41,27 @@ pub const WindowCounts = struct {
     exec_failed: u64 = 0,
     recall_queries: u64 = 0,
     recall_hits: u64 = 0,
+    tokens_in: u64 = 0,
+    tokens_out: u64 = 0,
+    decode_tokens_total: u64 = 0,
+    decode_ms_total: u64 = 0,
+    tps_samples: u64 = 0,
+    tps_min: ?f64 = null,
+    tps_peak: ?f64 = null,
+    ttft_samples: u64 = 0,
+    ttft_sum_ms: u64 = 0,
+    ttft_min_ms: ?u64 = null,
+    ttft_peak_ms: ?u64 = null,
+
+    pub fn avgDecodeTps(self: WindowCounts) ?f64 {
+        if (self.tps_samples == 0 or self.decode_ms_total == 0) return null;
+        return @as(f64, @floatFromInt(self.decode_tokens_total)) * 1000.0 / @as(f64, @floatFromInt(self.decode_ms_total));
+    }
+
+    pub fn avgTtftMs(self: WindowCounts) ?u64 {
+        if (self.ttft_samples == 0) return null;
+        return self.ttft_sum_ms / self.ttft_samples;
+    }
 
     pub fn add(self: *WindowCounts, other: WindowCounts) void {
         self.sessions += other.sessions;
@@ -52,6 +73,25 @@ pub const WindowCounts = struct {
         self.exec_failed += other.exec_failed;
         self.recall_queries += other.recall_queries;
         self.recall_hits += other.recall_hits;
+        self.tokens_in += other.tokens_in;
+        self.tokens_out += other.tokens_out;
+        self.decode_tokens_total += other.decode_tokens_total;
+        self.decode_ms_total += other.decode_ms_total;
+        self.tps_samples += other.tps_samples;
+        if (other.tps_min) |v| {
+            self.tps_min = if (self.tps_min) |cur| @min(cur, v) else v;
+        }
+        if (other.tps_peak) |v| {
+            self.tps_peak = if (self.tps_peak) |cur| @max(cur, v) else v;
+        }
+        self.ttft_samples += other.ttft_samples;
+        self.ttft_sum_ms += other.ttft_sum_ms;
+        if (other.ttft_min_ms) |v| {
+            self.ttft_min_ms = if (self.ttft_min_ms) |cur| @min(cur, v) else v;
+        }
+        if (other.ttft_peak_ms) |v| {
+            self.ttft_peak_ms = if (self.ttft_peak_ms) |cur| @max(cur, v) else v;
+        }
     }
 };
 
@@ -319,6 +359,37 @@ fn accumulateSession(
         var delta: WindowCounts = .{};
         switch (entry.kind) {
             .user_request => delta.turns = 1,
+            .model_reply => {
+                const rec = log.read(allocator, entry.offset) catch continue;
+                defer rec.deinit();
+                const mr = rec.value.event.model_reply;
+                if (mr.ttft_ms) |ttft| {
+                    delta.ttft_samples = 1;
+                    delta.ttft_sum_ms = ttft;
+                    delta.ttft_min_ms = ttft;
+                    delta.ttft_peak_ms = ttft;
+                }
+                if (mr.usage) |u| {
+                    const in_tok = u.prompt_tokens orelse 0;
+                    const out_tok = u.completion_tokens orelse 0;
+                    delta.tokens_in = in_tok;
+                    delta.tokens_out = out_tok;
+                    if (out_tok > 0) {
+                        const decode_ms: u64 = if (mr.ttft_ms) |ttft|
+                            (if (mr.elapsed_ms > ttft) mr.elapsed_ms - ttft else mr.elapsed_ms)
+                        else
+                            mr.elapsed_ms;
+                        if (decode_ms > 0) {
+                            const tps = @as(f64, @floatFromInt(out_tok)) * 1000.0 / @as(f64, @floatFromInt(decode_ms));
+                            delta.decode_tokens_total = out_tok;
+                            delta.decode_ms_total = decode_ms;
+                            delta.tps_samples = 1;
+                            delta.tps_min = tps;
+                            delta.tps_peak = tps;
+                        }
+                    }
+                }
+            },
             .bash_call => {
                 if (entry.result == null) delta.bash_unknown = 1;
             },
@@ -365,7 +436,7 @@ pub fn formatCharacterSheet(allocator: Allocator, report: Report) error{OutOfMem
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
-    try out.print(allocator, "── Character Sheet · {s} ──────────────────────────\n", .{report.scope.title()});
+    try out.print(allocator, "── Character Sheet · {s} ─────────────────\n", .{report.scope.title()});
 
     var cov_buf: [64]u8 = undefined;
     const coverage = formatCoverage(&cov_buf, report.earliest_timestamp_ms, report.latest_timestamp_ms);
@@ -373,19 +444,19 @@ pub fn formatCharacterSheet(allocator: Allocator, report: Report) error{OutOfMem
     const size_str = formatBytes(&size_buf, report.journal_bytes);
     const ws_noun = if (report.workspaces_counted == 1) "workspace" else "workspaces";
 
-    try out.print(allocator, "Chronicle   {s}\n", .{coverage});
-    try out.print(allocator, "Journal     {s} across {d} {s}\n\n", .{ size_str, report.workspaces_counted, ws_noun });
+    try out.print(allocator, "Chronicle  {s}\n", .{coverage});
+    try out.print(allocator, "Journal    {s} · {d} {s}\n\n", .{ size_str, report.workspaces_counted, ws_noun });
 
-    try out.appendSlice(allocator, "Attribute         Lifetime       30d         7d\n");
-    try out.appendSlice(allocator, "───────────────────────────────────────────────────\n");
+    try out.appendSlice(allocator, "Attribute       Lifetime   30d        7d\n");
+    try out.appendSlice(allocator, "──────────────────────────────────────────────\n");
     try out.print(
         allocator,
-        "Sessions          {d:<14} {d:<11} {d}\n",
+        "Sessions        {d:<10} {d:<10} {d}\n",
         .{ report.lifetime.sessions, report.last_30d.sessions, report.last_7d.sessions },
     );
     try out.print(
         allocator,
-        "Turns             {d:<14} {d:<11} {d}\n",
+        "Turns           {d:<10} {d:<10} {d}\n",
         .{ report.lifetime.turns, report.last_30d.turns, report.last_7d.turns },
     );
 
@@ -394,7 +465,7 @@ pub fn formatCharacterSheet(allocator: Allocator, report: Report) error{OutOfMem
     var b_7: [32]u8 = undefined;
     try out.print(
         allocator,
-        "Bash Outcomes     {s:<14} {s:<11} {s}\n",
+        "Bash Outcomes   {s:<10} {s:<10} {s}\n",
         .{
             formatBashOutcomes(&b_life, report.lifetime),
             formatBashOutcomes(&b_30, report.last_30d),
@@ -407,7 +478,7 @@ pub fn formatCharacterSheet(allocator: Allocator, report: Report) error{OutOfMem
     var e_7: [32]u8 = undefined;
     try out.print(
         allocator,
-        "Codemode Runs     {s:<14} {s:<11} {s}\n",
+        "Codemode Runs   {s:<10} {s:<10} {s}\n",
         .{
             formatExecOutcomes(&e_life, report.lifetime),
             formatExecOutcomes(&e_30, report.last_30d),
@@ -420,7 +491,7 @@ pub fn formatCharacterSheet(allocator: Allocator, report: Report) error{OutOfMem
     var r_7: [32]u8 = undefined;
     try out.print(
         allocator,
-        "Recall Hit Rate   {s:<14} {s:<11} {s}",
+        "Recall Hits     {s:<10} {s:<10} {s}\n",
         .{
             formatRecallRate(&r_life, report.lifetime),
             formatRecallRate(&r_30, report.last_30d),
@@ -428,7 +499,87 @@ pub fn formatCharacterSheet(allocator: Allocator, report: Report) error{OutOfMem
         },
     );
 
+    var ti_life: [24]u8 = undefined;
+    var ti_30: [24]u8 = undefined;
+    var ti_7: [24]u8 = undefined;
+    try out.print(
+        allocator,
+        "Tokens In       {s:<10} {s:<10} {s}\n",
+        .{
+            formatTokenCount(&ti_life, report.lifetime.tokens_in),
+            formatTokenCount(&ti_30, report.last_30d.tokens_in),
+            formatTokenCount(&ti_7, report.last_7d.tokens_in),
+        },
+    );
+
+    var to_life: [24]u8 = undefined;
+    var to_30: [24]u8 = undefined;
+    var to_7: [24]u8 = undefined;
+    try out.print(
+        allocator,
+        "Tokens Out      {s:<10} {s:<10} {s}\n\n",
+        .{
+            formatTokenCount(&to_life, report.lifetime.tokens_out),
+            formatTokenCount(&to_30, report.last_30d.tokens_out),
+            formatTokenCount(&to_7, report.last_7d.tokens_out),
+        },
+    );
+
+    try out.appendSlice(allocator, "Throughput (min / avg / peak)\n");
+    try out.appendSlice(allocator, "──────────────────────────────────────────────\n");
+
+    var tps_life: [48]u8 = undefined;
+    var tps_30: [48]u8 = undefined;
+    var tps_7: [48]u8 = undefined;
+    try out.print(allocator, "Decode TPS  Life  {s}\n", .{formatTpsTriplet(&tps_life, report.lifetime)});
+    try out.print(allocator, "            30d   {s}\n", .{formatTpsTriplet(&tps_30, report.last_30d)});
+    try out.print(allocator, "            7d    {s}\n", .{formatTpsTriplet(&tps_7, report.last_7d)});
+
+    var ttft_life: [48]u8 = undefined;
+    var ttft_30: [48]u8 = undefined;
+    var ttft_7: [48]u8 = undefined;
+    try out.print(allocator, "TTFT        Life  {s}\n", .{formatTtftTriplet(&ttft_life, report.lifetime)});
+    try out.print(allocator, "            30d   {s}\n", .{formatTtftTriplet(&ttft_30, report.last_30d)});
+    try out.print(allocator, "            7d    {s}", .{formatTtftTriplet(&ttft_7, report.last_7d)});
+
     return out.toOwnedSlice(allocator);
+}
+
+fn formatTokenCount(buf: []u8, count: u64) []const u8 {
+    if (count < 1000) return std.fmt.bufPrint(buf, "{d}", .{count}) catch "0";
+    if (count < 1_000_000) {
+        const k = @as(f64, @floatFromInt(count)) / 1000.0;
+        return std.fmt.bufPrint(buf, "{d:.1}k", .{k}) catch "0";
+    }
+    const m = @as(f64, @floatFromInt(count)) / 1_000_000.0;
+    return std.fmt.bufPrint(buf, "{d:.2}M", .{m}) catch "0";
+}
+
+fn formatDurationMs(buf: []u8, ms: u64) []const u8 {
+    if (ms < 1000) return std.fmt.bufPrint(buf, "{d}ms", .{ms}) catch "-";
+    const secs = @as(f64, @floatFromInt(ms)) / 1000.0;
+    return std.fmt.bufPrint(buf, "{d:.2}s", .{secs}) catch "-";
+}
+
+fn formatTpsTriplet(buf: []u8, w: WindowCounts) []const u8 {
+    const min_v = w.tps_min orelse return "-";
+    const avg_v = w.avgDecodeTps() orelse return "-";
+    const peak_v = w.tps_peak orelse return "-";
+    return std.fmt.bufPrint(buf, "{d:.1} / {d:.1} / {d:.1} tok/s", .{ min_v, avg_v, peak_v }) catch "-";
+}
+
+fn formatTtftTriplet(buf: []u8, w: WindowCounts) []const u8 {
+    const min_v = w.ttft_min_ms orelse return "-";
+    const avg_v = w.avgTtftMs() orelse return "-";
+    const peak_v = w.ttft_peak_ms orelse return "-";
+    var b1: [16]u8 = undefined;
+    var b2: [16]u8 = undefined;
+    var b3: [16]u8 = undefined;
+    return std.fmt.bufPrint(buf, "{s} / {s} / {s}", .{
+        formatDurationMs(&b1, min_v),
+        formatDurationMs(&b2, avg_v),
+        formatDurationMs(&b3, peak_v),
+    }) catch "-";
 }
 
 fn formatBashOutcomes(buf: []u8, w: WindowCounts) []const u8 {
@@ -495,6 +646,10 @@ fn seedTimedSession(
     bash_ok: bool,
     leave_unknown_bash: bool,
     recall_hit: bool,
+    tokens_in: u64,
+    tokens_out: u64,
+    elapsed_ms: u64,
+    ttft_ms: u64,
 ) !void {
     var log = try event_log.Log.openSession(allocator, io, workspace, sid);
     defer log.close();
@@ -513,7 +668,15 @@ fn seedTimedSession(
     const rep_off = try log.append(.{
         .session = sess_off,
         .timestamp_ms = ts_ms,
-        .event = .{ .model_reply = .{ .model = "m", .kind = .codemode, .text = "", .request = req_off } },
+        .event = .{ .model_reply = .{
+            .model = "m",
+            .kind = .codemode,
+            .text = "",
+            .request = req_off,
+            .usage = .{ .prompt_tokens = tokens_in, .completion_tokens = tokens_out },
+            .elapsed_ms = elapsed_ms,
+            .ttft_ms = ttft_ms,
+        } },
     });
     const exec_off = try log.append(.{
         .session = sess_off,
@@ -586,14 +749,14 @@ test "stats isolates session, project, and global scopes without double-counting
 
     const now_ms: i64 = 1_764_800_000_000;
 
-    try seedTimedSession(allocator, io, ws_a.dir, "a-old", now_ms - 45 * ms_per_day, true, false, true);
-    try seedTimedSession(allocator, io, ws_a.dir, "a-mid", now_ms - window_7d_ms - 1, false, true, false);
-    try seedTimedSession(allocator, io, ws_a.dir, "a-now", now_ms - window_7d_ms, true, false, true);
+    try seedTimedSession(allocator, io, ws_a.dir, "a-old", now_ms - 45 * ms_per_day, true, false, true, 1000, 100, 3000, 1000);
+    try seedTimedSession(allocator, io, ws_a.dir, "a-mid", now_ms - window_7d_ms - 1, false, true, false, 2000, 200, 2500, 500);
+    try seedTimedSession(allocator, io, ws_a.dir, "a-now", now_ms - window_7d_ms, true, false, true, 500, 40, 1200, 200);
 
-    try seedTimedSession(allocator, io, ws_b.dir, "b-30d", now_ms - window_30d_ms, true, false, false);
-    try seedTimedSession(allocator, io, ws_b.dir, "b-recent", now_ms - ms_per_day, false, false, true);
+    try seedTimedSession(allocator, io, ws_b.dir, "b-30d", now_ms - window_30d_ms, true, false, false, 300, 50, 1500, 500);
+    try seedTimedSession(allocator, io, ws_b.dir, "b-recent", now_ms - ms_per_day, false, false, true, 700, 120, 1300, 300);
 
-    try seedTimedSession(allocator, io, ws_unreg.dir, "u-secret", now_ms - ms_per_day, true, false, true);
+    try seedTimedSession(allocator, io, ws_unreg.dir, "u-secret", now_ms - ms_per_day, true, false, true, 99999, 99999, 1000, 10);
 
     try registerWorkspace(allocator, io, reg_path, path_a);
     try registerWorkspace(allocator, io, reg_path, path_a);
@@ -645,6 +808,19 @@ test "stats isolates session, project, and global scopes without double-counting
     try std.testing.expectEqual(@as(u64, 1), glob_rep.lifetime.bash_unknown);
     try std.testing.expectEqual(@as(u64, 5), glob_rep.lifetime.recall_queries);
     try std.testing.expectEqual(@as(u64, 3), glob_rep.lifetime.recall_hits);
+    try std.testing.expectEqual(@as(u64, 4500), glob_rep.lifetime.tokens_in);
+    try std.testing.expectEqual(@as(u64, 510), glob_rep.lifetime.tokens_out);
+    try std.testing.expectEqual(@as(?u64, 200), glob_rep.lifetime.ttft_min_ms);
+    try std.testing.expectEqual(@as(?u64, 500), glob_rep.lifetime.avgTtftMs());
+    try std.testing.expectEqual(@as(?u64, 1000), glob_rep.lifetime.ttft_peak_ms);
+    try std.testing.expectApproxEqAbs(@as(f64, 40.0), glob_rep.lifetime.tps_min.?, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 72.857), glob_rep.lifetime.avgDecodeTps().?, 0.05);
+    try std.testing.expectApproxEqAbs(@as(f64, 120.0), glob_rep.lifetime.tps_peak.?, 0.01);
+    try std.testing.expectEqual(@as(u64, 1200), glob_rep.last_7d.tokens_in);
+    try std.testing.expectEqual(@as(u64, 160), glob_rep.last_7d.tokens_out);
+    try std.testing.expectEqual(@as(?u64, 200), glob_rep.last_7d.ttft_min_ms);
+    try std.testing.expectEqual(@as(?u64, 250), glob_rep.last_7d.avgTtftMs());
+    try std.testing.expectEqual(@as(?u64, 300), glob_rep.last_7d.ttft_peak_ms);
 
     const glob_rep_reopened = try collect(allocator, io, ws_b.dir, .{
         .scope = .global,
@@ -673,6 +849,12 @@ test "stats isolates session, project, and global scopes without double-counting
     defer allocator.free(sheet);
     try std.testing.expect(std.mem.indexOf(u8, sheet, "Character Sheet · Global") != null);
     try std.testing.expect(std.mem.indexOf(u8, sheet, "60% (3/5)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sheet, "Tokens In") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sheet, "4.5k") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sheet, "Tokens Out") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sheet, "Decode TPS") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sheet, "40.0 / 72.9 / 120.0 tok/s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sheet, "200ms / 500ms / 1.00s") != null);
     try std.testing.expect(std.mem.indexOf(u8, sheet, "XP") == null);
     try std.testing.expect(std.mem.indexOf(u8, sheet, "Level") == null);
     try std.testing.expect(std.mem.indexOf(u8, sheet, "SECRET_PROMPT_ALPHA") == null);

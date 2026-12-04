@@ -655,6 +655,8 @@ const ActiveTurn = struct {
     reasoning_stream: BlockStreamBuffer = .{},
     notified_thinking: bool = false,
     text_stream: BlockStreamBuffer = .{},
+    call_started_ts: ?std.Io.Timestamp = null,
+    first_token_ms: ?u64 = null,
     ui_updates: std.ArrayList(UiUpdate) = .empty,
     result: ?(TurnError!ChatResponse) = null,
     thread: std.Thread = undefined,
@@ -672,6 +674,13 @@ const ActiveTurn = struct {
         return true;
     }
 
+    fn noteFirstTokenLocked(self: *ActiveTurn, chunk_len: usize) void {
+        if (chunk_len == 0 or self.first_token_ms != null) return;
+        const started = self.call_started_ts orelse return;
+        const signed = started.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds();
+        self.first_token_ms = if (signed > 0) @intCast(signed) else 0;
+    }
+
     fn onReasoningDelta(ctx: *anyopaque, chunk: []const u8) bool {
         const self: *ActiveTurn = @ptrCast(@alignCast(ctx));
         if (self.cancelled.load(.acquire)) return false;
@@ -680,6 +689,7 @@ const ActiveTurn = struct {
         self.mutex.lockUncancelable(self.io);
         {
             defer self.mutex.unlock(self.io);
+            self.noteFirstTokenLocked(chunk.len);
             if (!self.notified_thinking) {
                 self.ui_updates.append(self.allocator, .thinking_started) catch return false;
                 self.notified_thinking = true;
@@ -710,6 +720,7 @@ const ActiveTurn = struct {
         self.mutex.lockUncancelable(self.io);
         {
             defer self.mutex.unlock(self.io);
+            self.noteFirstTokenLocked(chunk.len);
             if (self.notified_thinking or self.reasoning_stream.bytes.items.len > 0) {
                 const reasoning_copy = self.allocator.dupe(u8, self.reasoning_stream.bytes.items) catch return false;
                 self.ui_updates.append(self.allocator, .{ .finish_reasoning = reasoning_copy }) catch {
@@ -876,7 +887,7 @@ const ActiveTurn = struct {
         }
     }
 
-    fn recordReply(self: *ActiveTurn, response: ChatResponse, elapsed_ms: u64, is_final: bool) TurnError!?event_log.Offset {
+    fn recordReply(self: *ActiveTurn, response: ChatResponse, elapsed_ms: u64, ttft_ms: ?u64, is_final: bool) TurnError!?event_log.Offset {
         const journal = self.journal orelse return null;
         const calls = try self.allocator.alloc(event_log.ToolCall, response.tool_calls.len);
         defer self.allocator.free(calls);
@@ -908,6 +919,7 @@ const ActiveTurn = struct {
             .reasoning_effort = if (self.reasoning_effort) |e| e.wireName() else null,
             .usage = maybe_usage,
             .elapsed_ms = elapsed_ms,
+            .ttft_ms = ttft_ms,
             .final = is_final,
         } });
     }
@@ -940,6 +952,10 @@ const ActiveTurn = struct {
             defer self.allocator.free(wire);
 
             const call_started = std.Io.Clock.awake.now(self.io);
+            self.mutex.lockUncancelable(self.io);
+            self.call_started_ts = call_started;
+            self.first_token_ms = null;
+            self.mutex.unlock(self.io);
             const response = try self.provider.complete(self.allocator, self.io, .{
                 .messages = wire,
                 .tools = self.tools,
@@ -956,6 +972,9 @@ const ActiveTurn = struct {
             });
             const signed_ms = call_started.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds();
             const reply_elapsed_ms: u64 = if (signed_ms > 0) @intCast(signed_ms) else 0;
+            self.mutex.lockUncancelable(self.io);
+            const reply_ttft_ms = self.first_token_ms;
+            self.mutex.unlock(self.io);
 
             var keep_response = false;
             defer if (!keep_response) response.deinit(self.allocator);
@@ -966,7 +985,7 @@ const ActiveTurn = struct {
             const lot_non_empty = parking_lot.count() > 0;
             const inbox_waiting = self.hasPendingInbox();
             const is_final = response.tool_calls.len == 0 and !inbox_waiting and !lot_non_empty;
-            const reply = try self.recordReply(response, reply_elapsed_ms, is_final);
+            const reply = try self.recordReply(response, reply_elapsed_ms, reply_ttft_ms, is_final);
 
             if (response.tool_calls.len == 0) {
                 if (is_final) {

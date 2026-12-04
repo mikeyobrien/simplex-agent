@@ -71,6 +71,7 @@ pub const Event = union(enum) {
         reasoning_effort: ?[]const u8 = null,
         usage: ?Usage = null,
         elapsed_ms: u64 = 0,
+        ttft_ms: ?u64 = null,
         final: bool = false,
     },
     execution: struct { reply: Offset },
