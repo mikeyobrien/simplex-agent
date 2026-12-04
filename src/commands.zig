@@ -2,6 +2,7 @@ const std = @import("std");
 const app_mod = @import("app.zig");
 const chat_mod = @import("chat.zig");
 const config_mod = @import("config.zig");
+const recall_mod = @import("recall.zig");
 const tools_mod = @import("tools.zig");
 
 const App = app_mod.App;
@@ -52,6 +53,7 @@ pub const Command = union(enum) {
     invalid_effort: []const u8,
     config: ConfigAction,
     model: ?[]const u8,
+    recall: []const u8,
     unknown: []const u8,
 };
 
@@ -120,10 +122,11 @@ pub const help_text =
     \\  /layout [mode]                           Show or switch layout (ordinary, clause_breaks, codeshape)
     \\  /reasoning [on|off]                      Toggle or set model reasoning display
     \\  /tool-reasoning [mode]                   Show or switch tool reasoning (single_line, codeshape)
-    \\  /effort [level]                          Show or switch reasoning effort (default, none, minimal, low, medium, high, xhigh)
+    \\  /effort [level]                          Show or switch reasoning effort (none, minimal, low, medium, high, xhigh)
     \\  /config [set|unset] [--local] <k> [v]    Show or edit .simplex/config.json
     \\  /model [name]                            Show or switch the active model
     \\  /models                                  List available models from the active provider
+    \\  /recall [query]                          Search past session events across this workspace
     \\  /status                                  Show provider, model, layout, and session counts
     \\  /quit, /exit                             Exit simplex
 ;
@@ -180,6 +183,10 @@ pub fn parse(input: []const u8) ?Command {
 
     if (std.ascii.eqlIgnoreCase(name, "model")) {
         return .{ .model = if (arg.len > 0) arg else null };
+    }
+
+    if (std.ascii.eqlIgnoreCase(name, "recall")) {
+        return .{ .recall = arg };
     }
 
     return .{ .unknown = name };
@@ -251,6 +258,13 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
         .clear => {
             ctx.session.clearHistory();
             ctx.app.clearTranscript();
+            if (ctx.session.journal) |journal| {
+                _ = journal.startNewSession(.{
+                    .provider = ctx.provider_name,
+                    .model = ctx.model_name,
+                    .effort = (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName(),
+                }) catch {};
+            }
             return .handled;
         },
         .quit => return .quit,
@@ -264,7 +278,7 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
                 .{
                     ctx.provider_name,
                     ctx.model_name,
-                    if (ctx.session.reasoning_effort) |e| e.wireName() else "default",
+                    (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName(),
                     if (ctx.app.show_reasoning) "on" else "off",
                     @tagName(ctx.app.layout_mode),
                     ctx.app.tool_reasoning_mode.name(),
@@ -274,6 +288,16 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
             );
             defer ctx.allocator.free(summary);
             try out.appendSlice(ctx.allocator, summary);
+
+            if (ctx.session.journal) |journal| {
+                const sid = journal.currentSessionId();
+                if (sid.len > 0) {
+                    const short_sid = sid[0..@min(sid.len, 8)];
+                    const sess_part = try std.fmt.allocPrint(ctx.allocator, " · Session: {s}", .{short_sid});
+                    defer ctx.allocator.free(sess_part);
+                    try out.appendSlice(ctx.allocator, sess_part);
+                }
+            }
 
             if (ctx.instruction_paths.len > 0) {
                 const header = try std.fmt.allocPrint(ctx.allocator, "\nInstructions ({d}):", .{ctx.instruction_paths.len});
@@ -351,16 +375,16 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
         .effort => |arg| {
             switch (arg) {
                 .show => {},
-                .default => ctx.session.reasoning_effort = null,
+                .default => ctx.session.reasoning_effort = config_mod.default_effort,
                 .level => |effort| ctx.session.reasoning_effort = effort,
             }
-            const label = if (ctx.session.reasoning_effort) |e| e.wireName() else "default";
+            const label = (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName();
             ctx.app.setEffortLabel(label);
             try appendFormatted(ctx, "Effort: {s}", .{label});
             return .handled;
         },
         .invalid_effort => |raw| {
-            try appendFormatted(ctx, "Unknown effort \"{s}\". Choose: default, none, minimal, low, medium, high, xhigh", .{raw});
+            try appendFormatted(ctx, "Unknown effort \"{s}\". Choose: none, minimal, low, medium, high, xhigh", .{raw});
             return .handled;
         },
         .config => |action| {
@@ -379,6 +403,102 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
             } else {
                 try appendFormatted(ctx, "Provider: {s} · Model: {s}", .{ ctx.provider_name, ctx.model_name });
             }
+            return .handled;
+        },
+        .recall => |query| {
+            const journal = ctx.session.journal orelse {
+                try ctx.app.appendEntry(.literal, "Event log is unavailable.");
+                return .handled;
+            };
+            const started = std.Io.Clock.awake.now(journal.log.io);
+            const hits = recall_mod.search(ctx.allocator, journal.log.io, journal.workspace, .{
+                .query = query,
+                .limit = 5,
+            }) catch |err| {
+                const elapsed_signed = started.durationTo(std.Io.Clock.awake.now(journal.log.io)).toMilliseconds();
+                const elapsed_ms: u64 = if (elapsed_signed > 0) @intCast(elapsed_signed) else 0;
+                const tool_name = try ctx.allocator.dupe(u8, "recall");
+                errdefer ctx.allocator.free(tool_name);
+                const reasoning = if (query.len == 0)
+                    try ctx.allocator.dupe(u8, "recall recent")
+                else
+                    try std.fmt.allocPrint(ctx.allocator, "recall \"{s}\"", .{query});
+                errdefer ctx.allocator.free(reasoning);
+                const command_text = try ctx.allocator.dupe(u8, if (query.len == 0) "recent" else query);
+                errdefer ctx.allocator.free(command_text);
+                const output_text = try std.fmt.allocPrint(ctx.allocator, "Recall failed: {s}", .{@errorName(err)});
+                const card: app_mod.ToolCard = .{
+                    .tool_name = tool_name,
+                    .reasoning = reasoning,
+                    .command = command_text,
+                    .output = output_text,
+                    .state = .failed,
+                    .elapsed_ms = elapsed_ms,
+                };
+                _ = try ctx.app.upsertToolCard(null, card);
+                return .handled;
+            };
+            defer {
+                for (hits) |h| h.deinit(ctx.allocator);
+                ctx.allocator.free(hits);
+            }
+            const elapsed_signed = started.durationTo(std.Io.Clock.awake.now(journal.log.io)).toMilliseconds();
+            const elapsed_ms: u64 = if (elapsed_signed > 0) @intCast(elapsed_signed) else 0;
+
+            const reasoning = if (query.len == 0) blk: {
+                const noun = if (hits.len == 1) "event" else "events";
+                break :blk try std.fmt.allocPrint(ctx.allocator, "recall recent ({d} {s})", .{ hits.len, noun });
+            } else blk: {
+                const noun = if (hits.len == 1) "match" else "matches";
+                break :blk try std.fmt.allocPrint(ctx.allocator, "recall \"{s}\" ({d} {s})", .{ query, hits.len, noun });
+            };
+            defer ctx.allocator.free(reasoning);
+
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(ctx.allocator);
+            if (hits.len == 0) {
+                const empty_msg = if (query.len == 0)
+                    try ctx.allocator.dupe(u8, "No recorded events yet.")
+                else
+                    try std.fmt.allocPrint(ctx.allocator, "No recall matches for \"{s}\".", .{query});
+                defer ctx.allocator.free(empty_msg);
+                try out.appendSlice(ctx.allocator, empty_msg);
+            } else {
+                for (hits, 0..) |h, idx| {
+                    if (idx > 0) try out.appendSlice(ctx.allocator, "\n\n");
+                    const clean = try singleLineSnippet(ctx.allocator, h.snippet, 120);
+                    defer ctx.allocator.free(clean);
+                    const item = try std.fmt.allocPrint(
+                        ctx.allocator,
+                        "{d}. {s}\n   {s}",
+                        .{ idx + 1, recallKindLabel(h.kind), clean },
+                    );
+                    defer ctx.allocator.free(item);
+                    try out.appendSlice(ctx.allocator, item);
+                    if (h.stdout_blob) |blob| {
+                        const blob_line = try std.fmt.allocPrint(ctx.allocator, "\n   blob: {s}", .{blob});
+                        defer ctx.allocator.free(blob_line);
+                        try out.appendSlice(ctx.allocator, blob_line);
+                    }
+                }
+            }
+
+            const tool_name = try ctx.allocator.dupe(u8, "recall");
+            errdefer ctx.allocator.free(tool_name);
+            const reasoning_copy = try ctx.allocator.dupe(u8, reasoning);
+            errdefer ctx.allocator.free(reasoning_copy);
+            const command_text = try ctx.allocator.dupe(u8, "");
+            errdefer ctx.allocator.free(command_text);
+            const output_text = try out.toOwnedSlice(ctx.allocator);
+            const card: app_mod.ToolCard = .{
+                .tool_name = tool_name,
+                .reasoning = reasoning_copy,
+                .command = command_text,
+                .output = output_text,
+                .state = .success,
+                .elapsed_ms = elapsed_ms,
+            };
+            _ = try ctx.app.upsertToolCard(null, card);
             return .handled;
         },
         .unknown => |name| {
@@ -405,7 +525,7 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
                 std.fmt.bufPrint(&lines_buf, "{d}", .{limit}) catch "unlimited"
             else
                 "unlimited";
-            const effort_label = if (ctx.session.reasoning_effort) |e| e.wireName() else "default";
+            const effort_label = (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName();
 
             const body = try std.fmt.allocPrint(
                 ctx.allocator,
@@ -474,6 +594,52 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
     }
 }
 
+fn recallKindLabel(kind: @TypeOf(@as(@import("event_log.zig").Entry, undefined).kind)) []const u8 {
+    return switch (kind) {
+        .user_request => "prompt",
+        .model_reply => "reply",
+        .bash_call => "bash",
+        .bash_result => "bash result",
+        .execution_result => "result",
+        .park_event => "parked",
+        .session_start => "session",
+        .execution => "exec",
+        .recall_call => "recall",
+        .recall_result => "recall result",
+    };
+}
+
+fn singleLineSnippet(allocator: std.mem.Allocator, raw: []const u8, max_bytes: usize) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var last_space = false;
+    var truncated = false;
+    for (std.mem.trim(u8, raw, " \t\r\n")) |ch| {
+        const mapped: u8 = if (ch == '\n' or ch == '\r' or ch == '\t') ' ' else ch;
+        if (mapped == ' ') {
+            if (last_space) continue;
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        if (out.items.len >= max_bytes) {
+            truncated = true;
+            break;
+        }
+        try out.append(allocator, mapped);
+    }
+    if (truncated) {
+        if (std.mem.lastIndexOfScalar(u8, out.items, ' ')) |sp| {
+            if (sp > max_bytes / 2) out.shrinkRetainingCapacity(sp);
+        }
+        while (out.items.len > 0 and (out.items[out.items.len - 1] & 0xC0) == 0x80) {
+            out.shrinkRetainingCapacity(out.items.len - 1);
+        }
+        try out.appendSlice(allocator, "…");
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) error{OutOfMemory}!void {
     const parsed = config_mod.Key.parse(key) orelse return;
     switch (parsed) {
@@ -495,9 +661,9 @@ fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) e
         .effort => {
             ctx.session.reasoning_effort = if (maybe_value) |val| switch (config_mod.parseEffortSetting(val)) {
                 .level => |effort| effort,
-                .default, .invalid => null,
-            } else null;
-            ctx.app.setEffortLabel(if (ctx.session.reasoning_effort) |e| e.wireName() else "default");
+                .default, .invalid => config_mod.default_effort,
+            } else config_mod.default_effort;
+            ctx.app.setEffortLabel((ctx.session.reasoning_effort orelse config_mod.default_effort).wireName());
         },
         .model => {
             if (maybe_value) |val| {
@@ -626,8 +792,8 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Instructions (1):\n  /repo/AGENTS.md") != null);
 
     try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/effort default"));
-    try std.testing.expect(session.reasoning_effort == null);
-    try std.testing.expectEqualStrings("Effort: default", app.copyLatest().?);
+    try std.testing.expectEqual(config_mod.default_effort, session.reasoning_effort.?);
+    try std.testing.expectEqualStrings("Effort: medium", app.copyLatest().?);
 
     try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/nope"));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Unknown command: /nope") != null);
@@ -637,4 +803,54 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
     try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
 
     try std.testing.expectEqual(Result.quit, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/quit"));
+}
+
+test "recall slash command searches across workspace sessions and reports hits and misses" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const event_log_mod = @import("event_log.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var journal = try event_log_mod.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "stub" });
+    defer journal.close();
+    _ = try journal.append(.{ .user_request = .{ .text = "investigate lossless blob spill" } });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+
+    const ctx: Context = .{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "chatgpt",
+        .model_name = "stub",
+    };
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/recall blob spill"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "? recall \"blob spill\" (1 match)") != null);
+    try app.prepareLayout(80);
+    var saw_collapsed_match_body = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.indexOf(u8, row.plain, "investigate lossless blob spill") != null) {
+            saw_collapsed_match_body = true;
+        }
+    }
+    try std.testing.expect(!saw_collapsed_match_body);
+
+    _ = app.toggleToolsExpanded();
+    try app.prepareLayout(80);
+    var saw_expanded_match_body = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.indexOf(u8, row.plain, "investigate lossless blob spill") != null) {
+            saw_expanded_match_body = true;
+        }
+    }
+    try std.testing.expect(saw_expanded_match_body);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/recall nonexistent_token_xyz"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "? recall \"nonexistent_token_xyz\" (0 matches)") != null);
 }

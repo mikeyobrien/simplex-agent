@@ -11,7 +11,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const executable = b.addExecutable(.{
-        .name = "simplex",
+        .name = "simplex-agent",
         .root_module = root_module,
     });
     b.installArtifact(executable);
@@ -30,7 +30,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const app_tests = b.addTest(.{
-        .name = "simplex-tests",
+        .name = "simplex-agent-tests",
         .root_module = root_module,
     });
     const lint_tests = b.addTest(.{

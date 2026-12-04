@@ -29,6 +29,7 @@ pub const Key = enum {
 };
 
 pub const max_tool_reasoning_lines: usize = 64;
+pub const default_effort: ReasoningEffort = .medium;
 
 pub const RawConfig = struct {
     layout: ?[]const u8 = null,

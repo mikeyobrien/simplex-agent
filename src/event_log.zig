@@ -1,0 +1,1428 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Dir = Io.Dir;
+const File = Io.File;
+const Crc32 = std.hash.Crc32;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+pub const Offset = u64;
+pub const WriteError = error{EventLogWriteFailed};
+
+pub const schema_version: u16 = 3;
+pub const simplex_dir_name = ".simplex";
+pub const sessions_dir_name = "sessions";
+pub const blobs_dir_name = "blobs";
+pub const blob_path_prefix = ".simplex/blobs/";
+pub const session_file_ext = ".jsonl";
+
+pub const ToolCall = struct { id: []const u8, name: []const u8, arguments: []const u8 };
+
+pub const Usage = struct {
+    prompt_tokens: ?u64 = null,
+    completion_tokens: ?u64 = null,
+    reasoning_tokens: ?u64 = null,
+};
+
+pub const SessionStart = struct {
+    session_id: []const u8 = "",
+    cwd: []const u8 = "",
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    effort: ?[]const u8 = null,
+    git_branch: ?[]const u8 = null,
+    git_head: ?[]const u8 = null,
+};
+
+pub const UserRequestSource = enum {
+    prompt,
+    review,
+    mid_turn,
+};
+
+pub const UserRequest = struct {
+    text: []const u8,
+    source: UserRequestSource = .prompt,
+};
+
+pub const RecallMode = enum {
+    hybrid,
+    lexical,
+    dense,
+};
+
+pub const ParkAction = enum {
+    add,
+    clear,
+    list,
+};
+
+pub const Event = union(enum) {
+    session_start: SessionStart,
+    user_request: UserRequest,
+    model_reply: struct {
+        model: []const u8,
+        kind: enum { answer, codemode, tool_calls },
+        text: []const u8,
+        tool_calls: []const ToolCall = &.{},
+        request: ?Offset = null,
+        reasoning: ?[]const u8 = null,
+        reasoning_effort: ?[]const u8 = null,
+        usage: ?Usage = null,
+        elapsed_ms: u64 = 0,
+        final: bool = false,
+    },
+    execution: struct { reply: Offset },
+    execution_result: struct {
+        execution: Offset,
+        value: []const u8,
+        failed: bool,
+        invoked_recall: bool = false,
+    },
+    bash_call: struct {
+        execution: Offset,
+        command: []const u8,
+        call_id: []const u8 = "",
+        reasoning: ?[]const u8 = null,
+        cwd: []const u8 = "",
+    },
+    bash_result: struct {
+        call: Offset,
+        exit_code: i32,
+        stdout: []const u8,
+        stderr: []const u8,
+        stdout_bytes: ?u64 = null,
+        stderr_bytes: ?u64 = null,
+        stdout_blob: ?[]const u8 = null,
+        stderr_blob: ?[]const u8 = null,
+        stdout_truncated: bool = false,
+        stderr_truncated: bool = false,
+        elapsed_ms: u64 = 0,
+    },
+    recall_call: struct {
+        execution: Offset,
+        query: []const u8,
+        limit: usize = 5,
+    },
+    recall_result: struct {
+        call: Offset,
+        mode: RecallMode = .lexical,
+        hit_offsets: []const Offset = &.{},
+        elapsed_ms: u64 = 0,
+    },
+    park_event: struct {
+        execution: Offset,
+        action: ParkAction,
+        item_id: ?usize = null,
+        message: ?[]const u8 = null,
+        remaining_count: usize = 0,
+    },
+};
+
+pub const Record = struct {
+    schema_version: u16 = schema_version,
+    seq: u64 = 0,
+    session: Offset,
+    session_id: []const u8 = "",
+    turn_id: ?Offset = null,
+    timestamp_ms: i64 = 0,
+    event: Event,
+};
+
+pub const Entry = struct {
+    offset: Offset,
+    seq: u64,
+    session: Offset,
+    turn_id: ?Offset = null,
+    kind: std.meta.Tag(Event),
+    line_len: u32,
+    payload_crc32: u32,
+    timestamp_ms: i64,
+    parent: ?Offset = null,
+    result: ?Offset = null,
+};
+
+pub const UnknownBashCall = struct {
+    session_id: []u8,
+    offset: Offset,
+    command: []u8,
+
+    pub fn deinit(self: UnknownBashCall, allocator: Allocator) void {
+        allocator.free(self.session_id);
+        allocator.free(self.command);
+    }
+};
+
+const crc_prefix = "{\"crc32\":\"";
+const crc_hex_len = 8;
+const crc_header_len = crc_prefix.len + crc_hex_len + 2;
+const max_payload = 64 * 1024 * 1024;
+const max_blob_read_default = 64 * 1024 * 1024;
+
+var uuidv7_state_mutex: std.atomic.Mutex = .unlocked;
+var uuidv7_last_ms: u64 = 0;
+var uuidv7_last_seq: u16 = 0;
+
+pub fn generateSessionId(io: Io, out: *[36]u8) []const u8 {
+    var rand_bytes: [10]u8 = undefined;
+    io.randomSecure(&rand_bytes) catch io.random(&rand_bytes);
+
+    const raw_ms = std.Io.Clock.real.now(io).toMilliseconds();
+    const now_ms: u64 = if (raw_ms > 0) @intCast(raw_ms) else 0;
+
+    while (!uuidv7_state_mutex.tryLock()) {
+        std.atomic.spinLoopHint();
+    }
+    var ms = now_ms;
+    var seq: u16 = undefined;
+    if (ms > uuidv7_last_ms) {
+        uuidv7_last_ms = ms;
+        seq = (@as(u16, rand_bytes[0] & 0x0F) << 8) | rand_bytes[1];
+        uuidv7_last_seq = seq;
+    } else {
+        ms = uuidv7_last_ms;
+        uuidv7_last_seq = (uuidv7_last_seq + 1) & 0x0FFF;
+        if (uuidv7_last_seq == 0) {
+            uuidv7_last_ms += 1;
+            ms = uuidv7_last_ms;
+        }
+        seq = uuidv7_last_seq;
+    }
+    uuidv7_state_mutex.unlock();
+
+    var bytes: [16]u8 = undefined;
+    bytes[0] = @intCast((ms >> 40) & 0xFF);
+    bytes[1] = @intCast((ms >> 32) & 0xFF);
+    bytes[2] = @intCast((ms >> 24) & 0xFF);
+    bytes[3] = @intCast((ms >> 16) & 0xFF);
+    bytes[4] = @intCast((ms >> 8) & 0xFF);
+    bytes[5] = @intCast(ms & 0xFF);
+    bytes[6] = 0x70 | @as(u8, @intCast((seq >> 8) & 0x0F));
+    bytes[7] = @intCast(seq & 0xFF);
+    bytes[8] = (rand_bytes[2] & 0x3F) | 0x80;
+    @memcpy(bytes[9..16], rand_bytes[3..10]);
+
+    const hex = "0123456789abcdef";
+    const dash_positions = [_]usize{ 8, 13, 18, 23 };
+    var out_idx: usize = 0;
+    for (bytes) |byte| {
+        for (dash_positions) |pos| {
+            if (out_idx == pos) {
+                out[out_idx] = '-';
+                out_idx += 1;
+            }
+        }
+        out[out_idx] = hex[byte >> 4];
+        out[out_idx + 1] = hex[byte & 0x0F];
+        out_idx += 2;
+    }
+    return out[0..36];
+}
+
+pub fn sanitizeUtf8Alloc(allocator: Allocator, raw: []const u8) error{OutOfMemory}![]u8 {
+    if (std.unicode.utf8ValidateSlice(raw)) return allocator.dupe(u8, raw);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, raw.len);
+    var i: usize = 0;
+    while (i < raw.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch {
+            try out.appendSlice(allocator, "\xef\xbf\xbd");
+            i += 1;
+            continue;
+        };
+        if (i + seq_len <= raw.len and std.unicode.utf8ValidateSlice(raw[i .. i + seq_len])) {
+            try out.appendSlice(allocator, raw[i .. i + seq_len]);
+            i += seq_len;
+        } else {
+            try out.appendSlice(allocator, "\xef\xbf\xbd");
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn isValidSessionId(session_id: []const u8) bool {
+    if (session_id.len == 0 or session_id.len > 128) return false;
+    for (session_id) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or
+            (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or
+            ch == '-' or ch == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+pub fn isValidBlobPath(blob_path: []const u8) bool {
+    if (!std.mem.startsWith(u8, blob_path, blob_path_prefix)) return false;
+    const hash = blob_path[blob_path_prefix.len..];
+    if (hash.len != 64) return false;
+    for (hash) |ch| {
+        const is_hex = (ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f');
+        if (!is_hex) return false;
+    }
+    return true;
+}
+
+pub fn ensureBlobDir(io: Io, workspace: Dir) !Dir {
+    const root = try workspace.openDir(io, ".", .{ .iterate = true });
+    defer root.close(io);
+    try ensureSubDir(io, root, simplex_dir_name);
+    const simplex = try root.openDir(io, simplex_dir_name, .{ .iterate = true, .follow_symlinks = false });
+    defer simplex.close(io);
+    try ensureSubDir(io, simplex, blobs_dir_name);
+    const blobs = try simplex.openDir(io, blobs_dir_name, .{ .iterate = true, .follow_symlinks = false });
+    errdefer blobs.close(io);
+    try syncDir(io, simplex);
+    try syncDir(io, root);
+    return blobs;
+}
+
+pub fn writeBlob(allocator: Allocator, io: Io, workspace: Dir, bytes: []const u8) ![]u8 {
+    var blobs = try ensureBlobDir(io, workspace);
+    defer blobs.close(io);
+
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(bytes, &digest, .{});
+    const hex_name = std.fmt.bytesToHex(digest, .lower);
+
+    if (blobs.access(io, &hex_name, .{})) |_| {
+        return std.fmt.allocPrint(allocator, "{s}{s}", .{ blob_path_prefix, &hex_name });
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    var rand_bytes: [8]u8 = undefined;
+    io.randomSecure(&rand_bytes) catch io.random(&rand_bytes);
+    const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    var tmp_name_buf: [32]u8 = undefined;
+    const tmp_name = try std.fmt.bufPrint(&tmp_name_buf, ".tmp-{s}", .{&rand_hex});
+
+    {
+        var tmp_file = try blobs.createFile(io, tmp_name, .{
+            .read = false,
+            .exclusive = true,
+            .truncate = true,
+            .permissions = .fromMode(0o600),
+        });
+        errdefer {
+            tmp_file.close(io);
+            blobs.deleteFile(io, tmp_name) catch {};
+        }
+        try tmp_file.writePositionalAll(io, bytes, 0);
+        try syncFile(io, tmp_file);
+        tmp_file.close(io);
+    }
+
+    Dir.rename(blobs, tmp_name, blobs, &hex_name, io) catch |rename_err| {
+        blobs.deleteFile(io, tmp_name) catch {};
+        return rename_err;
+    };
+    try syncDir(io, blobs);
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ blob_path_prefix, &hex_name });
+}
+
+pub fn readBlob(allocator: Allocator, io: Io, workspace: Dir, blob_path: []const u8, max_bytes: ?usize) ![]u8 {
+    if (!isValidBlobPath(blob_path)) return error.InvalidBlobPath;
+    const hash = blob_path[blob_path_prefix.len..];
+    const simplex = try workspace.openDir(io, simplex_dir_name, .{ .follow_symlinks = false });
+    defer simplex.close(io);
+    const blobs = try simplex.openDir(io, blobs_dir_name, .{ .follow_symlinks = false });
+    defer blobs.close(io);
+    return blobs.readFileAlloc(io, hash, allocator, .limited(max_bytes orelse max_blob_read_default));
+}
+
+pub fn listSessionIds(allocator: Allocator, io: Io, workspace: Dir) ![][]u8 {
+    const simplex = workspace.openDir(io, simplex_dir_name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return allocator.alloc([]u8, 0),
+        else => return err,
+    };
+    defer simplex.close(io);
+    const sessions = simplex.openDir(io, sessions_dir_name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return allocator.alloc([]u8, 0),
+        else => return err,
+    };
+    defer sessions.close(io);
+
+    var ids: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (ids.items) |item| allocator.free(item);
+        ids.deinit(allocator);
+    }
+
+    var it = sessions.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, session_file_ext)) continue;
+        const stem = entry.name[0 .. entry.name.len - session_file_ext.len];
+        if (!isValidSessionId(stem)) continue;
+        try ids.append(allocator, try allocator.dupe(u8, stem));
+    }
+
+    std.mem.sort([]u8, ids.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    return ids.toOwnedSlice(allocator);
+}
+
+pub fn workspaceUnknownBashCalls(
+    allocator: Allocator,
+    io: Io,
+    workspace: Dir,
+    skip_session_id: ?[]const u8,
+) ![]UnknownBashCall {
+    const ids = try listSessionIds(allocator, io, workspace);
+    defer {
+        for (ids) |id| allocator.free(id);
+        allocator.free(ids);
+    }
+
+    var results: std.ArrayList(UnknownBashCall) = .empty;
+    errdefer {
+        for (results.items) |item| item.deinit(allocator);
+        results.deinit(allocator);
+    }
+
+    for (ids) |sid| {
+        if (skip_session_id) |skip| {
+            if (std.mem.eql(u8, sid, skip)) continue;
+        }
+        var session_log = Log.openSharedReadOnly(allocator, io, workspace, sid) catch |err| switch (err) {
+            error.WouldBlock, error.FileNotFound => continue,
+            else => return err,
+        };
+        defer session_log.close();
+
+        const unresolved = try session_log.unknownBashCalls(allocator);
+        defer allocator.free(unresolved);
+        for (unresolved) |off| {
+            const rec = try session_log.read(allocator, off);
+            defer rec.deinit();
+            const cmd_copy = try allocator.dupe(u8, rec.value.event.bash_call.command);
+            errdefer allocator.free(cmd_copy);
+            const sid_copy = try allocator.dupe(u8, sid);
+            errdefer allocator.free(sid_copy);
+            try results.append(allocator, .{
+                .session_id = sid_copy,
+                .offset = off,
+                .command = cmd_copy,
+            });
+        }
+    }
+
+    return results.toOwnedSlice(allocator);
+}
+
+pub const Log = struct {
+    allocator: Allocator,
+    io: Io,
+    file: File,
+    session_id: []u8,
+    entries: std.ArrayList(Entry) = .empty,
+    end: Offset = 0,
+    read_only: bool = false,
+    needs_recovery: bool = false,
+
+    pub fn open(allocator: Allocator, io: Io, workspace: Dir) !Log {
+        return openSession(allocator, io, workspace, "default");
+    }
+
+    pub fn create(allocator: Allocator, io: Io, workspace: Dir, custom_session_id: ?[]const u8) !Log {
+        var uuid_buf: [36]u8 = undefined;
+        const sid = if (custom_session_id) |given| blk: {
+            if (!isValidSessionId(given)) return error.InvalidSessionId;
+            break :blk given;
+        } else generateSessionId(io, &uuid_buf);
+        return openSessionFile(allocator, io, workspace, sid, .create_new);
+    }
+
+    pub fn openSession(allocator: Allocator, io: Io, workspace: Dir, session_id: []const u8) !Log {
+        if (!isValidSessionId(session_id)) return error.InvalidSessionId;
+        return openSessionFile(allocator, io, workspace, session_id, .open_or_create);
+    }
+
+    pub fn openReadOnly(allocator: Allocator, io: Io, workspace: Dir, session_id: []const u8) !Log {
+        if (!isValidSessionId(session_id)) return error.InvalidSessionId;
+        return openSessionFile(allocator, io, workspace, session_id, .read_only_unlocked);
+    }
+
+    pub fn openSharedReadOnly(allocator: Allocator, io: Io, workspace: Dir, session_id: []const u8) !Log {
+        if (!isValidSessionId(session_id)) return error.InvalidSessionId;
+        return openSessionFile(allocator, io, workspace, session_id, .read_only_shared);
+    }
+
+    const OpenMode = enum {
+        create_new,
+        open_or_create,
+        read_only_unlocked,
+        read_only_shared,
+    };
+
+    fn openSessionFile(
+        allocator: Allocator,
+        io: Io,
+        workspace: Dir,
+        session_id: []const u8,
+        mode: OpenMode,
+    ) !Log {
+        var fname_buf: [160]u8 = undefined;
+        const filename = try std.fmt.bufPrint(&fname_buf, "{s}{s}", .{ session_id, session_file_ext });
+
+        if (mode == .read_only_unlocked or mode == .read_only_shared) {
+            const simplex = try workspace.openDir(io, simplex_dir_name, .{ .follow_symlinks = false });
+            defer simplex.close(io);
+            const sessions = try simplex.openDir(io, sessions_dir_name, .{ .follow_symlinks = false });
+            defer sessions.close(io);
+            const file = try sessions.openFile(io, filename, .{
+                .mode = .read_only,
+                .lock = if (mode == .read_only_shared) .shared else .none,
+                .lock_nonblocking = mode == .read_only_shared,
+                .follow_symlinks = false,
+            });
+            const owned_sid = allocator.dupe(u8, session_id) catch |err| {
+                file.close(io);
+                return err;
+            };
+            var self: Log = .{
+                .allocator = allocator,
+                .io = io,
+                .file = file,
+                .session_id = owned_sid,
+                .read_only = true,
+            };
+            errdefer self.close();
+            try self.recover();
+            return self;
+        }
+
+        const root = try workspace.openDir(io, ".", .{ .iterate = true });
+        defer root.close(io);
+        try ensureSubDir(io, root, simplex_dir_name);
+        const simplex = try root.openDir(io, simplex_dir_name, .{ .iterate = true, .follow_symlinks = false });
+        defer simplex.close(io);
+        try ensureSubDir(io, simplex, sessions_dir_name);
+        const sessions = try simplex.openDir(io, sessions_dir_name, .{ .iterate = true, .follow_symlinks = false });
+        defer sessions.close(io);
+
+        const file = if (mode == .create_new)
+            try sessions.createFile(io, filename, .{
+                .read = true,
+                .exclusive = true,
+                .truncate = false,
+                .lock = .exclusive,
+                .lock_nonblocking = true,
+                .permissions = .fromMode(0o600),
+            })
+        else
+            try openLocked(io, sessions, filename);
+
+        const owned_sid = allocator.dupe(u8, session_id) catch |err| {
+            file.close(io);
+            return err;
+        };
+        var self: Log = .{
+            .allocator = allocator,
+            .io = io,
+            .file = file,
+            .session_id = owned_sid,
+            .read_only = false,
+        };
+        errdefer self.close();
+        try self.recover();
+        try syncDir(io, sessions);
+        try syncDir(io, simplex);
+        try syncDir(io, root);
+        try syncFile(io, file);
+        return self;
+    }
+
+    pub fn close(self: *Log) void {
+        self.file.close(self.io);
+        self.allocator.free(self.session_id);
+        self.entries.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn startSession(self: *Log) !Offset {
+        return self.startSessionWithMeta(.{});
+    }
+
+    pub fn startSessionWithMeta(self: *Log, meta: SessionStart) !Offset {
+        const sid = if (meta.session_id.len > 0) meta.session_id else self.session_id;
+        var start_meta = meta;
+        start_meta.session_id = sid;
+        return self.append(.{
+            .session = self.end,
+            .session_id = sid,
+            .event = .{ .session_start = start_meta },
+        });
+    }
+
+    pub fn entriesSnapshot(self: *const Log, allocator: Allocator) ![]Entry {
+        return allocator.dupe(Entry, self.entries.items);
+    }
+
+    pub fn append(self: *Log, record: Record) !Offset {
+        if (self.read_only) return error.ReadOnly;
+        if (self.needs_recovery) return error.NeedsRecovery;
+        const link = try self.validate(record, self.end);
+
+        var stamped = record;
+        stamped.schema_version = schema_version;
+        stamped.seq = @intCast(self.entries.items.len);
+        if (stamped.timestamp_ms == 0) {
+            stamped.timestamp_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        }
+        if (stamped.session_id.len == 0) {
+            if (stamped.event == .session_start and stamped.event.session_start.session_id.len > 0) {
+                stamped.session_id = stamped.event.session_start.session_id;
+            } else {
+                stamped.session_id = self.session_id;
+            }
+        }
+        if (stamped.turn_id == null) {
+            stamped.turn_id = link.turn_id;
+        }
+
+        const serialized = try serializeLine(self.allocator, stamped);
+        defer self.allocator.free(serialized.line);
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+
+        const offset = self.end;
+        errdefer self.needs_recovery = true;
+        try self.file.writePositionalAll(self.io, serialized.line, offset);
+        try syncFile(self.io, self.file);
+        self.index(stamped, @intCast(serialized.line.len), serialized.crc32, link);
+        return offset;
+    }
+
+    pub fn read(self: *const Log, allocator: Allocator, offset: Offset) !std.json.Parsed(Record) {
+        const i = self.find(offset) orelse return error.UnknownOffset;
+        const entry = self.entries.items[i];
+        const line = try allocator.alloc(u8, entry.line_len);
+        defer allocator.free(line);
+        if (try self.file.readPositionalAll(self.io, line, offset) != line.len) return error.CorruptLog;
+        if (line.len == 0 or line[line.len - 1] != '\n') return error.CorruptLog;
+        const body = line[0 .. line.len - 1];
+        const crc = try verifyLine(body);
+        if (crc != entry.payload_crc32) return error.CorruptLog;
+        return parseRecordSlice(allocator, body);
+    }
+
+    pub fn offsets(self: *const Log, allocator: Allocator, session: ?Offset) ![]Offset {
+        var result: std.ArrayList(Offset) = .empty;
+        defer result.deinit(allocator);
+        for (self.entries.items) |entry| {
+            if (session == null or entry.session == session.?) try result.append(allocator, entry.offset);
+        }
+        return result.toOwnedSlice(allocator);
+    }
+
+    pub fn unknownBashCalls(self: *const Log, allocator: Allocator) ![]Offset {
+        var result: std.ArrayList(Offset) = .empty;
+        defer result.deinit(allocator);
+        for (self.entries.items) |entry| {
+            if (entry.kind == .bash_call and entry.result == null) try result.append(allocator, entry.offset);
+        }
+        return result.toOwnedSlice(allocator);
+    }
+
+    fn recover(self: *Log) !void {
+        const len = try self.file.length(self.io);
+        if (len == 0) return;
+
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.allocator);
+        var chunk: [16 * 1024]u8 = undefined;
+        var file_pos: Offset = 0;
+
+        while (file_pos < len) {
+            const to_read: usize = @intCast(@min(len - file_pos, chunk.len));
+            const got = try self.file.readPositionalAll(self.io, chunk[0..to_read], file_pos);
+            if (got == 0) break;
+            file_pos += got;
+            try buf.appendSlice(self.allocator, chunk[0..got]);
+            if (buf.items.len > max_payload + crc_header_len + 1) return error.CorruptLog;
+
+            var consumed: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, buf.items, consumed, '\n')) |nl_idx| {
+                const raw_line = buf.items[consumed..nl_idx];
+                const line_len = (nl_idx - consumed) + 1;
+                if (raw_line.len == 0) return error.CorruptLog;
+                const crc = try verifyLine(raw_line);
+                const parsed = try parseRecordSlice(self.allocator, raw_line);
+                defer parsed.deinit();
+                const link = self.validate(parsed.value, self.end) catch return error.CorruptLog;
+                try self.entries.ensureUnusedCapacity(self.allocator, 1);
+                self.index(parsed.value, @intCast(line_len), crc, link);
+                consumed = nl_idx + 1;
+            }
+            if (consumed > 0) {
+                const remaining = buf.items.len - consumed;
+                if (remaining > 0) {
+                    std.mem.copyForwards(u8, buf.items[0..remaining], buf.items[consumed..]);
+                }
+                buf.shrinkRetainingCapacity(remaining);
+            }
+        }
+
+        if (self.end != len and !self.read_only) {
+            try self.file.setLength(self.io, self.end);
+        }
+    }
+
+    const LinkInfo = struct {
+        parent: ?Offset = null,
+        turn_id: ?Offset = null,
+        result_target: ?usize = null,
+    };
+
+    fn validate(self: *const Log, record: Record, offset: Offset) !LinkInfo {
+        if (record.event == .session_start) {
+            if (record.session != offset) return error.InvalidSession;
+            return .{};
+        }
+        const session = self.find(record.session) orelse return error.InvalidSession;
+        if (self.entries.items[session].kind != .session_start) return error.InvalidSession;
+        if (record.turn_id) |tid| {
+            if (!(record.event == .user_request and tid == offset)) {
+                const ti = self.find(tid) orelse return error.InvalidLink;
+                const turn_entry = self.entries.items[ti];
+                if (turn_entry.kind != .user_request or turn_entry.session != record.session) return error.InvalidLink;
+            }
+        }
+        const parent: struct { Offset, std.meta.Tag(Event), bool } = switch (record.event) {
+            .session_start => unreachable,
+            .user_request => return .{ .turn_id = offset },
+            .model_reply => |r| if (r.request) |req_off| .{ req_off, .user_request, false } else return .{ .turn_id = record.turn_id },
+            .execution => |e| .{ e.reply, .model_reply, false },
+            .execution_result => |e| .{ e.execution, .execution, true },
+            .bash_call => |e| .{ e.execution, .execution, false },
+            .bash_result => |e| .{ e.call, .bash_call, true },
+            .recall_call => |e| .{ e.execution, .execution, false },
+            .recall_result => |e| .{ e.call, .recall_call, true },
+            .park_event => |e| .{ e.execution, .execution, false },
+        };
+        const i = self.find(parent[0]) orelse return error.InvalidLink;
+        const entry = self.entries.items[i];
+        if (entry.kind != parent[1] or entry.session != record.session) return error.InvalidLink;
+        const inherited_turn = record.turn_id orelse entry.turn_id;
+        if (!parent[2]) return .{ .parent = parent[0], .turn_id = inherited_turn };
+        if (entry.result != null) return error.DuplicateResult;
+        return .{ .parent = parent[0], .turn_id = inherited_turn, .result_target = i };
+    }
+
+    fn index(self: *Log, record: Record, line_len: u32, payload_crc32: u32, link: LinkInfo) void {
+        if (link.result_target) |i| self.entries.items[i].result = self.end;
+        const seq_val: u64 = if (record.seq != 0 or self.entries.items.len == 0)
+            record.seq
+        else
+            @intCast(self.entries.items.len);
+        self.entries.appendAssumeCapacity(.{
+            .offset = self.end,
+            .seq = seq_val,
+            .session = record.session,
+            .turn_id = record.turn_id orelse link.turn_id,
+            .kind = record.event,
+            .line_len = line_len,
+            .payload_crc32 = payload_crc32,
+            .timestamp_ms = record.timestamp_ms,
+            .parent = link.parent,
+        });
+        self.end += @as(u64, line_len);
+    }
+
+    fn find(self: *const Log, offset: Offset) ?usize {
+        var low: usize = 0;
+        var high = self.entries.items.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            const at = self.entries.items[mid].offset;
+            if (offset == at) return mid;
+            if (offset < at) high = mid else low = mid + 1;
+        }
+        return null;
+    }
+};
+
+pub const WorkspaceMeta = struct {
+    cwd: []u8,
+    git_branch: ?[]u8 = null,
+    git_head: ?[]u8 = null,
+
+    pub fn deinit(self: WorkspaceMeta, allocator: Allocator) void {
+        allocator.free(self.cwd);
+        if (self.git_branch) |b| allocator.free(b);
+        if (self.git_head) |h| allocator.free(h);
+    }
+};
+
+pub fn detectWorkspaceMeta(allocator: Allocator, io: Io, workspace: Dir) error{OutOfMemory}!WorkspaceMeta {
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_slice = if (workspace.realPath(io, &cwd_buf)) |len| cwd_buf[0..len] else |_| "";
+    const owned_cwd = try allocator.dupe(u8, cwd_slice);
+    errdefer allocator.free(owned_cwd);
+
+    var branch: ?[]u8 = null;
+    errdefer if (branch) |b| allocator.free(b);
+    var head: ?[]u8 = null;
+    errdefer if (head) |h| allocator.free(h);
+
+    if (cwd_slice.len > 0) {
+        if (findGitDir(allocator, io, cwd_slice)) |git_dir| {
+            defer allocator.free(git_dir);
+            const head_path = try std.fs.path.join(allocator, &.{ git_dir, "HEAD" });
+            defer allocator.free(head_path);
+            if (readSmallAbsoluteFile(allocator, io, head_path)) |raw_head| {
+                defer allocator.free(raw_head);
+                const trimmed = std.mem.trim(u8, raw_head, " \t\r\n");
+                const ref_prefix = "ref: ";
+                if (std.mem.startsWith(u8, trimmed, ref_prefix)) {
+                    const ref_name = std.mem.trim(u8, trimmed[ref_prefix.len..], " \t\r\n");
+                    const heads_prefix = "refs/heads/";
+                    const short_branch = if (std.mem.startsWith(u8, ref_name, heads_prefix))
+                        ref_name[heads_prefix.len..]
+                    else
+                        ref_name;
+                    if (short_branch.len > 0) branch = try allocator.dupe(u8, short_branch);
+                    const ref_path = try std.fs.path.join(allocator, &.{ git_dir, ref_name });
+                    defer allocator.free(ref_path);
+                    if (readSmallAbsoluteFile(allocator, io, ref_path)) |raw_sha| {
+                        defer allocator.free(raw_sha);
+                        const sha = std.mem.trim(u8, raw_sha, " \t\r\n");
+                        if (sha.len > 0) head = try allocator.dupe(u8, sha[0..@min(sha.len, 12)]);
+                    }
+                } else if (trimmed.len >= 7) {
+                    head = try allocator.dupe(u8, trimmed[0..@min(trimmed.len, 12)]);
+                }
+            }
+        }
+    }
+
+    return .{
+        .cwd = owned_cwd,
+        .git_branch = branch,
+        .git_head = head,
+    };
+}
+
+pub const SessionWriter = struct {
+    workspace: Dir,
+    log: Log,
+    session: Offset,
+    cwd: []u8 = &.{},
+    git_branch: ?[]u8 = null,
+    git_head: ?[]u8 = null,
+    mutex: Io.Mutex = .init,
+
+    pub fn open(allocator: Allocator, io: Io, workspace: Dir) !SessionWriter {
+        return openWithMeta(allocator, io, workspace, .{});
+    }
+
+    pub fn openWithMeta(allocator: Allocator, io: Io, workspace: Dir, meta: SessionStart) !SessionWriter {
+        const ws_dir = try workspace.openDir(io, ".", .{ .iterate = true });
+        errdefer ws_dir.close(io);
+
+        const custom_sid: ?[]const u8 = if (meta.session_id.len > 0) meta.session_id else null;
+        var log = try Log.create(allocator, io, ws_dir, custom_sid);
+        errdefer log.close();
+
+        const ws = try detectWorkspaceMeta(allocator, io, ws_dir);
+        errdefer ws.deinit(allocator);
+
+        var merged = meta;
+        merged.session_id = log.session_id;
+        if (merged.cwd.len == 0) merged.cwd = ws.cwd;
+        if (merged.git_branch == null) merged.git_branch = ws.git_branch;
+        if (merged.git_head == null) merged.git_head = ws.git_head;
+
+        const session_off = try log.startSessionWithMeta(merged);
+        return .{
+            .workspace = ws_dir,
+            .log = log,
+            .session = session_off,
+            .cwd = ws.cwd,
+            .git_branch = ws.git_branch,
+            .git_head = ws.git_head,
+        };
+    }
+
+    pub fn close(self: *SessionWriter) void {
+        const allocator = self.log.allocator;
+        const io = self.log.io;
+        if (self.cwd.len > 0) allocator.free(self.cwd);
+        if (self.git_branch) |b| allocator.free(b);
+        if (self.git_head) |h| allocator.free(h);
+        self.log.close();
+        self.workspace.close(io);
+    }
+
+    pub fn currentSessionId(self: *const SessionWriter) []const u8 {
+        return self.log.session_id;
+    }
+
+    pub fn sessionFilePath(self: *const SessionWriter, allocator: Allocator) error{OutOfMemory}![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}/{s}/{s}{s}", .{
+            simplex_dir_name,
+            sessions_dir_name,
+            self.log.session_id,
+            session_file_ext,
+        });
+    }
+
+    pub fn startNewSession(self: *SessionWriter, meta: SessionStart) WriteError!Offset {
+        self.mutex.lockUncancelable(self.log.io);
+        defer self.mutex.unlock(self.log.io);
+
+        const allocator = self.log.allocator;
+        const io = self.log.io;
+        const custom_sid: ?[]const u8 = if (meta.session_id.len > 0) meta.session_id else null;
+        var next_log = Log.create(allocator, io, self.workspace, custom_sid) catch return error.EventLogWriteFailed;
+        errdefer next_log.close();
+
+        var merged = meta;
+        merged.session_id = next_log.session_id;
+        if (merged.cwd.len == 0) merged.cwd = self.cwd;
+        if (merged.git_branch == null) merged.git_branch = self.git_branch;
+        if (merged.git_head == null) merged.git_head = self.git_head;
+
+        const next_session = next_log.startSessionWithMeta(merged) catch return error.EventLogWriteFailed;
+        self.log.close();
+        self.log = next_log;
+        self.session = next_session;
+        return next_session;
+    }
+
+    pub fn unknownBashCalls(self: *SessionWriter, allocator: Allocator) ![]UnknownBashCall {
+        self.mutex.lockUncancelable(self.log.io);
+        defer self.mutex.unlock(self.log.io);
+        return workspaceUnknownBashCalls(allocator, self.log.io, self.workspace, self.log.session_id);
+    }
+
+    pub fn entriesSnapshot(self: *SessionWriter, allocator: Allocator) ![]Entry {
+        self.mutex.lockUncancelable(self.log.io);
+        defer self.mutex.unlock(self.log.io);
+        return self.log.entriesSnapshot(allocator);
+    }
+
+    pub fn readRecord(self: *SessionWriter, allocator: Allocator, offset: Offset) !std.json.Parsed(Record) {
+        self.mutex.lockUncancelable(self.log.io);
+        defer self.mutex.unlock(self.log.io);
+        return self.log.read(allocator, offset);
+    }
+
+    pub fn writeBlob(self: *SessionWriter, allocator: Allocator, bytes: []const u8) ![]u8 {
+        return @import("event_log.zig").writeBlob(allocator, self.log.io, self.workspace, bytes);
+    }
+
+    pub fn readBlob(self: *SessionWriter, allocator: Allocator, blob_path: []const u8, max_bytes: ?usize) ![]u8 {
+        return @import("event_log.zig").readBlob(allocator, self.log.io, self.workspace, blob_path, max_bytes);
+    }
+
+    pub fn append(self: *SessionWriter, event: Event) WriteError!Offset {
+        self.mutex.lockUncancelable(self.log.io);
+        defer self.mutex.unlock(self.log.io);
+        return self.log.append(.{
+            .session = self.session,
+            .session_id = self.log.session_id,
+            .event = event,
+        }) catch error.EventLogWriteFailed;
+    }
+};
+
+const SerializedLine = struct {
+    line: []u8,
+    crc32: u32,
+};
+
+fn serializeLine(allocator: Allocator, record: Record) !SerializedLine {
+    const body = try std.json.Stringify.valueAlloc(allocator, record, .{});
+    defer allocator.free(body);
+    if (body.len > max_payload) return error.RecordTooLarge;
+    if (body.len < 2 or body[0] != '{' or body[body.len - 1] != '}') return error.CorruptLog;
+    if (std.mem.indexOfScalar(u8, body, '\n') != null) return error.CorruptLog;
+
+    const crc = Crc32.hash(body);
+    var crc_hex: [crc_hex_len]u8 = undefined;
+    _ = std.fmt.bufPrint(&crc_hex, "{x:0>8}", .{crc}) catch unreachable;
+
+    const line = try allocator.alloc(u8, crc_header_len + (body.len - 1) + 1);
+    @memcpy(line[0..crc_prefix.len], crc_prefix);
+    @memcpy(line[crc_prefix.len .. crc_prefix.len + crc_hex_len], &crc_hex);
+    line[crc_prefix.len + crc_hex_len] = '"';
+    line[crc_prefix.len + crc_hex_len + 1] = ',';
+    @memcpy(line[crc_header_len .. crc_header_len + body.len - 1], body[1..]);
+    line[line.len - 1] = '\n';
+    return .{ .line = line, .crc32 = crc };
+}
+
+fn verifyLine(raw_line: []const u8) !u32 {
+    if (raw_line.len < crc_header_len + 1) return error.CorruptLog;
+    if (!std.mem.startsWith(u8, raw_line, crc_prefix)) return error.CorruptLog;
+    const hex_slice = raw_line[crc_prefix.len .. crc_prefix.len + crc_hex_len];
+    if (raw_line[crc_prefix.len + crc_hex_len] != '"' or raw_line[crc_prefix.len + crc_hex_len + 1] != ',') {
+        return error.CorruptLog;
+    }
+    const expected_crc = std.fmt.parseInt(u32, hex_slice, 16) catch return error.CorruptLog;
+    var hasher = Crc32.init();
+    hasher.update("{");
+    hasher.update(raw_line[crc_header_len..]);
+    if (hasher.final() != expected_crc) return error.CorruptLog;
+    return expected_crc;
+}
+
+fn parseRecordSlice(allocator: Allocator, raw_line: []const u8) !std.json.Parsed(Record) {
+    return std.json.parseFromSlice(Record, allocator, raw_line, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.CorruptLog,
+    };
+}
+
+fn ensureSubDir(io: Io, parent: Dir, sub_name: []const u8) !void {
+    parent.createDir(io, sub_name, .fromMode(0o700)) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+}
+
+fn findGitDir(allocator: Allocator, io: Io, cwd: []const u8) ?[]u8 {
+    var current: []const u8 = cwd;
+    while (true) {
+        const marker = std.fs.path.join(allocator, &.{ current, ".git" }) catch return null;
+        if (std.Io.Dir.openDirAbsolute(io, marker, .{})) |dir| {
+            dir.close(io);
+            return marker;
+        } else |_| {}
+        allocator.free(marker);
+        const parent = std.fs.path.dirname(current) orelse return null;
+        if (std.mem.eql(u8, parent, current)) return null;
+        current = parent;
+    }
+}
+
+fn readSmallAbsoluteFile(allocator: Allocator, io: Io, path: []const u8) ?[]u8 {
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
+    defer file.close(io);
+    var read_buf: [512]u8 = undefined;
+    var reader = file.reader(io, &read_buf);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    _ = reader.interface.streamRemaining(&out.writer) catch return null;
+    return out.toOwnedSlice() catch null;
+}
+
+fn openLocked(io: Io, dir: Dir, filename: []const u8) !File {
+    while (true) {
+        return dir.openFile(io, filename, .{
+            .mode = .read_write,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+            .follow_symlinks = false,
+        }) catch |err| switch (err) {
+            error.FileNotFound => dir.createFile(io, filename, .{
+                .read = true,
+                .exclusive = true,
+                .truncate = false,
+                .lock = .exclusive,
+                .lock_nonblocking = true,
+                .permissions = .fromMode(0o600),
+            }) catch |create_err| switch (create_err) {
+                error.PathAlreadyExists => continue,
+                else => return create_err,
+            },
+            else => return err,
+        };
+    }
+}
+
+pub fn syncDir(io: Io, dir: Dir) !void {
+    try (File{ .handle = dir.handle, .flags = .{ .nonblocking = false } }).sync(io);
+}
+
+pub fn syncFile(io: Io, file: File) !void {
+    try file.sync(io);
+    if (comptime builtin.os.tag == .macos) {
+        while (true) switch (std.c.errno(std.c.fcntl(file.handle, std.c.F.FULLFSYNC))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .IO => return error.InputOutput,
+            .NOSPC => return error.NoSpaceLeft,
+            else => return error.DurableFlushFailed,
+        };
+    }
+}
+
+fn appendCall(log: *Log, session: Offset, command: []const u8) !Offset {
+    const reply = try log.append(.{ .session = session, .event = .{ .model_reply = .{
+        .model = "scripted",
+        .kind = .codemode,
+        .text = "<codemode>return bash(command);</codemode>",
+    } } });
+    const execution = try log.append(.{ .session = session, .event = .{ .execution = .{ .reply = reply } } });
+    return log.append(.{ .session = session, .event = .{ .bash_call = .{ .execution = execution, .command = command } } });
+}
+
+const AppendFault = struct {
+    base: Io,
+    fail_at: Offset,
+
+    fn write(ctx: ?*anyopaque, file: File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) File.WritePositionalError!usize {
+        const self: *const AppendFault = @ptrCast(@alignCast(ctx));
+        if (offset >= self.fail_at) return error.NoSpaceLeft;
+        const remaining = self.fail_at - offset;
+        if (data[0].len > remaining) {
+            return self.base.vtable.fileWritePositional(self.base.userdata, file, header, &.{data[0][0..@intCast(remaining)]}, splat, offset);
+        }
+        return self.base.vtable.fileWritePositional(self.base.userdata, file, header, data, splat, offset);
+    }
+
+    fn sync(_: ?*anyopaque, _: File) File.SyncError!void {
+        return error.InputOutput;
+    }
+};
+
+test "interrupted Bash result preserves acknowledged JSONL offsets and leaves the call unknown without replay" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "fixture", .data = "changed once\n" });
+    var expected: [7]Offset = undefined;
+    var blob_path: []u8 = undefined;
+    defer allocator.free(blob_path);
+    {
+        var log = try Log.openSession(allocator, io, tmp.dir, "sess-recovery");
+        defer log.close();
+        const session = try log.startSession();
+        expected[0] = session;
+        expected[1] = try log.append(.{ .session = session, .event = .{ .user_request = .{ .text = "Update the fixture" } } });
+        expected[4] = try appendCall(&log, session, "cat fixture");
+        const recorded_call = try log.read(allocator, expected[4]);
+        defer recorded_call.deinit();
+        expected[3] = recorded_call.value.event.bash_call.execution;
+        const recorded_execution = try log.read(allocator, expected[3]);
+        defer recorded_execution.deinit();
+        expected[2] = recorded_execution.value.event.execution.reply;
+
+        const raw_bytes = "changed once\n\xff";
+        blob_path = try writeBlob(allocator, io, tmp.dir, raw_bytes);
+        const safe_stdout = try sanitizeUtf8Alloc(allocator, raw_bytes);
+        defer allocator.free(safe_stdout);
+
+        expected[5] = try log.append(.{ .session = session, .event = .{ .bash_result = .{
+            .call = expected[4],
+            .exit_code = 0,
+            .stdout = safe_stdout,
+            .stderr = "",
+            .stdout_bytes = raw_bytes.len,
+            .stderr_bytes = 0,
+            .stdout_blob = blob_path,
+        } } });
+        expected[6] = try log.append(.{ .session = session, .event = .{ .bash_call = .{
+            .execution = expected[3],
+            .command = "echo changed twice >> fixture",
+        } } });
+        const result_offset = try log.file.length(io);
+        var fault: AppendFault = .{ .base = io, .fail_at = result_offset + 25 };
+        var vtable = io.vtable.*;
+        vtable.fileWritePositional = AppendFault.write;
+        log.io = .{ .userdata = &fault, .vtable = &vtable };
+        defer log.io = io;
+        try std.testing.expectError(error.NoSpaceLeft, log.append(.{ .session = session, .event = .{ .bash_result = .{
+            .call = expected[6],
+            .exit_code = 0,
+            .stdout = "",
+            .stderr = "",
+        } } }));
+        try std.testing.expectError(error.NeedsRecovery, log.startSession());
+    }
+    var reopened = try Log.openSession(allocator, io, tmp.dir, "sess-recovery");
+    defer reopened.close();
+    const offsets = try reopened.offsets(allocator, expected[0]);
+    defer allocator.free(offsets);
+    try std.testing.expectEqualSlices(Offset, &expected, offsets);
+    const result = try reopened.read(allocator, expected[5]);
+    defer result.deinit();
+    try std.testing.expectEqual(expected[0], result.value.session);
+    try std.testing.expectEqual(expected[4], result.value.event.bash_result.call);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(result.value.event.bash_result.stdout));
+    const exact_bytes = try readBlob(allocator, io, tmp.dir, result.value.event.bash_result.stdout_blob.?, null);
+    defer allocator.free(exact_bytes);
+    try std.testing.expectEqualStrings("changed once\n\xff", exact_bytes);
+
+    const unknown = try reopened.unknownBashCalls(allocator);
+    defer allocator.free(unknown);
+    try std.testing.expectEqualSlices(Offset, &.{expected[6]}, unknown);
+    const call = try reopened.read(allocator, unknown[0]);
+    defer call.deinit();
+    try std.testing.expectEqualStrings("echo changed twice >> fixture", call.value.event.bash_call.command);
+    const fixture = try tmp.dir.readFileAlloc(io, "fixture", allocator, .limited(100));
+    defer allocator.free(fixture);
+    try std.testing.expectEqualStrings("changed once\n", fixture);
+
+    const raw_jsonl = try tmp.dir.readFileAlloc(io, ".simplex/sessions/sess-recovery.jsonl", allocator, .limited(64 * 1024));
+    defer allocator.free(raw_jsonl);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(raw_jsonl));
+    var line_count: usize = 0;
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, raw_jsonl, "\n"), '\n');
+    while (lines.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value == .object);
+        line_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 7), line_count);
+}
+
+test "corrupt middle JSONL record is reported rather than discarded as an interrupted tail" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var length: u64 = undefined;
+    {
+        var log = try Log.openSession(allocator, io, tmp.dir, "sess-corrupt");
+        defer log.close();
+        const session = try log.startSession();
+        const middle = try log.append(.{ .session = session, .event = .{ .user_request = .{ .text = "first" } } });
+        _ = try log.append(.{ .session = session, .event = .{ .user_request = .{ .text = "second" } } });
+        length = try log.file.length(io);
+        try log.file.writePositionalAll(io, "X", middle + 35);
+    }
+    try std.testing.expectError(error.CorruptLog, Log.openSession(allocator, io, tmp.dir, "sess-corrupt"));
+    const file = try tmp.dir.openFile(io, ".simplex/sessions/sess-corrupt.jsonl", .{});
+    defer file.close(io);
+    try std.testing.expectEqual(length, try file.length(io));
+}
+
+test "a second writer on the same session file is rejected while concurrent sibling sessions succeed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer_a = try SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "model-a" });
+    defer writer_a.close();
+    var writer_b = try SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "model-b" });
+    defer writer_b.close();
+
+    try std.testing.expect(!std.mem.eql(u8, writer_a.currentSessionId(), writer_b.currentSessionId()));
+    try std.testing.expect(std.mem.order(u8, writer_a.currentSessionId(), writer_b.currentSessionId()) == .lt);
+
+    try std.testing.expectError(error.WouldBlock, Log.openSession(allocator, io, tmp.dir, writer_a.currentSessionId()));
+
+    const req_a = try writer_a.append(.{ .user_request = .{ .text = "from pane A" } });
+    const reply_a = try writer_a.append(.{ .model_reply = .{ .model = "model-a", .kind = .tool_calls, .text = "", .request = req_a } });
+    const exec_a = try writer_a.append(.{ .execution = .{ .reply = reply_a } });
+    _ = try writer_a.append(.{ .bash_call = .{ .execution = exec_a, .command = "sleep 10" } });
+
+    const peer_unknown = try writer_b.unknownBashCalls(allocator);
+    defer {
+        for (peer_unknown) |item| item.deinit(allocator);
+        allocator.free(peer_unknown);
+    }
+    try std.testing.expectEqual(@as(usize, 0), peer_unknown.len);
+
+    var ro_a = try Log.openReadOnly(allocator, io, tmp.dir, writer_a.currentSessionId());
+    defer ro_a.close();
+    const a_offsets = try ro_a.offsets(allocator, null);
+    defer allocator.free(a_offsets);
+    try std.testing.expectEqual(@as(usize, 5), a_offsets.len);
+}
+
+test "failed flush does not acknowledge an append or allow the writer to continue" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var log = try Log.openSession(allocator, io, tmp.dir, "sess-flush");
+    defer log.close();
+    const session = try log.startSession();
+    var vtable = io.vtable.*;
+    vtable.fileSync = AppendFault.sync;
+    log.io = .{ .userdata = io.userdata, .vtable = &vtable };
+    defer log.io = io;
+    try std.testing.expectError(error.InputOutput, log.append(.{ .session = session, .event = .{ .user_request = .{ .text = "not acknowledged" } } }));
+    try std.testing.expectError(error.NeedsRecovery, log.startSession());
+    const acknowledged = try log.offsets(allocator, null);
+    defer allocator.free(acknowledged);
+    try std.testing.expectEqualSlices(Offset, &.{session}, acknowledged);
+}
+
+test "records UUIDv7 session files, timestamps, monotonic seq, workspace git metadata, and rotates file on startNewSession" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, ".git/refs/heads");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "ref: refs/heads/feature-recall\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/refs/heads/feature-recall", .data = "0123456789abcdef0123456789abcdef01234567\n" });
+
+    var first_sid_copy: [36]u8 = undefined;
+    var second_sid_copy: [36]u8 = undefined;
+    var req_off: Offset = 0;
+    var reply_off: Offset = 0;
+    var call_off: Offset = 0;
+    var result_off: Offset = 0;
+    {
+        var writer = try SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+            .provider = "chatgpt",
+            .model = "gpt-6.2-sol",
+            .effort = "high",
+        });
+        defer writer.close();
+
+        const sid = writer.currentSessionId();
+        try std.testing.expectEqual(@as(usize, 36), sid.len);
+        try std.testing.expectEqual(@as(u8, '-'), sid[8]);
+        try std.testing.expectEqual(@as(u8, '7'), sid[14]);
+        @memcpy(&first_sid_copy, sid);
+
+        req_off = try writer.append(.{ .user_request = .{ .text = "check tests", .source = .prompt } });
+        reply_off = try writer.append(.{ .model_reply = .{
+            .model = "gpt-6.2-sol",
+            .kind = .tool_calls,
+            .text = "",
+            .request = req_off,
+            .reasoning = "Need to run tests first.",
+            .reasoning_effort = "high",
+            .usage = .{ .prompt_tokens = 120, .completion_tokens = 18, .reasoning_tokens = 42 },
+            .elapsed_ms = 210,
+            .final = false,
+        } });
+        const exec_off = try writer.append(.{ .execution = .{ .reply = reply_off } });
+        call_off = try writer.append(.{ .bash_call = .{
+            .execution = exec_off,
+            .command = "zig test src/main.zig",
+            .call_id = "call_abc",
+            .reasoning = "zig test to verify unit suite",
+            .cwd = writer.cwd,
+        } });
+        result_off = try writer.append(.{ .bash_result = .{
+            .call = call_off,
+            .exit_code = 0,
+            .stdout = "All tests passed.\n",
+            .stderr = "",
+            .stdout_bytes = 18,
+            .stderr_bytes = 0,
+            .elapsed_ms = 345,
+        } });
+        const recall_off = try writer.append(.{ .recall_call = .{
+            .execution = exec_off,
+            .query = "unit suite",
+            .limit = 5,
+        } });
+        _ = try writer.append(.{ .recall_result = .{
+            .call = recall_off,
+            .mode = .lexical,
+            .hit_offsets = &.{result_off},
+            .elapsed_ms = 2,
+        } });
+        _ = try writer.append(.{ .park_event = .{
+            .execution = exec_off,
+            .action = .add,
+            .item_id = 1,
+            .message = "check docs next",
+            .remaining_count = 1,
+        } });
+
+        const next_off = try writer.startNewSession(.{
+            .provider = "chatgpt",
+            .model = "gpt-6.2-sol",
+            .effort = "medium",
+        });
+        try std.testing.expectEqual(@as(Offset, 0), next_off);
+        @memcpy(&second_sid_copy, writer.currentSessionId());
+        try std.testing.expect(!std.mem.eql(u8, &first_sid_copy, &second_sid_copy));
+        try std.testing.expect(std.mem.order(u8, &first_sid_copy, &second_sid_copy) == .lt);
+    }
+
+    const session_ids = try listSessionIds(allocator, io, tmp.dir);
+    defer {
+        for (session_ids) |id| allocator.free(id);
+        allocator.free(session_ids);
+    }
+    try std.testing.expectEqual(@as(usize, 2), session_ids.len);
+    try std.testing.expectEqualStrings(&first_sid_copy, session_ids[0]);
+    try std.testing.expectEqualStrings(&second_sid_copy, session_ids[1]);
+
+    var reopened = try Log.openSession(allocator, io, tmp.dir, &first_sid_copy);
+    defer reopened.close();
+
+    const snap = try reopened.entriesSnapshot(allocator);
+    defer allocator.free(snap);
+    try std.testing.expectEqual(@as(usize, 9), snap.len);
+    for (snap, 0..) |entry, idx| {
+        try std.testing.expectEqual(@as(u64, idx), entry.seq);
+        try std.testing.expect(entry.timestamp_ms > 0);
+        try std.testing.expect(entry.payload_crc32 != 0);
+    }
+    try std.testing.expectEqual(req_off, snap[1].turn_id.?);
+    try std.testing.expectEqual(req_off, snap[2].parent.?);
+    try std.testing.expectEqual(req_off, snap[2].turn_id.?);
+    try std.testing.expectEqual(req_off, snap[5].turn_id.?);
+    try std.testing.expectEqual(req_off, snap[7].turn_id.?);
+    try std.testing.expectEqual(req_off, snap[8].turn_id.?);
+
+    const start_rec = try reopened.read(allocator, 0);
+    defer start_rec.deinit();
+    try std.testing.expectEqualStrings(&first_sid_copy, start_rec.value.session_id);
+    try std.testing.expectEqualStrings("chatgpt", start_rec.value.event.session_start.provider);
+    try std.testing.expectEqualStrings("gpt-6.2-sol", start_rec.value.event.session_start.model);
+    try std.testing.expectEqualStrings("high", start_rec.value.event.session_start.effort.?);
+    try std.testing.expectEqualStrings("feature-recall", start_rec.value.event.session_start.git_branch.?);
+    try std.testing.expectEqualStrings("0123456789ab", start_rec.value.event.session_start.git_head.?);
+    try std.testing.expect(start_rec.value.event.session_start.cwd.len > 0);
+
+    const reply_rec = try reopened.read(allocator, reply_off);
+    defer reply_rec.deinit();
+    try std.testing.expectEqualStrings(&first_sid_copy, reply_rec.value.session_id);
+    try std.testing.expectEqual(req_off, reply_rec.value.event.model_reply.request.?);
+    try std.testing.expectEqualStrings("Need to run tests first.", reply_rec.value.event.model_reply.reasoning.?);
+    try std.testing.expectEqual(@as(u64, 42), reply_rec.value.event.model_reply.usage.?.reasoning_tokens.?);
+    try std.testing.expect(!reply_rec.value.event.model_reply.final);
+
+    const call_rec = try reopened.read(allocator, call_off);
+    defer call_rec.deinit();
+    try std.testing.expectEqualStrings("call_abc", call_rec.value.event.bash_call.call_id);
+    try std.testing.expectEqualStrings("zig test to verify unit suite", call_rec.value.event.bash_call.reasoning.?);
+
+    const res_rec = try reopened.read(allocator, result_off);
+    defer res_rec.deinit();
+    try std.testing.expectEqual(@as(u64, 345), res_rec.value.event.bash_result.elapsed_ms);
+    try std.testing.expectEqual(@as(u64, 18), res_rec.value.event.bash_result.stdout_bytes.?);
+    try std.testing.expectEqual(req_off, res_rec.value.turn_id.?);
+    try std.testing.expectEqual(schema_version, res_rec.value.schema_version);
+}
+
+test "blob store deduplicates by sha256 and rejects path traversal" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const payload = "line 1\n\x00\xffline 2\n";
+    const path1 = try writeBlob(allocator, io, tmp.dir, payload);
+    defer allocator.free(path1);
+    const path2 = try writeBlob(allocator, io, tmp.dir, payload);
+    defer allocator.free(path2);
+    try std.testing.expectEqualStrings(path1, path2);
+    try std.testing.expect(isValidBlobPath(path1));
+
+    const roundtrip = try readBlob(allocator, io, tmp.dir, path1, null);
+    defer allocator.free(roundtrip);
+    try std.testing.expectEqualStrings(payload, roundtrip);
+
+    try std.testing.expectError(error.InvalidBlobPath, readBlob(allocator, io, tmp.dir, ".simplex/blobs/../../etc/passwd", null));
+    try std.testing.expectError(error.InvalidBlobPath, readBlob(allocator, io, tmp.dir, "/etc/passwd", null));
+}

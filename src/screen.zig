@@ -292,7 +292,7 @@ test "clears screen and repositions cursor on resize" {
     const frame = try screen.renderFrame(&app, .{ .rows = 15, .cols = 30 });
 
     try std.testing.expect(std.mem.indexOf(u8, frame, ansi.clear_screen) != null);
-    try std.testing.expect(std.mem.indexOf(u8, frame, "\x1b[15;3H") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "\x1b[14;3H") != null);
 }
 
 test "clips over-wide unbroken rows to terminal width without wrapping onto the next row" {

@@ -101,6 +101,7 @@ const Layout = struct {
     separator_row: ?usize,
     prompt_start_row: usize,
     prompt_rows: usize,
+    bottom_separator_row: ?usize,
 };
 
 const FixedLine = struct {
@@ -134,13 +135,31 @@ pub const MouseAction = enum {
 };
 
 pub const App = struct {
-    pub const header = [5][]const u8{
-        " ___  _               _          ",
-        "/ __|(_) _ __   _ __ | | ___ __ __",
-        "\\__ \\| || '  \\ | '_ \\| |/ -_)\\ \\ /",
-        "|___/|_||_|_|_|| .__/|_|\\___|/_\\_\\",
-        "               |_|               ",
+    const solid_header = [_][]const u8{
+        "███████ ██ ███    ███ ██████  ██     ███████ ██   ██",
+        "██      ██ ████  ████ ██   ██ ██     ██       ██ ██",
+        "███████ ██ ██ ████ ██ ██████  ██     █████     ███",
+        "     ██ ██ ██  ██  ██ ██      ██     ██       ██ ██",
+        "███████ ██ ██      ██ ██      ██████ ███████ ██   ██",
     };
+    const header = [_][]const u8{
+        " ____  _                 _",
+        "/ ___|(_)_ __ ___  _ __ | | _____  __",
+        "\\___ \\| | '_ ` _ \\| '_ \\| |/ _ \\ \\/ /",
+        " ___) | | | | | | | |_) | |  __/>  <",
+        "|____/|_|_| |_| |_| .__/|_|\\___/_/\\_\\",
+        "                  |_|",
+    };
+    fn bannerWidth(lines: []const []const u8) usize {
+        @setEvalBranchQuota(10_000);
+        var widest: usize = 0;
+        for (lines) |line| widest = @max(widest, displayWidth(line));
+        return widest;
+    }
+
+    const solid_header_width = bannerWidth(&solid_header);
+    const header_width = bannerWidth(&header);
+    const compact_header = "Simplex";
 
     allocator: std.mem.Allocator,
     separator: [separator_buffer_capacity]u8 = undefined,
@@ -284,7 +303,10 @@ pub const App = struct {
     }
 
     pub fn setEffortLabel(self: *App, effort: ?[]const u8) void {
-        self.effort_label = if (effort) |e| (if (e.len > 0) e else null) else null;
+        self.effort_label = if (effort) |e|
+            (if (e.len > 0 and !std.ascii.eqlIgnoreCase(e, "default")) e else null)
+        else
+            null;
     }
 
     pub fn advanceSpinner(self: *App) void {
@@ -706,11 +728,20 @@ pub const App = struct {
         self.prepareLayout(window.cols) catch {};
 
         const layout = self.layoutFor(window);
+        if (layout.bottom_separator_row) |bottom_row| {
+            if (row == bottom_row) return self.bottomSeparatorLine(window.cols);
+        }
         if (row >= layout.prompt_start_row) return self.promptRowLine(window, layout, row - layout.prompt_start_row);
         if (layout.separator_row) |separator_row| {
             if (row == separator_row) return self.separatorLineFor(window);
         }
-        if (row < layout.header_rows) return clipToWidth(header[row], window.cols);
+        if (row < layout.header_rows) {
+            return switch (layout.header_rows) {
+                solid_header.len => solid_header[row],
+                header.len => header[row],
+                else => compact_header,
+            };
+        }
         if (row < layout.first_message_row) return "";
 
         const visual_offset = row - layout.first_message_row;
@@ -719,6 +750,31 @@ pub const App = struct {
 
     pub fn separatorLine(self: *App, width: usize) []const u8 {
         return self.separatorLineWithScroll(width, 0);
+    }
+
+    pub fn bottomSeparatorLine(self: *App, width: usize) []const u8 {
+        const cols = @min(width, max_line);
+        var right_buf: [128]u8 = undefined;
+        const right = if (cols >= 2) self.selectRightBadge(&right_buf, cols - 2) else null;
+
+        var line = FixedLine{ .buf = &self.separator };
+        const use_border_style = self.color and (self.activity == .working or self.pendingAnnotationCount() > 0);
+        if (use_border_style) line.append(working_border_style);
+        if (right) |badge| {
+            const badge_cols = displayWidth(badge);
+            const lead = cols - (badge_cols + 3);
+            line.appendRepeat(separator_char, lead);
+            line.append(" ");
+            if (self.color and !use_border_style) line.append(placeholder_fg);
+            line.append(badge);
+            if (self.color and !use_border_style) line.append(default_fg);
+            line.append(" ");
+            line.append(separator_char);
+        } else {
+            line.appendRepeat(separator_char, cols);
+        }
+        if (use_border_style) line.append(ansi_reset);
+        return line.written();
     }
 
     fn separatorLineFor(self: *App, window: Window) []const u8 {
@@ -778,7 +834,7 @@ pub const App = struct {
 
         if (self.effort_label) |effort| {
             if (effort.len > 0) {
-                if (std.fmt.bufPrint(buf, "{s} | {s}", .{ model, effort })) |full| {
+                if (std.fmt.bufPrint(buf, "{s} · {s}", .{ model, effort })) |full| {
                     if (displayWidth(full) + 3 <= available_cols) return full;
                 } else |_| {}
             }
@@ -791,8 +847,6 @@ pub const App = struct {
     fn renderLabeledSeparator(self: *App, cols: usize, label: []const u8, use_color: bool) []const u8 {
         const left_total = 1 + 1 + displayWidth(label) + 1;
         const remaining = cols - left_total;
-        var right_buf: [128]u8 = undefined;
-        const right = if (remaining >= 1) self.selectRightBadge(&right_buf, remaining - 1) else null;
 
         var line = FixedLine{ .buf = &self.separator };
         if (use_color) line.append(working_border_style);
@@ -802,17 +856,7 @@ pub const App = struct {
         line.append(label);
         if (use_color) line.append(working_border_style);
         line.append(" ");
-        if (right) |badge| {
-            const badge_cols = displayWidth(badge);
-            const gap = remaining - (badge_cols + 3);
-            line.appendRepeat(separator_char, gap);
-            line.append(" ");
-            line.append(badge);
-            line.append(" ");
-            line.append(separator_char);
-        } else {
-            line.appendRepeat(separator_char, remaining);
-        }
+        line.appendRepeat(separator_char, remaining);
         if (use_color) line.append(ansi_reset);
         return line.written();
     }
@@ -825,23 +869,8 @@ pub const App = struct {
     }
 
     fn plainSeparatorLine(self: *App, cols: usize) []const u8 {
-        var right_buf: [128]u8 = undefined;
-        const right = if (cols >= 2) self.selectRightBadge(&right_buf, cols - 2) else null;
-
         var line = FixedLine{ .buf = &self.separator };
-        if (right) |badge| {
-            const badge_cols = displayWidth(badge);
-            const lead = cols - (badge_cols + 3);
-            line.appendRepeat(separator_char, lead);
-            line.append(" ");
-            if (self.color) line.append(placeholder_fg);
-            line.append(badge);
-            if (self.color) line.append(default_fg);
-            line.append(" ");
-            line.append(separator_char);
-        } else {
-            line.appendRepeat(separator_char, cols);
-        }
+        line.appendRepeat(separator_char, cols);
         return line.written();
     }
 
@@ -915,33 +944,34 @@ pub const App = struct {
     }
 
     fn promptRowCount(self: *const App, window: Window) usize {
-        if (window.rows <= 2 or self.hasSelection() or self.composer.isEmpty()) return 1;
+        if (window.rows <= 3 or self.hasSelection() or self.composer.isEmpty()) return 1;
         const avail = chatPromptAvailableCols(window.cols);
         const total = self.composer.visualLineCount(avail);
-        const cap = @min(max_prompt_rows, @min(@max(window.rows / 3, 1), window.rows - 2));
+        const cap = @min(max_prompt_rows, @min(@max(window.rows / 3, 1), window.rows - 3));
         return @min(@max(total, 1), cap);
     }
 
     pub fn promptCursorPos(self: *App, window: Window) CursorPos {
         if (window.rows == 0) return .{ .row = 1, .col = 1 };
+        const layout = self.layoutFor(window);
         if (self.hasSelection() or self.composer.isEmpty()) {
             return .{
-                .row = window.rows,
+                .row = layout.prompt_start_row + 1,
                 .col = self.promptCursorCol(window.cols),
             };
         }
 
-        const layout = self.layoutFor(window);
         const capped_width = @min(@max(window.cols, 1), max_line);
+        const max_row = layout.prompt_start_row + layout.prompt_rows;
         if (capped_width <= prompt_prefix.len) {
-            return .{ .row = window.rows, .col = capped_width };
+            return .{ .row = max_row, .col = capped_width };
         }
         const avail = capped_width - prompt_prefix.len;
         const scroll_top = self.composer.syncScroll(avail, layout.prompt_rows);
         const cur = self.composer.cursorPosition(avail);
         const rel_row = cur.line -| scroll_top;
         return .{
-            .row = @min(layout.prompt_start_row + rel_row + 1, window.rows),
+            .row = @min(layout.prompt_start_row + rel_row + 1, max_row),
             .col = @min(prompt_prefix.len + cur.col + 1, capped_width),
         };
     }
@@ -1296,8 +1326,10 @@ pub const App = struct {
     }
 
     fn layoutFor(self: *const App, window: Window) Layout {
-        const prompt_rows = self.promptRowCount(window);
-        const prompt_start_row = window.rows - prompt_rows;
+        const bottom_separator_row: ?usize = if (window.rows >= 3) window.rows - 1 else null;
+        const prompt_end_row = bottom_separator_row orelse window.rows;
+        const prompt_rows = @min(self.promptRowCount(window), prompt_end_row);
+        const prompt_start_row = prompt_end_row - prompt_rows;
         if (prompt_start_row == 0) {
             return .{
                 .header_rows = 0,
@@ -1306,14 +1338,22 @@ pub const App = struct {
                 .separator_row = null,
                 .prompt_start_row = 0,
                 .prompt_rows = prompt_rows,
+                .bottom_separator_row = bottom_separator_row,
             };
         }
 
         const separator_row = prompt_start_row - 1;
         const content_rows = separator_row;
         const total_visual_rows = self.rendered_rows.items.len;
-        const header_fits = content_rows >= header.len and total_visual_rows <= content_rows - header.len;
-        const header_rows: usize = if (header_fits) header.len else 0;
+        const spare_rows = content_rows -| total_visual_rows;
+        const header_rows: usize = if (window.cols >= solid_header_width and spare_rows >= solid_header.len)
+            solid_header.len
+        else if (window.cols >= header_width and spare_rows >= header.len)
+            header.len
+        else if (window.cols >= compact_header.len and spare_rows > 0)
+            1
+        else
+            0;
         const history_rows = content_rows - header_rows;
         const visible_rows = @min(history_rows, total_visual_rows);
 
@@ -1324,6 +1364,7 @@ pub const App = struct {
             .separator_row = separator_row,
             .prompt_start_row = prompt_start_row,
             .prompt_rows = prompt_rows,
+            .bottom_separator_row = bottom_separator_row,
         };
     }
 
@@ -1372,11 +1413,6 @@ fn styleUserRow(allocator: std.mem.Allocator, plain_row: []const u8, width: usiz
     return out.toOwnedSlice(allocator);
 }
 
-fn clipToWidth(line: []const u8, width: usize) []const u8 {
-    if (width == 0) return "";
-    return line[0..codeshape.nextColumnEnd(line, width)];
-}
-
 pub fn sendText(app: *App, text: []const u8) error{OutOfMemory}!void {
     for (text) |byte| app.addPendingByte(byte);
     try app.send();
@@ -1389,7 +1425,7 @@ test "renders submitted user messages in a full-width shaded band without a vert
     try sendText(&app, "hi");
 
     const window = Window{ .rows = 6, .cols = 20 };
-    const row = app.rowText(window, 3);
+    const row = app.rowText(window, 2);
     try std.testing.expectEqualStrings("hi", app.entryText(0));
     try std.testing.expectEqual(@as(usize, 20), displayWidth(row));
     try std.testing.expect(std.mem.startsWith(u8, row, user_band_bg ++ " hi"));
@@ -1405,9 +1441,9 @@ test "inserts a blank row between user message and assistant response" {
     try app.appendEntry(.assistant_prose, "pong");
 
     const window = Window{ .rows = 8, .cols = 24 };
-    const user_row = app.rowText(window, 3);
-    const gap_row = app.rowText(window, 4);
-    const reply_row = app.rowText(window, 5);
+    const user_row = app.rowText(window, 2);
+    const gap_row = app.rowText(window, 3);
+    const reply_row = app.rowText(window, 4);
 
     try std.testing.expect(std.mem.indexOf(u8, user_row, "ping") != null);
     try std.testing.expect(std.mem.startsWith(u8, user_row, user_band_bg));
@@ -1421,8 +1457,9 @@ test "places the separator directly above the prompt" {
     const window = Window{ .rows = 6, .cols = 14 };
 
     try std.testing.expectEqualStrings("──────────────", app.separatorLine(window.cols));
-    try std.testing.expectEqualStrings("> ", app.rowText(window, window.rows - 1));
-    try std.testing.expectEqualStrings("──────────────", app.rowText(window, window.rows - 2));
+    try std.testing.expectEqualStrings("──────────────", app.rowText(window, window.rows - 3));
+    try std.testing.expectEqualStrings("> ", app.rowText(window, window.rows - 2));
+    try std.testing.expectEqualStrings("──────────────", app.rowText(window, window.rows - 1));
 }
 
 test "keeps submitted messages in order" {
@@ -1436,14 +1473,33 @@ test "keeps submitted messages in order" {
     try std.testing.expectEqualStrings("second", app.entryText(1));
 }
 
+test "shows the solid UTF-8 banner by terminal columns and falls back to ASCII below that width" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+
+    try std.testing.expectEqualStrings("███████ ██ ███    ███ ██████  ██     ███████ ██   ██", app.rowText(.{ .rows = 8, .cols = 52 }, 0));
+    try std.testing.expectEqualStrings(" ____  _                 _", app.rowText(.{ .rows = 9, .cols = 51 }, 0));
+}
+
+test "renders the ASCII startup art when it fits and a readable title otherwise" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+
+    try std.testing.expectEqualStrings(" ____  _                 _", app.rowText(.{ .rows = 9, .cols = 37 }, 0));
+    try std.testing.expectEqualStrings("                  |_|", app.rowText(.{ .rows = 9, .cols = 37 }, 5));
+    try std.testing.expectEqualStrings("Simplex", app.rowText(.{ .rows = 9, .cols = 36 }, 0));
+    try std.testing.expectEqualStrings("Simplex", app.rowText(.{ .rows = 7, .cols = 80 }, 0));
+    try std.testing.expectEqualStrings("", app.rowText(.{ .rows = 9, .cols = 6 }, 0));
+}
+
 test "hides the header when formatted rows overflow the viewport" {
     var app = App.init(std.testing.allocator);
     defer app.deinit();
-    const window = Window{ .rows = 8, .cols = 20 };
+    const window = Window{ .rows = 8, .cols = 39 };
 
     for (0..5) |_| try sendText(&app, "message");
 
-    try std.testing.expectEqualStrings("", app.rowText(window, 0));
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, 0), "message") != null);
 }
 
 test "handles small terminals and wraps long pending chat input safely" {
@@ -1457,8 +1513,9 @@ test "handles small terminals and wraps long pending chat input safely" {
     try std.testing.expectEqualStrings("  ghij", app.rowText(.{ .rows = 1, .cols = 8 }, 0));
     try std.testing.expectEqualStrings("────────", app.rowText(.{ .rows = 2, .cols = 8 }, 0));
     try std.testing.expectEqualStrings("  ghij", app.rowText(.{ .rows = 2, .cols = 8 }, 1));
-    try std.testing.expectEqualStrings("> abcdef", app.rowText(.{ .rows = 6, .cols = 8 }, 4));
-    try std.testing.expectEqualStrings("  ghij", app.rowText(.{ .rows = 6, .cols = 8 }, 5));
+    try std.testing.expectEqualStrings("> abcdef", app.rowText(.{ .rows = 6, .cols = 8 }, 3));
+    try std.testing.expectEqualStrings("  ghij", app.rowText(.{ .rows = 6, .cols = 8 }, 4));
+    try std.testing.expectEqualStrings("────────", app.rowText(.{ .rows = 6, .cols = 8 }, 5));
 }
 
 test "renders multiline UTF-8 chat input across prompt rows and backspaces whole codepoints" {
@@ -1468,8 +1525,8 @@ test "renders multiline UTF-8 chat input across prompt rows and backspaces whole
     try std.testing.expect(app.addPendingSlice("line 1\r\n“café”"));
     try std.testing.expectEqualStrings("line 1\n“café”", app.pendingText());
     const window = Window{ .rows = 8, .cols = 40 };
-    try std.testing.expectEqualStrings("> line 1", app.rowText(window, 6));
-    try std.testing.expectEqualStrings("  “café”", app.rowText(window, 7));
+    try std.testing.expectEqualStrings("> line 1", app.rowText(window, 5));
+    try std.testing.expectEqualStrings("  “café”", app.rowText(window, 6));
     try std.testing.expectEqual(@as(usize, 9), app.promptCursorCol(40));
 
     app.backspace();
@@ -1527,22 +1584,22 @@ test "replays stored answer at a narrower width without mutating original text" 
 
     const wide = Window{ .rows = 12, .cols = 80 };
     try app.prepareLayout(wide.cols);
+    const r2 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(wide, 2));
+    defer std.testing.allocator.free(r2);
     const r3 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(wide, 3));
     defer std.testing.allocator.free(r3);
     const r4 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(wide, 4));
     defer std.testing.allocator.free(r4);
-    const r5 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(wide, 5));
-    defer std.testing.allocator.free(r5);
 
-    try std.testing.expectEqualStrings("The agent records the command", r3);
-    try std.testing.expectEqualStrings("  before it starts the shell", r4);
-    try std.testing.expectEqualStrings("    because replay needs the original decision.", r5);
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 4), "│") == null);
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 4), codeshape.palette.keyword ++ "before") != null);
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 5), codeshape.palette.keyword ++ "because") != null);
-    const r8 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(wide, 8));
-    defer std.testing.allocator.free(r8);
-    try std.testing.expectEqualStrings("  echo \"keep\"", r8);
+    try std.testing.expectEqualStrings("The agent records the command", r2);
+    try std.testing.expectEqualStrings("  before it starts the shell", r3);
+    try std.testing.expectEqualStrings("    because replay needs the original decision.", r4);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 3), "│") == null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 3), codeshape.palette.keyword ++ "before") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 4), codeshape.palette.keyword ++ "because") != null);
+    const r7 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(wide, 7));
+    defer std.testing.allocator.free(r7);
+    try std.testing.expectEqualStrings("  echo \"keep\"", r7);
 
     const narrow = Window{ .rows = 14, .cols = 32 };
     try app.prepareLayout(narrow.cols);
@@ -1569,20 +1626,22 @@ test "renders animated working indicator inside top separator line at exact colu
     const window = Window{ .rows = 6, .cols = 30 };
     app.setBusy(true);
 
-    const frame0 = app.rowText(window, window.rows - 2);
+    const frame0 = app.rowText(window, window.rows - 3);
     try std.testing.expectEqual(@as(usize, 30), displayWidth(frame0));
     try std.testing.expect(std.mem.indexOf(u8, frame0, "⠋ Working") != null);
-    try std.testing.expectEqualStrings("> ", app.rowText(window, window.rows - 1));
+    try std.testing.expectEqualStrings("> ", app.rowText(window, window.rows - 2));
+    try std.testing.expectEqual(@as(usize, 30), displayWidth(app.rowText(window, window.rows - 1)));
 
     app.advanceSpinner();
-    const frame1 = app.rowText(window, window.rows - 2);
+    const frame1 = app.rowText(window, window.rows - 3);
     try std.testing.expectEqual(@as(usize, 30), displayWidth(frame1));
     try std.testing.expect(std.mem.indexOf(u8, frame1, "⠙ Working") != null);
 
     try std.testing.expectEqual(@as(usize, 8), displayWidth(app.separatorLine(8)));
 
     app.setBusy(false);
-    try std.testing.expectEqualStrings("──────────────────────────────", app.rowText(window, window.rows - 2));
+    try std.testing.expectEqualStrings("──────────────────────────────", app.rowText(window, window.rows - 3));
+    try std.testing.expectEqualStrings("──────────────────────────────", app.rowText(window, window.rows - 1));
 }
 
 test "preserves nested block quote structure across narrow and wide resizes and copies original markdown" {
@@ -1644,7 +1703,7 @@ test "mouse drag highlights text, pins Tufte margin notes, and batches them into
     const window = Window{ .rows = 10, .cols = 100 };
     try app.prepareLayout(window.cols);
 
-    const clause_row: usize = 6;
+    const clause_row: usize = 5;
     try std.testing.expect(app.handleMouse(window, .press, clause_row, 2));
     try std.testing.expect(app.handleMouse(window, .drag, clause_row, 27));
     try std.testing.expect(app.handleMouse(window, .release, clause_row, 27));
@@ -1665,7 +1724,7 @@ test "mouse drag highlights text, pins Tufte margin notes, and batches them into
     try std.testing.expect(std.mem.indexOf(u8, review_prompt, "Enter to send 1 note, or add a comment…") != null);
     try std.testing.expectEqual(@as(usize, 3), app.promptCursorCol(window.cols));
 
-    const sep = app.rowText(window, window.rows - 2);
+    const sep = app.rowText(window, window.rows - 3);
     try std.testing.expect(std.mem.indexOf(u8, sep, "1 note · Enter sends") != null);
     try std.testing.expectEqual(@as(usize, 100), displayWidth(sep));
 
@@ -1700,7 +1759,7 @@ test "pins long assistant response to the user's last message at row 0 and scrol
     defer std.testing.allocator.free(row3_initial);
     try std.testing.expectEqualStrings("line 01", row3_initial);
     try std.testing.expect(app.rowsBelowViewport(window) > 0);
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "more") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "more") != null);
 
     try std.testing.expect(app.scrollBy(window, 4));
     const row3_scrolled = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 3));
@@ -1709,13 +1768,13 @@ test "pins long assistant response to the user's last message at row 0 and scrol
 
     try std.testing.expect(app.scrollBy(window, 100));
     try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
-    const row4_bottom = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 4));
-    defer std.testing.allocator.free(row4_bottom);
-    try std.testing.expectEqualStrings("line 10", row4_bottom);
-    const last_row = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 5));
+    const row3_bottom = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 3));
+    defer std.testing.allocator.free(row3_bottom);
+    try std.testing.expectEqualStrings("line 10", row3_bottom);
+    const last_row = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 4));
     defer std.testing.allocator.free(last_row);
     try std.testing.expect(std.mem.startsWith(u8, last_row, "────"));
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "more") == null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "more") == null);
 }
 
 test "smooth scrolling eases toward target across ticks and stops once settled" {
@@ -1754,11 +1813,11 @@ test "separator advertises Esc to bottom when rows lie below and clicking it jum
     const window = Window{ .rows = 8, .cols = 50 };
     try app.prepareLayout(window.cols);
     try std.testing.expect(app.rowsBelowViewport(window) > 0);
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Esc to bottom") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "Esc to bottom") != null);
 
-    try std.testing.expect(app.handleMouse(window, .press, window.rows - 2, 10));
+    try std.testing.expect(app.handleMouse(window, .press, window.rows - 3, 10));
     try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Esc to bottom") == null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "Esc to bottom") == null);
     try std.testing.expect(!app.scrollToBottom(window));
 }
 
@@ -1776,12 +1835,12 @@ test "separator shows only lines remaining below and omits top line count when s
     try std.testing.expect(app.rowsAboveViewport(window) > 0);
     try std.testing.expect(app.rowsBelowViewport(window) > 0);
 
-    const idle_sep = app.rowText(window, window.rows - 2);
+    const idle_sep = app.rowText(window, window.rows - 3);
     try std.testing.expect(std.mem.indexOf(u8, idle_sep, "↓ ") != null);
     try std.testing.expect(std.mem.indexOf(u8, idle_sep, "↑") == null);
 
     app.setBusy(true);
-    const busy_sep = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, window.rows - 2));
+    const busy_sep = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, window.rows - 3));
     defer std.testing.allocator.free(busy_sep);
     try std.testing.expect(std.mem.indexOf(u8, busy_sep, "↓ ") != null);
     try std.testing.expect(std.mem.indexOf(u8, busy_sep, "↑") == null);
@@ -1797,7 +1856,7 @@ test "working separator updates remaining line count live as streamed blocks gro
     const window = Window{ .rows = 8, .cols = 60 };
     const idx = try app.upsertStreamingAssistant(null, "```text\n01\n02\n03\n04\n05\n06\n07\n08\n```");
 
-    const sep_after_block1 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, window.rows - 2));
+    const sep_after_block1 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, window.rows - 3));
     defer std.testing.allocator.free(sep_after_block1);
     const below1 = app.rowsBelowViewport(window);
     try std.testing.expect(below1 > 0);
@@ -1807,7 +1866,7 @@ test "working separator updates remaining line count live as streamed blocks gro
 
     _ = try app.upsertStreamingAssistant(idx, "```text\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12\n13\n14\n```");
 
-    const sep_after_block2 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, window.rows - 2));
+    const sep_after_block2 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, window.rows - 3));
     defer std.testing.allocator.free(sep_after_block2);
     const below2 = app.rowsBelowViewport(window);
     try std.testing.expect(below2 > below1);
@@ -1825,15 +1884,15 @@ test "separator displays Thinking during thinking phase and switches back to Wor
     app.setBusy(true);
     const window = Window{ .rows = 8, .cols = 60 };
 
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Working") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "Working") != null);
 
     app.setBusyPhase(.thinking);
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Thinking") != null);
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Working") == null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "Thinking") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "Working") == null);
 
     app.setBusyPhase(.working);
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Working") != null);
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Thinking") == null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "Working") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "Thinking") == null);
 }
 
 test "model reasoning entries are hidden by default and render in muted tool reasoning tone when enabled" {
@@ -1948,18 +2007,19 @@ test "multiline chat prompt grows with newlines and wraps while annotation note 
     const window = Window{ .rows = 15, .cols = 20 };
     _ = app.addPendingSlice("line one\nline two\nline three");
 
-    try std.testing.expectEqualStrings("────────────────────", app.rowText(window, 11));
-    try std.testing.expectEqualStrings("> line one", app.rowText(window, 12));
-    try std.testing.expectEqualStrings("  line two", app.rowText(window, 13));
-    try std.testing.expectEqualStrings("  line three", app.rowText(window, 14));
+    try std.testing.expectEqualStrings("────────────────────", app.rowText(window, 10));
+    try std.testing.expectEqualStrings("> line one", app.rowText(window, 11));
+    try std.testing.expectEqualStrings("  line two", app.rowText(window, 12));
+    try std.testing.expectEqualStrings("  line three", app.rowText(window, 13));
+    try std.testing.expectEqualStrings("────────────────────", app.rowText(window, 14));
 
     const end_cursor = app.promptCursorPos(window);
-    try std.testing.expectEqual(@as(usize, 15), end_cursor.row);
+    try std.testing.expectEqual(@as(usize, 14), end_cursor.row);
     try std.testing.expectEqual(@as(usize, 13), end_cursor.col);
 
     try std.testing.expect(app.moveCursorVertical(window, -1));
     const mid_cursor = app.promptCursorPos(window);
-    try std.testing.expectEqual(@as(usize, 14), mid_cursor.row);
+    try std.testing.expectEqual(@as(usize, 13), mid_cursor.row);
     try std.testing.expectEqual(@as(usize, 11), mid_cursor.col);
 
     app.clearPending();
@@ -1976,49 +2036,50 @@ test "multiline chat prompt grows with newlines and wraps while annotation note 
     app.addPendingByte('\n');
     app.addPendingByte('b');
     try std.testing.expectEqualStrings("ab", app.pendingText());
-    try std.testing.expectEqualStrings("note> ab", app.rowText(window, window.rows - 1));
-    try std.testing.expectEqual(@as(usize, window.rows), app.promptCursorPos(window).row);
+    try std.testing.expectEqualStrings("note> ab", app.rowText(window, window.rows - 2));
+    try std.testing.expectEqualStrings("────────────────────", app.rowText(window, window.rows - 1));
+    try std.testing.expectEqual(@as(usize, window.rows - 1), app.promptCursorPos(window).row);
 }
 
-test "separator right-justifies model and effort and drops effort before model as width narrows" {
+test "bottom separator right-justifies model and effort and drops effort before model as width narrows" {
     var app = App.init(std.testing.allocator);
     defer app.deinit();
     app.setColor(false);
     try app.setModelLabel("gpt-6.2-sol");
     app.setEffortLabel("high");
 
-    const wide = app.separatorLine(40);
-    try std.testing.expectEqual(@as(usize, 40), displayWidth(wide));
-    try std.testing.expect(std.mem.endsWith(u8, wide, " gpt-6.2-sol | high ─"));
+    try std.testing.expectEqualStrings("────────────────────────────────────────", app.separatorLine(40));
 
-    const medium = app.separatorLine(20);
+    const wide = app.bottomSeparatorLine(40);
+    try std.testing.expectEqual(@as(usize, 40), displayWidth(wide));
+    try std.testing.expect(std.mem.endsWith(u8, wide, " gpt-6.2-sol · high ─"));
+
+    const medium = app.bottomSeparatorLine(20);
     try std.testing.expectEqual(@as(usize, 20), displayWidth(medium));
     try std.testing.expect(std.mem.endsWith(u8, medium, " gpt-6.2-sol ─"));
     try std.testing.expect(std.mem.indexOf(u8, medium, "high") == null);
 
-    const narrow = app.separatorLine(12);
+    const narrow = app.bottomSeparatorLine(12);
     try std.testing.expectEqual(@as(usize, 12), displayWidth(narrow));
     try std.testing.expectEqualStrings("────────────", narrow);
 
+    app.setEffortLabel("default");
+    const no_default = app.bottomSeparatorLine(40);
+    try std.testing.expect(std.mem.indexOf(u8, no_default, "default") == null);
+    try std.testing.expect(std.mem.endsWith(u8, no_default, " gpt-6.2-sol ─"));
+
+    app.setEffortLabel("high");
     app.setBusy(true);
-    const busy_wide = try codeshape.stripAnsi(std.testing.allocator, app.separatorLine(40));
-    defer std.testing.allocator.free(busy_wide);
-    try std.testing.expectEqual(@as(usize, 40), displayWidth(busy_wide));
-    try std.testing.expect(std.mem.startsWith(u8, busy_wide, "─ ⠋ Working "));
-    try std.testing.expect(std.mem.endsWith(u8, busy_wide, " gpt-6.2-sol | high ─"));
+    const top_busy = try codeshape.stripAnsi(std.testing.allocator, app.separatorLine(40));
+    defer std.testing.allocator.free(top_busy);
+    try std.testing.expectEqual(@as(usize, 40), displayWidth(top_busy));
+    try std.testing.expect(std.mem.startsWith(u8, top_busy, "─ ⠋ Working "));
+    try std.testing.expect(std.mem.indexOf(u8, top_busy, "gpt-6.2-sol") == null);
 
-    const busy_med = try codeshape.stripAnsi(std.testing.allocator, app.separatorLine(30));
-    defer std.testing.allocator.free(busy_med);
-    try std.testing.expectEqual(@as(usize, 30), displayWidth(busy_med));
-    try std.testing.expect(std.mem.startsWith(u8, busy_med, "─ ⠋ Working "));
-    try std.testing.expect(std.mem.endsWith(u8, busy_med, " gpt-6.2-sol ─"));
-    try std.testing.expect(std.mem.indexOf(u8, busy_med, "high") == null);
-
-    const busy_narrow = try codeshape.stripAnsi(std.testing.allocator, app.separatorLine(20));
-    defer std.testing.allocator.free(busy_narrow);
-    try std.testing.expectEqual(@as(usize, 20), displayWidth(busy_narrow));
-    try std.testing.expect(std.mem.startsWith(u8, busy_narrow, "─ ⠋ Working "));
-    try std.testing.expect(std.mem.indexOf(u8, busy_narrow, "gpt-6.2-sol") == null);
+    const bottom_busy = try codeshape.stripAnsi(std.testing.allocator, app.bottomSeparatorLine(40));
+    defer std.testing.allocator.free(bottom_busy);
+    try std.testing.expectEqual(@as(usize, 40), displayWidth(bottom_busy));
+    try std.testing.expect(std.mem.endsWith(u8, bottom_busy, " gpt-6.2-sol · high ─"));
 }
 
 test "consecutive tool cards render without blank linebreaks between them in codeshape and single-line modes" {

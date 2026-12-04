@@ -2,6 +2,7 @@ const std = @import("std");
 const app_mod = @import("app.zig");
 const block_stream = @import("block_stream.zig");
 const codeshape_mod = @import("codeshape.zig");
+const event_log = @import("event_log.zig");
 const provider_mod = @import("provider.zig");
 const screen_mod = @import("screen.zig");
 const tools_mod = @import("tools.zig");
@@ -19,6 +20,8 @@ const WakePipe = wake_pipe_mod.WakePipe;
 const max_tool_steps: usize = 16;
 const max_parking_nudges: usize = 8;
 const step_limit_message = "Stopped after 16 consecutive tool steps.";
+pub const log_write_message = "[error: could not write the workspace event log; restart to check unresolved Bash calls]";
+const TurnError = ChatProvider.Error || event_log.WriteError || tools_mod.BashError;
 
 const OwnedMessage = struct {
     role: Role,
@@ -108,6 +111,7 @@ const UiUpdate = union(enum) {
 pub const Session = struct {
     allocator: std.mem.Allocator,
     history: std.ArrayList(OwnedMessage) = .empty,
+    journal: ?*event_log.SessionWriter = null,
     tools: []const ToolDefinition = tools_mod.default_tools[0..],
     system_prompt: ?[]const u8 = null,
     reasoning_effort: ?provider_mod.ReasoningEffort = null,
@@ -117,6 +121,24 @@ pub const Session = struct {
 
     pub fn init(allocator: std.mem.Allocator) Session {
         return .{ .allocator = allocator };
+    }
+
+    pub fn attachJournal(self: *Session, app: *App, journal: *event_log.SessionWriter) !void {
+        const unresolved = try journal.unknownBashCalls(self.allocator);
+        defer {
+            for (unresolved) |item| item.deinit(self.allocator);
+            self.allocator.free(unresolved);
+        }
+        for (unresolved) |item| {
+            var buf: [256]u8 = undefined;
+            const notice = try std.fmt.bufPrint(
+                &buf,
+                "Bash call in session {s} at event offset {d}: outcome unknown. Not retried.",
+                .{ item.session_id, item.offset },
+            );
+            try app.appendEntry(.literal, notice);
+        }
+        self.journal = journal;
     }
 
     pub fn deinit(self: *Session) void {
@@ -171,7 +193,7 @@ pub const Session = struct {
         return true;
     }
 
-    pub fn finishTurn(self: *Session, io: std.Io, app: *App, provider: ChatProvider) error{OutOfMemory}!void {
+    fn finishTurn(self: *Session, io: std.Io, app: *App, provider: ChatProvider) error{OutOfMemory}!void {
         var never_cancelled = std.atomic.Value(bool).init(false);
         var parking_lot = tools_mod.ParkingLot{};
         defer parking_lot.deinit(self.allocator);
@@ -342,7 +364,7 @@ pub const Session = struct {
     pub fn applyResult(
         self: *Session,
         app: *App,
-        result: ChatProvider.Error!ChatResponse,
+        result: TurnError!ChatResponse,
     ) error{OutOfMemory}!void {
         defer app.setBusy(false);
         const reasoning_index = self.reasoning_entry_index;
@@ -351,7 +373,12 @@ pub const Session = struct {
 
         const response = result catch |err| {
             self.popLastMessage();
-            try app.appendEntry(.literal, formatProviderError(err));
+            const message = switch (err) {
+                error.EventLogWriteFailed => log_write_message,
+                error.BashOutcomeUnknown => "[error: Bash outcome unknown; not retried. Restart to see the event offset.]",
+                else => |provider_err| formatProviderError(provider_err),
+            };
+            try app.appendEntry(.literal, message);
             return;
         };
         defer response.deinit(self.allocator);
@@ -485,6 +512,8 @@ const ActiveTurn = struct {
     reasoning_effort: ?provider_mod.ReasoningEffort = null,
     messages: []OwnedMessage,
     produced_messages: std.ArrayList(OwnedMessage) = .empty,
+    journal: ?*event_log.SessionWriter,
+    request_offset: ?event_log.Offset = null,
     inbox: std.ArrayList([]u8) = .empty,
     notify_write_fd: std.posix.fd_t,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -494,7 +523,7 @@ const ActiveTurn = struct {
     notified_thinking: bool = false,
     text_stream: BlockStreamBuffer = .{},
     ui_updates: std.ArrayList(UiUpdate) = .empty,
-    result: ?(ChatProvider.Error!ChatResponse) = null,
+    result: ?(TurnError!ChatResponse) = null,
     thread: std.Thread = undefined,
 
     fn pushUiUpdate(self: *ActiveTurn, update: UiUpdate) bool {
@@ -558,7 +587,10 @@ const ActiveTurn = struct {
                 self.notified_thinking = false;
                 should_notify = true;
             }
-            const maybe_prefix = self.text_stream.appendAndTakePrefix(self.allocator, chunk) catch return false;
+            const maybe_prefix = if (self.journal == null)
+                self.text_stream.appendAndTakePrefix(self.allocator, chunk) catch return false
+            else
+                null;
             if (maybe_prefix) |copy| {
                 self.ui_updates.append(self.allocator, .{ .stream_prefix = copy }) catch {
                     self.allocator.free(copy);
@@ -612,8 +644,9 @@ const ActiveTurn = struct {
             }
             const copy = try self.allocator.dupe(u8, text);
             errdefer self.allocator.free(copy);
+            try self.produced_messages.ensureUnusedCapacity(self.allocator, 1);
             try working.append(self.allocator, .{ .role = .user, .content = text });
-            try self.produced_messages.append(self.allocator, .{ .role = .user, .content = copy });
+            self.produced_messages.appendAssumeCapacity(.{ .role = .user, .content = copy });
         }
         return true;
     }
@@ -672,19 +705,21 @@ const ActiveTurn = struct {
         working: *std.ArrayList(OwnedMessage),
         parking_lot: *tools_mod.ParkingLot,
         calls: []const ToolCall,
-    ) ChatProvider.Error!void {
+        bash_journal: ?tools_mod.BashJournal,
+    ) TurnError!void {
         for (calls) |call| {
             if (self.cancelled.load(.acquire)) return error.Cancelled;
 
             const start_card = try tools_mod.makeRunningCard(self.allocator, self.io, call);
             if (!self.pushUiUpdate(.{ .tool_started = start_card })) return error.OutOfMemory;
 
-            const exec = try tools_mod.executeToolCallWithParkingLot(
+            const exec = try tools_mod.executeTurnToolCall(
                 self.allocator,
                 self.io,
                 call,
                 &self.cancelled,
                 parking_lot,
+                bash_journal,
             );
             defer exec.deinit(self.allocator);
 
@@ -695,22 +730,54 @@ const ActiveTurn = struct {
             const done_card = try tools_mod.makeFinishedCard(self.allocator, call, exec);
             if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
 
-            const content = try self.allocator.dupe(u8, exec.output_json);
-            errdefer self.allocator.free(content);
-            const tool_call_id = try self.allocator.dupe(u8, call.id);
-            errdefer self.allocator.free(tool_call_id);
-            const tool_name = try self.allocator.dupe(u8, call.name);
-            errdefer self.allocator.free(tool_name);
-            try self.appendTurnMessage(working, .{
-                .role = .tool,
-                .content = content,
-                .tool_call_id = tool_call_id,
-                .tool_name = tool_name,
-            });
+            const message: OwnedMessage = blk: {
+                const content = try self.allocator.dupe(u8, exec.output_json);
+                errdefer self.allocator.free(content);
+                const tool_call_id = try self.allocator.dupe(u8, call.id);
+                errdefer self.allocator.free(tool_call_id);
+                break :blk .{
+                    .role = .tool,
+                    .content = content,
+                    .tool_call_id = tool_call_id,
+                    .tool_name = try self.allocator.dupe(u8, call.name),
+                };
+            };
+            try self.appendTurnMessage(working, message);
         }
     }
 
-    fn runLoop(self: *ActiveTurn) ChatProvider.Error!ChatResponse {
+    fn recordReply(self: *ActiveTurn, response: ChatResponse, elapsed_ms: u64, is_final: bool) TurnError!?event_log.Offset {
+        const journal = self.journal orelse return null;
+        const calls = try self.allocator.alloc(event_log.ToolCall, response.tool_calls.len);
+        defer self.allocator.free(calls);
+        for (calls, response.tool_calls) |*dst, src| {
+            dst.* = .{ .id = src.id, .name = src.name, .arguments = src.arguments };
+        }
+        const maybe_usage: ?event_log.Usage = if (response.usage.prompt_tokens != null or
+            response.usage.completion_tokens != null or
+            response.usage.reasoning_tokens != null)
+            .{
+                .prompt_tokens = response.usage.prompt_tokens,
+                .completion_tokens = response.usage.completion_tokens,
+                .reasoning_tokens = response.usage.reasoning_tokens,
+            }
+        else
+            null;
+        return try journal.append(.{ .model_reply = .{
+            .model = response.model,
+            .kind = if (calls.len == 0) .answer else .tool_calls,
+            .text = response.text,
+            .tool_calls = calls,
+            .request = self.request_offset,
+            .reasoning = response.reasoning,
+            .reasoning_effort = if (self.reasoning_effort) |e| e.wireName() else null,
+            .usage = maybe_usage,
+            .elapsed_ms = elapsed_ms,
+            .final = is_final,
+        } });
+    }
+
+    fn runLoop(self: *ActiveTurn) TurnError!ChatResponse {
         var parking_lot = tools_mod.ParkingLot{};
         defer parking_lot.deinit(self.allocator);
 
@@ -735,6 +802,7 @@ const ActiveTurn = struct {
             const wire = try toWireMessages(self.allocator, self.system_prompt, working.items);
             defer self.allocator.free(wire);
 
+            const call_started = std.Io.Clock.awake.now(self.io);
             const response = try self.provider.complete(self.allocator, self.io, .{
                 .messages = wire,
                 .tools = self.tools,
@@ -749,13 +817,31 @@ const ActiveTurn = struct {
                     .onDelta = ActiveTurn.onReasoningDelta,
                 },
             });
+            const signed_ms = call_started.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds();
+            const reply_elapsed_ms: u64 = if (signed_ms > 0) @intCast(signed_ms) else 0;
+
+            var keep_response = false;
+            defer if (!keep_response) response.deinit(self.allocator);
+            if (self.cancelled.load(.acquire)) return error.Cancelled;
+            if (self.journal != null) {
+                var seen: std.StringHashMapUnmanaged(void) = .empty;
+                defer seen.deinit(self.allocator);
+                for (response.tool_calls) |call| {
+                    const entry = try seen.getOrPut(self.allocator, call.id);
+                    if (entry.found_existing) return error.InvalidResponse;
+                }
+            }
+            const lot_non_empty = parking_lot.count() > 0;
+            const inbox_waiting = self.hasPendingInbox();
+            const is_final = response.tool_calls.len == 0 and !inbox_waiting and !lot_non_empty;
+            const reply = try self.recordReply(response, reply_elapsed_ms, is_final);
 
             if (response.tool_calls.len == 0) {
-                const inbox_waiting = self.hasPendingInbox();
-                const lot_non_empty = parking_lot.count() > 0;
-                if (!inbox_waiting and !lot_non_empty) return response;
+                if (is_final) {
+                    keep_response = true;
+                    return response;
+                }
 
-                defer response.deinit(self.allocator);
                 try self.flushInterimReasoning(response.reasoning);
                 if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
                     try self.flushInterimProse(response.text);
@@ -774,24 +860,28 @@ const ActiveTurn = struct {
                 }
                 continue;
             }
-            defer response.deinit(self.allocator);
             parking_nudges = 0;
             tool_steps += 1;
 
             try self.flushInterimReasoning(response.reasoning);
             try self.flushInterimProse(response.text);
 
-            const assistant_content = try self.allocator.dupe(u8, response.text);
-            errdefer self.allocator.free(assistant_content);
-            const assistant_calls = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls);
-            errdefer provider_mod.freeToolCalls(self.allocator, assistant_calls);
-            try self.appendTurnMessage(&working, .{
-                .role = .assistant,
-                .content = assistant_content,
-                .tool_calls = assistant_calls,
-            });
+            const assistant: OwnedMessage = blk: {
+                const content = try self.allocator.dupe(u8, response.text);
+                errdefer self.allocator.free(content);
+                break :blk .{
+                    .role = .assistant,
+                    .content = content,
+                    .tool_calls = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls),
+                };
+            };
+            try self.appendTurnMessage(&working, assistant);
 
-            try self.executeTurnToolCalls(&working, &parking_lot, response.tool_calls);
+            const bash_journal: ?tools_mod.BashJournal = if (self.journal) |writer| .{
+                .writer = writer,
+                .execution = try writer.append(.{ .execution = .{ .reply = reply.? } }),
+            } else null;
+            try self.executeTurnToolCalls(&working, &parking_lot, response.tool_calls, bash_journal);
         }
 
         const model_copy = try self.allocator.dupe(u8, "simplex");
@@ -873,7 +963,19 @@ pub const TurnWorker = struct {
         provider: ChatProvider,
     ) !bool {
         if (self.active != null) return false;
+        const had_review_notes = app.pendingAnnotationCount() > 0;
         if (!try session.beginTurn(app)) return false;
+        var req_offset: ?event_log.Offset = null;
+        if (session.journal) |journal| {
+            const user = session.history.items[session.history.items.len - 1];
+            req_offset = journal.append(.{ .user_request = .{
+                .text = user.content,
+                .source = if (had_review_notes) .review else .prompt,
+            } }) catch |err| {
+                try session.applyResult(app, err);
+                return true;
+            };
+        }
 
         const snapshot = try session.snapshotHistory(self.allocator);
         errdefer freeOwnedMessages(self.allocator, snapshot);
@@ -889,6 +991,8 @@ pub const TurnWorker = struct {
             .tools = session.tools,
             .reasoning_effort = session.reasoning_effort,
             .messages = snapshot,
+            .journal = session.journal,
+            .request_offset = req_offset,
             .notify_write_fd = self.wake_pipe.write_fd,
         };
 
@@ -897,20 +1001,21 @@ pub const TurnWorker = struct {
         return true;
     }
 
-    pub fn enqueueUserMessage(self: *TurnWorker, text: []const u8) error{OutOfMemory}!bool {
+    pub fn enqueueUserMessage(self: *TurnWorker, text: []const u8) (error{OutOfMemory} || event_log.WriteError)!bool {
         const turn = self.active orelse return false;
         if (turn.completed.load(.acquire)) return false;
 
-        const duped = try self.allocator.dupe(u8, text);
-        errdefer self.allocator.free(duped);
-
         turn.mutex.lockUncancelable(turn.io);
         defer turn.mutex.unlock(turn.io);
-        if (turn.completed.load(.acquire)) {
-            self.allocator.free(duped);
-            return false;
-        }
-        try turn.inbox.append(self.allocator, duped);
+        if (turn.completed.load(.acquire)) return false;
+        try turn.inbox.ensureUnusedCapacity(self.allocator, 1);
+        const duped = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(duped);
+        if (turn.journal) |journal| _ = try journal.append(.{ .user_request = .{
+            .text = text,
+            .source = .mid_turn,
+        } });
+        turn.inbox.appendAssumeCapacity(duped);
         return true;
     }
 
@@ -1205,7 +1310,7 @@ test "sends batched margin annotations as one model review turn and keeps notes 
     try session.finishTurn(io, &app, fake.chatProvider());
 
     try app.prepareLayout(window.cols);
-    const clause_row: usize = 10;
+    const clause_row: usize = 9;
     try std.testing.expect(app.handleMouse(window, .press, clause_row, 2));
     try std.testing.expect(app.handleMouse(window, .drag, clause_row, 27));
     try std.testing.expect(app.handleMouse(window, .release, clause_row, 27));
@@ -1303,15 +1408,17 @@ test "publishes completed markdown blocks while turn is still streaming and keep
     try std.testing.expectEqual(@as(usize, 2), session.history.items.len);
 }
 
-test "executes scripted multi-step bash tool call, feeds output back to model, and displays final answer" {
+test "a Bash turn feeds output back to the model and reopens with durable linked records" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
 
     const tool_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
         .{
             .id = "call_echo",
             .name = "bash",
-            .arguments = "{\"reasoning\":\"verify printf output\",\"command\":\"printf simplex_tool_ok\"}",
+            .arguments = "{\"reasoning\":\"verify printf output\",\"command\":\"printf simplex_tool_ok; printf diagnostic >&2; exit 7\"}",
         },
     };
     const steps = [_]provider_mod.ScriptedChatProvider.Step{
@@ -1332,18 +1439,17 @@ test "executes scripted multi-step bash tool call, feeds output back to model, a
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
 
-    typeText(&app, "run echo");
-    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
-
-    var poll_fds = [1]std.posix.pollfd{.{
-        .fd = worker.wakeFd().?,
-        .events = std.posix.POLL.IN,
-        .revents = 0,
-    }};
-    while (worker.isBusy()) {
-        _ = try std.posix.poll(&poll_fds, 1000);
-        _ = try worker.pollCompletion(&session, &app);
-    }
+    const session_id = blk: {
+        var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+        defer journal.close();
+        try session.attachJournal(&app, &journal);
+        typeText(&app, "run echo");
+        try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+        try waitForTurn(&worker, &session, &app);
+        break :blk try allocator.dupe(u8, journal.currentSessionId());
+    };
+    defer allocator.free(session_id);
+    session.journal = null;
 
     try std.testing.expectEqual(@as(usize, 2), fake.recordedCount());
     const second_call = fake.recordedMessages(1);
@@ -1360,6 +1466,182 @@ test "executes scripted multi-step bash tool call, feeds output back to model, a
     }
     try std.testing.expect(saw_tool_card);
     try std.testing.expectEqual(@as(usize, 4), session.history.items.len);
+
+    var log = try event_log.Log.openSession(allocator, io, tmp.dir, session_id);
+    defer log.close();
+    const events = try log.offsets(allocator, 0);
+    defer allocator.free(events);
+    try std.testing.expectEqual(@as(usize, 7), events.len);
+    const request = try log.read(allocator, events[1]);
+    defer request.deinit();
+    try std.testing.expectEqualStrings("run echo", request.value.event.user_request.text);
+    try std.testing.expectEqual(.prompt, request.value.event.user_request.source);
+    const reply = try log.read(allocator, events[2]);
+    defer reply.deinit();
+    const recorded_reply = reply.value.event.model_reply;
+    try std.testing.expectEqual(.tool_calls, recorded_reply.kind);
+    try std.testing.expectEqualStrings("gpt-5.3-codex", recorded_reply.model);
+    try std.testing.expectEqualStrings("Checking with bash.", recorded_reply.text);
+    try std.testing.expectEqual(@as(usize, 1), recorded_reply.tool_calls.len);
+    try std.testing.expectEqualStrings("call_echo", recorded_reply.tool_calls[0].id);
+    const execution = try log.read(allocator, events[3]);
+    defer execution.deinit();
+    try std.testing.expectEqual(events[2], execution.value.event.execution.reply);
+    const call = try log.read(allocator, events[4]);
+    defer call.deinit();
+    try std.testing.expectEqual(events[3], call.value.event.bash_call.execution);
+    try std.testing.expectEqualStrings("printf simplex_tool_ok; printf diagnostic >&2; exit 7", call.value.event.bash_call.command);
+    const result = try log.read(allocator, events[5]);
+    defer result.deinit();
+    const bash_result = result.value.event.bash_result;
+    try std.testing.expectEqual(events[4], bash_result.call);
+    try std.testing.expectEqual(@as(i32, 7), bash_result.exit_code);
+    try std.testing.expectEqualStrings("simplex_tool_ok", bash_result.stdout);
+    try std.testing.expectEqualStrings("diagnostic", bash_result.stderr);
+    const answer = try log.read(allocator, events[6]);
+    defer answer.deinit();
+    try std.testing.expectEqual(.answer, answer.value.event.model_reply.kind);
+    try std.testing.expectEqualStrings("Observed simplex_tool_ok from bash.", answer.value.event.model_reply.text);
+    const unknown = try log.unknownBashCalls(allocator);
+    defer allocator.free(unknown);
+    try std.testing.expectEqual(@as(usize, 0), unknown.len);
+}
+
+fn waitForTurn(worker: *TurnWorker, session: *Session, app: *App) !void {
+    var fds = [1]std.posix.pollfd{.{ .fd = worker.wakeFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+    const io = std.testing.io;
+    const start = std.Io.Clock.awake.now(io).toMilliseconds();
+    while (worker.isBusy()) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() - start > 5000) return error.TurnTimedOut;
+        _ = try std.posix.poll(&fds, 50);
+        _ = try worker.pollCompletion(session, app);
+    }
+}
+
+fn checkBashLogFailure(comptime event_name: []const u8, comptime bash_runs: bool) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Fault = struct {
+        fn write(ctx: ?*anyopaque, file: std.Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
+            for (data) |bytes| {
+                if (std.mem.indexOf(u8, bytes, "\"" ++ event_name ++ "\":") != null) return error.NoSpaceLeft;
+            }
+            return std.testing.io.vtable.fileWritePositional(ctx, file, header, data, splat, offset);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    const command = try std.fmt.allocPrint(allocator, "printf x >> \"{s}/fixture\"", .{path_buf[0..path_len]});
+    defer allocator.free(command);
+    const args = try std.json.Stringify.valueAlloc(allocator, .{ .command = command }, .{});
+    defer allocator.free(args);
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "mutate", .name = "bash", .arguments = args }} } },
+        .{ .reply = "Bash result received." },
+    };
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "scripted", &steps);
+    defer fake.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "fixture", .data = "" });
+    const crashed_sid = blk: {
+        var vtable = io.vtable.*;
+        vtable.fileWritePositional = Fault.write;
+        var journal = try event_log.SessionWriter.open(allocator, .{ .userdata = io.userdata, .vtable = &vtable }, tmp.dir);
+        defer journal.close();
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        try session.attachJournal(&app, &journal);
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+
+        typeText(&app, "update fixture");
+        try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+        try waitForTurn(&worker, &session, &app);
+        try std.testing.expectEqualStrings(log_write_message, app.entryText(app.entryCount() - 1));
+        try std.testing.expectEqual(@as(usize, 1), fake.recordedCount());
+        break :blk try allocator.dupe(u8, journal.currentSessionId());
+    };
+    defer allocator.free(crashed_sid);
+
+    var unresolved: ?event_log.Offset = null;
+    for (0..2) |launch| {
+        var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+        defer journal.close();
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        try session.attachJournal(&app, &journal);
+
+        if (bash_runs) {
+            var crashed_log = try event_log.Log.openReadOnly(allocator, io, tmp.dir, crashed_sid);
+            defer crashed_log.close();
+            const events = try crashed_log.offsets(allocator, null);
+            defer allocator.free(events);
+            try std.testing.expectEqual(@as(usize, 5), events.len);
+            if (launch == 0) unresolved = events[4];
+            try std.testing.expectEqual(unresolved.?, events[4]);
+            var notice: [256]u8 = undefined;
+            const expected = try std.fmt.bufPrint(
+                &notice,
+                "Bash call in session {s} at event offset {d}: outcome unknown. Not retried.",
+                .{ crashed_sid, unresolved.? },
+            );
+            try std.testing.expectEqual(@as(usize, 1), app.entryCount());
+            try std.testing.expectEqualStrings(expected, app.entryText(0));
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), app.entryCount());
+        }
+        const fixture = try tmp.dir.readFileAlloc(io, "fixture", allocator, .limited(10));
+        defer allocator.free(fixture);
+        try std.testing.expectEqualStrings(if (bash_runs) "x" else "", fixture);
+    }
+}
+
+test "a failed Bash call append stops the command before it touches the workspace" {
+    try checkBashLogFailure("bash_call", false);
+}
+
+test "a failed Bash result append withholds the result, and restart reports the offset without repeating the side effect" {
+    try checkBashLogFailure("bash_result", true);
+}
+
+test "a duplicate tool ID in a model reply is rejected before any command runs" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path);
+    const command = try std.fmt.allocPrint(allocator, "printf x >> \"{s}/fixture\"", .{path[0..path_len]});
+    defer allocator.free(command);
+    const args = try std.json.Stringify.valueAlloc(allocator, .{ .command = command }, .{});
+    defer allocator.free(args);
+    const duplicate: provider_mod.ScriptedChatProvider.ScriptedToolCall = .{ .id = "same", .name = "bash", .arguments = args };
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &.{ duplicate, duplicate } } },
+    };
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "scripted", &steps);
+    defer fake.deinit();
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "update fixture once");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+    try waitForTurn(&worker, &session, &app);
+    try std.testing.expectEqualStrings("[error: invalid response]", app.entryText(app.entryCount() - 1));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "fixture", .{}));
 }
 
 test "turn cannot end until parked items in the parking lot are cleared" {
@@ -1551,7 +1833,7 @@ test "streaming turn shows Thinking during reasoning deltas and switches back to
     }};
     _ = try std.posix.poll(&poll_fds, 1000);
     _ = try worker.pollCompletion(&session, &app);
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Thinking") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "Thinking") != null);
 
     fake.release_answer.store(true, .release);
     while (!fake.saw_answer_stage.load(.acquire)) {
@@ -1559,7 +1841,7 @@ test "streaming turn shows Thinking during reasoning deltas and switches back to
     }
     _ = try std.posix.poll(&poll_fds, 1000);
     _ = try worker.pollCompletion(&session, &app);
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Working") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "Working") != null);
 
     fake.release_finish.store(true, .release);
     while (worker.isBusy()) {

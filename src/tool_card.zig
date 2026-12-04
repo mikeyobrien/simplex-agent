@@ -279,6 +279,8 @@ fn applyMutedTone(
 ) error{OutOfMemory}![]u8 {
     const base_fg = if (state == .failed) ansi_failed_reason_fg else ansi_reason_fg;
     const default_fg = codeshape.palette.default_fg;
+    const bold = codeshape.palette.bold;
+    const normal_weight = codeshape.palette.normal_weight;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -291,6 +293,18 @@ fn applyMutedTone(
         if (std.mem.startsWith(u8, line[index..], default_fg)) {
             try out.appendSlice(allocator, base_fg);
             index += default_fg.len;
+            continue;
+        }
+        if (state != .failed and std.mem.startsWith(u8, line[index..], bold)) {
+            try out.appendSlice(allocator, normal_weight);
+            try out.appendSlice(allocator, bold);
+            index += bold.len;
+            continue;
+        }
+        if (state != .failed and std.mem.startsWith(u8, line[index..], normal_weight)) {
+            try out.appendSlice(allocator, normal_weight);
+            try out.appendSlice(allocator, ansi_dim);
+            index += normal_weight.len;
             continue;
         }
         try out.append(allocator, line[index]);
@@ -353,27 +367,29 @@ fn buildHead(
     reason: []const u8,
     color: bool,
 ) error{OutOfMemory}![]u8 {
-    if (!color) {
-        return if (reason.len > 0)
-            std.fmt.allocPrint(allocator, "{s} {s}", .{ glyph, reason })
-        else
-            allocator.dupe(u8, glyph);
+    if (reason.len == 0) {
+        if (!color) return allocator.dupe(u8, glyph);
+        return switch (state) {
+            .running => std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_cyan, glyph, ansi_reset }),
+            .success => std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_dim, glyph, ansi_reset }),
+            .failed => std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_red, glyph, ansi_reset }),
+        };
     }
 
-    return switch (state) {
-        .running => if (reason.len > 0)
-            std.fmt.allocPrint(allocator, "{s}{s}{s} {s}{s}{s}", .{ ansi_cyan, glyph, ansi_reset, ansi_dim, reason, ansi_reset })
-        else
-            std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_cyan, glyph, ansi_reset }),
-        .success => if (reason.len > 0)
-            std.fmt.allocPrint(allocator, "{s}{s} {s}{s}", .{ ansi_dim, glyph, reason, ansi_reset })
-        else
-            std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_dim, glyph, ansi_reset }),
-        .failed => if (reason.len > 0)
-            std.fmt.allocPrint(allocator, "{s}{s}{s} {s}", .{ ansi_red, glyph, ansi_reset, reason })
-        else
-            std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_red, glyph, ansi_reset }),
-    };
+    const highlighted = try codeshape.highlightProse(allocator, reason, false);
+    defer allocator.free(highlighted);
+
+    if (!color) {
+        const plain = try codeshape.stripAnsi(allocator, highlighted);
+        defer allocator.free(plain);
+        return std.fmt.allocPrint(allocator, "{s} {s}", .{ glyph, plain });
+    }
+
+    const glyph_prefix = try buildGlyphPrefix(allocator, state, glyph, true);
+    defer allocator.free(glyph_prefix);
+    const toned = try applyMutedTone(allocator, highlighted, state);
+    defer allocator.free(toned);
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ glyph_prefix, toned });
 }
 
 fn buildTail(
@@ -428,12 +444,15 @@ fn appendExpandedLines(
 ) error{OutOfMemory}!void {
     const trimmed_cmd = std.mem.trimEnd(u8, card.command, " \t\r\n");
     if (trimmed_cmd.len > 0) {
+        const glyph = toolGlyph(card.tool_name);
+        var glyph_prefix_buf: [8]u8 = undefined;
+        const first_prefix = std.fmt.bufPrint(&glyph_prefix_buf, "{s} ", .{glyph}) catch "$ ";
         var cmd_lines = std.mem.splitScalar(u8, trimmed_cmd, '\n');
         var line_idx: usize = 0;
         while (cmd_lines.next()) |raw_line| : (line_idx += 1) {
             const expanded = try expandTabs(allocator, std.mem.trimEnd(u8, raw_line, "\r"));
             defer allocator.free(expanded);
-            const prefix = if (line_idx == 0) "$ " else "  ";
+            const prefix = if (line_idx == 0) first_prefix else "  ";
             const raw = if (color)
                 try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}", .{ indent, ansi_cyan, prefix, expanded, ansi_reset })
             else
@@ -689,4 +708,55 @@ test "formats sub-second completed tool durations in milliseconds while keeping 
     try std.testing.expectEqualStrings("999ms", formatElapsed(&buf, 999, true));
     try std.testing.expectEqualStrings("1s", formatElapsed(&buf, 1000, true));
     try std.testing.expectEqualStrings("<1s", formatElapsed(&buf, 250, false));
+}
+
+test "renders recall tool card collapsed by default and expands matches directly without redundant query line" {
+    const allocator = std.testing.allocator;
+    const card = ToolCard{
+        .tool_name = @constCast("recall"),
+        .reasoning = @constCast("recall \"LOSSLESS_TAIL_OK\" (2 matches)"),
+        .command = @constCast(""),
+        .output = @constCast("1. bash result\n   exit 0 · LOSSLESS_TAIL_OK"),
+        .state = .success,
+        .elapsed_ms = 3,
+    };
+
+    const collapsed = try renderCard(allocator, card, 60, false, false, 0, .codeshape, null);
+    defer codeshape.freeRows(allocator, collapsed);
+    try std.testing.expectEqual(@as(usize, 1), collapsed.len);
+    try std.testing.expectEqualStrings("? recall \"LOSSLESS_TAIL_OK\" (2 matches)  3ms", collapsed[0]);
+
+    const expanded = try renderCard(allocator, card, 60, false, true, 0, .codeshape, null);
+    defer codeshape.freeRows(allocator, expanded);
+    try std.testing.expectEqual(@as(usize, 3), expanded.len);
+    try std.testing.expectEqualStrings("? recall \"LOSSLESS_TAIL_OK\" (2 matches)  3ms", expanded[0]);
+    try std.testing.expectEqualStrings("  1. bash result", expanded[1]);
+    try std.testing.expectEqualStrings("     exit 0 · LOSSLESS_TAIL_OK", expanded[2]);
+}
+
+test "renders Markdown inline code and bold inside tool reasoning in both single-line and CodeShape modes" {
+    const allocator = std.testing.allocator;
+    const card = ToolCard{
+        .tool_name = @constCast("bash"),
+        .reasoning = @constCast("`git status` to verify **clean** working tree"),
+        .command = @constCast("git status --short"),
+        .output = @constCast(""),
+        .state = .success,
+        .exit_code = 0,
+        .elapsed_ms = 12,
+    };
+
+    const single = try renderCard(allocator, card, 80, true, false, 0, .single_line, null);
+    defer codeshape.freeRows(allocator, single);
+    try std.testing.expectEqual(@as(usize, 1), single.len);
+    try std.testing.expect(std.mem.indexOf(u8, single[0], codeshape.palette.inline_code ++ "git status") != null);
+    try std.testing.expect(std.mem.indexOf(u8, single[0], codeshape.palette.normal_weight ++ codeshape.palette.bold ++ "clean" ++ codeshape.palette.normal_weight ++ ansi_dim) != null);
+    const single_plain = try codeshape.stripAnsi(allocator, single[0]);
+    defer allocator.free(single_plain);
+    try std.testing.expectEqualStrings("$ git status to verify clean working tree  12ms", single_plain);
+
+    const shaped = try renderCard(allocator, card, 80, true, false, 0, .codeshape, null);
+    defer codeshape.freeRows(allocator, shaped);
+    try std.testing.expect(std.mem.indexOf(u8, shaped[0], codeshape.palette.inline_code ++ "git status") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shaped[0], codeshape.palette.normal_weight ++ codeshape.palette.bold ++ "clean" ++ codeshape.palette.normal_weight ++ ansi_dim) != null);
 }

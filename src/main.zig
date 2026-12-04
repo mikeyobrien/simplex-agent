@@ -12,6 +12,7 @@ const commands_mod = @import("commands.zig");
 const composer_mod = @import("composer.zig");
 const config_mod = @import("config.zig");
 const event_log_mod = @import("event_log.zig");
+const recall_mod = @import("recall.zig");
 const instructions_mod = @import("instructions.zig");
 const openai_compat_mod = @import("openai_compat.zig");
 const provider_mod = @import("provider.zig");
@@ -89,7 +90,7 @@ const EffectiveOptions = struct {
     tool_reasoning: tool_card_mod.ToolReasoningMode,
     tool_reasoning_lines: ?usize,
     show_reasoning: bool,
-    effort: ?provider_mod.ReasoningEffort,
+    effort: provider_mod.ReasoningEffort,
 };
 
 fn parseCliCommand(args: []const [:0]const u8) CliCommand {
@@ -199,19 +200,19 @@ fn resolveEffectiveOptions(
     };
     const tool_reasoning_lines: ?usize = if (raw_lines) |n| (if (n > 0) n else null) else null;
 
-    const effort: ?provider_mod.ReasoningEffort = if (flags.effort) |flag_effort|
+    const effort: provider_mod.ReasoningEffort = if (flags.effort) |flag_effort|
         switch (flag_effort) {
-            .default => null,
+            .default => config_mod.default_effort,
             .level => |level| level,
         }
     else if (environ_map.get("SIMPLEX_EFFORT")) |raw|
         switch (config_mod.parseEffortSetting(raw)) {
-            .default => null,
+            .default => config_mod.default_effort,
             .level => |level| level,
-            .invalid => cfg.effort,
+            .invalid => cfg.effort orelse config_mod.default_effort,
         }
     else
-        cfg.effort;
+        cfg.effort orelse config_mod.default_effort;
 
     const show_reasoning = flags.show_reasoning orelse blk: {
         if (environ_map.get("SIMPLEX_REASONING")) |raw| {
@@ -391,7 +392,7 @@ fn runConfigCommand(
                 if (opts.show_reasoning) "on" else "off",
                 opts.tool_reasoning.name(),
                 lines_label,
-                if (opts.effort) |e| e.wireName() else "default",
+                opts.effort.wireName(),
                 environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider orelse "auto",
                 environ_map.get("SIMPLEX_MODEL") orelse cfg.model orelse "default",
                 environ_map.get("SIMPLEX_BASE_URL") orelse cfg.base_url orelse default_base_url,
@@ -492,7 +493,7 @@ fn runAuthCommand(
             \\  simplex-agent --reasoning / --no-reasoning Show or hide model reasoning
             \\  simplex-agent --tool-reasoning <mode>      Set tool reasoning (single_line, codeshape)
             \\  simplex-agent --tool-reasoning-lines <n>   Max collapsed reasoning lines (0 = unlimited)
-            \\  simplex-agent --effort <level>             Set reasoning effort (default, none, minimal, low, medium, high, xhigh)
+            \\  simplex-agent --effort <level>             Set reasoning effort (none, minimal, low, medium, high, xhigh)
             \\  simplex-agent config [set|unset] [...]     Show or edit .simplex/config.json
             \\  simplex-agent login                        Sign in with ChatGPT OAuth
             \\  simplex-agent login --no-browser           Print OAuth URL without opening browser
@@ -710,7 +711,14 @@ const Runtime = struct {
                     if (pending.len > 0 and pending[0] != '/') {
                         const expanded = try self.app.expandPendingText(self.allocator);
                         defer self.allocator.free(expanded);
-                        if (try self.worker.enqueueUserMessage(expanded)) {
+                        const enqueued = self.worker.enqueueUserMessage(expanded) catch |err| switch (err) {
+                            error.EventLogWriteFailed => {
+                                try self.app.appendEntry(.literal, chat_mod.log_write_message);
+                                return .{ .dirty = true };
+                            },
+                            else => |other| return other,
+                        };
+                        if (enqueued) {
                             self.session.reasoning_entry_index = null;
                             self.session.streaming_entry_index = null;
                             try self.app.send();
@@ -882,7 +890,7 @@ pub fn main(init: std.process.Init) !void {
     app.setToolReasoningLines(opts.tool_reasoning_lines);
     app.setShowReasoning(opts.show_reasoning);
     try app.setModelLabel(active_provider.modelName());
-    app.setEffortLabel(if (opts.effort) |e| e.wireName() else "default");
+    app.setEffortLabel(opts.effort.wireName());
 
     const loaded_instructions = try instructions_mod.loadForWorkspace(
         allocator,
@@ -897,6 +905,17 @@ pub fn main(init: std.process.Init) !void {
     session.system_prompt = loaded_instructions.system_prompt;
     session.tools = tools_mod.toolsForMode(opts.tool_reasoning);
     session.reasoning_effort = opts.effort;
+
+    var journal = event_log_mod.SessionWriter.openWithMeta(allocator, io, .cwd(), .{
+        .provider = active_provider.providerName(),
+        .model = active_provider.modelName(),
+        .effort = opts.effort.wireName(),
+    }) catch |err| {
+        std.log.err("cannot open .simplex/sessions/: {s}", .{@errorName(err)});
+        return err;
+    };
+    defer journal.close();
+    try session.attachJournal(&app, &journal);
 
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
@@ -1047,6 +1066,7 @@ test {
     std.testing.refAllDecls(composer_mod);
     std.testing.refAllDecls(config_mod);
     std.testing.refAllDecls(event_log_mod);
+    std.testing.refAllDecls(recall_mod);
     std.testing.refAllDecls(instructions_mod);
     std.testing.refAllDecls(openai_compat_mod);
     std.testing.refAllDecls(provider_mod);

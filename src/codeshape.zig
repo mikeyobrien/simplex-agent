@@ -8,6 +8,7 @@ pub const nextColumnEnd = highlight.nextColumnEnd;
 pub const renderedProseWidth = highlight.renderedProseWidth;
 pub const stripAnsi = highlight.stripAnsi;
 pub const utf8SequenceLen = highlight.utf8SequenceLen;
+pub const highlightProse = highlight.highlightProse;
 
 const RowKind = highlight.RowKind;
 const ShapedRow = highlight.ShapedRow;
@@ -1919,12 +1920,66 @@ fn appendHardWrapped(
         return;
     }
 
+    var lead_spaces: usize = 0;
+    while (lead_spaces < line.len and line[lead_spaces] == ' ') : (lead_spaces += 1) {}
+    const cont_indent: usize = if (lead_spaces > 0 and lead_spaces + 4 <= width) lead_spaces else 0;
+
     var remaining = line;
+    var is_first = true;
     while (remaining.len > 0) {
-        const chunk_len = nextColumnEnd(remaining, width);
-        try out.append(allocator, try allocator.dupe(u8, remaining[0..chunk_len]));
-        remaining = remaining[chunk_len..];
+        const prefix_len: usize = if (is_first) 0 else cont_indent;
+        const budget = width - prefix_len;
+        const hard_end = nextColumnEnd(remaining, budget);
+        if (hard_end >= remaining.len) {
+            try appendIndentedRow(allocator, out, prefix_len, remaining);
+            break;
+        }
+
+        const min_break: usize = if (is_first) lead_spaces else 0;
+        var split_at: ?usize = null;
+        if (hard_end < remaining.len and remaining[hard_end] == ' ') {
+            if (hard_end > min_break) split_at = hard_end;
+        }
+        if (split_at == null) {
+            var idx = hard_end;
+            while (idx > min_break) {
+                idx -= 1;
+                if (remaining[idx] == ' ') {
+                    split_at = idx;
+                    break;
+                }
+            }
+        }
+
+        if (split_at) |sp| {
+            const slice = std.mem.trimEnd(u8, remaining[0..sp], " ");
+            try appendIndentedRow(allocator, out, prefix_len, slice);
+            var next_start = sp;
+            while (next_start < remaining.len and remaining[next_start] == ' ') : (next_start += 1) {}
+            remaining = remaining[next_start..];
+        } else {
+            const chunk_len = @max(hard_end, 1);
+            try appendIndentedRow(allocator, out, prefix_len, remaining[0..chunk_len]);
+            remaining = remaining[chunk_len..];
+        }
+        is_first = false;
     }
+}
+
+fn appendIndentedRow(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList([]u8),
+    indent: usize,
+    text: []const u8,
+) error{OutOfMemory}!void {
+    if (indent == 0) {
+        try out.append(allocator, try allocator.dupe(u8, text));
+        return;
+    }
+    const row = try allocator.alloc(u8, indent + text.len);
+    @memset(row[0..indent], ' ');
+    @memcpy(row[indent..], text);
+    try out.append(allocator, row);
 }
 
 test "formats documented subordinate clause example at default width" {
@@ -2279,6 +2334,19 @@ test "displays literal payloads verbatim even when containing English sentences"
 
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     try std.testing.expectEqualStrings(input, rows[0]);
+}
+
+test "word-wraps long literal lines at spaces while preserving hanging indentation" {
+    const allocator = std.testing.allocator;
+    const input = "   The inline preview was truncated cleanly here.";
+
+    const rows = try formatLiteral(allocator, input, 24);
+    defer freeRows(allocator, rows);
+
+    try std.testing.expectEqual(@as(usize, 3), rows.len);
+    try std.testing.expectEqualStrings("   The inline preview", rows[0]);
+    try std.testing.expectEqualStrings("   was truncated cleanly", rows[1]);
+    try std.testing.expectEqualStrings("   here.", rows[2]);
 }
 
 test "never linebreaks filepaths or links in prose and keeps inline code styling intact" {
