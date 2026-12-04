@@ -103,6 +103,7 @@ pub const Session = struct {
     history: std.ArrayList(OwnedMessage) = .empty,
     tools: []const ToolDefinition = tools_mod.default_tools[0..],
     system_prompt: ?[]const u8 = null,
+    reasoning_effort: ?provider_mod.ReasoningEffort = null,
     streaming_entry_index: ?usize = null,
     active_tool_entry_index: ?usize = null,
 
@@ -131,7 +132,9 @@ pub const Session = struct {
         self.active_tool_entry_index = null;
         const pending_notes = app.pendingAnnotationCount();
         if (pending_notes > 0) {
-            const summary = try self.allocator.dupe(u8, std.mem.trim(u8, app.pendingText(), " \t\r\n"));
+            const expanded_pending = try app.expandPendingText(self.allocator);
+            defer self.allocator.free(expanded_pending);
+            const summary = try self.allocator.dupe(u8, std.mem.trim(u8, expanded_pending, " \t\r\n"));
             defer self.allocator.free(summary);
 
             const review = (try app.takePendingReview(self.allocator)) orelse return false;
@@ -172,6 +175,7 @@ pub const Session = struct {
             const result = provider.complete(self.allocator, io, .{
                 .messages = messages,
                 .tools = self.tools,
+                .reasoning_effort = self.reasoning_effort,
             });
             const response = result catch |err| {
                 try self.applyResult(app, err);
@@ -344,6 +348,7 @@ const ActiveTurn = struct {
     provider: ChatProvider,
     system_prompt: ?[]const u8,
     tools: []const ToolDefinition,
+    reasoning_effort: ?provider_mod.ReasoningEffort = null,
     messages: []OwnedMessage,
     produced_messages: std.ArrayList(OwnedMessage) = .empty,
     notify_write_fd: std.posix.fd_t,
@@ -455,6 +460,7 @@ const ActiveTurn = struct {
             const step_result = self.provider.complete(self.allocator, self.io, .{
                 .messages = wire,
                 .tools = self.tools,
+                .reasoning_effort = self.reasoning_effort,
                 .stream_sink = .{
                     .ctx = self,
                     .onDelta = ActiveTurn.onStreamDelta,
@@ -670,6 +676,7 @@ pub const TurnWorker = struct {
             .provider = provider,
             .system_prompt = session.system_prompt,
             .tools = session.tools,
+            .reasoning_effort = session.reasoning_effort,
             .messages = snapshot,
             .notify_write_fd = self.wake_pipe.write_fd,
         };

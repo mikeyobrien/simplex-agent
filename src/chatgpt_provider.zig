@@ -382,6 +382,14 @@ pub fn encodeResponsesRequest(
         jw.endArray() catch return error.OutOfMemory;
     }
 
+    if (request.reasoning_effort) |effort| {
+        jw.objectField("reasoning") catch return error.OutOfMemory;
+        jw.beginObject() catch return error.OutOfMemory;
+        jw.objectField("effort") catch return error.OutOfMemory;
+        jw.write(effort.wireName()) catch return error.OutOfMemory;
+        jw.endObject() catch return error.OutOfMemory;
+    }
+
     jw.objectField("store") catch return error.OutOfMemory;
     jw.write(false) catch return error.OutOfMemory;
     jw.objectField("stream") catch return error.OutOfMemory;
@@ -1002,4 +1010,22 @@ test "encodes Responses API function tools and call outputs and parses streamed 
     try std.testing.expectEqualStrings("call_abc", response.tool_calls[0].id);
     try std.testing.expectEqualStrings("bash", response.tool_calls[0].name);
     try std.testing.expectEqualStrings("{\"command\":\"echo hi\"}", response.tool_calls[0].arguments);
+}
+
+test "encodes reasoning.effort in ChatGPT Responses requests only when configured" {
+    const allocator = std.testing.allocator;
+    const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
+
+    const with_effort = try encodeResponsesRequest(allocator, default_model, .{
+        .messages = &msgs,
+        .reasoning_effort = .high,
+    });
+    defer allocator.free(with_effort);
+    try std.testing.expect(std.mem.indexOf(u8, with_effort, "\"reasoning\":{\"effort\":\"high\"}") != null);
+
+    const without_effort = try encodeResponsesRequest(allocator, default_model, .{
+        .messages = &msgs,
+    });
+    defer allocator.free(without_effort);
+    try std.testing.expect(std.mem.indexOf(u8, without_effort, "\"reasoning\"") == null);
 }

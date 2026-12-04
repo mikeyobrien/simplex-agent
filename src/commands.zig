@@ -6,8 +6,15 @@ const tools_mod = @import("tools.zig");
 
 const App = app_mod.App;
 const LayoutMode = app_mod.LayoutMode;
+const ReasoningEffort = config_mod.ReasoningEffort;
 const Session = chat_mod.Session;
 const ToolReasoningMode = app_mod.ToolReasoningMode;
+
+pub const EffortArg = union(enum) {
+    show,
+    default,
+    level: ReasoningEffort,
+};
 
 pub const ConfigAction = union(enum) {
     show,
@@ -33,6 +40,8 @@ pub const Command = union(enum) {
     invalid_layout: []const u8,
     tool_reasoning: ?ToolReasoningMode,
     invalid_tool_reasoning: []const u8,
+    effort: EffortArg,
+    invalid_effort: []const u8,
     config: ConfigAction,
     model: ?[]const u8,
     unknown: []const u8,
@@ -102,6 +111,7 @@ pub const help_text =
     \\  /clear, /new                             Clear transcript and start a fresh conversation
     \\  /layout [mode]                           Show or switch layout (ordinary, clause_breaks, codeshape)
     \\  /tool-reasoning [mode]                   Show or switch tool reasoning (single_line, codeshape)
+    \\  /effort [level]                          Show or switch reasoning effort (default, none, minimal, low, medium, high, xhigh)
     \\  /config [set|unset] [--local] <k> [v]    Show or edit .simplex/config.json
     \\  /model [name]                            Show or switch the active model
     \\  /models                                  List available models from the active provider
@@ -137,6 +147,15 @@ pub fn parse(input: []const u8) ?Command {
         if (arg.len == 0) return .{ .tool_reasoning = null };
         if (ToolReasoningMode.parse(arg)) |mode| return .{ .tool_reasoning = mode };
         return .{ .invalid_tool_reasoning = arg };
+    }
+
+    if (std.ascii.eqlIgnoreCase(name, "effort")) {
+        if (arg.len == 0) return .{ .effort = .show };
+        return switch (config_mod.parseEffortSetting(arg)) {
+            .default => .{ .effort = .default },
+            .level => |effort| .{ .effort = .{ .level = effort } },
+            .invalid => .{ .invalid_effort = arg },
+        };
     }
 
     if (std.ascii.eqlIgnoreCase(name, "config")) {
@@ -216,10 +235,11 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
 
             const summary = try std.fmt.allocPrint(
                 ctx.allocator,
-                "Provider: {s} · Model: {s} · Layout: {s} · Tool reasoning: {s} · Messages: {d} · Pending notes: {d}",
+                "Provider: {s} · Model: {s} · Effort: {s} · Layout: {s} · Tool reasoning: {s} · Messages: {d} · Pending notes: {d}",
                 .{
                     ctx.provider_name,
                     ctx.model_name,
+                    if (ctx.session.reasoning_effort) |e| e.wireName() else "default",
                     layoutName(ctx.app.layout_mode),
                     ctx.app.tool_reasoning_mode.name(),
                     ctx.session.history.items.len,
@@ -320,6 +340,28 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
             try ctx.app.appendEntry(.literal, msg);
             return .handled;
         },
+        .effort => |arg| {
+            switch (arg) {
+                .show => {},
+                .default => ctx.session.reasoning_effort = null,
+                .level => |effort| ctx.session.reasoning_effort = effort,
+            }
+            const label = if (ctx.session.reasoning_effort) |e| e.wireName() else "default";
+            const msg = try std.fmt.allocPrint(ctx.allocator, "Effort: {s}", .{label});
+            defer ctx.allocator.free(msg);
+            try ctx.app.appendEntry(.literal, msg);
+            return .handled;
+        },
+        .invalid_effort => |raw| {
+            const msg = try std.fmt.allocPrint(
+                ctx.allocator,
+                "Unknown effort \"{s}\". Choose: default, none, minimal, low, medium, high, xhigh",
+                .{raw},
+            );
+            defer ctx.allocator.free(msg);
+            try ctx.app.appendEntry(.literal, msg);
+            return .handled;
+        },
         .config => |action| {
             try handleConfigCommand(ctx, action);
             return .handled;
@@ -363,7 +405,7 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
         .usage => {
             try ctx.app.appendEntry(
                 .literal,
-                "Usage: /config [show] | /config set [--local] <key> <value> | /config unset [--local] <key>\nKeys: layout, tool_reasoning, tool_reasoning_lines, provider, model, base_url",
+                "Usage: /config [show] | /config set [--local] <key> <value> | /config unset [--local] <key>\nKeys: layout, tool_reasoning, tool_reasoning_lines, effort, provider, model, base_url",
             );
         },
         .show => {
@@ -375,14 +417,16 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
                 std.fmt.bufPrint(&lines_buf, "{d}", .{limit}) catch "unlimited"
             else
                 "unlimited";
+            const effort_label = if (ctx.session.reasoning_effort) |e| e.wireName() else "default";
 
             const body = try std.fmt.allocPrint(
                 ctx.allocator,
-                "Config:\n  layout = {s}\n  tool_reasoning = {s}\n  tool_reasoning_lines = {s}\n  provider = {s}\n  model = {s}",
+                "Config:\n  layout = {s}\n  tool_reasoning = {s}\n  tool_reasoning_lines = {s}\n  effort = {s}\n  provider = {s}\n  model = {s}",
                 .{
                     layoutName(ctx.app.layout_mode),
                     ctx.app.tool_reasoning_mode.name(),
                     lines_label,
+                    effort_label,
                     ctx.provider_name,
                     ctx.model_name,
                 },
@@ -404,7 +448,7 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
         .set => |req| {
             config_mod.validateKeyValue(req.key, req.value) catch |err| {
                 const msg = switch (err) {
-                    error.UnknownKey => try std.fmt.allocPrint(ctx.allocator, "Unknown config key \"{s}\". Keys: layout, tool_reasoning, tool_reasoning_lines, provider, model, base_url", .{req.key}),
+                    error.UnknownKey => try std.fmt.allocPrint(ctx.allocator, "Unknown config key \"{s}\". Keys: layout, tool_reasoning, tool_reasoning_lines, effort, provider, model, base_url", .{req.key}),
                     error.InvalidValue => try std.fmt.allocPrint(ctx.allocator, "Invalid value \"{s}\" for {s}.", .{ req.value, req.key }),
                     error.OutOfMemory => return error.OutOfMemory,
                 };
@@ -437,6 +481,11 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
                 }
             } else if (std.mem.eql(u8, req.key, "tool_reasoning_lines")) {
                 ctx.app.setToolReasoningLines(config_mod.parseToolReasoningLines(req.value));
+            } else if (std.mem.eql(u8, req.key, "effort")) {
+                ctx.session.reasoning_effort = switch (config_mod.parseEffortSetting(req.value)) {
+                    .level => |effort| effort,
+                    .default, .invalid => null,
+                };
             } else if (std.mem.eql(u8, req.key, "model")) {
                 if (ctx.set_model) |model_setter| try model_setter.call(req.value);
             }
@@ -447,7 +496,7 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
         },
         .unset => |req| {
             if (!config_mod.isKnownKey(req.key)) {
-                const msg = try std.fmt.allocPrint(ctx.allocator, "Unknown config key \"{s}\". Keys: layout, tool_reasoning, tool_reasoning_lines, provider, model, base_url", .{req.key});
+                const msg = try std.fmt.allocPrint(ctx.allocator, "Unknown config key \"{s}\". Keys: layout, tool_reasoning, tool_reasoning_lines, effort, provider, model, base_url", .{req.key});
                 defer ctx.allocator.free(msg);
                 try ctx.app.appendEntry(.literal, msg);
                 return;
@@ -469,6 +518,8 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
 
             if (std.mem.eql(u8, req.key, "tool_reasoning_lines")) {
                 ctx.app.setToolReasoningLines(null);
+            } else if (std.mem.eql(u8, req.key, "effort")) {
+                ctx.session.reasoning_effort = null;
             }
 
             const msg = try std.fmt.allocPrint(ctx.allocator, "Unset {s} ({s})", .{ req.key, path });
@@ -570,11 +621,20 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
     try std.testing.expectEqualStrings("gpt-5.3-codex", box.current);
     try std.testing.expectEqualStrings("Model set to gpt-5.3-codex", app.copyLatest().?);
 
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/effort high"));
+    try std.testing.expectEqual(ReasoningEffort.high, session.reasoning_effort.?);
+    try std.testing.expectEqualStrings("Effort: high", app.copyLatest().?);
+
     try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/status"));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Provider: chatgpt") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Model: gpt-5.3-codex") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Effort: high") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Tool reasoning: codeshape") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Instructions (1):\n  /repo/AGENTS.md") != null);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/effort default"));
+    try std.testing.expect(session.reasoning_effort == null);
+    try std.testing.expectEqualStrings("Effort: default", app.copyLatest().?);
 
     try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/nope"));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Unknown command: /nope") != null);

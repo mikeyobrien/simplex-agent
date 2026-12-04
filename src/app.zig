@@ -1160,7 +1160,9 @@ pub const App = struct {
 
     pub fn send(self: *App) error{OutOfMemory}!void {
         if (self.pending_len == 0) return;
-        try self.appendEntry(.user_prose, self.pendingText());
+        const expanded = try self.expandPendingText(self.allocator);
+        defer self.allocator.free(expanded);
+        try self.appendEntry(.user_prose, expanded);
         self.clearPending();
     }
 
@@ -1444,6 +1446,14 @@ test "collapses multiline pastes into [paste #N +M lines] markers, expands on su
     const expanded = try app.expandPendingText(allocator);
     defer allocator.free(expanded);
     try std.testing.expectEqualStrings("Explain: line 1\nline 2\nline 3\nline 4", expanded);
+
+    try app.send();
+    try std.testing.expectEqualStrings("Explain: line 1\nline 2\nline 3\nline 4", app.entryText(0));
+    try std.testing.expectEqual(@as(usize, 0), app.pending_len);
+
+    for ("Explain: ") |b| app.addPendingByte(b);
+    try std.testing.expect(try app.addPastedText("a\nb"));
+    try std.testing.expectEqualStrings("Explain: [paste #1 +1 line]", app.pendingText());
 
     app.backspace();
     try std.testing.expectEqualStrings("Explain: ", app.pendingText());

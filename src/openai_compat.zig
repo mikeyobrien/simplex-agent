@@ -278,6 +278,11 @@ pub fn encodeChatRequest(
         jw.endArray() catch return error.OutOfMemory;
     }
 
+    if (request.reasoning_effort) |effort| {
+        jw.objectField("reasoning_effort") catch return error.OutOfMemory;
+        jw.write(effort.wireName()) catch return error.OutOfMemory;
+    }
+
     jw.objectField("stream") catch return error.OutOfMemory;
     jw.write(request.stream_sink != null) catch return error.OutOfMemory;
     jw.endObject() catch return error.OutOfMemory;
@@ -1105,4 +1110,22 @@ test "encodes OpenAI tool schemas and tool messages and parses streaming tool_ca
     try std.testing.expectEqualStrings("call_9", response.tool_calls[0].id);
     try std.testing.expectEqualStrings("bash", response.tool_calls[0].name);
     try std.testing.expectEqualStrings("{\"command\":\"ls\"}", response.tool_calls[0].arguments);
+}
+
+test "encodes reasoning_effort in OpenAI-compat requests only when configured" {
+    const allocator = std.testing.allocator;
+    const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
+
+    const with_effort = try encodeChatRequest(allocator, "inkling-2-mini", .{
+        .messages = &msgs,
+        .reasoning_effort = .medium,
+    });
+    defer allocator.free(with_effort);
+    try std.testing.expect(std.mem.indexOf(u8, with_effort, "\"reasoning_effort\":\"medium\"") != null);
+
+    const without_effort = try encodeChatRequest(allocator, "inkling-2-mini", .{
+        .messages = &msgs,
+    });
+    defer allocator.free(without_effort);
+    try std.testing.expect(std.mem.indexOf(u8, without_effort, "\"reasoning_effort\"") == null);
 }

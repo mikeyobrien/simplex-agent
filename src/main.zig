@@ -128,6 +128,16 @@ fn isChatFlagArgs(args: []const [:0]const u8) bool {
             i += 1;
             continue;
         }
+        if (std.mem.startsWith(u8, arg, "--effort=")) {
+            if (config_mod.parseEffortSetting(arg["--effort=".len..]) == .invalid) return false;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--effort")) {
+            if (i + 1 >= args.len) return false;
+            if (config_mod.parseEffortSetting(args[i + 1]) == .invalid) return false;
+            i += 1;
+            continue;
+        }
         return false;
     }
     return true;
@@ -190,6 +200,48 @@ fn resolveToolReasoningLines(
         break :blk cfg.tool_reasoning_lines;
     };
     return if (raw) |n| (if (n > 0) n else null) else null;
+}
+
+fn parseEffortArg(args: []const [:0]const u8) ?union(enum) { default, level: provider_mod.ReasoningEffort } {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        const raw = if (std.mem.startsWith(u8, arg, "--effort="))
+            arg["--effort=".len..]
+        else if (std.mem.eql(u8, arg, "--effort") and i + 1 < args.len)
+            args[i + 1]
+        else
+            continue;
+        return switch (config_mod.parseEffortSetting(raw)) {
+            .default => .default,
+            .level => |effort| .{ .level = effort },
+            .invalid => null,
+        };
+    }
+    return null;
+}
+
+fn resolveReasoningEffort(
+    args: []const [:0]const u8,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
+) ?provider_mod.ReasoningEffort {
+    if (args.len > 1) {
+        if (parseEffortArg(args[1..])) |parsed| {
+            return switch (parsed) {
+                .default => null,
+                .level => |effort| effort,
+            };
+        }
+    }
+    if (environ_map.get("SIMPLEX_EFFORT")) |raw| {
+        return switch (config_mod.parseEffortSetting(raw)) {
+            .default => null,
+            .level => |effort| effort,
+            .invalid => cfg.effort,
+        };
+    }
+    return cfg.effort;
 }
 
 fn resolveLayoutMode(
@@ -367,6 +419,7 @@ fn runConfigCommand(
         const layout = resolveLayoutMode(&.{}, environ_map, &cfg);
         const tool_reasoning = resolveToolReasoningMode(&.{}, environ_map, &cfg);
         const tool_reasoning_lines = resolveToolReasoningLines(&.{}, environ_map, &cfg);
+        const effort = resolveReasoningEffort(&.{}, environ_map, &cfg);
 
         var lines_buf: [24]u8 = undefined;
         const lines_label = if (tool_reasoning_lines) |limit|
@@ -378,11 +431,12 @@ fn runConfigCommand(
         defer out.deinit(allocator);
         const header = try std.fmt.allocPrint(
             allocator,
-            "layout = {s}\ntool_reasoning = {s}\ntool_reasoning_lines = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\n",
+            "layout = {s}\ntool_reasoning = {s}\ntool_reasoning_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\n",
             .{
                 @tagName(layout),
                 tool_reasoning.name(),
                 lines_label,
+                if (effort) |e| e.wireName() else "default",
                 environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider orelse "auto",
                 environ_map.get("SIMPLEX_MODEL") orelse cfg.model orelse "default",
                 environ_map.get("SIMPLEX_BASE_URL") orelse cfg.base_url orelse default_base_url,
@@ -482,6 +536,7 @@ fn runAuthCommand(
             \\  simplex-agent --layout <mode>              Set layout (ordinary, clause_breaks, codeshape)
             \\  simplex-agent --tool-reasoning <mode>      Set tool reasoning (single_line, codeshape)
             \\  simplex-agent --tool-reasoning-lines <n>   Max collapsed reasoning lines (0 = unlimited)
+            \\  simplex-agent --effort <level>             Set reasoning effort (default, none, minimal, low, medium, high, xhigh)
             \\  simplex-agent config [set|unset] [...]     Show or edit .simplex/config.json
             \\  simplex-agent login                        Sign in with ChatGPT OAuth
             \\  simplex-agent login --no-browser           Print OAuth URL without opening browser
@@ -492,6 +547,7 @@ fn runAuthCommand(
             \\  SIMPLEX_LAYOUT=ordinary|clause_breaks|codeshape
             \\  SIMPLEX_TOOL_REASONING=single_line|codeshape
             \\  SIMPLEX_TOOL_REASONING_LINES=<n>
+            \\  SIMPLEX_EFFORT=default|none|minimal|low|medium|high|xhigh
             \\  SIMPLEX_HOME=/path/to/global/simplex/dir
             \\  SIMPLEX_AGENTS_FILE=/path/to/extra/AGENTS.md
             \\
@@ -818,6 +874,7 @@ pub fn main(init: std.process.Init) !void {
     const layout_mode = resolveLayoutMode(args, init.environ_map, &loaded_config);
     const tool_reasoning_mode = resolveToolReasoningMode(args, init.environ_map, &loaded_config);
     const tool_reasoning_lines = resolveToolReasoningLines(args, init.environ_map, &loaded_config);
+    const reasoning_effort = resolveReasoningEffort(args, init.environ_map, &loaded_config);
 
     var app = App.init(allocator);
     defer app.deinit();
@@ -838,6 +895,7 @@ pub fn main(init: std.process.Init) !void {
     defer session.deinit();
     session.system_prompt = loaded_instructions.system_prompt;
     session.tools = tools_mod.toolsForMode(tool_reasoning_mode);
+    session.reasoning_effort = reasoning_effort;
 
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
@@ -964,6 +1022,10 @@ test "parses --tool-reasoning CLI flags for chat mode and rejects invalid values
 
     const bad_args = [_][:0]const u8{ "simplex-agent", "--tool-reasoning", "invalid" };
     try std.testing.expectEqual(CliCommand.help, parseCliCommand(&bad_args));
+
+    const effort_args = [_][:0]const u8{ "simplex-agent", "--effort", "high" };
+    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&effort_args));
+    try std.testing.expectEqual(provider_mod.ReasoningEffort.high, parseEffortArg(effort_args[1..]).?.level);
 }
 
 test {

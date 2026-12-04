@@ -84,9 +84,33 @@ pub const StreamSink = struct {
     }
 };
 
+pub const ReasoningEffort = enum {
+    none,
+    minimal,
+    low,
+    medium,
+    high,
+    xhigh,
+
+    pub fn parse(text: []const u8) ?ReasoningEffort {
+        if (std.ascii.eqlIgnoreCase(text, "none") or std.ascii.eqlIgnoreCase(text, "off")) return .none;
+        if (std.ascii.eqlIgnoreCase(text, "minimal") or std.ascii.eqlIgnoreCase(text, "min")) return .minimal;
+        if (std.ascii.eqlIgnoreCase(text, "low")) return .low;
+        if (std.ascii.eqlIgnoreCase(text, "medium") or std.ascii.eqlIgnoreCase(text, "med")) return .medium;
+        if (std.ascii.eqlIgnoreCase(text, "high")) return .high;
+        if (std.ascii.eqlIgnoreCase(text, "xhigh") or std.ascii.eqlIgnoreCase(text, "max")) return .xhigh;
+        return null;
+    }
+
+    pub fn wireName(self: ReasoningEffort) []const u8 {
+        return @tagName(self);
+    }
+};
+
 pub const ChatRequest = struct {
     messages: []const Message,
     tools: []const ToolDefinition = &.{},
+    reasoning_effort: ?ReasoningEffort = null,
     stream_sink: ?StreamSink = null,
 };
 
