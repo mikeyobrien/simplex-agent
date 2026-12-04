@@ -51,7 +51,8 @@ pub const Session = struct {
     }
 
     pub fn beginTurn(self: *Session, app: *App) error{OutOfMemory}!bool {
-        if (app.pendingAnnotationCount() > 0) {
+        const pending_notes = app.pendingAnnotationCount();
+        if (pending_notes > 0) {
             const summary = try self.allocator.dupe(u8, std.mem.trim(u8, app.pendingText(), " \t\r\n"));
             defer self.allocator.free(summary);
 
@@ -61,6 +62,11 @@ pub const Session = struct {
             try self.appendHistory(.user, review);
             if (summary.len > 0) {
                 try app.appendEntry(.user_prose, summary);
+            } else {
+                var label_buf: [32]u8 = undefined;
+                const noun = if (pending_notes == 1) "note" else "notes";
+                const label = std.fmt.bufPrint(&label_buf, "Sent {d} {s}", .{ pending_notes, noun }) catch "Sent notes";
+                try app.appendEntry(.user_prose, label);
             }
             app.setBusy(true);
             return true;
@@ -520,5 +526,6 @@ test "sends batched margin annotations as one model review turn and keeps notes 
     try std.testing.expect(std.mem.indexOf(u8, second_call[2].content, "Regarding \"before it starts the shell\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, second_call[2].content, "what if fsync fails?") != null);
     try std.testing.expectEqual(@as(usize, 0), app.pendingAnnotationCount());
+    try std.testing.expectEqualStrings("Sent 1 note", app.entryText(2));
     try std.testing.expectEqualStrings("Updated to surface fsync errors cleanly.", app.entryText(app.entryCount() - 1));
 }

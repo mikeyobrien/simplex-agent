@@ -27,6 +27,7 @@ const working_border_style = "\x1b[2;36m";
 const working_label_style = "\x1b[0;36m";
 const user_band_bg = "\x1b[48;2;24;38;54m";
 const user_bar_fg = "\x1b[36m";
+const placeholder_fg = "\x1b[38;2;111;111;111m";
 const default_fg = "\x1b[39m";
 const ansi_reset = "\x1b[0m";
 const separator_buffer_capacity = max_line * separator_char.len + 96;
@@ -584,20 +585,52 @@ pub const App = struct {
         return line.written();
     }
 
+    pub fn promptCursorCol(self: *const App, width: usize) usize {
+        const prefix = if (self.hasSelection()) note_prompt_prefix else prompt_prefix;
+        const capped_width = @min(@max(width, 1), max_line);
+        if (capped_width <= prefix.len) return capped_width;
+
+        const available_cols = capped_width - prefix.len;
+        const visible_len = @min(self.pending_len, available_cols);
+        return @min(prefix.len + visible_len + 1, capped_width);
+    }
+
     pub fn pendingLine(self: *App, width: usize) []const u8 {
         const prefix = if (self.hasSelection()) note_prompt_prefix else prompt_prefix;
         const capped_width = @min(width, max_line);
         if (capped_width <= prefix.len) return prefix[0..capped_width];
 
         const available_cols = capped_width - prefix.len;
-        const visible_len = @min(self.pending_len, available_cols);
-        const start = self.pending_len - visible_len;
-        const text = self.scratch[0 .. prefix.len + visible_len];
+        var line = FixedLine{ .buf = &self.scratch };
+        line.append(prefix);
 
-        @memcpy(text[0..prefix.len], prefix);
-        @memcpy(text[prefix.len..], self.pending[start..self.pending_len]);
-        self.scratch_len = text.len;
-        return self.scratch[0..self.scratch_len];
+        if (self.pending_len > 0) {
+            const visible_len = @min(self.pending_len, available_cols);
+            const start = self.pending_len - visible_len;
+            line.append(self.pending[start..self.pending_len]);
+        } else if (self.hasSelection()) {
+            self.appendPlaceholder(&line, "Add a note…", available_cols);
+        } else {
+            const pending_notes = self.pendingAnnotationCount();
+            if (pending_notes > 0) {
+                var hint_buf: [64]u8 = undefined;
+                const noun = if (pending_notes == 1) "note" else "notes";
+                const hint = std.fmt.bufPrint(&hint_buf, "Enter to send {d} {s}, or add a comment…", .{ pending_notes, noun }) catch "Enter to send…";
+                self.appendPlaceholder(&line, hint, available_cols);
+            }
+        }
+
+        self.scratch_len = line.len;
+        return line.written();
+    }
+
+    fn appendPlaceholder(self: *const App, line: *FixedLine, text: []const u8, available_cols: usize) void {
+        if (available_cols == 0) return;
+        const fit = text[0..codeshape.nextColumnEnd(text, available_cols)];
+        if (fit.len == 0) return;
+        if (self.color) line.append(placeholder_fg);
+        line.append(fit);
+        if (self.color) line.append(default_fg);
     }
 
     pub fn addPendingByte(self: *App, byte: u8) void {
@@ -952,13 +985,21 @@ test "mouse drag highlights text, pins Tufte margin notes, and batches them into
     try std.testing.expect(app.handleMouse(window, .drag, clause_row, 27));
     try std.testing.expect(app.handleMouse(window, .release, clause_row, 27));
     try std.testing.expect(app.hasSelection());
-    try std.testing.expectEqualStrings("note> ", app.pendingLine(window.cols));
+    const note_prompt = app.pendingLine(window.cols);
+    try std.testing.expect(std.mem.startsWith(u8, note_prompt, "note> "));
+    try std.testing.expect(std.mem.indexOf(u8, note_prompt, "Add a note…") != null);
+    try std.testing.expectEqual(@as(usize, 7), app.promptCursorCol(window.cols));
     try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, clause_row), annotations_mod.active_selection_bg) != null);
 
     for ("what if fsync fails?") |byte| app.addPendingByte(byte);
     try std.testing.expect(try app.pinSelectionNote());
     try std.testing.expect(!app.hasSelection());
     try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
+
+    const review_prompt = app.pendingLine(window.cols);
+    try std.testing.expect(std.mem.startsWith(u8, review_prompt, "> "));
+    try std.testing.expect(std.mem.indexOf(u8, review_prompt, "Enter to send 1 note, or add a comment…") != null);
+    try std.testing.expectEqual(@as(usize, 3), app.promptCursorCol(window.cols));
 
     const sep = app.rowText(window, window.rows - 2);
     try std.testing.expect(std.mem.indexOf(u8, sep, "1 note · Enter sends") != null);
