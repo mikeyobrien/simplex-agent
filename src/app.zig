@@ -1688,3 +1688,72 @@ test "model reasoning entries are hidden by default and render in muted tool rea
     }
     try std.testing.expect(saw_muted_reasoning);
 }
+
+test "viewport invariant holds so no rendered row ever exceeds window width across entry types" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setShowReasoning(true);
+    app.setToolReasoningMode(.codeshape);
+
+    try sendText(&app, "Inspect `~/.local/lib/node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js` and https://example.com/very/long/path/with/segments/for/testing");
+    try app.appendEntry(.assistant_reasoning, "Checking `~/.local/lib/node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js` and comparing layout bounds.");
+    _ = try app.upsertToolCard(null, .{
+        .tool_name = try allocator.dupe(u8, "bash"),
+        .reasoning = try allocator.dupe(u8, "rg to inspect ~/.local/lib/node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js before answering"),
+        .command = try allocator.dupe(u8, "sed -n '1,40p' ~/.local/lib/node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js"),
+        .output = try allocator.dupe(u8, "export const very_long_output_line = 'https://example.com/extremely/long/url/that/must/never/leak/off/any/narrow/viewport';"),
+        .state = .failed,
+        .exit_code = 1,
+        .elapsed_ms = 42,
+    });
+    try app.appendEntry(.assistant_prose,
+        \\The template is in `~/.local/lib/node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js`.
+        \\
+        \\- See [the very long architecture reference documentation link](https://example.com/docs/simplex/architecture/very/deep/path/overview.html)
+        \\- Also check https://en.wikipedia.org/wiki/Zig_(programming_language)
+        \\
+        \\> > Nested blockquote with `~/.local/lib/node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js`
+        \\
+        \\| Column A | Column B | Column C |
+        \\| --- | --- | --- |
+        \\| long_value_alpha | long_value_beta | https://example.com/table/cell/path |
+        \\
+        \\```zig
+        \\const super_long_code_line = "https://example.com/very/long/code/literal/that/wraps/cleanly/inside/viewport";
+        \\```
+    );
+    try app.appendEntry(.literal, "Instructions (1):\n  /workspace/projects/simple-agent/some/deeply/nested/workspace/AGENTS.md");
+    try app.annotations.append(allocator, .{
+        .id = 1,
+        .entry_index = 3,
+        .quote = try allocator.dupe(u8, "The template is"),
+        .note = try allocator.dupe(u8, "Check https://example.com/very/long/margin/annotation/url/that/exceeds/margin/width"),
+    });
+    for ("typing a very long prompt line with https://example.com/prompt/overflow/check/path/file.zig") |b| {
+        app.addPendingByte(b);
+    }
+
+    const widths = [_]usize{ 1, 2, 3, 4, 8, 20, 40, 56, 80, 108 };
+    for ([_]bool{ true, false }) |color| {
+        app.setColor(color);
+        for ([_]bool{ false, true }) |expanded| {
+            app.tools_expanded = expanded;
+            app.needs_full_layout = true;
+            for (widths) |cols| {
+                const window = Window{ .rows = 18, .cols = cols };
+                try app.prepareLayout(cols);
+                for (app.rendered_rows.items) |row| {
+                    try std.testing.expect(displayWidth(row.text) <= cols);
+                }
+                for ([_]bool{ false, true }) |busy| {
+                    app.setBusy(busy);
+                    if (busy) app.setBusyPhase(.thinking);
+                    for (0..window.rows) |r| {
+                        try std.testing.expect(displayWidth(app.rowText(window, r)) <= cols);
+                    }
+                }
+            }
+        }
+    }
+}

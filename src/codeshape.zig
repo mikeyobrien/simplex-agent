@@ -148,28 +148,150 @@ pub fn formatProseStyled(
     }
 
     const has_prefix = options.first_prefix.len > 0 or options.rest_prefix.len > 0;
-    for (shaped_rows.items, 0..) |row, index| {
+    var emitted_index: usize = 0;
+    for (shaped_rows.items) |row| {
         const body = if (options.color)
             try highlight.highlightRow(allocator, row)
         else
             try formatPlainRow(allocator, row);
-
-        if (!has_prefix) {
-            try rendered.append(allocator, body);
-            continue;
-        }
         defer allocator.free(body);
 
-        const prefix = if (index == 0) options.first_prefix else options.rest_prefix;
-        if (safe_viewport <= displayWidth(prefix)) {
-            const clipped = prefix[0..nextColumnEnd(prefix, safe_viewport)];
-            try rendered.append(allocator, try allocator.dupe(u8, clipped));
-        } else {
-            try rendered.append(allocator, try std.mem.concat(allocator, u8, &.{ prefix, body }));
-        }
+        try appendViewportFittedRows(
+            allocator,
+            &rendered,
+            body,
+            if (has_prefix) options.first_prefix else "",
+            if (has_prefix) options.rest_prefix else "",
+            safe_viewport,
+            &emitted_index,
+        );
     }
 
     return rendered.toOwnedSlice(allocator);
+}
+
+fn appendViewportFittedRows(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList([]u8),
+    body: []const u8,
+    first_prefix: []const u8,
+    rest_prefix: []const u8,
+    safe_viewport: usize,
+    emitted_index: *usize,
+) error{OutOfMemory}!void {
+    const has_prefix = first_prefix.len > 0 or rest_prefix.len > 0;
+    if (!has_prefix) {
+        if (displayWidth(body) <= safe_viewport) {
+            try out.append(allocator, try allocator.dupe(u8, body));
+            emitted_index.* += 1;
+            return;
+        }
+        try appendAnsiWrapped(allocator, out, body, safe_viewport);
+        emitted_index.* += 1;
+        return;
+    }
+
+    const prefix_cols = @max(displayWidth(first_prefix), displayWidth(rest_prefix));
+    if (safe_viewport <= prefix_cols) {
+        const prefix = if (emitted_index.* == 0) first_prefix else rest_prefix;
+        const clipped = prefix[0..nextColumnEnd(prefix, safe_viewport)];
+        try out.append(allocator, try allocator.dupe(u8, clipped));
+        emitted_index.* += 1;
+        return;
+    }
+
+    const inner_viewport = safe_viewport - prefix_cols;
+    if (displayWidth(body) <= inner_viewport) {
+        const prefix = if (emitted_index.* == 0) first_prefix else rest_prefix;
+        try out.append(allocator, try std.mem.concat(allocator, u8, &.{ prefix, body }));
+        emitted_index.* += 1;
+        return;
+    }
+
+    var chunks: std.ArrayList([]u8) = .empty;
+    defer {
+        for (chunks.items) |chunk| allocator.free(chunk);
+        chunks.deinit(allocator);
+    }
+    try appendAnsiWrapped(allocator, &chunks, body, inner_viewport);
+    for (chunks.items) |chunk| {
+        const prefix = if (emitted_index.* == 0) first_prefix else rest_prefix;
+        try out.append(allocator, try std.mem.concat(allocator, u8, &.{ prefix, chunk }));
+        emitted_index.* += 1;
+    }
+}
+
+fn appendAnsiWrapped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList([]u8),
+    line: []const u8,
+    max_cols: usize,
+) error{OutOfMemory}!void {
+    const limit = @max(max_cols, 1);
+    if (line.len == 0 or displayWidth(line) <= limit) {
+        try out.append(allocator, try allocator.dupe(u8, line));
+        return;
+    }
+
+    var current: std.ArrayList(u8) = .empty;
+    defer current.deinit(allocator);
+    var active_ansi: std.ArrayList(u8) = .empty;
+    defer active_ansi.deinit(allocator);
+
+    var index: usize = 0;
+    var used_cols: usize = 0;
+    var saw_ansi = false;
+    var in_hyperlink = false;
+
+    while (index < line.len) {
+        const esc_len = escapeSequenceLen(line, index);
+        if (esc_len > 0) {
+            const seq = line[index .. index + esc_len];
+            try current.appendSlice(allocator, seq);
+            if (std.mem.eql(u8, seq, "\x1b[0m")) {
+                active_ansi.clearRetainingCapacity();
+            } else if (std.mem.startsWith(u8, seq, "\x1b]8;;")) {
+                if (std.mem.eql(u8, seq, "\x1b]8;;\x1b\\") or std.mem.eql(u8, seq, "\x1b]8;;\x07")) {
+                    in_hyperlink = false;
+                } else {
+                    in_hyperlink = true;
+                }
+                try active_ansi.appendSlice(allocator, seq);
+            } else {
+                try active_ansi.appendSlice(allocator, seq);
+            }
+            saw_ansi = true;
+            index += esc_len;
+            continue;
+        }
+
+        const step = utf8SequenceLen(line[index]);
+        const next = @min(index + step, line.len);
+        const glyph = line[index..next];
+        const w = displayWidth(glyph);
+
+        if (used_cols > 0 and used_cols + w > limit) {
+            if (in_hyperlink) {
+                try current.appendSlice(allocator, "\x1b]8;;\x1b\\");
+            }
+            if (saw_ansi and active_ansi.items.len > 0) {
+                try current.appendSlice(allocator, "\x1b[0m");
+            }
+            try out.append(allocator, try current.toOwnedSlice(allocator));
+            if (active_ansi.items.len > 0) {
+                try current.appendSlice(allocator, active_ansi.items);
+            }
+            used_cols = 0;
+        }
+
+        try current.appendSlice(allocator, glyph);
+        used_cols += w;
+        index = next;
+    }
+
+    if (current.items.len > 0) {
+        try out.append(allocator, try current.toOwnedSlice(allocator));
+    }
 }
 
 fn formatPlainRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
@@ -261,7 +383,8 @@ fn shapeLines(
                 try quote_lines.append(allocator, inner);
                 index += 1;
             }
-            const inner_viewport = if (viewport_width > 2) viewport_width - 2 else 1;
+            const next_quote_depth = if (viewport_width > 2) quote_depth + 1 else quote_depth;
+            const inner_viewport = if (viewport_width > 2) viewport_width - 2 else viewport_width;
             const inner_target = @min(target_width, inner_viewport);
             try shapeLines(
                 allocator,
@@ -270,7 +393,7 @@ fn shapeLines(
                 inner_viewport,
                 inner_target,
                 .ordinary,
-                quote_depth + 1,
+                next_quote_depth,
             );
             continue;
         }
@@ -307,7 +430,7 @@ fn shapeLines(
             index += 1;
         }
 
-        try shapeBlock(allocator, out, start_len, block_lines.items, target_width, layout, quote_depth);
+        try shapeBlock(allocator, out, start_len, block_lines.items, viewport_width, target_width, layout, quote_depth);
     }
 }
 
@@ -758,6 +881,7 @@ fn shapeBlock(
     out: *std.ArrayList(ShapedRow),
     start_len: usize,
     lines: []const BlockLine,
+    viewport_width: usize,
     target_width: usize,
     layout: LayoutMode,
     quote_depth: usize,
@@ -809,15 +933,15 @@ fn shapeBlock(
             .heading => {
                 const heading = try formatHeadingText(allocator, group.text.items);
                 defer allocator.free(heading);
-                try appendWrappedLine(allocator, out, heading, 0, target_width, .heading, true, quote_depth);
+                try appendWrappedLine(allocator, out, heading, 0, viewport_width, target_width, .heading, true, quote_depth);
             },
             .list => {
                 for (group.items.items) |raw_item| {
-                    try shapeListItem(allocator, out, raw_item.text, target_width, layout, quote_depth);
+                    try shapeListItem(allocator, out, raw_item.text, viewport_width, target_width, layout, quote_depth);
                 }
             },
             .prose => {
-                try shapeProseParagraph(allocator, out, group.text.items, target_width, layout, quote_depth);
+                try shapeProseParagraph(allocator, out, group.text.items, viewport_width, target_width, layout, quote_depth);
             },
         }
     }
@@ -884,12 +1008,13 @@ fn shapeListItem(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(ShapedRow),
     raw_item: []const u8,
+    viewport_width: usize,
     target_width: usize,
     layout: LayoutMode,
     quote_depth: usize,
 ) error{OutOfMemory}!void {
     const parsed = parseListItem(raw_item) orelse {
-        try appendWrappedLine(allocator, out, raw_item, 0, target_width, .prose, true, quote_depth);
+        try appendWrappedLine(allocator, out, raw_item, 0, viewport_width, target_width, .prose, true, quote_depth);
         return;
     };
 
@@ -906,6 +1031,7 @@ fn shapeListItem(
     defer allocator.free(continuation_indent);
     @memset(continuation_indent, ' ');
 
+    const body_viewport = if (viewport_width > prefix_cols) viewport_width - prefix_cols else 1;
     const body_width = if (target_width > prefix_cols) target_width - prefix_cols else 1;
 
     var inner_rows: std.ArrayList(ShapedRow) = .empty;
@@ -913,7 +1039,7 @@ fn shapeListItem(
         for (inner_rows.items) |row| allocator.free(row.text);
         inner_rows.deinit(allocator);
     }
-    try shapeProseParagraph(allocator, &inner_rows, parsed.body, body_width, layout, 0);
+    try shapeProseParagraph(allocator, &inner_rows, parsed.body, body_viewport, body_width, layout, 0);
 
     for (inner_rows.items, 0..) |inner, line_index| {
         const prefix = if (line_index == 0) marker_prefix else continuation_indent;
@@ -930,12 +1056,13 @@ fn shapeProseParagraph(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(ShapedRow),
     paragraph: []const u8,
+    viewport_width: usize,
     target_width: usize,
     layout: LayoutMode,
     quote_depth: usize,
 ) error{OutOfMemory}!void {
     if (layout == .ordinary) {
-        try appendWrappedLine(allocator, out, paragraph, 0, target_width, .prose, true, quote_depth);
+        try appendWrappedLine(allocator, out, paragraph, 0, viewport_width, target_width, .prose, true, quote_depth);
         return;
     }
 
@@ -962,7 +1089,7 @@ fn shapeProseParagraph(
         for (sentence_chunks) |chunk| {
             if (chunk.is_parenthetical) {
                 const depth = if (layout == .codeshape) @min(last_depth + 1, max_subordinate_depth) else 0;
-                try appendWrappedLine(allocator, out, chunk.text, depth, target_width, .parenthetical, false, quote_depth);
+                try appendWrappedLine(allocator, out, chunk.text, depth, viewport_width, target_width, .parenthetical, false, quote_depth);
                 continue;
             }
 
@@ -980,6 +1107,7 @@ fn shapeProseParagraph(
                     out,
                     segment.text,
                     depth,
+                    viewport_width,
                     target_width,
                     first_segment,
                     indent_wraps,
@@ -1398,6 +1526,7 @@ fn appendWrappedClause(
     out: *std.ArrayList(ShapedRow),
     text: []const u8,
     depth: usize,
+    viewport_width: usize,
     target_width: usize,
     is_sentence_start: bool,
     indent_wraps: bool,
@@ -1419,6 +1548,7 @@ fn appendWrappedClause(
             out,
             segment,
             line_indent,
+            viewport_width,
             target_width,
             .prose,
             is_sentence_start and line_index == 0,
@@ -1432,6 +1562,7 @@ fn appendWrappedLine(
     out: *std.ArrayList(ShapedRow),
     text: []const u8,
     depth: usize,
+    viewport_width: usize,
     target_width: usize,
     kind: RowKind,
     is_sentence_start: bool,
@@ -1449,6 +1580,7 @@ fn appendWrappedLine(
             out,
             segment,
             indent_cols,
+            viewport_width,
             target_width,
             kind,
             is_sentence_start and line_index == 0,
@@ -1468,13 +1600,16 @@ fn appendIndentedRows(
     out: *std.ArrayList(ShapedRow),
     segment: []const u8,
     indent_cols: usize,
+    viewport_width: usize,
     target_width: usize,
     kind: RowKind,
     is_sentence_start: bool,
     quote_depth: usize,
 ) error{OutOfMemory}!void {
+    const safe_viewport = @max(viewport_width, 1);
     const body_width = @max(target_width - indent_cols, 1);
-    if (renderedProseWidth(segment) <= body_width or containsUnbreakableToken(segment)) {
+    const seg_width = renderedProseWidth(segment);
+    if (seg_width <= body_width) {
         try out.append(allocator, .{
             .text = try prependSpaces(allocator, indent_cols, segment),
             .kind = kind,
@@ -1484,10 +1619,94 @@ fn appendIndentedRows(
         return;
     }
 
+    if (containsUnbreakableToken(segment)) {
+        if (indent_cols + seg_width <= safe_viewport) {
+            try out.append(allocator, .{
+                .text = try prependSpaces(allocator, indent_cols, segment),
+                .kind = kind,
+                .sentence_start = is_sentence_start,
+                .quote_depth = quote_depth,
+            });
+            return;
+        }
+        if (seg_width <= safe_viewport) {
+            const fitted_indent = @min(indent_cols, safe_viewport - seg_width);
+            try out.append(allocator, .{
+                .text = try prependSpaces(allocator, fitted_indent, segment),
+                .kind = kind,
+                .sentence_start = is_sentence_start,
+                .quote_depth = quote_depth,
+            });
+            return;
+        }
+
+        const tokens = try tokenizeProse(allocator, segment);
+        defer allocator.free(tokens);
+        if (tokens.len > 1) {
+            var line_buf: std.ArrayList(u8) = .empty;
+            defer line_buf.deinit(allocator);
+            var first_part = true;
+            for (tokens) |tok| {
+                const tok_w = renderedProseWidth(tok.text);
+                if (line_buf.items.len > 0 and renderedProseWidth(line_buf.items) + 1 + tok_w > safe_viewport) {
+                    try appendViewportClampedSegment(allocator, out, line_buf.items, indent_cols, safe_viewport, kind, is_sentence_start and first_part, quote_depth);
+                    line_buf.clearRetainingCapacity();
+                    first_part = false;
+                }
+                if (line_buf.items.len > 0) try line_buf.append(allocator, ' ');
+                try line_buf.appendSlice(allocator, tok.text);
+            }
+            if (line_buf.items.len > 0) {
+                try appendViewportClampedSegment(allocator, out, line_buf.items, indent_cols, safe_viewport, kind, is_sentence_start and first_part, quote_depth);
+            }
+            return;
+        }
+
+        try appendViewportClampedSegment(allocator, out, segment, 0, safe_viewport, kind, is_sentence_start, quote_depth);
+        return;
+    }
+
+    try appendHardChunkedRow(allocator, out, segment, indent_cols, body_width, kind, is_sentence_start, quote_depth);
+}
+
+fn appendViewportClampedSegment(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(ShapedRow),
+    segment: []const u8,
+    indent_cols: usize,
+    viewport_width: usize,
+    kind: RowKind,
+    is_sentence_start: bool,
+    quote_depth: usize,
+) error{OutOfMemory}!void {
+    const seg_width = renderedProseWidth(segment);
+    if (seg_width <= viewport_width) {
+        const fitted_indent = @min(indent_cols, viewport_width - seg_width);
+        try out.append(allocator, .{
+            .text = try prependSpaces(allocator, fitted_indent, segment),
+            .kind = kind,
+            .sentence_start = is_sentence_start,
+            .quote_depth = quote_depth,
+        });
+        return;
+    }
+    try appendHardChunkedRow(allocator, out, segment, 0, viewport_width, kind, is_sentence_start, quote_depth);
+}
+
+fn appendHardChunkedRow(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(ShapedRow),
+    segment: []const u8,
+    indent_cols: usize,
+    max_body_width: usize,
+    kind: RowKind,
+    is_sentence_start: bool,
+    quote_depth: usize,
+) error{OutOfMemory}!void {
     var remaining = segment;
     var first = true;
     while (remaining.len > 0) {
-        const chunk_len = nextColumnEnd(remaining, body_width);
+        const chunk_len = nextColumnEnd(remaining, max_body_width);
         try out.append(allocator, .{
             .text = try prependSpaces(allocator, indent_cols, remaining[0..chunk_len]),
             .kind = kind,
@@ -1695,7 +1914,7 @@ fn appendHardWrapped(
         try out.append(allocator, try allocator.dupe(u8, ""));
         return;
     }
-    if (displayWidth(line) <= width or containsUnbreakableToken(line)) {
+    if (displayWidth(line) <= width) {
         try out.append(allocator, try allocator.dupe(u8, line));
         return;
     }
@@ -2095,4 +2314,17 @@ test "never linebreaks filepaths or links in prose and keeps inline code styling
     try std.testing.expect(saw_full_path_styled);
     try std.testing.expect(saw_full_wiki_url);
     try std.testing.expect(saw_full_md_link);
+
+    const narrow = try formatProseStyled(allocator, input, 40, .{ .color = true });
+    defer freeRows(allocator, narrow);
+    var joined_narrow: std.ArrayList(u8) = .empty;
+    defer joined_narrow.deinit(allocator);
+    for (narrow) |row| {
+        try std.testing.expect(displayWidth(row) <= 40);
+        const plain = try stripAnsi(allocator, row);
+        defer allocator.free(plain);
+        try joined_narrow.appendSlice(allocator, std.mem.trim(u8, plain, " "));
+    }
+    try std.testing.expect(std.mem.indexOf(u8, joined_narrow.items, "system-prompt.js") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined_narrow.items, "Zig_(programming_language)") != null);
 }

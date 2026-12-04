@@ -194,7 +194,13 @@ fn appendCodeShapeHeaderLines(
     const glyph_prefix = try buildGlyphPrefix(allocator, card.state, glyph, color);
     defer allocator.free(glyph_prefix);
     const prefix_cols = codeshape.displayWidth(glyph_prefix);
-    const body_width = if (width > prefix_cols) width - prefix_cols else 1;
+    if (width <= prefix_cols) {
+        const fallback = try collapseOneLine(allocator, card.reasoning);
+        defer allocator.free(fallback);
+        try out.append(allocator, try renderHeaderLine(allocator, card, fallback, elapsed, width, color));
+        return;
+    }
+    const body_width = width - prefix_cols;
 
     const shaped = try codeshape.formatProseStyled(allocator, card.reasoning, body_width, .{
         .color = color,

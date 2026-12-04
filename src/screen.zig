@@ -198,10 +198,15 @@ fn appendClippedAnsi(allocator: std.mem.Allocator, out: *std.ArrayList(u8), line
     var index: usize = 0;
     var used_cols: usize = 0;
     var saw_ansi = false;
+    var in_hyperlink = false;
     while (index < line.len) {
         const esc_len = codeshape.escapeSequenceLen(line, index);
         if (esc_len > 0) {
-            try out.appendSlice(allocator, line[index .. index + esc_len]);
+            const seq = line[index .. index + esc_len];
+            try out.appendSlice(allocator, seq);
+            if (std.mem.startsWith(u8, seq, "\x1b]8;;")) {
+                in_hyperlink = !(std.mem.eql(u8, seq, "\x1b]8;;\x1b\\") or std.mem.eql(u8, seq, "\x1b]8;;\x07"));
+            }
             index += esc_len;
             saw_ansi = true;
             continue;
@@ -214,6 +219,9 @@ fn appendClippedAnsi(allocator: std.mem.Allocator, out: *std.ArrayList(u8), line
         try out.appendSlice(allocator, glyph);
         used_cols += w;
         index = next;
+    }
+    if (in_hyperlink) {
+        try out.appendSlice(allocator, "\x1b]8;;\x1b\\");
     }
     if (saw_ansi) {
         try out.appendSlice(allocator, "\x1b[0m");
