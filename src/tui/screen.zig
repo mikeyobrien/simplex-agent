@@ -30,6 +30,11 @@ const CursorPosition = struct {
     }
 };
 
+fn nextPow2Capacity(needed: usize) usize {
+    const floor = @max(needed, 64);
+    return std.math.ceilPowerOfTwo(usize, floor) catch floor;
+}
+
 const CachedRow = struct {
     bytes: std.ArrayList(u8) = .empty,
     valid: bool = false,
@@ -44,7 +49,10 @@ const CachedRow = struct {
 
     fn store(self: *CachedRow, allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}!void {
         self.bytes.clearRetainingCapacity();
-        try self.bytes.appendSlice(allocator, text);
+        if (text.len > self.bytes.capacity) {
+            try self.bytes.ensureTotalCapacityPrecise(allocator, nextPow2Capacity(text.len));
+        }
+        self.bytes.appendSliceAssumeCapacity(text);
         self.valid = true;
     }
 };
@@ -180,17 +188,25 @@ pub const Screen = struct {
 
     fn beginFrame(self: *Screen, started: *bool) error{OutOfMemory}!void {
         if (started.*) return;
+        if (self.frame_buffer.capacity < 4096) {
+            try self.frame_buffer.ensureTotalCapacityPrecise(self.allocator, 4096);
+        }
         try self.frame_buffer.appendSlice(self.allocator, ansi.begin_sync_update ++ ansi.hide_cursor);
         started.* = true;
     }
 
     fn syncRowCapacity(self: *Screen, row_count: usize) error{OutOfMemory}!void {
-        while (self.cached_rows.items.len > row_count) {
-            var removed = self.cached_rows.pop().?;
-            removed.deinit(self.allocator);
+        if (row_count < self.cached_rows.items.len) {
+            for (self.cached_rows.items[row_count..]) |*row| {
+                row.valid = false;
+            }
+            return;
+        }
+        if (row_count > self.cached_rows.capacity) {
+            try self.cached_rows.ensureTotalCapacityPrecise(self.allocator, nextPow2Capacity(row_count));
         }
         while (self.cached_rows.items.len < row_count) {
-            try self.cached_rows.append(self.allocator, .{});
+            self.cached_rows.appendAssumeCapacity(.{});
         }
     }
 };
@@ -587,4 +603,28 @@ test "scanDisplayRow computes display width and unclosed OSC 8 state in one pass
     const s3 = codeshape.scanDisplayRow(closed_link);
     try std.testing.expectEqual(@as(usize, 2), s3.cols);
     try std.testing.expect(!s3.unclosed_osc8);
+}
+
+test "CachedRow grows to powers of two and retains buffers across shrink-and-regrow resizes" {
+    const allocator = std.testing.allocator;
+    var row = CachedRow{};
+    defer row.deinit(allocator);
+
+    try row.store(allocator, "short");
+    try std.testing.expectEqual(@as(usize, 64), row.bytes.capacity);
+
+    var buf: [90]u8 = undefined;
+    @memset(&buf, 'a');
+    try row.store(allocator, &buf);
+    try std.testing.expectEqual(@as(usize, 128), row.bytes.capacity);
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    try screen.syncRowCapacity(30);
+    try screen.cached_rows.items[25].store(allocator, "kept");
+    const cap_before = screen.cached_rows.items[25].bytes.capacity;
+
+    try screen.syncRowCapacity(10);
+    try std.testing.expect(!screen.cached_rows.items[25].valid);
+    try std.testing.expectEqual(cap_before, screen.cached_rows.items[25].bytes.capacity);
 }
