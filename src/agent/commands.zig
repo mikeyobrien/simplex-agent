@@ -777,6 +777,10 @@ fn executeProviderCommand(ctx: Context, maybe_target: ?[]const u8) error{OutOfMe
         if (cfg_setter.call(ctx.allocator, .global, "provider", canonical)) |saved_path| {
             ctx.allocator.free(saved_path);
         } else |_| {}
+        const synced_model: ?[]const u8 = if (ctx.app.model_label) |lbl| (if (lbl.len > 0 and !std.mem.eql(u8, lbl, "no model")) lbl else null) else null;
+        if (cfg_setter.call(ctx.allocator, .global, "model", synced_model)) |saved_path| {
+            ctx.allocator.free(saved_path);
+        } else |_| {}
     }
     try ctx.app.appendEntry(.literal, msg);
 }

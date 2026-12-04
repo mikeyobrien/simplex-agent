@@ -924,6 +924,10 @@ const Runtime = struct {
             if (ConfigStore.setErased(store, allocator, .global, "provider", "chatgpt")) |p| {
                 allocator.free(p);
             } else |_| {}
+            const synced_model: ?[]const u8 = if (self.app.model_label) |lbl| (if (lbl.len > 0 and !std.mem.eql(u8, lbl, "no model")) lbl else null) else null;
+            if (ConfigStore.setErased(store, allocator, .global, "model", synced_model)) |p| {
+                allocator.free(p);
+            } else |_| {}
         }
 
         if (creds.email) |email| {
@@ -932,6 +936,33 @@ const Runtime = struct {
         return allocator.dupe(u8, "Signed in to ChatGPT. Run /models and /model <name> to select a model.");
     }
 };
+
+fn applyStartupAgyModel(
+    allocator: std.mem.Allocator,
+    acp_client: *acp_client_mod.AcpClient,
+    explicit_model: ?[]const u8,
+    loaded_config: *const config_mod.LoadedConfig,
+) acp_client_mod.ClientError!?[]u8 {
+    if (explicit_model) |model| {
+        try acp_client.setModel(model);
+        return null;
+    }
+    if (loaded_config.model) |cfg_model| {
+        if (cli_mod.configModelMatchesProvider(loaded_config.provider, "agy")) {
+            acp_client.setModel(cfg_model) catch |err| switch (err) {
+                error.InvalidModel => {
+                    return try std.fmt.allocPrint(
+                        allocator,
+                        "Configured model \"{s}\" is not advertised by agy ACP; using {s}.",
+                        .{ cfg_model, acp_client.modelName() },
+                    );
+                },
+                else => return err,
+            };
+        }
+    }
+    return null;
+}
 
 fn providerSetupNotice(active: *const ActiveProvider) ?[]const u8 {
     if (active.isReady()) return null;
@@ -1137,7 +1168,7 @@ pub fn main(init: std.process.Init) !u8 {
         auth_path,
         .{
             .provider_override = chat_flags.provider,
-            .model_override = chat_flags.model,
+            .model_override = if (wants_agy) null else chat_flags.model,
             .region_override = chat_flags.region,
         },
     ) catch |err| switch (err) {
@@ -1218,11 +1249,19 @@ pub fn main(init: std.process.Init) !u8 {
     });
     defer acp_client.deinit();
     acp_client.setEffort(opts.effort.name()) catch {};
+    var agy_model_notice: ?[]u8 = null;
+    defer if (agy_model_notice) |n| allocator.free(n);
     if (wants_agy) {
-        if (chat_flags.model orelse init.environ_map.get("SIMPLEX_MODEL") orelse init.environ_map.get("SIMPLE_AGENT_MODEL") orelse loaded_config.model) |explicit_model| {
-            acp_client.setModel(explicit_model) catch {};
-        }
         acp_client.connect() catch |err| {
+            if (acp_client.lastErrorMessage()) |detail| {
+                std.log.err("failed to connect to agy ACP ({s}): {s}", .{ @errorName(err), detail });
+            } else {
+                std.log.err("failed to connect to agy ACP: {s}", .{@errorName(err)});
+            }
+            return 1;
+        };
+        const explicit_agy_model = chat_flags.model orelse init.environ_map.get("SIMPLEX_MODEL") orelse init.environ_map.get("SIMPLE_AGENT_MODEL");
+        agy_model_notice = applyStartupAgyModel(allocator, &acp_client, explicit_agy_model, &loaded_config) catch |err| {
             if (acp_client.lastErrorMessage()) |detail| {
                 std.log.err("failed to connect to agy ACP ({s}): {s}", .{ @errorName(err), detail });
             } else {
@@ -1247,6 +1286,7 @@ pub fn main(init: std.process.Init) !u8 {
     app.setOrchestratorMode(opts.orchestrator);
     try app.setModelLabel(initial_model_name);
     app.setEffortLabel(initial_effort_name);
+    if (agy_model_notice) |notice| try app.appendNotice(notice);
 
     const loaded_instructions = try instructions_mod.loadForWorkspace(
         allocator,
@@ -2314,4 +2354,51 @@ test {
     std.testing.refAllDecls(tools_mod);
     std.testing.refAllDecls(turn_worker_mod);
     std.testing.refAllDecls(wake_pipe_mod);
+}
+
+test "applyStartupAgyModel falls back to default model for stale config model but rejects explicit invalid model" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_acp.py", .data = acp_client_mod.fake_acp_server_py });
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "fake_acp.py" });
+    defer allocator.free(script_path);
+
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+
+    const args = [_][]const u8{script_path};
+    var client = try acp_client_mod.AcpClient.init(allocator, io, .{
+        .binary = "python3",
+        .extra_args = &args,
+        .cwd = dir_path,
+        .host_environ = &host_env,
+    });
+    defer client.deinit();
+    try client.connect();
+    const default_model = try allocator.dupe(u8, client.modelName());
+    defer allocator.free(default_model);
+
+    const stale_cfg = config_mod.LoadedConfig{
+        .provider = @constCast("agy"),
+        .model = @constCast("gpt-6.2-sol"),
+    };
+    const notice = (try applyStartupAgyModel(allocator, &client, null, &stale_cfg)).?;
+    defer allocator.free(notice);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "gpt-6.2-sol") != null);
+    try std.testing.expectEqualStrings(default_model, client.modelName());
+
+    const other_provider_cfg = config_mod.LoadedConfig{
+        .provider = @constCast("chatgpt"),
+        .model = @constCast("gpt-6.2-sol"),
+    };
+    try std.testing.expectEqual(@as(?[]u8, null), try applyStartupAgyModel(allocator, &client, null, &other_provider_cfg));
+
+    try std.testing.expectError(error.InvalidModel, applyStartupAgyModel(allocator, &client, "bogus-explicit-model", &stale_cfg));
 }
