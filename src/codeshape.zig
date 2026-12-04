@@ -3,7 +3,9 @@ const highlight = @import("codeshape_highlight.zig");
 
 pub const palette = highlight.palette;
 pub const displayWidth = highlight.displayWidth;
+pub const escapeSequenceLen = highlight.escapeSequenceLen;
 pub const nextColumnEnd = highlight.nextColumnEnd;
+pub const renderedProseWidth = highlight.renderedProseWidth;
 pub const stripAnsi = highlight.stripAnsi;
 pub const utf8SequenceLen = highlight.utf8SequenceLen;
 
@@ -167,16 +169,17 @@ pub fn formatProseStyled(
 }
 
 fn formatPlainRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
-    if (row.quote_depth == 0) return allocator.dupe(u8, row.text);
-
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     for (0..row.quote_depth) |level| {
         try out.appendSlice(allocator, "│");
-        if (row.text.len > 0 or level + 1 < row.quote_depth) {
+        if (row.text.len > 0 or row.kind == .code or level + 1 < row.quote_depth) {
             try out.append(allocator, ' ');
         }
+    }
+    if (row.kind == .code) {
+        try out.appendSlice(allocator, "│ ");
     }
     try out.appendSlice(allocator, row.text);
     return out.toOwnedSlice(allocator);
@@ -205,21 +208,26 @@ fn shapeLines(
 
         if (parseFenceHeader(trimmed)) |fence| {
             try appendBlankSeparator(allocator, out, start_len, quote_depth);
-            try appendShapedLiteral(allocator, out, line, viewport_width, .fence, quote_depth);
+            try appendCodeFenceHeader(allocator, out, fence.language, @min(target_width, viewport_width), quote_depth);
             index += 1;
+            const code_width = if (viewport_width > 2) viewport_width - 2 else 1;
             while (index < lines.len) {
                 const code_line = lines[index];
                 const closing = isClosingFence(std.mem.trim(u8, code_line, " \t"), fence);
+                if (closing) {
+                    try appendCodeFenceFooter(allocator, out, @min(target_width, viewport_width), quote_depth);
+                    index += 1;
+                    break;
+                }
                 try appendShapedLiteral(
                     allocator,
                     out,
                     code_line,
-                    viewport_width,
-                    if (closing) .fence else .literal,
+                    code_width,
+                    .code,
                     quote_depth,
                 );
                 index += 1;
-                if (closing) break;
             }
             continue;
         }
@@ -339,6 +347,7 @@ fn parseHardBreak(raw: []const u8, preserve_leading_space: bool) BlockLine {
 const Fence = struct {
     marker: u8,
     length: usize,
+    language: []const u8,
 };
 
 fn isPreformattedLine(line: []const u8) bool {
@@ -401,7 +410,68 @@ fn parseFenceHeader(trimmed: []const u8) ?Fence {
     var count: usize = 0;
     while (count < trimmed.len and trimmed[count] == marker) : (count += 1) {}
     if (count < 3) return null;
-    return .{ .marker = marker, .length = count };
+
+    const rest = std.mem.trim(u8, trimmed[count..], " \t");
+    const lang_end = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+    return .{
+        .marker = marker,
+        .length = count,
+        .language = rest[0..lang_end],
+    };
+}
+
+fn appendCodeFenceHeader(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(ShapedRow),
+    language: []const u8,
+    width: usize,
+    quote_depth: usize,
+) error{OutOfMemory}!void {
+    const cols = @max(width, 1);
+    const dash = "─";
+    const lang_cols = displayWidth(language);
+
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+
+    if (lang_cols > 0 and cols >= lang_cols + 4) {
+        try buf.appendSlice(allocator, dash);
+        try buf.append(allocator, ' ');
+        try buf.appendSlice(allocator, language);
+        try buf.append(allocator, ' ');
+        for (0..cols - lang_cols - 3) |_| {
+            try buf.appendSlice(allocator, dash);
+        }
+    } else {
+        for (0..cols) |_| {
+            try buf.appendSlice(allocator, dash);
+        }
+    }
+
+    try out.append(allocator, .{
+        .text = try buf.toOwnedSlice(allocator),
+        .kind = .fence,
+        .quote_depth = quote_depth,
+    });
+}
+
+fn appendCodeFenceFooter(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(ShapedRow),
+    width: usize,
+    quote_depth: usize,
+) error{OutOfMemory}!void {
+    const cols = @max(width, 1);
+    const dash = "─";
+    const buf = try allocator.alloc(u8, cols * dash.len);
+    for (0..cols) |i| {
+        @memcpy(buf[i * dash.len .. (i + 1) * dash.len], dash);
+    }
+    try out.append(allocator, .{
+        .text = buf,
+        .kind = .fence,
+        .quote_depth = quote_depth,
+    });
 }
 
 fn isClosingFence(trimmed: []const u8, fence: Fence) bool {
@@ -1149,7 +1219,7 @@ fn appendIndentedRows(
 ) error{OutOfMemory}!void {
     const body_width = @max(target_width - indent_cols, 1);
     const guides = indent_cols / spaces_per_indent;
-    if (displayWidth(segment) <= body_width) {
+    if (renderedProseWidth(segment) <= body_width) {
         try out.append(allocator, .{
             .text = try prependSpaces(allocator, indent_cols, segment),
             .kind = kind,
@@ -1193,7 +1263,7 @@ fn wrapTextWithWidths(
     first_width: usize,
     rest_width: usize,
 ) error{OutOfMemory}![][]u8 {
-    if (displayWidth(text) <= first_width) {
+    if (renderedProseWidth(text) <= first_width) {
         const single = try allocator.alloc([]u8, 1);
         errdefer allocator.free(single);
         single[0] = try allocator.dupe(u8, text);
@@ -1214,7 +1284,7 @@ fn wrapTextWithWidths(
 
     for (tokens) |token| {
         const limit = if (lines.items.len == 0) first_width else rest_width;
-        if (line_tokens.items.len > 0 and joinedWidth(line_tokens.items) + 1 + displayWidth(token.text) > limit) {
+        if (line_tokens.items.len > 0 and joinedWidth(line_tokens.items) + 1 + renderedProseWidth(token.text) > limit) {
             const cut = findSoftCutIndex(line_tokens.items);
             try lines.append(allocator, try joinTokens(allocator, line_tokens.items[0..cut]));
             const remaining_count = line_tokens.items.len - cut;
@@ -1247,7 +1317,7 @@ fn joinedWidth(tokens: []const Token) usize {
     var total: usize = 0;
     for (tokens, 0..) |token, index| {
         if (index > 0) total += 1;
-        total += displayWidth(token.text);
+        total += renderedProseWidth(token.text);
     }
     return total;
 }
@@ -1410,24 +1480,25 @@ test "preserves nested block quote depth with ordinary wrapping, explicit breaks
 
     var found_code = false;
     for (narrow) |row| {
-        if (std.mem.eql(u8, row, "│ │     echo \"keep indent\"")) found_code = true;
+        if (std.mem.eql(u8, row, "│ │ │     echo \"keep indent\"")) found_code = true;
     }
     try std.testing.expect(found_code);
 }
 
-test "preserves markdown links as atomic spans when wrapping and highlighting" {
+test "renders markdown links as OSC 8 clickable hyperlinks and wraps by label width" {
     const allocator = std.testing.allocator;
-    const input = "See [before and after](https://example.com) for details.";
+    const input = "See [before and after](https://example.com/very/long/path/that/would/otherwise/wrap) for details.";
 
-    const rows = try formatProseStyled(allocator, input, 80, .{ .color = true });
+    const rows = try formatProseStyled(allocator, input, 56, .{ .color = true });
     defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     const stripped = try stripAnsi(allocator, rows[0]);
     defer allocator.free(stripped);
-    try std.testing.expectEqualStrings(input, stripped);
-    try std.testing.expect(std.mem.indexOf(u8, rows[0], palette.entity ++ "before and after" ++ palette.default_fg) != null);
-    try std.testing.expect(std.mem.indexOf(u8, rows[0], palette.entity ++ "https://example.com" ++ palette.default_fg) != null);
+    try std.testing.expectEqualStrings("See before and after for details.", stripped);
+    try std.testing.expect(std.mem.indexOf(u8, rows[0], "\x1b]8;;https://example.com/very/long/path/that/would/otherwise/wrap\x1b\\") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rows[0], palette.underline ++ palette.entity ++ "before and after" ++ palette.default_fg ++ palette.no_underline) != null);
+    try std.testing.expectEqual(displayWidth(stripped), displayWidth(rows[0]));
 }
 
 test "keeps abbreviations and initials together and splits typographic sentence endings" {
@@ -1463,11 +1534,11 @@ test "shapes explanatory prose while keeping fenced bash blocks and indentation 
     try std.testing.expectEqualStrings("  before it starts the shell", rows[1]);
     try std.testing.expectEqualStrings("    because replay needs the original decision.", rows[2]);
     try std.testing.expectEqualStrings("", rows[3]);
-    try std.testing.expectEqualStrings("```bash", rows[4]);
-    try std.testing.expectEqualStrings("if true; then", rows[5]);
-    try std.testing.expectEqualStrings("    echo \"hello because world\"", rows[6]);
-    try std.testing.expectEqualStrings("fi", rows[7]);
-    try std.testing.expectEqualStrings("```", rows[8]);
+    try std.testing.expect(std.mem.startsWith(u8, rows[4], "─ bash ─"));
+    try std.testing.expectEqualStrings("│ if true; then", rows[5]);
+    try std.testing.expectEqualStrings("│     echo \"hello because world\"", rows[6]);
+    try std.testing.expectEqualStrings("│ fi", rows[7]);
+    try std.testing.expect(std.mem.startsWith(u8, rows[8], "────"));
 }
 
 test "rewraps prose to narrower viewport while keeping literal code intact" {
@@ -1489,7 +1560,7 @@ test "rewraps prose to narrower viewport while keeping literal code intact" {
 
     var found_literal = false;
     for (rows) |row| {
-        if (std.mem.eql(u8, row, "  echo \"ok\"")) found_literal = true;
+        if (std.mem.eql(u8, row, "│   echo \"ok\"")) found_literal = true;
     }
     try std.testing.expect(found_literal);
 }
@@ -1536,9 +1607,12 @@ test "highlights connectors, negations, numbers, strings, guides, and dims fence
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.string ++ "\"ok\"" ++ palette.default_fg) != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.keyword ++ "because" ++ palette.default_fg) != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.number ++ "100%" ++ palette.default_fg) != null);
-    try std.testing.expectEqualStrings(palette.muted ++ "```bash" ++ palette.default_fg, colored[colored.len - 3]);
-    try std.testing.expectEqualStrings("echo \"not and 42\"", colored[colored.len - 2]);
-    try std.testing.expectEqualStrings(palette.muted ++ "```" ++ palette.default_fg, colored[colored.len - 1]);
+    try std.testing.expect(std.mem.startsWith(u8, colored[colored.len - 3], palette.muted ++ "─ bash ─"));
+    const plain_code = try stripAnsi(allocator, colored[colored.len - 2]);
+    defer allocator.free(plain_code);
+    try std.testing.expectEqualStrings("│ echo \"not and 42\"", plain_code);
+    try std.testing.expect(std.mem.indexOf(u8, colored[colored.len - 2], palette.string ++ "\"not and 42\"" ++ palette.default_fg) != null);
+    try std.testing.expect(std.mem.startsWith(u8, colored[colored.len - 1], palette.muted ++ "────"));
 }
 
 test "shapes clauses inside list items and preserves nested bullet indentation" {

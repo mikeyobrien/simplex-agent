@@ -319,16 +319,10 @@ fn truncateAnsi(
     var saw_ansi = false;
 
     while (index < text.len) {
-        if (text[index] == 0x1b and index + 1 < text.len and text[index + 1] == '[') {
-            const start = index;
-            index += 2;
-            while (index < text.len) : (index += 1) {
-                if (text[index] >= 0x40 and text[index] <= 0x7E) {
-                    index += 1;
-                    break;
-                }
-            }
-            try out.appendSlice(allocator, text[start..index]);
+        const esc_len = codeshape.escapeSequenceLen(text, index);
+        if (esc_len > 0) {
+            try out.appendSlice(allocator, text[index .. index + esc_len]);
+            index += esc_len;
             saw_ansi = true;
             continue;
         }

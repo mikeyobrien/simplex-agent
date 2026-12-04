@@ -1225,7 +1225,9 @@ test "replays stored answer at a narrower width without mutating original text" 
     try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 4), codeshape.palette.guide ++ "│ ") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 4), codeshape.palette.keyword ++ "before") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 5), codeshape.palette.keyword ++ "because") != null);
-    try std.testing.expectEqualStrings("  echo \"keep\"", app.rowText(wide, 8));
+    const r8 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(wide, 8));
+    defer std.testing.allocator.free(r8);
+    try std.testing.expectEqualStrings("│   echo \"keep\"", r8);
 
     const narrow = Window{ .rows = 14, .cols = 32 };
     try app.prepareLayout(narrow.cols);
@@ -1235,7 +1237,9 @@ test "replays stored answer at a narrower width without mutating original text" 
 
     var found_literal = false;
     for (0..narrow.rows) |row| {
-        if (std.mem.eql(u8, app.rowText(narrow, row), "  echo \"keep\"")) {
+        const plain_row = try codeshape.stripAnsi(std.testing.allocator, app.rowText(narrow, row));
+        defer std.testing.allocator.free(plain_row);
+        if (std.mem.eql(u8, plain_row, "│   echo \"keep\"")) {
             found_literal = true;
         }
     }
@@ -1293,7 +1297,7 @@ test "preserves nested block quote structure across narrow and wide resizes and 
         try std.testing.expect(displayWidth(text) <= narrow.cols);
         const plain = try codeshape.stripAnsi(std.testing.allocator, text);
         defer std.testing.allocator.free(plain);
-        if (std.mem.eql(u8, plain, "│ │     echo \"nested\"")) {
+        if (std.mem.eql(u8, plain, "│ │ │     echo \"nested\"")) {
             found_narrow_code = true;
         }
     }
@@ -1377,19 +1381,25 @@ test "pins long assistant response to the user's last message at row 0 and scrol
     const top_row = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 0));
     defer std.testing.allocator.free(top_row);
     try std.testing.expect(std.mem.indexOf(u8, top_row, "give me 10 lines") != null);
-    try std.testing.expectEqualStrings("line 01", app.rowText(window, 3));
+    const row3_initial = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 3));
+    defer std.testing.allocator.free(row3_initial);
+    try std.testing.expectEqualStrings("│ line 01", row3_initial);
     try std.testing.expect(app.rowsBelowViewport(window) > 0);
     try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "more") != null);
 
     try std.testing.expect(app.scrollBy(window, 4));
-    try std.testing.expectEqualStrings("line 05", app.rowText(window, 3));
+    const row3_scrolled = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 3));
+    defer std.testing.allocator.free(row3_scrolled);
+    try std.testing.expectEqualStrings("│ line 05", row3_scrolled);
 
     try std.testing.expect(app.scrollBy(window, 100));
     try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
-    try std.testing.expectEqualStrings("line 10", app.rowText(window, 4));
+    const row4_bottom = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 4));
+    defer std.testing.allocator.free(row4_bottom);
+    try std.testing.expectEqualStrings("│ line 10", row4_bottom);
     const last_row = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 5));
     defer std.testing.allocator.free(last_row);
-    try std.testing.expectEqualStrings("```", last_row);
+    try std.testing.expect(std.mem.startsWith(u8, last_row, "────"));
     try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "more") == null);
 }
 

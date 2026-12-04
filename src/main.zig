@@ -569,16 +569,16 @@ test "escape clears selection, discards annotations, jumps back to bottom, and n
         .last_spinner_ms = 0,
     };
 
-    _ = app.handleMouse(window, .press, 3, 0);
-    _ = app.handleMouse(window, .drag, 3, 1);
-    _ = app.handleMouse(window, .release, 3, 1);
+    _ = app.handleMouse(window, .press, 3, 2);
+    _ = app.handleMouse(window, .drag, 3, 3);
+    _ = app.handleMouse(window, .release, 3, 3);
     for ("note") |b| app.addPendingByte(b);
     try std.testing.expect(try app.pinSelectionNote());
     try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
 
-    _ = app.handleMouse(window, .press, 3, 0);
-    _ = app.handleMouse(window, .drag, 3, 1);
-    _ = app.handleMouse(window, .release, 3, 1);
+    _ = app.handleMouse(window, .press, 3, 2);
+    _ = app.handleMouse(window, .drag, 3, 3);
+    _ = app.handleMouse(window, .release, 3, 3);
     try std.testing.expect(app.hasSelection());
 
     const first_esc = try runtime.handleEvent(.escape);

@@ -155,16 +155,10 @@ pub fn applyBackgroundRange(
     var active = false;
 
     while (index < styled_row.len) {
-        if (styled_row[index] == 0x1b and index + 1 < styled_row.len and styled_row[index + 1] == '[') {
-            const seq_start = index;
-            index += 2;
-            while (index < styled_row.len) : (index += 1) {
-                if (styled_row[index] >= 0x40 and styled_row[index] <= 0x7E) {
-                    index += 1;
-                    break;
-                }
-            }
-            const seq = styled_row[seq_start..index];
+        const esc_len = codeshape.escapeSequenceLen(styled_row, index);
+        if (esc_len > 0) {
+            const seq = styled_row[index .. index + esc_len];
+            index += esc_len;
             try out.appendSlice(allocator, seq);
             if (active and (std.mem.eql(u8, seq, "\x1b[0m") or std.mem.eql(u8, seq, default_bg))) {
                 try out.appendSlice(allocator, bg_code);
