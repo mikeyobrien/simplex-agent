@@ -997,46 +997,50 @@ const Token = struct {
     is_atomic: bool,
 };
 
+fn nextProseToken(text: []const u8, index: *usize) ?Token {
+    while (index.* < text.len and std.ascii.isWhitespace(text[index.*])) : (index.* += 1) {}
+    if (index.* >= text.len) return null;
+
+    const start = index.*;
+    var atomic = false;
+    while (index.* < text.len and !std.ascii.isWhitespace(text[index.*])) {
+        if (text[index.*] == '`') {
+            if (highlight.findClosingBacktick(text, index.*)) |close_end| {
+                atomic = true;
+                index.* = close_end;
+                continue;
+            }
+        }
+        if (text[index.*] == '!' and index.* + 1 < text.len and text[index.* + 1] == '[') {
+            if (highlight.matchMarkdownImage(text, index.*)) |img| {
+                atomic = true;
+                index.* = img.end;
+                continue;
+            }
+        }
+        if (text[index.*] == '[') {
+            if (highlight.matchMarkdownLink(text, index.*)) |link| {
+                atomic = true;
+                index.* = link.end;
+                continue;
+            }
+        }
+        index.* += 1;
+    }
+
+    return .{
+        .text = text[start..index.*],
+        .is_atomic = atomic,
+    };
+}
+
 fn tokenizeProse(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]Token {
     var tokens: std.ArrayList(Token) = .empty;
     errdefer tokens.deinit(allocator);
 
     var index: usize = 0;
-    while (index < text.len) {
-        while (index < text.len and std.ascii.isWhitespace(text[index])) : (index += 1) {}
-        if (index >= text.len) break;
-
-        const start = index;
-        var atomic = false;
-        while (index < text.len and !std.ascii.isWhitespace(text[index])) {
-            if (text[index] == '`') {
-                if (highlight.findClosingBacktick(text, index)) |close_end| {
-                    atomic = true;
-                    index = close_end;
-                    continue;
-                }
-            }
-            if (text[index] == '!' and index + 1 < text.len and text[index + 1] == '[') {
-                if (highlight.matchMarkdownImage(text, index)) |img| {
-                    atomic = true;
-                    index = img.end;
-                    continue;
-                }
-            }
-            if (text[index] == '[') {
-                if (highlight.matchMarkdownLink(text, index)) |link| {
-                    atomic = true;
-                    index = link.end;
-                    continue;
-                }
-            }
-            index += 1;
-        }
-
-        try tokens.append(allocator, .{
-            .text = text[start..index],
-            .is_atomic = atomic,
-        });
+    while (nextProseToken(text, &index)) |token| {
+        try tokens.append(allocator, token);
     }
 
     return tokens.toOwnedSlice(allocator);
@@ -1497,32 +1501,8 @@ fn appendIndentedRows(
 
 fn containsUnbreakableToken(text: []const u8) bool {
     var index: usize = 0;
-    while (index < text.len) {
-        while (index < text.len and std.ascii.isWhitespace(text[index])) : (index += 1) {}
-        if (index >= text.len) break;
-        const start = index;
-        while (index < text.len and !std.ascii.isWhitespace(text[index])) {
-            if (text[index] == '`') {
-                if (highlight.findClosingBacktick(text, index)) |close_end| {
-                    index = close_end;
-                    continue;
-                }
-            }
-            if (text[index] == '!' and index + 1 < text.len and text[index + 1] == '[') {
-                if (highlight.matchMarkdownImage(text, index)) |img| {
-                    index = img.end;
-                    continue;
-                }
-            }
-            if (text[index] == '[') {
-                if (highlight.matchMarkdownLink(text, index)) |link| {
-                    index = link.end;
-                    continue;
-                }
-            }
-            index += 1;
-        }
-        if (isUnbreakableToken(text[start..index])) return true;
+    while (nextProseToken(text, &index)) |token| {
+        if (isUnbreakableToken(token.text)) return true;
     }
     return false;
 }

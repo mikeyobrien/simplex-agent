@@ -473,12 +473,7 @@ pub const ResponsesSseAccumulator = struct {
 
         if (std.mem.eql(u8, event_type, "response.output_text.delta")) {
             if (getString(root, "delta")) |delta| {
-                if (delta.len > 0) {
-                    try self.text.appendSlice(self.allocator, delta);
-                    if (sink) |active_sink| {
-                        if (!active_sink.emit(delta)) return error.Cancelled;
-                    }
-                }
+                try self.appendDelta(&self.text, delta, sink);
             }
             return .more;
         }
@@ -487,22 +482,14 @@ pub const ResponsesSseAccumulator = struct {
             std.mem.eql(u8, event_type, "response.reasoning_text.delta"))
         {
             if (getString(root, "delta")) |delta| {
-                if (delta.len > 0) {
-                    try self.reasoning.appendSlice(self.allocator, delta);
-                    if (reasoning_sink) |r_sink| {
-                        if (!r_sink.emit(delta)) return error.Cancelled;
-                    }
-                }
+                try self.appendDelta(&self.reasoning, delta, reasoning_sink);
             }
             return .more;
         }
 
         if (std.mem.eql(u8, event_type, "response.reasoning_summary_part.done")) {
             if (self.reasoning.items.len > 0 and !std.mem.endsWith(u8, self.reasoning.items, "\n\n")) {
-                try self.reasoning.appendSlice(self.allocator, "\n\n");
-                if (reasoning_sink) |r_sink| {
-                    if (!r_sink.emit("\n\n")) return error.Cancelled;
-                }
+                try self.appendDelta(&self.reasoning, "\n\n", reasoning_sink);
             }
             return .more;
         }
@@ -559,6 +546,19 @@ pub const ResponsesSseAccumulator = struct {
         }
 
         return .more;
+    }
+
+    fn appendDelta(
+        self: *ResponsesSseAccumulator,
+        buffer: *std.ArrayList(u8),
+        delta: []const u8,
+        sink: ?StreamSink,
+    ) ChatProvider.Error!void {
+        if (delta.len == 0) return;
+        try buffer.appendSlice(self.allocator, delta);
+        if (sink) |active_sink| {
+            if (!active_sink.emit(delta)) return error.Cancelled;
+        }
     }
 
     fn findOrCreateToolCallSlot(

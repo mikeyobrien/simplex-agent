@@ -451,6 +451,33 @@ pub const Session = struct {
     }
 };
 
+const BlockStreamBuffer = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    committed_len: usize = 0,
+
+    fn deinit(self: *BlockStreamBuffer, allocator: std.mem.Allocator) void {
+        self.bytes.deinit(allocator);
+    }
+
+    fn reset(self: *BlockStreamBuffer) void {
+        self.bytes.clearRetainingCapacity();
+        self.committed_len = 0;
+    }
+
+    fn appendAndTakePrefix(
+        self: *BlockStreamBuffer,
+        allocator: std.mem.Allocator,
+        chunk: []const u8,
+    ) error{OutOfMemory}!?[]u8 {
+        try self.bytes.appendSlice(allocator, chunk);
+        const next_committed = block_stream.completedPrefixLen(self.bytes.items);
+        if (next_committed <= self.committed_len) return null;
+        const copy = try allocator.dupe(u8, self.bytes.items[0..next_committed]);
+        self.committed_len = next_committed;
+        return copy;
+    }
+};
+
 const ActiveTurn = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -465,11 +492,9 @@ const ActiveTurn = struct {
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     mutex: std.Io.Mutex = .init,
-    reasoning_buffer: std.ArrayList(u8) = .empty,
-    reasoning_committed_len: usize = 0,
+    reasoning_stream: BlockStreamBuffer = .{},
     notified_thinking: bool = false,
-    stream_buffer: std.ArrayList(u8) = .empty,
-    committed_len: usize = 0,
+    text_stream: BlockStreamBuffer = .{},
     ui_updates: std.ArrayList(UiUpdate) = .empty,
     result: ?(ChatProvider.Error!ChatResponse) = null,
     thread: std.Thread = undefined,
@@ -501,15 +526,12 @@ const ActiveTurn = struct {
                 should_notify = true;
             }
             if (chunk.len > 0) {
-                self.reasoning_buffer.appendSlice(self.allocator, chunk) catch return false;
-                const next_committed = block_stream.completedPrefixLen(self.reasoning_buffer.items);
-                if (next_committed > self.reasoning_committed_len) {
-                    const copy = self.allocator.dupe(u8, self.reasoning_buffer.items[0..next_committed]) catch return false;
+                const maybe_prefix = self.reasoning_stream.appendAndTakePrefix(self.allocator, chunk) catch return false;
+                if (maybe_prefix) |copy| {
                     self.ui_updates.append(self.allocator, .{ .reasoning_prefix = copy }) catch {
                         self.allocator.free(copy);
                         return false;
                     };
-                    self.reasoning_committed_len = next_committed;
                     should_notify = true;
                 }
             }
@@ -528,26 +550,22 @@ const ActiveTurn = struct {
         self.mutex.lockUncancelable(self.io);
         {
             defer self.mutex.unlock(self.io);
-            if (self.notified_thinking or self.reasoning_buffer.items.len > 0) {
-                const reasoning_copy = self.allocator.dupe(u8, self.reasoning_buffer.items) catch return false;
+            if (self.notified_thinking or self.reasoning_stream.bytes.items.len > 0) {
+                const reasoning_copy = self.allocator.dupe(u8, self.reasoning_stream.bytes.items) catch return false;
                 self.ui_updates.append(self.allocator, .{ .finish_reasoning = reasoning_copy }) catch {
                     self.allocator.free(reasoning_copy);
                     return false;
                 };
-                self.reasoning_buffer.clearRetainingCapacity();
-                self.reasoning_committed_len = 0;
+                self.reasoning_stream.reset();
                 self.notified_thinking = false;
                 should_notify = true;
             }
-            self.stream_buffer.appendSlice(self.allocator, chunk) catch return false;
-            const next_committed = block_stream.completedPrefixLen(self.stream_buffer.items);
-            if (next_committed > self.committed_len) {
-                const copy = self.allocator.dupe(u8, self.stream_buffer.items[0..next_committed]) catch return false;
+            const maybe_prefix = self.text_stream.appendAndTakePrefix(self.allocator, chunk) catch return false;
+            if (maybe_prefix) |copy| {
                 self.ui_updates.append(self.allocator, .{ .stream_prefix = copy }) catch {
                     self.allocator.free(copy);
                     return false;
                 };
-                self.committed_len = next_committed;
                 should_notify = true;
             }
         }
@@ -571,11 +589,9 @@ const ActiveTurn = struct {
     fn resetStreamBuffer(self: *ActiveTurn) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.reasoning_buffer.clearRetainingCapacity();
-        self.reasoning_committed_len = 0;
+        self.reasoning_stream.reset();
         self.notified_thinking = false;
-        self.stream_buffer.clearRetainingCapacity();
-        self.committed_len = 0;
+        self.text_stream.reset();
     }
 
     fn drainInboxInto(
@@ -637,9 +653,8 @@ const ActiveTurn = struct {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
         var had_thinking = false;
         self.mutex.lockUncancelable(self.io);
-        had_thinking = self.notified_thinking or self.reasoning_buffer.items.len > 0;
-        self.reasoning_buffer.clearRetainingCapacity();
-        self.reasoning_committed_len = 0;
+        had_thinking = self.notified_thinking or self.reasoning_stream.bytes.items.len > 0;
+        self.reasoning_stream.reset();
         self.notified_thinking = false;
         self.mutex.unlock(self.io);
 
@@ -803,8 +818,8 @@ const ActiveTurn = struct {
         self.produced_messages.deinit(self.allocator);
         for (self.inbox.items) |msg| self.allocator.free(msg);
         self.inbox.deinit(self.allocator);
-        self.reasoning_buffer.deinit(self.allocator);
-        self.stream_buffer.deinit(self.allocator);
+        self.reasoning_stream.deinit(self.allocator);
+        self.text_stream.deinit(self.allocator);
         freeOwnedMessages(self.allocator, self.messages);
         self.allocator.destroy(self);
     }
