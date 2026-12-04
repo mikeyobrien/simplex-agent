@@ -506,7 +506,73 @@ const ActiveTurn = struct {
             self.completed.store(true, .release);
             WakePipe.notifyFd(self.notify_write_fd);
         }
+        self.result = self.runLoop();
+    }
 
+    fn appendTurnMessage(
+        self: *ActiveTurn,
+        working: *std.ArrayList(OwnedMessage),
+        msg: OwnedMessage,
+    ) error{OutOfMemory}!void {
+        var owned = msg;
+        errdefer owned.deinit(self.allocator);
+        const copy = try owned.clone(self.allocator);
+        errdefer copy.deinit(self.allocator);
+        try working.append(self.allocator, owned);
+        owned = .{ .role = .user, .content = &.{} };
+        try self.produced_messages.append(self.allocator, copy);
+    }
+
+    fn flushInterimProse(self: *ActiveTurn, text: []const u8) error{OutOfMemory}!void {
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) return;
+        const prose = try self.allocator.dupe(u8, text);
+        if (!self.pushUiUpdate(.{ .finish_stream = prose })) return error.OutOfMemory;
+    }
+
+    fn executeTurnToolCalls(
+        self: *ActiveTurn,
+        working: *std.ArrayList(OwnedMessage),
+        parking_lot: *tools_mod.ParkingLot,
+        calls: []const ToolCall,
+    ) ChatProvider.Error!void {
+        for (calls) |call| {
+            if (self.cancelled.load(.acquire)) return error.Cancelled;
+
+            const start_card = try tools_mod.makeRunningCard(self.allocator, self.io, call);
+            if (!self.pushUiUpdate(.{ .tool_started = start_card })) return error.OutOfMemory;
+
+            const exec = try tools_mod.executeToolCallWithParkingLot(
+                self.allocator,
+                self.io,
+                call,
+                &self.cancelled,
+                parking_lot,
+            );
+            defer exec.deinit(self.allocator);
+
+            if (std.mem.eql(u8, call.name, "park")) {
+                if (!self.pushUiUpdate(.{ .parked_count = parking_lot.count() })) return error.OutOfMemory;
+            }
+
+            const done_card = try tools_mod.makeFinishedCard(self.allocator, call, exec);
+            if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
+
+            const content = try self.allocator.dupe(u8, exec.output_json);
+            errdefer self.allocator.free(content);
+            const tool_call_id = try self.allocator.dupe(u8, call.id);
+            errdefer self.allocator.free(tool_call_id);
+            const tool_name = try self.allocator.dupe(u8, call.name);
+            errdefer self.allocator.free(tool_name);
+            try self.appendTurnMessage(working, .{
+                .role = .tool,
+                .content = content,
+                .tool_call_id = tool_call_id,
+                .tool_name = tool_name,
+            });
+        }
+    }
+
+    fn runLoop(self: *ActiveTurn) ChatProvider.Error!ChatResponse {
         var parking_lot = tools_mod.ParkingLot{};
         defer parking_lot.deinit(self.allocator);
 
@@ -517,38 +583,20 @@ const ActiveTurn = struct {
         }
 
         for (self.messages) |msg| {
-            const copy = msg.clone(self.allocator) catch {
-                self.result = error.OutOfMemory;
-                return;
-            };
-            working.append(self.allocator, copy) catch {
-                copy.deinit(self.allocator);
-                self.result = error.OutOfMemory;
-                return;
-            };
+            try working.append(self.allocator, try msg.clone(self.allocator));
         }
 
         var step: usize = 0;
         while (step < max_tool_steps) : (step += 1) {
-            if (self.cancelled.load(.acquire)) {
-                self.result = error.Cancelled;
-                return;
-            }
+            if (self.cancelled.load(.acquire)) return error.Cancelled;
 
-            _ = self.drainInboxInto(&working) catch {
-                self.result = error.OutOfMemory;
-                return;
-            };
-
+            _ = try self.drainInboxInto(&working);
             self.resetStreamBuffer();
 
-            const wire = toWireMessages(self.allocator, self.system_prompt, working.items) catch {
-                self.result = error.OutOfMemory;
-                return;
-            };
+            const wire = try toWireMessages(self.allocator, self.system_prompt, working.items);
             defer self.allocator.free(wire);
 
-            const step_result = self.provider.complete(self.allocator, self.io, .{
+            const response = try self.provider.complete(self.allocator, self.io, .{
                 .messages = wire,
                 .tools = self.tools,
                 .reasoning_effort = self.reasoning_effort,
@@ -557,199 +605,49 @@ const ActiveTurn = struct {
                     .onDelta = ActiveTurn.onStreamDelta,
                 },
             });
-            const response = step_result catch |err| {
-                self.result = err;
-                return;
-            };
 
             if (response.tool_calls.len == 0) {
                 const inbox_waiting = self.hasPendingInbox();
                 const lot_non_empty = parking_lot.count() > 0;
+                if (!inbox_waiting and !lot_non_empty) return response;
 
-                if (!inbox_waiting and !lot_non_empty) {
-                    self.result = response;
-                    return;
-                }
                 defer response.deinit(self.allocator);
-
                 if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
-                    const prose = self.allocator.dupe(u8, response.text) catch {
-                        self.result = error.OutOfMemory;
-                        return;
-                    };
-                    if (!self.pushUiUpdate(.{ .finish_stream = prose })) {
-                        self.result = error.OutOfMemory;
-                        return;
-                    }
-                    const assistant_text = self.allocator.dupe(u8, response.text) catch {
-                        self.result = error.OutOfMemory;
-                        return;
-                    };
-                    const assistant_copy = self.allocator.dupe(u8, response.text) catch {
-                        self.allocator.free(assistant_text);
-                        self.result = error.OutOfMemory;
-                        return;
-                    };
-                    working.append(self.allocator, .{ .role = .assistant, .content = assistant_text }) catch {
-                        self.allocator.free(assistant_text);
-                        self.allocator.free(assistant_copy);
-                        self.result = error.OutOfMemory;
-                        return;
-                    };
-                    self.produced_messages.append(self.allocator, .{ .role = .assistant, .content = assistant_copy }) catch {
-                        self.allocator.free(assistant_copy);
-                        self.result = error.OutOfMemory;
-                        return;
-                    };
+                    try self.flushInterimProse(response.text);
+                    try self.appendTurnMessage(&working, .{
+                        .role = .assistant,
+                        .content = try self.allocator.dupe(u8, response.text),
+                    });
                 }
-
-                if (inbox_waiting) {
-                    _ = self.drainInboxInto(&working) catch {
-                        self.result = error.OutOfMemory;
-                        return;
-                    };
-                }
+                if (inbox_waiting) _ = try self.drainInboxInto(&working);
                 if (lot_non_empty) {
-                    const reminder = parking_lot.formatUnfinishedPrompt(self.allocator) catch {
-                        self.result = error.OutOfMemory;
-                        return;
-                    };
-                    working.append(self.allocator, .{ .role = .user, .content = reminder }) catch {
-                        self.allocator.free(reminder);
-                        self.result = error.OutOfMemory;
-                        return;
-                    };
+                    const reminder = try parking_lot.formatUnfinishedPrompt(self.allocator);
+                    errdefer self.allocator.free(reminder);
+                    try working.append(self.allocator, .{ .role = .user, .content = reminder });
                 }
                 continue;
             }
             defer response.deinit(self.allocator);
 
-            if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
-                const prose = self.allocator.dupe(u8, response.text) catch {
-                    self.result = error.OutOfMemory;
-                    return;
-                };
-                if (!self.pushUiUpdate(.{ .finish_stream = prose })) {
-                    self.result = error.OutOfMemory;
-                    return;
-                }
-            }
+            try self.flushInterimProse(response.text);
 
-            const assistant_msg = OwnedMessage{
+            const assistant_content = try self.allocator.dupe(u8, response.text);
+            errdefer self.allocator.free(assistant_content);
+            const assistant_calls = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls);
+            errdefer provider_mod.freeToolCalls(self.allocator, assistant_calls);
+            try self.appendTurnMessage(&working, .{
                 .role = .assistant,
-                .content = self.allocator.dupe(u8, response.text) catch {
-                    self.result = error.OutOfMemory;
-                    return;
-                },
-                .tool_calls = provider_mod.cloneToolCalls(self.allocator, response.tool_calls) catch {
-                    self.result = error.OutOfMemory;
-                    return;
-                },
-            };
-            const assistant_copy = assistant_msg.clone(self.allocator) catch {
-                assistant_msg.deinit(self.allocator);
-                self.result = error.OutOfMemory;
-                return;
-            };
-            working.append(self.allocator, assistant_msg) catch {
-                assistant_msg.deinit(self.allocator);
-                assistant_copy.deinit(self.allocator);
-                self.result = error.OutOfMemory;
-                return;
-            };
-            self.produced_messages.append(self.allocator, assistant_copy) catch {
-                assistant_copy.deinit(self.allocator);
-                self.result = error.OutOfMemory;
-                return;
-            };
+                .content = assistant_content,
+                .tool_calls = assistant_calls,
+            });
 
-            for (response.tool_calls) |call| {
-                if (self.cancelled.load(.acquire)) {
-                    self.result = error.Cancelled;
-                    return;
-                }
-
-                const start_card = tools_mod.makeRunningCard(self.allocator, self.io, call) catch {
-                    self.result = error.OutOfMemory;
-                    return;
-                };
-                if (!self.pushUiUpdate(.{ .tool_started = start_card })) {
-                    self.result = error.OutOfMemory;
-                    return;
-                }
-
-                const exec = tools_mod.executeToolCallWithParkingLot(
-                    self.allocator,
-                    self.io,
-                    call,
-                    &self.cancelled,
-                    &parking_lot,
-                ) catch |err| {
-                    self.result = err;
-                    return;
-                };
-                defer exec.deinit(self.allocator);
-
-                if (std.mem.eql(u8, call.name, "park")) {
-                    if (!self.pushUiUpdate(.{ .parked_count = parking_lot.count() })) {
-                        self.result = error.OutOfMemory;
-                        return;
-                    }
-                }
-
-                const done_card = tools_mod.makeFinishedCard(self.allocator, call, exec) catch {
-                    self.result = error.OutOfMemory;
-                    return;
-                };
-                if (!self.pushUiUpdate(.{ .tool_finished = done_card })) {
-                    self.result = error.OutOfMemory;
-                    return;
-                }
-
-                const tool_msg = OwnedMessage{
-                    .role = .tool,
-                    .content = self.allocator.dupe(u8, exec.output_json) catch {
-                        self.result = error.OutOfMemory;
-                        return;
-                    },
-                    .tool_call_id = self.allocator.dupe(u8, call.id) catch {
-                        self.result = error.OutOfMemory;
-                        return;
-                    },
-                    .tool_name = self.allocator.dupe(u8, call.name) catch {
-                        self.result = error.OutOfMemory;
-                        return;
-                    },
-                };
-                const tool_copy = tool_msg.clone(self.allocator) catch {
-                    tool_msg.deinit(self.allocator);
-                    self.result = error.OutOfMemory;
-                    return;
-                };
-                working.append(self.allocator, tool_msg) catch {
-                    tool_msg.deinit(self.allocator);
-                    tool_copy.deinit(self.allocator);
-                    self.result = error.OutOfMemory;
-                    return;
-                };
-                self.produced_messages.append(self.allocator, tool_copy) catch {
-                    tool_copy.deinit(self.allocator);
-                    self.result = error.OutOfMemory;
-                    return;
-                };
-            }
+            try self.executeTurnToolCalls(&working, &parking_lot, response.tool_calls);
         }
 
-        const model_copy = self.allocator.dupe(u8, "simplex") catch {
-            self.result = error.OutOfMemory;
-            return;
-        };
-        const text_copy = self.allocator.dupe(u8, "Stopped after 16 consecutive tool steps.") catch {
-            self.allocator.free(model_copy);
-            self.result = error.OutOfMemory;
-            return;
-        };
-        self.result = .{
+        const model_copy = try self.allocator.dupe(u8, "simplex");
+        errdefer self.allocator.free(model_copy);
+        const text_copy = try self.allocator.dupe(u8, "Stopped after 16 consecutive tool steps.");
+        return .{
             .model = model_copy,
             .text = text_copy,
         };

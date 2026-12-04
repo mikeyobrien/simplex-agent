@@ -69,6 +69,25 @@ const CliCommand = enum {
     help,
 };
 
+const EffortFlag = union(enum) {
+    default,
+    level: provider_mod.ReasoningEffort,
+};
+
+const ChatFlags = struct {
+    layout: ?app_mod.LayoutMode = null,
+    tool_reasoning: ?tool_card_mod.ToolReasoningMode = null,
+    tool_reasoning_lines: ?usize = null,
+    effort: ?EffortFlag = null,
+};
+
+const EffectiveOptions = struct {
+    layout: app_mod.LayoutMode,
+    tool_reasoning: tool_card_mod.ToolReasoningMode,
+    tool_reasoning_lines: ?usize,
+    effort: ?provider_mod.ReasoningEffort,
+};
+
 fn parseCliCommand(args: []const [:0]const u8) CliCommand {
     if (args.len <= 1) return .chat;
     const first = args[1];
@@ -90,186 +109,100 @@ fn parseCliCommand(args: []const [:0]const u8) CliCommand {
         if (std.mem.eql(u8, sub, "logout")) return .logout;
         if (std.mem.eql(u8, sub, "status")) return .status;
     }
-    if (isChatFlagArgs(args[1..])) return .chat;
+    if (parseChatFlags(args[1..]) != null) return .chat;
     return .help;
 }
 
-fn isChatFlagArgs(args: []const [:0]const u8) bool {
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.startsWith(u8, arg, "--tool-reasoning=")) {
-            if (tool_card_mod.ToolReasoningMode.parse(arg["--tool-reasoning=".len..]) == null) return false;
-            continue;
+fn consumeFlagValue(args: []const [:0]const u8, index: *usize, flag_name: []const u8) ?[]const u8 {
+    const arg = args[index.*];
+    if (std.mem.startsWith(u8, arg, flag_name)) {
+        if (arg.len > flag_name.len and arg[flag_name.len] == '=') {
+            return arg[flag_name.len + 1 ..];
         }
-        if (std.mem.eql(u8, arg, "--tool-reasoning")) {
-            if (i + 1 >= args.len) return false;
-            if (tool_card_mod.ToolReasoningMode.parse(args[i + 1]) == null) return false;
-            i += 1;
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "--tool-reasoning-lines=")) {
-            if (config_mod.parseToolReasoningLines(arg["--tool-reasoning-lines=".len..]) == null) return false;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--tool-reasoning-lines")) {
-            if (i + 1 >= args.len) return false;
-            if (config_mod.parseToolReasoningLines(args[i + 1]) == null) return false;
-            i += 1;
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "--layout=")) {
-            if (app_mod.LayoutMode.parse(arg["--layout=".len..]) == null) return false;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--layout")) {
-            if (i + 1 >= args.len) return false;
-            if (app_mod.LayoutMode.parse(args[i + 1]) == null) return false;
-            i += 1;
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "--effort=")) {
-            if (config_mod.parseEffortSetting(arg["--effort=".len..]) == .invalid) return false;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--effort")) {
-            if (i + 1 >= args.len) return false;
-            if (config_mod.parseEffortSetting(args[i + 1]) == .invalid) return false;
-            i += 1;
-            continue;
-        }
-        return false;
-    }
-    return true;
-}
-
-fn parseLayoutArg(args: []const [:0]const u8) ?app_mod.LayoutMode {
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.startsWith(u8, arg, "--layout=")) {
-            return app_mod.LayoutMode.parse(arg["--layout=".len..]);
-        }
-        if (std.mem.eql(u8, arg, "--layout") and i + 1 < args.len) {
-            return app_mod.LayoutMode.parse(args[i + 1]);
+        if (arg.len == flag_name.len and index.* + 1 < args.len) {
+            index.* += 1;
+            return args[index.*];
         }
     }
     return null;
 }
 
-fn parseToolReasoningArg(args: []const [:0]const u8) ?tool_card_mod.ToolReasoningMode {
+fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
+    var flags = ChatFlags{};
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.startsWith(u8, arg, "--tool-reasoning=")) {
-            return tool_card_mod.ToolReasoningMode.parse(arg["--tool-reasoning=".len..]);
+        if (consumeFlagValue(args, &i, "--tool-reasoning")) |raw| {
+            flags.tool_reasoning = tool_card_mod.ToolReasoningMode.parse(raw) orelse return null;
+            continue;
         }
-        if (std.mem.eql(u8, arg, "--tool-reasoning") and i + 1 < args.len) {
-            return tool_card_mod.ToolReasoningMode.parse(args[i + 1]);
+        if (consumeFlagValue(args, &i, "--tool-reasoning-lines")) |raw| {
+            flags.tool_reasoning_lines = config_mod.parseToolReasoningLines(raw) orelse return null;
+            continue;
         }
+        if (consumeFlagValue(args, &i, "--layout")) |raw| {
+            flags.layout = app_mod.LayoutMode.parse(raw) orelse return null;
+            continue;
+        }
+        if (consumeFlagValue(args, &i, "--effort")) |raw| {
+            flags.effort = switch (config_mod.parseEffortSetting(raw)) {
+                .default => .default,
+                .level => |effort| .{ .level = effort },
+                .invalid => return null,
+            };
+            continue;
+        }
+        return null;
     }
-    return null;
+    return flags;
 }
 
-fn parseToolReasoningLinesArg(args: []const [:0]const u8) ?usize {
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.startsWith(u8, arg, "--tool-reasoning-lines=")) {
-            return config_mod.parseToolReasoningLines(arg["--tool-reasoning-lines=".len..]);
-        }
-        if (std.mem.eql(u8, arg, "--tool-reasoning-lines") and i + 1 < args.len) {
-            return config_mod.parseToolReasoningLines(args[i + 1]);
-        }
-    }
-    return null;
-}
-
-fn resolveToolReasoningLines(
-    args: []const [:0]const u8,
+fn resolveEffectiveOptions(
+    flags: ChatFlags,
     environ_map: *const std.process.Environ.Map,
     cfg: *const config_mod.LoadedConfig,
-) ?usize {
-    const raw: ?usize = blk: {
-        if (args.len > 1) {
-            if (parseToolReasoningLinesArg(args[1..])) |limit| break :blk limit;
+) EffectiveOptions {
+    const layout = flags.layout orelse blk: {
+        if (environ_map.get("SIMPLEX_LAYOUT")) |raw| {
+            if (app_mod.LayoutMode.parse(raw)) |mode| break :blk mode;
         }
-        if (environ_map.get("SIMPLEX_TOOL_REASONING_LINES")) |env_val| {
-            if (config_mod.parseToolReasoningLines(env_val)) |limit| break :blk limit;
+        break :blk cfg.layout orelse .codeshape;
+    };
+
+    const tool_reasoning = flags.tool_reasoning orelse blk: {
+        if (environ_map.get("SIMPLEX_TOOL_REASONING")) |raw| {
+            if (tool_card_mod.ToolReasoningMode.parse(raw)) |mode| break :blk mode;
+        }
+        break :blk cfg.tool_reasoning orelse .single_line;
+    };
+
+    const raw_lines = flags.tool_reasoning_lines orelse blk: {
+        if (environ_map.get("SIMPLEX_TOOL_REASONING_LINES")) |raw| {
+            if (config_mod.parseToolReasoningLines(raw)) |limit| break :blk limit;
         }
         break :blk cfg.tool_reasoning_lines;
     };
-    return if (raw) |n| (if (n > 0) n else null) else null;
-}
+    const tool_reasoning_lines: ?usize = if (raw_lines) |n| (if (n > 0) n else null) else null;
 
-fn parseEffortArg(args: []const [:0]const u8) ?union(enum) { default, level: provider_mod.ReasoningEffort } {
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        const raw = if (std.mem.startsWith(u8, arg, "--effort="))
-            arg["--effort=".len..]
-        else if (std.mem.eql(u8, arg, "--effort") and i + 1 < args.len)
-            args[i + 1]
-        else
-            continue;
-        return switch (config_mod.parseEffortSetting(raw)) {
-            .default => .default,
-            .level => |effort| .{ .level = effort },
-            .invalid => null,
-        };
-    }
-    return null;
-}
-
-fn resolveReasoningEffort(
-    args: []const [:0]const u8,
-    environ_map: *const std.process.Environ.Map,
-    cfg: *const config_mod.LoadedConfig,
-) ?provider_mod.ReasoningEffort {
-    if (args.len > 1) {
-        if (parseEffortArg(args[1..])) |parsed| {
-            return switch (parsed) {
-                .default => null,
-                .level => |effort| effort,
-            };
-        }
-    }
-    if (environ_map.get("SIMPLEX_EFFORT")) |raw| {
-        return switch (config_mod.parseEffortSetting(raw)) {
+    const effort: ?provider_mod.ReasoningEffort = if (flags.effort) |flag_effort|
+        switch (flag_effort) {
             .default => null,
-            .level => |effort| effort,
+            .level => |level| level,
+        }
+    else if (environ_map.get("SIMPLEX_EFFORT")) |raw|
+        switch (config_mod.parseEffortSetting(raw)) {
+            .default => null,
+            .level => |level| level,
             .invalid => cfg.effort,
-        };
-    }
-    return cfg.effort;
-}
+        }
+    else
+        cfg.effort;
 
-fn resolveLayoutMode(
-    args: []const [:0]const u8,
-    environ_map: *const std.process.Environ.Map,
-    cfg: *const config_mod.LoadedConfig,
-) app_mod.LayoutMode {
-    if (args.len > 1) {
-        if (parseLayoutArg(args[1..])) |mode| return mode;
-    }
-    if (environ_map.get("SIMPLEX_LAYOUT")) |raw| {
-        if (app_mod.LayoutMode.parse(raw)) |mode| return mode;
-    }
-    return cfg.layout orelse .codeshape;
-}
-
-fn resolveToolReasoningMode(
-    args: []const [:0]const u8,
-    environ_map: *const std.process.Environ.Map,
-    cfg: *const config_mod.LoadedConfig,
-) tool_card_mod.ToolReasoningMode {
-    if (args.len > 1) {
-        if (parseToolReasoningArg(args[1..])) |mode| return mode;
-    }
-    if (environ_map.get("SIMPLEX_TOOL_REASONING")) |raw| {
-        if (tool_card_mod.ToolReasoningMode.parse(raw)) |mode| return mode;
-    }
-    return cfg.tool_reasoning orelse .single_line;
+    return .{
+        .layout = layout,
+        .tool_reasoning = tool_reasoning,
+        .tool_reasoning_lines = tool_reasoning_lines,
+        .effort = effort,
+    };
 }
 
 fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
@@ -416,13 +349,10 @@ fn runConfigCommand(
     if (sub_args.len == 0 or (sub_args.len == 1 and std.mem.eql(u8, sub_args[0], "show"))) {
         const cfg = try config_mod.loadForWorkspace(allocator, io, environ_map);
         defer cfg.deinit(allocator);
-        const layout = resolveLayoutMode(&.{}, environ_map, &cfg);
-        const tool_reasoning = resolveToolReasoningMode(&.{}, environ_map, &cfg);
-        const tool_reasoning_lines = resolveToolReasoningLines(&.{}, environ_map, &cfg);
-        const effort = resolveReasoningEffort(&.{}, environ_map, &cfg);
+        const opts = resolveEffectiveOptions(.{}, environ_map, &cfg);
 
         var lines_buf: [24]u8 = undefined;
-        const lines_label = if (tool_reasoning_lines) |limit|
+        const lines_label = if (opts.tool_reasoning_lines) |limit|
             std.fmt.bufPrint(&lines_buf, "{d}", .{limit}) catch "unlimited"
         else
             "unlimited";
@@ -433,10 +363,10 @@ fn runConfigCommand(
             allocator,
             "layout = {s}\ntool_reasoning = {s}\ntool_reasoning_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\n",
             .{
-                @tagName(layout),
-                tool_reasoning.name(),
+                @tagName(opts.layout),
+                opts.tool_reasoning.name(),
                 lines_label,
-                if (effort) |e| e.wireName() else "default",
+                if (opts.effort) |e| e.wireName() else "default",
                 environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider orelse "auto",
                 environ_map.get("SIMPLEX_MODEL") orelse cfg.model orelse "default",
                 environ_map.get("SIMPLEX_BASE_URL") orelse cfg.base_url orelse default_base_url,
@@ -880,17 +810,15 @@ pub fn main(init: std.process.Init) !void {
     defer active_provider.deinit();
     const provider = active_provider.chatProvider();
 
-    const layout_mode = resolveLayoutMode(args, init.environ_map, &loaded_config);
-    const tool_reasoning_mode = resolveToolReasoningMode(args, init.environ_map, &loaded_config);
-    const tool_reasoning_lines = resolveToolReasoningLines(args, init.environ_map, &loaded_config);
-    const reasoning_effort = resolveReasoningEffort(args, init.environ_map, &loaded_config);
+    const chat_flags = if (args.len > 1) parseChatFlags(args[1..]) orelse ChatFlags{} else ChatFlags{};
+    const opts = resolveEffectiveOptions(chat_flags, init.environ_map, &loaded_config);
 
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(init.environ_map.get("NO_COLOR") == null);
-    app.setLayoutMode(layout_mode);
-    app.setToolReasoningMode(tool_reasoning_mode);
-    app.setToolReasoningLines(tool_reasoning_lines);
+    app.setLayoutMode(opts.layout);
+    app.setToolReasoningMode(opts.tool_reasoning);
+    app.setToolReasoningLines(opts.tool_reasoning_lines);
 
     const loaded_instructions = try instructions_mod.loadForWorkspace(
         allocator,
@@ -903,8 +831,8 @@ pub fn main(init: std.process.Init) !void {
     var session = Session.init(allocator);
     defer session.deinit();
     session.system_prompt = loaded_instructions.system_prompt;
-    session.tools = tools_mod.toolsForMode(tool_reasoning_mode);
-    session.reasoning_effort = reasoning_effort;
+    session.tools = tools_mod.toolsForMode(opts.tool_reasoning);
+    session.reasoning_effort = opts.effort;
 
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
@@ -1021,20 +949,24 @@ test "escape clears selection, discards annotations, jumps back to bottom, and n
 }
 
 test "parses --tool-reasoning CLI flags for chat mode and rejects invalid values" {
-    const split_args = [_][:0]const u8{ "simplex-agent", "--tool-reasoning", "codeshape" };
+    const split_args = [_][:0]const u8{ "simplex-agent", "--tool-reasoning", "codeshape", "--tool-reasoning-lines=3" };
     try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&split_args));
-    try std.testing.expectEqual(tool_card_mod.ToolReasoningMode.codeshape, parseToolReasoningArg(split_args[1..]).?);
+    const parsed_split = parseChatFlags(split_args[1..]).?;
+    try std.testing.expectEqual(tool_card_mod.ToolReasoningMode.codeshape, parsed_split.tool_reasoning.?);
+    try std.testing.expectEqual(@as(usize, 3), parsed_split.tool_reasoning_lines.?);
 
-    const eq_args = [_][:0]const u8{ "simplex-agent", "--tool-reasoning=single_line" };
+    const eq_args = [_][:0]const u8{ "simplex-agent", "--tool-reasoning=single_line", "--layout", "ordinary" };
     try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&eq_args));
-    try std.testing.expectEqual(tool_card_mod.ToolReasoningMode.single_line, parseToolReasoningArg(eq_args[1..]).?);
+    const parsed_eq = parseChatFlags(eq_args[1..]).?;
+    try std.testing.expectEqual(tool_card_mod.ToolReasoningMode.single_line, parsed_eq.tool_reasoning.?);
+    try std.testing.expectEqual(app_mod.LayoutMode.ordinary, parsed_eq.layout.?);
 
     const bad_args = [_][:0]const u8{ "simplex-agent", "--tool-reasoning", "invalid" };
     try std.testing.expectEqual(CliCommand.help, parseCliCommand(&bad_args));
 
     const effort_args = [_][:0]const u8{ "simplex-agent", "--effort", "high" };
     try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&effort_args));
-    try std.testing.expectEqual(provider_mod.ReasoningEffort.high, parseEffortArg(effort_args[1..]).?.level);
+    try std.testing.expectEqual(provider_mod.ReasoningEffort.high, parseChatFlags(effort_args[1..]).?.effort.?.level);
 }
 
 test {

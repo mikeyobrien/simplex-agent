@@ -271,6 +271,34 @@ fn extractParkArgs(allocator: std.mem.Allocator, arguments_json: []const u8) err
     };
 }
 
+const CardSummary = struct {
+    reasoning: []u8,
+    command: []u8,
+};
+
+fn extractCardSummary(
+    allocator: std.mem.Allocator,
+    call: provider_mod.ToolCall,
+) error{OutOfMemory}!CardSummary {
+    if (std.mem.eql(u8, call.name, "bash")) {
+        if (try extractBashArgs(allocator, call.arguments)) |parsed| {
+            return .{ .reasoning = parsed.reasoning, .command = parsed.command };
+        }
+    } else if (std.mem.eql(u8, call.name, "park")) {
+        if (try extractParkArgs(allocator, call.arguments)) |parsed| {
+            defer parsed.deinit(allocator);
+            const reasoning = try allocator.dupe(u8, parsed.reasoning);
+            errdefer allocator.free(reasoning);
+            const command = try parsed.summaryCommand(allocator);
+            return .{ .reasoning = reasoning, .command = command };
+        }
+    }
+    const reasoning = try allocator.dupe(u8, "");
+    errdefer allocator.free(reasoning);
+    const command = try allocator.dupe(u8, call.arguments);
+    return .{ .reasoning = reasoning, .command = command };
+}
+
 pub fn makeRunningCard(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -279,45 +307,16 @@ pub fn makeRunningCard(
     const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
     const tool_name = try allocator.dupe(u8, call.name);
     errdefer allocator.free(tool_name);
-
-    if (std.mem.eql(u8, call.name, "bash")) {
-        if (try extractBashArgs(allocator, call.arguments)) |parsed| {
-            return .{
-                .tool_name = tool_name,
-                .reasoning = parsed.reasoning,
-                .command = parsed.command,
-                .output = try allocator.dupe(u8, ""),
-                .state = .running,
-                .started_at_ms = now_ms,
-            };
-        }
-    } else if (std.mem.eql(u8, call.name, "park")) {
-        if (try extractParkArgs(allocator, call.arguments)) |parsed| {
-            defer parsed.deinit(allocator);
-            const reasoning = try allocator.dupe(u8, parsed.reasoning);
-            errdefer allocator.free(reasoning);
-            const command = try parsed.summaryCommand(allocator);
-            errdefer allocator.free(command);
-            return .{
-                .tool_name = tool_name,
-                .reasoning = reasoning,
-                .command = command,
-                .output = try allocator.dupe(u8, ""),
-                .state = .running,
-                .started_at_ms = now_ms,
-            };
-        }
+    const summary = try extractCardSummary(allocator, call);
+    errdefer {
+        allocator.free(summary.reasoning);
+        allocator.free(summary.command);
     }
-
-    const reasoning = try allocator.dupe(u8, "");
-    errdefer allocator.free(reasoning);
-    const command = try allocator.dupe(u8, call.arguments);
-    errdefer allocator.free(command);
     const output = try allocator.dupe(u8, "");
     return .{
         .tool_name = tool_name,
-        .reasoning = reasoning,
-        .command = command,
+        .reasoning = summary.reasoning,
+        .command = summary.command,
         .output = output,
         .state = .running,
         .started_at_ms = now_ms,
@@ -331,43 +330,16 @@ pub fn makeFinishedCard(
 ) error{OutOfMemory}!ToolCard {
     const tool_name = try allocator.dupe(u8, call.name);
     errdefer allocator.free(tool_name);
-
-    var reasoning: []u8 = undefined;
-    var command: []u8 = undefined;
-
-    if (std.mem.eql(u8, call.name, "bash")) {
-        if (try extractBashArgs(allocator, call.arguments)) |parsed| {
-            reasoning = parsed.reasoning;
-            command = parsed.command;
-        } else {
-            reasoning = try allocator.dupe(u8, "");
-            errdefer allocator.free(reasoning);
-            command = try allocator.dupe(u8, call.arguments);
-        }
-    } else if (std.mem.eql(u8, call.name, "park")) {
-        if (try extractParkArgs(allocator, call.arguments)) |parsed| {
-            defer parsed.deinit(allocator);
-            reasoning = try allocator.dupe(u8, parsed.reasoning);
-            errdefer allocator.free(reasoning);
-            command = try parsed.summaryCommand(allocator);
-        } else {
-            reasoning = try allocator.dupe(u8, "");
-            errdefer allocator.free(reasoning);
-            command = try allocator.dupe(u8, call.arguments);
-        }
-    } else {
-        reasoning = try allocator.dupe(u8, "");
-        errdefer allocator.free(reasoning);
-        command = try allocator.dupe(u8, call.arguments);
+    const summary = try extractCardSummary(allocator, call);
+    errdefer {
+        allocator.free(summary.reasoning);
+        allocator.free(summary.command);
     }
-    errdefer allocator.free(reasoning);
-    errdefer allocator.free(command);
-
     const output = try allocator.dupe(u8, exec.output_preview);
     return .{
         .tool_name = tool_name,
-        .reasoning = reasoning,
-        .command = command,
+        .reasoning = summary.reasoning,
+        .command = summary.command,
         .output = output,
         .state = if (exec.ok) .success else .failed,
         .exit_code = exec.exit_code,
@@ -452,6 +424,23 @@ pub fn executeToolCall(
     return executeToolCallWithParkingLot(allocator, io, call, cancelled, null);
 }
 
+fn makeToolError(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    started_at: std.Io.Timestamp,
+    message: []const u8,
+) error{OutOfMemory}!ToolExecution {
+    const output_json = try std.json.Stringify.valueAlloc(allocator, .{ .@"error" = message }, .{});
+    errdefer allocator.free(output_json);
+    const output_preview = try allocator.dupe(u8, message);
+    return .{
+        .output_json = output_json,
+        .output_preview = output_preview,
+        .ok = false,
+        .elapsed_ms = elapsedSince(io, started_at),
+    };
+}
+
 pub fn executeToolCallWithParkingLot(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -478,30 +467,14 @@ pub fn executeToolCallWithParkingLot(
     }
 
     const command = (try extractBashCommand(allocator, call.arguments)) orelse {
-        const msg = try allocator.dupe(u8, "{\"error\":\"missing or invalid bash command argument\"}");
-        errdefer allocator.free(msg);
-        return .{
-            .output_json = msg,
-            .output_preview = try allocator.dupe(u8, "missing or invalid bash command argument"),
-            .ok = false,
-            .elapsed_ms = elapsedSince(io, started_at),
-        };
+        return makeToolError(allocator, io, started_at, "missing or invalid bash command argument");
     };
     defer allocator.free(command);
 
     const bash_result = runBash(allocator, io, command, cancelled) catch |err| switch (err) {
         error.Cancelled => return error.Cancelled,
         error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            const msg = try allocator.dupe(u8, "{\"error\":\"failed to start bash\"}");
-            errdefer allocator.free(msg);
-            return .{
-                .output_json = msg,
-                .output_preview = try allocator.dupe(u8, "failed to start bash"),
-                .ok = false,
-                .elapsed_ms = elapsedSince(io, started_at),
-            };
-        },
+        else => return makeToolError(allocator, io, started_at, "failed to start bash"),
     };
     defer bash_result.deinit(allocator);
 
@@ -532,39 +505,15 @@ fn executeParkTool(
     maybe_lot: ?*ParkingLot,
     started_at: std.Io.Timestamp,
 ) error{OutOfMemory}!ToolExecution {
-    const lot = maybe_lot orelse {
-        const msg = try allocator.dupe(u8, "{\"error\":\"parking lot is unavailable\"}");
-        errdefer allocator.free(msg);
-        return .{
-            .output_json = msg,
-            .output_preview = try allocator.dupe(u8, "parking lot is unavailable"),
-            .ok = false,
-            .elapsed_ms = elapsedSince(io, started_at),
-        };
-    };
-
+    const lot = maybe_lot orelse return makeToolError(allocator, io, started_at, "parking lot is unavailable");
     const parsed = (try extractParkArgs(allocator, arguments_json)) orelse {
-        const msg = try allocator.dupe(u8, "{\"error\":\"invalid park arguments\"}");
-        errdefer allocator.free(msg);
-        return .{
-            .output_json = msg,
-            .output_preview = try allocator.dupe(u8, "invalid park arguments"),
-            .ok = false,
-            .elapsed_ms = elapsedSince(io, started_at),
-        };
+        return makeToolError(allocator, io, started_at, "invalid park arguments");
     };
     defer parsed.deinit(allocator);
 
     if (std.ascii.eqlIgnoreCase(parsed.action, "add")) {
         const message = parsed.message orelse {
-            const msg = try allocator.dupe(u8, "{\"error\":\"park add requires a non-empty message\"}");
-            errdefer allocator.free(msg);
-            return .{
-                .output_json = msg,
-                .output_preview = try allocator.dupe(u8, "park add requires a non-empty message"),
-                .ok = false,
-                .elapsed_ms = elapsedSince(io, started_at),
-            };
+            return makeToolError(allocator, io, started_at, "park add requires a non-empty message");
         };
         const id = try lot.add(allocator, message);
         const payload = try encodeParkingLotState(allocator, "add", id, null, lot);
@@ -625,14 +574,7 @@ fn executeParkTool(
         };
     }
 
-    const msg = try allocator.dupe(u8, "{\"error\":\"unknown park action; expected add, clear, or list\"}");
-    errdefer allocator.free(msg);
-    return .{
-        .output_json = msg,
-        .output_preview = try allocator.dupe(u8, "unknown park action"),
-        .ok = false,
-        .elapsed_ms = elapsedSince(io, started_at),
-    };
+    return makeToolError(allocator, io, started_at, "unknown park action; expected add, clear, or list");
 }
 
 fn encodeParkingLotState(
