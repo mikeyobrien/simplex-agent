@@ -108,6 +108,16 @@ fn isChatFlagArgs(args: []const [:0]const u8) bool {
             i += 1;
             continue;
         }
+        if (std.mem.startsWith(u8, arg, "--tool-reasoning-lines=")) {
+            if (config_mod.parseToolReasoningLines(arg["--tool-reasoning-lines=".len..]) == null) return false;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--tool-reasoning-lines")) {
+            if (i + 1 >= args.len) return false;
+            if (config_mod.parseToolReasoningLines(args[i + 1]) == null) return false;
+            i += 1;
+            continue;
+        }
         if (std.mem.startsWith(u8, arg, "--layout=")) {
             if (app_mod.LayoutMode.parse(arg["--layout=".len..]) == null) return false;
             continue;
@@ -149,6 +159,37 @@ fn parseToolReasoningArg(args: []const [:0]const u8) ?tool_card_mod.ToolReasonin
         }
     }
     return null;
+}
+
+fn parseToolReasoningLinesArg(args: []const [:0]const u8) ?usize {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.startsWith(u8, arg, "--tool-reasoning-lines=")) {
+            return config_mod.parseToolReasoningLines(arg["--tool-reasoning-lines=".len..]);
+        }
+        if (std.mem.eql(u8, arg, "--tool-reasoning-lines") and i + 1 < args.len) {
+            return config_mod.parseToolReasoningLines(args[i + 1]);
+        }
+    }
+    return null;
+}
+
+fn resolveToolReasoningLines(
+    args: []const [:0]const u8,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
+) ?usize {
+    const raw: ?usize = blk: {
+        if (args.len > 1) {
+            if (parseToolReasoningLinesArg(args[1..])) |limit| break :blk limit;
+        }
+        if (environ_map.get("SIMPLEX_TOOL_REASONING_LINES")) |env_val| {
+            if (config_mod.parseToolReasoningLines(env_val)) |limit| break :blk limit;
+        }
+        break :blk cfg.tool_reasoning_lines;
+    };
+    return if (raw) |n| (if (n > 0) n else null) else null;
 }
 
 fn resolveLayoutMode(
@@ -325,15 +366,23 @@ fn runConfigCommand(
         defer cfg.deinit(allocator);
         const layout = resolveLayoutMode(&.{}, environ_map, &cfg);
         const tool_reasoning = resolveToolReasoningMode(&.{}, environ_map, &cfg);
+        const tool_reasoning_lines = resolveToolReasoningLines(&.{}, environ_map, &cfg);
+
+        var lines_buf: [24]u8 = undefined;
+        const lines_label = if (tool_reasoning_lines) |limit|
+            std.fmt.bufPrint(&lines_buf, "{d}", .{limit}) catch "unlimited"
+        else
+            "unlimited";
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         const header = try std.fmt.allocPrint(
             allocator,
-            "layout = {s}\ntool_reasoning = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\n",
+            "layout = {s}\ntool_reasoning = {s}\ntool_reasoning_lines = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\n",
             .{
                 @tagName(layout),
                 tool_reasoning.name(),
+                lines_label,
                 environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider orelse "auto",
                 environ_map.get("SIMPLEX_MODEL") orelse cfg.model orelse "default",
                 environ_map.get("SIMPLEX_BASE_URL") orelse cfg.base_url orelse default_base_url,
@@ -432,6 +481,7 @@ fn runAuthCommand(
             \\  simplex-agent                              Start interactive chat
             \\  simplex-agent --layout <mode>              Set layout (ordinary, clause_breaks, codeshape)
             \\  simplex-agent --tool-reasoning <mode>      Set tool reasoning (single_line, codeshape)
+            \\  simplex-agent --tool-reasoning-lines <n>   Max collapsed reasoning lines (0 = unlimited)
             \\  simplex-agent config [set|unset] [...]     Show or edit .simplex/config.json
             \\  simplex-agent login                        Sign in with ChatGPT OAuth
             \\  simplex-agent login --no-browser           Print OAuth URL without opening browser
@@ -441,6 +491,7 @@ fn runAuthCommand(
             \\Environment:
             \\  SIMPLEX_LAYOUT=ordinary|clause_breaks|codeshape
             \\  SIMPLEX_TOOL_REASONING=single_line|codeshape
+            \\  SIMPLEX_TOOL_REASONING_LINES=<n>
             \\  SIMPLEX_HOME=/path/to/global/simplex/dir
             \\  SIMPLEX_AGENTS_FILE=/path/to/extra/AGENTS.md
             \\
@@ -756,12 +807,14 @@ pub fn main(init: std.process.Init) !void {
 
     const layout_mode = resolveLayoutMode(args, init.environ_map, &loaded_config);
     const tool_reasoning_mode = resolveToolReasoningMode(args, init.environ_map, &loaded_config);
+    const tool_reasoning_lines = resolveToolReasoningLines(args, init.environ_map, &loaded_config);
 
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(init.environ_map.get("NO_COLOR") == null);
     app.setLayoutMode(layout_mode);
     app.setToolReasoningMode(tool_reasoning_mode);
+    app.setToolReasoningLines(tool_reasoning_lines);
 
     const loaded_instructions = try instructions_mod.loadForWorkspace(
         allocator,

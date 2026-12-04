@@ -11,9 +11,12 @@ pub const Scope = enum {
     local,
 };
 
+pub const max_tool_reasoning_lines: usize = 64;
+
 pub const RawConfig = struct {
     layout: ?[]const u8 = null,
     tool_reasoning: ?[]const u8 = null,
+    tool_reasoning_lines: ?usize = null,
     provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
     base_url: ?[]const u8 = null,
@@ -23,6 +26,7 @@ pub const RawConfig = struct {
 pub const LoadedConfig = struct {
     layout: ?LayoutMode = null,
     tool_reasoning: ?ToolReasoningMode = null,
+    tool_reasoning_lines: ?usize = null,
     provider: ?[]u8 = null,
     model: ?[]u8 = null,
     base_url: ?[]u8 = null,
@@ -152,6 +156,16 @@ pub const UpdateError = error{
     OutOfMemory,
 };
 
+pub fn parseToolReasoningLines(text: []const u8) ?usize {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(trimmed, "unlimited") or std.ascii.eqlIgnoreCase(trimmed, "all")) {
+        return 0;
+    }
+    const parsed = std.fmt.parseInt(usize, trimmed, 10) catch return null;
+    if (parsed > max_tool_reasoning_lines) return null;
+    return parsed;
+}
+
 pub fn validateKeyValue(key: []const u8, value: []const u8) UpdateError!void {
     if (std.mem.eql(u8, key, "layout")) {
         if (LayoutMode.parse(value) == null) return error.InvalidValue;
@@ -159,6 +173,10 @@ pub fn validateKeyValue(key: []const u8, value: []const u8) UpdateError!void {
     }
     if (std.mem.eql(u8, key, "tool_reasoning")) {
         if (ToolReasoningMode.parse(value) == null) return error.InvalidValue;
+        return;
+    }
+    if (std.mem.eql(u8, key, "tool_reasoning_lines")) {
+        if (parseToolReasoningLines(value) == null) return error.InvalidValue;
         return;
     }
     if (std.mem.eql(u8, key, "provider")) {
@@ -177,6 +195,7 @@ pub fn validateKeyValue(key: []const u8, value: []const u8) UpdateError!void {
 pub fn isKnownKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "layout") or
         std.mem.eql(u8, key, "tool_reasoning") or
+        std.mem.eql(u8, key, "tool_reasoning_lines") or
         std.mem.eql(u8, key, "provider") or
         std.mem.eql(u8, key, "model") or
         std.mem.eql(u8, key, "base_url");
@@ -212,6 +231,8 @@ pub fn setKeyInFile(
         current.layout = if (maybe_value) |v| LayoutMode.parse(v) else null;
     } else if (std.mem.eql(u8, key, "tool_reasoning")) {
         current.tool_reasoning = if (maybe_value) |v| ToolReasoningMode.parse(v) else null;
+    } else if (std.mem.eql(u8, key, "tool_reasoning_lines")) {
+        current.tool_reasoning_lines = if (maybe_value) |v| parseToolReasoningLines(v) else null;
     } else if (std.mem.eql(u8, key, "provider")) {
         try replaceOwned(allocator, &current.provider, maybe_value);
     } else if (std.mem.eql(u8, key, "model")) {
@@ -238,6 +259,7 @@ fn writeConfigFile(
     const raw = RawConfig{
         .layout = if (cfg.layout) |m| layoutName(m) else null,
         .tool_reasoning = if (cfg.tool_reasoning) |m| m.name() else null,
+        .tool_reasoning_lines = cfg.tool_reasoning_lines,
         .provider = cfg.provider,
         .model = cfg.model,
         .base_url = cfg.base_url,
@@ -274,6 +296,9 @@ fn mergeLayer(
     }
     if (src.tool_reasoning) |raw| {
         if (ToolReasoningMode.parse(raw)) |mode| dst.tool_reasoning = mode;
+    }
+    if (src.tool_reasoning_lines) |limit| {
+        if (limit <= max_tool_reasoning_lines) dst.tool_reasoning_lines = limit;
     }
     if (src.provider) |val| {
         if (val.len > 0) try replaceOwned(allocator, &dst.provider, val);
@@ -427,18 +452,23 @@ test "setKeyInFile persists valid keys, preserves sibling keys, unsets cleanly, 
     defer allocator.free(cfg_path);
 
     try setKeyInFile(allocator, io, cfg_path, "tool_reasoning", "codeshape");
+    try setKeyInFile(allocator, io, cfg_path, "tool_reasoning_lines", "3");
     try setKeyInFile(allocator, io, cfg_path, "model", "gpt-6.2-sol");
     try std.testing.expectError(error.InvalidValue, setKeyInFile(allocator, io, cfg_path, "tool_reasoning", "bogus"));
+    try std.testing.expectError(error.InvalidValue, setKeyInFile(allocator, io, cfg_path, "tool_reasoning_lines", "999"));
     try std.testing.expectError(error.UnknownKey, setKeyInFile(allocator, io, cfg_path, "unknown_key", "x"));
 
     const after_set = try load(allocator, io, .{ .cwd = root_buf[0..root_len] });
     defer after_set.deinit(allocator);
     try std.testing.expectEqual(ToolReasoningMode.codeshape, after_set.tool_reasoning.?);
+    try std.testing.expectEqual(@as(usize, 3), after_set.tool_reasoning_lines.?);
     try std.testing.expectEqualStrings("gpt-6.2-sol", after_set.model.?);
 
     try setKeyInFile(allocator, io, cfg_path, "model", null);
+    try setKeyInFile(allocator, io, cfg_path, "tool_reasoning_lines", null);
     const after_unset = try load(allocator, io, .{ .cwd = root_buf[0..root_len] });
     defer after_unset.deinit(allocator);
     try std.testing.expectEqual(ToolReasoningMode.codeshape, after_unset.tool_reasoning.?);
+    try std.testing.expect(after_unset.tool_reasoning_lines == null);
     try std.testing.expect(after_unset.model == null);
 }

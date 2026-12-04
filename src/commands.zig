@@ -363,19 +363,26 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
         .usage => {
             try ctx.app.appendEntry(
                 .literal,
-                "Usage: /config [show] | /config set [--local] <key> <value> | /config unset [--local] <key>\nKeys: layout, tool_reasoning, provider, model, base_url",
+                "Usage: /config [show] | /config set [--local] <key> <value> | /config unset [--local] <key>\nKeys: layout, tool_reasoning, tool_reasoning_lines, provider, model, base_url",
             );
         },
         .show => {
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(ctx.allocator);
 
+            var lines_buf: [24]u8 = undefined;
+            const lines_label = if (ctx.app.tool_reasoning_lines) |limit|
+                std.fmt.bufPrint(&lines_buf, "{d}", .{limit}) catch "unlimited"
+            else
+                "unlimited";
+
             const body = try std.fmt.allocPrint(
                 ctx.allocator,
-                "Config:\n  layout = {s}\n  tool_reasoning = {s}\n  provider = {s}\n  model = {s}",
+                "Config:\n  layout = {s}\n  tool_reasoning = {s}\n  tool_reasoning_lines = {s}\n  provider = {s}\n  model = {s}",
                 .{
                     layoutName(ctx.app.layout_mode),
                     ctx.app.tool_reasoning_mode.name(),
+                    lines_label,
                     ctx.provider_name,
                     ctx.model_name,
                 },
@@ -397,7 +404,7 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
         .set => |req| {
             config_mod.validateKeyValue(req.key, req.value) catch |err| {
                 const msg = switch (err) {
-                    error.UnknownKey => try std.fmt.allocPrint(ctx.allocator, "Unknown config key \"{s}\". Keys: layout, tool_reasoning, provider, model, base_url", .{req.key}),
+                    error.UnknownKey => try std.fmt.allocPrint(ctx.allocator, "Unknown config key \"{s}\". Keys: layout, tool_reasoning, tool_reasoning_lines, provider, model, base_url", .{req.key}),
                     error.InvalidValue => try std.fmt.allocPrint(ctx.allocator, "Invalid value \"{s}\" for {s}.", .{ req.value, req.key }),
                     error.OutOfMemory => return error.OutOfMemory,
                 };
@@ -428,6 +435,8 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
                     ctx.app.setToolReasoningMode(mode);
                     ctx.session.tools = tools_mod.toolsForMode(mode);
                 }
+            } else if (std.mem.eql(u8, req.key, "tool_reasoning_lines")) {
+                ctx.app.setToolReasoningLines(config_mod.parseToolReasoningLines(req.value));
             } else if (std.mem.eql(u8, req.key, "model")) {
                 if (ctx.set_model) |model_setter| try model_setter.call(req.value);
             }
@@ -438,7 +447,7 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
         },
         .unset => |req| {
             if (!config_mod.isKnownKey(req.key)) {
-                const msg = try std.fmt.allocPrint(ctx.allocator, "Unknown config key \"{s}\". Keys: layout, tool_reasoning, provider, model, base_url", .{req.key});
+                const msg = try std.fmt.allocPrint(ctx.allocator, "Unknown config key \"{s}\". Keys: layout, tool_reasoning, tool_reasoning_lines, provider, model, base_url", .{req.key});
                 defer ctx.allocator.free(msg);
                 try ctx.app.appendEntry(.literal, msg);
                 return;
@@ -457,6 +466,10 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
                 },
             };
             defer ctx.allocator.free(path);
+
+            if (std.mem.eql(u8, req.key, "tool_reasoning_lines")) {
+                ctx.app.setToolReasoningLines(null);
+            }
 
             const msg = try std.fmt.allocPrint(ctx.allocator, "Unset {s} ({s})", .{ req.key, path });
             defer ctx.allocator.free(msg);

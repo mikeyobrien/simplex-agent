@@ -138,6 +138,7 @@ pub fn renderCard(
     expanded: bool,
     now_ms: i64,
     reasoning_mode: ToolReasoningMode,
+    max_reasoning_lines: ?usize,
 ) error{OutOfMemory}![][]u8 {
     const width = @max(viewport_width, 1);
 
@@ -155,8 +156,10 @@ pub fn renderCard(
         rows.deinit(allocator);
     }
 
+    const line_cap: ?usize = if (expanded) null else if (max_reasoning_lines) |limit| (if (limit > 0) limit else null) else null;
+
     if (reasoning_mode == .codeshape and std.mem.trim(u8, card.reasoning, " \t\r\n").len > 0) {
-        try appendCodeShapeHeaderLines(allocator, &rows, card, elapsed, width, color);
+        try appendCodeShapeHeaderLines(allocator, &rows, card, elapsed, width, color, line_cap);
     } else {
         try rows.append(allocator, try renderHeaderLine(allocator, card, reason, elapsed, width, color));
     }
@@ -177,6 +180,7 @@ fn appendCodeShapeHeaderLines(
     elapsed: []const u8,
     width: usize,
     color: bool,
+    max_lines: ?usize,
 ) error{OutOfMemory}!void {
     const glyph = toolGlyph(card.tool_name);
     const tail = try buildTail(allocator, card, elapsed, color);
@@ -200,8 +204,11 @@ fn appendCodeShapeHeaderLines(
         return;
     }
 
+    const truncated = if (max_lines) |limit| shaped.len > limit else false;
+    const visible_count = if (max_lines) |limit| @min(shaped.len, limit) else shaped.len;
+
     const tail_width = codeshape.displayWidth(tail);
-    for (shaped, 0..) |line, idx| {
+    for (shaped[0..visible_count], 0..) |line, idx| {
         const prefix = if (idx == 0) glyph_prefix else indent;
         const toned = if (color)
             try applyMutedTone(allocator, line, card.state)
@@ -210,8 +217,28 @@ fn appendCodeShapeHeaderLines(
         defer allocator.free(toned);
 
         const combined = try std.mem.concat(allocator, u8, &.{ prefix, toned });
-        if (idx + 1 < shaped.len) {
+        if (idx + 1 < visible_count) {
             try out.append(allocator, combined);
+            continue;
+        }
+
+        if (truncated) {
+            defer allocator.free(combined);
+            if (tail_width + 3 >= width) {
+                try out.append(allocator, try truncateAnsi(allocator, tail, width, color));
+                continue;
+            }
+            const head_budget = width - tail_width - 2;
+            const head_width = codeshape.displayWidth(combined);
+            const fitted = if (head_width + 1 <= head_budget)
+                (if (color)
+                    try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ combined, ansi_dim, ellipsis, ansi_reset })
+                else
+                    try std.fmt.allocPrint(allocator, "{s}{s}", .{ combined, ellipsis }))
+            else
+                try truncateAnsi(allocator, combined, head_budget, color);
+            defer allocator.free(fitted);
+            try out.append(allocator, try std.fmt.allocPrint(allocator, "{s}  {s}", .{ fitted, tail }));
             continue;
         }
 
@@ -533,7 +560,7 @@ test "renders quiet single-line glyph and reason, preserves elapsed tail on narr
         .elapsed_ms = 2300,
     };
 
-    const collapsed = try renderCard(allocator, card, 30, true, false, 0, .single_line);
+    const collapsed = try renderCard(allocator, card, 30, true, false, 0, .single_line, null);
     defer codeshape.freeRows(allocator, collapsed);
     try std.testing.expectEqual(@as(usize, 1), collapsed.len);
     try std.testing.expect(codeshape.displayWidth(collapsed[0]) <= 30);
@@ -543,7 +570,7 @@ test "renders quiet single-line glyph and reason, preserves elapsed tail on narr
     try std.testing.expect(std.mem.startsWith(u8, plain, "$ run the full"));
     try std.testing.expect(std.mem.endsWith(u8, plain, "  2s"));
 
-    const expanded = try renderCard(allocator, card, 60, false, true, 0, .single_line);
+    const expanded = try renderCard(allocator, card, 60, false, true, 0, .single_line, null);
     defer codeshape.freeRows(allocator, expanded);
     try std.testing.expectEqual(@as(usize, 4), expanded.len);
     try std.testing.expectEqualStrings("$ run the full test suite to confirm green  2s", expanded[0]);
@@ -563,7 +590,7 @@ test "auto-reveals failed command on non-zero exit and ticks running elapsed tim
         .state = .running,
         .started_at_ms = 10_000,
     };
-    const run_rows = try renderCard(allocator, running, 50, false, true, 14_200, .single_line);
+    const run_rows = try renderCard(allocator, running, 50, false, true, 14_200, .single_line, null);
     defer codeshape.freeRows(allocator, run_rows);
     try std.testing.expectEqual(@as(usize, 1), run_rows.len);
     try std.testing.expectEqualStrings("$ build project  · 4s", run_rows[0]);
@@ -577,7 +604,7 @@ test "auto-reveals failed command on non-zero exit and ticks running elapsed tim
         .exit_code = 1,
         .elapsed_ms = 1200,
     };
-    const fail_rows = try renderCard(allocator, failed, 60, false, false, 0, .single_line);
+    const fail_rows = try renderCard(allocator, failed, 60, false, false, 0, .single_line, null);
     defer codeshape.freeRows(allocator, fail_rows);
     try std.testing.expectEqual(@as(usize, 2), fail_rows.len);
     try std.testing.expectEqualStrings("$ lint changed files  ✗ exit 1 · 1s", fail_rows[0]);
@@ -602,7 +629,7 @@ test "renders multiline CodeShape tool reasoning with clause indentation, semant
         .elapsed_ms = 2100,
     };
 
-    const rows = try renderCard(allocator, card, 64, true, false, 0, .codeshape);
+    const rows = try renderCard(allocator, card, 64, true, false, 0, .codeshape, null);
     defer codeshape.freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
@@ -623,4 +650,16 @@ test "renders multiline CodeShape tool reasoning with clause indentation, semant
     try std.testing.expect(std.mem.indexOf(u8, rows[0], ansi_dim ++ ansi_reason_fg) != null);
     try std.testing.expect(std.mem.indexOf(u8, rows[1], codeshape.palette.keyword ++ "before" ++ ansi_reason_fg) != null);
     try std.testing.expect(std.mem.indexOf(u8, rows[2], codeshape.palette.keyword ++ "because" ++ ansi_reason_fg) != null);
+
+    const capped = try renderCard(allocator, card, 64, true, false, 0, .codeshape, 2);
+    defer codeshape.freeRows(allocator, capped);
+    try std.testing.expectEqual(@as(usize, 2), capped.len);
+    const c1 = try codeshape.stripAnsi(allocator, capped[1]);
+    defer allocator.free(c1);
+    try std.testing.expectEqualStrings("    before retrying the write…  2s", c1);
+
+    const expanded_capped = try renderCard(allocator, card, 64, false, true, 0, .codeshape, 2);
+    defer codeshape.freeRows(allocator, expanded_capped);
+    try std.testing.expectEqual(@as(usize, 5), expanded_capped.len);
+    try std.testing.expectEqualStrings("      because duplicate appends break replay.  2s", expanded_capped[2]);
 }

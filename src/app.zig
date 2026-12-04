@@ -136,6 +136,7 @@ pub const App = struct {
     color: bool = true,
     layout_mode: LayoutMode = .codeshape,
     tool_reasoning_mode: ToolReasoningMode = .single_line,
+    tool_reasoning_lines: ?usize = null,
     tools_expanded: bool = false,
     tool_clock_ms: i64 = 0,
     last_tool_tick_sec: ?u64 = null,
@@ -206,6 +207,15 @@ pub const App = struct {
     pub fn setToolReasoningMode(self: *App, mode: ToolReasoningMode) void {
         if (self.tool_reasoning_mode != mode) {
             self.tool_reasoning_mode = mode;
+            self.needs_full_layout = true;
+            self.version += 1;
+        }
+    }
+
+    pub fn setToolReasoningLines(self: *App, limit: ?usize) void {
+        const normalized: ?usize = if (limit) |n| (if (n > 0) n else null) else null;
+        if (self.tool_reasoning_lines != normalized) {
+            self.tool_reasoning_lines = normalized;
             self.needs_full_layout = true;
             self.version += 1;
         }
@@ -520,6 +530,7 @@ pub const App = struct {
                 self.tools_expanded,
                 self.tool_clock_ms,
                 self.tool_reasoning_mode,
+                self.tool_reasoning_lines,
             ),
         };
     }
