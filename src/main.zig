@@ -2,6 +2,7 @@ const std = @import("std");
 const app_mod = @import("app.zig");
 const chat_mod = @import("chat.zig");
 const codeshape_mod = @import("codeshape.zig");
+const codeshape_highlight_mod = @import("codeshape_highlight.zig");
 const openai_compat_mod = @import("openai_compat.zig");
 const provider_mod = @import("provider.zig");
 const screen_mod = @import("screen.zig");
@@ -109,6 +110,7 @@ test {
     std.testing.refAllDecls(app_mod);
     std.testing.refAllDecls(chat_mod);
     std.testing.refAllDecls(codeshape_mod);
+    std.testing.refAllDecls(codeshape_highlight_mod);
     std.testing.refAllDecls(openai_compat_mod);
     std.testing.refAllDecls(provider_mod);
     std.testing.refAllDecls(screen_mod);

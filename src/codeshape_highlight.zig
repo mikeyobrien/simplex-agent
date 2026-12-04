@@ -1,0 +1,599 @@
+const std = @import("std");
+
+pub const subordinating_words = [_][]const u8{
+    "after", "although", "because", "before",  "if",
+    "once",  "since",    "though",  "unless",  "until",
+    "when",  "whenever", "where",   "whereas", "which",
+    "while", "who",      "whom",    "whose",
+};
+
+pub const coordinating_words = [_][]const u8{
+    "and", "but", "nor", "or", "so", "yet",
+};
+
+pub const adverbial_words = [_][]const u8{
+    "also",    "anyway",    "besides",  "furthermore", "however",
+    "instead", "meanwhile", "moreover", "otherwise",   "still",
+    "then",    "therefore", "thus",
+};
+
+pub const negation_words = [_][]const u8{
+    "aren't",   "can't",     "cannot", "couldn't", "didn't",  "doesn't",
+    "don't",    "hadn't",    "hasn't", "haven't",  "isn't",   "never",
+    "no",       "nobody",    "none",   "nor",      "not",     "nothing",
+    "nowhere",  "shouldn't", "wasn't", "weren't",  "without", "won't",
+    "wouldn't",
+};
+
+pub const soft_break_words = [_][]const u8{
+    "about", "as", "by", "for",  "from", "in", "into",
+    "like",  "of", "on", "than", "that", "to", "with",
+};
+
+pub const palette = struct {
+    pub const keyword = "\x1b[38;2;196;114;251m";
+    pub const negation = "\x1b[38;2;255;77;141m";
+    pub const string = "\x1b[38;2;98;192;115m";
+    pub const number = "\x1b[38;2;255;178;36m";
+    pub const entity = "\x1b[38;2;82;168;255m";
+    pub const muted = "\x1b[38;2;111;111;111m";
+    pub const guide = "\x1b[38;2;58;58;58m";
+    pub const inline_code = "\x1b[38;2;140;210;235m";
+    pub const default_fg = "\x1b[39m";
+    pub const bold = "\x1b[1m";
+    pub const normal_weight = "\x1b[22m";
+    pub const italic = "\x1b[3m";
+    pub const no_italic = "\x1b[23m";
+};
+
+pub const RowKind = enum {
+    prose,
+    heading,
+    list,
+    blockquote,
+    parenthetical,
+    fence,
+    rule,
+    literal,
+    blank,
+};
+
+pub const ShapedRow = struct {
+    text: []u8,
+    kind: RowKind,
+    sentence_start: bool = false,
+    indent_guides: usize = 0,
+};
+
+pub fn utf8SequenceLen(first_byte: u8) usize {
+    return std.unicode.utf8ByteSequenceLength(first_byte) catch 1;
+}
+
+pub fn codepointWidth(codepoint: u21) usize {
+    if (codepoint == 0) return 0;
+    if (codepoint == 0x200D or codepoint == 0xFE0E or codepoint == 0xFE0F) return 0;
+    if (codepoint >= 0x0300 and codepoint <= 0x036F) return 0;
+    if (codepoint >= 0x1100 and codepoint <= 0x115F) return 2;
+    if (codepoint >= 0x2E80 and codepoint <= 0x303E) return 2;
+    if (codepoint >= 0x3041 and codepoint <= 0xA4CF) return 2;
+    if (codepoint >= 0xAC00 and codepoint <= 0xD7A3) return 2;
+    if (codepoint >= 0xF900 and codepoint <= 0xFAFF) return 2;
+    if (codepoint >= 0xFE10 and codepoint <= 0xFE6F) return 2;
+    if (codepoint >= 0xFF00 and codepoint <= 0xFF60) return 2;
+    if (codepoint >= 0xFFE0 and codepoint <= 0xFFE6) return 2;
+    if (codepoint >= 0x1F300 and codepoint <= 0x1FAFF) return 2;
+    if (codepoint >= 0x20000 and codepoint <= 0x3FFFD) return 2;
+    return 1;
+}
+
+pub fn displayWidth(text: []const u8) usize {
+    var cols: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b and index + 1 < text.len and text[index + 1] == '[') {
+            index += 2;
+            while (index < text.len) : (index += 1) {
+                if (text[index] >= 0x40 and text[index] <= 0x7E) {
+                    index += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        const step = utf8SequenceLen(text[index]);
+        if (index + step <= text.len) {
+            const cp = std.unicode.utf8Decode(text[index .. index + step]) catch {
+                cols += 1;
+                index += 1;
+                continue;
+            };
+            cols += codepointWidth(cp);
+            index += step;
+        } else {
+            cols += 1;
+            index += 1;
+        }
+    }
+    return cols;
+}
+
+pub fn nextColumnEnd(text: []const u8, max_cols: usize) usize {
+    var index: usize = 0;
+    var cols: usize = 0;
+    while (index < text.len) {
+        const step = utf8SequenceLen(text[index]);
+        if (index + step > text.len) break;
+        const cp = std.unicode.utf8Decode(text[index .. index + step]) catch {
+            if (cols + 1 > max_cols) break;
+            cols += 1;
+            index += 1;
+            continue;
+        };
+        const width = codepointWidth(cp);
+        if (cols > 0 and cols + width > max_cols) break;
+        if (cols == 0 and width > max_cols) return index + step;
+        cols += width;
+        index += step;
+    }
+    if (index == 0 and text.len > 0) return 1;
+    return index;
+}
+
+pub fn stripAnsi(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b and index + 1 < text.len and text[index + 1] == '[') {
+            index += 2;
+            while (index < text.len) : (index += 1) {
+                if (text[index] >= 0x40 and text[index] <= 0x7E) {
+                    index += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        try out.append(allocator, text[index]);
+        index += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn findClosingBacktick(text: []const u8, open_start: usize) ?usize {
+    var ticks: usize = 0;
+    while (open_start + ticks < text.len and text[open_start + ticks] == '`') : (ticks += 1) {}
+    if (ticks == 0) return null;
+
+    var scan = open_start + ticks;
+    while (scan < text.len) {
+        if (text[scan] == '`') {
+            var close_ticks: usize = 0;
+            while (scan + close_ticks < text.len and text[scan + close_ticks] == '`') : (close_ticks += 1) {}
+            if (close_ticks == ticks) return scan + close_ticks;
+            scan += close_ticks;
+        } else {
+            scan += 1;
+        }
+    }
+    return null;
+}
+
+pub fn normalizeWord(word: []const u8, buf: []u8) ?[]const u8 {
+    var raw_len: usize = 0;
+    var index: usize = 0;
+    while (index < word.len) {
+        if (std.mem.startsWith(u8, word[index..], "’")) {
+            if (raw_len >= buf.len) return null;
+            buf[raw_len] = '\'';
+            raw_len += 1;
+            index += "’".len;
+        } else {
+            if (raw_len >= buf.len) return null;
+            buf[raw_len] = std.ascii.toLower(word[index]);
+            raw_len += 1;
+            index += 1;
+        }
+    }
+
+    var start: usize = 0;
+    while (start < raw_len and !std.ascii.isAlphabetic(buf[start])) : (start += 1) {}
+    var end = raw_len;
+    while (end > start and !std.ascii.isAlphabetic(buf[end - 1]) and buf[end - 1] != '\'') : (end -= 1) {}
+    if (end <= start) return null;
+    return buf[start..end];
+}
+
+pub fn containsWord(list: []const []const u8, candidate: []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, item, candidate)) return true;
+    }
+    return false;
+}
+
+pub fn highlightRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
+    return switch (row.kind) {
+        .blank, .literal => allocator.dupe(u8, row.text),
+        .fence, .rule => wrapColor(allocator, palette.muted, row.text),
+        .parenthetical => highlightWithGuides(allocator, row.text, row.indent_guides, .parenthetical, false),
+        .heading => highlightHeading(allocator, row.text),
+        .blockquote => highlightBlockquote(allocator, row.text, row.sentence_start),
+        .list => highlightListRow(allocator, row.text, row.sentence_start, row.indent_guides),
+        .prose => highlightWithGuides(allocator, row.text, row.indent_guides, .prose, row.sentence_start),
+    };
+}
+
+fn highlightWithGuides(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    guide_levels: usize,
+    kind: RowKind,
+    sentence_start: bool,
+) error{OutOfMemory}![]u8 {
+    var prefix_spaces: usize = 0;
+    while (prefix_spaces < text.len and text[prefix_spaces] == ' ') : (prefix_spaces += 1) {}
+
+    const active_guides = @min(guide_levels, prefix_spaces / 2);
+    const body = text[active_guides * 2 ..];
+
+    const colored_body = if (kind == .parenthetical)
+        try wrapColor(allocator, palette.muted, body)
+    else
+        try highlightProse(allocator, body, sentence_start);
+    defer allocator.free(colored_body);
+
+    if (active_guides == 0) {
+        return try allocator.dupe(u8, colored_body);
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    for (0..active_guides) |_| {
+        try out.appendSlice(allocator, palette.guide);
+        try out.appendSlice(allocator, "│ ");
+        try out.appendSlice(allocator, palette.default_fg);
+    }
+    try out.appendSlice(allocator, colored_body);
+    return out.toOwnedSlice(allocator);
+}
+
+fn wrapColor(allocator: std.mem.Allocator, color: []const u8, text: []const u8) error{OutOfMemory}![]u8 {
+    return std.mem.concat(allocator, u8, &.{ color, text, palette.default_fg });
+}
+
+fn highlightHeading(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    if (std.mem.startsWith(u8, text, "# ")) {
+        return std.mem.concat(allocator, u8, &.{
+            palette.muted,
+            "#",
+            palette.default_fg,
+            " ",
+            palette.bold,
+            text[2..],
+            palette.normal_weight,
+        });
+    }
+    return std.mem.concat(allocator, u8, &.{ palette.bold, text, palette.normal_weight });
+}
+
+fn highlightBlockquote(allocator: std.mem.Allocator, text: []const u8, sentence_start: bool) error{OutOfMemory}![]u8 {
+    const bar = "│ ";
+    if (!std.mem.startsWith(u8, text, bar)) {
+        return highlightProse(allocator, text, sentence_start);
+    }
+    const body = try highlightProse(allocator, text[bar.len..], sentence_start);
+    defer allocator.free(body);
+    return std.mem.concat(allocator, u8, &.{ palette.muted, "│", palette.default_fg, " ", body });
+}
+
+fn highlightListRow(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    sentence_start: bool,
+    guide_levels: usize,
+) error{OutOfMemory}![]u8 {
+    if (!sentence_start) {
+        return highlightWithGuides(allocator, text, guide_levels, .prose, false);
+    }
+
+    var indent_end: usize = 0;
+    while (indent_end < text.len and text[indent_end] == ' ') : (indent_end += 1) {}
+    const after_indent = text[indent_end..];
+    const space_idx = std.mem.indexOfScalar(u8, after_indent, ' ') orelse {
+        return highlightProse(allocator, text, sentence_start);
+    };
+
+    const marker = after_indent[0..space_idx];
+    const body = after_indent[space_idx + 1 ..];
+    const colored_body = try highlightProse(allocator, body, true);
+    defer allocator.free(colored_body);
+
+    return std.mem.concat(allocator, u8, &.{
+        text[0..indent_end],
+        palette.keyword,
+        marker,
+        palette.default_fg,
+        " ",
+        colored_body,
+    });
+}
+
+pub fn highlightProse(allocator: std.mem.Allocator, text: []const u8, starts_sentence: bool) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var index: usize = 0;
+    var first_word = starts_sentence;
+
+    while (index < text.len) {
+        const byte = text[index];
+
+        if (std.ascii.isWhitespace(byte)) {
+            const start = index;
+            while (index < text.len and std.ascii.isWhitespace(text[index])) : (index += 1) {}
+            try out.appendSlice(allocator, text[start..index]);
+            continue;
+        }
+
+        if (byte == '`') {
+            if (findClosingBacktick(text, index)) |close_end| {
+                try appendColored(allocator, &out, palette.inline_code, text[index..close_end]);
+                index = close_end;
+                first_word = false;
+                continue;
+            }
+        }
+
+        if (matchDelimitedSpan(text, index, "**")) |span| {
+            const inner = try highlightProse(allocator, text[span.inner_start..span.inner_end], first_word);
+            defer allocator.free(inner);
+            try out.appendSlice(allocator, palette.bold);
+            try out.appendSlice(allocator, inner);
+            try out.appendSlice(allocator, palette.normal_weight);
+            index = span.next_index;
+            first_word = false;
+            continue;
+        }
+
+        if (matchDelimitedSpan(text, index, "*")) |span| {
+            const inner = try highlightProse(allocator, text[span.inner_start..span.inner_end], first_word);
+            defer allocator.free(inner);
+            try out.appendSlice(allocator, palette.italic);
+            try out.appendSlice(allocator, inner);
+            try out.appendSlice(allocator, palette.no_italic);
+            index = span.next_index;
+            first_word = false;
+            continue;
+        }
+
+        if (matchUrl(text, index)) |url_end| {
+            try appendColored(allocator, &out, palette.entity, text[index..url_end]);
+            index = url_end;
+            first_word = false;
+            continue;
+        }
+
+        if (matchQuotedString(text, index)) |quote_end| {
+            try appendColored(allocator, &out, palette.string, text[index..quote_end]);
+            index = quote_end;
+            first_word = false;
+            continue;
+        }
+
+        if (matchNumber(text, index)) |num_end| {
+            try appendColored(allocator, &out, palette.number, text[index..num_end]);
+            index = num_end;
+            first_word = false;
+            continue;
+        }
+
+        if (std.ascii.isAlphabetic(byte)) {
+            const start = index;
+            while (index < text.len) {
+                if (isWordChar(text[index])) {
+                    index += 1;
+                } else if (std.mem.startsWith(u8, text[index..], "’")) {
+                    index += "’".len;
+                } else {
+                    break;
+                }
+            }
+            const word = text[start..index];
+            if (wordColor(word, first_word)) |color| {
+                try appendColored(allocator, &out, color, word);
+            } else {
+                try out.appendSlice(allocator, word);
+            }
+            first_word = false;
+            continue;
+        }
+
+        const step = utf8SequenceLen(byte);
+        const end = @min(index + step, text.len);
+        const glyph = text[index..end];
+        if (isPunctuationGlyph(glyph)) {
+            try appendColored(allocator, &out, palette.muted, glyph);
+        } else {
+            try out.appendSlice(allocator, glyph);
+        }
+        index = end;
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+const EmphasisSpan = struct {
+    inner_start: usize,
+    inner_end: usize,
+    next_index: usize,
+};
+
+fn matchDelimitedSpan(text: []const u8, start: usize, delim: []const u8) ?EmphasisSpan {
+    if (!std.mem.startsWith(u8, text[start..], delim)) return null;
+    const inner_start = start + delim.len;
+    if (inner_start >= text.len or std.ascii.isWhitespace(text[inner_start])) return null;
+    if (delim.len == 1 and inner_start < text.len and text[inner_start] == '*') return null;
+
+    var scan = inner_start;
+    while (scan + delim.len <= text.len) : (scan += 1) {
+        if (text[scan] == '\n') return null;
+        if (std.mem.startsWith(u8, text[scan..], delim)) {
+            if (scan == inner_start or std.ascii.isWhitespace(text[scan - 1])) continue;
+            return .{
+                .inner_start = inner_start,
+                .inner_end = scan,
+                .next_index = scan + delim.len,
+            };
+        }
+    }
+    return null;
+}
+
+fn appendColored(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    color: []const u8,
+    text: []const u8,
+) error{OutOfMemory}!void {
+    try out.appendSlice(allocator, color);
+    try out.appendSlice(allocator, text);
+    try out.appendSlice(allocator, palette.default_fg);
+}
+
+fn matchUrl(text: []const u8, start: usize) ?usize {
+    const rest = text[start..];
+    if (!std.mem.startsWith(u8, rest, "http://") and !std.mem.startsWith(u8, rest, "https://")) {
+        return null;
+    }
+    var end = start;
+    while (end < text.len and !std.ascii.isWhitespace(text[end]) and text[end] != ')') : (end += 1) {}
+    return if (end > start + 8) end else null;
+}
+
+fn matchQuotedString(text: []const u8, start: usize) ?usize {
+    const rest = text[start..];
+    const open_close: struct { open: []const u8, close: []const u8 } = if (std.mem.startsWith(u8, rest, "\""))
+        .{ .open = "\"", .close = "\"" }
+    else if (std.mem.startsWith(u8, rest, "“"))
+        .{ .open = "“", .close = "”" }
+    else if (std.mem.startsWith(u8, rest, "‘"))
+        .{ .open = "‘", .close = "’" }
+    else
+        return null;
+
+    var scan = start + open_close.open.len;
+    const limit = @min(text.len, start + 244);
+    while (scan + open_close.close.len <= limit) : (scan += 1) {
+        if (text[scan] == '\n') return null;
+        if (std.mem.startsWith(u8, text[scan..], open_close.close)) {
+            return scan + open_close.close.len;
+        }
+    }
+    return null;
+}
+
+fn matchNumber(text: []const u8, start: usize) ?usize {
+    var index = start;
+    if (text[index] == '$') {
+        index += 1;
+    } else if (std.mem.startsWith(u8, text[index..], "€")) {
+        index += "€".len;
+    } else if (std.mem.startsWith(u8, text[index..], "£")) {
+        index += "£".len;
+    }
+
+    if (index >= text.len or !std.ascii.isDigit(text[index])) return null;
+    while (index < text.len and std.ascii.isDigit(text[index])) : (index += 1) {}
+
+    while (index + 1 < text.len and
+        (text[index] == '.' or text[index] == ',' or text[index] == ':') and
+        std.ascii.isDigit(text[index + 1]))
+    {
+        index += 1;
+        while (index < text.len and std.ascii.isDigit(text[index])) : (index += 1) {}
+    }
+
+    const suffixes = [_][]const u8{ "bn", "st", "nd", "rd", "th", "%", "k", "K", "m", "M", "B", "x", "s" };
+    for (suffixes) |suffix| {
+        if (std.mem.startsWith(u8, text[index..], suffix)) {
+            const after = index + suffix.len;
+            if (after >= text.len or !std.ascii.isAlphanumeric(text[after])) {
+                index = after;
+                break;
+            }
+        }
+    }
+
+    return index;
+}
+
+fn isWordChar(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '\'' or byte == '-';
+}
+
+fn wordColor(word: []const u8, is_sentence_start: bool) ?[]const u8 {
+    var buf: [48]u8 = undefined;
+    if (normalizeWord(word, &buf)) |normalized| {
+        if (containsWord(&negation_words, normalized)) return palette.negation;
+        if (containsWord(&subordinating_words, normalized) or
+            containsWord(&coordinating_words, normalized) or
+            containsWord(&adverbial_words, normalized))
+        {
+            return palette.keyword;
+        }
+    }
+
+    if (isAcronym(word)) return palette.entity;
+    if (!is_sentence_start and isProperNoun(word)) return palette.entity;
+    return null;
+}
+
+fn isAcronym(word: []const u8) bool {
+    const stem = if (std.mem.endsWith(u8, word, "'s"))
+        word[0 .. word.len - 2]
+    else if (std.mem.endsWith(u8, word, "’s"))
+        word[0 .. word.len - "’s".len]
+    else
+        word;
+    if (stem.len < 2) return false;
+    for (stem) |byte| {
+        if (!std.ascii.isUpper(byte)) return false;
+    }
+    return true;
+}
+
+fn isProperNoun(word: []const u8) bool {
+    if (word.len < 2) return false;
+    if (std.mem.eql(u8, word, "I")) return false;
+    return std.ascii.isUpper(word[0]) and std.ascii.isLower(word[1]);
+}
+
+fn isPunctuationGlyph(glyph: []const u8) bool {
+    if (glyph.len == 1) {
+        return std.mem.containsAtLeastScalar(u8, ".,;:!?()[]", 1, glyph[0]);
+    }
+    return std.mem.eql(u8, glyph, "—") or std.mem.eql(u8, glyph, "–") or std.mem.eql(u8, glyph, "…");
+}
+
+test "measures double-width CJK and emoji glyphs as two terminal cells" {
+    try std.testing.expectEqual(@as(usize, 2), displayWidth("🚀"));
+    try std.testing.expectEqual(@as(usize, 4), displayWidth("日本"));
+    try std.testing.expectEqual(@as(usize, 6), displayWidth("a🚀b日"));
+    try std.testing.expectEqual(@as(usize, 1), nextColumnEnd("a🚀", 2));
+}
+
+test "highlights typographic negations, smart quotes, inline code, and markdown emphasis" {
+    const allocator = std.testing.allocator;
+    const text = "It can’t run `if not 1` or **never** say “hello” or *once*.";
+
+    const highlighted = try highlightProse(allocator, text, true);
+    defer allocator.free(highlighted);
+
+    try std.testing.expect(std.mem.indexOf(u8, highlighted, palette.negation ++ "can’t" ++ palette.default_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, highlighted, palette.inline_code ++ "`if not 1`" ++ palette.default_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, highlighted, palette.bold ++ palette.negation ++ "never" ++ palette.default_fg ++ palette.normal_weight) != null);
+    try std.testing.expect(std.mem.indexOf(u8, highlighted, palette.string ++ "“hello”" ++ palette.default_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, highlighted, palette.italic ++ palette.keyword ++ "once" ++ palette.default_fg ++ palette.no_italic) != null);
+}

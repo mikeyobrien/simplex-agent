@@ -1,4 +1,14 @@
 const std = @import("std");
+const highlight = @import("codeshape_highlight.zig");
+
+pub const palette = highlight.palette;
+pub const displayWidth = highlight.displayWidth;
+pub const nextColumnEnd = highlight.nextColumnEnd;
+pub const stripAnsi = highlight.stripAnsi;
+pub const utf8SequenceLen = highlight.utf8SequenceLen;
+
+const RowKind = highlight.RowKind;
+const ShapedRow = highlight.ShapedRow;
 
 pub const default_target_width: usize = 56;
 const spaces_per_indent: usize = 2;
@@ -12,48 +22,6 @@ const min_trailing_segment_cols: usize = 10;
 const min_parenthetical_inner_cols: usize = 14;
 const soft_break_lookback: usize = 3;
 
-const subordinating_words = [_][]const u8{
-    "after", "although", "because", "before",  "if",
-    "once",  "since",    "though",  "unless",  "until",
-    "when",  "whenever", "where",   "whereas", "which",
-    "while", "who",      "whom",    "whose",
-};
-
-const coordinating_words = [_][]const u8{
-    "and", "but", "nor", "or", "so", "yet",
-};
-
-const adverbial_words = [_][]const u8{
-    "also",    "anyway",    "besides",  "furthermore", "however",
-    "instead", "meanwhile", "moreover", "otherwise",   "still",
-    "then",    "therefore", "thus",
-};
-
-const negation_words = [_][]const u8{
-    "aren't",   "can't",     "cannot", "couldn't", "didn't",  "doesn't",
-    "don't",    "hadn't",    "hasn't", "haven't",  "isn't",   "never",
-    "no",       "nobody",    "none",   "nor",      "not",     "nothing",
-    "nowhere",  "shouldn't", "wasn't", "weren't",  "without", "won't",
-    "wouldn't",
-};
-
-pub const palette = struct {
-    pub const keyword = "\x1b[38;2;196;114;251m";
-    pub const negation = "\x1b[38;2;255;77;141m";
-    pub const string = "\x1b[38;2;98;192;115m";
-    pub const number = "\x1b[38;2;255;178;36m";
-    pub const entity = "\x1b[38;2;82;168;255m";
-    pub const muted = "\x1b[38;2;111;111;111m";
-    pub const default_fg = "\x1b[39m";
-    pub const bold = "\x1b[1m";
-    pub const normal_weight = "\x1b[22m";
-};
-
-const soft_break_words = [_][]const u8{
-    "about", "as", "by", "for",  "from", "in", "into",
-    "like",  "of", "on", "than", "that", "to", "with",
-};
-
 const abbreviations = [_][]const u8{
     "a.m", "approx", "apr", "aug", "co",  "dec", "dr",
     "e.g", "etc",    "feb", "fig", "i.e", "inc", "jan",
@@ -61,66 +29,6 @@ const abbreviations = [_][]const u8{
     "ms",  "no",     "nov", "oct", "p.m", "sep", "sept",
     "sr",  "st",     "u.s", "vol", "vs",
 };
-
-pub fn displayWidth(text: []const u8) usize {
-    var cols: usize = 0;
-    var index: usize = 0;
-    while (index < text.len) {
-        if (text[index] == 0x1b and index + 1 < text.len and text[index + 1] == '[') {
-            index += 2;
-            while (index < text.len) : (index += 1) {
-                if (text[index] >= 0x40 and text[index] <= 0x7E) {
-                    index += 1;
-                    break;
-                }
-            }
-            continue;
-        }
-        const is_utf8_continuation = (text[index] & 0xC0) == 0x80;
-        if (!is_utf8_continuation) cols += 1;
-        index += 1;
-    }
-    return cols;
-}
-
-pub fn stripAnsi(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    var index: usize = 0;
-    while (index < text.len) {
-        if (text[index] == 0x1b and index + 1 < text.len and text[index + 1] == '[') {
-            index += 2;
-            while (index < text.len) : (index += 1) {
-                if (text[index] >= 0x40 and text[index] <= 0x7E) {
-                    index += 1;
-                    break;
-                }
-            }
-            continue;
-        }
-        try out.append(allocator, text[index]);
-        index += 1;
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-pub fn utf8SequenceLen(first_byte: u8) usize {
-    return std.unicode.utf8ByteSequenceLength(first_byte) catch 1;
-}
-
-pub fn nextColumnEnd(text: []const u8, max_cols: usize) usize {
-    var index: usize = 0;
-    var cols: usize = 0;
-    while (index < text.len and cols < max_cols) {
-        const step = utf8SequenceLen(text[index]);
-        if (index + step > text.len) break;
-        index += step;
-        cols += 1;
-    }
-    if (index == 0 and text.len > 0) return 1;
-    return index;
-}
 
 pub fn freeRows(allocator: std.mem.Allocator, rows: [][]u8) void {
     for (rows) |row| {
@@ -154,21 +62,6 @@ pub const FormatOptions = struct {
     color: bool = false,
     first_prefix: []const u8 = "",
     rest_prefix: []const u8 = "",
-};
-
-const RowKind = enum {
-    prose,
-    heading,
-    list,
-    parenthetical,
-    literal,
-    blank,
-};
-
-const ShapedRow = struct {
-    text: []u8,
-    kind: RowKind,
-    sentence_start: bool = false,
 };
 
 pub fn formatProse(
@@ -229,7 +122,7 @@ pub fn formatProseStyled(
     const has_prefix = options.first_prefix.len > 0 or options.rest_prefix.len > 0;
     for (shaped_rows.items, 0..) |row, index| {
         const body = if (options.color)
-            try highlightRow(allocator, row)
+            try highlight.highlightRow(allocator, row)
         else
             try allocator.dupe(u8, row.text);
 
@@ -282,13 +175,14 @@ fn shapeDocument(
 
         if (parseFenceHeader(trimmed)) |fence| {
             try appendBlankSeparator(allocator, out);
-            try appendShapedLiteral(allocator, out, line, viewport_width);
+            try appendShapedLiteral(allocator, out, line, viewport_width, .literal);
             index += 1;
             while (index < lines.items.len) {
                 const code_line = lines.items[index].text;
-                try appendShapedLiteral(allocator, out, code_line, viewport_width);
+                const closing = isClosingFence(std.mem.trim(u8, code_line, " \t"), fence);
+                try appendShapedLiteral(allocator, out, code_line, viewport_width, .literal);
                 index += 1;
-                if (isClosingFence(std.mem.trim(u8, code_line, " \t"), fence)) break;
+                if (closing) break;
             }
             continue;
         }
@@ -299,7 +193,7 @@ fn shapeDocument(
                 const raw_line = lines.items[index].text;
                 const raw_trimmed = std.mem.trim(u8, raw_line, " \t");
                 if (raw_trimmed.len > 0 and !isPreformattedLine(raw_line)) break;
-                try appendShapedLiteral(allocator, out, raw_line, viewport_width);
+                try appendShapedLiteral(allocator, out, raw_line, viewport_width, .literal);
                 index += 1;
             }
             while (out.items.len > 0 and out.items[out.items.len - 1].text.len == 0) {
@@ -586,7 +480,7 @@ fn tokenizeProse(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemo
         var has_code = false;
         while (index < text.len and !std.ascii.isWhitespace(text[index])) {
             if (text[index] == '`') {
-                if (findClosingBacktick(text, index)) |close_end| {
+                if (highlight.findClosingBacktick(text, index)) |close_end| {
                     has_code = true;
                     index = close_end;
                     continue;
@@ -602,25 +496,6 @@ fn tokenizeProse(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemo
     }
 
     return tokens.toOwnedSlice(allocator);
-}
-
-fn findClosingBacktick(text: []const u8, open_start: usize) ?usize {
-    var ticks: usize = 0;
-    while (open_start + ticks < text.len and text[open_start + ticks] == '`') : (ticks += 1) {}
-    if (ticks == 0) return null;
-
-    var scan = open_start + ticks;
-    while (scan < text.len) {
-        if (text[scan] == '`') {
-            var close_ticks: usize = 0;
-            while (scan + close_ticks < text.len and text[scan + close_ticks] == '`') : (close_ticks += 1) {}
-            if (close_ticks == ticks) return scan + close_ticks;
-            scan += close_ticks;
-        } else {
-            scan += 1;
-        }
-    }
-    return null;
 }
 
 fn splitSentences(allocator: std.mem.Allocator, paragraph: []const u8) error{OutOfMemory}![][]u8 {
@@ -665,22 +540,43 @@ fn isSentenceBoundary(word: []const u8, next_word: []const u8) bool {
 }
 
 fn endsWithSentencePunctuation(word: []const u8) bool {
-    var end = word.len;
-    while (end > 0 and isClosingBracketOrQuote(word[end - 1])) : (end -= 1) {}
-    if (end == 0) return false;
-    const ch = word[end - 1];
+    var slice = word;
+    while (slice.len > 0) {
+        if (isClosingAscii(slice[slice.len - 1])) {
+            slice = slice[0 .. slice.len - 1];
+        } else if (std.mem.endsWith(u8, slice, "”")) {
+            slice = slice[0 .. slice.len - "”".len];
+        } else if (std.mem.endsWith(u8, slice, "’")) {
+            slice = slice[0 .. slice.len - "’".len];
+        } else {
+            break;
+        }
+    }
+    if (slice.len == 0) return false;
+    if (std.mem.endsWith(u8, slice, "…")) return true;
+    const ch = slice[slice.len - 1];
     return ch == '.' or ch == '!' or ch == '?';
 }
 
-fn isClosingBracketOrQuote(byte: u8) bool {
+fn isClosingAscii(byte: u8) bool {
     return byte == '"' or byte == '\'' or byte == ')' or byte == ']';
 }
 
 fn startsSentenceToken(word: []const u8) bool {
-    var index: usize = 0;
-    while (index < word.len and (word[index] == '"' or word[index] == '\'' or word[index] == '(' or word[index] == '[')) : (index += 1) {}
-    if (index >= word.len) return false;
-    return std.ascii.isUpper(word[index]) or std.ascii.isDigit(word[index]);
+    var slice = word;
+    while (slice.len > 0) {
+        if (slice[0] == '"' or slice[0] == '\'' or slice[0] == '(' or slice[0] == '[') {
+            slice = slice[1..];
+        } else if (std.mem.startsWith(u8, slice, "“")) {
+            slice = slice["“".len..];
+        } else if (std.mem.startsWith(u8, slice, "‘")) {
+            slice = slice["‘".len..];
+        } else {
+            break;
+        }
+    }
+    if (slice.len == 0) return false;
+    return std.ascii.isUpper(slice[0]) or std.ascii.isDigit(slice[0]);
 }
 
 fn isAbbreviationOrInitial(word: []const u8) bool {
@@ -727,7 +623,7 @@ fn splitParentheticalChunks(allocator: std.mem.Allocator, sentence: []const u8) 
     var index: usize = 0;
     while (index < sentence.len) {
         if (sentence[index] == '`') {
-            if (findClosingBacktick(sentence, index)) |close_end| {
+            if (highlight.findClosingBacktick(sentence, index)) |close_end| {
                 index = close_end;
                 continue;
             }
@@ -910,40 +806,18 @@ const ClauseTrigger = enum {
 };
 
 fn clauseTrigger(word: []const u8) ?ClauseTrigger {
-    var buf: [32]u8 = undefined;
-    const normalized = normalizeWord(word, &buf) orelse return null;
-    if (containsWord(&subordinating_words, normalized)) return .subord;
-    if (containsWord(&coordinating_words, normalized)) return .coord;
-    if (containsWord(&adverbial_words, normalized)) return .adverb;
+    var buf: [48]u8 = undefined;
+    const normalized = highlight.normalizeWord(word, &buf) orelse return null;
+    if (highlight.containsWord(&highlight.subordinating_words, normalized)) return .subord;
+    if (highlight.containsWord(&highlight.coordinating_words, normalized)) return .coord;
+    if (highlight.containsWord(&highlight.adverbial_words, normalized)) return .adverb;
     return null;
 }
 
 fn isSoftBreakWord(word: []const u8) bool {
-    var buf: [32]u8 = undefined;
-    const normalized = normalizeWord(word, &buf) orelse return false;
-    return containsWord(&soft_break_words, normalized);
-}
-
-fn normalizeWord(word: []const u8, buf: []u8) ?[]const u8 {
-    var start: usize = 0;
-    while (start < word.len and !std.ascii.isAlphabetic(word[start])) : (start += 1) {}
-    var end = word.len;
-    while (end > start and !std.ascii.isAlphabetic(word[end - 1]) and word[end - 1] != '\'') : (end -= 1) {}
-    if (end <= start) return null;
-
-    const slice = word[start..end];
-    if (slice.len > buf.len) return null;
-    for (slice, 0..) |byte, i| {
-        buf[i] = std.ascii.toLower(byte);
-    }
-    return buf[0..slice.len];
-}
-
-fn containsWord(list: []const []const u8, candidate: []const u8) bool {
-    for (list) |item| {
-        if (std.mem.eql(u8, item, candidate)) return true;
-    }
-    return false;
+    var buf: [48]u8 = undefined;
+    const normalized = highlight.normalizeWord(word, &buf) orelse return false;
+    return highlight.containsWord(&highlight.soft_break_words, normalized);
 }
 
 fn isStandaloneDash(word: []const u8) bool {
@@ -1156,11 +1030,12 @@ fn appendShapedLiteral(
     out: *std.ArrayList(ShapedRow),
     line: []const u8,
     width: usize,
+    kind: RowKind,
 ) error{OutOfMemory}!void {
     if (line.len == 0) {
         try out.append(allocator, .{
             .text = try allocator.dupe(u8, ""),
-            .kind = .literal,
+            .kind = kind,
         });
         return;
     }
@@ -1170,7 +1045,7 @@ fn appendShapedLiteral(
         const chunk_len = nextColumnEnd(remaining, width);
         try out.append(allocator, .{
             .text = try allocator.dupe(u8, remaining[0..chunk_len]),
-            .kind = .literal,
+            .kind = kind,
         });
         remaining = remaining[chunk_len..];
     }
@@ -1208,16 +1083,17 @@ test "formats documented subordinate clause example at default width" {
     try std.testing.expectEqualStrings("    because replay needs the original decision.", rows[2]);
 }
 
-test "keeps abbreviations and initials together when splitting sentences" {
+test "keeps abbreviations and initials together and splits typographic sentence endings" {
     const allocator = std.testing.allocator;
-    const input = "Dr. J. Smith tested e.g. Ollama. Next sentence stays separate.";
+    const input = "Dr. J. Smith tested e.g. Ollama. “Wait…” “Next sentence stays separate.”";
 
     const rows = try formatProse(allocator, input, 80);
     defer freeRows(allocator, rows);
 
-    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqual(@as(usize, 3), rows.len);
     try std.testing.expectEqualStrings("Dr. J. Smith tested e.g. Ollama.", rows[0]);
-    try std.testing.expectEqualStrings("Next sentence stays separate.", rows[1]);
+    try std.testing.expectEqualStrings("“Wait…”", rows[1]);
+    try std.testing.expectEqualStrings("“Next sentence stays separate.”", rows[2]);
 }
 
 test "shapes explanatory prose while keeping fenced bash blocks and indentation verbatim" {
@@ -1280,245 +1156,6 @@ test "preserves inline code spans without splitting on internal dots or keywords
 
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     try std.testing.expectEqualStrings("Call `std.Io.Dir.cwd()` when reading files.", rows[0]);
-}
-
-fn highlightRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
-    return switch (row.kind) {
-        .blank, .literal => allocator.dupe(u8, row.text),
-        .parenthetical => wrapColor(allocator, palette.muted, row.text),
-        .heading => highlightHeading(allocator, row.text),
-        .list => highlightListRow(allocator, row.text, row.sentence_start),
-        .prose => highlightProse(allocator, row.text, row.sentence_start),
-    };
-}
-
-fn wrapColor(allocator: std.mem.Allocator, color: []const u8, text: []const u8) error{OutOfMemory}![]u8 {
-    return std.mem.concat(allocator, u8, &.{ color, text, palette.default_fg });
-}
-
-fn highlightHeading(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
-    if (std.mem.startsWith(u8, text, "# ")) {
-        return std.mem.concat(allocator, u8, &.{
-            palette.muted,
-            "#",
-            palette.default_fg,
-            " ",
-            palette.bold,
-            text[2..],
-            palette.normal_weight,
-        });
-    }
-    return std.mem.concat(allocator, u8, &.{ palette.bold, text, palette.normal_weight });
-}
-
-fn highlightListRow(allocator: std.mem.Allocator, text: []const u8, sentence_start: bool) error{OutOfMemory}![]u8 {
-    if (!sentence_start or !std.mem.startsWith(u8, text, "  ")) {
-        return highlightProse(allocator, text, false);
-    }
-
-    const after_indent = text[2..];
-    const space_idx = std.mem.indexOfScalar(u8, after_indent, ' ') orelse {
-        return highlightProse(allocator, text, sentence_start);
-    };
-
-    const marker = after_indent[0..space_idx];
-    const body = after_indent[space_idx + 1 ..];
-    const colored_body = try highlightProse(allocator, body, true);
-    defer allocator.free(colored_body);
-
-    return std.mem.concat(allocator, u8, &.{
-        "  ",
-        palette.keyword,
-        marker,
-        palette.default_fg,
-        " ",
-        colored_body,
-    });
-}
-
-fn highlightProse(allocator: std.mem.Allocator, text: []const u8, starts_sentence: bool) error{OutOfMemory}![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    var index: usize = 0;
-    var first_word = starts_sentence;
-
-    while (index < text.len) {
-        const byte = text[index];
-
-        if (std.ascii.isWhitespace(byte)) {
-            const start = index;
-            while (index < text.len and std.ascii.isWhitespace(text[index])) : (index += 1) {}
-            try out.appendSlice(allocator, text[start..index]);
-            continue;
-        }
-
-        if (byte == '`') {
-            if (findClosingBacktick(text, index)) |close_end| {
-                try out.appendSlice(allocator, text[index..close_end]);
-                index = close_end;
-                first_word = false;
-                continue;
-            }
-        }
-
-        if (matchUrl(text, index)) |url_end| {
-            try appendColored(allocator, &out, palette.entity, text[index..url_end]);
-            index = url_end;
-            first_word = false;
-            continue;
-        }
-
-        if (byte == '"') {
-            if (matchQuotedString(text, index)) |quote_end| {
-                try appendColored(allocator, &out, palette.string, text[index..quote_end]);
-                index = quote_end;
-                first_word = false;
-                continue;
-            }
-        }
-
-        if (matchNumber(text, index)) |num_end| {
-            try appendColored(allocator, &out, palette.number, text[index..num_end]);
-            index = num_end;
-            first_word = false;
-            continue;
-        }
-
-        if (std.ascii.isAlphabetic(byte)) {
-            const start = index;
-            while (index < text.len and isWordChar(text[index])) : (index += 1) {}
-            const word = text[start..index];
-            if (wordColor(word, first_word)) |color| {
-                try appendColored(allocator, &out, color, word);
-            } else {
-                try out.appendSlice(allocator, word);
-            }
-            first_word = false;
-            continue;
-        }
-
-        const step = utf8SequenceLen(byte);
-        const end = @min(index + step, text.len);
-        const glyph = text[index..end];
-        if (isPunctuationGlyph(glyph)) {
-            try appendColored(allocator, &out, palette.muted, glyph);
-        } else {
-            try out.appendSlice(allocator, glyph);
-        }
-        index = end;
-    }
-
-    return out.toOwnedSlice(allocator);
-}
-
-fn appendColored(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    color: []const u8,
-    text: []const u8,
-) error{OutOfMemory}!void {
-    try out.appendSlice(allocator, color);
-    try out.appendSlice(allocator, text);
-    try out.appendSlice(allocator, palette.default_fg);
-}
-
-fn matchUrl(text: []const u8, start: usize) ?usize {
-    const rest = text[start..];
-    if (!std.mem.startsWith(u8, rest, "http://") and !std.mem.startsWith(u8, rest, "https://")) {
-        return null;
-    }
-    var end = start;
-    while (end < text.len and !std.ascii.isWhitespace(text[end]) and text[end] != ')') : (end += 1) {}
-    return if (end > start + 8) end else null;
-}
-
-fn matchQuotedString(text: []const u8, start: usize) ?usize {
-    var scan = start + 1;
-    const limit = @min(text.len, start + 242);
-    while (scan < limit) : (scan += 1) {
-        if (text[scan] == '\n') return null;
-        if (text[scan] == '"') return scan + 1;
-    }
-    return null;
-}
-
-fn matchNumber(text: []const u8, start: usize) ?usize {
-    var index = start;
-    if (text[index] == '$') {
-        index += 1;
-    } else if (std.mem.startsWith(u8, text[index..], "€")) {
-        index += "€".len;
-    } else if (std.mem.startsWith(u8, text[index..], "£")) {
-        index += "£".len;
-    }
-
-    if (index >= text.len or !std.ascii.isDigit(text[index])) return null;
-    while (index < text.len and std.ascii.isDigit(text[index])) : (index += 1) {}
-
-    while (index + 1 < text.len and
-        (text[index] == '.' or text[index] == ',' or text[index] == ':') and
-        std.ascii.isDigit(text[index + 1]))
-    {
-        index += 1;
-        while (index < text.len and std.ascii.isDigit(text[index])) : (index += 1) {}
-    }
-
-    const suffixes = [_][]const u8{ "bn", "st", "nd", "rd", "th", "%", "k", "K", "m", "M", "B", "x", "s" };
-    for (suffixes) |suffix| {
-        if (std.mem.startsWith(u8, text[index..], suffix)) {
-            const after = index + suffix.len;
-            if (after >= text.len or !std.ascii.isAlphanumeric(text[after])) {
-                index = after;
-                break;
-            }
-        }
-    }
-
-    return index;
-}
-
-fn isWordChar(byte: u8) bool {
-    return std.ascii.isAlphanumeric(byte) or byte == '\'' or byte == '-';
-}
-
-fn wordColor(word: []const u8, is_sentence_start: bool) ?[]const u8 {
-    var buf: [32]u8 = undefined;
-    if (normalizeWord(word, &buf)) |normalized| {
-        if (containsWord(&negation_words, normalized)) return palette.negation;
-        if (containsWord(&subordinating_words, normalized) or
-            containsWord(&coordinating_words, normalized) or
-            containsWord(&adverbial_words, normalized))
-        {
-            return palette.keyword;
-        }
-    }
-
-    if (isAcronym(word)) return palette.entity;
-    if (!is_sentence_start and isProperNoun(word)) return palette.entity;
-    return null;
-}
-
-fn isAcronym(word: []const u8) bool {
-    const stem = if (std.mem.endsWith(u8, word, "'s")) word[0 .. word.len - 2] else word;
-    if (stem.len < 2) return false;
-    for (stem) |byte| {
-        if (!std.ascii.isUpper(byte)) return false;
-    }
-    return true;
-}
-
-fn isProperNoun(word: []const u8) bool {
-    if (word.len < 2) return false;
-    if (std.mem.eql(u8, word, "I")) return false;
-    return std.ascii.isUpper(word[0]) and std.ascii.isLower(word[1]);
-}
-
-fn isPunctuationGlyph(glyph: []const u8) bool {
-    if (glyph.len == 1) {
-        return std.mem.containsAtLeastScalar(u8, ".,;:!?()[]", 1, glyph[0]);
-    }
-    return std.mem.eql(u8, glyph, "—") or std.mem.eql(u8, glyph, "–");
 }
 
 test "highlights connectors, negations, numbers, strings, and keeps code blocks literal" {
