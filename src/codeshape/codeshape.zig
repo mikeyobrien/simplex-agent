@@ -4,6 +4,8 @@ const table = @import("table.zig");
 
 pub const palette = highlight.palette;
 pub const displayWidth = highlight.displayWidth;
+pub const RowScan = highlight.RowScan;
+pub const scanDisplayRow = highlight.scanDisplayRow;
 pub const escapeSequenceLen = highlight.escapeSequenceLen;
 pub const nextColumnEnd = highlight.nextColumnEnd;
 pub const renderedProseWidth = highlight.renderedProseWidth;

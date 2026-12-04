@@ -246,13 +246,13 @@ fn appendCursorMove(allocator: std.mem.Allocator, out: *std.ArrayList(u8), pos: 
 
 fn appendRow(allocator: std.mem.Allocator, out: *std.ArrayList(u8), row: usize, line: []const u8, cols: usize) !void {
     try appendCursorMove(allocator, out, .{ .row = row + 1, .col = 1 });
-    const line_cols = app_mod.displayWidth(line);
-    if (line_cols <= cols) {
+    const scan = codeshape.scanDisplayRow(line);
+    if (scan.cols <= cols) {
         try out.appendSlice(allocator, line);
-        if (codeshape.hasUnclosedHyperlink(line)) {
+        if (scan.unclosed_osc8) {
             try out.appendSlice(allocator, "\x1b]8;;\x1b\\");
         }
-        if (line_cols < cols) {
+        if (scan.cols < cols) {
             try out.appendSlice(allocator, ansi.clear_to_eol);
         }
         return;
@@ -279,7 +279,25 @@ fn appendClippedAnsi(allocator: std.mem.Allocator, out: *std.ArrayList(u8), line
             saw_ansi = true;
             continue;
         }
-        const step = codeshape.utf8SequenceLen(line[index]);
+        const b = line[index];
+        if (b < 0x80 and b != 0x1b) {
+            const run_start = index;
+            while (index < line.len) {
+                const c = line[index];
+                if (c >= 0x80 or c == 0x1b) break;
+                if (c != 0) {
+                    if (used_cols >= max_cols) break;
+                    used_cols += 1;
+                }
+                index += 1;
+            }
+            if (index > run_start) {
+                try out.appendSlice(allocator, line[run_start..index]);
+            }
+            if (used_cols >= max_cols and index < line.len and line[index] != 0x1b) break;
+            continue;
+        }
+        const step = codeshape.utf8SequenceLen(b);
         const next = @min(index + step, line.len);
         const glyph = line[index..next];
         const w = codeshape.displayWidth(glyph);
@@ -552,4 +570,21 @@ test "retry after an allocation failure redraws the new message and draft" {
     try std.testing.expect(std.mem.indexOf(u8, frame, "new message") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, &draft) != null);
     try std.testing.expectEqualStrings("", try screen.renderFrame(&app, window));
+}
+
+test "scanDisplayRow computes display width and unclosed OSC 8 state in one pass" {
+    const plain = "hello world";
+    const s1 = codeshape.scanDisplayRow(plain);
+    try std.testing.expectEqual(@as(usize, 11), s1.cols);
+    try std.testing.expect(!s1.unclosed_osc8);
+
+    const open_link = "\x1b]8;;https://example.com\x1b\\日本語link";
+    const s2 = codeshape.scanDisplayRow(open_link);
+    try std.testing.expectEqual(@as(usize, 10), s2.cols);
+    try std.testing.expect(s2.unclosed_osc8);
+
+    const closed_link = "\x1b]8;;https://example.com\x1b\\ok\x1b]8;;\x1b\\";
+    const s3 = codeshape.scanDisplayRow(closed_link);
+    try std.testing.expectEqual(@as(usize, 2), s3.cols);
+    try std.testing.expect(!s3.unclosed_osc8);
 }

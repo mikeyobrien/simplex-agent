@@ -125,16 +125,32 @@ pub fn escapeSequenceLen(text: []const u8, start: usize) usize {
     return 0;
 }
 
+pub const RowScan = struct {
+    cols: usize,
+    unclosed_osc8: bool,
+};
+
 pub fn displayWidth(text: []const u8) usize {
     var cols: usize = 0;
     var index: usize = 0;
     while (index < text.len) {
-        const esc_len = escapeSequenceLen(text, index);
-        if (esc_len > 0) {
-            index += esc_len;
+        const b = text[index];
+        if (b < 0x80) {
+            if (b == 0x1b) {
+                const esc_len = escapeSequenceLen(text, index);
+                if (esc_len > 0) {
+                    index += esc_len;
+                    continue;
+                }
+                cols += 1;
+                index += 1;
+                continue;
+            }
+            if (b != 0) cols += 1;
+            index += 1;
             continue;
         }
-        const step = utf8SequenceLen(text[index]);
+        const step = utf8SequenceLen(b);
         if (index + step <= text.len) {
             const cp = std.unicode.utf8Decode(text[index .. index + step]) catch {
                 cols += 1;
@@ -149,6 +165,58 @@ pub fn displayWidth(text: []const u8) usize {
         }
     }
     return cols;
+}
+
+pub fn scanDisplayRow(text: []const u8) RowScan {
+    var cols: usize = 0;
+    var in_hyperlink = false;
+    var index: usize = 0;
+    while (index < text.len) {
+        const b = text[index];
+        if (b < 0x80) {
+            if (b == 0x1b) {
+                const esc_len = escapeSequenceLen(text, index);
+                if (esc_len > 0) {
+                    const seq = text[index .. index + esc_len];
+                    if (seq.len >= 4 and seq[1] == ']' and seq[2] == '8' and seq[3] == ';') {
+                        const rest = seq[4..];
+                        if (std.mem.indexOfScalar(u8, rest, ';')) |semi| {
+                            const url = rest[semi + 1 ..];
+                            const clean_end = if (std.mem.endsWith(u8, url, "\x1b\\"))
+                                url.len - 2
+                            else if (std.mem.endsWith(u8, url, "\x07"))
+                                url.len - 1
+                            else
+                                url.len;
+                            in_hyperlink = clean_end > 0;
+                        }
+                    }
+                    index += esc_len;
+                    continue;
+                }
+                cols += 1;
+                index += 1;
+                continue;
+            }
+            if (b != 0) cols += 1;
+            index += 1;
+            continue;
+        }
+        const step = utf8SequenceLen(b);
+        if (index + step <= text.len) {
+            const cp = std.unicode.utf8Decode(text[index .. index + step]) catch {
+                cols += 1;
+                index += 1;
+                continue;
+            };
+            cols += codepointWidth(cp);
+            index += step;
+        } else {
+            cols += 1;
+            index += 1;
+        }
+    }
+    return .{ .cols = cols, .unclosed_osc8 = in_hyperlink };
 }
 
 pub fn stripInlineCodeDelimiters(span: []const u8) []const u8 {
@@ -214,6 +282,11 @@ pub fn renderedProseWidth(text: []const u8) usize {
                 index = auto.end;
                 continue;
             }
+        }
+        if (byte < 0x80 and byte != 0x1b) {
+            if (byte != 0) cols += 1;
+            index += 1;
+            continue;
         }
         const step = utf8SequenceLen(byte);
         const next = @min(index + step, text.len);
