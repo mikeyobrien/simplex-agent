@@ -26,10 +26,28 @@ const CursorPosition = struct {
     }
 };
 
+const CachedRow = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    valid: bool = false,
+
+    fn deinit(self: *CachedRow, allocator: std.mem.Allocator) void {
+        self.bytes.deinit(allocator);
+    }
+
+    fn matches(self: *const CachedRow, text: []const u8) bool {
+        return self.valid and std.mem.eql(u8, self.bytes.items, text);
+    }
+
+    fn store(self: *CachedRow, allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}!void {
+        self.bytes.clearRetainingCapacity();
+        try self.bytes.appendSlice(allocator, text);
+        self.valid = true;
+    }
+};
+
 pub const Screen = struct {
     allocator: std.mem.Allocator,
-    cached_rows: std.ArrayList([]u8) = .empty,
-    row_valid: std.ArrayList(bool) = .empty,
+    cached_rows: std.ArrayList(CachedRow) = .empty,
     frame_buffer: std.ArrayList(u8) = .empty,
     needs_clear: bool = true,
     cursor: ?CursorPosition = null,
@@ -39,17 +57,18 @@ pub const Screen = struct {
     }
 
     pub fn deinit(self: *Screen) void {
-        for (self.cached_rows.items) |row| {
-            self.allocator.free(row);
+        for (self.cached_rows.items) |*row| {
+            row.deinit(self.allocator);
         }
         self.cached_rows.deinit(self.allocator);
-        self.row_valid.deinit(self.allocator);
         self.frame_buffer.deinit(self.allocator);
     }
 
     pub fn invalidate(self: *Screen) void {
         self.needs_clear = true;
-        @memset(self.row_valid.items, false);
+        for (self.cached_rows.items) |*row| {
+            row.valid = false;
+        }
         self.cursor = null;
     }
 
@@ -64,34 +83,41 @@ pub const Screen = struct {
         self.frame_buffer.clearRetainingCapacity();
 
         const target_cursor = promptCursorPosition(app, window);
-        if (!self.needsRedraw(app, window, target_cursor)) {
-            return self.frame_buffer.items;
-        }
-
-        try self.frame_buffer.appendSlice(self.allocator, ansi.begin_sync_update ++ ansi.hide_cursor);
-
         const cleared_screen = self.needs_clear;
+        var frame_started = false;
+
         if (cleared_screen) {
+            try self.beginFrame(&frame_started);
             try self.frame_buffer.appendSlice(self.allocator, ansi.clear_screen);
             self.needs_clear = false;
-            @memset(self.row_valid.items, false);
+            for (self.cached_rows.items) |*row| {
+                row.valid = false;
+            }
         }
 
-        for (0..window.rows) |row| {
-            const text = app.rowText(window, row);
+        for (0..window.rows) |row_index| {
+            const text = app.rowText(window, row_index);
+            const cached = &self.cached_rows.items[row_index];
             const should_write = if (cleared_screen)
                 text.len > 0
             else
-                !self.rowMatchesCache(row, text);
+                !cached.matches(text);
 
             if (should_write) {
-                try appendRow(self.allocator, &self.frame_buffer, row, text, window.cols);
+                try self.beginFrame(&frame_started);
+                try appendRow(self.allocator, &self.frame_buffer, row_index, text, window.cols);
             }
             if (cleared_screen or should_write) {
-                try self.storeCachedRow(row, text);
+                try cached.store(self.allocator, text);
             }
         }
 
+        const cursor_changed = self.cursor == null or !self.cursor.?.eql(target_cursor);
+        if (!frame_started and !cursor_changed) {
+            return self.frame_buffer.items;
+        }
+
+        try self.beginFrame(&frame_started);
         try appendCursorMove(self.allocator, &self.frame_buffer, target_cursor);
         try self.frame_buffer.appendSlice(self.allocator, ansi.show_cursor ++ ansi.end_sync_update);
         self.cursor = target_cursor;
@@ -99,43 +125,20 @@ pub const Screen = struct {
         return self.frame_buffer.items;
     }
 
-    fn needsRedraw(self: *const Screen, app: *App, window: Window, target_cursor: CursorPosition) bool {
-        if (self.needs_clear) return true;
-        if (self.cursor == null or !self.cursor.?.eql(target_cursor)) return true;
-
-        for (0..window.rows) |row| {
-            const text = app.rowText(window, row);
-            if (!self.rowMatchesCache(row, text)) return true;
-        }
-        return false;
+    fn beginFrame(self: *Screen, started: *bool) error{OutOfMemory}!void {
+        if (started.*) return;
+        try self.frame_buffer.appendSlice(self.allocator, ansi.begin_sync_update ++ ansi.hide_cursor);
+        started.* = true;
     }
 
-    fn rowMatchesCache(self: *const Screen, row: usize, text: []const u8) bool {
-        return self.row_valid.items[row] and std.mem.eql(u8, self.cached_rows.items[row], text);
-    }
-
-    fn syncRowCapacity(self: *Screen, row_count: usize) !void {
+    fn syncRowCapacity(self: *Screen, row_count: usize) error{OutOfMemory}!void {
         while (self.cached_rows.items.len > row_count) {
-            self.allocator.free(self.cached_rows.pop().?);
-            _ = self.row_valid.pop();
+            var removed = self.cached_rows.pop().?;
+            removed.deinit(self.allocator);
         }
         while (self.cached_rows.items.len < row_count) {
-            try self.cached_rows.append(self.allocator, &.{});
-            try self.row_valid.append(self.allocator, false);
+            try self.cached_rows.append(self.allocator, .{});
         }
-    }
-
-    fn storeCachedRow(self: *Screen, row: usize, text: []const u8) !void {
-        if (self.cached_rows.items[row].len != text.len) {
-            self.allocator.free(self.cached_rows.items[row]);
-            self.cached_rows.items[row] = if (text.len == 0)
-                &.{}
-            else
-                try self.allocator.dupe(u8, text);
-        } else if (text.len > 0) {
-            @memcpy(self.cached_rows.items[row], text);
-        }
-        self.row_valid.items[row] = true;
     }
 };
 
@@ -201,6 +204,20 @@ test "redraws history when new same-length entries scroll viewport" {
     const frame = try screen.renderFrame(&app, window);
 
     try std.testing.expect(std.mem.indexOf(u8, frame, "msg-999") != null);
+}
+
+test "emits empty frame when screen state is unchanged" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    var screen = Screen.init(std.testing.allocator);
+    defer screen.deinit();
+
+    const window = Window{ .rows = 6, .cols = 20 };
+    const first = try screen.renderFrame(&app, window);
+    try std.testing.expect(first.len > 0);
+
+    const second = try screen.renderFrame(&app, window);
+    try std.testing.expectEqual(@as(usize, 0), second.len);
 }
 
 test "does not emit clear-to-eol after full-width rows" {
