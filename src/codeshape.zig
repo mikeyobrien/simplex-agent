@@ -81,6 +81,49 @@ pub fn formatLiteral(
     return rows.toOwnedSlice(allocator);
 }
 
+pub fn stableMarkdownPrefixLen(text: []const u8) usize {
+    var pos: usize = 0;
+    var active_fence: ?Fence = null;
+    var saw_blank_after_content = false;
+    var saw_content = false;
+    var last_safe: usize = 0;
+
+    while (pos < text.len) {
+        const line_start = pos;
+        const nl = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
+        const raw_line = std.mem.trimEnd(u8, text[line_start..nl], "\r");
+        const trimmed = std.mem.trim(u8, raw_line, " \t");
+        pos = if (nl < text.len) nl + 1 else text.len;
+
+        if (active_fence) |fence| {
+            if (isClosingFence(trimmed, fence)) {
+                active_fence = null;
+            }
+            continue;
+        }
+
+        if (trimmed.len == 0) {
+            if (saw_content) saw_blank_after_content = true;
+            continue;
+        }
+
+        if (saw_blank_after_content) {
+            const indented = raw_line.len > 0 and (raw_line[0] == ' ' or raw_line[0] == '\t');
+            if (!indented) {
+                last_safe = line_start;
+            }
+            saw_blank_after_content = false;
+        }
+
+        saw_content = true;
+        if (parseFenceHeader(trimmed)) |fence| {
+            active_fence = fence;
+        }
+    }
+
+    return last_safe;
+}
+
 pub fn formatProse(
     allocator: std.mem.Allocator,
     text: []const u8,
@@ -2323,6 +2366,58 @@ test "preserves bold and italic styling when CodeShape wraps or splits a span ac
     try std.testing.expect(saw_italic_round);
     try std.testing.expect(saw_bold_sending);
     try std.testing.expect(saw_bold_command);
+}
+
+test "preserves Markdown bold across line wraps without displaying markers" {
+    const allocator = std.testing.allocator;
+    const input = "**Bold words stay together** then plain.";
+
+    for ([_]LayoutMode{ .codeshape, .clause_breaks, .ordinary }) |layout| {
+        const rows = try formatProseStyled(allocator, input, 18, .{ .color = true, .layout = layout });
+        defer freeRows(allocator, rows);
+
+        var bold_rows: usize = 0;
+        var saw_then_unbold = false;
+        var saw_plain_unbold = false;
+        for (rows) |row| {
+            const plain = try stripAnsi(allocator, row);
+            defer allocator.free(plain);
+            try std.testing.expect(std.mem.indexOf(u8, plain, "**") == null);
+            try std.testing.expect(displayWidth(row) <= 18);
+
+            if (std.mem.indexOf(u8, plain, "Bold") != null or std.mem.indexOf(u8, plain, "together") != null) {
+                try std.testing.expect(std.mem.indexOf(u8, row, palette.bold) != null);
+                try std.testing.expect(std.mem.indexOf(u8, row, palette.normal_weight) != null);
+                bold_rows += 1;
+            }
+            if (std.mem.indexOf(u8, row, "then")) |pos| {
+                const last_bold = std.mem.lastIndexOf(u8, row[0..pos], palette.bold);
+                const last_norm = std.mem.lastIndexOf(u8, row[0..pos], palette.normal_weight);
+                if (last_bold) |b| try std.testing.expect(last_norm != null and last_norm.? > b);
+                saw_then_unbold = true;
+            }
+            if (std.mem.indexOf(u8, row, "plain.")) |pos| {
+                const last_bold = std.mem.lastIndexOf(u8, row[0..pos], palette.bold);
+                const last_norm = std.mem.lastIndexOf(u8, row[0..pos], palette.normal_weight);
+                if (last_bold) |b| try std.testing.expect(last_norm != null and last_norm.? > b);
+                saw_plain_unbold = true;
+            }
+        }
+        try std.testing.expect(bold_rows >= 2);
+        try std.testing.expect(saw_then_unbold);
+        try std.testing.expect(saw_plain_unbold);
+    }
+
+    const unmatched = try formatProseStyled(allocator, "**unmatched start\n\nkeep **bold** intact", 40, .{ .color = true });
+    defer freeRows(allocator, unmatched);
+    try std.testing.expect(std.mem.indexOf(u8, unmatched[0], "**unmatched") != null);
+    var saw_intact_bold = false;
+    for (unmatched) |row| {
+        if (std.mem.indexOf(u8, row, palette.bold ++ "bold" ++ palette.normal_weight) != null) {
+            saw_intact_bold = true;
+        }
+    }
+    try std.testing.expect(saw_intact_bold);
 }
 
 test "displays literal payloads verbatim even when containing English sentences" {

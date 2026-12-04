@@ -40,6 +40,39 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(executable);
     b.step("run", "Run simplex").dependOn(&run.step);
 
+    const bench_module = b.createModule(.{
+        .root_source_file = b.path("src/bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    bench_module.addIncludePath(b.path("vendor/quickjs"));
+    bench_module.addCSourceFiles(.{
+        .root = b.path("vendor/quickjs"),
+        .files = &.{
+            "cutils.c",
+            "libregexp.c",
+            "libunicode.c",
+            "quickjs.c",
+            "xsum.c",
+            "qjs_shim.c",
+        },
+        .flags = &.{
+            "-std=c11",
+            "-D_GNU_SOURCE",
+            "-Wno-implicit-const-int-float-conversion",
+            "-Wno-unused-parameter",
+            "-Wno-sign-compare",
+            "-Wno-array-bounds",
+        },
+    });
+    const bench_exe = b.addExecutable(.{
+        .name = "simplex-bench",
+        .root_module = bench_module,
+    });
+    const run_bench = b.addRunArtifact(bench_exe);
+    b.step("bench", "Run deterministic local performance benchmarks").dependOn(&run_bench.step);
+
     const strip_comments_module = b.createModule(.{
         .root_source_file = b.path("tools/strip_comments.zig"),
         .target = b.graph.host,

@@ -94,6 +94,7 @@ pub const Composer = struct {
     next_paste_id: usize = 1,
     paste_active: bool = false,
     paste_buffer: std.ArrayList(u8) = .empty,
+    revision: u64 = 0,
 
     pub fn deinit(self: *Composer, allocator: std.mem.Allocator) void {
         for (self.pasted_blocks.items) |block| block.deinit(allocator);
@@ -122,6 +123,7 @@ pub const Composer = struct {
         @memcpy(self.pending[self.cursor .. self.cursor + bytes.len], bytes);
         self.pending_len += bytes.len;
         self.cursor += bytes.len;
+        self.revision += 1;
         return true;
     }
 
@@ -141,6 +143,7 @@ pub const Composer = struct {
         } else if (self.cursor > start) {
             self.cursor = start;
         }
+        self.revision += 1;
     }
 
     fn pruneOrphanedBlocks(self: *Composer, allocator: std.mem.Allocator) void {
@@ -344,18 +347,21 @@ pub const Composer = struct {
     pub fn replaceTrailingBackslashWithNewline(self: *Composer) bool {
         if (self.cursor == 0 or self.pending[self.cursor - 1] != '\\') return false;
         self.pending[self.cursor - 1] = '\n';
+        self.revision += 1;
         return true;
     }
 
     pub fn moveLeft(self: *Composer) bool {
         if (self.cursor == 0) return false;
         self.cursor = self.stepLeftBoundary(self.cursor);
+        self.revision += 1;
         return true;
     }
 
     pub fn moveRight(self: *Composer) bool {
         if (self.cursor >= self.pending_len) return false;
         self.cursor = self.stepRightBoundary(self.cursor);
+        self.revision += 1;
         return true;
     }
 
@@ -364,6 +370,7 @@ pub const Composer = struct {
         while (pos > 0 and self.pending[pos - 1] != '\n') : (pos -= 1) {}
         if (pos == self.cursor) return false;
         self.cursor = pos;
+        self.revision += 1;
         return true;
     }
 
@@ -372,6 +379,7 @@ pub const Composer = struct {
         while (pos < self.pending_len and self.pending[pos] != '\n') : (pos += 1) {}
         if (pos == self.cursor) return false;
         self.cursor = pos;
+        self.revision += 1;
         return true;
     }
 
@@ -402,6 +410,7 @@ pub const Composer = struct {
         }
         if (pos == self.cursor) return false;
         self.cursor = pos;
+        self.revision += 1;
         return true;
     }
 
@@ -414,6 +423,7 @@ pub const Composer = struct {
         for (self.pasted_blocks.items) |block| block.deinit(allocator);
         self.pasted_blocks.clearRetainingCapacity();
         self.next_paste_id = 1;
+        self.revision += 1;
     }
 
     pub fn visualLineCount(self: *const Composer, available_cols: usize) usize {

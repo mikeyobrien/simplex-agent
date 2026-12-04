@@ -94,7 +94,7 @@ pub const CursorPos = struct {
     col: usize,
 };
 
-const Layout = struct {
+pub const Layout = struct {
     header_rows: usize,
     history_rows: usize,
     first_message_row: usize,
@@ -102,6 +102,28 @@ const Layout = struct {
     prompt_start_row: usize,
     prompt_rows: usize,
     bottom_separator_row: ?usize,
+};
+
+pub const FrameStateKey = struct {
+    version: u64,
+    meta_revision: u64,
+    entries_len: usize,
+    rendered_rows_len: usize,
+    needs_full_layout: bool,
+    is_working: bool,
+    busy_phase: ?BusyPhase,
+    parked_count: usize,
+    scroll: ScrollState,
+    composer_revision: u64,
+    selection: ?DragSelection,
+    pending_annotations: usize,
+};
+
+pub const FrameGeometry = struct {
+    window: Window,
+    layout: Layout,
+    first_visible_row: usize,
+    rows_below_viewport: usize,
 };
 
 const FixedLine = struct {
@@ -132,6 +154,29 @@ pub const MouseAction = enum {
     press,
     drag,
     release,
+};
+
+const StreamBlockCache = struct {
+    entry_index: usize = 0,
+    width: usize = 0,
+    color: bool = true,
+    layout_mode: LayoutMode = .codeshape,
+    stable_text: []u8 = &.{},
+    stable_rows: std.ArrayList([]u8) = .empty,
+    active: bool = false,
+
+    fn reset(self: *StreamBlockCache, allocator: std.mem.Allocator) void {
+        if (self.stable_text.len > 0) allocator.free(self.stable_text);
+        self.stable_text = &.{};
+        for (self.stable_rows.items) |row| allocator.free(row);
+        self.stable_rows.clearRetainingCapacity();
+        self.active = false;
+    }
+
+    fn deinit(self: *StreamBlockCache, allocator: std.mem.Allocator) void {
+        self.reset(allocator);
+        self.stable_rows.deinit(allocator);
+    }
 };
 
 pub const App = struct {
@@ -175,7 +220,10 @@ pub const App = struct {
     parked_count: usize = 0,
     model_label: ?[]u8 = null,
     effort_label: ?[]const u8 = null,
+    meta_revision: u64 = 0,
+    spinner_revision: u64 = 0,
     composer: Composer = .{},
+    stream_cache: StreamBlockCache = .{},
     activity: Activity = .idle,
     scratch: [max_line]u8 = undefined,
     scratch_len: usize = 0,
@@ -199,6 +247,7 @@ pub const App = struct {
         self.rendered_rows.deinit(self.allocator);
         if (self.model_label) |label| self.allocator.free(label);
         self.composer.deinit(self.allocator);
+        self.stream_cache.deinit(self.allocator);
         self.highlight_scratch.deinit(self.allocator);
     }
 
@@ -289,6 +338,7 @@ pub const App = struct {
         const next = if (model) |m| (if (m.len > 0) try self.allocator.dupe(u8, m) else null) else null;
         if (self.model_label) |old| self.allocator.free(old);
         self.model_label = next;
+        self.meta_revision += 1;
     }
 
     pub fn setEffortLabel(self: *App, effort: ?[]const u8) void {
@@ -296,13 +346,41 @@ pub const App = struct {
             (if (e.len > 0 and !std.ascii.eqlIgnoreCase(e, "default")) e else null)
         else
             null;
+        self.meta_revision += 1;
     }
 
     pub fn advanceSpinner(self: *App) void {
         switch (self.activity) {
             .idle => {},
-            .working => |*state| state.frame = (state.frame + 1) % spinner_frames.len,
+            .working => |*state| {
+                state.frame = (state.frame + 1) % spinner_frames.len;
+                self.spinner_revision += 1;
+            },
         }
+    }
+
+    pub fn frameStateKey(self: *const App) FrameStateKey {
+        return .{
+            .version = self.version,
+            .meta_revision = self.meta_revision,
+            .entries_len = self.entries.items.len,
+            .rendered_rows_len = self.rendered_rows.items.len,
+            .needs_full_layout = self.needs_full_layout,
+            .is_working = self.activity == .working,
+            .busy_phase = switch (self.activity) {
+                .idle => null,
+                .working => |s| s.phase,
+            },
+            .parked_count = self.parked_count,
+            .scroll = self.scroll,
+            .composer_revision = self.composer.revision,
+            .selection = self.selection,
+            .pending_annotations = self.pendingAnnotationCount(),
+        };
+    }
+
+    pub fn separatorLineInFrame(self: *App, geom: FrameGeometry) []const u8 {
+        return self.separatorLineWithScroll(geom.window.cols, geom.rows_below_viewport);
     }
 
     pub fn hasSelection(self: *const App) bool {
@@ -550,7 +628,7 @@ pub const App = struct {
                 self.last_user_start = self.rendered_rows.items.len;
             }
 
-            const base_rows = try self.formatEntry(entry, safe_width);
+            const base_rows = try self.formatEntry(entry_index, entry, safe_width);
             defer codeshape.freeRows(self.allocator, base_rows);
 
             entry_notes.clearRetainingCapacity();
@@ -592,13 +670,10 @@ pub const App = struct {
         self.needs_full_layout = false;
     }
 
-    fn formatEntry(self: *App, entry: Entry, width: usize) error{OutOfMemory}![][]u8 {
+    fn formatEntry(self: *App, entry_index: usize, entry: Entry, width: usize) error{OutOfMemory}![][]u8 {
         return switch (entry.kind) {
             .user_prose => self.formatUserEntry(entry.text, width),
-            .assistant_prose => codeshape.formatProseStyled(self.allocator, entry.text, width, .{
-                .color = self.color,
-                .layout = self.layout_mode,
-            }),
+            .assistant_prose => self.formatStreamingProse(entry_index, entry.text, width),
             .assistant_reasoning => self.formatReasoningEntry(entry.text, width),
             .literal => codeshape.formatLiteral(self.allocator, entry.text, width),
             .tool_card => tool_card_mod.renderCard(
@@ -612,6 +687,96 @@ pub const App = struct {
                 self.tool_reasoning_lines,
             ),
         };
+    }
+
+    fn formatStreamingProse(self: *App, entry_index: usize, text: []const u8, width: usize) error{OutOfMemory}![][]u8 {
+        const stable_end = codeshape.stableMarkdownPrefixLen(text);
+        if (stable_end == 0) {
+            if (self.stream_cache.active and self.stream_cache.entry_index == entry_index) {
+                self.stream_cache.reset(self.allocator);
+            }
+            return codeshape.formatProseStyled(self.allocator, text, width, .{
+                .color = self.color,
+                .layout = self.layout_mode,
+            });
+        }
+
+        const cache_matches = self.stream_cache.active and
+            self.stream_cache.entry_index == entry_index and
+            self.stream_cache.width == width and
+            self.stream_cache.color == self.color and
+            self.stream_cache.layout_mode == self.layout_mode and
+            self.stream_cache.stable_text.len <= stable_end and
+            std.mem.eql(u8, text[0..self.stream_cache.stable_text.len], self.stream_cache.stable_text);
+
+        if (!cache_matches) {
+            self.stream_cache.reset(self.allocator);
+            self.stream_cache.entry_index = entry_index;
+            self.stream_cache.width = width;
+            self.stream_cache.color = self.color;
+            self.stream_cache.layout_mode = self.layout_mode;
+            self.stream_cache.active = true;
+        }
+
+        const cached_len = self.stream_cache.stable_text.len;
+        if (stable_end > cached_len) {
+            const delta_text = text[cached_len..stable_end];
+            const delta_rows = try codeshape.formatProseStyled(self.allocator, delta_text, width, .{
+                .color = self.color,
+                .layout = self.layout_mode,
+            });
+            errdefer codeshape.freeRows(self.allocator, delta_rows);
+
+            if (delta_rows.len > 0) {
+                if (self.stream_cache.stable_rows.items.len > 0) {
+                    try self.stream_cache.stable_rows.append(self.allocator, try self.allocator.dupe(u8, ""));
+                }
+                try self.stream_cache.stable_rows.ensureUnusedCapacity(self.allocator, delta_rows.len);
+                for (delta_rows) |row| {
+                    self.stream_cache.stable_rows.appendAssumeCapacity(row);
+                }
+                self.allocator.free(delta_rows);
+            } else {
+                self.allocator.free(delta_rows);
+            }
+
+            const new_prefix = try self.allocator.dupe(u8, text[0..stable_end]);
+            if (self.stream_cache.stable_text.len > 0) self.allocator.free(self.stream_cache.stable_text);
+            self.stream_cache.stable_text = new_prefix;
+        }
+
+        const tail_text = text[self.stream_cache.stable_text.len..];
+        const tail_rows = if (std.mem.trim(u8, tail_text, " \t\r\n").len > 0)
+            try codeshape.formatProseStyled(self.allocator, tail_text, width, .{
+                .color = self.color,
+                .layout = self.layout_mode,
+            })
+        else
+            try self.allocator.alloc([]u8, 0);
+        defer codeshape.freeRows(self.allocator, tail_rows);
+
+        const need_sep = self.stream_cache.stable_rows.items.len > 0 and tail_rows.len > 0;
+        const total = self.stream_cache.stable_rows.items.len + (if (need_sep) @as(usize, 1) else 0) + tail_rows.len;
+        var out = try self.allocator.alloc([]u8, total);
+        var written: usize = 0;
+        errdefer {
+            for (out[0..written]) |r| self.allocator.free(r);
+            self.allocator.free(out);
+        }
+
+        for (self.stream_cache.stable_rows.items) |row| {
+            out[written] = try self.allocator.dupe(u8, row);
+            written += 1;
+        }
+        if (need_sep) {
+            out[written] = try self.allocator.dupe(u8, "");
+            written += 1;
+        }
+        for (tail_rows) |row| {
+            out[written] = try self.allocator.dupe(u8, row);
+            written += 1;
+        }
+        return out;
     }
 
     fn formatReasoningEntry(self: *App, text: []const u8, width: usize) error{OutOfMemory}![][]u8 {
@@ -712,23 +877,42 @@ pub const App = struct {
         return self.firstVisibleRow(layout.history_rows);
     }
 
+    pub fn frameGeometry(self: *const App, window: Window) FrameGeometry {
+        const layout = self.layoutFor(window);
+        const first_visible = self.firstVisibleRow(layout.history_rows);
+        const total = self.rendered_rows.items.len;
+        const rows_below = total -| (first_visible + layout.history_rows);
+        return .{
+            .window = window,
+            .layout = layout,
+            .first_visible_row = first_visible,
+            .rows_below_viewport = rows_below,
+        };
+    }
+
     pub fn rowText(self: *App, window: Window, row: usize) []const u8 {
         if (window.rows == 0 or row >= window.rows) return "";
         self.prepareLayout(window.cols) catch {};
+        return self.rowTextInFrame(self.frameGeometry(window), row);
+    }
 
-        const layout = self.layoutFor(window);
+    pub fn rowTextInFrame(self: *App, geom: FrameGeometry, row: usize) []const u8 {
+        const window = geom.window;
+        if (window.rows == 0 or row >= window.rows) return "";
+
+        const layout = geom.layout;
         if (layout.bottom_separator_row) |bottom_row| {
             if (row == bottom_row) return self.bottomSeparatorLine(window.cols);
         }
         if (row >= layout.prompt_start_row) return self.promptRowLine(window, layout, row - layout.prompt_start_row);
         if (layout.separator_row) |separator_row| {
-            if (row == separator_row) return self.separatorLineFor(window);
+            if (row == separator_row) return self.separatorLineWithScroll(window.cols, geom.rows_below_viewport);
         }
         if (row < layout.header_rows) return if (layout.header_rows == 1) compact_header else header[row];
         if (row < layout.first_message_row) return "";
 
         const visual_offset = row - layout.first_message_row;
-        return self.visibleRenderedRow(layout.history_rows, visual_offset);
+        return self.visibleRenderedRowAt(geom.first_visible_row, visual_offset);
     }
 
     pub fn separatorLine(self: *App, width: usize) []const u8 {
@@ -936,7 +1120,13 @@ pub const App = struct {
 
     pub fn promptCursorPos(self: *App, window: Window) CursorPos {
         if (window.rows == 0) return .{ .row = 1, .col = 1 };
-        const layout = self.layoutFor(window);
+        return self.promptCursorPosInFrame(self.frameGeometry(window));
+    }
+
+    pub fn promptCursorPosInFrame(self: *App, geom: FrameGeometry) CursorPos {
+        const window = geom.window;
+        if (window.rows == 0) return .{ .row = 1, .col = 1 };
+        const layout = geom.layout;
         if (self.hasSelection() or self.composer.isEmpty()) {
             return .{
                 .row = layout.prompt_start_row + 1,
@@ -1122,6 +1312,7 @@ pub const App = struct {
         self.rendered_entry_count = 0;
         self.last_user_start = null;
         self.scroll.pinAuto();
+        self.stream_cache.reset(self.allocator);
         self.needs_full_layout = true;
         self.version += 1;
     }
@@ -1349,9 +1540,8 @@ pub const App = struct {
         };
     }
 
-    fn visibleRenderedRow(self: *App, history_rows: usize, offset: usize) []const u8 {
+    fn visibleRenderedRowAt(self: *App, first_visible: usize, offset: usize) []const u8 {
         const total = self.rendered_rows.items.len;
-        const first_visible = self.firstVisibleRow(history_rows);
         const index = first_visible + offset;
         if (index >= total) return "";
 
@@ -2054,6 +2244,57 @@ test "bottom separator right-justifies model and effort and drops effort before 
     defer std.testing.allocator.free(bottom_busy);
     try std.testing.expectEqual(@as(usize, 40), displayWidth(bottom_busy));
     try std.testing.expect(std.mem.endsWith(u8, bottom_busy, " gpt-6.2-sol · high ─"));
+}
+
+test "streamed block reuse matches full render byte-for-byte including code fences, wrapped bold, and resize" {
+    const allocator = std.testing.allocator;
+    const full_doc =
+        \\## Overview
+        \\
+        \\**Bold words stay together across narrow wraps** then plain prose continues here.
+        \\
+        \\```zig
+        \\const x: u32 = 42;
+        \\
+        \\const y: u32 = x + 1;
+        \\```
+        \\
+        \\- First bullet with `inline_code`
+        \\- Second bullet
+        \\
+        \\Final paragraph after the list.
+    ;
+
+    var streamed = App.init(allocator);
+    defer streamed.deinit();
+    var reference = App.init(allocator);
+    defer reference.deinit();
+
+    var stream_idx: ?usize = null;
+    var pos: usize = 0;
+    while (pos < full_doc.len) {
+        pos = @min(pos + 17, full_doc.len);
+        stream_idx = try streamed.upsertStreamingAssistant(stream_idx, full_doc[0..pos]);
+        try streamed.prepareLayout(28);
+    }
+
+    try reference.appendEntry(.assistant_prose, full_doc);
+    try reference.prepareLayout(28);
+
+    try std.testing.expectEqual(reference.rendered_rows.items.len, streamed.rendered_rows.items.len);
+    for (reference.rendered_rows.items, streamed.rendered_rows.items) |exp, act| {
+        try std.testing.expectEqualStrings(exp.text, act.text);
+        try std.testing.expectEqualStrings(exp.plain, act.plain);
+    }
+
+    for ([_]usize{ 18, 60, 90 }) |new_width| {
+        try streamed.prepareLayout(new_width);
+        try reference.prepareLayout(new_width);
+        try std.testing.expectEqual(reference.rendered_rows.items.len, streamed.rendered_rows.items.len);
+        for (reference.rendered_rows.items, streamed.rendered_rows.items) |exp, act| {
+            try std.testing.expectEqualStrings(exp.text, act.text);
+        }
+    }
 }
 
 test "consecutive tool cards render without blank linebreaks between them in codeshape and single-line modes" {

@@ -481,6 +481,10 @@ fn hasClosingDelimInLaterRows(later_rows: []const ShapedRow, delim: []const u8) 
                 idx = next;
                 continue;
             }
+            if (matchSameLineSpan(body, idx)) |next| {
+                idx = next;
+                continue;
+            }
             if (isClosingDelimAt(body, idx, delim)) return true;
             idx += 1;
         }

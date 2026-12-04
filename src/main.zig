@@ -15,6 +15,7 @@ const config_mod = @import("config.zig");
 const event_log_mod = @import("event_log.zig");
 const recall_mod = @import("recall.zig");
 const instructions_mod = @import("instructions.zig");
+const metrics_mod = @import("metrics.zig");
 const openai_compat_mod = @import("openai_compat.zig");
 const provider_mod = @import("provider.zig");
 const screen_mod = @import("screen.zig");
@@ -1071,6 +1072,7 @@ test {
     std.testing.refAllDecls(event_log_mod);
     std.testing.refAllDecls(recall_mod);
     std.testing.refAllDecls(instructions_mod);
+    std.testing.refAllDecls(metrics_mod);
     std.testing.refAllDecls(openai_compat_mod);
     std.testing.refAllDecls(provider_mod);
     std.testing.refAllDecls(screen_mod);

@@ -258,7 +258,7 @@ pub const Session = struct {
         return true;
     }
 
-    fn finishTurn(self: *Session, io: std.Io, app: *App, provider: ChatProvider) error{OutOfMemory}!void {
+    pub fn finishTurn(self: *Session, io: std.Io, app: *App, provider: ChatProvider) error{OutOfMemory}!void {
         var never_cancelled = std.atomic.Value(bool).init(false);
         var parking_lot = tools_mod.ParkingLot{};
         defer parking_lot.deinit(self.allocator);

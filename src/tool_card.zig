@@ -1,5 +1,6 @@
 const std = @import("std");
 const codeshape = @import("codeshape.zig");
+const metrics = @import("metrics.zig");
 
 const ansi_reset = "\x1b[0m";
 const ansi_dim = "\x1b[2m";
@@ -468,6 +469,7 @@ fn appendExpandedLines(
         var emitted: usize = 0;
         var omitted: usize = 0;
         while (out_lines.next()) |raw_line| {
+            metrics.recordToolOutputBytesScanned(raw_line.len);
             if (emitted < max_expanded_output_lines) {
                 const expanded = try expandTabs(allocator, std.mem.trimEnd(u8, raw_line, "\r"));
                 defer allocator.free(expanded);

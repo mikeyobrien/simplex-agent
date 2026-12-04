@@ -1,6 +1,7 @@
 const std = @import("std");
 const app_mod = @import("app.zig");
 const codeshape = @import("codeshape.zig");
+const metrics = @import("metrics.zig");
 
 const App = app_mod.App;
 const Window = app_mod.Window;
@@ -54,6 +55,10 @@ pub const Screen = struct {
     frame_buffer: std.ArrayList(u8) = .empty,
     needs_clear: bool = true,
     cursor: ?CursorPosition = null,
+    last_window: ?Window = null,
+    last_geom: ?app_mod.FrameGeometry = null,
+    last_state_key: ?app_mod.FrameStateKey = null,
+    last_spinner_revision: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) Screen {
         return .{ .allocator = allocator };
@@ -73,6 +78,9 @@ pub const Screen = struct {
             row.valid = false;
         }
         self.cursor = null;
+        self.last_window = null;
+        self.last_geom = null;
+        self.last_state_key = null;
     }
 
     pub fn render(self: *Screen, io: std.Io, app: *App, window: Window) !void {
@@ -81,11 +89,45 @@ pub const Screen = struct {
     }
 
     pub fn renderFrame(self: *Screen, app: *App, window: Window) ![]const u8 {
-        try app.prepareLayout(window.cols);
-        try self.syncRowCapacity(window.rows);
         self.frame_buffer.clearRetainingCapacity();
 
-        const target_cursor = promptCursorPosition(app, window);
+        const current_key = app.frameStateKey();
+        if (!self.needs_clear and
+            self.cursor != null and
+            self.last_window != null and std.meta.eql(self.last_window.?, window) and
+            self.last_state_key != null and std.meta.eql(self.last_state_key.?, current_key) and
+            self.last_geom != null and
+            app.rendered_entry_count == app.entries.items.len and
+            app.rendered_width == @max(window.cols, 1) and
+            !app.needs_full_layout)
+        {
+            if (app.spinner_revision == self.last_spinner_revision) {
+                return self.frame_buffer.items;
+            }
+            const geom = self.last_geom.?;
+            self.last_spinner_revision = app.spinner_revision;
+            const sep_row = geom.layout.separator_row orelse return self.frame_buffer.items;
+            if (sep_row < self.cached_rows.items.len) {
+                metrics.recordRowVisited();
+                const text = app.separatorLineInFrame(geom);
+                const cached = &self.cached_rows.items[sep_row];
+                if (!cached.matches(text)) {
+                    var frame_started = false;
+                    try self.beginFrame(&frame_started);
+                    try appendRow(self.allocator, &self.frame_buffer, sep_row, text, window.cols);
+                    try cached.store(self.allocator, text);
+                    try appendCursorMove(self.allocator, &self.frame_buffer, self.cursor.?);
+                    try self.frame_buffer.appendSlice(self.allocator, ansi.show_cursor ++ ansi.end_sync_update);
+                }
+                return self.frame_buffer.items;
+            }
+        }
+
+        try app.prepareLayout(window.cols);
+        try self.syncRowCapacity(window.rows);
+
+        const geom = app.frameGeometry(window);
+        const target_cursor = promptCursorPositionInFrame(app, geom);
         const cleared_screen = self.needs_clear;
         var frame_started = false;
 
@@ -99,7 +141,8 @@ pub const Screen = struct {
         }
 
         for (0..window.rows) |row_index| {
-            const text = app.rowText(window, row_index);
+            metrics.recordRowVisited();
+            const text = app.rowTextInFrame(geom, row_index);
             const cached = &self.cached_rows.items[row_index];
             const should_write = if (cleared_screen)
                 text.len > 0
@@ -114,6 +157,11 @@ pub const Screen = struct {
                 try cached.store(self.allocator, text);
             }
         }
+
+        self.last_window = window;
+        self.last_geom = geom;
+        self.last_state_key = app.frameStateKey();
+        self.last_spinner_revision = app.spinner_revision;
 
         const cursor_changed = self.cursor == null or !self.cursor.?.eql(target_cursor);
         if (!frame_started and !cursor_changed) {
@@ -168,8 +216,8 @@ pub fn writeStdout(io: std.Io, bytes: []const u8) !void {
     }
 }
 
-fn promptCursorPosition(app: *App, window: Window) CursorPosition {
-    const pos = app.promptCursorPos(window);
+fn promptCursorPositionInFrame(app: *App, geom: app_mod.FrameGeometry) CursorPosition {
+    const pos = app.promptCursorPosInFrame(geom);
     return .{
         .row = pos.row,
         .col = pos.col,
@@ -307,4 +355,98 @@ test "clips over-wide unbroken rows to terminal width without wrapping onto the 
     try std.testing.expectEqual(@as(usize, 20), codeshape.displayWidth(plain));
     try std.testing.expectEqualStrings("https://example.com/", plain);
     try std.testing.expect(std.mem.endsWith(u8, out.items, "\x1b[0m"));
+}
+
+test "single-pass frame geometry matches row-by-row lookup and cursor across resize, scrolling, and multiline prompts" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    try app.setModelLabel("gpt-6.2-sol");
+    app.setEffortLabel("high");
+
+    for (0..25) |i| {
+        const msg = try std.fmt.allocPrint(allocator, "Entry {d}: testing viewport geometry reuse across frames.", .{i});
+        defer allocator.free(msg);
+        try app.appendEntry(.assistant_prose, msg);
+    }
+    _ = app.addPendingSlice("line one\nline two with wrapping text\nline three");
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    const windows = [_]Window{
+        .{ .rows = 12, .cols = 30 },
+        .{ .rows = 20, .cols = 60 },
+        .{ .rows = 8, .cols = 18 },
+    };
+    for (windows) |win| {
+        screen.invalidate();
+        _ = try screen.renderFrame(&app, win);
+        const geom = app.frameGeometry(win);
+        try std.testing.expectEqual(app.promptCursorPos(win), app.promptCursorPosInFrame(geom));
+        for (0..win.rows) |r| {
+            const expected = try allocator.dupe(u8, app.rowText(win, r));
+            defer allocator.free(expected);
+            const actual = app.rowTextInFrame(geom, r);
+            try std.testing.expectEqualStrings(expected, actual);
+        }
+        _ = app.scrollBy(win, 5);
+        _ = try screen.renderFrame(&app, win);
+        const scrolled_geom = app.frameGeometry(win);
+        for (0..win.rows) |r| {
+            const expected = try allocator.dupe(u8, app.rowText(win, r));
+            defer allocator.free(expected);
+            const actual = app.rowTextInFrame(scrolled_geom, r);
+            try std.testing.expectEqualStrings(expected, actual);
+        }
+    }
+}
+
+test "spinner-only render visits only the separator, matches normal frame output, and falls back on simultaneous updates" {
+    const allocator = std.testing.allocator;
+    const window = Window{ .rows = 12, .cols = 50 };
+
+    var app_fast = App.init(allocator);
+    defer app_fast.deinit();
+    var app_ref = App.init(allocator);
+    defer app_ref.deinit();
+
+    for (0..20) |i| {
+        const msg = try std.fmt.allocPrint(allocator, "line {d}: spinner test transcript entry", .{i});
+        defer allocator.free(msg);
+        try app_fast.appendEntry(.assistant_prose, msg);
+        try app_ref.appendEntry(.assistant_prose, msg);
+    }
+    app_fast.setBusy(true);
+    app_ref.setBusy(true);
+
+    var screen_fast = Screen.init(allocator);
+    defer screen_fast.deinit();
+    var screen_ref = Screen.init(allocator);
+    defer screen_ref.deinit();
+
+    _ = try screen_fast.renderFrame(&app_fast, window);
+    _ = try screen_ref.renderFrame(&app_ref, window);
+
+    app_fast.advanceSpinner();
+    app_ref.advanceSpinner();
+
+    screen_ref.last_state_key = null;
+    const ref_bytes = try allocator.dupe(u8, try screen_ref.renderFrame(&app_ref, window));
+    defer allocator.free(ref_bytes);
+
+    metrics.reset();
+    metrics.enabled = true;
+    defer metrics.enabled = false;
+    const fast_bytes = try screen_fast.renderFrame(&app_fast, window);
+    try std.testing.expectEqual(@as(u64, 1), metrics.frame_rows_visited);
+    try std.testing.expectEqualStrings(ref_bytes, fast_bytes);
+    try std.testing.expectEqual(screen_ref.cursor, screen_fast.cursor);
+
+    metrics.reset();
+    app_fast.advanceSpinner();
+    _ = app_fast.scrollBy(window, -3);
+    const simultaneous = try screen_fast.renderFrame(&app_fast, window);
+    try std.testing.expectEqual(@as(u64, window.rows), metrics.frame_rows_visited);
+    try std.testing.expect(std.mem.indexOf(u8, simultaneous, "more") != null);
 }
