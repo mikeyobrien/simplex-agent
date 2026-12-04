@@ -27,7 +27,7 @@ Zig resolves the selected references and supplies the material in the next model
 ## Agent loop
 
 1. When the user presses Enter, Zig appends the message to the event log and sends the current session’s conversation to the chat endpoint.
-2. The model returns one action. A reply wrapped in `<inject>` and `</inject>` requests an ordered list of source IDs for the next inference step. A reply wrapped in `<codemode>` and `</codemode>` requests execution. Zig displays ordinary replies verbatim, including Markdown code examples, and returns a correction message for malformed requests.
+2. Zig requests a complete response with streaming disabled. The model returns one action. A reply wrapped in `<inject>` and `</inject>` requests an ordered list of source IDs for the next inference step. A reply wrapped in `<codemode>` and `</codemode>` requests execution. Once a final answer is durable, Zig displays it in one update using the default [CodeShape prose layout](codeshape.md). Code examples keep their original formatting. Malformed requests receive a correction message.
 3. Zig executes the block as a function body in a fresh QuickJS context. The code can call either tool, inspect its result, branch, and call another tool in the same execution. Zig sends the block’s return value or execution error back to the model. For example, a block can read a long build log and return just the first error.
 4. The loop continues until the model answers. The terminal handles one turn at a time. Ctrl-C cancels active work, including the running shell process group. After 16 consecutive code executions in one turn, Zig returns control to the user.
 
@@ -55,7 +55,7 @@ The first search after a long session pays the cost of embedding new events. Ord
 - Inject write and flush failures and verify that append never reports success. Interrupt a final record, reopen the log, and verify that all previously acknowledged records replay in order at their original offsets. Corrupt a middle record and verify that recovery reports the error.
 - Fail the Bash call append and verify that the command never starts. Then interrupt a command after its side effect and before its result is recorded. Verify that restart surfaces the unknown outcome and leaves the command unexecuted on replay.
 - Delete the embedding cache, rebuild it through recall, and verify that matches still resolve to the original event offsets.
-- Drive a plain reply and a multi-step turn through the terminal with a scripted model endpoint. Verify that a final answer containing a Bash example appears verbatim.
+- Drive a plain reply and a multi-step turn through the terminal with a scripted model endpoint. Verify that the completed answer appears with CodeShape prose and a verbatim Bash example.
 - Run a block that branches on a failed command. Verify that the model receives the selected return value and that the log retains the full tool result.
 - Start a new session and recall an event from the previous one. Check workspace isolation, reuse of cached embeddings, and recovery after an embedding request fails.
 - Cancel a long-running command. Verify that its child processes exit and the terminal accepts another message.
