@@ -50,110 +50,126 @@ const LoopOutcome = struct {
     dirty: bool = false,
 };
 
-fn handleEvent(
+const Runtime = struct {
     io: std.Io,
-    event: terminal_mod.Event,
+    provider: provider_mod.ChatProvider,
     app: *App,
     session: *Session,
     worker: *TurnWorker,
     screen: *Screen,
-    window: *app_mod.Window,
-    provider: provider_mod.ChatProvider,
-    last_spinner_ms: *i64,
-) !LoopOutcome {
-    var outcome = LoopOutcome{};
-    switch (event) {
-        .quit => {
-            if (try worker.cancel(session, app)) {
-                outcome.dirty = true;
-            } else {
-                outcome.quit = true;
-            }
-        },
-        .escape => {
-            if (try worker.cancel(session, app)) {
-                outcome.dirty = true;
-            } else if (app.clearSelection() or app.discardPendingAnnotations()) {
-                outcome.dirty = true;
-            } else {
-                outcome.quit = true;
-            }
-        },
-        .mouse => |mouse| {
-            if (!worker.isBusy()) {
-                if (app.handleMouse(window.*, toMouseAction(mouse.kind), mouse.row, mouse.col)) {
+    window: app_mod.Window,
+    last_spinner_ms: i64,
+
+    fn nextPollTimeoutMs(self: *const Runtime) i32 {
+        if (self.app.isScrolling()) return smooth_scroll_tick_ms;
+        if (self.worker.isBusy()) return @intCast(spinner_tick_ms);
+        return -1;
+    }
+
+    fn handleEvent(self: *Runtime, event: terminal_mod.Event) !LoopOutcome {
+        var outcome = LoopOutcome{};
+        switch (event) {
+            .quit => {
+                if (try self.worker.cancel(self.session, self.app)) {
                     outcome.dirty = true;
+                } else {
+                    outcome.quit = true;
                 }
-            }
-        },
-        .scroll => |direction| {
-            const moved = switch (direction) {
-                .up_line => app.scrollBy(window.*, -1),
-                .down_line => app.scrollBy(window.*, 1),
-                .up_wheel => app.smoothScrollBy(window.*, -wheel_scroll_lines),
-                .down_wheel => app.smoothScrollBy(window.*, wheel_scroll_lines),
-                .up_page => app.scrollPage(window.*, false),
-                .down_page => app.scrollPage(window.*, true),
-            };
-            if (moved) outcome.dirty = true;
-        },
-        .wake => {
-            if (try worker.pollCompletion(session, app)) {
-                outcome.dirty = true;
-            }
-        },
-        .tick => {
-            if (app.stepScroll(window.*)) {
-                outcome.dirty = true;
-            }
-            if (worker.isBusy()) {
-                const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
-                if (now_ms - last_spinner_ms.* >= spinner_tick_ms) {
-                    app.advanceSpinner();
-                    last_spinner_ms.* = now_ms;
+            },
+            .escape => {
+                if (try self.worker.cancel(self.session, self.app)) {
                     outcome.dirty = true;
+                } else if (self.app.clearSelection() or self.app.discardPendingAnnotations()) {
+                    outcome.dirty = true;
+                } else {
+                    outcome.quit = true;
                 }
-            }
-        },
-        .resized => |new_window| {
-            window.* = new_window;
-            screen.invalidate();
-            outcome.dirty = true;
-        },
-        .submit => {
-            if (!worker.isBusy()) {
-                if (app.hasSelection()) {
-                    if (try app.pinSelectionNote()) {
+            },
+            .mouse => |mouse| {
+                if (!self.worker.isBusy()) {
+                    if (self.app.handleMouse(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col)) {
                         outcome.dirty = true;
                     }
-                } else if (try worker.start(io, session, app, provider)) {
-                    last_spinner_ms.* = std.Io.Clock.awake.now(io).toMilliseconds();
+                }
+            },
+            .scroll => |direction| {
+                const moved = switch (direction) {
+                    .up_line => self.app.scrollBy(self.window, -1),
+                    .down_line => self.app.scrollBy(self.window, 1),
+                    .up_wheel => self.app.smoothScrollBy(self.window, -wheel_scroll_lines),
+                    .down_wheel => self.app.smoothScrollBy(self.window, wheel_scroll_lines),
+                    .up_page => self.app.scrollPage(self.window, false),
+                    .down_page => self.app.scrollPage(self.window, true),
+                };
+                if (moved) outcome.dirty = true;
+            },
+            .wake => {
+                if (try self.worker.pollCompletion(self.session, self.app)) {
                     outcome.dirty = true;
                 }
-            }
-        },
-        .backspace => {
-            if (!worker.isBusy()) {
-                app.backspace();
+            },
+            .tick => {
+                if (self.app.stepScroll(self.window)) {
+                    outcome.dirty = true;
+                }
+                if (self.worker.isBusy()) {
+                    const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+                    if (now_ms - self.last_spinner_ms >= spinner_tick_ms) {
+                        self.app.advanceSpinner();
+                        self.last_spinner_ms = now_ms;
+                        outcome.dirty = true;
+                    }
+                }
+            },
+            .resized => |new_window| {
+                self.window = new_window;
+                self.screen.invalidate();
                 outcome.dirty = true;
-            }
-        },
-        .char => |byte| {
-            if (!worker.isBusy()) {
-                app.addPendingByte(byte);
-                outcome.dirty = true;
-            }
-        },
-        .ignored => {},
+            },
+            .submit => {
+                if (!self.worker.isBusy()) {
+                    if (self.app.hasSelection()) {
+                        if (try self.app.pinSelectionNote()) {
+                            outcome.dirty = true;
+                        }
+                    } else if (try self.worker.start(self.io, self.session, self.app, self.provider)) {
+                        self.last_spinner_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+                        outcome.dirty = true;
+                    }
+                }
+            },
+            .backspace => {
+                if (!self.worker.isBusy()) {
+                    self.app.backspace();
+                    outcome.dirty = true;
+                }
+            },
+            .char => |byte| {
+                if (!self.worker.isBusy()) {
+                    self.app.addPendingByte(byte);
+                    outcome.dirty = true;
+                }
+            },
+            .ignored => {},
+        }
+        return outcome;
     }
-    return outcome;
-}
 
-fn nextPollTimeoutMs(app: *const App, worker: *const TurnWorker) i32 {
-    if (app.isScrolling()) return smooth_scroll_tick_ms;
-    if (worker.isBusy()) return @intCast(spinner_tick_ms);
-    return -1;
-}
+    fn processBatch(self: *Runtime, terminal: *Terminal, first_event: terminal_mod.Event) !LoopOutcome {
+        var outcome = try self.handleEvent(first_event);
+        while (!outcome.quit) {
+            const queued = terminal.tryNextBufferedEvent() orelse break;
+            const next = try self.handleEvent(queued);
+            outcome.dirty = outcome.dirty or next.dirty;
+            outcome.quit = outcome.quit or next.quit;
+        }
+        return outcome;
+    }
+
+    fn render(self: *Runtime) !void {
+        try self.screen.render(self.io, self.app, self.window);
+    }
+};
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -176,37 +192,86 @@ pub fn main(init: std.process.Init) !void {
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
 
-    var window = terminal.windowSize();
-
     var screen = Screen.init(allocator);
     defer screen.deinit();
 
+    var runtime = Runtime{
+        .io = io,
+        .provider = provider,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = terminal.windowSize(),
+        .last_spinner_ms = std.Io.Clock.awake.now(io).toMilliseconds(),
+    };
+
     try screen_mod.enterAltScreen(io);
-    defer screen_mod.leaveAltScreenAndPrintViewport(io, &app, window) catch {};
+    defer screen_mod.leaveAltScreenAndPrintViewport(io, &app, runtime.window) catch {};
 
-    try screen.render(io, &app, window);
-    var last_spinner_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+    try runtime.render();
 
-    while (try terminal.nextEvent(worker.wakeFd(), nextPollTimeoutMs(&app, &worker))) |first_event| {
-        var dirty = false;
-        var should_quit = false;
-
-        const first_outcome = try handleEvent(io, first_event, &app, &session, &worker, &screen, &window, provider, &last_spinner_ms);
-        dirty = dirty or first_outcome.dirty;
-        should_quit = should_quit or first_outcome.quit;
-
-        while (!should_quit) {
-            const queued = terminal.tryNextBufferedEvent() orelse break;
-            const next_outcome = try handleEvent(io, queued, &app, &session, &worker, &screen, &window, provider, &last_spinner_ms);
-            dirty = dirty or next_outcome.dirty;
-            should_quit = should_quit or next_outcome.quit;
-        }
-
-        if (should_quit) break;
-        if (dirty) {
-            try screen.render(io, &app, window);
-        }
+    while (try terminal.nextEvent(worker.wakeFd(), runtime.nextPollTimeoutMs())) |first_event| {
+        const outcome = try runtime.processBatch(&terminal, first_event);
+        if (outcome.quit) break;
+        if (outcome.dirty) try runtime.render();
     }
+}
+
+test "escape clears selection first, then pending annotations, then quits" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    try app.appendEntry(.assistant_prose, "Verify fsync before logging.");
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var concrete = OpenAiCompatProvider.init(.{
+        .base_url = default_base_url,
+        .model = default_model,
+    });
+    const window = app_mod.Window{ .rows = 10, .cols = 60 };
+
+    var runtime = Runtime{
+        .io = std.testing.io,
+        .provider = concrete.chatProvider(),
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = window,
+        .last_spinner_ms = 0,
+    };
+
+    _ = app.handleMouse(window, .press, 7, 0);
+    _ = app.handleMouse(window, .drag, 7, 11);
+    _ = app.handleMouse(window, .release, 7, 11);
+    for ("note") |b| app.addPendingByte(b);
+    try std.testing.expect(try app.pinSelectionNote());
+    try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
+
+    _ = app.handleMouse(window, .press, 7, 0);
+    _ = app.handleMouse(window, .drag, 7, 5);
+    _ = app.handleMouse(window, .release, 7, 5);
+    try std.testing.expect(app.hasSelection());
+
+    const first_esc = try runtime.handleEvent(.escape);
+    try std.testing.expect(first_esc.dirty and !first_esc.quit);
+    try std.testing.expect(!app.hasSelection());
+    try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
+
+    const second_esc = try runtime.handleEvent(.escape);
+    try std.testing.expect(second_esc.dirty and !second_esc.quit);
+    try std.testing.expectEqual(@as(usize, 0), app.pendingAnnotationCount());
+
+    const third_esc = try runtime.handleEvent(.escape);
+    try std.testing.expect(third_esc.quit);
 }
 
 test {
