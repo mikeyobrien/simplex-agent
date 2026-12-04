@@ -123,6 +123,8 @@ pub const App = struct {
     rendered_width: usize = 0,
     rendered_version: u64 = 0,
     version: u64 = 0,
+    scroll_top: usize = 0,
+    auto_scroll: bool = true,
     color: bool = true,
     layout_mode: LayoutMode = .codeshape,
     pending: [max_pending]u8 = undefined,
@@ -480,6 +482,70 @@ pub const App = struct {
         return styled_rows;
     }
 
+    pub fn scrollBy(self: *App, window: Window, delta: isize) bool {
+        self.prepareLayout(window.cols) catch {};
+        const layout = self.layoutFor(window);
+        const max_scroll = self.rendered_rows.items.len -| layout.history_rows;
+        const current = self.firstVisibleRow(layout.history_rows);
+
+        const next: usize = if (delta < 0)
+            current -| @as(usize, @intCast(-delta))
+        else
+            @min(current + @as(usize, @intCast(delta)), max_scroll);
+
+        self.auto_scroll = false;
+        if (next == current) return false;
+        self.scroll_top = next;
+        return true;
+    }
+
+    pub fn scrollPage(self: *App, window: Window, down: bool) bool {
+        self.prepareLayout(window.cols) catch {};
+        const layout = self.layoutFor(window);
+        const step: isize = @intCast(@max(layout.history_rows / 2, 1));
+        return self.scrollBy(window, if (down) step else -step);
+    }
+
+    fn lastUserRenderedStart(self: *const App) ?usize {
+        var entry_index = self.entries.items.len;
+        while (entry_index > 0) {
+            entry_index -= 1;
+            if (self.entries.items[entry_index].kind == .user_prose) {
+                for (self.rendered_rows.items, 0..) |row, row_index| {
+                    if (row.entry_index == entry_index) return row_index;
+                }
+                return null;
+            }
+        }
+        return null;
+    }
+
+    fn firstVisibleRow(self: *const App, history_rows: usize) usize {
+        const total = self.rendered_rows.items.len;
+        const max_scroll = total -| history_rows;
+        if (max_scroll == 0) return 0;
+
+        if (self.auto_scroll) {
+            if (self.lastUserRenderedStart()) |user_start| {
+                return @min(user_start, max_scroll);
+            }
+            return max_scroll;
+        }
+        return @min(self.scroll_top, max_scroll);
+    }
+
+    pub fn rowsBelowViewport(self: *const App, window: Window) usize {
+        const layout = self.layoutFor(window);
+        const total = self.rendered_rows.items.len;
+        const first = self.firstVisibleRow(layout.history_rows);
+        return total -| (first + layout.history_rows);
+    }
+
+    pub fn rowsAboveViewport(self: *const App, window: Window) usize {
+        const layout = self.layoutFor(window);
+        return self.firstVisibleRow(layout.history_rows);
+    }
+
     pub fn rowText(self: *App, window: Window, row: usize) []const u8 {
         if (window.rows == 0 or row >= window.rows) return "";
         self.prepareLayout(window.cols) catch {};
@@ -487,7 +553,7 @@ pub const App = struct {
         const layout = self.layoutFor(window);
         if (row == layout.prompt_row) return self.pendingLine(window.cols);
         if (layout.separator_row) |separator_row| {
-            if (row == separator_row) return self.separatorLine(window.cols);
+            if (row == separator_row) return self.separatorLineFor(window);
         }
         if (row < layout.header_rows) return clipToWidth(header[row], window.cols);
         if (row < layout.first_message_row) return "";
@@ -497,6 +563,18 @@ pub const App = struct {
     }
 
     pub fn separatorLine(self: *App, width: usize) []const u8 {
+        return self.separatorLineWithScroll(width, 0, 0);
+    }
+
+    fn separatorLineFor(self: *App, window: Window) []const u8 {
+        return self.separatorLineWithScroll(
+            window.cols,
+            self.rowsAboveViewport(window),
+            self.rowsBelowViewport(window),
+        );
+    }
+
+    fn separatorLineWithScroll(self: *App, width: usize, above: usize, below: usize) []const u8 {
         const cols = @min(width, max_line);
         return switch (self.activity) {
             .idle => blk: {
@@ -504,16 +582,25 @@ pub const App = struct {
                 if (pending_notes > 0) {
                     break :blk self.notesSeparatorLine(cols, pending_notes);
                 }
+                if (below > 0) {
+                    break :blk self.scrollSeparatorLine(cols, above, below);
+                }
                 break :blk self.plainSeparatorLine(cols);
             },
             .working => |frame| self.workingSeparatorLine(cols, spinner_frames[frame]),
         };
     }
 
-    fn notesSeparatorLine(self: *App, cols: usize, note_count: usize) []const u8 {
-        var label_buf: [40]u8 = undefined;
-        const suffix = if (note_count == 1) "note" else "notes";
-        const label = std.fmt.bufPrint(&label_buf, "{d} {s} · Enter sends", .{ note_count, suffix }) catch "notes";
+    fn scrollSeparatorLine(self: *App, cols: usize, above: usize, below: usize) []const u8 {
+        var label_buf: [48]u8 = undefined;
+        const label = if (above > 0)
+            std.fmt.bufPrint(&label_buf, "↑ {d} · ↓ {d} more", .{ above, below }) catch "↓ more"
+        else
+            std.fmt.bufPrint(&label_buf, "↓ {d} more", .{below}) catch "↓ more";
+        return self.labeledSeparatorLine(cols, label);
+    }
+
+    fn labeledSeparatorLine(self: *App, cols: usize, label: []const u8) []const u8 {
         const label_cols = displayWidth(label);
         const min_full_cols = 1 + 1 + label_cols + 1;
         if (cols < min_full_cols) {
@@ -531,6 +618,13 @@ pub const App = struct {
         line.appendRepeat(separator_char, cols - min_full_cols);
         if (self.color) line.append(ansi_reset);
         return line.written();
+    }
+
+    fn notesSeparatorLine(self: *App, cols: usize, note_count: usize) []const u8 {
+        var label_buf: [40]u8 = undefined;
+        const suffix = if (note_count == 1) "note" else "notes";
+        const label = std.fmt.bufPrint(&label_buf, "{d} {s} · Enter sends", .{ note_count, suffix }) catch "notes";
+        return self.labeledSeparatorLine(cols, label);
     }
 
     fn plainSeparatorLine(self: *App, cols: usize) []const u8 {
@@ -660,6 +754,7 @@ pub const App = struct {
             .kind = kind,
             .text = owned,
         });
+        self.auto_scroll = true;
         self.version += 1;
     }
 
@@ -677,10 +772,9 @@ pub const App = struct {
         if (viewport_row < layout.first_message_row) return null;
         if (viewport_row >= layout.header_rows + layout.history_rows) return null;
 
-        const total = self.rendered_rows.items.len;
-        const first_visible = if (total <= layout.history_rows) 0 else total - layout.history_rows;
+        const first_visible = self.firstVisibleRow(layout.history_rows);
         const index = first_visible + (viewport_row - layout.first_message_row);
-        if (index >= total) return null;
+        if (index >= self.rendered_rows.items.len) return null;
         return index;
     }
 
@@ -715,7 +809,7 @@ pub const App = struct {
 
     fn visibleRenderedRow(self: *App, history_rows: usize, offset: usize) []const u8 {
         const total = self.rendered_rows.items.len;
-        const first_visible = if (total <= history_rows) 0 else total - history_rows;
+        const first_visible = self.firstVisibleRow(history_rows);
         const index = first_visible + offset;
         if (index >= total) return "";
 
@@ -1015,4 +1109,35 @@ test "mouse drag highlights text, pins Tufte margin notes, and batches them into
     try std.testing.expect(std.mem.indexOf(u8, review, "what if fsync fails?") != null);
     try std.testing.expectEqual(@as(usize, 0), app.pendingAnnotationCount());
     try std.testing.expectEqualStrings(reply, app.copyEntry(0).?);
+}
+
+test "pins long assistant response to the user's last message at row 0 and scrolls down" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+
+    try sendText(&app, "earlier prompt");
+    try app.appendEntry(.assistant_prose, "earlier reply");
+    try sendText(&app, "give me 10 lines");
+    try app.appendEntry(.assistant_prose, "```text\nline 01\nline 02\nline 03\nline 04\nline 05\nline 06\nline 07\nline 08\nline 09\nline 10\n```");
+
+    const window = Window{ .rows = 8, .cols = 60 };
+    try app.prepareLayout(window.cols);
+
+    const top_row = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 0));
+    defer std.testing.allocator.free(top_row);
+    try std.testing.expect(std.mem.indexOf(u8, top_row, "give me 10 lines") != null);
+    try std.testing.expectEqualStrings("line 01", app.rowText(window, 3));
+    try std.testing.expect(app.rowsBelowViewport(window) > 0);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "more") != null);
+
+    try std.testing.expect(app.scrollBy(window, 4));
+    try std.testing.expectEqualStrings("line 05", app.rowText(window, 3));
+
+    try std.testing.expect(app.scrollBy(window, 100));
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
+    try std.testing.expectEqualStrings("line 10", app.rowText(window, 4));
+    const last_row = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, 5));
+    defer std.testing.allocator.free(last_row);
+    try std.testing.expectEqualStrings("```", last_row);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "more") == null);
 }

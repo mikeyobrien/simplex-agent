@@ -20,6 +20,7 @@ const TurnWorker = chat_mod.TurnWorker;
 pub const default_base_url = "http://localhost:8000/v1";
 pub const default_model = "inkling-2-mini";
 const spinner_tick_ms: i32 = 80;
+const wheel_scroll_lines: isize = 3;
 
 fn loadProviderConfig(environ_map: *const std.process.Environ.Map) openai_compat_mod.Config {
     return .{
@@ -96,6 +97,19 @@ pub fn main(init: std.process.Init) !void {
                     if (app.handleMouse(window, toMouseAction(mouse.kind), mouse.row, mouse.col)) {
                         try screen.render(io, &app, window);
                     }
+                }
+            },
+            .scroll => |direction| {
+                const moved = switch (direction) {
+                    .up_line => app.scrollBy(window, -1),
+                    .down_line => app.scrollBy(window, 1),
+                    .up_wheel => app.scrollBy(window, -wheel_scroll_lines),
+                    .down_wheel => app.scrollBy(window, wheel_scroll_lines),
+                    .up_page => app.scrollPage(window, false),
+                    .down_page => app.scrollPage(window, true),
+                };
+                if (moved) {
+                    try screen.render(io, &app, window);
                 }
             },
             .wake => {

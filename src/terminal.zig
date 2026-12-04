@@ -32,11 +32,21 @@ pub const MouseEvent = struct {
     col: usize,
 };
 
+pub const ScrollDirection = enum {
+    up_line,
+    down_line,
+    up_wheel,
+    down_wheel,
+    up_page,
+    down_page,
+};
+
 pub const Event = union(enum) {
     resized: Window,
     wake,
     tick,
     mouse: MouseEvent,
+    scroll: ScrollDirection,
     char: u8,
     backspace,
     submit,
@@ -206,14 +216,65 @@ fn decodeEscapeEvent(stdin_fd: std.posix.fd_t) Event {
             }
         }
 
-        if (parseSgrMouse(params[0..param_len], final_byte)) |mouse| {
-            return .{ .mouse = mouse };
+        if (parseCsiEvent(params[0..param_len], final_byte)) |event| {
+            return event;
         }
     } else if (lead == 'O') {
-        _ = readByteWithTimeout(stdin_fd, csi_byte_timeout_ms);
+        const byte = readByteWithTimeout(stdin_fd, csi_byte_timeout_ms) orelse return .ignored;
+        return switch (byte) {
+            'A' => .{ .scroll = .up_line },
+            'B' => .{ .scroll = .down_line },
+            else => .ignored,
+        };
     }
 
     return .ignored;
+}
+
+pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
+    if (params.len == 0) {
+        return switch (final_byte) {
+            'A' => .{ .scroll = .up_line },
+            'B' => .{ .scroll = .down_line },
+            else => null,
+        };
+    }
+
+    if (final_byte == '~') {
+        if (std.mem.eql(u8, params, "5")) return .{ .scroll = .up_page };
+        if (std.mem.eql(u8, params, "6")) return .{ .scroll = .down_page };
+        return null;
+    }
+
+    if (parseSgrWheel(params, final_byte)) |direction| {
+        return .{ .scroll = direction };
+    }
+
+    if (parseSgrMouse(params, final_byte)) |mouse| {
+        return .{ .mouse = mouse };
+    }
+
+    return null;
+}
+
+pub fn parseSgrWheel(params: []const u8, final_byte: u8) ?ScrollDirection {
+    if (final_byte != 'M') return null;
+    if (params.len < 6 or params[0] != '<') return null;
+
+    var parts = std.mem.splitScalar(u8, params[1..], ';');
+    const cb_text = parts.next() orelse return null;
+    _ = parts.next() orelse return null;
+    _ = parts.next() orelse return null;
+    if (parts.next() != null) return null;
+
+    const cb = std.fmt.parseInt(u16, cb_text, 10) catch return null;
+    if ((cb & 64) == 0) return null;
+
+    return switch (cb & 0x03) {
+        0 => .up_wheel,
+        1 => .down_wheel,
+        else => null,
+    };
 }
 
 pub fn parseSgrMouse(params: []const u8, final_byte: u8) ?MouseEvent {
@@ -335,4 +396,13 @@ test "parses SGR mouse press, drag, and release coordinates and ignores wheel or
     try std.testing.expect(parseSgrMouse("<2;10;5", 'M') == null);
     try std.testing.expect(parseSgrMouse("<0;10", 'M') == null);
     try std.testing.expect(parseSgrMouse("0;10;5", 'M') == null);
+}
+
+test "parses SGR mouse wheel and keyboard navigation into scroll events" {
+    try std.testing.expectEqual(Event{ .scroll = .up_wheel }, parseCsiEvent("<64;10;5", 'M').?);
+    try std.testing.expectEqual(Event{ .scroll = .down_wheel }, parseCsiEvent("<65;10;5", 'M').?);
+    try std.testing.expectEqual(Event{ .scroll = .up_line }, parseCsiEvent("", 'A').?);
+    try std.testing.expectEqual(Event{ .scroll = .down_line }, parseCsiEvent("", 'B').?);
+    try std.testing.expectEqual(Event{ .scroll = .up_page }, parseCsiEvent("5", '~').?);
+    try std.testing.expectEqual(Event{ .scroll = .down_page }, parseCsiEvent("6", '~').?);
 }
