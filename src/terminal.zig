@@ -7,6 +7,7 @@ const Window = app_mod.Window;
 
 const key = struct {
     const ctrl_c: u8 = 3;
+    const ctrl_o: u8 = 15;
     const backspace_bs: u8 = 8;
     const escape: u8 = 27;
     const first_printable: u8 = 32;
@@ -53,6 +54,7 @@ pub const Event = union(enum) {
     char: u8,
     backspace,
     submit,
+    toggle_tools,
     escape,
     quit,
     ignored,
@@ -215,6 +217,7 @@ pub const Terminal = struct {
         const byte = self.input.popByte() orelse return .ignored;
         return switch (byte) {
             key.ctrl_c => .quit,
+            key.ctrl_o => .toggle_tools,
             key.escape => decodeEscapeEvent(&self.input, self.stdin_fd),
             '\r', '\n' => .submit,
             key.backspace_del, key.backspace_bs => .backspace,
@@ -316,6 +319,7 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         if (std.mem.eql(u8, params, "5")) return .{ .scroll = .up_page };
         if (std.mem.eql(u8, params, "6")) return .{ .scroll = .down_page };
         if (std.mem.eql(u8, params, "27;5;99") or std.mem.eql(u8, params, "27;5;67")) return .quit;
+        if (std.mem.eql(u8, params, "27;5;111") or std.mem.eql(u8, params, "27;5;79")) return .toggle_tools;
         return null;
     }
 
@@ -348,6 +352,7 @@ fn parseCsiUEvent(params: []const u8) ?Event {
     const has_ctrl = (mods & 4) != 0;
 
     if (has_ctrl and (codepoint == 'c' or codepoint == 'C')) return .quit;
+    if (has_ctrl and (codepoint == 'o' or codepoint == 'O')) return .toggle_tools;
     if (mods == 0) {
         return switch (codepoint) {
             27 => .escape,
@@ -521,6 +526,8 @@ test "parses SGR mouse wheel and keyboard navigation into scroll events" {
     try std.testing.expectEqual(Event.quit, parseCsiEvent("99;5", 'u').?);
     try std.testing.expectEqual(Event.quit, parseCsiEvent("67;5:1", 'u').?);
     try std.testing.expectEqual(Event.quit, parseCsiEvent("27;5;99", '~').?);
+    try std.testing.expectEqual(Event.toggle_tools, parseCsiEvent("111;5", 'u').?);
+    try std.testing.expectEqual(Event.toggle_tools, parseCsiEvent("27;5;111", '~').?);
     try std.testing.expectEqual(Event.escape, parseCsiEvent("27", 'u').?);
     try std.testing.expectEqual(Event.submit, parseCsiEvent("13", 'u').?);
     try std.testing.expectEqual(Event.backspace, parseCsiEvent("127", 'u').?);

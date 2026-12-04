@@ -13,6 +13,7 @@ const provider_mod = @import("provider.zig");
 const screen_mod = @import("screen.zig");
 const scroll_mod = @import("scroll.zig");
 const terminal_mod = @import("terminal.zig");
+const tool_card_mod = @import("tool_card.zig");
 const tools_mod = @import("tools.zig");
 const wake_pipe_mod = @import("wake_pipe.zig");
 
@@ -383,11 +384,19 @@ const Runtime = struct {
                 }
                 if (self.worker.isBusy()) {
                     const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+                    if (self.app.tickToolCards(now_ms)) {
+                        outcome.dirty = true;
+                    }
                     if (now_ms - self.last_spinner_ms >= spinner_tick_ms) {
                         self.app.advanceSpinner();
                         self.last_spinner_ms = now_ms;
                         outcome.dirty = true;
                     }
+                }
+            },
+            .toggle_tools => {
+                if (self.app.toggleToolsExpanded()) {
+                    outcome.dirty = true;
                 }
             },
             .resized => |new_window| {
@@ -606,6 +615,7 @@ test {
     std.testing.refAllDecls(screen_mod);
     std.testing.refAllDecls(scroll_mod);
     std.testing.refAllDecls(terminal_mod);
+    std.testing.refAllDecls(tool_card_mod);
     std.testing.refAllDecls(tools_mod);
     std.testing.refAllDecls(wake_pipe_mod);
 }

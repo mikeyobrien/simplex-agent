@@ -87,12 +87,13 @@ fn toWireMessages(
 const UiUpdate = union(enum) {
     stream_prefix: []u8,
     finish_stream: []u8,
-    tool_started: []u8,
-    tool_finished: []u8,
+    tool_started: tools_mod.ToolCard,
+    tool_finished: tools_mod.ToolCard,
 
     fn deinit(self: UiUpdate, allocator: std.mem.Allocator) void {
         switch (self) {
-            .stream_prefix, .finish_stream, .tool_started, .tool_finished => |text| allocator.free(text),
+            .stream_prefix, .finish_stream => |text| allocator.free(text),
+            .tool_started, .tool_finished => |card| card.deinit(allocator),
         }
     }
 };
@@ -186,9 +187,8 @@ pub const Session = struct {
             try self.appendAssistantToolCalls(response.text, response.tool_calls);
 
             for (response.tool_calls) |call| {
-                const start_label = try tools_mod.formatToolStatusLine(self.allocator, call, null);
-                defer self.allocator.free(start_label);
-                const tool_idx = try app.upsertStreamingEntry(null, .literal, start_label);
+                const start_card = try tools_mod.makeRunningCard(self.allocator, io, call);
+                const tool_idx = try app.upsertToolCard(null, start_card);
 
                 const exec = tools_mod.executeToolCall(self.allocator, io, call, &never_cancelled) catch |err| {
                     try self.applyResult(app, err);
@@ -196,9 +196,8 @@ pub const Session = struct {
                 };
                 defer exec.deinit(self.allocator);
 
-                const done_label = try tools_mod.formatToolStatusLine(self.allocator, call, exec);
-                defer self.allocator.free(done_label);
-                _ = try app.upsertStreamingEntry(tool_idx, .literal, done_label);
+                const done_card = try tools_mod.makeFinishedCard(self.allocator, call, exec);
+                _ = try app.upsertToolCard(tool_idx, done_card);
 
                 try self.appendToolResult(call.id, call.name, exec.output_json);
             }
@@ -225,12 +224,12 @@ pub const Session = struct {
                 }
                 self.streaming_entry_index = null;
             },
-            .tool_started => |text| {
+            .tool_started => |card| {
                 self.streaming_entry_index = null;
-                self.active_tool_entry_index = try app.upsertStreamingEntry(null, .literal, text);
+                self.active_tool_entry_index = try app.upsertToolCard(null, try card.clone(app.allocator));
             },
-            .tool_finished => |text| {
-                self.active_tool_entry_index = try app.upsertStreamingEntry(self.active_tool_entry_index, .literal, text);
+            .tool_finished => |card| {
+                self.active_tool_entry_index = try app.upsertToolCard(self.active_tool_entry_index, try card.clone(app.allocator));
                 self.active_tool_entry_index = null;
             },
         }
@@ -514,11 +513,11 @@ const ActiveTurn = struct {
                     return;
                 }
 
-                const start_label = tools_mod.formatToolStatusLine(self.allocator, call, null) catch {
+                const start_card = tools_mod.makeRunningCard(self.allocator, self.io, call) catch {
                     self.result = error.OutOfMemory;
                     return;
                 };
-                if (!self.pushUiUpdate(.{ .tool_started = start_label })) {
+                if (!self.pushUiUpdate(.{ .tool_started = start_card })) {
                     self.result = error.OutOfMemory;
                     return;
                 }
@@ -529,11 +528,11 @@ const ActiveTurn = struct {
                 };
                 defer exec.deinit(self.allocator);
 
-                const done_label = tools_mod.formatToolStatusLine(self.allocator, call, exec) catch {
+                const done_card = tools_mod.makeFinishedCard(self.allocator, call, exec) catch {
                     self.result = error.OutOfMemory;
                     return;
                 };
-                if (!self.pushUiUpdate(.{ .tool_finished = done_label })) {
+                if (!self.pushUiUpdate(.{ .tool_finished = done_card })) {
                     self.result = error.OutOfMemory;
                     return;
                 }
@@ -1072,7 +1071,7 @@ test "executes scripted multi-step bash tool call, feeds output back to model, a
         .{
             .id = "call_echo",
             .name = "bash",
-            .arguments = "{\"command\":\"printf simplex_tool_ok\"}",
+            .arguments = "{\"reasoning\":\"verify printf output\",\"command\":\"printf simplex_tool_ok\"}",
         },
     };
     const steps = [_]provider_mod.ScriptedChatProvider.Step{
@@ -1113,12 +1112,14 @@ test "executes scripted multi-step bash tool call, feeds output back to model, a
     try std.testing.expect(std.mem.indexOf(u8, second_call[2].content, "simplex_tool_ok") != null);
 
     try std.testing.expectEqualStrings("Observed simplex_tool_ok from bash.", app.copyLatest().?);
-    var saw_tool_badge = false;
+    var saw_tool_card = false;
     for (0..app.entryCount()) |idx| {
-        if (std.mem.indexOf(u8, app.entryText(idx), "$ printf simplex_tool_ok  ✓") != null) {
-            saw_tool_badge = true;
+        if (std.mem.indexOf(u8, app.entryText(idx), "bash verify printf output") != null and
+            std.mem.indexOf(u8, app.entryText(idx), "printf simplex_tool_ok → done in ") != null)
+        {
+            saw_tool_card = true;
         }
     }
-    try std.testing.expect(saw_tool_badge);
+    try std.testing.expect(saw_tool_card);
     try std.testing.expectEqual(@as(usize, 4), session.history.items.len);
 }

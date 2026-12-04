@@ -2,8 +2,10 @@ const std = @import("std");
 const annotations_mod = @import("annotations.zig");
 const codeshape = @import("codeshape.zig");
 const scroll_mod = @import("scroll.zig");
+const tool_card_mod = @import("tool_card.zig");
 
 const ScrollState = scroll_mod.ScrollState;
+pub const ToolCard = tool_card_mod.ToolCard;
 
 pub const max_line = 512;
 pub const max_pending = 4096;
@@ -60,11 +62,13 @@ pub const EntryKind = enum {
     user_prose,
     assistant_prose,
     literal,
+    tool_card,
 };
 
 pub const Entry = struct {
     kind: EntryKind,
     text: []u8,
+    tool_card: ?ToolCard = null,
 };
 
 const Activity = union(enum) {
@@ -132,6 +136,9 @@ pub const App = struct {
     scroll: ScrollState = .auto,
     color: bool = true,
     layout_mode: LayoutMode = .codeshape,
+    tools_expanded: bool = false,
+    tool_clock_ms: i64 = 0,
+    last_tool_tick_sec: ?u64 = null,
     pending: [max_pending]u8 = undefined,
     pending_len: usize = 0,
     activity: Activity = .idle,
@@ -146,6 +153,7 @@ pub const App = struct {
     pub fn deinit(self: *App) void {
         for (self.entries.items) |entry| {
             self.allocator.free(entry.text);
+            if (entry.tool_card) |card| card.deinit(self.allocator);
         }
         self.entries.deinit(self.allocator);
         for (self.annotations.items) |annotation| {
@@ -493,6 +501,14 @@ pub const App = struct {
                 .layout = self.layout_mode,
             }),
             .literal => codeshape.formatLiteral(self.allocator, entry.text, width),
+            .tool_card => tool_card_mod.renderCard(
+                self.allocator,
+                entry.tool_card.?,
+                width,
+                self.color,
+                self.tools_expanded,
+                self.tool_clock_ms,
+            ),
         };
     }
 
@@ -806,6 +822,7 @@ pub const App = struct {
     pub fn clearTranscript(self: *App) void {
         for (self.entries.items) |entry| {
             self.allocator.free(entry.text);
+            if (entry.tool_card) |card| card.deinit(self.allocator);
         }
         self.entries.clearRetainingCapacity();
         for (self.annotations.items) |annotation| {
@@ -814,12 +831,107 @@ pub const App = struct {
         self.annotations.clearRetainingCapacity();
         self.next_annotation_id = 1;
         self.selection = null;
+        self.last_tool_tick_sec = null;
         self.clearRenderedRows();
         self.rendered_entry_count = 0;
         self.last_user_start = null;
         self.scroll.pinAuto();
         self.needs_full_layout = true;
         self.version += 1;
+    }
+
+    pub fn toggleToolsExpanded(self: *App) bool {
+        self.tools_expanded = !self.tools_expanded;
+        var has_tool_card = false;
+        for (self.entries.items) |entry| {
+            if (entry.kind == .tool_card) {
+                has_tool_card = true;
+                break;
+            }
+        }
+        if (!has_tool_card) return false;
+        self.needs_full_layout = true;
+        self.version += 1;
+        return true;
+    }
+
+    pub fn upsertToolCard(self: *App, existing_index: ?usize, card: ToolCard) error{OutOfMemory}!usize {
+        var owned_card = card;
+        errdefer owned_card.deinit(self.allocator);
+
+        const summary = try owned_card.plainSummary(self.allocator);
+        errdefer self.allocator.free(summary);
+
+        if (owned_card.state == .running) {
+            self.tool_clock_ms = owned_card.started_at_ms;
+            self.last_tool_tick_sec = 0;
+        } else {
+            self.last_tool_tick_sec = null;
+        }
+
+        if (existing_index) |index| {
+            if (index < self.entries.items.len) {
+                self.allocator.free(self.entries.items[index].text);
+                if (self.entries.items[index].tool_card) |old_card| old_card.deinit(self.allocator);
+                self.entries.items[index] = .{
+                    .kind = .tool_card,
+                    .text = summary,
+                    .tool_card = owned_card,
+                };
+                self.version += 1;
+                if (index + 1 == self.entries.items.len and
+                    self.rendered_entry_count == self.entries.items.len and
+                    !self.needs_full_layout)
+                {
+                    self.truncateRenderedFromEntry(index);
+                } else {
+                    self.needs_full_layout = true;
+                }
+                return index;
+            }
+        }
+
+        try self.entries.append(self.allocator, .{
+            .kind = .tool_card,
+            .text = summary,
+            .tool_card = owned_card,
+        });
+        self.version += 1;
+        return self.entries.items.len - 1;
+    }
+
+    pub fn tickToolCards(self: *App, now_ms: i64) bool {
+        var running_index: ?usize = null;
+        var idx = self.entries.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const entry = self.entries.items[idx];
+            if (entry.kind == .tool_card) {
+                if (entry.tool_card) |card| {
+                    if (card.state == .running) {
+                        running_index = idx;
+                        break;
+                    }
+                }
+            }
+        }
+        const active_idx = running_index orelse return false;
+        const card = self.entries.items[active_idx].tool_card.?;
+        const elapsed_sec = card.effectiveElapsedMs(now_ms) / 1000;
+        if (self.last_tool_tick_sec == elapsed_sec) return false;
+
+        self.tool_clock_ms = now_ms;
+        self.last_tool_tick_sec = elapsed_sec;
+        self.version += 1;
+        if (active_idx + 1 == self.entries.items.len and
+            self.rendered_entry_count == self.entries.items.len and
+            !self.needs_full_layout)
+        {
+            self.truncateRenderedFromEntry(active_idx);
+        } else {
+            self.needs_full_layout = true;
+        }
+        return true;
     }
 
     pub fn send(self: *App) error{OutOfMemory}!void {

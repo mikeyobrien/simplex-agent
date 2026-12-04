@@ -1,11 +1,13 @@
 const std = @import("std");
 const provider_mod = @import("provider.zig");
+const tool_card_mod = @import("tool_card.zig");
 
+pub const ToolCard = tool_card_mod.ToolCard;
 pub const max_stream_bytes: usize = 32 * 1024;
 pub const max_command_display_cols: usize = 72;
 
 pub const bash_parameters_json =
-    \\{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute with bash -c"}},"required":["command"],"additionalProperties":false}
+    \\{"type":"object","properties":{"reasoning":{"type":"string","description":"Short phrase (<=12 words) stating the GOAL behind this call — the why-in-context, not the what. Do not restate the command; give the intent or what you expect to find or confirm. Present-tense, no period."},"command":{"type":"string","description":"Shell command to execute with bash -c"}},"required":["reasoning","command"],"additionalProperties":false}
 ;
 
 pub const default_tools = [_]provider_mod.ToolDefinition{
@@ -37,19 +39,33 @@ pub const BashResult = struct {
 
 pub const ToolExecution = struct {
     output_json: []u8,
+    output_preview: []u8,
     ok: bool,
     exit_code: ?i32 = null,
+    elapsed_ms: u64 = 0,
 
     pub fn deinit(self: ToolExecution, allocator: std.mem.Allocator) void {
         allocator.free(self.output_json);
+        allocator.free(self.output_preview);
     }
 };
 
 const BashArgs = struct {
+    reasoning: ?[]const u8 = null,
     command: ?[]const u8 = null,
 };
 
-pub fn extractBashCommand(allocator: std.mem.Allocator, arguments_json: []const u8) error{OutOfMemory}!?[]u8 {
+pub const ParsedBashArgs = struct {
+    reasoning: []u8,
+    command: []u8,
+
+    pub fn deinit(self: ParsedBashArgs, allocator: std.mem.Allocator) void {
+        allocator.free(self.reasoning);
+        allocator.free(self.command);
+    }
+};
+
+pub fn extractBashArgs(allocator: std.mem.Allocator, arguments_json: []const u8) error{OutOfMemory}!?ParsedBashArgs {
     const parsed = std.json.parseFromSlice(BashArgs, allocator, arguments_json, .{
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
@@ -60,7 +76,98 @@ pub fn extractBashCommand(allocator: std.mem.Allocator, arguments_json: []const 
 
     const cmd = parsed.value.command orelse return null;
     if (cmd.len == 0) return null;
-    return try allocator.dupe(u8, cmd);
+
+    const reasoning_raw = std.mem.trim(u8, parsed.value.reasoning orelse "", " \t\r\n");
+    const reasoning = try allocator.dupe(u8, reasoning_raw);
+    errdefer allocator.free(reasoning);
+    const command = try allocator.dupe(u8, cmd);
+    return .{
+        .reasoning = reasoning,
+        .command = command,
+    };
+}
+
+pub fn makeRunningCard(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    call: provider_mod.ToolCall,
+) error{OutOfMemory}!ToolCard {
+    const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+    const tool_name = try allocator.dupe(u8, call.name);
+    errdefer allocator.free(tool_name);
+
+    if (std.mem.eql(u8, call.name, "bash")) {
+        if (try extractBashArgs(allocator, call.arguments)) |parsed| {
+            return .{
+                .tool_name = tool_name,
+                .reasoning = parsed.reasoning,
+                .command = parsed.command,
+                .output = try allocator.dupe(u8, ""),
+                .state = .running,
+                .started_at_ms = now_ms,
+            };
+        }
+    }
+
+    const reasoning = try allocator.dupe(u8, "");
+    errdefer allocator.free(reasoning);
+    const command = try allocator.dupe(u8, call.arguments);
+    errdefer allocator.free(command);
+    const output = try allocator.dupe(u8, "");
+    return .{
+        .tool_name = tool_name,
+        .reasoning = reasoning,
+        .command = command,
+        .output = output,
+        .state = .running,
+        .started_at_ms = now_ms,
+    };
+}
+
+pub fn makeFinishedCard(
+    allocator: std.mem.Allocator,
+    call: provider_mod.ToolCall,
+    exec: ToolExecution,
+) error{OutOfMemory}!ToolCard {
+    const tool_name = try allocator.dupe(u8, call.name);
+    errdefer allocator.free(tool_name);
+
+    var reasoning: []u8 = undefined;
+    var command: []u8 = undefined;
+
+    if (std.mem.eql(u8, call.name, "bash")) {
+        if (try extractBashArgs(allocator, call.arguments)) |parsed| {
+            reasoning = parsed.reasoning;
+            command = parsed.command;
+        } else {
+            reasoning = try allocator.dupe(u8, "");
+            errdefer allocator.free(reasoning);
+            command = try allocator.dupe(u8, call.arguments);
+        }
+    } else {
+        reasoning = try allocator.dupe(u8, "");
+        errdefer allocator.free(reasoning);
+        command = try allocator.dupe(u8, call.arguments);
+    }
+    errdefer allocator.free(reasoning);
+    errdefer allocator.free(command);
+
+    const output = try allocator.dupe(u8, exec.output_preview);
+    return .{
+        .tool_name = tool_name,
+        .reasoning = reasoning,
+        .command = command,
+        .output = output,
+        .state = if (exec.ok) .success else .failed,
+        .exit_code = exec.exit_code,
+        .elapsed_ms = exec.elapsed_ms,
+    };
+}
+
+pub fn extractBashCommand(allocator: std.mem.Allocator, arguments_json: []const u8) error{OutOfMemory}!?[]u8 {
+    const parsed = (try extractBashArgs(allocator, arguments_json)) orelse return null;
+    allocator.free(parsed.reasoning);
+    return parsed.command;
 }
 
 pub fn formatToolStatusLine(
@@ -131,17 +238,30 @@ pub fn executeToolCall(
     call: provider_mod.ToolCall,
     cancelled: *const std.atomic.Value(bool),
 ) error{ Cancelled, OutOfMemory }!ToolExecution {
+    const started_at = std.Io.Clock.awake.now(io);
     if (!std.mem.eql(u8, call.name, "bash")) {
         const msg = try std.json.Stringify.valueAlloc(allocator, .{
             .@"error" = "unknown tool",
             .tool = call.name,
         }, .{});
-        return .{ .output_json = msg, .ok = false };
+        errdefer allocator.free(msg);
+        return .{
+            .output_json = msg,
+            .output_preview = try allocator.dupe(u8, "unknown tool"),
+            .ok = false,
+            .elapsed_ms = elapsedSince(io, started_at),
+        };
     }
 
     const command = (try extractBashCommand(allocator, call.arguments)) orelse {
         const msg = try allocator.dupe(u8, "{\"error\":\"missing or invalid bash command argument\"}");
-        return .{ .output_json = msg, .ok = false };
+        errdefer allocator.free(msg);
+        return .{
+            .output_json = msg,
+            .output_preview = try allocator.dupe(u8, "missing or invalid bash command argument"),
+            .ok = false,
+            .elapsed_ms = elapsedSince(io, started_at),
+        };
     };
     defer allocator.free(command);
 
@@ -150,11 +270,18 @@ pub fn executeToolCall(
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             const msg = try allocator.dupe(u8, "{\"error\":\"failed to start bash\"}");
-            return .{ .output_json = msg, .ok = false };
+            errdefer allocator.free(msg);
+            return .{
+                .output_json = msg,
+                .output_preview = try allocator.dupe(u8, "failed to start bash"),
+                .ok = false,
+                .elapsed_ms = elapsedSince(io, started_at),
+            };
         },
     };
     defer bash_result.deinit(allocator);
 
+    const elapsed_ms = elapsedSince(io, started_at);
     const payload = try std.json.Stringify.valueAlloc(allocator, .{
         .exit_code = bash_result.exit_code,
         .stdout = bash_result.stdout,
@@ -162,12 +289,32 @@ pub fn executeToolCall(
         .stdout_truncated = bash_result.stdout_truncated,
         .stderr_truncated = bash_result.stderr_truncated,
     }, .{});
+    errdefer allocator.free(payload);
 
+    const preview = try combineOutputPreview(allocator, bash_result.stdout, bash_result.stderr);
     return .{
         .output_json = payload,
+        .output_preview = preview,
         .ok = bash_result.exit_code == 0,
         .exit_code = bash_result.exit_code,
+        .elapsed_ms = elapsed_ms,
     };
+}
+
+fn elapsedSince(io: std.Io, started_at: std.Io.Timestamp) u64 {
+    const signed = started_at.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    return if (signed > 0) @intCast(signed) else 0;
+}
+
+fn combineOutputPreview(
+    allocator: std.mem.Allocator,
+    stdout: []const u8,
+    stderr: []const u8,
+) error{OutOfMemory}![]u8 {
+    if (stdout.len == 0) return allocator.dupe(u8, stderr);
+    if (stderr.len == 0) return allocator.dupe(u8, stdout);
+    const sep = if (std.mem.endsWith(u8, stdout, "\n")) "" else "\n";
+    return std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ stdout, sep, stderr });
 }
 
 pub fn runBash(
@@ -359,6 +506,7 @@ test "formats concise single-line tool status badges for running, succeeded, and
 
     const ok_line = try formatToolStatusLine(allocator, call, .{
         .output_json = @constCast("{}"),
+        .output_preview = @constCast(""),
         .ok = true,
         .exit_code = 0,
     });
@@ -367,6 +515,7 @@ test "formats concise single-line tool status badges for running, succeeded, and
 
     const fail_line = try formatToolStatusLine(allocator, call, .{
         .output_json = @constCast("{}"),
+        .output_preview = @constCast(""),
         .ok = false,
         .exit_code = 2,
     });
