@@ -439,7 +439,9 @@ pub const App = struct {
         var entry_index = self.rendered_entry_count;
         while (entry_index < self.entries.items.len) : (entry_index += 1) {
             const entry = self.entries.items[entry_index];
-            if (entry_index > 0) {
+            const prev_is_tool = entry_index > 0 and self.entries.items[entry_index - 1].kind == .tool_card;
+            const needs_gap = entry_index > 0 and !(prev_is_tool and entry.kind == .tool_card and !self.tools_expanded);
+            if (needs_gap) {
                 try self.rendered_rows.append(self.allocator, .{
                     .text = try self.allocator.dupe(u8, ""),
                     .plain = try self.allocator.dupe(u8, ""),

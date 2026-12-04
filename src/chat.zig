@@ -1114,9 +1114,7 @@ test "executes scripted multi-step bash tool call, feeds output back to model, a
     try std.testing.expectEqualStrings("Observed simplex_tool_ok from bash.", app.copyLatest().?);
     var saw_tool_card = false;
     for (0..app.entryCount()) |idx| {
-        if (std.mem.indexOf(u8, app.entryText(idx), "bash verify printf output") != null and
-            std.mem.indexOf(u8, app.entryText(idx), "printf simplex_tool_ok → done in ") != null)
-        {
+        if (std.mem.indexOf(u8, app.entryText(idx), "$ verify printf output") != null) {
             saw_tool_card = true;
         }
     }

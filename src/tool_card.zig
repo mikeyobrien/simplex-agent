@@ -2,20 +2,11 @@ const std = @import("std");
 const codeshape = @import("codeshape.zig");
 
 const ansi_reset = "\x1b[0m";
-const ansi_bold = "\x1b[1m";
 const ansi_dim = "\x1b[2m";
 const ansi_cyan = "\x1b[36m";
-const ansi_green = "\x1b[32m";
-const ansi_magenta = "\x1b[35m";
-const ansi_red = "\x1b[31m";
-const ansi_yellow = "\x1b[33m";
-
-const bg_running = "\x1b[48;2;28;32;40m";
-const bg_success = "\x1b[48;2;24;38;31m";
-const bg_failed = "\x1b[48;2;46;24;27m";
+const ansi_red = "\x1b[38;2;255;77;141m";
 
 const indent = "  ";
-const arrow = "→";
 const ellipsis = "…";
 const max_expanded_output_lines: usize = 64;
 
@@ -69,49 +60,30 @@ pub const ToolCard = struct {
     }
 
     pub fn plainSummary(self: ToolCard, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
+        const reason = try collapseOneLine(allocator, if (self.reasoning.len > 0) self.reasoning else self.command);
+        defer allocator.free(reason);
 
-        const goal = try collapseOneLine(allocator, if (self.reasoning.len > 0) self.reasoning else self.command);
-        defer allocator.free(goal);
-        const target = try collapseOneLine(allocator, self.command);
-        defer allocator.free(target);
-
-        try out.appendSlice(allocator, self.tool_name);
-        if (goal.len > 0) {
-            try out.append(allocator, ' ');
-            try out.appendSlice(allocator, goal);
-        }
-        try out.append(allocator, '\n');
-        try out.appendSlice(allocator, indent);
-        if (target.len > 0) {
-            try out.appendSlice(allocator, target);
-            try out.append(allocator, ' ');
-        }
-        try out.appendSlice(allocator, arrow);
-        try out.append(allocator, ' ');
         var elapsed_buf: [24]u8 = undefined;
         const elapsed = formatElapsed(&elapsed_buf, self.elapsed_ms);
-        switch (self.state) {
-            .running => try out.appendSlice(allocator, elapsed),
-            .success => {
-                try out.appendSlice(allocator, "done in ");
-                try out.appendSlice(allocator, elapsed);
-            },
-            .failed => {
-                if (self.exit_code) |code| {
-                    var status_buf: [32]u8 = undefined;
-                    const status = std.fmt.bufPrint(&status_buf, "exit {d} in ", .{code}) catch "error in ";
-                    try out.appendSlice(allocator, status);
-                } else {
-                    try out.appendSlice(allocator, "error in ");
-                }
-                try out.appendSlice(allocator, elapsed);
-            },
-        }
-        return out.toOwnedSlice(allocator);
+        const glyph = toolGlyph(self.tool_name);
+
+        return switch (self.state) {
+            .running => std.fmt.allocPrint(allocator, "{s} {s}  · {s}", .{ glyph, reason, elapsed }),
+            .success => std.fmt.allocPrint(allocator, "{s} {s}  {s}", .{ glyph, reason, elapsed }),
+            .failed => if (self.exit_code) |code|
+                std.fmt.allocPrint(allocator, "{s} {s}  ✗ exit {d} · {s}", .{ glyph, reason, code, elapsed })
+            else
+                std.fmt.allocPrint(allocator, "{s} {s}  ✗ error · {s}", .{ glyph, reason, elapsed }),
+        };
     }
 };
+
+pub fn toolGlyph(name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, "bash")) return "$";
+    if (std.mem.eql(u8, name, "recall")) return "?";
+    if (std.mem.eql(u8, name, "codemode")) return "λ";
+    return "·";
+}
 
 pub fn formatElapsed(buf: []u8, milliseconds: u64) []const u8 {
     if (milliseconds < 1000) return "<1s";
@@ -141,176 +113,138 @@ pub fn renderCard(
 
     const target = try collapseOneLine(allocator, card.command);
     defer allocator.free(target);
-    const headline_src = if (card.reasoning.len > 0) card.reasoning else target;
-    const headline = try collapseOneLine(allocator, headline_src);
-    defer allocator.free(headline);
+    const reason = try collapseOneLine(allocator, if (card.reasoning.len > 0) card.reasoning else target);
+    defer allocator.free(reason);
 
     var elapsed_buf: [24]u8 = undefined;
     const elapsed = formatElapsed(&elapsed_buf, card.effectiveElapsedMs(now_ms));
 
-    var raw_lines: std.ArrayList([]u8) = .empty;
-    defer {
-        for (raw_lines.items) |line| allocator.free(line);
-        raw_lines.deinit(allocator);
+    var rows: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (rows.items) |row| allocator.free(row);
+        rows.deinit(allocator);
     }
 
-    try raw_lines.append(allocator, try buildHeadline(allocator, card, headline, color));
-    try raw_lines.append(allocator, try buildDetailLine(allocator, card, target, elapsed, color));
+    try rows.append(allocator, try renderHeaderLine(allocator, card, reason, elapsed, width, color));
 
     if (expanded and card.state != .running) {
-        try appendExpandedLines(allocator, &raw_lines, card, color);
+        try appendExpandedLines(allocator, &rows, card, width, color);
+    } else if (card.state == .failed and target.len > 0) {
+        try rows.append(allocator, try renderFailedCommandLine(allocator, target, width, color));
     }
 
-    const bg = switch (card.state) {
-        .running => bg_running,
-        .success => bg_success,
-        .failed => bg_failed,
-    };
-
-    const rendered = try allocator.alloc([]u8, raw_lines.items.len);
-    var built: usize = 0;
-    errdefer {
-        for (rendered[0..built]) |row| allocator.free(row);
-        allocator.free(rendered);
-    }
-
-    for (raw_lines.items, 0..) |line, idx| {
-        const fitted = try fitToolLine(allocator, line, width, color);
-        defer allocator.free(fitted);
-
-        rendered[idx] = if (color)
-            try applyBackgroundBand(allocator, fitted, width, bg)
-        else
-            try allocator.dupe(u8, fitted);
-        built += 1;
-    }
-
-    return rendered;
+    return rows.toOwnedSlice(allocator);
 }
 
-fn toolColor(name: []const u8) []const u8 {
-    if (std.mem.eql(u8, name, "read") or
-        std.mem.eql(u8, name, "grep") or
-        std.mem.eql(u8, name, "find") or
-        std.mem.eql(u8, name, "ls"))
-    {
-        return ansi_cyan;
-    }
-    if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "edit")) {
-        return ansi_yellow;
-    }
-    return ansi_magenta;
-}
-
-fn buildHeadline(
+fn renderHeaderLine(
     allocator: std.mem.Allocator,
     card: ToolCard,
-    headline: []const u8,
+    reason: []const u8,
+    elapsed: []const u8,
+    width: usize,
     color: bool,
 ) error{OutOfMemory}![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
+    const glyph = toolGlyph(card.tool_name);
+    const tail = try buildTail(allocator, card, elapsed, color);
+    defer allocator.free(tail);
 
-    if (card.state == .running) {
-        if (color) {
-            try out.appendSlice(allocator, ansi_dim ++ "·" ++ ansi_reset ++ " ");
-        } else {
-            try out.appendSlice(allocator, "· ");
-        }
+    const head = try buildHead(allocator, card.state, glyph, reason, color);
+    defer allocator.free(head);
+
+    const tail_width = codeshape.displayWidth(tail);
+    const head_width = codeshape.displayWidth(head);
+
+    if (head_width + 2 + tail_width <= width) {
+        return std.fmt.allocPrint(allocator, "{s}  {s}", .{ head, tail });
+    }
+    if (tail_width + 3 >= width) {
+        return truncateAnsi(allocator, tail, width, color);
     }
 
-    if (color) {
-        try out.appendSlice(allocator, toolColor(card.tool_name));
-        try out.appendSlice(allocator, ansi_bold);
-        try out.appendSlice(allocator, card.tool_name);
-        try out.appendSlice(allocator, ansi_reset);
-    } else {
-        try out.appendSlice(allocator, card.tool_name);
-    }
-
-    if (headline.len > 0) {
-        try out.append(allocator, ' ');
-        try out.appendSlice(allocator, headline);
-    }
-
-    return out.toOwnedSlice(allocator);
+    const head_budget = width - tail_width - 2;
+    const fitted_head = try truncateAnsi(allocator, head, head_budget, color);
+    defer allocator.free(fitted_head);
+    return std.fmt.allocPrint(allocator, "{s}  {s}", .{ fitted_head, tail });
 }
 
-fn buildDetailLine(
+fn buildHead(
+    allocator: std.mem.Allocator,
+    state: ToolState,
+    glyph: []const u8,
+    reason: []const u8,
+    color: bool,
+) error{OutOfMemory}![]u8 {
+    if (!color) {
+        return if (reason.len > 0)
+            std.fmt.allocPrint(allocator, "{s} {s}", .{ glyph, reason })
+        else
+            allocator.dupe(u8, glyph);
+    }
+
+    return switch (state) {
+        .running => if (reason.len > 0)
+            std.fmt.allocPrint(allocator, "{s}{s}{s} {s}{s}{s}", .{ ansi_cyan, glyph, ansi_reset, ansi_dim, reason, ansi_reset })
+        else
+            std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_cyan, glyph, ansi_reset }),
+        .success => if (reason.len > 0)
+            std.fmt.allocPrint(allocator, "{s}{s} {s}{s}", .{ ansi_dim, glyph, reason, ansi_reset })
+        else
+            std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_dim, glyph, ansi_reset }),
+        .failed => if (reason.len > 0)
+            std.fmt.allocPrint(allocator, "{s}{s}{s} {s}", .{ ansi_red, glyph, ansi_reset, reason })
+        else
+            std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_red, glyph, ansi_reset }),
+    };
+}
+
+fn buildTail(
     allocator: std.mem.Allocator,
     card: ToolCard,
-    target: []const u8,
     elapsed: []const u8,
     color: bool,
 ) error{OutOfMemory}![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    try out.appendSlice(allocator, indent);
-    if (target.len > 0) {
-        if (color) {
-            try out.appendSlice(allocator, ansi_dim);
-            try out.appendSlice(allocator, target);
-            try out.appendSlice(allocator, ansi_reset);
-        } else {
-            try out.appendSlice(allocator, target);
-        }
-        try out.append(allocator, ' ');
-    }
-
-    if (color) {
-        try out.appendSlice(allocator, ansi_dim ++ arrow ++ ansi_reset ++ " ");
-    } else {
-        try out.appendSlice(allocator, arrow ++ " ");
-    }
-
     switch (card.state) {
-        .running => {
-            if (color) {
-                try out.appendSlice(allocator, ansi_dim);
-                try out.appendSlice(allocator, elapsed);
-                try out.appendSlice(allocator, ansi_reset);
-            } else {
-                try out.appendSlice(allocator, elapsed);
-            }
-        },
-        .success => {
-            if (color) {
-                try out.appendSlice(allocator, ansi_green ++ "done" ++ ansi_reset ++ " " ++ ansi_dim ++ "in ");
-                try out.appendSlice(allocator, elapsed);
-                try out.appendSlice(allocator, ansi_reset);
-            } else {
-                try out.appendSlice(allocator, "done in ");
-                try out.appendSlice(allocator, elapsed);
-            }
-        },
+        .running => return if (color)
+            std.fmt.allocPrint(allocator, "{s}· {s}{s}", .{ ansi_dim, elapsed, ansi_reset })
+        else
+            std.fmt.allocPrint(allocator, "· {s}", .{elapsed}),
+        .success => return if (color)
+            std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_dim, elapsed, ansi_reset })
+        else
+            allocator.dupe(u8, elapsed),
         .failed => {
-            var label_buf: [24]u8 = undefined;
+            var status_buf: [24]u8 = undefined;
             const status = if (card.exit_code) |code|
-                std.fmt.bufPrint(&label_buf, "exit {d}", .{code}) catch "error"
+                std.fmt.bufPrint(&status_buf, "✗ exit {d}", .{code}) catch "✗ error"
             else
-                "error";
-            if (color) {
-                try out.appendSlice(allocator, ansi_red);
-                try out.appendSlice(allocator, status);
-                try out.appendSlice(allocator, ansi_reset ++ " " ++ ansi_dim ++ "in ");
-                try out.appendSlice(allocator, elapsed);
-                try out.appendSlice(allocator, ansi_reset);
-            } else {
-                try out.appendSlice(allocator, status);
-                try out.appendSlice(allocator, " in ");
-                try out.appendSlice(allocator, elapsed);
-            }
+                "✗ error";
+            return if (color)
+                std.fmt.allocPrint(allocator, "{s}{s}{s} {s}· {s}{s}", .{ ansi_red, status, ansi_reset, ansi_dim, elapsed, ansi_reset })
+            else
+                std.fmt.allocPrint(allocator, "{s} · {s}", .{ status, elapsed });
         },
     }
+}
 
-    return out.toOwnedSlice(allocator);
+fn renderFailedCommandLine(
+    allocator: std.mem.Allocator,
+    target: []const u8,
+    width: usize,
+    color: bool,
+) error{OutOfMemory}![]u8 {
+    const raw = if (color)
+        try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ indent, ansi_dim, target, ansi_reset })
+    else
+        try std.fmt.allocPrint(allocator, "{s}{s}", .{ indent, target });
+    defer allocator.free(raw);
+    return truncateAnsi(allocator, raw, width, color);
 }
 
 fn appendExpandedLines(
     allocator: std.mem.Allocator,
     out: *std.ArrayList([]u8),
     card: ToolCard,
+    width: usize,
     color: bool,
 ) error{OutOfMemory}!void {
     const trimmed_cmd = std.mem.trimEnd(u8, card.command, " \t\r\n");
@@ -320,19 +254,13 @@ fn appendExpandedLines(
         while (cmd_lines.next()) |raw_line| : (line_idx += 1) {
             const expanded = try expandTabs(allocator, std.mem.trimEnd(u8, raw_line, "\r"));
             defer allocator.free(expanded);
-            var row: std.ArrayList(u8) = .empty;
-            errdefer row.deinit(allocator);
-            try row.appendSlice(allocator, indent);
-            if (line_idx == 0) {
-                if (color) try row.appendSlice(allocator, ansi_cyan);
-                try row.appendSlice(allocator, "$ ");
-            } else {
-                if (color) try row.appendSlice(allocator, ansi_cyan);
-                try row.appendSlice(allocator, "  ");
-            }
-            try row.appendSlice(allocator, expanded);
-            if (color) try row.appendSlice(allocator, ansi_reset);
-            try out.append(allocator, try row.toOwnedSlice(allocator));
+            const prefix = if (line_idx == 0) "$ " else "  ";
+            const raw = if (color)
+                try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}", .{ indent, ansi_cyan, prefix, expanded, ansi_reset })
+            else
+                try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ indent, prefix, expanded });
+            defer allocator.free(raw);
+            try out.append(allocator, try truncateAnsi(allocator, raw, width, color));
         }
     }
 
@@ -345,13 +273,12 @@ fn appendExpandedLines(
             if (emitted < max_expanded_output_lines) {
                 const expanded = try expandTabs(allocator, std.mem.trimEnd(u8, raw_line, "\r"));
                 defer allocator.free(expanded);
-                var row: std.ArrayList(u8) = .empty;
-                errdefer row.deinit(allocator);
-                try row.appendSlice(allocator, indent);
-                if (color) try row.appendSlice(allocator, ansi_dim);
-                try row.appendSlice(allocator, expanded);
-                if (color) try row.appendSlice(allocator, ansi_reset);
-                try out.append(allocator, try row.toOwnedSlice(allocator));
+                const raw = if (color)
+                    try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ indent, ansi_dim, expanded, ansi_reset })
+                else
+                    try std.fmt.allocPrint(allocator, "{s}{s}", .{ indent, expanded });
+                defer allocator.free(raw);
+                try out.append(allocator, try truncateAnsi(allocator, raw, width, color));
                 emitted += 1;
             } else {
                 omitted += 1;
@@ -360,49 +287,14 @@ fn appendExpandedLines(
         if (omitted > 0) {
             var note_buf: [64]u8 = undefined;
             const note = std.fmt.bufPrint(&note_buf, "… ({d} more lines)", .{omitted}) catch "… (more lines)";
-            var row: std.ArrayList(u8) = .empty;
-            errdefer row.deinit(allocator);
-            try row.appendSlice(allocator, indent);
-            if (color) try row.appendSlice(allocator, ansi_dim);
-            try row.appendSlice(allocator, note);
-            if (color) try row.appendSlice(allocator, ansi_reset);
-            try out.append(allocator, try row.toOwnedSlice(allocator));
+            const raw = if (color)
+                try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ indent, ansi_dim, note, ansi_reset })
+            else
+                try std.fmt.allocPrint(allocator, "{s}{s}", .{ indent, note });
+            defer allocator.free(raw);
+            try out.append(allocator, try truncateAnsi(allocator, raw, width, color));
         }
     }
-}
-
-pub fn fitToolLine(
-    allocator: std.mem.Allocator,
-    line: []const u8,
-    width: usize,
-    color: bool,
-) error{OutOfMemory}![]u8 {
-    const max = @max(width, 1);
-    if (codeshape.displayWidth(line) <= max) {
-        return allocator.dupe(u8, line);
-    }
-
-    const arrow_pos = std.mem.indexOf(u8, line, arrow) orelse {
-        return truncateAnsi(allocator, line, max, color);
-    };
-
-    const tail_start = if (arrow_pos >= ansi_dim.len and std.mem.eql(u8, line[arrow_pos - ansi_dim.len .. arrow_pos], ansi_dim))
-        arrow_pos - ansi_dim.len
-    else
-        arrow_pos;
-
-    const tail = line[tail_start..];
-    const tail_width = codeshape.displayWidth(tail);
-    if (tail_width + 2 >= max) {
-        return truncateAnsi(allocator, tail, max, color);
-    }
-
-    const head_budget = max - tail_width - 1;
-    const head_raw = std.mem.trimEnd(u8, line[0..tail_start], " ");
-    const fitted_head = try truncateAnsi(allocator, head_raw, head_budget, color);
-    defer allocator.free(fitted_head);
-
-    return std.fmt.allocPrint(allocator, "{s} {s}", .{ fitted_head, tail });
 }
 
 fn truncateAnsi(
@@ -457,33 +349,6 @@ fn truncateAnsi(
     return out.toOwnedSlice(allocator);
 }
 
-fn applyBackgroundBand(
-    allocator: std.mem.Allocator,
-    fitted: []const u8,
-    width: usize,
-    bg: []const u8,
-) error{OutOfMemory}![]u8 {
-    const visible_cols = codeshape.displayWidth(fitted);
-    const pad_cols = width -| visible_cols;
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    try out.appendSlice(allocator, bg);
-    var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, fitted, cursor, ansi_reset)) |pos| {
-        try out.appendSlice(allocator, fitted[cursor..pos]);
-        try out.appendSlice(allocator, ansi_reset);
-        try out.appendSlice(allocator, bg);
-        cursor = pos + ansi_reset.len;
-    }
-    try out.appendSlice(allocator, fitted[cursor..]);
-    try out.appendNTimes(allocator, ' ', pad_cols);
-    try out.appendSlice(allocator, ansi_reset);
-
-    return out.toOwnedSlice(allocator);
-}
-
 fn collapseOneLine(allocator: std.mem.Allocator, input: []const u8) error{OutOfMemory}![]u8 {
     const trimmed = std.mem.trim(u8, input, " \t\r\n");
     var out: std.ArrayList(u8) = .empty;
@@ -528,60 +393,65 @@ fn expandTabs(allocator: std.mem.Allocator, line: []const u8) error{OutOfMemory}
     return out.toOwnedSlice(allocator);
 }
 
-test "formats elapsed durations across sub-second, second, minute, and hour ranges" {
-    var buf: [24]u8 = undefined;
-    try std.testing.expectEqualStrings("<1s", formatElapsed(&buf, 420));
-    try std.testing.expectEqualStrings("3s", formatElapsed(&buf, 3400));
-    try std.testing.expectEqualStrings("2m 05s", formatElapsed(&buf, 125_000));
-    try std.testing.expectEqualStrings("1h 02m", formatElapsed(&buf, 3_720_000));
-}
-
-test "renders 2-line tinted tool card preserving result tail on narrow viewports and expanding on Ctrl+O" {
+test "renders quiet single-line glyph and reason, preserves elapsed tail on narrow width, and expands on Ctrl+O" {
     const allocator = std.testing.allocator;
     const card = ToolCard{
         .tool_name = @constCast("bash"),
         .reasoning = @constCast("run the full test suite to confirm green"),
-        .command = @constCast("zig build test --summary all --verbose-output-flag"),
-        .output = @constCast("all 84 tests passed\n\tzero leaks"),
+        .command = @constCast("zig build test --summary all"),
+        .output = @constCast("all 87 tests passed\n\tzero leaks"),
         .state = .success,
         .exit_code = 0,
         .elapsed_ms = 2300,
     };
 
-    const collapsed = try renderCard(allocator, card, 38, true, false, 0);
+    const collapsed = try renderCard(allocator, card, 30, true, false, 0);
     defer codeshape.freeRows(allocator, collapsed);
-    try std.testing.expectEqual(@as(usize, 2), collapsed.len);
-    try std.testing.expect(std.mem.startsWith(u8, collapsed[0], bg_success));
-    try std.testing.expectEqual(@as(usize, 38), codeshape.displayWidth(collapsed[0]));
-    try std.testing.expectEqual(@as(usize, 38), codeshape.displayWidth(collapsed[1]));
+    try std.testing.expectEqual(@as(usize, 1), collapsed.len);
+    try std.testing.expect(codeshape.displayWidth(collapsed[0]) <= 30);
 
-    const plain_line2 = try codeshape.stripAnsi(allocator, collapsed[1]);
-    defer allocator.free(plain_line2);
-    try std.testing.expect(std.mem.indexOf(u8, plain_line2, "→ done in 2s") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plain_line2, "…") != null);
+    const plain = try codeshape.stripAnsi(allocator, collapsed[0]);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.startsWith(u8, plain, "$ run the full"));
+    try std.testing.expect(std.mem.endsWith(u8, plain, "  2s"));
 
     const expanded = try renderCard(allocator, card, 60, false, true, 0);
     defer codeshape.freeRows(allocator, expanded);
-    try std.testing.expectEqual(@as(usize, 5), expanded.len);
-    try std.testing.expectEqualStrings("  $ zig build test --summary all --verbose-output-flag", expanded[2]);
-    try std.testing.expectEqualStrings("  all 84 tests passed", expanded[3]);
-    try std.testing.expectEqualStrings("          zero leaks", expanded[4]);
+    try std.testing.expectEqual(@as(usize, 4), expanded.len);
+    try std.testing.expectEqualStrings("$ run the full test suite to confirm green  2s", expanded[0]);
+    try std.testing.expectEqualStrings("  $ zig build test --summary all", expanded[1]);
+    try std.testing.expectEqualStrings("  all 87 tests passed", expanded[2]);
+    try std.testing.expectEqualStrings("          zero leaks", expanded[3]);
 }
 
-test "running card shows live dot and ticking elapsed time without expanding while in flight" {
+test "auto-reveals failed command on non-zero exit and ticks running elapsed time on one line" {
     const allocator = std.testing.allocator;
-    const card = ToolCard{
+
+    const running = ToolCard{
         .tool_name = @constCast("bash"),
-        .reasoning = @constCast("build the project"),
+        .reasoning = @constCast("build project"),
         .command = @constCast("zig build"),
         .output = @constCast(""),
         .state = .running,
         .started_at_ms = 10_000,
     };
+    const run_rows = try renderCard(allocator, running, 50, false, true, 14_200);
+    defer codeshape.freeRows(allocator, run_rows);
+    try std.testing.expectEqual(@as(usize, 1), run_rows.len);
+    try std.testing.expectEqualStrings("$ build project  · 4s", run_rows[0]);
 
-    const rows = try renderCard(allocator, card, 50, false, true, 14_200);
-    defer codeshape.freeRows(allocator, rows);
-    try std.testing.expectEqual(@as(usize, 2), rows.len);
-    try std.testing.expectEqualStrings("· bash build the project", rows[0]);
-    try std.testing.expectEqualStrings("  zig build → 4s", rows[1]);
+    const failed = ToolCard{
+        .tool_name = @constCast("bash"),
+        .reasoning = @constCast("lint changed files"),
+        .command = @constCast("zig build lint-check"),
+        .output = @constCast("comment found"),
+        .state = .failed,
+        .exit_code = 1,
+        .elapsed_ms = 1200,
+    };
+    const fail_rows = try renderCard(allocator, failed, 60, false, false, 0);
+    defer codeshape.freeRows(allocator, fail_rows);
+    try std.testing.expectEqual(@as(usize, 2), fail_rows.len);
+    try std.testing.expectEqualStrings("$ lint changed files  ✗ exit 1 · 1s", fail_rows[0]);
+    try std.testing.expectEqualStrings("  zig build lint-check", fail_rows[1]);
 }
