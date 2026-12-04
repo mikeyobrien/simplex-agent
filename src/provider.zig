@@ -23,13 +23,25 @@ pub const ChatRequest = struct {
     messages: []const Message,
 };
 
+pub const Usage = struct {
+    prompt_tokens: ?u64 = null,
+    completion_tokens: ?u64 = null,
+    reasoning_tokens: ?u64 = null,
+};
+
 pub const ChatResponse = struct {
     model: []u8,
     text: []u8,
+    reasoning: ?[]u8 = null,
+    usage: Usage = .{},
+    duration_ms: ?u64 = null,
 
     pub fn deinit(self: ChatResponse, allocator: std.mem.Allocator) void {
         allocator.free(self.model);
         allocator.free(self.text);
+        if (self.reasoning) |reasoning| {
+            allocator.free(reasoning);
+        }
     }
 };
 
@@ -112,7 +124,15 @@ pub const EmbeddingProvider = struct {
 pub const ScriptedChatProvider = struct {
     pub const Step = union(enum) {
         reply: []const u8,
+        detailed: DetailedReply,
         err: ChatProvider.Error,
+    };
+
+    pub const DetailedReply = struct {
+        text: []const u8,
+        reasoning: ?[]const u8 = null,
+        usage: Usage = .{},
+        duration_ms: ?u64 = null,
     };
 
     pub const RecordedMessage = struct {
@@ -179,6 +199,23 @@ pub const ScriptedChatProvider = struct {
             .reply => |text| .{
                 .model = try allocator.dupe(u8, self.model),
                 .text = try allocator.dupe(u8, text),
+            },
+            .detailed => |detail| blk: {
+                const owned_model = try allocator.dupe(u8, self.model);
+                errdefer allocator.free(owned_model);
+                const owned_text = try allocator.dupe(u8, detail.text);
+                errdefer allocator.free(owned_text);
+                const owned_reasoning = if (detail.reasoning) |r|
+                    try allocator.dupe(u8, r)
+                else
+                    null;
+                break :blk .{
+                    .model = owned_model,
+                    .text = owned_text,
+                    .reasoning = owned_reasoning,
+                    .usage = detail.usage,
+                    .duration_ms = detail.duration_ms,
+                };
             },
             .err => |err| err,
         };

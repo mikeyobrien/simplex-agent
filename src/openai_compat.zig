@@ -53,6 +53,7 @@ pub const OpenAiCompatProvider = struct {
         var response_body: std.Io.Writer.Allocating = .init(allocator);
         defer response_body.deinit();
 
+        const started_at = std.Io.Clock.awake.now(io);
         const fetch_result = client.fetch(.{
             .location = .{ .url = url },
             .method = .POST,
@@ -63,9 +64,13 @@ pub const OpenAiCompatProvider = struct {
             },
             .response_writer = &response_body.writer,
         }) catch |err| return mapFetchError(err);
+        const elapsed_ms_signed = started_at.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+        const elapsed_ms: u64 = if (elapsed_ms_signed > 0) @intCast(elapsed_ms_signed) else 0;
 
         try mapHttpStatus(fetch_result.status);
-        return try parseChatResponse(allocator, self.config.model, response_body.written());
+        var response = try parseChatResponse(allocator, self.config.model, response_body.written());
+        response.duration_ms = elapsed_ms;
+        return response;
     }
 
     fn completeErased(
@@ -119,15 +124,28 @@ pub fn encodeChatRequest(
 
 const WireResponseMessage = struct {
     content: ?[]const u8 = null,
+    reasoning: ?[]const u8 = null,
+    reasoning_content: ?[]const u8 = null,
 };
 
 const WireChoice = struct {
     message: ?WireResponseMessage = null,
 };
 
+const WireCompletionDetails = struct {
+    reasoning_tokens: ?u64 = null,
+};
+
+const WireUsage = struct {
+    prompt_tokens: ?u64 = null,
+    completion_tokens: ?u64 = null,
+    completion_tokens_details: ?WireCompletionDetails = null,
+};
+
 const WireChatResponse = struct {
     model: ?[]const u8 = null,
     choices: []const WireChoice = &.{},
+    usage: ?WireUsage = null,
 };
 
 pub fn parseChatResponse(
@@ -155,10 +173,26 @@ pub fn parseChatResponse(
     const owned_model = try allocator.dupe(u8, model_name);
     errdefer allocator.free(owned_model);
     const owned_text = try allocator.dupe(u8, content);
+    errdefer allocator.free(owned_text);
+
+    const raw_reasoning = message.reasoning orelse message.reasoning_content;
+    const owned_reasoning = if (raw_reasoning) |text| blk: {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0) break :blk null;
+        break :blk try allocator.dupe(u8, trimmed);
+    } else null;
+
+    const usage: provider_mod.Usage = if (parsed.value.usage) |u| .{
+        .prompt_tokens = u.prompt_tokens,
+        .completion_tokens = u.completion_tokens,
+        .reasoning_tokens = if (u.completion_tokens_details) |d| d.reasoning_tokens else null,
+    } else .{};
 
     return .{
         .model = owned_model,
         .text = owned_text,
+        .reasoning = owned_reasoning,
+        .usage = usage,
     };
 }
 
@@ -257,6 +291,37 @@ test "parses OpenAI-compatible response with extra metadata fields and preserves
 
     try std.testing.expectEqualStrings("llama3.2", response.model);
     try std.testing.expectEqualStrings("```bash\necho \"hello\"\n```", response.text);
+    try std.testing.expectEqual(@as(?u64, 10), response.usage.prompt_tokens);
+    try std.testing.expectEqual(@as(?u64, 8), response.usage.completion_tokens);
+}
+
+test "extracts reasoning text and reasoning token count from vLLM responses" {
+    const allocator = std.testing.allocator;
+    const body =
+        \\{
+        \\  "model": "inkling-2-mini",
+        \\  "choices": [{
+        \\    "message": {
+        \\      "role": "assistant",
+        \\      "content": "ok",
+        \\      "reasoning": "Keep the answer concise."
+        \\    }
+        \\  }],
+        \\  "usage": {
+        \\    "prompt_tokens": 20,
+        \\    "completion_tokens": 70,
+        \\    "completion_tokens_details": { "reasoning_tokens": 62 }
+        \\  }
+        \\}
+    ;
+
+    const response = try parseChatResponse(allocator, "fallback", body);
+    defer response.deinit(allocator);
+
+    try std.testing.expectEqualStrings("Keep the answer concise.", response.reasoning.?);
+    try std.testing.expectEqual(@as(?u64, 20), response.usage.prompt_tokens);
+    try std.testing.expectEqual(@as(?u64, 70), response.usage.completion_tokens);
+    try std.testing.expectEqual(@as(?u64, 62), response.usage.reasoning_tokens);
 }
 
 test "falls back to configured model name when server omits model field" {
