@@ -509,8 +509,9 @@ test "replays stored answer at a narrower width without mutating original text" 
     defer std.testing.allocator.free(r5);
 
     try std.testing.expectEqualStrings("The agent records the command", r3);
-    try std.testing.expectEqualStrings("  before it starts the shell", r4);
-    try std.testing.expectEqualStrings("    because replay needs the original decision.", r5);
+    try std.testing.expectEqualStrings("│ before it starts the shell", r4);
+    try std.testing.expectEqualStrings("│ │ because replay needs the original decision.", r5);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 4), codeshape.palette.guide ++ "│ ") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 4), codeshape.palette.keyword ++ "before") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 5), codeshape.palette.keyword ++ "because") != null);
     try std.testing.expectEqualStrings("  echo \"keep\"", app.rowText(wide, 8));

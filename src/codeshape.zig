@@ -175,12 +175,12 @@ fn shapeDocument(
 
         if (parseFenceHeader(trimmed)) |fence| {
             try appendBlankSeparator(allocator, out);
-            try appendShapedLiteral(allocator, out, line, viewport_width, .literal);
+            try appendShapedLiteral(allocator, out, line, viewport_width, .fence);
             index += 1;
             while (index < lines.items.len) {
                 const code_line = lines.items[index].text;
                 const closing = isClosingFence(std.mem.trim(u8, code_line, " \t"), fence);
-                try appendShapedLiteral(allocator, out, code_line, viewport_width, .literal);
+                try appendShapedLiteral(allocator, out, code_line, viewport_width, if (closing) .fence else .literal);
                 index += 1;
                 if (closing) break;
             }
@@ -1063,11 +1063,13 @@ fn appendIndentedRows(
     is_sentence_start: bool,
 ) error{OutOfMemory}!void {
     const body_width = @max(target_width - indent_cols, 1);
+    const guides = indent_cols / spaces_per_indent;
     if (displayWidth(segment) <= body_width) {
         try out.append(allocator, .{
             .text = try prependSpaces(allocator, indent_cols, segment),
             .kind = kind,
             .sentence_start = is_sentence_start,
+            .indent_guides = guides,
         });
         return;
     }
@@ -1080,6 +1082,7 @@ fn appendIndentedRows(
             .text = try prependSpaces(allocator, indent_cols, remaining[0..chunk_len]),
             .kind = kind,
             .sentence_start = is_sentence_start and first,
+            .indent_guides = guides,
         });
         remaining = remaining[chunk_len..];
         first = false;
@@ -1315,7 +1318,7 @@ test "preserves inline code spans without splitting on internal dots or keywords
     try std.testing.expectEqualStrings("Call `std.Io.Dir.cwd()` when reading files.", rows[0]);
 }
 
-test "highlights connectors, negations, numbers, strings, and keeps code blocks literal" {
+test "highlights connectors, negations, numbers, strings, guides, and dims fences while keeping code literal" {
     const allocator = std.testing.allocator;
     const input =
         \\The agent never runs 2 commands before it logs "ok" because replay needs 100% fidelity.
@@ -1333,9 +1336,6 @@ test "highlights connectors, negations, numbers, strings, and keeps code blocks 
 
     try std.testing.expectEqual(plain.len, colored.len);
     for (plain, colored) |plain_row, colored_row| {
-        const stripped = try stripAnsi(allocator, colored_row);
-        defer allocator.free(stripped);
-        try std.testing.expectEqualStrings(plain_row, stripped);
         try std.testing.expectEqual(displayWidth(plain_row), displayWidth(colored_row));
     }
 
@@ -1344,11 +1344,14 @@ test "highlights connectors, negations, numbers, strings, and keeps code blocks 
 
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.negation ++ "never" ++ palette.default_fg) != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.number ++ "2" ++ palette.default_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, palette.guide ++ "│ " ++ palette.default_fg) != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.keyword ++ "before" ++ palette.default_fg) != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.string ++ "\"ok\"" ++ palette.default_fg) != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.keyword ++ "because" ++ palette.default_fg) != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.number ++ "100%" ++ palette.default_fg) != null);
+    try std.testing.expectEqualStrings(palette.muted ++ "```bash" ++ palette.default_fg, colored[colored.len - 3]);
     try std.testing.expectEqualStrings("echo \"not and 42\"", colored[colored.len - 2]);
+    try std.testing.expectEqualStrings(palette.muted ++ "```" ++ palette.default_fg, colored[colored.len - 1]);
 }
 
 test "shapes clauses inside list items and preserves nested bullet indentation" {

@@ -316,8 +316,8 @@ test "shapes explanatory prose and keeps fenced bash answer verbatim in the term
     defer allocator.free(plain_frame);
 
     try std.testing.expect(std.mem.indexOf(u8, plain_frame, "The agent records the command") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plain_frame, "  before it starts the shell") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plain_frame, "    because replay needs the original decision.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_frame, "│ before it starts the shell") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_frame, "│ │ because replay needs the original decision.") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, codeshape_mod.palette.keyword ++ "before") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, codeshape_mod.palette.keyword ++ "because") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "```bash") != null);

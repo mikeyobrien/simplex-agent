@@ -235,7 +235,9 @@ fn highlightWithGuides(
     while (prefix_spaces < text.len and text[prefix_spaces] == ' ') : (prefix_spaces += 1) {}
 
     const active_guides = @min(guide_levels, prefix_spaces / 2);
-    const body = text[active_guides * 2 ..];
+    const guide_bytes = active_guides * 2;
+    const base_spaces = prefix_spaces - guide_bytes;
+    const body = text[prefix_spaces..];
 
     const colored_body = if (kind == .parenthetical)
         try wrapColor(allocator, palette.muted, body)
@@ -244,12 +246,14 @@ fn highlightWithGuides(
     defer allocator.free(colored_body);
 
     if (active_guides == 0) {
-        return try allocator.dupe(u8, colored_body);
+        if (base_spaces == 0) return try allocator.dupe(u8, colored_body);
+        return try std.mem.concat(allocator, u8, &.{ text[0..base_spaces], colored_body });
     }
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
+    try out.appendSlice(allocator, text[0..base_spaces]);
     for (0..active_guides) |_| {
         try out.appendSlice(allocator, palette.guide);
         try out.appendSlice(allocator, "│ ");
