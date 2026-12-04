@@ -187,37 +187,7 @@ pub fn renderedProseWidth(text: []const u8) usize {
                 continue;
             }
         }
-        if (matchDelimitedSpan(text, index, "~~")) |span| {
-            cols += renderedProseWidth(text[span.inner_start..span.inner_end]);
-            index = span.next_index;
-            continue;
-        }
-        if (matchDelimitedSpan(text, index, "***")) |span| {
-            cols += renderedProseWidth(text[span.inner_start..span.inner_end]);
-            index = span.next_index;
-            continue;
-        }
-        if (matchUnderscoreSpan(text, index, "___")) |span| {
-            cols += renderedProseWidth(text[span.inner_start..span.inner_end]);
-            index = span.next_index;
-            continue;
-        }
-        if (matchDelimitedSpan(text, index, "**")) |span| {
-            cols += renderedProseWidth(text[span.inner_start..span.inner_end]);
-            index = span.next_index;
-            continue;
-        }
-        if (matchUnderscoreSpan(text, index, "__")) |span| {
-            cols += renderedProseWidth(text[span.inner_start..span.inner_end]);
-            index = span.next_index;
-            continue;
-        }
-        if (matchDelimitedSpan(text, index, "*")) |span| {
-            cols += renderedProseWidth(text[span.inner_start..span.inner_end]);
-            index = span.next_index;
-            continue;
-        }
-        if (matchUnderscoreSpan(text, index, "_")) |span| {
+        if (matchEmphasisSpan(text, index)) |span| {
             cols += renderedProseWidth(text[span.inner_start..span.inner_end]);
             index = span.next_index;
             continue;
@@ -318,14 +288,13 @@ pub const MarkdownLink = struct {
     end: usize,
 };
 
-pub fn matchMarkdownLink(text: []const u8, start: usize) ?MarkdownLink {
-    if (start >= text.len or text[start] != '[') return null;
+fn matchBracketedUrl(text: []const u8, open_bracket: usize, require_label: bool) ?MarkdownLink {
+    if (open_bracket >= text.len or text[open_bracket] != '[') return null;
 
-    var scan = start + 1;
+    var scan = open_bracket + 1;
     while (scan < text.len and text[scan] != ']' and text[scan] != '\n') : (scan += 1) {}
-    if (scan <= start + 1 or scan + 2 >= text.len or text[scan] != ']' or text[scan + 1] != '(') {
-        return null;
-    }
+    if (require_label and scan <= open_bracket + 1) return null;
+    if (scan + 2 >= text.len or text[scan] != ']' or text[scan + 1] != '(') return null;
 
     const label_end = scan;
     const url_start = scan + 2;
@@ -339,7 +308,7 @@ pub fn matchMarkdownLink(text: []const u8, start: usize) ?MarkdownLink {
             if (depth == 0) {
                 if (scan == url_start) return null;
                 return .{
-                    .label_start = start + 1,
+                    .label_start = open_bracket + 1,
                     .label_end = label_end,
                     .url_start = url_start,
                     .url_end = scan,
@@ -349,6 +318,15 @@ pub fn matchMarkdownLink(text: []const u8, start: usize) ?MarkdownLink {
         }
     }
     return null;
+}
+
+pub fn matchMarkdownLink(text: []const u8, start: usize) ?MarkdownLink {
+    return matchBracketedUrl(text, start, true);
+}
+
+pub fn matchMarkdownImage(text: []const u8, start: usize) ?MarkdownLink {
+    if (start + 3 >= text.len or text[start] != '!' or text[start + 1] != '[') return null;
+    return matchBracketedUrl(text, start + 1, false);
 }
 
 pub fn normalizeWord(word: []const u8, buf: []u8) ?[]const u8 {
@@ -490,14 +468,8 @@ fn skipNonEmphasisToken(body: []const u8, idx: usize) ?usize {
 }
 
 fn matchSameLineSpan(body: []const u8, idx: usize) ?usize {
-    if (matchDelimitedSpan(body, idx, "~~")) |span| return span.next_index;
-    if (matchDelimitedSpan(body, idx, "***")) |span| return span.next_index;
-    if (matchUnderscoreSpan(body, idx, "___")) |span| return span.next_index;
-    if (matchDelimitedSpan(body, idx, "**")) |span| return span.next_index;
-    if (matchUnderscoreSpan(body, idx, "__")) |span| return span.next_index;
-    if (matchDelimitedSpan(body, idx, "*")) |span| return span.next_index;
-    if (matchUnderscoreSpan(body, idx, "_")) |span| return span.next_index;
-    return null;
+    const span = matchEmphasisSpan(body, idx) orelse return null;
+    return span.next_index;
 }
 
 fn hasClosingDelimInLaterRows(later_rows: []const ShapedRow, delim: []const u8) bool {
@@ -871,49 +843,35 @@ pub fn highlightProse(allocator: std.mem.Allocator, text: []const u8, starts_sen
             }
         }
 
-        if (matchDelimitedSpan(text, index, "~~")) |span| {
+        if (matchEmphasisSpan(text, index)) |span| {
             const inner = try highlightProse(allocator, text[span.inner_start..span.inner_end], first_word);
             defer allocator.free(inner);
-            try out.appendSlice(allocator, palette.muted);
-            try out.appendSlice(allocator, palette.strikethrough);
-            try out.appendSlice(allocator, inner);
-            try out.appendSlice(allocator, palette.no_strikethrough);
-            try out.appendSlice(allocator, palette.default_fg);
-            index = span.next_index;
-            first_word = false;
-            continue;
-        }
-
-        if (matchDelimitedSpan(text, index, "***") orelse matchUnderscoreSpan(text, index, "___")) |span| {
-            const inner = try highlightProse(allocator, text[span.inner_start..span.inner_end], first_word);
-            defer allocator.free(inner);
-            try out.appendSlice(allocator, palette.bold);
-            try out.appendSlice(allocator, palette.italic);
-            try out.appendSlice(allocator, inner);
-            try out.appendSlice(allocator, palette.no_italic);
-            try out.appendSlice(allocator, palette.normal_weight);
-            index = span.next_index;
-            first_word = false;
-            continue;
-        }
-
-        if (matchDelimitedSpan(text, index, "**") orelse matchUnderscoreSpan(text, index, "__")) |span| {
-            const inner = try highlightProse(allocator, text[span.inner_start..span.inner_end], first_word);
-            defer allocator.free(inner);
-            try out.appendSlice(allocator, palette.bold);
-            try out.appendSlice(allocator, inner);
-            try out.appendSlice(allocator, palette.normal_weight);
-            index = span.next_index;
-            first_word = false;
-            continue;
-        }
-
-        if (matchDelimitedSpan(text, index, "*") orelse matchUnderscoreSpan(text, index, "_")) |span| {
-            const inner = try highlightProse(allocator, text[span.inner_start..span.inner_end], first_word);
-            defer allocator.free(inner);
-            try out.appendSlice(allocator, palette.italic);
-            try out.appendSlice(allocator, inner);
-            try out.appendSlice(allocator, palette.no_italic);
+            switch (span.kind) {
+                .strikethrough => {
+                    try out.appendSlice(allocator, palette.muted);
+                    try out.appendSlice(allocator, palette.strikethrough);
+                    try out.appendSlice(allocator, inner);
+                    try out.appendSlice(allocator, palette.no_strikethrough);
+                    try out.appendSlice(allocator, palette.default_fg);
+                },
+                .bold_italic => {
+                    try out.appendSlice(allocator, palette.bold);
+                    try out.appendSlice(allocator, palette.italic);
+                    try out.appendSlice(allocator, inner);
+                    try out.appendSlice(allocator, palette.no_italic);
+                    try out.appendSlice(allocator, palette.normal_weight);
+                },
+                .bold => {
+                    try out.appendSlice(allocator, palette.bold);
+                    try out.appendSlice(allocator, inner);
+                    try out.appendSlice(allocator, palette.normal_weight);
+                },
+                .italic => {
+                    try out.appendSlice(allocator, palette.italic);
+                    try out.appendSlice(allocator, inner);
+                    try out.appendSlice(allocator, palette.no_italic);
+                },
+            }
             index = span.next_index;
             first_word = false;
             continue;
@@ -1047,31 +1005,47 @@ fn matchAutolink(text: []const u8, start: usize) ?Autolink {
     };
 }
 
-pub fn matchMarkdownImage(text: []const u8, start: usize) ?MarkdownLink {
-    if (start + 3 >= text.len or text[start] != '!' or text[start + 1] != '[') return null;
-    var scan = start + 2;
-    while (scan < text.len and text[scan] != ']' and text[scan] != '\n') : (scan += 1) {}
-    if (scan + 2 >= text.len or text[scan] != ']' or text[scan + 1] != '(') return null;
+const EmphasisKind = enum {
+    strikethrough,
+    bold_italic,
+    bold,
+    italic,
+};
 
-    const label_end = scan;
-    const url_start = scan + 2;
-    scan = url_start;
-    var depth: usize = 1;
-    while (scan < text.len and text[scan] != '\n') : (scan += 1) {
-        if (text[scan] == '(') {
-            depth += 1;
-        } else if (text[scan] == ')') {
-            depth -= 1;
-            if (depth == 0) {
-                if (scan == url_start) return null;
-                return .{
-                    .label_start = start + 2,
-                    .label_end = label_end,
-                    .url_start = url_start,
-                    .url_end = scan,
-                    .end = scan + 1,
-                };
-            }
+const MatchedEmphasis = struct {
+    kind: EmphasisKind,
+    inner_start: usize,
+    inner_end: usize,
+    next_index: usize,
+};
+
+fn matchEmphasisSpan(text: []const u8, start: usize) ?MatchedEmphasis {
+    const rule_table = [_]struct {
+        delim: []const u8,
+        kind: EmphasisKind,
+        underscore: bool,
+    }{
+        .{ .delim = "~~", .kind = .strikethrough, .underscore = false },
+        .{ .delim = "***", .kind = .bold_italic, .underscore = false },
+        .{ .delim = "___", .kind = .bold_italic, .underscore = true },
+        .{ .delim = "**", .kind = .bold, .underscore = false },
+        .{ .delim = "__", .kind = .bold, .underscore = true },
+        .{ .delim = "*", .kind = .italic, .underscore = false },
+        .{ .delim = "_", .kind = .italic, .underscore = true },
+    };
+
+    for (rule_table) |rule| {
+        const matched = if (rule.underscore)
+            matchUnderscoreSpan(text, start, rule.delim)
+        else
+            matchDelimitedSpan(text, start, rule.delim);
+        if (matched) |span| {
+            return .{
+                .kind = rule.kind,
+                .inner_start = span.inner_start,
+                .inner_end = span.inner_end,
+                .next_index = span.next_index,
+            };
         }
     }
     return null;

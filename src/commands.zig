@@ -169,6 +169,22 @@ pub fn parse(input: []const u8) ?Command {
     return .{ .unknown = name };
 }
 
+const known_keys_hint = "layout, tool_reasoning, tool_reasoning_lines, effort, provider, model, base_url";
+
+fn consumeConfigScope(tokens: []const []const u8, idx: *usize) config_mod.Scope {
+    if (idx.* < tokens.len) {
+        if (std.mem.eql(u8, tokens[idx.*], "--local") or std.mem.eql(u8, tokens[idx.*], "--project")) {
+            idx.* += 1;
+            return .local;
+        }
+        if (std.mem.eql(u8, tokens[idx.*], "--global")) {
+            idx.* += 1;
+            return .global;
+        }
+    }
+    return .global;
+}
+
 fn parseConfigAction(arg: []const u8) ConfigAction {
     var tokens: [5][]const u8 = undefined;
     var count: usize = 0;
@@ -183,35 +199,28 @@ fn parseConfigAction(arg: []const u8) ConfigAction {
         return .show;
     }
 
-    if (std.ascii.eqlIgnoreCase(tokens[0], "set")) {
+    const slice = tokens[0..count];
+    if (std.ascii.eqlIgnoreCase(slice[0], "set")) {
         var idx: usize = 1;
-        var scope: config_mod.Scope = .global;
-        if (idx < count and (std.mem.eql(u8, tokens[idx], "--local") or std.mem.eql(u8, tokens[idx], "--project"))) {
-            scope = .local;
-            idx += 1;
-        } else if (idx < count and std.mem.eql(u8, tokens[idx], "--global")) {
-            scope = .global;
-            idx += 1;
-        }
+        const scope = consumeConfigScope(slice, &idx);
         if (count - idx != 2) return .usage;
-        return .{ .set = .{ .scope = scope, .key = tokens[idx], .value = tokens[idx + 1] } };
+        return .{ .set = .{ .scope = scope, .key = slice[idx], .value = slice[idx + 1] } };
     }
 
-    if (std.ascii.eqlIgnoreCase(tokens[0], "unset")) {
+    if (std.ascii.eqlIgnoreCase(slice[0], "unset")) {
         var idx: usize = 1;
-        var scope: config_mod.Scope = .global;
-        if (idx < count and (std.mem.eql(u8, tokens[idx], "--local") or std.mem.eql(u8, tokens[idx], "--project"))) {
-            scope = .local;
-            idx += 1;
-        } else if (idx < count and std.mem.eql(u8, tokens[idx], "--global")) {
-            scope = .global;
-            idx += 1;
-        }
+        const scope = consumeConfigScope(slice, &idx);
         if (count - idx != 1) return .usage;
-        return .{ .unset = .{ .scope = scope, .key = tokens[idx] } };
+        return .{ .unset = .{ .scope = scope, .key = slice[idx] } };
     }
 
     return .usage;
+}
+
+fn appendFormatted(ctx: Context, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
+    const msg = try std.fmt.allocPrint(ctx.allocator, fmt, args);
+    defer ctx.allocator.free(msg);
+    try ctx.app.appendEntry(.literal, msg);
 }
 
 pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
@@ -284,36 +293,16 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
                     }
                 }
             }
-            const msg = try std.fmt.allocPrint(
-                ctx.allocator,
-                "Active model: {s} (use /model <name> to switch)",
-                .{ctx.model_name},
-            );
-            defer ctx.allocator.free(msg);
-            try ctx.app.appendEntry(.literal, msg);
+            try appendFormatted(ctx, "Active model: {s} (use /model <name> to switch)", .{ctx.model_name});
             return .handled;
         },
         .layout => |maybe_mode| {
-            if (maybe_mode) |mode| {
-                ctx.app.setLayoutMode(mode);
-            }
-            const msg = try std.fmt.allocPrint(
-                ctx.allocator,
-                "Layout: {s}",
-                .{layoutName(ctx.app.layout_mode)},
-            );
-            defer ctx.allocator.free(msg);
-            try ctx.app.appendEntry(.literal, msg);
+            if (maybe_mode) |mode| ctx.app.setLayoutMode(mode);
+            try appendFormatted(ctx, "Layout: {s}", .{layoutName(ctx.app.layout_mode)});
             return .handled;
         },
         .invalid_layout => |raw| {
-            const msg = try std.fmt.allocPrint(
-                ctx.allocator,
-                "Unknown layout \"{s}\". Choose: ordinary, clause_breaks, codeshape",
-                .{raw},
-            );
-            defer ctx.allocator.free(msg);
-            try ctx.app.appendEntry(.literal, msg);
+            try appendFormatted(ctx, "Unknown layout \"{s}\". Choose: ordinary, clause_breaks, codeshape", .{raw});
             return .handled;
         },
         .tool_reasoning => |maybe_mode| {
@@ -321,23 +310,11 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
                 ctx.app.setToolReasoningMode(mode);
                 ctx.session.tools = tools_mod.toolsForMode(mode);
             }
-            const msg = try std.fmt.allocPrint(
-                ctx.allocator,
-                "Tool reasoning: {s}",
-                .{ctx.app.tool_reasoning_mode.name()},
-            );
-            defer ctx.allocator.free(msg);
-            try ctx.app.appendEntry(.literal, msg);
+            try appendFormatted(ctx, "Tool reasoning: {s}", .{ctx.app.tool_reasoning_mode.name()});
             return .handled;
         },
         .invalid_tool_reasoning => |raw| {
-            const msg = try std.fmt.allocPrint(
-                ctx.allocator,
-                "Unknown tool reasoning \"{s}\". Choose: single_line, codeshape",
-                .{raw},
-            );
-            defer ctx.allocator.free(msg);
-            try ctx.app.appendEntry(.literal, msg);
+            try appendFormatted(ctx, "Unknown tool reasoning \"{s}\". Choose: single_line, codeshape", .{raw});
             return .handled;
         },
         .effort => |arg| {
@@ -347,19 +324,11 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
                 .level => |effort| ctx.session.reasoning_effort = effort,
             }
             const label = if (ctx.session.reasoning_effort) |e| e.wireName() else "default";
-            const msg = try std.fmt.allocPrint(ctx.allocator, "Effort: {s}", .{label});
-            defer ctx.allocator.free(msg);
-            try ctx.app.appendEntry(.literal, msg);
+            try appendFormatted(ctx, "Effort: {s}", .{label});
             return .handled;
         },
         .invalid_effort => |raw| {
-            const msg = try std.fmt.allocPrint(
-                ctx.allocator,
-                "Unknown effort \"{s}\". Choose: default, none, minimal, low, medium, high, xhigh",
-                .{raw},
-            );
-            defer ctx.allocator.free(msg);
-            try ctx.app.appendEntry(.literal, msg);
+            try appendFormatted(ctx, "Unknown effort \"{s}\". Choose: default, none, minimal, low, medium, high, xhigh", .{raw});
             return .handled;
         },
         .config => |action| {
@@ -370,31 +339,17 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
             if (maybe_model) |new_model| {
                 if (ctx.set_model) |setter| {
                     try setter.call(new_model);
-                    const msg = try std.fmt.allocPrint(ctx.allocator, "Model set to {s}", .{new_model});
-                    defer ctx.allocator.free(msg);
-                    try ctx.app.appendEntry(.literal, msg);
+                    try appendFormatted(ctx, "Model set to {s}", .{new_model});
                 } else {
                     try ctx.app.appendEntry(.literal, "Model switching is unavailable.");
                 }
             } else {
-                const msg = try std.fmt.allocPrint(
-                    ctx.allocator,
-                    "Provider: {s} · Model: {s}",
-                    .{ ctx.provider_name, ctx.model_name },
-                );
-                defer ctx.allocator.free(msg);
-                try ctx.app.appendEntry(.literal, msg);
+                try appendFormatted(ctx, "Provider: {s} · Model: {s}", .{ ctx.provider_name, ctx.model_name });
             }
             return .handled;
         },
         .unknown => |name| {
-            const msg = try std.fmt.allocPrint(
-                ctx.allocator,
-                "Unknown command: /{s}. Type /help for available commands.",
-                .{name},
-            );
-            defer ctx.allocator.free(msg);
-            try ctx.app.appendEntry(.literal, msg);
+            try appendFormatted(ctx, "Unknown command: /{s}. Type /help for available commands.", .{name});
             return .handled;
         },
     }
@@ -405,7 +360,7 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
         .usage => {
             try ctx.app.appendEntry(
                 .literal,
-                "Usage: /config [show] | /config set [--local] <key> <value> | /config unset [--local] <key>\nKeys: layout, tool_reasoning, tool_reasoning_lines, effort, provider, model, base_url",
+                "Usage: /config [show] | /config set [--local] <key> <value> | /config unset [--local] <key>\nKeys: " ++ known_keys_hint,
             );
         },
         .show => {
@@ -446,15 +401,10 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
             try ctx.app.appendEntry(.literal, out.items);
         },
         .set => |req| {
-            config_mod.validateKeyValue(req.key, req.value) catch |err| {
-                const msg = switch (err) {
-                    error.UnknownKey => try std.fmt.allocPrint(ctx.allocator, "Unknown config key \"{s}\". Keys: layout, tool_reasoning, tool_reasoning_lines, effort, provider, model, base_url", .{req.key}),
-                    error.InvalidValue => try std.fmt.allocPrint(ctx.allocator, "Invalid value \"{s}\" for {s}.", .{ req.value, req.key }),
-                    error.OutOfMemory => return error.OutOfMemory,
-                };
-                defer ctx.allocator.free(msg);
-                try ctx.app.appendEntry(.literal, msg);
-                return;
+            config_mod.validateKeyValue(req.key, req.value) catch |err| switch (err) {
+                error.UnknownKey => return appendFormatted(ctx, "Unknown config key \"{s}\". Keys: " ++ known_keys_hint, .{req.key}),
+                error.InvalidValue => return appendFormatted(ctx, "Invalid value \"{s}\" for {s}.", .{ req.value, req.key }),
+                error.OutOfMemory => return error.OutOfMemory,
             };
 
             const setter = ctx.set_config orelse {
@@ -463,43 +413,16 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
             };
             const path = setter.call(ctx.allocator, req.scope, req.key, req.value) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    const msg = try std.fmt.allocPrint(ctx.allocator, "Failed to save config: {s}", .{@errorName(err)});
-                    defer ctx.allocator.free(msg);
-                    try ctx.app.appendEntry(.literal, msg);
-                    return;
-                },
+                else => return appendFormatted(ctx, "Failed to save config: {s}", .{@errorName(err)}),
             };
             defer ctx.allocator.free(path);
 
-            if (std.mem.eql(u8, req.key, "layout")) {
-                if (LayoutMode.parse(req.value)) |mode| ctx.app.setLayoutMode(mode);
-            } else if (std.mem.eql(u8, req.key, "tool_reasoning")) {
-                if (ToolReasoningMode.parse(req.value)) |mode| {
-                    ctx.app.setToolReasoningMode(mode);
-                    ctx.session.tools = tools_mod.toolsForMode(mode);
-                }
-            } else if (std.mem.eql(u8, req.key, "tool_reasoning_lines")) {
-                ctx.app.setToolReasoningLines(config_mod.parseToolReasoningLines(req.value));
-            } else if (std.mem.eql(u8, req.key, "effort")) {
-                ctx.session.reasoning_effort = switch (config_mod.parseEffortSetting(req.value)) {
-                    .level => |effort| effort,
-                    .default, .invalid => null,
-                };
-            } else if (std.mem.eql(u8, req.key, "model")) {
-                if (ctx.set_model) |model_setter| try model_setter.call(req.value);
-            }
-
-            const msg = try std.fmt.allocPrint(ctx.allocator, "Saved {s} = {s} ({s})", .{ req.key, req.value, path });
-            defer ctx.allocator.free(msg);
-            try ctx.app.appendEntry(.literal, msg);
+            try applyLiveConfigKey(ctx, req.key, req.value);
+            try appendFormatted(ctx, "Saved {s} = {s} ({s})", .{ req.key, req.value, path });
         },
         .unset => |req| {
             if (!config_mod.isKnownKey(req.key)) {
-                const msg = try std.fmt.allocPrint(ctx.allocator, "Unknown config key \"{s}\". Keys: layout, tool_reasoning, tool_reasoning_lines, effort, provider, model, base_url", .{req.key});
-                defer ctx.allocator.free(msg);
-                try ctx.app.appendEntry(.literal, msg);
-                return;
+                return appendFormatted(ctx, "Unknown config key \"{s}\". Keys: " ++ known_keys_hint, .{req.key});
             }
             const setter = ctx.set_config orelse {
                 try ctx.app.appendEntry(.literal, "Config persistence is unavailable.");
@@ -507,25 +430,39 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
             };
             const path = setter.call(ctx.allocator, req.scope, req.key, null) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    const msg = try std.fmt.allocPrint(ctx.allocator, "Failed to update config: {s}", .{@errorName(err)});
-                    defer ctx.allocator.free(msg);
-                    try ctx.app.appendEntry(.literal, msg);
-                    return;
-                },
+                else => return appendFormatted(ctx, "Failed to update config: {s}", .{@errorName(err)}),
             };
             defer ctx.allocator.free(path);
 
-            if (std.mem.eql(u8, req.key, "tool_reasoning_lines")) {
-                ctx.app.setToolReasoningLines(null);
-            } else if (std.mem.eql(u8, req.key, "effort")) {
-                ctx.session.reasoning_effort = null;
-            }
-
-            const msg = try std.fmt.allocPrint(ctx.allocator, "Unset {s} ({s})", .{ req.key, path });
-            defer ctx.allocator.free(msg);
-            try ctx.app.appendEntry(.literal, msg);
+            try applyLiveConfigKey(ctx, req.key, null);
+            try appendFormatted(ctx, "Unset {s} ({s})", .{ req.key, path });
         },
+    }
+}
+
+fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) error{OutOfMemory}!void {
+    if (std.mem.eql(u8, key, "layout")) {
+        if (maybe_value) |val| {
+            if (LayoutMode.parse(val)) |mode| ctx.app.setLayoutMode(mode);
+        }
+    } else if (std.mem.eql(u8, key, "tool_reasoning")) {
+        if (maybe_value) |val| {
+            if (ToolReasoningMode.parse(val)) |mode| {
+                ctx.app.setToolReasoningMode(mode);
+                ctx.session.tools = tools_mod.toolsForMode(mode);
+            }
+        }
+    } else if (std.mem.eql(u8, key, "tool_reasoning_lines")) {
+        ctx.app.setToolReasoningLines(if (maybe_value) |val| config_mod.parseToolReasoningLines(val) else null);
+    } else if (std.mem.eql(u8, key, "effort")) {
+        ctx.session.reasoning_effort = if (maybe_value) |val| switch (config_mod.parseEffortSetting(val)) {
+            .level => |effort| effort,
+            .default, .invalid => null,
+        } else null;
+    } else if (std.mem.eql(u8, key, "model")) {
+        if (maybe_value) |val| {
+            if (ctx.set_model) |model_setter| try model_setter.call(val);
+        }
     }
 }
 

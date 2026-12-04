@@ -1,15 +1,17 @@
 const std = @import("std");
 const annotations_mod = @import("annotations.zig");
 const codeshape = @import("codeshape.zig");
+const composer_mod = @import("composer.zig");
 const scroll_mod = @import("scroll.zig");
 const tool_card_mod = @import("tool_card.zig");
 
+const Composer = composer_mod.Composer;
 const ScrollState = scroll_mod.ScrollState;
 pub const ToolCard = tool_card_mod.ToolCard;
 pub const ToolReasoningMode = tool_card_mod.ToolReasoningMode;
 
 pub const max_line = 512;
-pub const max_pending = 16384;
+pub const max_pending = composer_mod.max_pending;
 pub const max_viewport_rows = 1024;
 pub const separator_char = "─";
 pub const prompt_prefix = "> ";
@@ -113,16 +115,6 @@ pub const MouseAction = enum {
     release,
 };
 
-const PastedBlock = struct {
-    marker: []u8,
-    content: []u8,
-
-    fn deinit(self: PastedBlock, allocator: std.mem.Allocator) void {
-        allocator.free(self.marker);
-        allocator.free(self.content);
-    }
-};
-
 pub const App = struct {
     pub const header = [5][]const u8{
         " ___  _               _          ",
@@ -154,12 +146,7 @@ pub const App = struct {
     tool_clock_ms: i64 = 0,
     last_tool_tick_sec: ?u64 = null,
     parked_count: usize = 0,
-    pending: [max_pending]u8 = undefined,
-    pending_len: usize = 0,
-    pasted_blocks: std.ArrayList(PastedBlock) = .empty,
-    next_paste_id: usize = 1,
-    paste_active: bool = false,
-    paste_buffer: std.ArrayList(u8) = .empty,
+    composer: Composer = .{},
     activity: Activity = .idle,
     scratch: [max_line]u8 = undefined,
     scratch_len: usize = 0,
@@ -181,9 +168,7 @@ pub const App = struct {
         self.annotations.deinit(self.allocator);
         self.clearRenderedRows();
         self.rendered_rows.deinit(self.allocator);
-        for (self.pasted_blocks.items) |block| block.deinit(self.allocator);
-        self.pasted_blocks.deinit(self.allocator);
-        self.paste_buffer.deinit(self.allocator);
+        self.composer.deinit(self.allocator);
         self.highlight_scratch.deinit(self.allocator);
     }
 
@@ -206,7 +191,7 @@ pub const App = struct {
     }
 
     pub fn pendingText(self: *const App) []const u8 {
-        return self.pending[0..self.pending_len];
+        return self.composer.text();
     }
 
     pub fn setColor(self: *App, enabled: bool) void {
@@ -828,7 +813,7 @@ pub const App = struct {
         if (capped_width <= prefix.len) return capped_width;
 
         const available_cols = capped_width - prefix.len;
-        const tail = self.visiblePendingTail(available_cols);
+        const tail = self.composer.visibleTail(available_cols);
         return @min(prefix.len + tail.cols + 1, capped_width);
     }
 
@@ -841,9 +826,9 @@ pub const App = struct {
         var line = FixedLine{ .buf = &self.scratch };
         line.append(prefix);
 
-        if (self.pending_len > 0) {
-            const tail = self.visiblePendingTail(available_cols);
-            appendPendingDisplay(&line, self.pending[tail.start..self.pending_len]);
+        if (!self.composer.isEmpty()) {
+            const tail = self.composer.visibleTail(available_cols);
+            line.len += self.composer.writeDisplayTail(tail.start, line.buf[line.len..]);
         } else if (self.hasSelection()) {
             self.appendPlaceholder(&line, "Add a note…", available_cols);
         } else {
@@ -860,54 +845,6 @@ pub const App = struct {
         return line.written();
     }
 
-    const PendingTail = struct {
-        start: usize,
-        cols: usize,
-    };
-
-    fn visiblePendingTail(self: *const App, available_cols: usize) PendingTail {
-        const slice = self.pending[0..self.pending_len];
-        if (slice.len == 0 or available_cols == 0) return .{ .start = slice.len, .cols = 0 };
-
-        var cols: usize = 0;
-        var pos: usize = slice.len;
-        while (pos > 0) {
-            var char_start = pos - 1;
-            while (char_start > 0 and (slice[char_start] & 0xC0) == 0x80) : (char_start -= 1) {}
-            const glyph = slice[char_start..pos];
-            const glyph_cols = pendingGlyphWidth(glyph);
-            if (cols + glyph_cols > available_cols) break;
-            cols += glyph_cols;
-            pos = char_start;
-        }
-        return .{ .start = pos, .cols = cols };
-    }
-
-    fn pendingGlyphWidth(glyph: []const u8) usize {
-        if (glyph.len == 1 and (glyph[0] == '\n' or glyph[0] == '\t')) return 1;
-        return displayWidth(glyph);
-    }
-
-    fn appendPendingDisplay(line: *FixedLine, slice: []const u8) void {
-        var idx: usize = 0;
-        while (idx < slice.len) {
-            if (slice[idx] == '\n') {
-                line.append("↵");
-                idx += 1;
-                continue;
-            }
-            if (slice[idx] == '\t') {
-                line.append(" ");
-                idx += 1;
-                continue;
-            }
-            const step = codeshape.utf8SequenceLen(slice[idx]);
-            const end = @min(idx + step, slice.len);
-            line.append(slice[idx..end]);
-            idx = end;
-        }
-    }
-
     fn appendPlaceholder(self: *const App, line: *FixedLine, text: []const u8, available_cols: usize) void {
         if (available_cols == 0) return;
         const fit = text[0..codeshape.nextColumnEnd(text, available_cols)];
@@ -918,150 +855,35 @@ pub const App = struct {
     }
 
     pub fn addPendingByte(self: *App, byte: u8) void {
-        if (self.paste_active) {
-            self.paste_buffer.append(self.allocator, byte) catch {};
-            return;
-        }
-        if (self.pending_len == max_pending) return;
-        self.pending[self.pending_len] = byte;
-        self.pending_len += 1;
+        self.composer.addByte(self.allocator, byte);
     }
 
     pub fn beginPaste(self: *App) void {
-        self.paste_active = true;
-        self.paste_buffer.clearRetainingCapacity();
+        self.composer.beginPaste();
     }
 
     pub fn finishPaste(self: *App) error{OutOfMemory}!bool {
-        if (!self.paste_active) return false;
-        self.paste_active = false;
-        const captured = try self.paste_buffer.toOwnedSlice(self.allocator);
-        defer self.allocator.free(captured);
-        return self.addPastedText(captured);
+        return self.composer.finishPaste(self.allocator);
     }
 
     pub fn addPastedText(self: *App, text: []const u8) error{OutOfMemory}!bool {
-        var normalized: std.ArrayList(u8) = .empty;
-        defer normalized.deinit(self.allocator);
-
-        var newlines: usize = 0;
-        var index: usize = 0;
-        while (index < text.len) : (index += 1) {
-            const byte = text[index];
-            if (byte == '\r') {
-                if (index + 1 < text.len and text[index + 1] == '\n') index += 1;
-                try normalized.append(self.allocator, '\n');
-                newlines += 1;
-            } else if (byte == '\n') {
-                try normalized.append(self.allocator, '\n');
-                newlines += 1;
-            } else if (byte == '\t' or (byte >= 32 and byte <= 126) or byte >= 0x80) {
-                try normalized.append(self.allocator, byte);
-            }
-        }
-
-        if (normalized.items.len == 0) return false;
-        if (newlines == 0) {
-            return self.addPendingSlice(normalized.items);
-        }
-
-        const paste_id = self.next_paste_id;
-        const unit = if (newlines == 1) "line" else "lines";
-        const marker = try std.fmt.allocPrint(self.allocator, "[paste #{d} +{d} {s}]", .{ paste_id, newlines, unit });
-        errdefer self.allocator.free(marker);
-
-        if (self.pending_len + marker.len > max_pending) {
-            self.allocator.free(marker);
-            return false;
-        }
-
-        const content = try normalized.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(content);
-
-        try self.pasted_blocks.append(self.allocator, .{
-            .marker = marker,
-            .content = content,
-        });
-        self.next_paste_id += 1;
-
-        @memcpy(self.pending[self.pending_len .. self.pending_len + marker.len], marker);
-        self.pending_len += marker.len;
-        return true;
+        return self.composer.addPastedText(self.allocator, text);
     }
 
     pub fn expandPendingText(self: *const App, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
-        const raw = self.pendingText();
-        if (self.pasted_blocks.items.len == 0) return allocator.dupe(u8, raw);
-
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-
-        var index: usize = 0;
-        while (index < raw.len) {
-            var matched: ?PastedBlock = null;
-            for (self.pasted_blocks.items) |block| {
-                if (std.mem.startsWith(u8, raw[index..], block.marker)) {
-                    matched = block;
-                    break;
-                }
-            }
-            if (matched) |block| {
-                try out.appendSlice(allocator, block.content);
-                index += block.marker.len;
-            } else {
-                try out.append(allocator, raw[index]);
-                index += 1;
-            }
-        }
-        return out.toOwnedSlice(allocator);
+        return self.composer.expandText(allocator);
     }
 
     pub fn addPendingSlice(self: *App, text: []const u8) bool {
-        var added = false;
-        var index: usize = 0;
-        while (index < text.len and self.pending_len < max_pending) : (index += 1) {
-            const byte = text[index];
-            if (byte == '\r') {
-                if (index + 1 < text.len and text[index + 1] == '\n') index += 1;
-                self.addPendingByte('\n');
-                added = true;
-            } else if (byte == '\n' or byte == '\t' or (byte >= 32 and byte <= 126) or byte >= 0x80) {
-                self.addPendingByte(byte);
-                added = true;
-            }
-        }
-        return added;
+        return self.composer.addSlice(self.allocator, text);
     }
 
     pub fn backspace(self: *App) void {
-        if (self.pending_len == 0) return;
-
-        const current = self.pending[0..self.pending_len];
-        var idx = self.pasted_blocks.items.len;
-        while (idx > 0) {
-            idx -= 1;
-            const block = self.pasted_blocks.items[idx];
-            if (std.mem.endsWith(u8, current, block.marker)) {
-                self.pending_len -= block.marker.len;
-                const removed = self.pasted_blocks.orderedRemove(idx);
-                removed.deinit(self.allocator);
-                return;
-            }
-        }
-
-        self.pending_len -= 1;
-        while (self.pending_len > 0 and (self.pending[self.pending_len] & 0xC0) == 0x80) {
-            self.pending_len -= 1;
-        }
+        self.composer.backspace(self.allocator);
     }
 
     pub fn clearPending(self: *App) void {
-        self.pending_len = 0;
-        self.paste_active = false;
-        self.paste_buffer.clearRetainingCapacity();
-        for (self.pasted_blocks.items) |block| block.deinit(self.allocator);
-        self.pasted_blocks.clearRetainingCapacity();
-        self.next_paste_id = 1;
+        self.composer.clear(self.allocator);
     }
 
     pub fn clearTranscript(self: *App) void {
@@ -1180,7 +1002,7 @@ pub const App = struct {
     }
 
     pub fn send(self: *App) error{OutOfMemory}!void {
-        if (self.pending_len == 0) return;
+        if (self.composer.isEmpty()) return;
         const expanded = try self.expandPendingText(self.allocator);
         defer self.allocator.free(expanded);
         try self.appendEntry(.user_prose, expanded);
@@ -1470,7 +1292,7 @@ test "collapses multiline pastes into [paste #N +M lines] markers, expands on su
 
     try app.send();
     try std.testing.expectEqualStrings("Explain: line 1\nline 2\nline 3\nline 4", app.entryText(0));
-    try std.testing.expectEqual(@as(usize, 0), app.pending_len);
+    try std.testing.expectEqual(@as(usize, 0), app.pendingText().len);
 
     for ("Explain: ") |b| app.addPendingByte(b);
     try std.testing.expect(try app.addPastedText("a\nb"));
@@ -1478,7 +1300,7 @@ test "collapses multiline pastes into [paste #N +M lines] markers, expands on su
 
     app.backspace();
     try std.testing.expectEqualStrings("Explain: ", app.pendingText());
-    try std.testing.expectEqual(@as(usize, 0), app.pasted_blocks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.composer.pasted_blocks.items.len);
 
     try std.testing.expect(try app.addPastedText("single line stays inline"));
     try std.testing.expectEqualStrings("Explain: single line stays inline", app.pendingText());
