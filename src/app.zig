@@ -124,9 +124,12 @@ const PastedBlock = struct {
 };
 
 pub const App = struct {
-    pub const header = [2][]const u8{
-        "simplex chat",
-        "Type a message and press Enter. Ctrl-C quits.",
+    pub const header = [5][]const u8{
+        " ___  _               _          ",
+        "/ __|(_) _ __   _ __ | | ___ __ __",
+        "\\__ \\| || '  \\ | '_ \\| |/ -_)\\ \\ /",
+        "|___/|_||_|_|_|| .__/|_|\\___|/_\\_\\",
+        "               |_|               ",
     };
 
     allocator: std.mem.Allocator,
