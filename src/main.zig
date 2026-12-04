@@ -259,7 +259,11 @@ const Runtime = struct {
                 const old_window = self.window;
                 self.window = new_window;
                 self.app.resize(old_window, new_window);
-                self.screen.invalidate();
+                if (self.terminal != null) {
+                    self.screen.prepareResize(self.io);
+                } else {
+                    self.screen.invalidate();
+                }
                 outcome.dirty = true;
             },
             .submit => {

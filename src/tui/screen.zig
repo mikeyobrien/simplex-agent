@@ -13,6 +13,8 @@ pub const ansi = struct {
     pub const disable_mouse = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
     pub const enable_bracketed_paste = "\x1b[?2004h";
     pub const disable_bracketed_paste = "\x1b[?2004l";
+    pub const enable_in_band_resize = "\x1b[?2048h";
+    pub const disable_in_band_resize = "\x1b[?2048l";
     pub const begin_sync_update = "\x1b[?2026h";
     pub const end_sync_update = "\x1b[?2026l";
     pub const hide_cursor = "\x1b[?25l";
@@ -89,6 +91,11 @@ pub const Screen = struct {
         self.last_window = null;
         self.last_geom = null;
         self.last_state_key = null;
+    }
+
+    pub fn prepareResize(self: *Screen, io: std.Io) void {
+        writeStdout(io, ansi.hide_cursor) catch {};
+        self.invalidate();
     }
 
     pub fn render(self: *Screen, io: std.Io, app: *App, window: Window) !void {
@@ -212,19 +219,19 @@ pub const Screen = struct {
 };
 
 pub fn enterAltScreen(io: std.Io) !void {
-    try writeStdout(io, ansi.enter_alt_screen ++ ansi.enable_mouse ++ ansi.enable_bracketed_paste);
+    try writeStdout(io, ansi.enter_alt_screen ++ ansi.enable_mouse ++ ansi.enable_bracketed_paste ++ ansi.enable_in_band_resize);
 }
 
 pub fn suspendAltScreen(io: std.Io) !void {
-    try writeStdout(io, ansi.disable_bracketed_paste ++ ansi.disable_mouse ++ ansi.show_cursor ++ ansi.leave_alt_screen);
+    try writeStdout(io, ansi.disable_in_band_resize ++ ansi.disable_bracketed_paste ++ ansi.disable_mouse ++ ansi.show_cursor ++ ansi.leave_alt_screen);
 }
 
 pub fn resumeAltScreen(io: std.Io) !void {
-    try writeStdout(io, ansi.enter_alt_screen ++ ansi.enable_mouse ++ ansi.enable_bracketed_paste);
+    try writeStdout(io, ansi.enter_alt_screen ++ ansi.enable_mouse ++ ansi.enable_bracketed_paste ++ ansi.enable_in_band_resize);
 }
 
 pub fn leaveAltScreenAndPrintViewport(io: std.Io, app: *App, window: Window) !void {
-    try writeStdout(io, ansi.disable_bracketed_paste ++ ansi.disable_mouse ++ ansi.show_cursor ++ ansi.leave_alt_screen);
+    try writeStdout(io, ansi.disable_in_band_resize ++ ansi.disable_bracketed_paste ++ ansi.disable_mouse ++ ansi.show_cursor ++ ansi.leave_alt_screen);
 
     for (0..window.rows) |row| {
         const line = app.rowText(window, row);

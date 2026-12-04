@@ -27,7 +27,7 @@ const key = struct {
 
 const escape_followup_timeout_ms: i32 = 25;
 const csi_byte_timeout_ms: i32 = 10;
-const max_csi_bytes: usize = 32;
+const max_csi_bytes: usize = 48;
 const input_buffer_capacity: usize = 4096;
 
 pub const MouseKind = enum {
@@ -471,6 +471,10 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         return null;
     }
 
+    if (final_byte == 't') {
+        if (parseInBandResizeEvent(params)) |window| return .{ .resized = window };
+    }
+
     if (final_byte == 'u') {
         if (parseCsiUEvent(params)) |event| return event;
     }
@@ -524,6 +528,18 @@ fn parseModifiedNavEvent(params: []const u8, final_byte: u8) ?Event {
         'B' => .{ .scroll = .down_line },
         else => null,
     };
+}
+
+fn parseInBandResizeEvent(params: []const u8) ?Window {
+    var parts = std.mem.splitScalar(u8, params, ';');
+    const tag = parts.next() orelse return null;
+    if (!std.mem.eql(u8, tag, "48")) return null;
+    const rows_field = parts.next() orelse return null;
+    const cols_field = parts.next() orelse return null;
+    const rows = std.fmt.parseInt(usize, rows_field, 10) catch return null;
+    const cols = std.fmt.parseInt(usize, cols_field, 10) catch return null;
+    if (rows == 0 or cols == 0) return null;
+    return .{ .rows = rows, .cols = cols };
 }
 
 fn parseCsiUEvent(params: []const u8) ?Event {
@@ -831,4 +847,16 @@ test "decodes bracketed paste with multiline CRLF, UTF-8, and embedded Ctrl-C wi
     ctrl_g_term.input.data[0] = 7;
     ctrl_g_term.input.end = 1;
     try std.testing.expectEqual(Event.open_editor, ctrl_g_term.tryNextBufferedEvent().?);
+}
+
+test "parses DEC mode 2048 in-band resize CSI reports and ignores non-48 or zero-sized reports" {
+    const with_pixels = parseCsiEvent("48;42;120;1008;1440", 't').?;
+    try std.testing.expectEqual(Event{ .resized = .{ .rows = 42, .cols = 120 } }, with_pixels);
+
+    const cells_only = parseCsiEvent("48;24;80", 't').?;
+    try std.testing.expectEqual(Event{ .resized = .{ .rows = 24, .cols = 80 } }, cells_only);
+
+    try std.testing.expect(parseCsiEvent("48;0;80;0;0", 't') == null);
+    try std.testing.expect(parseCsiEvent("48;24;0;0;0", 't') == null);
+    try std.testing.expect(parseCsiEvent("8;24;80", 't') == null);
 }
