@@ -177,7 +177,7 @@ pub fn formatProseStyled(
 
     var shaped_rows: std.ArrayList(ShapedRow) = .empty;
     defer {
-        for (shaped_rows.items) |row| allocator.free(row.text);
+        for (shaped_rows.items) |*row| allocator.free(row.text);
         shaped_rows.deinit(allocator);
     }
 
@@ -215,7 +215,7 @@ pub fn formatProseStyled(
     };
     const has_prefix = options.first_prefix.len > 0 or options.rest_prefix.len > 0;
     var emitted_index: usize = 0;
-    for (shaped_rows.items) |row| {
+    for (shaped_rows.items) |*row| {
         const body = if (options.color)
             try highlight.highlightRowWithOptions(allocator, row, highlight_opts)
         else
@@ -408,9 +408,9 @@ fn appendAnsiWrapped(
     }
 }
 
-fn formatPlainRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
+fn formatPlainRow(allocator: std.mem.Allocator, row: *const ShapedRow) error{OutOfMemory}![]u8 {
     if (row.kind == .table_header or row.kind == .table_row) {
-        const highlighted = try highlight.highlightRow(allocator, row);
+        const highlighted = try highlight.highlightRowWithOptions(allocator, row, .{});
         defer allocator.free(highlighted);
         return stripAnsi(allocator, highlighted);
     }
@@ -919,12 +919,12 @@ fn shapeListItem(
 
     var inner_rows: std.ArrayList(ShapedRow) = .empty;
     defer {
-        for (inner_rows.items) |row| allocator.free(row.text);
+        for (inner_rows.items) |*row| allocator.free(row.text);
         inner_rows.deinit(allocator);
     }
     try shapeProseParagraph(allocator, &inner_rows, parsed.body, body_viewport, body_width, layout, 0);
 
-    for (inner_rows.items, 0..) |inner, line_index| {
+    for (inner_rows.items, 0..) |*inner, line_index| {
         const prefix = if (line_index == 0) marker_prefix else continuation_indent;
         try out.append(allocator, .{
             .text = try std.mem.concat(allocator, u8, &.{ prefix, inner.text }),
@@ -979,7 +979,7 @@ fn shapeProseParagraph(
             const segments = try splitClauses(allocator, chunk.text);
             defer freeClauses(allocator, segments);
 
-            for (segments) |segment| {
+            for (segments) |*segment| {
                 const depth = if (layout.usesCodeShapeIndent())
                     (if (first_segment) 0 else @max(@as(usize, 1), segment.depth))
                 else
@@ -1214,9 +1214,9 @@ fn splitParentheticalChunks(allocator: std.mem.Allocator, sentence: []const u8) 
 
     var outer: std.ArrayList(Span) = .empty;
     defer outer.deinit(allocator);
-    for (pairs.items) |pair| {
+    for (pairs.items) |*pair| {
         if (outer.items.len == 0 or pair.start >= outer.items[outer.items.len - 1].end) {
-            try outer.append(allocator, pair);
+            try outer.append(allocator, pair.*);
         }
     }
 
@@ -1227,7 +1227,7 @@ fn splitParentheticalChunks(allocator: std.mem.Allocator, sentence: []const u8) 
     }
 
     var last: usize = 0;
-    for (outer.items) |pair| {
+    for (outer.items) |*pair| {
         const inner_cols = displayWidth(sentence[pair.start + 1 .. pair.end - 1]);
         if (inner_cols < min_parenthetical_inner_cols) continue;
 
@@ -1287,7 +1287,7 @@ fn splitClauses(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemor
 
     var segments: std.ArrayList(ClauseSegment) = .empty;
     errdefer {
-        for (segments.items) |seg| allocator.free(seg.text);
+        for (segments.items) |*seg| allocator.free(seg.text);
         segments.deinit(allocator);
     }
 

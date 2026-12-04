@@ -93,9 +93,9 @@ pub const Entry = struct {
         return self.kind == .tool_card or self.kind == .delegation_queued;
     }
 
-    fn deinit(self: Entry, allocator: std.mem.Allocator) void {
+    fn deinit(self: *const Entry, allocator: std.mem.Allocator) void {
         allocator.free(self.text);
-        if (self.tool_card) |card| card.deinit(allocator);
+        if (self.tool_card) |*card| card.deinit(allocator);
         if (self.delegation_id) |id| allocator.free(id);
     }
 };
@@ -304,9 +304,9 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
-        for (self.entries.items) |entry| entry.deinit(self.allocator);
+        for (self.entries.items) |*entry| entry.deinit(self.allocator);
         self.entries.deinit(self.allocator);
-        for (self.annotations.items) |annotation| {
+        for (self.annotations.items) |*annotation| {
             annotation.deinit(self.allocator);
         }
         self.annotations.deinit(self.allocator);
@@ -545,7 +545,7 @@ pub const App = struct {
 
     pub fn pendingAnnotationCount(self: *const App) usize {
         var count: usize = 0;
-        for (self.annotations.items) |annotation| {
+        for (self.annotations.items) |*annotation| {
             if (!annotation.submitted) count += 1;
         }
         return count;
@@ -615,7 +615,7 @@ pub const App = struct {
                 const rendered_index = self.renderedIndexAt(window, row) orelse {
                     return self.clearSelection();
                 };
-                const target = self.rendered_rows.items[rendered_index];
+                const target = &self.rendered_rows.items[rendered_index];
                 const entry_index = target.entry_index orelse return self.clearSelection();
                 const plain_cols = displayWidth(target.plain);
                 if (plain_cols == 0) return self.clearSelection();
@@ -635,7 +635,7 @@ pub const App = struct {
                 var sel = self.selection orelse return false;
                 if (!sel.dragging) return false;
                 const rendered_index = self.renderedIndexAt(window, row) orelse return false;
-                const target = self.rendered_rows.items[rendered_index];
+                const target = &self.rendered_rows.items[rendered_index];
                 if (target.entry_index != sel.entry_index) return false;
 
                 const plain_cols = displayWidth(target.plain);
@@ -651,7 +651,7 @@ pub const App = struct {
                 var sel = self.selection orelse return false;
                 if (!sel.dragging) return false;
                 if (self.renderedIndexAt(window, row)) |rendered_index| {
-                    const target = self.rendered_rows.items[rendered_index];
+                    const target = &self.rendered_rows.items[rendered_index];
                     if (target.entry_index == sel.entry_index) {
                         const plain_cols = displayWidth(target.plain);
                         sel.focus_row = rendered_index;
@@ -743,7 +743,7 @@ pub const App = struct {
 
         var row = bounds.start_row;
         while (row <= bounds.end_row and row < self.rendered_rows.items.len) : (row += 1) {
-            const rendered = self.rendered_rows.items[row];
+            const rendered = &self.rendered_rows.items[row];
             if (rendered.entry_index != sel.entry_index) continue;
             const plain_cols = displayWidth(rendered.plain);
             const range = sel.rangeForRow(row, plain_cols) orelse continue;
@@ -791,7 +791,7 @@ pub const App = struct {
 
         var entry_index = self.rendered_entry_count;
         while (entry_index < self.entries.items.len) : (entry_index += 1) {
-            const entry = self.entries.items[entry_index];
+            const entry = &self.entries.items[entry_index];
             if (entry.kind == .assistant_reasoning and !self.show_reasoning) continue;
 
             const prev_is_tool = self.rendered_rows.items.len > 0 and blk: {
@@ -830,9 +830,9 @@ pub const App = struct {
             defer codeshape.freeRows(self.allocator, base_rows);
 
             entry_notes.clearRetainingCapacity();
-            for (self.annotations.items) |annotation| {
+            for (self.annotations.items) |*annotation| {
                 if (annotation.entry_index == entry_index) {
-                    try entry_notes.append(self.allocator, annotation);
+                    try entry_notes.append(self.allocator, annotation.*);
                 }
             }
 
@@ -1153,7 +1153,7 @@ pub const App = struct {
             }
         } else if (anchor.entry_index) |entry_idx| {
             var entry_start: ?usize = null;
-            for (self.rendered_rows.items, 0..) |row, row_idx| {
+            for (self.rendered_rows.items, 0..) |*row, row_idx| {
                 if (row.entry_index == entry_idx) {
                     entry_start = row_idx;
                     break;
@@ -1910,9 +1910,9 @@ pub const App = struct {
     }
 
     pub fn clearTranscript(self: *App) void {
-        for (self.entries.items) |entry| entry.deinit(self.allocator);
+        for (self.entries.items) |*entry| entry.deinit(self.allocator);
         self.entries.clearRetainingCapacity();
-        for (self.annotations.items) |annotation| {
+        for (self.annotations.items) |*annotation| {
             annotation.deinit(self.allocator);
         }
         self.annotations.clearRetainingCapacity();
@@ -1933,7 +1933,7 @@ pub const App = struct {
     pub fn toggleToolsExpanded(self: *App) bool {
         self.tools_expanded = !self.tools_expanded;
         var has_tool_card = false;
-        for (self.entries.items) |entry| {
+        for (self.entries.items) |*entry| {
             if (entry.kind == .tool_card) {
                 has_tool_card = true;
                 break;
@@ -1993,9 +1993,9 @@ pub const App = struct {
         var idx = self.entries.items.len;
         while (idx > 0) {
             idx -= 1;
-            const entry = self.entries.items[idx];
+            const entry = &self.entries.items[idx];
             if (entry.kind == .tool_card) {
-                if (entry.tool_card) |card| {
+                if (entry.tool_card) |*card| {
                     if (card.state == .running and card.depth == depth and std.mem.eql(u8, card.tool_name, tool_name)) {
                         return idx;
                     }
@@ -2029,9 +2029,9 @@ pub const App = struct {
         var idx = self.entries.items.len;
         while (idx > 0) {
             idx -= 1;
-            const entry = self.entries.items[idx];
+            const entry = &self.entries.items[idx];
             if (entry.kind == .tool_card) {
-                if (entry.tool_card) |card| {
+                if (entry.tool_card) |*card| {
                     if (card.state == .running) {
                         running_index = idx;
                         break;
@@ -2040,7 +2040,7 @@ pub const App = struct {
             }
         }
         const active_idx = running_index orelse return false;
-        const card = self.entries.items[active_idx].tool_card.?;
+        const card = &self.entries.items[active_idx].tool_card.?;
         const elapsed_sec = card.effectiveElapsedMs(now_ms) / 1000;
         if (self.last_tool_tick_sec == elapsed_sec) return false;
 
@@ -2066,7 +2066,7 @@ pub const App = struct {
         self.auto_anchor_row = null;
         self.auto_anchor_end = null;
         if (!self.needs_full_layout and entry_index < self.rendered_entry_count) {
-            for (self.rendered_rows.items, 0..) |row, row_idx| {
+            for (self.rendered_rows.items, 0..) |*row, row_idx| {
                 if (row.entry_index == entry_index) {
                     self.auto_anchor_row = row_idx;
                     var end_idx = row_idx + 1;
@@ -2209,7 +2209,7 @@ pub const App = struct {
 
     fn truncateRenderedFromEntry(self: *App, entry_index: usize) void {
         while (self.rendered_rows.items.len > 0) {
-            const last = self.rendered_rows.items[self.rendered_rows.items.len - 1];
+            const last = &self.rendered_rows.items[self.rendered_rows.items.len - 1];
             if (last.entry_index) |row_entry| {
                 if (row_entry < entry_index) break;
             }
@@ -2233,7 +2233,7 @@ pub const App = struct {
     }
 
     fn clearRenderedRows(self: *App) void {
-        for (self.rendered_rows.items) |row| {
+        for (self.rendered_rows.items) |*row| {
             self.allocator.free(row.text);
             self.allocator.free(row.plain);
         }
@@ -2306,7 +2306,7 @@ pub const App = struct {
         const index = first_visible + offset;
         if (index >= total) return "";
 
-        const rendered = self.rendered_rows.items[index];
+        const rendered = &self.rendered_rows.items[index];
         if (self.selection) |sel| {
             if (!sel.isCollapsed() and rendered.entry_index == sel.entry_index) {
                 const plain_cols = displayWidth(rendered.plain);

@@ -621,12 +621,12 @@ pub const HighlightOptions = struct {
 };
 
 pub fn highlightRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
-    return highlightRowWithOptions(allocator, row, .{});
+    return highlightRowWithOptions(allocator, &row, .{});
 }
 
 pub fn highlightRowWithOptions(
     allocator: std.mem.Allocator,
-    row: ShapedRow,
+    row: *const ShapedRow,
     opts: HighlightOptions,
 ) error{OutOfMemory}![]u8 {
     if (row.quote_depth > 0) {
@@ -635,10 +635,10 @@ pub fn highlightRowWithOptions(
     return highlightInnerRow(allocator, row, opts);
 }
 
-fn highlightQuotedRow(allocator: std.mem.Allocator, row: ShapedRow, opts: HighlightOptions) error{OutOfMemory}![]u8 {
-    var inner_row = row;
+fn highlightQuotedRow(allocator: std.mem.Allocator, row: *const ShapedRow, opts: HighlightOptions) error{OutOfMemory}![]u8 {
+    var inner_row = row.*;
     inner_row.quote_depth = 0;
-    const inner = try highlightInnerRow(allocator, inner_row, opts);
+    const inner = try highlightInnerRow(allocator, &inner_row, opts);
     defer allocator.free(inner);
 
     if (inner.len == 0) return try allocator.dupe(u8, "");
@@ -654,7 +654,7 @@ fn highlightQuotedRow(allocator: std.mem.Allocator, row: ShapedRow, opts: Highli
     return out.toOwnedSlice(allocator);
 }
 
-fn highlightInnerRow(allocator: std.mem.Allocator, row: ShapedRow, opts: HighlightOptions) error{OutOfMemory}![]u8 {
+fn highlightInnerRow(allocator: std.mem.Allocator, row: *const ShapedRow, opts: HighlightOptions) error{OutOfMemory}![]u8 {
     return switch (row.kind) {
         .blank, .literal => allocator.dupe(u8, row.text),
         .fence, .rule => wrapColor(allocator, palette.muted, row.text),
