@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Simplex · delegation transcript peek</title>
+<style>
+:root{color-scheme:dark;font:16px/1.55 ui-monospace,monospace;background:#12171b;color:#e3e9ec}*{box-sizing:border-box}body{max-width:52rem;margin:auto;padding:clamp(.7rem,3vw,2rem)}h1,h2{font-size:1.15rem}small,.muted{color:#aabac1}button,textarea{font:inherit;color:inherit}button{cursor:pointer;background:#23373b;border:1px solid #64868a;border-radius:.3em;padding:.25em .55em}button.ref{font-weight:600;color:#a9f3de;max-width:100%;overflow-wrap:anywhere}button:focus-visible,textarea:focus-visible{outline:2px solid #fcda86;outline-offset:2px}textarea{display:block;width:100%;margin-top:.35em;background:#181f23;border:1px solid #78888e;padding:.55em}article{padding:.65rem 0;border-bottom:1px solid #36454d}code{overflow-wrap:anywhere}.events{max-height:55vh;overflow:auto;padding-left:2rem}dialog{width:min(42rem,96vw);max-height:95vh;color:inherit;background:#192229;border:1px solid #749393;border-radius:.4rem}dialog::backdrop{background:#000b}label{display:block;margin-top:1.4rem}@media(max-width:36rem){dialog{margin:0;width:100%;height:100%;max-width:100%;max-height:100%;border:0;border-radius:0}.events{max-height:65vh}}
+#instruction{display:block;margin-top:.3rem;width:100%;box-sizing:border-box;color:inherit;background:#181f23;border:1px solid #78888e;padding:.55rem;font:inherit}#steerStatus:empty{display:none}#steerForm label{margin-top:.5rem}
+</style>
+<main><h1>Simplex · delegation handback</h1><small>Interactive design prototype · example data, no live workers</small><section id="messages" aria-label="Main thread"></section><label>Chat draft <textarea id="draft" rows="2" placeholder="Type here, then open a reference above."></textarea></label></main>
+<dialog id="peek" aria-labelledby="title"><button id="back" type="button">← Back to message</button><h2 id="title"></h2><p id="state" class="muted"></p><ol id="events" class="events" aria-label="User-visible transcript" tabindex="0"></ol><p id="steerStatus" role="status"></p><button id="steer" type="button" hidden></button>
+<form id="steerForm" hidden><label id="steerLabel" for="instruction"></label><input id="instruction" type="text" autocomplete="off" placeholder="e.g. Compare Linux launches only"><p><button id="sendSteer" type="submit">Send instruction</button> <button id="cancelSteer" type="button">Cancel</button></p></form></dialog>
+<script>
+'use strict';
+// Fixture for the authorized workspace registry; the renderer never resolves paths from prose.
+const jobs = new Map([['dlg_7k2',{handle:'#7',title:'Diagnose cold starts',state:'Needs you · fix not authorized',events:[['Request','Find why Linux cold starts are slow. Diagnose only.'],['Worker','Compared a warm launch with a cold launch on the same host.'],['Recorded evidence','Cold launch: cache initialization 860 ms; warm launch: 42 ms.'],['Handback','Cache initialization accounts for most of the difference. Apply a fix? Approval is still pending.']]}]]);
+const $ = id => document.getElementById(id);
+const messages = [[['prose','The trace is ready in [[delegation:dlg_7k2]].']],[['prose','Cache initialization dominates the sample. Reopen [[delegation:dlg_7k2]] to inspect the evidence.']],[['prose','Literal syntax: '],['code','[[delegation:dlg_7k2]]'],['prose','. A result no longer available here: [[delegation:dlg_missing]].']]];
+let origin = null, openId = null;
+// This prototype stores instructions by job, not by link occurrence or dialog instance.
+const steers = new Map();
+function closeSteer(refocus) {
+  $('steerForm').hidden=true; $('instruction').value=''; $('steer').hidden=!jobs.has(openId);
+  if(refocus && !$('steer').hidden) $('steer').focus();
+}
+function showSteerStatus() {
+  const history=steers.get(openId) ?? [];
+  $('steerStatus').textContent=history.length ? 'Last instruction: '+history[history.length-1]+' · Sent · not yet acknowledged (demo)' : '';
+}
+$('steer').addEventListener('click',()=>{if(!jobs.has(openId))return; $('steer').hidden=true; $('steerForm').hidden=false; $('instruction').focus();});
+$('cancelSteer').addEventListener('click',()=>closeSteer(true));
+$('peek').addEventListener('cancel',e=>{if(!$('steerForm').hidden){e.preventDefault();closeSteer(true);}});
+$('steerForm').addEventListener('submit',e=>{
+  e.preventDefault(); const value=$('instruction').value.trim(); if(!value||$('steerForm').hidden||!jobs.has(openId))return;
+  const history=steers.get(openId) ?? []; history.push(value); steers.set(openId,history);
+  closeSteer(true); showSteerStatus();
+});
+function openJob(id, button) {
+  const draft=$('draft'); origin={button,start:draft.selectionStart,end:draft.selectionEnd,dir:draft.selectionDirection};
+  openId=id; const job=jobs.get(id); closeSteer(false); showSteerStatus();
+  if(job){$('steer').textContent='Steer '+job.handle; $('steerLabel').textContent='One instruction for '+job.handle+' '+job.title;}
+  $('events').replaceChildren(); $('title').textContent=job ? job.handle+' '+job.title : 'Delegation unavailable'; $('state').textContent=job ? job.state : '';
+  for(const [who,what] of job?.events ?? []) {const li=document.createElement('li');const role=document.createElement('strong');role.textContent=who+': ';li.append(role,what);$('events').append(li);}
+  $('peek').showModal(); $('back').focus(); $('events').scrollTop=$('events').scrollHeight;
+}
+function renderSegment(parent, kind, value) {
+  if(kind!=='prose'){const code=document.createElement('code');code.textContent=value;parent.append(code);return;}
+  const re=/\[\[delegation:([A-Za-z0-9_-]{1,64})\]\]/g; let start=0;
+  for(const m of value.matchAll(re)){parent.append(value.slice(start,m.index));const id=m[1],job=jobs.get(id);
+    if(job){const btn=document.createElement('button');btn.type='button';btn.className='ref';btn.textContent='↳ '+job.handle+' '+job.title;btn.setAttribute('aria-label','Read transcript: '+job.handle+' '+job.title);btn.setAttribute('aria-haspopup','dialog');btn.addEventListener('click',()=>openJob(id,btn));parent.append(btn);}
+    else {const span=document.createElement('span');span.className='muted';span.textContent='[delegation unavailable]';parent.append(span);} start=m.index+m[0].length;
+  }parent.append(value.slice(start));
+}
+for(const segments of messages){const a=document.createElement('article');for(const [kind,value] of segments)renderSegment(a,kind,value);$('messages').append(a);}
+$('back').addEventListener('click',()=>$('peek').close());
+$('peek').addEventListener('close',()=>{openId=null;closeSteer(false);if(origin){$('draft').setSelectionRange(origin.start,origin.end,origin.dir);origin.button.focus({preventScroll:true});origin=null;}});
+</script></html>

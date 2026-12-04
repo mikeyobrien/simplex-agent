@@ -6,6 +6,7 @@ const Dir = Io.Dir;
 const File = Io.File;
 const Crc32 = std.hash.Crc32;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const DelegationQueued = @import("../orchestrator/queued.zig").Queued;
 
 pub const Offset = u64;
 pub const WriteError = error{EventLogWriteFailed};
@@ -141,6 +142,10 @@ pub const Event = union(enum) {
         text_blob: ?[]const u8 = null,
         text_truncated: bool = false,
         elapsed_ms: u64 = 0,
+    },
+    delegation_queued: struct {
+        execution: Offset,
+        queued: DelegationQueued,
     },
     park_event: struct {
         execution: Offset,
@@ -830,6 +835,7 @@ pub const Log = struct {
         recall_result: struct { call: Offset },
         mcp_call: struct { execution: Offset },
         mcp_result: struct { call: Offset },
+        delegation_queued: struct { execution: Offset },
         park_event: struct { execution: Offset },
         turn_end: struct { request: Offset },
     };
@@ -938,6 +944,7 @@ pub const Log = struct {
             .recall_result => |e| .{ e.call, .recall_call, true },
             .mcp_call => |e| .{ e.execution, .execution, false },
             .mcp_result => |e| .{ e.call, .mcp_call, true },
+            .delegation_queued => |e| .{ e.execution, .execution, false },
             .park_event => |e| .{ e.execution, .execution, false },
             .turn_end => |e| .{ e.request, .user_request, false },
         };
@@ -976,6 +983,7 @@ pub const Log = struct {
             .recall_result => |e| .{ e.call, .recall_call, true },
             .mcp_call => |e| .{ e.execution, .execution, false },
             .mcp_result => |e| .{ e.call, .mcp_call, true },
+            .delegation_queued => |e| .{ e.execution, .execution, false },
             .park_event => |e| .{ e.execution, .execution, false },
             .turn_end => |e| .{ e.request, .user_request, false },
         };
@@ -1096,28 +1104,27 @@ pub fn detectWorkspaceMeta(allocator: Allocator, io: Io, workspace: Dir) error{O
     };
 }
 
-pub const ForkRole = enum {
-    user,
-    assistant,
-};
+pub const ForkedEntry = union(enum) {
+    user: []u8,
+    assistant: []u8,
+    delegation_queued: DelegationQueued,
 
-pub const ForkedMessage = struct {
-    role: ForkRole,
-    text: []u8,
-
-    pub fn deinit(self: ForkedMessage, allocator: Allocator) void {
-        allocator.free(self.text);
+    pub fn deinit(self: ForkedEntry, allocator: Allocator) void {
+        switch (self) {
+            .user, .assistant => |text| allocator.free(text),
+            .delegation_queued => |queued| queued.deinit(allocator),
+        }
     }
 };
 
 pub const ForkSnapshot = struct {
     parent_session_id: []u8,
-    messages: []ForkedMessage,
+    entries: []ForkedEntry,
 
     pub fn deinit(self: ForkSnapshot, allocator: Allocator) void {
         allocator.free(self.parent_session_id);
-        for (self.messages) |m| m.deinit(allocator);
-        allocator.free(self.messages);
+        for (self.entries) |entry| entry.deinit(allocator);
+        allocator.free(self.entries);
     }
 };
 
@@ -1128,12 +1135,12 @@ const SessionTranscriptScan = struct {
     allocator: Allocator,
     forked_from: ?[]u8 = null,
     saw_user_request: bool = false,
-    messages: std.ArrayList(ForkedMessage) = .empty,
+    entries: std.ArrayList(ForkedEntry) = .empty,
 
     fn deinit(self: *SessionTranscriptScan) void {
         if (self.forked_from) |f| self.allocator.free(f);
-        for (self.messages.items) |m| m.deinit(self.allocator);
-        self.messages.deinit(self.allocator);
+        for (self.entries.items) |entry| entry.deinit(self.allocator);
+        self.entries.deinit(self.allocator);
     }
 
     fn onRecord(self: *SessionTranscriptScan, _: Offset, rec: Record) anyerror!void {
@@ -1151,22 +1158,22 @@ const SessionTranscriptScan = struct {
                 const trimmed = std.mem.trim(u8, req.text, " \t\r\n");
                 if (trimmed.len > 0) {
                     self.saw_user_request = true;
-                    try self.messages.append(self.allocator, .{
-                        .role = .user,
-                        .text = try self.allocator.dupe(u8, req.text),
-                    });
+                    try self.entries.ensureUnusedCapacity(self.allocator, 1);
+                    self.entries.appendAssumeCapacity(.{ .user = try self.allocator.dupe(u8, req.text) });
                 }
             },
             .model_reply => |reply| {
                 if (reply.kind == .answer) {
                     const trimmed = std.mem.trim(u8, reply.text, " \t\r\n");
                     if (trimmed.len > 0) {
-                        try self.messages.append(self.allocator, .{
-                            .role = .assistant,
-                            .text = try self.allocator.dupe(u8, reply.text),
-                        });
+                        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+                        self.entries.appendAssumeCapacity(.{ .assistant = try self.allocator.dupe(u8, reply.text) });
                     }
                 }
+            },
+            .delegation_queued => |event| {
+                try self.entries.ensureUnusedCapacity(self.allocator, 1);
+                self.entries.appendAssumeCapacity(.{ .delegation_queued = try event.queued.clone(self.allocator) });
             },
             else => {},
         }
@@ -1235,7 +1242,7 @@ pub fn loadLatestSessionFork(allocator: Allocator, io: Io, workspace: Dir) !?For
     }
 
     const parent_id = latest_sid orelse return null;
-    var segments: std.ArrayList(std.ArrayList(ForkedMessage)) = .empty;
+    var segments: std.ArrayList(std.ArrayList(ForkedEntry)) = .empty;
     defer {
         for (segments.items) |*seg| {
             for (seg.items) |m| m.deinit(allocator);
@@ -1255,8 +1262,8 @@ pub fn loadLatestSessionFork(allocator: Allocator, io: Io, workspace: Dir) !?For
     latest_scan.?.forked_from = null;
     defer if (next_parent) |p| allocator.free(p);
 
-    try segments.append(allocator, latest_scan.?.messages);
-    latest_scan.?.messages = .empty;
+    try segments.append(allocator, latest_scan.?.entries);
+    latest_scan.?.entries = .empty;
 
     var depth: usize = 1;
     while (next_parent) |ancestor_id| : (depth += 1) {
@@ -1277,15 +1284,15 @@ pub fn loadLatestSessionFork(allocator: Allocator, io: Io, workspace: Dir) !?For
         };
         const older_parent = ancestor_scan.forked_from;
         ancestor_scan.forked_from = null;
-        try segments.append(allocator, ancestor_scan.messages);
-        ancestor_scan.messages = .empty;
+        try segments.append(allocator, ancestor_scan.entries);
+        ancestor_scan.entries = .empty;
         ancestor_scan.deinit();
 
         allocator.free(ancestor_id);
         next_parent = older_parent;
     }
 
-    var combined: std.ArrayList(ForkedMessage) = .empty;
+    var combined: std.ArrayList(ForkedEntry) = .empty;
     errdefer {
         for (combined.items) |m| m.deinit(allocator);
         combined.deinit(allocator);
@@ -1295,25 +1302,31 @@ pub fn loadLatestSessionFork(allocator: Allocator, io: Io, workspace: Dir) !?For
     while (seg_idx > 0) {
         seg_idx -= 1;
         const seg = &segments.items[seg_idx];
-        for (seg.items) |m| {
-            try combined.append(allocator, m);
-        }
+        try combined.appendSlice(allocator, seg.items);
         seg.clearRetainingCapacity();
     }
 
-    if (combined.items.len > max_fork_messages) {
-        const drop = combined.items.len - max_fork_messages;
-        for (combined.items[0..drop]) |m| m.deinit(allocator);
-        std.mem.copyForwards(ForkedMessage, combined.items[0..max_fork_messages], combined.items[drop..]);
-        combined.shrinkRetainingCapacity(max_fork_messages);
+    var messages: usize = 0;
+    var cursor = combined.items.len;
+    while (cursor > 0) {
+        cursor -= 1;
+        if (combined.items[cursor] == .delegation_queued) continue;
+        messages += 1;
+        if (messages == max_fork_messages) {
+            while (cursor > 0 and combined.items[cursor - 1] == .delegation_queued) cursor -= 1;
+            for (combined.items[0..cursor]) |entry| entry.deinit(allocator);
+            const kept = combined.items[cursor..];
+            std.mem.copyForwards(ForkedEntry, combined.items[0..kept.len], kept);
+            combined.shrinkRetainingCapacity(kept.len);
+            break;
+        }
     }
 
     const owned_parent = try allocator.dupe(u8, parent_id);
     errdefer allocator.free(owned_parent);
-    const messages = try combined.toOwnedSlice(allocator);
     return .{
         .parent_session_id = owned_parent,
-        .messages = messages,
+        .entries = try combined.toOwnedSlice(allocator),
     };
 }
 
@@ -2290,13 +2303,9 @@ test "loadLatestSessionFork skips empty sessions, follows fork chain, and replay
     defer snap.deinit(allocator);
 
     try std.testing.expectEqualStrings("01900000-0000-7000-8000-000000000020", snap.parent_session_id);
-    try std.testing.expectEqual(@as(usize, 4), snap.messages.len);
-    try std.testing.expectEqual(ForkRole.user, snap.messages[0].role);
-    try std.testing.expectEqualStrings("first root question", snap.messages[0].text);
-    try std.testing.expectEqual(ForkRole.assistant, snap.messages[1].role);
-    try std.testing.expectEqualStrings("first root answer", snap.messages[1].text);
-    try std.testing.expectEqual(ForkRole.user, snap.messages[2].role);
-    try std.testing.expectEqualStrings("follow up in fork", snap.messages[2].text);
-    try std.testing.expectEqual(ForkRole.assistant, snap.messages[3].role);
-    try std.testing.expectEqualStrings("fork answer", snap.messages[3].text);
+    try std.testing.expectEqual(@as(usize, 4), snap.entries.len);
+    try std.testing.expectEqualStrings("first root question", snap.entries[0].user);
+    try std.testing.expectEqualStrings("first root answer", snap.entries[1].assistant);
+    try std.testing.expectEqualStrings("follow up in fork", snap.entries[2].user);
+    try std.testing.expectEqualStrings("fork answer", snap.entries[3].assistant);
 }

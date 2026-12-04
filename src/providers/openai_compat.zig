@@ -1,4 +1,5 @@
 const std = @import("std");
+const http_stream = @import("http_stream.zig");
 const provider_mod = @import("provider.zig");
 
 const ChatProvider = provider_mod.ChatProvider;
@@ -6,6 +7,8 @@ const ChatRequest = provider_mod.ChatRequest;
 const ChatResponse = provider_mod.ChatResponse;
 const Message = provider_mod.Message;
 const Role = provider_mod.Role;
+
+const auth_hint = "check SIMPLEX_API_KEY / OPENAI_API_KEY";
 
 pub const Config = struct {
     base_url: []const u8,
@@ -71,19 +74,11 @@ pub const OpenAiCompatProvider = struct {
             if (request.error_detail) |d| {
                 d.setFmt("could not reach {s} ({s})", .{ self.config.base_url, @errorName(err) });
             }
-            return provider_mod.mapFetchError(err);
+            return http_stream.mapFetchError(err);
         };
         const elapsed_ms = provider_mod.elapsedMsSince(io, started_at);
 
-        const status_code: u16 = @backingInt(fetch_result.status);
-        if (status_code < 200 or status_code >= 300) {
-            const hint: ?[]const u8 = if (fetch_result.status == .unauthorized or fetch_result.status == .forbidden)
-                "check SIMPLEX_API_KEY / OPENAI_API_KEY"
-            else
-                null;
-            provider_mod.recordHttpStatusError(allocator, request.error_detail, fetch_result.status, response_body.written(), hint);
-        }
-        try mapHttpStatus(fetch_result.status);
+        try http_stream.checkHttpStatus(allocator, fetch_result.status, request.error_detail, response_body.written(), auth_hint);
         var response = try parseChatResponse(allocator, self.config.model, response_body.written());
         response.duration_ms = elapsed_ms;
         return response;
@@ -120,30 +115,23 @@ pub const OpenAiCompatProvider = struct {
             },
         }) catch |err| {
             if (error_detail) |d| d.setFmt("could not reach {s} ({s})", .{ self.config.base_url, @errorName(err) });
-            return provider_mod.mapRequestError(err);
+            return http_stream.mapRequestError(err);
         };
         defer req.deinit();
 
-        try provider_mod.sendRequestBody(&req, body);
+        try http_stream.sendRequestBody(&req, body);
 
         var redirect_buf: [4096]u8 = undefined;
         var http_response = req.receiveHead(&redirect_buf) catch |err| {
             if (error_detail) |d| d.setFmt("could not read response from {s} ({s})", .{ self.config.base_url, @errorName(err) });
-            return provider_mod.mapReceiveHeadError(err);
+            return http_stream.mapReceiveHeadError(err);
         };
-        const hint: ?[]const u8 = if (http_response.head.status == .unauthorized or http_response.head.status == .forbidden)
-            "check SIMPLEX_API_KEY / OPENAI_API_KEY"
-        else
-            null;
-        try provider_mod.checkHttpResponseStatus(allocator, &http_response, error_detail, hint);
-        const is_event_stream = isEventStreamContentType(http_response.head.content_type);
+        try http_stream.checkHttpResponseStatus(allocator, &http_response, error_detail, auth_hint);
+        const is_event_stream = http_stream.isEventStreamContentType(http_response.head.content_type);
 
-        const decompress_buffer = try provider_mod.allocDecompressBuffer(allocator, http_response.head.content_encoding);
-        defer if (decompress_buffer.len > 0) allocator.free(decompress_buffer);
-
-        var transfer_buffer: [256]u8 = undefined;
-        var decompress: std.http.Decompress = undefined;
-        const reader = http_response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+        var body_reader: http_stream.BodyReader = undefined;
+        const reader = try body_reader.init(allocator, &http_response);
+        defer body_reader.deinit(allocator);
 
         if (!is_event_stream) {
             var response_body: std.Io.Writer.Allocating = .init(allocator);
@@ -164,7 +152,7 @@ pub const OpenAiCompatProvider = struct {
         var sse = SseAccumulator.init(allocator);
         defer sse.deinit();
 
-        try provider_mod.drainSseLines(allocator, reader, &sse, sink, reasoning_sink);
+        try http_stream.drainSseLines(allocator, reader, &sse, sink, reasoning_sink);
 
         var response = try sse.toResponse(allocator, self.config.model);
         response.duration_ms = provider_mod.elapsedMsSince(io, started_at);
@@ -202,9 +190,9 @@ pub const OpenAiCompatProvider = struct {
                 .{ .name = "accept", .value = "application/json" },
             },
             .response_writer = &response_body.writer,
-        }) catch |err| return provider_mod.mapFetchError(err);
+        }) catch |err| return http_stream.mapFetchError(err);
 
-        try mapHttpStatus(fetch_result.status);
+        try http_stream.mapHttpStatus(fetch_result.status);
         return parseModelsResponse(allocator, response_body.written());
     }
 
@@ -473,8 +461,6 @@ pub fn parseChatResponse(
     };
 }
 
-pub const mapHttpStatus = provider_mod.mapHttpStatus;
-
 fn bearerHeaderValue(allocator: std.mem.Allocator, api_key: ?[]const u8) error{OutOfMemory}!?[]u8 {
     const key = api_key orelse return null;
     if (key.len == 0) return null;
@@ -502,11 +488,6 @@ const WireStreamChunk = struct {
     model: ?[]const u8 = null,
     choices: []const WireStreamChoice = &.{},
     usage: ?WireUsage = null,
-};
-
-const SseLineStatus = enum {
-    more,
-    done,
 };
 
 const PendingToolCall = struct {
@@ -547,14 +528,12 @@ pub const SseAccumulator = struct {
         line: []const u8,
         sink: ?provider_mod.StreamSink,
         reasoning_sink: ?provider_mod.StreamSink,
-    ) ChatProvider.Error!SseLineStatus {
-        const trimmed = std.mem.trimEnd(u8, line, "\r");
-        if (trimmed.len == 0 or trimmed[0] == ':') return .more;
-        if (!std.mem.startsWith(u8, trimmed, "data:")) return .more;
-
-        const payload = std.mem.trim(u8, trimmed["data:".len..], " \t");
-        if (payload.len == 0) return .more;
-        if (std.mem.eql(u8, payload, "[DONE]")) return .done;
+    ) ChatProvider.Error!http_stream.SseStatus {
+        const payload = switch (http_stream.SseLine.parse(line)) {
+            .ignore => return .more,
+            .done => return .done,
+            .data => |data| data,
+        };
 
         const parsed = std.json.parseFromSlice(WireStreamChunk, self.allocator, payload, .{
             .ignore_unknown_fields = true,
@@ -677,11 +656,6 @@ pub const SseAccumulator = struct {
     }
 };
 
-pub fn isEventStreamContentType(content_type: ?[]const u8) bool {
-    const raw = content_type orelse return false;
-    return std.ascii.startsWithIgnoreCase(std.mem.trimStart(u8, raw, " \t"), "text/event-stream");
-}
-
 test "builds chat completions url with or without trailing slash" {
     const allocator = std.testing.allocator;
 
@@ -803,21 +777,13 @@ test "rejects malformed json, empty choices, and null content as InvalidResponse
     try std.testing.expectError(error.InvalidResponse, parseChatResponse(allocator, "m", "{\"choices\":[{\"message\":{\"content\":null}}]}"));
 }
 
-test "maps authentication, rate limit, client, and server HTTP statuses to provider errors" {
-    try mapHttpStatus(.ok);
-    try std.testing.expectError(error.Unauthorized, mapHttpStatus(.unauthorized));
-    try std.testing.expectError(error.Unauthorized, mapHttpStatus(.forbidden));
-    try std.testing.expectError(error.RateLimited, mapHttpStatus(.too_many_requests));
-    try std.testing.expectError(error.InvalidResponse, mapHttpStatus(.bad_request));
-    try std.testing.expectError(error.Unavailable, mapHttpStatus(.service_unavailable));
-}
-
 const StubHttpServer = struct {
     server: std.Io.net.Server,
     io: std.Io,
     status: std.http.Status,
     response_body: []const u8,
     response_content_type: []const u8 = "application/json",
+    response_content_encoding: []const u8 = "identity",
     received_method: ?std.http.Method = null,
     received_target: [128]u8 = undefined,
     received_target_len: usize = 0,
@@ -884,6 +850,7 @@ const StubHttpServer = struct {
             .status = self.status,
             .extra_headers = &.{
                 .{ .name = "content-type", .value = self.response_content_type },
+                .{ .name = "content-encoding", .value = self.response_content_encoding },
             },
         }) catch {};
     }
@@ -927,33 +894,39 @@ test "sends bearer auth and json payload over HTTP and returns parsed chat reply
     try std.testing.expect(std.mem.indexOf(u8, stub.received_body[0..stub.received_body_len], "\"content\":\"ping\"") != null);
 }
 
-test "returns Unauthorized when HTTP endpoint responds with 401" {
+test "returns Unauthorized with the API key hint for buffered and streaming requests" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var stub = try StubHttpServer.start(io, .unauthorized, "{\"error\":\"invalid key\"}");
-    defer stub.deinit();
-
-    const server_thread = try std.Thread.spawn(.{}, StubHttpServer.serveOnce, .{&stub});
-
-    var url_buf: [64]u8 = undefined;
-    const base_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1", .{stub.port()});
-
-    var concrete = OpenAiCompatProvider.init(.{
-        .base_url = base_url,
-        .model = "qwen2.5",
-        .api_key = "bad-key",
-    });
-    const provider = concrete.chatProvider();
-    const messages = [_]Message{
-        .{ .role = .user, .content = "ping" },
+    const Sink = struct {
+        fn onDelta(ctx: *anyopaque, _: []const u8) bool {
+            const emitted: *bool = @ptrCast(@alignCast(ctx));
+            emitted.* = true;
+            return true;
+        }
     };
 
-    try std.testing.expectError(
-        error.Unauthorized,
-        provider.complete(allocator, io, .{ .messages = &messages }),
-    );
-    server_thread.join();
+    for ([_]bool{ false, true }) |streaming| {
+        var stub = try StubHttpServer.start(io, .unauthorized, "{\"error\":\"invalid key\"}");
+        defer stub.deinit();
+        const server_thread = try std.Thread.spawn(.{}, StubHttpServer.serveOnce, .{&stub});
+        defer server_thread.join();
+
+        var url_buf: [64]u8 = undefined;
+        const base_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1", .{stub.port()});
+        var concrete = OpenAiCompatProvider.init(.{ .base_url = base_url, .model = "qwen2.5", .api_key = "bad-key" });
+        const messages = [_]Message{.{ .role = .user, .content = "ping" }};
+        var detail = provider_mod.ErrorDetail{};
+        var emitted = false;
+
+        try std.testing.expectError(error.Unauthorized, concrete.complete(allocator, io, .{
+            .messages = &messages,
+            .stream_sink = if (streaming) .{ .ctx = &emitted, .onDelta = Sink.onDelta } else null,
+            .error_detail = &detail,
+        }));
+        try std.testing.expectEqualStrings("HTTP 401: invalid key (check SIMPLEX_API_KEY / OPENAI_API_KEY)", detail.slice());
+        try std.testing.expect(!emitted);
+    }
 }
 
 test "SSE accumulator streams content deltas, preserves reasoning, and honors sink cancellation" {
@@ -1025,7 +998,7 @@ test "SSE accumulator streams content deltas, preserves reasoning, and honors si
     );
 }
 
-test "streams SSE responses over HTTP and falls back cleanly when server returns JSON" {
+test "streams gzip SSE responses over HTTP and falls back cleanly when server returns JSON" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1041,12 +1014,20 @@ test "streams SSE responses over HTTP and falls back cleanly when server returns
     };
 
     const sse_body =
-        "data: {\"model\":\"inkling-2-mini\",\"choices\":[{\"delta\":{\"content\":\"Block 1.\\n\\n\"}}]}\n\n" ++
-        "data: {\"choices\":[{\"delta\":{\"content\":\"Block 2.\"}}]}\n\n" ++
-        "data: [DONE]\n\n";
+        "data: {\"model\":\"inkling-2-mini\",\"choices\":[{\"delta\":{\"content\":\"Block 1.\\n\\n\"}}]}\r\n\r\n" ++
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Block 2.\"}}]}\r\n\r\n" ++
+        "data: [DONE]\r\ndata: must not be parsed\r\n";
 
-    var sse_stub = try StubHttpServer.start(io, .ok, sse_body);
+    var gzip_buf: [512]u8 = undefined;
+    var gzip_writer: std.Io.Writer = .fixed(&gzip_buf);
+    var compress_buf: [256]u8 = undefined;
+    var gzip = try std.compress.flate.Compress.Raw.init(&gzip_writer, &compress_buf, .gzip);
+    try gzip.writer.writeAll(sse_body);
+    try gzip.finish();
+
+    var sse_stub = try StubHttpServer.start(io, .ok, gzip_writer.buffered());
     sse_stub.response_content_type = "text/event-stream; charset=utf-8";
+    sse_stub.response_content_encoding = "gzip";
     defer sse_stub.deinit();
 
     const sse_thread = try std.Thread.spawn(.{}, StubHttpServer.serveOnce, .{&sse_stub});

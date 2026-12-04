@@ -517,7 +517,7 @@ fn hasIndexableText(event: event_log.Event) bool {
         .execution_result => |e| std.mem.trim(u8, e.value, " \t\r\n").len > 0,
         .mcp_result => |r| std.mem.trim(u8, r.text, " \t\r\n").len > 0,
         .park_event => |p| if (p.message) |m| m.len > 0 else false,
-        .session_start, .execution, .recall_call, .recall_result, .turn_end => false,
+        .session_start, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued => false,
     };
 }
 
@@ -561,7 +561,7 @@ fn scanEventTokens(
         },
         .mcp_result => |r| scanTextTokens(r.text, query_tokens, tf_out),
         .park_event => |p| if (p.message) |m| scanTextTokens(m, query_tokens, tf_out) else 0,
-        .session_start, .execution, .recall_call, .recall_result, .turn_end => 0,
+        .session_start, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued => 0,
     };
 }
 
@@ -614,7 +614,7 @@ fn scanTextTokens(text: []const u8, query_tokens: []const []u8, tf_out: []usize)
 fn isIndexableKind(kind: std.meta.Tag(event_log.Event)) bool {
     return switch (kind) {
         .user_request, .model_reply, .bash_call, .bash_result, .mcp_call, .mcp_result, .execution_result, .park_event => true,
-        .session_start, .execution, .recall_call, .recall_result, .turn_end => false,
+        .session_start, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued => false,
     };
 }
 
@@ -688,6 +688,7 @@ fn extractEventText(allocator: Allocator, event: event_log.Event) error{OutOfMem
         .mcp_call => |c| std.fmt.allocPrint(allocator, "◇ {s}.{s} {s}", .{ c.server, c.tool, c.arguments_json }),
         .mcp_result => |r| allocator.dupe(u8, std.mem.trim(u8, r.text, " \t\r\n")),
         .park_event => |p| if (p.message) |m| allocator.dupe(u8, m) else allocator.dupe(u8, ""),
+        .delegation_queued => |e| e.queued.formatLabel(allocator),
         .session_start, .execution, .recall_call, .recall_result, .turn_end => allocator.dupe(u8, ""),
     };
 }

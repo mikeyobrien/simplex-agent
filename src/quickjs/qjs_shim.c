@@ -162,6 +162,20 @@ static const char *host_prelude =
     "describe:function(){return h('mcp.describe',Array.prototype.slice.call(arguments));},"
     "call:function(){return h('mcp.call',Array.prototype.slice.call(arguments));}"
     "};"
+    "globalThis.delegate={"
+    "start:function(){return h('delegate.start',Array.prototype.slice.call(arguments));},"
+    "list:function(){return h('delegate.list',[]);},"
+    "open:function(){return h('delegate.open',Array.prototype.slice.call(arguments));},"
+    "steer:function(){return h('delegate.steer',Array.prototype.slice.call(arguments));},"
+    "answer:function(){return h('delegate.answer',Array.prototype.slice.call(arguments));},"
+    "done:function(){return h('delegate.done',Array.prototype.slice.call(arguments));},"
+    "cancel:function(){return h('delegate.cancel',Array.prototype.slice.call(arguments));},"
+    "status:function(){return h('delegate.status',[]);},"
+    "progress:function(){return h('delegate.progress',Array.prototype.slice.call(arguments));},"
+    "split:function(){return h('delegate.split',Array.prototype.slice.call(arguments));},"
+    "question:function(){return h('delegate.question',Array.prototype.slice.call(arguments));},"
+    "finish:function(){return h('delegate.finish',Array.prototype.slice.call(arguments));}"
+    "};"
     "})(globalThis.__simplex_host);delete globalThis.__simplex_host;";
 
 void simplex_qjs_exec(

@@ -2,6 +2,9 @@ const std = @import("std");
 const annotations_mod = @import("annotations.zig");
 const codeshape = @import("../codeshape/codeshape.zig");
 const composer_mod = @import("composer.zig");
+const DelegationQueued = @import("../orchestrator/queued.zig").Queued;
+const delegation_ui = @import("delegation_ui.zig");
+const orchestrator_store = @import("../orchestrator/store.zig");
 const scroll_mod = @import("scroll.zig");
 const tool_card_mod = @import("tool_card.zig");
 
@@ -17,6 +20,8 @@ pub const max_pending = composer_mod.max_pending;
 pub const max_viewport_rows = 1024;
 pub const separator_char = "─";
 pub const prompt_prefix = "> ";
+pub const orchestrator_prompt_prefix = "⋔ ";
+pub const prompt_prefix_cols: usize = 2;
 pub const prompt_cont_prefix = "  ";
 pub const note_prompt_prefix = "note> ";
 const max_prompt_rows: usize = 8;
@@ -72,6 +77,7 @@ pub const EntryKind = enum {
     assistant_reasoning,
     literal,
     tool_card,
+    delegation_queued,
     turn_summary,
 };
 
@@ -79,6 +85,17 @@ pub const Entry = struct {
     kind: EntryKind,
     text: []u8,
     tool_card: ?ToolCard = null,
+    delegation_id: ?[]u8 = null,
+
+    fn isTool(self: Entry) bool {
+        return self.kind == .tool_card or self.kind == .delegation_queued;
+    }
+
+    fn deinit(self: Entry, allocator: std.mem.Allocator) void {
+        allocator.free(self.text);
+        if (self.tool_card) |card| card.deinit(allocator);
+        if (self.delegation_id) |id| allocator.free(id);
+    }
 };
 
 pub const BusyPhase = enum {
@@ -105,6 +122,7 @@ pub const Layout = struct {
     header_rows: usize,
     history_rows: usize,
     first_message_row: usize,
+    work_row: ?usize = null,
     separator_row: ?usize,
     prompt_start_row: usize,
     prompt_rows: usize,
@@ -125,6 +143,10 @@ pub const FrameStateKey = struct {
     composer_revision: u64,
     selection: ?DragSelection,
     pending_annotations: usize,
+    orchestrator_mode: bool = false,
+    work_store_version: u64 = 0,
+    overlay_revision: u64 = 0,
+    focused_link: ?delegation_ui.LinkAnchor = null,
 };
 
 pub const FrameGeometry = struct {
@@ -163,6 +185,24 @@ pub const MouseAction = enum {
     press,
     drag,
     release,
+};
+
+pub const OverlayKey = union(enum) {
+    up,
+    down,
+    page_up,
+    page_down,
+    top,
+    bottom,
+    enter,
+    escape,
+    backspace,
+    char: u8,
+};
+
+pub const OverlayActionResult = struct {
+    dirty: bool = false,
+    mutated_store: bool = false,
 };
 
 const StreamBlockCache = struct {
@@ -242,16 +282,27 @@ pub const App = struct {
     scratch: [max_line]u8 = undefined,
     scratch_len: usize = 0,
     highlight_scratch: std.ArrayList(u8) = .empty,
+    orchestrator_mode: bool = false,
+    delegation_store: ?*orchestrator_store.Store = null,
+    rendered_links: std.ArrayList(delegation_ui.RenderedLinkSpan) = .empty,
+    focused_link: ?delegation_ui.LinkAnchor = null,
+    overlay: delegation_ui.Overlay = .none,
+    rendered_overlay: ?delegation_ui.RenderedOverlay = null,
+    work_row_text: ?[]u8 = null,
+    work_row_width: usize = 0,
+    work_row_store_version: u64 = 0,
+    work_ticker_index: usize = 0,
+    last_ticker_advance_ms: i64 = 0,
+    last_typing_ms: i64 = 0,
+    work_now_ms: i64 = 0,
+    overlay_revision: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) App {
         return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *App) void {
-        for (self.entries.items) |entry| {
-            self.allocator.free(entry.text);
-            if (entry.tool_card) |card| card.deinit(self.allocator);
-        }
+        for (self.entries.items) |entry| entry.deinit(self.allocator);
         self.entries.deinit(self.allocator);
         for (self.annotations.items) |annotation| {
             annotation.deinit(self.allocator);
@@ -259,6 +310,10 @@ pub const App = struct {
         self.annotations.deinit(self.allocator);
         self.clearRenderedRows();
         self.rendered_rows.deinit(self.allocator);
+        self.rendered_links.deinit(self.allocator);
+        self.overlay.deinit(self.allocator);
+        if (self.rendered_overlay) |ro| ro.deinit(self.allocator);
+        if (self.work_row_text) |wr| self.allocator.free(wr);
         if (self.model_label) |label| self.allocator.free(label);
         self.composer.deinit(self.allocator);
         self.prompt_history.deinit(self.allocator);
@@ -464,6 +519,10 @@ pub const App = struct {
             .composer_revision = self.composer.revision,
             .selection = self.selection,
             .pending_annotations = self.pendingAnnotationCount(),
+            .orchestrator_mode = self.orchestrator_mode,
+            .work_store_version = if (self.delegation_store) |s| s.currentVersion() else 0,
+            .overlay_revision = self.overlay_revision,
+            .focused_link = self.focused_link,
         };
     }
 
@@ -514,14 +573,40 @@ pub const App = struct {
         self.last_window = window;
         self.prepareLayout(window.cols) catch {};
 
+        if (self.overlay.isActive()) {
+            if (action != .press) return false;
+            return self.handleOverlayClick(window, row, col);
+        }
+
         switch (action) {
             .press => {
                 const layout = self.layoutFor(window);
+                if (layout.work_row) |wr| {
+                    if (row == wr) {
+                        self.openWorkList(window) catch return false;
+                        return true;
+                    }
+                }
                 if (layout.separator_row) |sep_row| {
                     const allow_sep_jump = (self.activity != .idle or self.pendingAnnotationCount() == 0) and self.rowsBelowViewport(window) > 0;
                     if (row == sep_row and allow_sep_jump) {
                         _ = self.clearSelection();
                         return self.scrollToBottom(window);
+                    }
+                }
+                if (self.renderedIndexAt(window, row)) |rendered_index| {
+                    for (self.rendered_links.items) |span| {
+                        if (span.contains(rendered_index, col)) {
+                            const id_copy = self.allocator.dupe(u8, span.delegation_id) catch return false;
+                            defer self.allocator.free(id_copy);
+                            const anchor = self.captureChatReturnAnchorForLink(window, span.entry_index, span.occurrence_index, rendered_index);
+                            self.focused_link = .{
+                                .entry_index = span.entry_index,
+                                .occurrence_index = span.occurrence_index,
+                            };
+                            _ = self.openTranscriptPeek(window, id_copy, false, anchor) catch return false;
+                            return true;
+                        }
                     }
                 }
                 if (self.activity != .idle) return false;
@@ -680,6 +765,7 @@ pub const App = struct {
 
     pub fn prepareLayout(self: *App, width: usize) error{OutOfMemory}!void {
         const safe_width = @max(width, 1);
+        try self.refreshWorkRow(safe_width);
         if (self.rendered_width == safe_width and self.rendered_version == self.version and !self.needs_full_layout) {
             return;
         }
@@ -708,9 +794,9 @@ pub const App = struct {
 
             const prev_is_tool = self.rendered_rows.items.len > 0 and blk: {
                 const last_entry_idx = self.rendered_rows.items[self.rendered_rows.items.len - 1].entry_index orelse break :blk false;
-                break :blk self.entries.items[last_entry_idx].kind == .tool_card;
+                break :blk self.entries.items[last_entry_idx].isTool();
             };
-            const tight_tools = prev_is_tool and entry.kind == .tool_card;
+            const tight_tools = prev_is_tool and entry.isTool();
             const needs_gap = self.rendered_rows.items.len > 0 and !tight_tools;
             if (needs_gap) {
                 try self.rendered_rows.append(self.allocator, .{
@@ -726,7 +812,19 @@ pub const App = struct {
                 }
             }
 
-            const base_rows = try self.formatEntry(entry_index, &self.entries.items[entry_index], safe_width);
+            var maybe_prep: ?delegation_ui.PreprocessedProse = null;
+            defer if (maybe_prep) |p| p.deinit(self.allocator);
+
+            const queued_link = if (entry.delegation_id) |id| try self.queuedLinkAuthorized(id) else false;
+            const base_rows = if (entry.kind == .delegation_queued)
+                try self.formatDelegationQueued(entry_index, entry.text, queued_link, safe_width)
+            else if (entry.kind == .assistant_prose and std.mem.indexOf(u8, entry.text, "[[delegation:") != null) blk: {
+                maybe_prep = try delegation_ui.preprocessAssistantProse(self.allocator, entry.text, self.delegation_store, safe_width);
+                break :blk try codeshape.formatProseStyled(self.allocator, maybe_prep.?.text, safe_width, .{
+                    .color = self.color,
+                    .layout = self.layout_mode,
+                });
+            } else try self.formatEntry(entry_index, &self.entries.items[entry_index], safe_width);
             defer codeshape.freeRows(self.allocator, base_rows);
 
             entry_notes.clearRetainingCapacity();
@@ -752,12 +850,61 @@ pub const App = struct {
             }
 
             try self.rendered_rows.ensureUnusedCapacity(self.allocator, composed.len);
-            for (composed) |row| {
-                self.rendered_rows.appendAssumeCapacity(.{
-                    .text = row.text,
-                    .plain = row.plain,
-                    .entry_index = entry_index,
-                });
+            if (maybe_prep) |prep| {
+                var active_occ: ?usize = null;
+                var next_occ: usize = 0;
+                var active_unavail: bool = false;
+                for (composed) |row| {
+                    const row_idx = self.rendered_rows.items.len;
+                    const fin = try delegation_ui.finalizeLinkRow(
+                        self.allocator,
+                        row.text,
+                        row.plain,
+                        entry_index,
+                        row_idx,
+                        prep.occurrences,
+                        &active_occ,
+                        &next_occ,
+                        &active_unavail,
+                        self.focused_link,
+                        self.color,
+                        &self.rendered_links,
+                    );
+                    self.allocator.free(row.text);
+                    self.allocator.free(row.plain);
+                    self.rendered_rows.appendAssumeCapacity(.{
+                        .text = fin.text,
+                        .plain = fin.plain,
+                        .entry_index = entry_index,
+                    });
+                }
+            } else {
+                if (queued_link) {
+                    var spans: std.ArrayList(delegation_ui.RenderedLinkSpan) = .empty;
+                    defer spans.deinit(self.allocator);
+                    errdefer for (spans.items) |span| span.deinit(self.allocator);
+                    for (base_rows, 0..) |row, row_index| {
+                        const cols = displayWidth(row);
+                        if (cols == 0) continue;
+                        try spans.ensureUnusedCapacity(self.allocator, 1);
+                        spans.appendAssumeCapacity(.{
+                            .rendered_row = self.rendered_rows.items.len + row_index,
+                            .start_col = 0,
+                            .end_col = cols,
+                            .entry_index = entry_index,
+                            .occurrence_index = 0,
+                            .delegation_id = try self.allocator.dupe(u8, entry.delegation_id.?),
+                        });
+                    }
+                    try self.rendered_links.appendSlice(self.allocator, spans.items);
+                }
+                for (composed) |row| {
+                    self.rendered_rows.appendAssumeCapacity(.{
+                        .text = row.text,
+                        .plain = row.plain,
+                        .entry_index = entry_index,
+                    });
+                }
             }
             if (self.auto_anchor_entry) |anchor_entry| {
                 if (entry_index == anchor_entry) {
@@ -779,6 +926,7 @@ pub const App = struct {
             .assistant_prose => self.formatStreamingProse(entry_index, entry.text, width),
             .assistant_reasoning => self.formatReasoningEntry(entry.text, width),
             .literal => codeshape.formatLiteral(self.allocator, entry.text, width),
+            .delegation_queued => unreachable,
             .turn_summary => self.formatTurnSummaryEntry(entry.text, width),
             .tool_card => tool_card_mod.renderCardMut(
                 self.allocator,
@@ -791,6 +939,28 @@ pub const App = struct {
                 self.tool_reasoning_lines,
             ),
         };
+    }
+
+    fn queuedLinkAuthorized(self: *App, id: []const u8) error{OutOfMemory}!bool {
+        const store = self.delegation_store orelse return false;
+        const auth = (try store.lookupAuthorized(id)) orelse return false;
+        auth.deinit(store.allocator);
+        return true;
+    }
+
+    fn formatDelegationQueued(self: *App, entry_index: usize, text: []const u8, authorized: bool, width: usize) error{OutOfMemory}![][]u8 {
+        if (!authorized) return codeshape.formatLiteral(self.allocator, "Queued · [delegation unavailable]", width);
+        const rows = try codeshape.formatLiteral(self.allocator, text, width);
+        errdefer codeshape.freeRows(self.allocator, rows);
+        if (self.color) {
+            const focused = if (self.focused_link) |link| link.eql(.{ .entry_index = entry_index, .occurrence_index = 0 }) else false;
+            for (rows) |*row| {
+                const styled = try delegation_ui.styleLinkLabel(self.allocator, row.*, focused);
+                self.allocator.free(row.*);
+                row.* = styled;
+            }
+        }
+        return rows;
     }
 
     fn formatStreamingProse(self: *App, entry_index: usize, text: []const u8, width: usize) error{OutOfMemory}![][]u8 {
@@ -1098,6 +1268,9 @@ pub const App = struct {
 
     pub fn frameGeometry(self: *App, window: Window) FrameGeometry {
         self.last_window = window;
+        if (self.overlay.isActive()) {
+            self.prepareOverlay(window) catch {};
+        }
         var composer_layout: ?composer_mod.FrameLayout = null;
         const prompt_rows: usize = if (window.rows <= 3 or self.hasSelection() or self.composer.isEmpty())
             1
@@ -1132,6 +1305,13 @@ pub const App = struct {
         const window = geom.window;
         if (window.rows == 0 or row >= window.rows) return "";
 
+        if (self.overlay.isActive()) {
+            if (self.rendered_overlay) |ro| {
+                if (row < ro.rows.len) return ro.rows[row];
+            }
+            return "";
+        }
+
         const layout = geom.layout;
         if (layout.bottom_separator_row) |bottom_row| {
             if (row == bottom_row) return self.bottomSeparatorLine(window.cols);
@@ -1139,6 +1319,9 @@ pub const App = struct {
         if (row >= layout.prompt_start_row) return self.promptRowLineInFrame(geom, row - layout.prompt_start_row);
         if (layout.separator_row) |separator_row| {
             if (row == separator_row) return self.separatorLineWithScroll(window.cols, geom.rows_below_viewport);
+        }
+        if (layout.work_row) |work_row| {
+            if (row == work_row) return self.work_row_text orelse "";
         }
         if (row < layout.header_rows) return if (layout.header_rows == 1) compact_header else header[row];
         if (row < layout.first_message_row) return "";
@@ -1431,9 +1614,25 @@ pub const App = struct {
         return self.promptCursorPosInFrame(self.frameGeometry(window));
     }
 
+    fn activePromptPrefix(self: *const App) []const u8 {
+        return if (self.orchestrator_mode) orchestrator_prompt_prefix else prompt_prefix;
+    }
+
+    fn activePromptPrefixCols(self: *const App) usize {
+        return if (self.hasSelection()) note_prompt_prefix.len else prompt_prefix_cols;
+    }
+
     pub fn promptCursorPosInFrame(self: *App, geom: FrameGeometry) CursorPos {
         const window = geom.window;
         if (window.rows == 0) return .{ .row = 1, .col = 1 };
+        if (self.overlay.isActive()) {
+            if (self.rendered_overlay) |ro| {
+                if (ro.cursor_row != null and ro.cursor_col != null) {
+                    return .{ .row = ro.cursor_row.?, .col = ro.cursor_col.? };
+                }
+            }
+            return .{ .row = window.rows, .col = 1 };
+        }
         const layout = geom.layout;
         if (self.hasSelection() or self.composer.isEmpty()) {
             return .{
@@ -1444,38 +1643,38 @@ pub const App = struct {
 
         const capped_width = @min(@max(window.cols, 1), max_line);
         const max_row = layout.prompt_start_row + layout.prompt_rows;
-        if (capped_width <= prompt_prefix.len) {
+        if (capped_width <= prompt_prefix_cols) {
             return .{ .row = max_row, .col = capped_width };
         }
         if (geom.composer_layout) |fl| {
             const rel_row = fl.cursor_line -| fl.scroll_top;
             return .{
                 .row = @min(layout.prompt_start_row + rel_row + 1, max_row),
-                .col = @min(prompt_prefix.len + fl.cursor_col + 1, capped_width),
+                .col = @min(prompt_prefix_cols + fl.cursor_col + 1, capped_width),
             };
         }
-        const avail = capped_width - prompt_prefix.len;
+        const avail = capped_width - prompt_prefix_cols;
         const scroll_top = self.composer.syncScroll(avail, layout.prompt_rows);
         const cur = self.composer.cursorPosition(avail);
         const rel_row = cur.line -| scroll_top;
         return .{
             .row = @min(layout.prompt_start_row + rel_row + 1, max_row),
-            .col = @min(prompt_prefix.len + cur.col + 1, capped_width),
+            .col = @min(prompt_prefix_cols + cur.col + 1, capped_width),
         };
     }
 
     pub fn promptCursorCol(self: *const App, width: usize) usize {
-        const prefix = if (self.hasSelection()) note_prompt_prefix else prompt_prefix;
+        const prefix_cols = self.activePromptPrefixCols();
         const capped_width = @min(@max(width, 1), max_line);
-        if (capped_width <= prefix.len) return capped_width;
+        if (capped_width <= prefix_cols) return capped_width;
 
-        const available_cols = capped_width - prefix.len;
+        const available_cols = capped_width - prefix_cols;
         if (self.hasSelection() or self.composer.isEmpty()) {
             const tail = self.composer.visibleTail(available_cols);
-            return @min(prefix.len + tail.cols + 1, capped_width);
+            return @min(prefix_cols + tail.cols + 1, capped_width);
         }
         const cur = self.composer.cursorPosition(available_cols);
-        return @min(prefix.len + cur.col + 1, capped_width);
+        return @min(prefix_cols + cur.col + 1, capped_width);
     }
 
     fn promptRowLineInFrame(self: *App, geom: FrameGeometry, offset: usize) []const u8 {
@@ -1484,14 +1683,14 @@ pub const App = struct {
             return self.pendingLine(window.cols);
         }
         const capped_width = @min(window.cols, max_line);
-        if (capped_width <= prompt_prefix.len) {
-            const prefix = if (offset == 0) prompt_prefix else prompt_cont_prefix;
-            return prefix[0..capped_width];
+        if (capped_width <= prompt_prefix_cols) {
+            const prefix = if (offset == 0) self.activePromptPrefix() else prompt_cont_prefix;
+            return prefix[0..codeshape.nextColumnEnd(prefix, capped_width)];
         }
 
         if (geom.composer_layout) |fl| {
             const vis_idx = fl.scroll_top + offset;
-            const prefix = if (vis_idx == 0) prompt_prefix else prompt_cont_prefix;
+            const prefix = if (vis_idx == 0) self.activePromptPrefix() else prompt_cont_prefix;
             var line = FixedLine{ .buf = &self.scratch };
             line.append(prefix);
             if (offset < fl.visible_count) {
@@ -1502,10 +1701,10 @@ pub const App = struct {
             return line.written();
         }
 
-        const avail = capped_width - prompt_prefix.len;
+        const avail = capped_width - prompt_prefix_cols;
         const scroll_top = self.composer.syncScroll(avail, geom.layout.prompt_rows);
         const vis_idx = scroll_top + offset;
-        const prefix = if (vis_idx == 0) prompt_prefix else prompt_cont_prefix;
+        const prefix = if (vis_idx == 0) self.activePromptPrefix() else prompt_cont_prefix;
 
         var line = FixedLine{ .buf = &self.scratch };
         line.append(prefix);
@@ -1517,11 +1716,12 @@ pub const App = struct {
     }
 
     pub fn pendingLine(self: *App, width: usize) []const u8 {
-        const prefix = if (self.hasSelection()) note_prompt_prefix else prompt_prefix;
+        const prefix = if (self.hasSelection()) note_prompt_prefix else self.activePromptPrefix();
+        const prefix_cols = self.activePromptPrefixCols();
         const capped_width = @min(width, max_line);
-        if (capped_width <= prefix.len) return prefix[0..capped_width];
+        if (capped_width <= prefix_cols) return prefix[0..codeshape.nextColumnEnd(prefix, capped_width)];
 
-        const available_cols = capped_width - prefix.len;
+        const available_cols = capped_width - prefix_cols;
         var line = FixedLine{ .buf = &self.scratch };
         line.append(prefix);
 
@@ -1666,10 +1866,7 @@ pub const App = struct {
     }
 
     pub fn clearTranscript(self: *App) void {
-        for (self.entries.items) |entry| {
-            self.allocator.free(entry.text);
-            if (entry.tool_card) |card| card.deinit(self.allocator);
-        }
+        for (self.entries.items) |entry| entry.deinit(self.allocator);
         self.entries.clearRetainingCapacity();
         for (self.annotations.items) |annotation| {
             annotation.deinit(self.allocator);
@@ -1727,8 +1924,7 @@ pub const App = struct {
 
         if (existing_index) |index| {
             if (index < self.entries.items.len) {
-                self.allocator.free(self.entries.items[index].text);
-                if (self.entries.items[index].tool_card) |old_card| old_card.deinit(self.allocator);
+                self.entries.items[index].deinit(self.allocator);
                 self.entries.items[index] = .{
                     .kind = .tool_card,
                     .text = summary,
@@ -1891,6 +2087,20 @@ pub const App = struct {
         try self.appendEntry(.turn_summary, label);
     }
 
+    pub fn appendDelegationQueued(self: *App, queued: DelegationQueued) error{OutOfMemory}!void {
+        for (self.entries.items) |entry| {
+            if (entry.delegation_id) |id| {
+                if (std.mem.eql(u8, id, queued.id)) return;
+            }
+        }
+        const text = try queued.formatLabel(self.allocator);
+        errdefer self.allocator.free(text);
+        const id = try self.allocator.dupe(u8, queued.id);
+        errdefer self.allocator.free(id);
+        try self.entries.append(self.allocator, .{ .kind = .delegation_queued, .text = text, .delegation_id = id });
+        self.version += 1;
+    }
+
     pub fn appendEntry(self: *App, kind: EntryKind, text: []const u8) error{OutOfMemory}!void {
         const owned = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(owned);
@@ -1969,6 +2179,12 @@ pub const App = struct {
                 self.auto_anchor_end = null;
             }
         }
+        while (self.rendered_links.items.len > 0) {
+            const last_link = self.rendered_links.items[self.rendered_links.items.len - 1];
+            if (last_link.entry_index < entry_index) break;
+            const popped_link = self.rendered_links.pop().?;
+            popped_link.deinit(self.allocator);
+        }
         self.rendered_entry_count = @min(self.rendered_entry_count, entry_index);
     }
 
@@ -1978,6 +2194,8 @@ pub const App = struct {
             self.allocator.free(row.plain);
         }
         self.rendered_rows.clearRetainingCapacity();
+        for (self.rendered_links.items) |link| link.deinit(self.allocator);
+        self.rendered_links.clearRetainingCapacity();
     }
 
     fn renderedIndexAt(self: *const App, window: Window, viewport_row: usize) ?usize {
@@ -2014,7 +2232,8 @@ pub const App = struct {
         }
 
         const separator_row = prompt_start_row - 1;
-        const content_rows = separator_row;
+        const work_row: ?usize = if (self.work_row_text != null and separator_row >= 1) separator_row - 1 else null;
+        const content_rows = work_row orelse separator_row;
         const total_visual_rows = self.rendered_rows.items.len;
         const spare_rows = content_rows -| total_visual_rows;
         const header_rows: usize = if (window.cols >= header_width and spare_rows >= header.len)
@@ -2030,6 +2249,7 @@ pub const App = struct {
             .header_rows = header_rows,
             .history_rows = history_rows,
             .first_message_row = header_rows + history_rows - visible_rows,
+            .work_row = work_row,
             .separator_row = separator_row,
             .prompt_start_row = prompt_start_row,
             .prompt_rows = prompt_rows,
@@ -2064,6 +2284,701 @@ pub const App = struct {
             }
         }
         return rendered.text;
+    }
+
+    pub fn setOrchestratorMode(self: *App, enabled: bool) void {
+        if (self.orchestrator_mode != enabled) {
+            self.orchestrator_mode = enabled;
+            self.meta_revision += 1;
+        }
+    }
+
+    pub fn attachDelegationStore(self: *App, store: ?*orchestrator_store.Store) void {
+        self.delegation_store = store;
+        self.work_row_store_version = 0;
+        self.needs_full_layout = true;
+        self.version += 1;
+    }
+
+    pub fn hasOverlay(self: *const App) bool {
+        return self.overlay.isActive();
+    }
+
+    pub fn hasFocusedLink(self: *const App) bool {
+        return self.focused_link != null;
+    }
+
+    pub fn noteUserTyping(self: *App, now_ms: i64) void {
+        self.last_typing_ms = now_ms;
+        self.work_now_ms = now_ms;
+        self.work_row_store_version = 0;
+    }
+
+    pub fn isTypingPaused(self: *const App, now_ms: i64) bool {
+        return self.last_typing_ms > 0 and now_ms - self.last_typing_ms < 2500;
+    }
+
+    pub fn tickWorkBar(self: *App, now_ms: i64) bool {
+        const store = self.delegation_store orelse return false;
+        self.work_now_ms = now_ms;
+        var changed = false;
+        if (store.currentVersion() != self.work_row_store_version) {
+            changed = true;
+        }
+        if (!self.isTypingPaused(now_ms) and now_ms - self.last_ticker_advance_ms >= 3500) {
+            self.work_ticker_index +%= 1;
+            self.last_ticker_advance_ms = now_ms;
+            self.work_row_store_version = 0;
+            changed = true;
+        }
+        if (changed) {
+            const w = if (self.last_window) |win| win.cols else 80;
+            self.refreshWorkRow(w) catch {};
+            if (self.overlay.isActive()) self.overlay_revision += 1;
+        }
+        return changed;
+    }
+
+    pub fn refreshDelegations(self: *App, now_ms: i64) bool {
+        const store = self.delegation_store orelse return false;
+        self.work_now_ms = now_ms;
+        const cur_ver = store.currentVersion();
+        if (cur_ver == self.work_row_store_version and !self.overlay.isActive()) return false;
+        const w = if (self.last_window) |win| win.cols else 80;
+        self.refreshWorkRow(w) catch {};
+        if (self.overlay.isActive()) {
+            self.overlay_revision += 1;
+        }
+        return true;
+    }
+
+    fn refreshWorkRow(self: *App, width: usize) error{OutOfMemory}!void {
+        const store = self.delegation_store orelse {
+            if (self.work_row_text) |old| {
+                self.allocator.free(old);
+                self.work_row_text = null;
+            }
+            return;
+        };
+        const ver = store.currentVersion();
+        if (self.work_row_store_version == ver and self.work_row_width == width) return;
+
+        const snap = try store.summarySnapshot();
+        defer snap.deinit(self.allocator);
+
+        const next_row = try delegation_ui.formatWorkRow(
+            self.allocator,
+            snap,
+            width,
+            self.color,
+            self.work_now_ms,
+            self.work_ticker_index,
+            self.isTypingPaused(self.work_now_ms),
+        );
+        if (self.work_row_text) |old| self.allocator.free(old);
+        self.work_row_text = next_row;
+        self.work_row_width = width;
+        self.work_row_store_version = ver;
+    }
+
+    fn prepareOverlay(self: *App, window: Window) error{OutOfMemory}!void {
+        if (!self.overlay.isActive()) return;
+        const store = self.delegation_store orelse return;
+        if (self.rendered_overlay) |old| {
+            old.deinit(self.allocator);
+            self.rendered_overlay = null;
+        }
+        switch (self.overlay) {
+            .none => {},
+            .work_list => |*wl| {
+                const snap = try store.summarySnapshot();
+                defer snap.deinit(self.allocator);
+                self.rendered_overlay = try delegation_ui.renderWorkListOverlay(
+                    self.allocator,
+                    snap,
+                    wl,
+                    window.rows,
+                    window.cols,
+                    self.color,
+                    self.work_now_ms,
+                );
+            },
+            .transcript_peek => |*tp| {
+                const maybe_tr = try store.snapshotTranscript(tp.delegation_id);
+                defer if (maybe_tr) |tr| tr.deinit(self.allocator);
+                self.rendered_overlay = try delegation_ui.renderTranscriptPeekOverlay(
+                    self.allocator,
+                    maybe_tr,
+                    tp,
+                    window.rows,
+                    window.cols,
+                    self.color,
+                );
+            },
+        }
+    }
+
+    fn captureChatReturnAnchorForLink(
+        self: *App,
+        window: Window,
+        entry_index: usize,
+        occurrence_index: usize,
+        rendered_row: usize,
+    ) delegation_ui.ChatReturnAnchor {
+        const layout = self.layoutFor(window);
+        const first = self.firstVisibleRow(layout.history_rows);
+        const rel_off = rendered_row -| first;
+        return .{
+            .entry_index = entry_index,
+            .occurrence_index = occurrence_index,
+            .relative_row_offset = rel_off,
+            .was_at_bottom = self.rendered_rows.items.len <= first + layout.history_rows,
+            .was_auto = self.scroll == .auto,
+            .from_work_list = false,
+        };
+    }
+
+    fn captureChatReturnAnchorGeneral(self: *App, window: Window) delegation_ui.ChatReturnAnchor {
+        const vp = self.captureViewportAnchor(window);
+        return .{
+            .entry_index = vp.entry_index,
+            .occurrence_index = null,
+            .relative_row_offset = vp.row_offset,
+            .was_at_bottom = vp.was_at_bottom,
+            .was_auto = vp.was_auto,
+            .from_work_list = false,
+        };
+    }
+
+    pub fn openWorkList(self: *App, window: Window) error{OutOfMemory}!void {
+        const anchor = switch (self.overlay) {
+            .none => self.captureChatReturnAnchorGeneral(window),
+            .work_list => return,
+            .transcript_peek => |tp| tp.return_anchor,
+        };
+        self.overlay.deinit(self.allocator);
+        self.overlay = .{ .work_list = .{ .return_anchor = anchor } };
+        self.overlay_revision += 1;
+        try self.prepareOverlay(window);
+    }
+
+    pub fn openTranscriptPeek(
+        self: *App,
+        window: Window,
+        id_or_handle: []const u8,
+        from_work_list: bool,
+        anchor_override: ?delegation_ui.ChatReturnAnchor,
+    ) error{OutOfMemory}!bool {
+        const store = self.delegation_store orelse return false;
+        const maybe_tr = try store.snapshotTranscript(id_or_handle);
+        defer if (maybe_tr) |tr| tr.deinit(self.allocator);
+
+        var anchor = anchor_override orelse switch (self.overlay) {
+            .none => self.captureChatReturnAnchorGeneral(window),
+            .work_list => |wl| wl.return_anchor,
+            .transcript_peek => |tp| tp.return_anchor,
+        };
+        anchor.from_work_list = from_work_list;
+
+        const canonical_id = if (maybe_tr) |tr| blk: {
+            _ = store.markSeen(tr.id) catch {};
+            break :blk try self.allocator.dupe(u8, tr.id);
+        } else try self.allocator.dupe(u8, id_or_handle);
+
+        self.overlay.deinit(self.allocator);
+        self.overlay = .{ .transcript_peek = .{
+            .delegation_id = canonical_id,
+            .return_anchor = anchor,
+        } };
+        self.overlay_revision += 1;
+        try self.prepareOverlay(window);
+        return maybe_tr != null;
+    }
+
+    pub fn closeOverlay(self: *App, window: Window) bool {
+        if (!self.overlay.isActive()) return false;
+        const return_anchor = switch (self.overlay) {
+            .none => return false,
+            .work_list => |wl| wl.return_anchor,
+            .transcript_peek => |tp| tp.return_anchor,
+        };
+        const return_to_work_list = switch (self.overlay) {
+            .transcript_peek => |tp| tp.return_anchor.from_work_list,
+            else => false,
+        };
+
+        self.overlay.deinit(self.allocator);
+        if (self.rendered_overlay) |ro| {
+            ro.deinit(self.allocator);
+            self.rendered_overlay = null;
+        }
+
+        if (return_to_work_list) {
+            var wl_anchor = return_anchor;
+            wl_anchor.from_work_list = false;
+            self.overlay = .{ .work_list = .{ .return_anchor = wl_anchor } };
+            self.overlay_revision += 1;
+            self.prepareOverlay(window) catch {};
+            return true;
+        }
+
+        self.overlay_revision += 1;
+        self.restoreChatReturnAnchor(window, return_anchor);
+        return true;
+    }
+
+    fn restoreChatReturnAnchor(self: *App, window: Window, anchor: delegation_ui.ChatReturnAnchor) void {
+        self.last_window = window;
+        self.prepareLayout(window.cols) catch {};
+        const layout = self.layoutFor(window);
+        const total = self.rendered_rows.items.len;
+        const max_scroll = total -| layout.history_rows;
+
+        if (anchor.entry_index) |entry_idx| {
+            if (anchor.occurrence_index) |occ_idx| {
+                self.focused_link = .{ .entry_index = entry_idx, .occurrence_index = occ_idx };
+                self.needs_full_layout = true;
+                self.version += 1;
+                self.prepareLayout(window.cols) catch {};
+                const relayout = self.layoutFor(window);
+                const new_total = self.rendered_rows.items.len;
+                const new_max_scroll = new_total -| relayout.history_rows;
+
+                for (self.rendered_links.items) |span| {
+                    if (span.entry_index == entry_idx and span.occurrence_index == occ_idx) {
+                        const desired_top = span.rendered_row -| @min(anchor.relative_row_offset, relayout.history_rows -| 1);
+                        const clamped = @min(desired_top, new_max_scroll);
+                        self.scroll = .{ .manual = .{ .top = clamped, .target = clamped } };
+                        return;
+                    }
+                }
+            }
+            if (entry_idx < self.entries.items.len) {
+                self.restoreViewportAnchor(window, .{
+                    .was_at_bottom = anchor.was_at_bottom,
+                    .was_auto = anchor.was_auto,
+                    .entry_index = entry_idx,
+                    .row_offset = anchor.relative_row_offset,
+                });
+                return;
+            }
+        }
+        if (anchor.was_at_bottom) {
+            if (max_scroll == 0 or anchor.was_auto) {
+                self.scroll.pinAuto();
+            } else {
+                self.scroll.pinBottom();
+            }
+        }
+    }
+
+    pub fn cycleFocusedLink(self: *App, window: Window, forward: bool) bool {
+        if (self.overlay.isActive()) return false;
+        self.prepareLayout(window.cols) catch {};
+        if (self.rendered_links.items.len == 0) return false;
+
+        var unique: std.ArrayList(delegation_ui.LinkAnchor) = .empty;
+        defer unique.deinit(self.allocator);
+        for (self.rendered_links.items) |span| {
+            const a = delegation_ui.LinkAnchor{
+                .entry_index = span.entry_index,
+                .occurrence_index = span.occurrence_index,
+            };
+            var dup = false;
+            for (unique.items) |existing| {
+                if (existing.eql(a)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) unique.append(self.allocator, a) catch return false;
+        }
+        if (unique.items.len == 0) return false;
+
+        const next_idx: usize = if (self.focused_link) |cur| blk: {
+            var pos: ?usize = null;
+            for (unique.items, 0..) |u, idx| {
+                if (u.eql(cur)) {
+                    pos = idx;
+                    break;
+                }
+            }
+            if (pos) |p| {
+                break :blk if (forward) (p + 1) % unique.items.len else (p + unique.items.len - 1) % unique.items.len;
+            }
+            break :blk if (forward) 0 else unique.items.len - 1;
+        } else if (forward) 0 else unique.items.len - 1;
+
+        self.focused_link = unique.items[next_idx];
+        self.needs_full_layout = true;
+        self.version += 1;
+        self.prepareLayout(window.cols) catch {};
+
+        const layout = self.layoutFor(window);
+        const first = self.firstVisibleRow(layout.history_rows);
+        for (self.rendered_links.items) |span| {
+            if (span.entry_index == self.focused_link.?.entry_index and span.occurrence_index == self.focused_link.?.occurrence_index) {
+                if (span.rendered_row < first or span.rendered_row >= first + layout.history_rows) {
+                    const max_scroll = self.rendered_rows.items.len -| layout.history_rows;
+                    const target = @min(span.rendered_row -| (layout.history_rows / 2), max_scroll);
+                    self.scroll = .{ .manual = .{ .top = target, .target = target } };
+                }
+                break;
+            }
+        }
+        return true;
+    }
+
+    pub fn openFocusedLink(self: *App, window: Window) error{OutOfMemory}!bool {
+        if (self.overlay.isActive()) return false;
+        const focused = self.focused_link orelse return false;
+        try self.prepareLayout(window.cols);
+        for (self.rendered_links.items) |span| {
+            if (span.entry_index == focused.entry_index and span.occurrence_index == focused.occurrence_index) {
+                const id_copy = try self.allocator.dupe(u8, span.delegation_id);
+                defer self.allocator.free(id_copy);
+                const anchor = self.captureChatReturnAnchorForLink(window, span.entry_index, span.occurrence_index, span.rendered_row);
+                _ = try self.openTranscriptPeek(window, id_copy, false, anchor);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn handleOverlayClick(self: *App, window: Window, row: usize, col: usize) bool {
+        self.prepareOverlay(window) catch return false;
+        const ro = self.rendered_overlay orelse return false;
+        var matched: ?delegation_ui.OverlayHitAction = null;
+        for (ro.hits) |h| {
+            if (h.row == row and col >= h.start_col and col < h.end_col) {
+                matched = h.action;
+                break;
+            }
+        }
+        const action = matched orelse return false;
+        switch (action) {
+            .none => return false,
+            .back => return self.closeOverlay(window),
+            .select_work_index => |idx| {
+                switch (self.overlay) {
+                    .work_list => |*wl| {
+                        if (wl.input_mode != .none) return false;
+                        if (wl.selected_index == idx) {
+                            const res = self.handleOverlayKey(window, .enter) catch return false;
+                            return res.dirty;
+                        }
+                        wl.selected_index = idx;
+                        self.overlay_revision += 1;
+                        return true;
+                    },
+                    else => return false,
+                }
+            },
+            .open_job => |id| {
+                const id_copy = self.allocator.dupe(u8, id) catch return false;
+                defer self.allocator.free(id_copy);
+                _ = self.openTranscriptPeek(window, id_copy, self.overlay == .work_list, null) catch return false;
+                return true;
+            },
+            .start_steer => {
+                const res = self.handleOverlayKey(window, .{ .char = 's' }) catch return false;
+                return res.dirty;
+            },
+            .start_answer => {
+                const res = self.handleOverlayKey(window, .{ .char = 'a' }) catch return false;
+                return res.dirty;
+            },
+            .mark_handled => {
+                const res = self.handleOverlayKey(window, .{ .char = 'd' }) catch return false;
+                return res.dirty;
+            },
+        }
+    }
+
+    pub fn handleOverlayScroll(self: *App, window: Window, delta: isize) bool {
+        if (!self.overlay.isActive()) return false;
+        self.prepareOverlay(window) catch return false;
+        const ro = self.rendered_overlay orelse return false;
+        const max_scroll = ro.total_content_lines -| ro.viewport_content_lines;
+
+        switch (self.overlay) {
+            .none => return false,
+            .work_list => |*wl| {
+                if (delta < 0) {
+                    const step: usize = @intCast(-delta);
+                    wl.scroll_top = wl.scroll_top -| step;
+                } else {
+                    const step: usize = @intCast(delta);
+                    wl.scroll_top = @min(wl.scroll_top + step, max_scroll);
+                }
+                self.overlay_revision += 1;
+                return true;
+            },
+            .transcript_peek => |*tp| {
+                if (delta < 0) {
+                    const step: usize = @intCast(-delta);
+                    tp.scroll_top = tp.scroll_top -| step;
+                    tp.follow_bottom = false;
+                } else {
+                    const step: usize = @intCast(delta);
+                    tp.scroll_top = @min(tp.scroll_top + step, max_scroll);
+                    if (tp.scroll_top >= max_scroll) tp.follow_bottom = true;
+                }
+                self.overlay_revision += 1;
+                return true;
+            },
+        }
+    }
+
+    pub fn handleOverlayKey(self: *App, window: Window, key_event: OverlayKey) error{OutOfMemory}!OverlayActionResult {
+        if (!self.overlay.isActive()) return .{};
+        const store = self.delegation_store orelse return .{};
+
+        switch (self.overlay) {
+            .none => return .{},
+            .work_list => |*wl| {
+                if (wl.input_mode != .none) {
+                    switch (key_event) {
+                        .escape => {
+                            wl.cancelInput(self.allocator);
+                            self.overlay_revision += 1;
+                            return .{ .dirty = true };
+                        },
+                        .backspace => {
+                            if (wl.input_buf.items.len > 0) {
+                                _ = wl.input_buf.pop();
+                                self.overlay_revision += 1;
+                                return .{ .dirty = true };
+                            }
+                            return .{};
+                        },
+                        .char => |b| {
+                            if (b >= 32 or b >= 0x80) {
+                                try wl.input_buf.append(self.allocator, b);
+                                self.overlay_revision += 1;
+                                return .{ .dirty = true };
+                            }
+                            return .{};
+                        },
+                        .enter => {
+                            const text = std.mem.trim(u8, wl.input_buf.items, " \t\r\n");
+                            const tid = wl.target_id orelse {
+                                wl.cancelInput(self.allocator);
+                                self.overlay_revision += 1;
+                                return .{ .dirty = true };
+                            };
+                            if (text.len == 0) {
+                                wl.cancelInput(self.allocator);
+                                self.overlay_revision += 1;
+                                return .{ .dirty = true };
+                            }
+                            const is_answer = wl.input_mode == .answer;
+                            const res = if (is_answer) store.answer(tid, text) else store.steer(tid, text);
+                            if (res) |receipt| {
+                                defer receipt.deinit(self.allocator);
+                                const formatted = try receipt.formatAlloc(self.allocator);
+                                defer self.allocator.free(formatted);
+                                try wl.setStatusBanner(self.allocator, formatted);
+                                wl.cancelInput(self.allocator);
+                                self.overlay_revision += 1;
+                                return .{ .dirty = true, .mutated_store = true };
+                            } else |err| {
+                                const msg = try std.fmt.allocPrint(self.allocator, "Action failed: {s}", .{@errorName(err)});
+                                defer self.allocator.free(msg);
+                                try wl.setStatusBanner(self.allocator, msg);
+                                wl.cancelInput(self.allocator);
+                                self.overlay_revision += 1;
+                                return .{ .dirty = true };
+                            }
+                        },
+                        else => return .{},
+                    }
+                }
+
+                const snap = try store.summarySnapshot();
+                defer snap.deinit(self.allocator);
+                const items = try delegation_ui.buildWorkListItems(self.allocator, snap, wl);
+                defer {
+                    for (items) |it| it.deinit(self.allocator);
+                    self.allocator.free(items);
+                }
+
+                switch (key_event) {
+                    .escape => return .{ .dirty = self.closeOverlay(window) },
+                    .up => {
+                        if (wl.selected_index > 0) {
+                            wl.selected_index -= 1;
+                            self.overlay_revision += 1;
+                            return .{ .dirty = true };
+                        }
+                        return .{};
+                    },
+                    .down => {
+                        if (items.len > 0 and wl.selected_index + 1 < items.len) {
+                            wl.selected_index += 1;
+                            self.overlay_revision += 1;
+                            return .{ .dirty = true };
+                        }
+                        return .{};
+                    },
+                    .page_up => return .{ .dirty = self.handleOverlayScroll(window, -5) },
+                    .page_down => return .{ .dirty = self.handleOverlayScroll(window, 5) },
+                    .enter => {
+                        if (items.len == 0) return .{};
+                        const sel = items[@min(wl.selected_index, items.len - 1)];
+                        const id_copy = try self.allocator.dupe(u8, sel.id);
+                        defer self.allocator.free(id_copy);
+                        _ = try self.openTranscriptPeek(window, id_copy, true, wl.return_anchor);
+                        return .{ .dirty = true };
+                    },
+                    .char => |b| {
+                        if (b == 'q') return .{ .dirty = self.closeOverlay(window) };
+                        if (b == 'j') return self.handleOverlayKey(window, .down);
+                        if (b == 'k') return self.handleOverlayKey(window, .up);
+                        if (items.len == 0) return .{};
+                        const sel = items[@min(wl.selected_index, items.len - 1)];
+                        if (b == ' ' and sel.expandable) {
+                            try wl.toggleExpanded(self.allocator, sel.id);
+                            self.overlay_revision += 1;
+                            return .{ .dirty = true };
+                        }
+                        if (b == 's' and !sel.state.isTerminalOrClosed()) {
+                            wl.cancelInput(self.allocator);
+                            wl.input_mode = .steer;
+                            wl.target_id = try self.allocator.dupe(u8, sel.id);
+                            wl.target_label = try std.fmt.allocPrint(self.allocator, "#{d}", .{sel.numeric_id});
+                            self.overlay_revision += 1;
+                            return .{ .dirty = true };
+                        }
+                        if (b == 'a' and sel.state == .needs_you) {
+                            wl.cancelInput(self.allocator);
+                            wl.input_mode = .answer;
+                            wl.target_id = try self.allocator.dupe(u8, sel.id);
+                            wl.target_label = try std.fmt.allocPrint(self.allocator, "#{d}", .{sel.numeric_id});
+                            self.overlay_revision += 1;
+                            return .{ .dirty = true };
+                        }
+                        if (b == 'd') {
+                            if (store.markHandled(sel.id)) |_| {
+                                const msg = try std.fmt.allocPrint(self.allocator, "Marked #{d} handled", .{sel.numeric_id});
+                                defer self.allocator.free(msg);
+                                try wl.setStatusBanner(self.allocator, msg);
+                                self.overlay_revision += 1;
+                                return .{ .dirty = true, .mutated_store = true };
+                            } else |_| {
+                                try wl.setStatusBanner(self.allocator, "Only ready or stopped top-level delegations can be marked handled");
+                                self.overlay_revision += 1;
+                                return .{ .dirty = true };
+                            }
+                        }
+                        return .{};
+                    },
+                    else => return .{},
+                }
+            },
+            .transcript_peek => |*tp| {
+                if (tp.input_mode != .none) {
+                    switch (key_event) {
+                        .escape => {
+                            tp.cancelInput();
+                            self.overlay_revision += 1;
+                            return .{ .dirty = true };
+                        },
+                        .backspace => {
+                            if (tp.input_buf.items.len > 0) {
+                                _ = tp.input_buf.pop();
+                                self.overlay_revision += 1;
+                                return .{ .dirty = true };
+                            }
+                            return .{};
+                        },
+                        .char => |b| {
+                            if (b >= 32 or b >= 0x80) {
+                                try tp.input_buf.append(self.allocator, b);
+                                self.overlay_revision += 1;
+                                return .{ .dirty = true };
+                            }
+                            return .{};
+                        },
+                        .enter => {
+                            const text = std.mem.trim(u8, tp.input_buf.items, " \t\r\n");
+                            if (text.len == 0) {
+                                tp.cancelInput();
+                                self.overlay_revision += 1;
+                                return .{ .dirty = true };
+                            }
+                            const is_answer = tp.input_mode == .answer;
+                            const res = if (is_answer) store.answer(tp.delegation_id, text) else store.steer(tp.delegation_id, text);
+                            if (res) |receipt| {
+                                defer receipt.deinit(self.allocator);
+                                const formatted = try receipt.formatAlloc(self.allocator);
+                                defer self.allocator.free(formatted);
+                                try tp.setStatusBanner(self.allocator, formatted);
+                                tp.cancelInput();
+                                self.overlay_revision += 1;
+                                return .{ .dirty = true, .mutated_store = true };
+                            } else |err| {
+                                const msg = try std.fmt.allocPrint(self.allocator, "Could not send: {s}", .{@errorName(err)});
+                                defer self.allocator.free(msg);
+                                try tp.setStatusBanner(self.allocator, msg);
+                                tp.cancelInput();
+                                self.overlay_revision += 1;
+                                return .{ .dirty = true };
+                            }
+                        },
+                        else => return .{},
+                    }
+                }
+
+                switch (key_event) {
+                    .escape => return .{ .dirty = self.closeOverlay(window) },
+                    .up => return .{ .dirty = self.handleOverlayScroll(window, -1) },
+                    .down => return .{ .dirty = self.handleOverlayScroll(window, 1) },
+                    .page_up => return .{ .dirty = self.handleOverlayScroll(window, -6) },
+                    .page_down => return .{ .dirty = self.handleOverlayScroll(window, 6) },
+                    .top => {
+                        tp.scroll_top = 0;
+                        tp.follow_bottom = false;
+                        self.overlay_revision += 1;
+                        return .{ .dirty = true };
+                    },
+                    .bottom => {
+                        tp.follow_bottom = true;
+                        self.overlay_revision += 1;
+                        return .{ .dirty = true };
+                    },
+                    .char => |b| {
+                        if (b == 'q') return .{ .dirty = self.closeOverlay(window) };
+                        if (b == 'k') return .{ .dirty = self.handleOverlayScroll(window, -1) };
+                        if (b == 'j') return .{ .dirty = self.handleOverlayScroll(window, 1) };
+                        const maybe_tr = try store.snapshotTranscript(tp.delegation_id);
+                        defer if (maybe_tr) |tr| tr.deinit(self.allocator);
+                        const tr = maybe_tr orelse return .{};
+                        if (b == 's' and !tr.state.isTerminalOrClosed()) {
+                            tp.input_mode = .steer;
+                            tp.input_buf.clearRetainingCapacity();
+                            self.overlay_revision += 1;
+                            return .{ .dirty = true };
+                        }
+                        if (b == 'a' and tr.state == .needs_you) {
+                            tp.input_mode = .answer;
+                            tp.input_buf.clearRetainingCapacity();
+                            self.overlay_revision += 1;
+                            return .{ .dirty = true };
+                        }
+                        if (b == 'd' and tr.state == .ready and tr.parent_id == null) {
+                            if (store.markHandled(tr.id)) |_| {
+                                try tp.setStatusBanner(self.allocator, "Marked handled");
+                                self.overlay_revision += 1;
+                                return .{ .dirty = true, .mutated_store = true };
+                            } else |_| {}
+                        }
+                        return .{};
+                    },
+                    else => return .{},
+                }
+            },
+        }
     }
 };
 

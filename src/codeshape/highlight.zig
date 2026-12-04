@@ -80,6 +80,7 @@ pub fn utf8SequenceLen(first_byte: u8) usize {
 
 pub fn codepointWidth(codepoint: u21) usize {
     if (codepoint == 0) return 0;
+    if (codepoint >= 0xE000 and codepoint <= 0xE003) return 0;
     if (codepoint == 0x200D or codepoint == 0xFE0E or codepoint == 0xFE0F) return 0;
     if (codepoint >= 0x0300 and codepoint <= 0x036F) return 0;
     if (codepoint >= 0x1100 and codepoint <= 0x115F) return 2;

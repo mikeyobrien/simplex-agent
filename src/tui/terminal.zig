@@ -13,6 +13,7 @@ const key = struct {
     const ctrl_n: u8 = 14;
     const ctrl_o: u8 = 15;
     const ctrl_p: u8 = 16;
+    const ctrl_t: u8 = 20;
     const ctrl_u: u8 = 21;
     const ctrl_w: u8 = 23;
     const backspace_bs: u8 = 8;
@@ -72,6 +73,9 @@ pub const Event = union(enum) {
     submit,
     toggle_tools,
     open_editor,
+    open_work_list,
+    focus_next_link,
+    focus_prev_link,
     paste_start,
     paste_end,
     paste_clipboard,
@@ -81,7 +85,7 @@ pub const Event = union(enum) {
 };
 
 const PollSet = struct {
-    fds: [3]std.posix.pollfd = undefined,
+    fds: [4]std.posix.pollfd = undefined,
     len: usize = 0,
 
     fn add(self: *PollSet, fd: ?std.posix.fd_t) ?usize {
@@ -227,6 +231,15 @@ pub const Terminal = struct {
     }
 
     pub fn nextEvent(self: *Terminal, wake_fd: ?std.posix.fd_t, timeout_ms: i32) !?Event {
+        return self.nextEventWithExtraWake(wake_fd, null, timeout_ms);
+    }
+
+    pub fn nextEventWithExtraWake(
+        self: *Terminal,
+        wake_fd: ?std.posix.fd_t,
+        extra_wake_fd: ?std.posix.fd_t,
+        timeout_ms: i32,
+    ) !?Event {
         if (!self.input.isEmpty()) {
             return self.decodeBufferedEvent();
         }
@@ -235,6 +248,7 @@ pub const Terminal = struct {
         const stdin_slot = poll_set.add(self.stdin_fd).?;
         const resize_slot = poll_set.add(self.resize_watcher.readFd());
         const wake_slot = poll_set.add(wake_fd);
+        const extra_wake_slot = poll_set.add(extra_wake_fd);
 
         if (try poll_set.wait(timeout_ms) == 0) return .tick;
 
@@ -250,7 +264,7 @@ pub const Terminal = struct {
             return self.decodeBufferedEvent();
         }
 
-        if (poll_set.isReadable(wake_slot)) return .wake;
+        if (poll_set.isReadable(wake_slot) or poll_set.isReadable(extra_wake_slot)) return .wake;
         return .ignored;
     }
 
@@ -292,6 +306,7 @@ pub const Terminal = struct {
             key.ctrl_n => .cursor_down,
             key.ctrl_o => .toggle_tools,
             key.ctrl_p => .cursor_up,
+            key.ctrl_t => .open_work_list,
             key.ctrl_u => .kill_line,
             key.ctrl_w => .delete_word,
             key.escape => decodeEscapeEvent(&self.input, self.stdin_fd, &self.in_paste),
@@ -376,6 +391,8 @@ fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t, in_paste: *b
     if (lead == '\r' or lead == '\n') return .{ .char = '\n' };
     if (lead == '<') return .{ .scroll = .top };
     if (lead == '>') return .{ .scroll = .bottom };
+    if (lead == 'n' or lead == 'N') return .focus_next_link;
+    if (lead == 'p' or lead == 'P') return .focus_prev_link;
 
     if (lead == '[') {
         var params: [max_csi_bytes]u8 = undefined;

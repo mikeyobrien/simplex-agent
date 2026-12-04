@@ -1,0 +1,2059 @@
+const std = @import("std");
+const codemode_mod = @import("../agent/codemode.zig");
+const mcp_manager = @import("../mcp/manager.zig");
+const provider_mod = @import("../providers/provider.zig");
+const store_mod = @import("store.zig");
+const tools_mod = @import("../agent/tools.zig");
+const wake_pipe_mod = @import("../tui/wake_pipe.zig");
+
+const Allocator = std.mem.Allocator;
+const ChatProvider = provider_mod.ChatProvider;
+const ChildSpec = store_mod.ChildSpec;
+const DelegationBridge = codemode_mod.DelegationBridge;
+const DelegationCallResult = codemode_mod.DelegationCallResult;
+const Io = std.Io;
+const Message = provider_mod.Message;
+const RecipientKind = store_mod.RecipientKind;
+const StepOutcome = store_mod.StepOutcome;
+const Store = store_mod.Store;
+const WakePipe = wake_pipe_mod.WakePipe;
+const WorkSnapshot = store_mod.WorkSnapshot;
+
+pub const default_max_workers: usize = 4;
+pub const default_foreground_budget_ms: u64 = 15_000;
+pub const default_max_transient_retries: usize = 3;
+pub const default_transient_retry_base_ms: u64 = 1_000;
+pub const default_stale_contact_ms: i64 = 10 * 60 * 1000;
+
+pub const foreground_system_prompt =
+    "Simplex orchestrator mode is active. This single native chat owns the conversation; delegations own background work. " ++
+    "Answer short, predictable questions inline (treat 15 seconds as a ceiling for foreground work, not a delay before handing off). " ++
+    "For investigations, multi-step jobs, or uncertain work, call codemode with delegate.start({ title, goal, recipient, nextAction, isolation }) " ++
+    "and immediately acknowledge the handoff using the returned [[delegation:<id>]] reference token so control returns to the composer. " ++
+    "Use isolation: 'worktree' for parallel code-editing jobs so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'readonly' for audits. " ++
+    "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.answer(id, response), delegate.done(id), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
+    "When you receive a delegation_ready or delegation_failed handoff for the main thread, synthesize or route the result for the user and call delegate.done(id) once accepted so finished jobs clear from the Work bar (or delegate.steer(id, instruction) for rework). " ++
+    "Cite delegations in prose using exact [[delegation:<id>]] tokens (never inside code spans when linking, never fabricate IDs). " ++
+    "If a user steer is ambiguous across multiple active jobs, ask which job they mean instead of guessing. " ++
+    "Reading or steering never resolves a pending approval; only an explicit user decision answers a needs_you blocker.";
+
+pub const worker_system_prompt =
+    "You are a Simplex background delegation worker. Work strictly within the authorized goal and any steering instructions. " ++
+    "Use codemode (bash, readFile, writeFile, recall, mcp) to gather real evidence when needed. " ++
+    "Inside codemode you may call delegate.progress(message) to report concise milestones, delegate.split(tasks) when can_split is true to fan out independent subtasks, delegate.question(prompt) if user approval or a missing decision blocks progress, or delegate.finish(summary) when done. " ++
+    "Without codemode, respond directly with a concise public outcome and evidence, or prefix with NEEDS_YOU: when user authorization is required. " ++
+    "Never output private reasoning, raw provider payloads, or unfiltered terminal escapes; do not perform unauthorized edits.";
+
+pub const RunnerOptions = struct {
+    provider: ChatProvider,
+    model_name: []const u8 = "",
+    workspace: ?std.Io.Dir = null,
+    environ_map: ?*const std.process.Environ.Map = null,
+    mcp: ?*mcp_manager.Manager = null,
+    reasoning_effort: ?provider_mod.ReasoningEffort = null,
+    max_workers: usize = default_max_workers,
+    foreground_budget_ms: u64 = default_foreground_budget_ms,
+    max_transient_retries: usize = default_max_transient_retries,
+    transient_retry_base_ms: u64 = default_transient_retry_base_ms,
+    stale_contact_ms: i64 = default_stale_contact_ms,
+};
+
+fn isTransientProviderError(err: provider_mod.ChatProvider.Error) bool {
+    return err == error.Unavailable or err == error.RateLimited;
+}
+
+const ActiveJobSlot = struct {
+    job_id: []const u8,
+    cancel_flag: *std.atomic.Value(bool),
+};
+
+const default_proactive_compact_bytes: usize = 900 * 1024;
+const worker_tool_trim_threshold_bytes: usize = 512;
+const worker_tool_trim_preview_bytes: usize = 240;
+const max_worker_overflow_compactions: usize = 4;
+
+const WorkerStepSig = struct {
+    call_hash: u64,
+    outcome_hash: u64,
+
+    fn eql(a: WorkerStepSig, b: WorkerStepSig) bool {
+        return a.call_hash == b.call_hash and a.outcome_hash == b.outcome_hash;
+    }
+};
+
+const WorkerGuardAction = enum {
+    none,
+    nudge_repeat,
+    abort_repeat,
+    nudge_oscillation,
+    abort_oscillation,
+    nudge_js_error,
+    abort_js_error,
+};
+
+const WorkerLoopGuard = struct {
+    const window_size: usize = 8;
+    const repeat_nudge_threshold: usize = 3;
+    const repeat_abort_threshold: usize = 6;
+    const oscillation_nudge_len: usize = 4;
+    const oscillation_abort_len: usize = 8;
+    const js_error_nudge_step: usize = 3;
+    const js_error_abort_threshold: usize = 8;
+
+    ring: [window_size]WorkerStepSig = undefined,
+    len: usize = 0,
+    consecutive_js_errors: usize = 0,
+
+    fn hashCall(tool_name: []const u8, arguments: []const u8) u64 {
+        var h = std.hash.Wyhash.init(0x51a7_c0de_2009_0001);
+        h.update(tool_name);
+        h.update(&.{0});
+        const trimmed = std.mem.trim(u8, arguments, " \t\r\n");
+        for (trimmed) |b| {
+            if (b != '\r') h.update(&.{b});
+        }
+        return h.final();
+    }
+
+    fn hashOutcome(failed: bool, output: []const u8) u64 {
+        var h = std.hash.Wyhash.init(0x51a7_c0de_2009_0002);
+        h.update(&.{@intFromBool(failed)});
+        h.update(output);
+        return h.final();
+    }
+
+    fn push(self: *WorkerLoopGuard, sig: WorkerStepSig) void {
+        if (self.len < window_size) {
+            self.ring[self.len] = sig;
+            self.len += 1;
+            return;
+        }
+        for (0..window_size - 1) |i| self.ring[i] = self.ring[i + 1];
+        self.ring[window_size - 1] = sig;
+    }
+
+    fn trailingRepeatCount(self: *const WorkerLoopGuard) usize {
+        if (self.len == 0) return 0;
+        const latest = self.ring[self.len - 1];
+        var count: usize = 1;
+        var idx = self.len - 1;
+        while (idx > 0) {
+            idx -= 1;
+            if (!self.ring[idx].eql(latest)) break;
+            count += 1;
+        }
+        return count;
+    }
+
+    fn hasTwoCycleOfLen(self: *const WorkerLoopGuard, check_len: usize) bool {
+        if (self.len < check_len or check_len < 4) return false;
+        const start = self.len - check_len;
+        const a = self.ring[start];
+        const b = self.ring[start + 1];
+        if (a.eql(b)) return false;
+        var offset: usize = 2;
+        while (offset < check_len) : (offset += 1) {
+            const expected = if (offset % 2 == 0) a else b;
+            if (!self.ring[start + offset].eql(expected)) return false;
+        }
+        return true;
+    }
+
+    fn recordStep(self: *WorkerLoopGuard, sig: WorkerStepSig, is_js_error: bool) WorkerGuardAction {
+        if (is_js_error) {
+            self.consecutive_js_errors += 1;
+            if (self.consecutive_js_errors >= js_error_abort_threshold) return .abort_js_error;
+        } else {
+            self.consecutive_js_errors = 0;
+        }
+        self.push(sig);
+        const repeats = self.trailingRepeatCount();
+        if (repeats >= repeat_abort_threshold) return .abort_repeat;
+        if (self.hasTwoCycleOfLen(oscillation_abort_len)) return .abort_oscillation;
+        if (is_js_error and self.consecutive_js_errors > 0 and self.consecutive_js_errors % js_error_nudge_step == 0) {
+            return .nudge_js_error;
+        }
+        if (repeats == repeat_nudge_threshold) return .nudge_repeat;
+        if (self.hasTwoCycleOfLen(oscillation_nudge_len)) return .nudge_oscillation;
+        return .none;
+    }
+};
+
+fn totalWorkerBytes(messages: []const OwnedWorkerMessage) usize {
+    var total: usize = 0;
+    for (messages) |msg| {
+        total += msg.content.len;
+        for (msg.tool_calls) |tc| total += tc.name.len + tc.arguments.len;
+    }
+    return total;
+}
+
+fn utf8SafePrefix(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var end = max_bytes;
+    while (end > 0 and (text[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return text[0..end];
+}
+
+fn compactWorkerMessages(allocator: Allocator, messages: *std.ArrayList(OwnedWorkerMessage)) Allocator.Error!bool {
+    if (messages.items.len <= 2) return false;
+    const trim_end = messages.items.len - 2;
+    var compacted = false;
+    for (0..trim_end) |idx| {
+        const msg = &messages.items[idx];
+        if (msg.role != .tool) continue;
+        if (msg.content.len <= worker_tool_trim_threshold_bytes) continue;
+        const preview = utf8SafePrefix(msg.content, worker_tool_trim_preview_bytes);
+        const replacement = try std.fmt.allocPrint(
+            allocator,
+            "{s}\n... [compacted {d} bytes of earlier tool output to stay within context window]",
+            .{ preview, msg.content.len },
+        );
+        allocator.free(msg.content);
+        msg.content = replacement;
+        compacted = true;
+    }
+    return compacted;
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn looksLikeContextOverflow(detail: []const u8) bool {
+    const needles = [_][]const u8{
+        "context length",
+        "context_length",
+        "maximum context",
+        "too many tokens",
+        "max_model_len",
+        "prompt is too long",
+        "token limit",
+        "exceeds the context",
+    };
+    for (needles) |needle| {
+        if (containsAsciiIgnoreCase(detail, needle)) return true;
+    }
+    return false;
+}
+
+fn extractCodemodeReasoning(allocator: Allocator, arguments_json: []const u8) Allocator.Error!?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const val = parsed.value.object.get("reasoning") orelse return null;
+    if (val != .string) return null;
+    const trimmed = std.mem.trim(u8, val.string, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return try allocator.dupe(u8, utf8SafePrefix(trimmed, 180));
+}
+
+fn formatToolSummary(allocator: Allocator, card: tools_mod.ToolCard, finished: bool) Allocator.Error![]u8 {
+    const glyph: []const u8 = if (std.mem.eql(u8, card.tool_name, "bash"))
+        "$"
+    else if (std.mem.eql(u8, card.tool_name, "recall"))
+        "?"
+    else if (std.mem.eql(u8, card.tool_name, "mcp"))
+        "◇"
+    else
+        "λ";
+    const body = if (card.command.len > 0) card.command else card.reasoning;
+    const clipped = utf8SafePrefix(std.mem.trim(u8, body, " \t\r\n"), 140);
+    if (!finished) {
+        return std.fmt.allocPrint(allocator, "{s} {s}", .{ glyph, clipped });
+    }
+    if (card.exit_code) |rc| {
+        return std.fmt.allocPrint(allocator, "{s} {s} (exit {d} · {d}ms)", .{ glyph, clipped, rc, card.elapsed_ms });
+    }
+    const status = if (card.state == .failed) "failed" else "ok";
+    return std.fmt.allocPrint(allocator, "{s} {s} ({s} · {d}ms)", .{ glyph, clipped, status, card.elapsed_ms });
+}
+
+const WorkerHostObserver = struct {
+    allocator: Allocator,
+    orchestrator: *Orchestrator,
+    job_id: []const u8,
+
+    fn observer(self: *WorkerHostObserver) codemode_mod.HostObserver {
+        return .{
+            .ctx = self,
+            .onToolStarted = onStart,
+            .onToolFinished = onFinish,
+        };
+    }
+
+    fn onStart(raw_ctx: *anyopaque, card: tools_mod.ToolCard) void {
+        const self: *WorkerHostObserver = @ptrCast(@alignCast(raw_ctx));
+        defer card.deinit(self.allocator);
+        const summary = formatToolSummary(self.allocator, card, false) catch return;
+        defer self.allocator.free(summary);
+        _ = self.orchestrator.store.heartbeat(self.job_id, summary) catch {};
+        self.orchestrator.signalWake();
+    }
+
+    fn onFinish(raw_ctx: *anyopaque, card: tools_mod.ToolCard) void {
+        const self: *WorkerHostObserver = @ptrCast(@alignCast(raw_ctx));
+        defer card.deinit(self.allocator);
+        const summary = formatToolSummary(self.allocator, card, true) catch return;
+        defer self.allocator.free(summary);
+        _ = self.orchestrator.store.appendEvent(self.job_id, .progress, summary) catch {};
+        self.orchestrator.signalWake();
+    }
+};
+
+const OwnedWorkerMessage = struct {
+    role: provider_mod.Role,
+    content: []u8,
+    tool_calls: []provider_mod.ToolCall = &.{},
+    tool_call_id: ?[]u8 = null,
+    tool_name: ?[]u8 = null,
+
+    fn deinit(self: OwnedWorkerMessage, allocator: Allocator) void {
+        allocator.free(self.content);
+        provider_mod.freeToolCalls(allocator, self.tool_calls);
+        if (self.tool_call_id) |id| allocator.free(id);
+        if (self.tool_name) |name| allocator.free(name);
+    }
+
+    fn asWire(self: OwnedWorkerMessage) Message {
+        return .{
+            .role = self.role,
+            .content = self.content,
+            .tool_calls = self.tool_calls,
+            .tool_call_id = self.tool_call_id,
+            .tool_name = self.tool_name,
+        };
+    }
+};
+
+const WorkerActionState = struct {
+    allocator: Allocator,
+    orchestrator: *Orchestrator,
+    job_id: []const u8,
+    captured_rev: u64,
+    can_split: bool,
+    terminal_outcome: ?OwnedStepOutcome = null,
+
+    const OwnedStepOutcome = union(enum) {
+        finish: []u8,
+        question: []u8,
+        split: []OwnedChildSpec,
+
+        fn deinit(self: OwnedStepOutcome, allocator: Allocator) void {
+            switch (self) {
+                .finish => |s| allocator.free(s),
+                .question => |s| allocator.free(s),
+                .split => |list| {
+                    for (list) |item| item.deinit(allocator);
+                    allocator.free(list);
+                },
+            }
+        }
+    };
+
+    const OwnedChildSpec = struct {
+        title: ?[]u8 = null,
+        goal: []u8,
+        next_action: []u8,
+
+        fn deinit(self: OwnedChildSpec, allocator: Allocator) void {
+            if (self.title) |t| allocator.free(t);
+            allocator.free(self.goal);
+            allocator.free(self.next_action);
+        }
+    };
+
+    fn deinit(self: *WorkerActionState) void {
+        if (self.terminal_outcome) |o| o.deinit(self.allocator);
+        self.terminal_outcome = null;
+    }
+
+    fn bridge(self: *WorkerActionState) DelegationBridge {
+        return .{
+            .ctx = self,
+            .onCall = onWorkerDelegateCall,
+        };
+    }
+
+    fn onWorkerDelegateCall(
+        raw_ctx: *anyopaque,
+        allocator: Allocator,
+        method: []const u8,
+        args: []const std.json.Value,
+    ) error{OutOfMemory}!DelegationCallResult {
+        const self: *WorkerActionState = @ptrCast(@alignCast(raw_ctx));
+        if (std.mem.eql(u8, method, "progress")) {
+            if (args.len < 1 or args[0] != .string) {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.progress(text) requires a string"), .is_type_error = true } };
+            }
+            _ = self.orchestrator.store.appendEvent(self.job_id, .progress, args[0].string) catch {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "failed to record progress") } };
+            };
+            self.orchestrator.signalWake();
+            return .{ .json = try allocator.dupe(u8, "{\"ok\":true}") };
+        }
+        if (std.mem.eql(u8, method, "finish")) {
+            if (args.len < 1 or args[0] != .string or std.mem.trim(u8, args[0].string, " \t\r\n").len == 0) {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.finish(summary) requires a non-empty string"), .is_type_error = true } };
+            }
+            if (self.terminal_outcome) |prev| prev.deinit(self.allocator);
+            self.terminal_outcome = .{ .finish = try self.allocator.dupe(u8, args[0].string) };
+            return .{ .json = try allocator.dupe(u8, "{\"ok\":true,\"action\":\"finish\"}") };
+        }
+        if (std.mem.eql(u8, method, "question")) {
+            if (args.len < 1 or args[0] != .string or std.mem.trim(u8, args[0].string, " \t\r\n").len == 0) {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.question(prompt) requires a non-empty string"), .is_type_error = true } };
+            }
+            if (self.terminal_outcome) |prev| prev.deinit(self.allocator);
+            self.terminal_outcome = .{ .question = try self.allocator.dupe(u8, args[0].string) };
+            return .{ .json = try allocator.dupe(u8, "{\"ok\":true,\"action\":\"question\"}") };
+        }
+        if (std.mem.eql(u8, method, "split")) {
+            if (!self.can_split) {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.split is only allowed once on a top-level delegation") } };
+            }
+            if (args.len < 1 or args[0] != .array) {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.split(tasks) requires an array of tasks"), .is_type_error = true } };
+            }
+            const items = args[0].array.items;
+            if (items.len == 0 or items.len > store_mod.max_children_per_split) {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.split requires 1..200 tasks"), .is_type_error = true } };
+            }
+            var specs = try self.allocator.alloc(OwnedChildSpec, items.len);
+            var built: usize = 0;
+            errdefer {
+                for (specs[0..built]) |s| s.deinit(self.allocator);
+                self.allocator.free(specs);
+            }
+            for (items) |item| {
+                switch (item) {
+                    .string => |s| {
+                        specs[built] = .{
+                            .goal = try self.allocator.dupe(u8, s),
+                            .next_action = try self.allocator.dupe(u8, "Deliver evidence to parent request"),
+                        };
+                        built += 1;
+                    },
+                    .object => |obj| {
+                        const goal_val = obj.get("goal") orelse {
+                            return .{ .err = .{ .message = try allocator.dupe(u8, "each split task object requires a string goal"), .is_type_error = true } };
+                        };
+                        if (goal_val != .string) {
+                            return .{ .err = .{ .message = try allocator.dupe(u8, "each split task goal must be a string"), .is_type_error = true } };
+                        }
+                        const title_copy = if (obj.get("title")) |tv|
+                            if (tv == .string) try self.allocator.dupe(u8, tv.string) else null
+                        else
+                            null;
+                        errdefer if (title_copy) |t| self.allocator.free(t);
+                        const next_src = if (obj.get("nextAction")) |nv|
+                            if (nv == .string) nv.string else "Deliver evidence to parent request"
+                        else
+                            "Deliver evidence to parent request";
+                        specs[built] = .{
+                            .title = title_copy,
+                            .goal = try self.allocator.dupe(u8, goal_val.string),
+                            .next_action = try self.allocator.dupe(u8, next_src),
+                        };
+                        built += 1;
+                    },
+                    else => {
+                        return .{ .err = .{ .message = try allocator.dupe(u8, "split task items must be strings or objects"), .is_type_error = true } };
+                    },
+                }
+            }
+            if (self.terminal_outcome) |prev| prev.deinit(self.allocator);
+            self.terminal_outcome = .{ .split = specs };
+            return .{ .json = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"action\":\"split\",\"count\":{d}}}", .{built}) };
+        }
+        return self.orchestrator.handleForegroundDelegateCall(allocator, method, args);
+    }
+};
+
+pub const Orchestrator = struct {
+    allocator: Allocator,
+    io: Io,
+    store: Store,
+    opts: RunnerOptions,
+    wake_pipe: WakePipe,
+    shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    workers_started: bool = false,
+    threads: std.ArrayList(std.Thread) = .empty,
+    running_threads: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    active_jobs_mutex: Io.Mutex = .init,
+    active_jobs: std.ArrayList(ActiveJobSlot) = .empty,
+    provider_mutex: Io.Mutex = .init,
+    model_name_owned: ?[]u8 = null,
+    serialize_provider_calls: bool = false,
+
+    pub fn init(allocator: Allocator, io: Io, workspace: std.Io.Dir, opts: RunnerOptions) !Orchestrator {
+        var store = try Store.open(allocator, io, workspace);
+        errdefer store.deinit();
+        return initWithStore(allocator, io, store, opts);
+    }
+
+    pub fn initInMemory(allocator: Allocator, io: Io, opts: RunnerOptions) Orchestrator {
+        return initWithStore(allocator, io, Store.initInMemory(allocator, io), opts);
+    }
+
+    pub fn initWithStore(allocator: Allocator, io: Io, store: Store, opts: RunnerOptions) Orchestrator {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .store = store,
+            .opts = opts,
+            .wake_pipe = WakePipe.init(),
+        };
+    }
+
+    pub fn deinit(self: *Orchestrator) void {
+        self.stopWorkers();
+        self.store.closeCleanly();
+        self.store.deinit();
+        self.wake_pipe.deinit();
+        if (self.model_name_owned) |m| self.allocator.free(m);
+        self.active_jobs.deinit(self.allocator);
+        self.threads.deinit(self.allocator);
+    }
+
+    pub fn isSchedulerOwner(self: *const Orchestrator) bool {
+        return self.store.is_scheduler_owner;
+    }
+
+    fn registerActiveJob(self: *Orchestrator, job_id: []const u8, cancel_flag: *std.atomic.Value(bool)) error{OutOfMemory}!void {
+        self.active_jobs_mutex.lockUncancelable(self.io);
+        defer self.active_jobs_mutex.unlock(self.io);
+        try self.active_jobs.append(self.allocator, .{
+            .job_id = job_id,
+            .cancel_flag = cancel_flag,
+        });
+    }
+
+    fn unregisterActiveJob(self: *Orchestrator, cancel_flag: *std.atomic.Value(bool)) void {
+        self.active_jobs_mutex.lockUncancelable(self.io);
+        defer self.active_jobs_mutex.unlock(self.io);
+        for (self.active_jobs.items, 0..) |slot, idx| {
+            if (slot.cancel_flag == cancel_flag) {
+                _ = self.active_jobs.swapRemove(idx);
+                return;
+            }
+        }
+    }
+
+    pub fn cancelActiveJob(self: *Orchestrator, job_id: []const u8) void {
+        self.active_jobs_mutex.lockUncancelable(self.io);
+        defer self.active_jobs_mutex.unlock(self.io);
+        for (self.active_jobs.items) |slot| {
+            if (std.mem.eql(u8, slot.job_id, job_id)) {
+                slot.cancel_flag.store(true, .release);
+            }
+        }
+    }
+
+    fn cancelAllActiveJobs(self: *Orchestrator) void {
+        self.active_jobs_mutex.lockUncancelable(self.io);
+        defer self.active_jobs_mutex.unlock(self.io);
+        for (self.active_jobs.items) |slot| {
+            slot.cancel_flag.store(true, .release);
+        }
+    }
+
+    pub fn cancelJob(self: *Orchestrator, id_or_handle: []const u8) ![]u8 {
+        const job_id = try self.store.cancelJob(id_or_handle);
+        self.cancelActiveJob(job_id);
+        self.signalWake();
+        return job_id;
+    }
+
+    pub fn sweepStaleJobs(self: *Orchestrator) !usize {
+        if (!self.store.is_scheduler_owner) return 0;
+        const stale_ids = try self.store.markStaleRunningJobs(self.opts.stale_contact_ms);
+        defer {
+            for (stale_ids) |id| self.allocator.free(id);
+            self.allocator.free(stale_ids);
+        }
+        for (stale_ids) |id| {
+            self.cancelActiveJob(id);
+        }
+        if (stale_ids.len > 0) self.signalWake();
+        return stale_ids.len;
+    }
+
+    pub fn setProvider(self: *Orchestrator, provider: ChatProvider) void {
+        self.provider_mutex.lockUncancelable(self.io);
+        defer self.provider_mutex.unlock(self.io);
+        self.opts.provider = provider;
+    }
+
+    pub fn setReasoningEffort(self: *Orchestrator, effort: ?provider_mod.ReasoningEffort) void {
+        self.provider_mutex.lockUncancelable(self.io);
+        defer self.provider_mutex.unlock(self.io);
+        self.opts.reasoning_effort = effort;
+    }
+
+    pub fn setModelName(self: *Orchestrator, name: []const u8) void {
+        self.provider_mutex.lockUncancelable(self.io);
+        defer self.provider_mutex.unlock(self.io);
+        const dup = self.allocator.dupe(u8, name) catch return;
+        if (self.model_name_owned) |old| self.allocator.free(old);
+        self.model_name_owned = dup;
+    }
+
+    fn currentModelNameAlloc(self: *Orchestrator) Allocator.Error![]u8 {
+        self.provider_mutex.lockUncancelable(self.io);
+        defer self.provider_mutex.unlock(self.io);
+        const src = self.model_name_owned orelse self.opts.model_name;
+        return self.allocator.dupe(u8, src);
+    }
+
+    pub fn wakeFd(self: *const Orchestrator) ?std.posix.fd_t {
+        return self.wake_pipe.readFd();
+    }
+
+    pub fn drainWake(self: *Orchestrator) void {
+        self.wake_pipe.drain();
+    }
+
+    pub fn signalWake(self: *Orchestrator) void {
+        self.wake_pipe.notify();
+    }
+
+    pub fn startWorkers(self: *Orchestrator) !void {
+        if (self.workers_started) return;
+        if (!self.store.is_scheduler_owner) return;
+        self.shutdown.store(false, .release);
+        const count = @max(self.opts.max_workers, 1);
+        var spawned: usize = 0;
+        errdefer {
+            self.shutdown.store(true, .release);
+            self.cancelAllActiveJobs();
+            for (self.threads.items[0..spawned]) |t| t.join();
+            self.threads.clearRetainingCapacity();
+        }
+        for (0..count) |_| {
+            const thread = try std.Thread.spawn(.{}, workerLoop, .{self});
+            try self.threads.append(self.allocator, thread);
+            spawned += 1;
+        }
+        self.workers_started = true;
+    }
+
+    pub fn stopWorkers(self: *Orchestrator) void {
+        if (!self.workers_started) return;
+        self.shutdown.store(true, .release);
+        self.cancelAllActiveJobs();
+        for (self.threads.items) |t| t.join();
+        self.threads.clearRetainingCapacity();
+        self.workers_started = false;
+    }
+
+    pub fn shutdownForExit(self: *Orchestrator, timeout_ms: u64) bool {
+        if (!self.workers_started) return false;
+        self.shutdown.store(true, .release);
+        self.cancelAllActiveJobs();
+        const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, @intCast(timeout_ms));
+        while (self.running_threads.load(.acquire) > 0) {
+            if (std.Io.Clock.awake.now(self.io).toMilliseconds() >= deadline) {
+                for (self.threads.items) |t| t.detach();
+                self.threads.clearRetainingCapacity();
+                self.workers_started = false;
+                return true;
+            }
+            self.io.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+        for (self.threads.items) |t| t.join();
+        self.threads.clearRetainingCapacity();
+        self.workers_started = false;
+        return false;
+    }
+
+    fn workerLoop(self: *Orchestrator) void {
+        _ = self.running_threads.fetchAdd(1, .release);
+        defer _ = self.running_threads.fetchSub(1, .release);
+        var idle_ticks: usize = 0;
+        while (!self.shutdown.load(.acquire)) {
+            const did_work = self.stepOnce() catch false;
+            if (!did_work) {
+                idle_ticks += 1;
+                if (idle_ticks >= 50) {
+                    idle_ticks = 0;
+                    _ = self.sweepStaleJobs() catch {};
+                }
+                self.io.sleep(.fromMilliseconds(40), .awake) catch {};
+            } else {
+                idle_ticks = 0;
+            }
+        }
+    }
+
+    pub fn foregroundBridge(self: *Orchestrator) DelegationBridge {
+        return .{
+            .ctx = self,
+            .onCall = onForegroundDelegateCall,
+        };
+    }
+
+    fn onForegroundDelegateCall(
+        raw_ctx: *anyopaque,
+        allocator: Allocator,
+        method: []const u8,
+        args: []const std.json.Value,
+    ) error{OutOfMemory}!DelegationCallResult {
+        const self: *Orchestrator = @ptrCast(@alignCast(raw_ctx));
+        return self.handleForegroundDelegateCall(allocator, method, args);
+    }
+
+    pub fn handleForegroundDelegateCall(
+        self: *Orchestrator,
+        allocator: Allocator,
+        method: []const u8,
+        args: []const std.json.Value,
+    ) error{OutOfMemory}!DelegationCallResult {
+        if (std.mem.eql(u8, method, "start")) {
+            return self.handleDelegateStart(allocator, args);
+        }
+        if (std.mem.eql(u8, method, "list")) {
+            return self.handleDelegateList(allocator);
+        }
+        if (std.mem.eql(u8, method, "status")) {
+            return self.handleDelegateStatus(allocator);
+        }
+        if (std.mem.eql(u8, method, "open")) {
+            return self.handleDelegateOpen(allocator, args);
+        }
+        if (std.mem.eql(u8, method, "steer")) {
+            return self.handleDelegateSteer(allocator, args);
+        }
+        if (std.mem.eql(u8, method, "answer")) {
+            return self.handleDelegateAnswer(allocator, args);
+        }
+        if (std.mem.eql(u8, method, "done")) {
+            return self.handleDelegateDone(allocator, args);
+        }
+        if (std.mem.eql(u8, method, "cancel")) {
+            return self.handleDelegateCancel(allocator, args);
+        }
+        return .{ .err = .{ .message = try allocator.dupe(u8, "unknown delegate method") } };
+    }
+
+    fn handleDelegateStart(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
+        if (args.len < 1) {
+            return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start(optsOrGoal) requires a goal string or options object"), .is_type_error = true } };
+        }
+        var opts: store_mod.CreateJobOptions = .{ .goal = "" };
+        switch (args[0]) {
+            .string => |s| opts.goal = s,
+            .object => |obj| {
+                const gv = obj.get("goal") orelse {
+                    return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start options requires a string goal"), .is_type_error = true } };
+                };
+                if (gv != .string) {
+                    return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start goal must be a string"), .is_type_error = true } };
+                }
+                opts.goal = gv.string;
+                if (obj.get("title")) |tv| {
+                    if (tv == .string) opts.title = tv.string;
+                }
+                if (obj.get("parentId")) |pv| {
+                    if (pv == .string) opts.parent_id = pv.string;
+                }
+                if (obj.get("nextAction")) |nv| {
+                    if (nv == .string) opts.next_action = nv.string;
+                }
+                if (obj.get("recipient")) |rv| {
+                    if (rv == .string) {
+                        if (RecipientKind.parse(rv.string)) |rk| {
+                            opts.recipient_kind = rk;
+                        } else {
+                            opts.recipient_kind = .job;
+                            opts.recipient_job_id = rv.string;
+                        }
+                    }
+                }
+                if (obj.get("recipientJobId")) |rjv| {
+                    if (rjv == .string) {
+                        opts.recipient_kind = .job;
+                        opts.recipient_job_id = rjv.string;
+                    }
+                }
+                if (obj.get("isolation")) |iv| {
+                    if (iv == .string) {
+                        opts.isolation = store_mod.IsolationMode.parse(iv.string) orelse {
+                            return .{ .err = .{ .message = try allocator.dupe(u8, "isolation must be 'shared', 'readonly', or 'worktree'"), .is_type_error = true } };
+                        };
+                    }
+                }
+            },
+            else => {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start requires a string or object"), .is_type_error = true } };
+            },
+        }
+        if (std.mem.trim(u8, opts.goal, " \t\r\n").len == 0) {
+            return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start goal must not be empty"), .is_type_error = true } };
+        }
+        const created = self.store.createJob(opts) catch |err| {
+            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "delegate.start failed: {s}", .{@errorName(err)}) } };
+        };
+        defer created.deinit(self.allocator);
+        self.signalWake();
+
+        const handle = try std.fmt.allocPrint(allocator, "#{d}", .{created.numeric_id});
+        defer allocator.free(handle);
+        const token = try std.fmt.allocPrint(allocator, "[[delegation:{s}]]", .{created.id});
+        defer allocator.free(token);
+        const json = try std.json.Stringify.valueAlloc(allocator, .{
+            .id = created.id,
+            .handle = handle,
+            .reference = token,
+            .title = created.title,
+            .state = @tagName(created.state),
+        }, .{});
+        errdefer allocator.free(json);
+        const queued: codemode_mod.DelegationQueued = .{
+            .id = created.id,
+            .numeric_id = created.numeric_id,
+            .title = created.title,
+        };
+        return .{ .started = .{ .json = json, .queued = try queued.clone(allocator) } };
+    }
+
+    fn handleDelegateStatus(self: *Orchestrator, allocator: Allocator) error{OutOfMemory}!DelegationCallResult {
+        const snap = try self.store.summarySnapshot();
+        defer snap.deinit(allocator);
+        const json = try std.json.Stringify.valueAlloc(allocator, .{
+            .outstanding = snap.counts.totalOutstanding(),
+            .needsYou = snap.counts.needs_you,
+            .ready = snap.counts.ready,
+            .running = snap.counts.running,
+            .waiting = snap.counts.waiting,
+            .queued = snap.counts.queued,
+            .paused = snap.counts.paused,
+            .contactLost = snap.counts.contact_lost,
+            .failed = snap.counts.failed,
+        }, .{});
+        return .{ .json = json };
+    }
+
+    fn handleDelegateList(self: *Orchestrator, allocator: Allocator) error{OutOfMemory}!DelegationCallResult {
+        const snap = try self.store.summarySnapshot();
+        defer snap.deinit(allocator);
+
+        const Item = struct {
+            id: []const u8,
+            handle: []u8,
+            reference: []u8,
+            title: []const u8,
+            state: []const u8,
+            model: []const u8,
+            thinking: []const u8,
+            recipient: []const u8,
+            nextAction: []const u8,
+            progress: []const u8,
+            blocker: []const u8,
+            childrenTotal: usize,
+            childrenDone: usize,
+            childrenNeedsYou: usize,
+            seen: bool,
+        };
+        const items = try allocator.alloc(Item, snap.requests.len);
+        var built: usize = 0;
+        defer {
+            for (items[0..built]) |it| {
+                allocator.free(it.handle);
+                allocator.free(it.reference);
+            }
+            allocator.free(items);
+        }
+        for (snap.requests) |req| {
+            items[built] = .{
+                .id = req.id,
+                .handle = try std.fmt.allocPrint(allocator, "#{d}", .{req.numeric_id}),
+                .reference = try std.fmt.allocPrint(allocator, "[[delegation:{s}]]", .{req.id}),
+                .title = req.title,
+                .state = req.effective_state.shortLabel(),
+                .model = req.model_name,
+                .thinking = req.reasoning_effort,
+                .recipient = req.recipient_label,
+                .nextAction = req.next_action,
+                .progress = if (req.waiting_reason.len > 0) req.waiting_reason else req.last_progress,
+                .blocker = req.blocker_text,
+                .childrenTotal = req.children_total,
+                .childrenDone = req.children_done,
+                .childrenNeedsYou = req.children_needs_you,
+                .seen = req.seen,
+            };
+            built += 1;
+        }
+        return .{ .json = try std.json.Stringify.valueAlloc(allocator, items, .{}) };
+    }
+
+    fn handleDelegateOpen(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
+        if (args.len < 1 or args[0] != .string) {
+            return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open(idOrHandle) requires a string"), .is_type_error = true } };
+        }
+        const tr = (try self.store.snapshotTranscript(args[0].string)) orelse {
+            return .{ .err = .{ .message = try allocator.dupe(u8, "delegation unavailable") } };
+        };
+        defer tr.deinit(allocator);
+        _ = self.store.markSeen(tr.id) catch {};
+
+        const Ev = struct {
+            kind: []const u8,
+            rev: u64,
+            text: []const u8,
+        };
+        const evs = try allocator.alloc(Ev, tr.events.len);
+        defer allocator.free(evs);
+        for (tr.events, 0..) |ev, i| {
+            evs[i] = .{ .kind = ev.kind.label(), .rev = ev.rev, .text = ev.text };
+        }
+        const handle = try std.fmt.allocPrint(allocator, "#{d}", .{tr.numeric_id});
+        defer allocator.free(handle);
+        const json = try std.json.Stringify.valueAlloc(allocator, .{
+            .id = tr.id,
+            .handle = handle,
+            .title = tr.title,
+            .state = tr.state.shortLabel(),
+            .model = tr.model_name,
+            .thinking = tr.reasoning_effort,
+            .recipient = tr.recipient_label,
+            .nextAction = tr.next_action,
+            .isolation = @tagName(tr.isolation),
+            .worktreePath = tr.worktree_path,
+            .branchName = tr.branch_name,
+            .rev = tr.rev,
+            .ackRev = tr.ack_rev,
+            .outcome = tr.outcome,
+            .blocker = tr.blocker_text,
+            .events = evs,
+        }, .{});
+        return .{ .json = json };
+    }
+
+    fn handleDelegateSteer(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
+        if (args.len < 2 or args[0] != .string or args[1] != .string) {
+            return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.steer(idOrHandle, instruction) requires two strings"), .is_type_error = true } };
+        }
+        const receipt = self.store.steer(args[0].string, args[1].string) catch |err| {
+            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "steer failed: {s}", .{@errorName(err)}) } };
+        };
+        defer receipt.deinit(allocator);
+        self.cancelActiveJob(receipt.id);
+        self.signalWake();
+        const text = try receipt.formatAlloc(allocator);
+        defer allocator.free(text);
+        return .{ .json = try std.json.Stringify.valueAlloc(allocator, .{
+            .id = receipt.id,
+            .rev = receipt.rev,
+            .ackRev = receipt.ack_rev,
+            .receipt = text,
+        }, .{}) };
+    }
+
+    fn handleDelegateAnswer(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
+        if (args.len < 2 or args[0] != .string or args[1] != .string) {
+            return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.answer(idOrHandle, response) requires two strings"), .is_type_error = true } };
+        }
+        const receipt = self.store.answer(args[0].string, args[1].string) catch |err| {
+            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "answer failed: {s}", .{@errorName(err)}) } };
+        };
+        defer receipt.deinit(allocator);
+        self.signalWake();
+        const text = try receipt.formatAlloc(allocator);
+        defer allocator.free(text);
+        return .{ .json = try std.json.Stringify.valueAlloc(allocator, .{
+            .id = receipt.id,
+            .rev = receipt.rev,
+            .receipt = text,
+        }, .{}) };
+    }
+
+    fn handleDelegateDone(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
+        if (args.len < 1 or args[0] != .string) {
+            return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.done(idOrHandle) requires a string"), .is_type_error = true } };
+        }
+        _ = self.store.markHandled(args[0].string) catch |err| {
+            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "done failed: {s}", .{@errorName(err)}) } };
+        };
+        self.signalWake();
+        return .{ .json = try allocator.dupe(u8, "{\"ok\":true,\"state\":\"handled\"}") };
+    }
+
+    fn handleDelegateCancel(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
+        if (args.len < 1 or args[0] != .string) {
+            return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.cancel(idOrHandle) requires a string"), .is_type_error = true } };
+        }
+        const cancelled_id = self.cancelJob(args[0].string) catch |err| {
+            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "cancel failed: {s}", .{@errorName(err)}) } };
+        };
+        defer self.allocator.free(cancelled_id);
+        return .{ .json = try std.json.Stringify.valueAlloc(allocator, .{
+            .ok = true,
+            .id = cancelled_id,
+            .state = "failed",
+        }, .{}) };
+    }
+
+    pub fn stepOnce(self: *Orchestrator) !bool {
+        const snap = (try self.store.claimNextQueued()) orelse return false;
+        defer snap.deinit(self.allocator);
+        self.signalWake();
+
+        try self.runWorkSnapshot(snap);
+        self.signalWake();
+        return true;
+    }
+
+    const PreparedWorktree = struct {
+        dir: std.Io.Dir,
+        path: []u8,
+        branch: []u8,
+
+        fn deinit(self: *PreparedWorktree, allocator: Allocator, io: Io) void {
+            self.dir.close(io);
+            allocator.free(self.path);
+            allocator.free(self.branch);
+        }
+    };
+
+    fn prepareJobWorktree(self: *Orchestrator, snap: WorkSnapshot) !?PreparedWorktree {
+        if (snap.isolation != .worktree) return null;
+        const ws = self.opts.workspace orelse return error.WorkspaceRequiredForWorktree;
+
+        if (snap.worktree_path.len > 0) {
+            const dir = ws.openDir(self.io, snap.worktree_path, .{}) catch return error.WorktreeOpenFailed;
+            errdefer dir.close(self.io);
+            return .{
+                .dir = dir,
+                .path = try self.allocator.dupe(u8, snap.worktree_path),
+                .branch = try self.allocator.dupe(u8, snap.branch_name),
+            };
+        }
+
+        const wt_parent = ".simplex/orchestrator/worktrees";
+        ws.createDirPath(self.io, wt_parent) catch return error.WorktreeCreateFailed;
+        const rel_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ wt_parent, snap.id });
+        errdefer self.allocator.free(rel_path);
+        const branch = try std.fmt.allocPrint(self.allocator, "simplex/{s}", .{snap.id});
+        errdefer self.allocator.free(branch);
+
+        const spawn_cwd: std.process.Child.Cwd = if (ws.handle != std.Io.Dir.cwd().handle) .{ .dir = ws } else .inherit;
+        var child = std.process.spawn(self.io, .{
+            .argv = &.{ "git", "worktree", "add", "-b", branch, rel_path, "HEAD" },
+            .cwd = spawn_cwd,
+            .environ_map = self.opts.environ_map,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        }) catch return error.WorktreeCreateFailed;
+        const term = child.wait(self.io) catch return error.WorktreeCreateFailed;
+        const ok = switch (term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        if (!ok) return error.WorktreeCreateFailed;
+
+        _ = try self.store.setJobWorktree(snap.id, rel_path, branch);
+        const dir = ws.openDir(self.io, rel_path, .{}) catch return error.WorktreeOpenFailed;
+        return .{
+            .dir = dir,
+            .path = rel_path,
+            .branch = branch,
+        };
+    }
+
+    fn sleepInterruptible(self: *Orchestrator, total_ms: u64, job_cancel: *std.atomic.Value(bool), job_id: []const u8, rev: u64) bool {
+        var remaining = total_ms;
+        while (remaining > 0) {
+            if (self.shutdown.load(.acquire) or job_cancel.load(.acquire)) return false;
+            if (!self.store.isRevCurrent(job_id, rev)) return false;
+            const step: u64 = @min(remaining, 25);
+            self.io.sleep(.fromMilliseconds(@intCast(step)), .awake) catch {};
+            remaining -= step;
+        }
+        return !self.shutdown.load(.acquire) and !job_cancel.load(.acquire) and self.store.isRevCurrent(job_id, rev);
+    }
+
+    fn runWorkSnapshot(self: *Orchestrator, snap: WorkSnapshot) !void {
+        var job_cancel = std.atomic.Value(bool).init(false);
+        try self.registerActiveJob(snap.id, &job_cancel);
+        defer self.unregisterActiveJob(&job_cancel);
+
+        var maybe_wt = self.prepareJobWorktree(snap) catch |err| {
+            const msg = try std.fmt.allocPrint(self.allocator, "Worktree isolation setup failed ({s}).", .{@errorName(err)});
+            defer self.allocator.free(msg);
+            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
+            return;
+        };
+        defer if (maybe_wt) |*wt| wt.deinit(self.allocator, self.io);
+
+        const worker_workspace: ?std.Io.Dir = if (maybe_wt) |wt| wt.dir else self.opts.workspace;
+        const effective_wt_path = if (maybe_wt) |wt| wt.path else snap.worktree_path;
+        const effective_branch = if (maybe_wt) |wt| wt.branch else snap.branch_name;
+
+        var messages: std.ArrayList(OwnedWorkerMessage) = .empty;
+        defer {
+            for (messages.items) |m| m.deinit(self.allocator);
+            messages.deinit(self.allocator);
+        }
+
+        try messages.append(self.allocator, .{
+            .role = .system,
+            .content = try self.allocator.dupe(u8, worker_system_prompt),
+        });
+        try messages.append(self.allocator, .{
+            .role = .user,
+            .content = try formatWorkerContext(self.allocator, snap, effective_wt_path, effective_branch),
+        });
+
+        var loop_guard = WorkerLoopGuard{};
+        var overflow_compactions: usize = 0;
+        var transient_retries: usize = 0;
+
+        while (true) {
+            if (self.shutdown.load(.acquire)) return;
+            if (job_cancel.load(.acquire)) {
+                if (self.store.isJobCancelledOrClosed(snap.id)) return;
+                if (!self.store.isRevCurrent(snap.id, snap.rev)) {
+                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                }
+                return;
+            }
+            if (!self.store.isRevCurrent(snap.id, snap.rev)) {
+                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                return;
+            }
+
+            if (totalWorkerBytes(messages.items) > default_proactive_compact_bytes) {
+                _ = try compactWorkerMessages(self.allocator, &messages);
+            }
+
+            const wire = try self.allocator.alloc(Message, messages.items.len);
+            defer self.allocator.free(wire);
+            for (messages.items, 0..) |m, i| wire[i] = m.asWire();
+
+            const step_effort = self.currentReasoningEffort();
+            const effort_name: []const u8 = if (step_effort) |e| e.wireName() else "";
+            const configured_model = try self.currentModelNameAlloc();
+            defer self.allocator.free(configured_model);
+            if (configured_model.len > 0 or effort_name.len > 0) {
+                _ = self.store.setJobModel(snap.id, configured_model, effort_name) catch {};
+            }
+            const thinking_note = if (configured_model.len > 0 and effort_name.len > 0)
+                try std.fmt.allocPrint(self.allocator, "Thinking ({s} · {s})…", .{ configured_model, effort_name })
+            else if (configured_model.len > 0)
+                try std.fmt.allocPrint(self.allocator, "Thinking ({s})…", .{configured_model})
+            else if (effort_name.len > 0)
+                try std.fmt.allocPrint(self.allocator, "Thinking ({s})…", .{effort_name})
+            else
+                try self.allocator.dupe(u8, "Thinking…");
+            defer self.allocator.free(thinking_note);
+            _ = self.store.heartbeat(snap.id, thinking_note) catch {};
+            self.signalWake();
+
+            var err_detail = provider_mod.ErrorDetail{};
+            const resp = self.completeProvider(.{
+                .messages = wire,
+                .tools = tools_mod.toolsForMode(.single_line),
+                .reasoning_effort = step_effort,
+                .error_detail = &err_detail,
+            }) catch |err| {
+                if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
+                if (isTransientProviderError(err) and transient_retries < self.opts.max_transient_retries) {
+                    transient_retries += 1;
+                    const note = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Transient provider error ({s}); retrying ({d}/{d})...",
+                        .{ @errorName(err), transient_retries, self.opts.max_transient_retries },
+                    );
+                    defer self.allocator.free(note);
+                    _ = self.store.appendEvent(snap.id, .status, note) catch {};
+                    self.signalWake();
+                    const shift: u6 = @intCast(@min(transient_retries - 1, 5));
+                    const backoff_ms = self.opts.transient_retry_base_ms << shift;
+                    if (!self.sleepInterruptible(backoff_ms, &job_cancel, snap.id, snap.rev)) {
+                        if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
+                        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                        return;
+                    }
+                    continue;
+                }
+                if (err == error.InvalidResponse and
+                    overflow_compactions < max_worker_overflow_compactions and
+                    looksLikeContextOverflow(err_detail.slice()) and
+                    try compactWorkerMessages(self.allocator, &messages))
+                {
+                    overflow_compactions += 1;
+                    _ = self.store.appendEvent(snap.id, .status, "Compacted earlier tool output after hitting context limit; continuing.") catch {};
+                    self.signalWake();
+                    continue;
+                }
+                const msg = if (err_detail.slice().len > 0)
+                    try std.fmt.allocPrint(self.allocator, "Provider error ({s}): {s}", .{ @errorName(err), err_detail.slice() })
+                else
+                    try std.fmt.allocPrint(self.allocator, "Provider error: {s}", .{@errorName(err)});
+                defer self.allocator.free(msg);
+                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
+                return;
+            };
+            defer resp.deinit(self.allocator);
+            transient_retries = 0;
+            if (resp.model.len > 0) {
+                _ = self.store.setJobModel(snap.id, resp.model, effort_name) catch {};
+            }
+
+            if (resp.tool_calls.len == 0) {
+                try self.applyPlainReply(snap, resp.text);
+                return;
+            }
+
+            const trimmed_prose = std.mem.trim(u8, resp.text, " \t\r\n");
+            if (trimmed_prose.len > 0) {
+                _ = self.store.appendEvent(snap.id, .progress, utf8SafePrefix(trimmed_prose, 220)) catch {};
+                self.signalWake();
+            }
+
+            const cloned_calls = try provider_mod.cloneToolCalls(self.allocator, resp.tool_calls);
+            try messages.append(self.allocator, .{
+                .role = .assistant,
+                .content = try self.allocator.dupe(u8, resp.text),
+                .tool_calls = cloned_calls,
+            });
+
+            var action_state = WorkerActionState{
+                .allocator = self.allocator,
+                .orchestrator = self,
+                .job_id = snap.id,
+                .captured_rev = snap.rev,
+                .can_split = snap.can_split,
+            };
+            defer action_state.deinit();
+
+            var host_obs = WorkerHostObserver{
+                .allocator = self.allocator,
+                .orchestrator = self,
+                .job_id = snap.id,
+            };
+
+            for (resp.tool_calls) |tc| {
+                if (!std.mem.eql(u8, tc.name, "codemode")) {
+                    const err_out = "Only the codemode tool is available in background workers.";
+                    const action = loop_guard.recordStep(.{
+                        .call_hash = WorkerLoopGuard.hashCall(tc.name, tc.arguments),
+                        .outcome_hash = WorkerLoopGuard.hashOutcome(true, err_out),
+                    }, true);
+                    if (action == .abort_js_error or action == .abort_repeat or action == .abort_oscillation) {
+                        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Stopped after repeated invalid worker tool calls." });
+                        return;
+                    }
+                    try messages.append(self.allocator, .{
+                        .role = .tool,
+                        .content = try self.allocator.dupe(u8, err_out),
+                        .tool_call_id = try self.allocator.dupe(u8, tc.id),
+                        .tool_name = try self.allocator.dupe(u8, tc.name),
+                    });
+                    continue;
+                }
+                const maybe_code = try codemode_mod.extractCodemodeCode(self.allocator, tc.arguments);
+                if (maybe_code == null) {
+                    const err_out = "Invalid codemode arguments: expected {\"code\": \"...\"}.";
+                    const action = loop_guard.recordStep(.{
+                        .call_hash = WorkerLoopGuard.hashCall(tc.name, tc.arguments),
+                        .outcome_hash = WorkerLoopGuard.hashOutcome(true, err_out),
+                    }, true);
+                    if (action == .abort_js_error or action == .abort_repeat or action == .abort_oscillation) {
+                        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Stopped after consecutive invalid codemode calls." });
+                        return;
+                    }
+                    try messages.append(self.allocator, .{
+                        .role = .tool,
+                        .content = try self.allocator.dupe(u8, err_out),
+                        .tool_call_id = try self.allocator.dupe(u8, tc.id),
+                        .tool_name = try self.allocator.dupe(u8, tc.name),
+                    });
+                    continue;
+                }
+                const code = maybe_code.?;
+                defer self.allocator.free(code);
+
+                if (try extractCodemodeReasoning(self.allocator, tc.arguments)) |reason| {
+                    defer self.allocator.free(reason);
+                    const step_note = try std.fmt.allocPrint(self.allocator, "λ {s}", .{reason});
+                    defer self.allocator.free(step_note);
+                    _ = self.store.appendEvent(snap.id, .progress, step_note) catch {};
+                    self.signalWake();
+                } else {
+                    _ = self.store.heartbeat(snap.id, null) catch {};
+                }
+
+                const exec_res = codemode_mod.execute(self.allocator, self.io, code, .{
+                    .workspace = worker_workspace,
+                    .environ_map = self.opts.environ_map,
+                    .call_id = tc.id,
+                    .cancelled = &job_cancel,
+                    .observer = host_obs.observer(),
+                    .mcp = self.opts.mcp,
+                    .delegation = action_state.bridge(),
+                }) catch |err| {
+                    if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
+                    if (job_cancel.load(.acquire) and !self.store.isRevCurrent(snap.id, snap.rev)) {
+                        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                        return;
+                    }
+                    const err_msg = try std.fmt.allocPrint(self.allocator, "codemode failed: {s}", .{@errorName(err)});
+                    defer self.allocator.free(err_msg);
+                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = err_msg });
+                    return;
+                };
+                defer exec_res.deinit(self.allocator);
+
+                if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
+                if (job_cancel.load(.acquire)) {
+                    if (!self.store.isRevCurrent(snap.id, snap.rev)) {
+                        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                    }
+                    return;
+                }
+
+                if (action_state.terminal_outcome) |term| {
+                    try self.applyOwnedWorkerOutcome(snap, term);
+                    return;
+                }
+
+                const guard_action = loop_guard.recordStep(.{
+                    .call_hash = WorkerLoopGuard.hashCall(tc.name, tc.arguments),
+                    .outcome_hash = WorkerLoopGuard.hashOutcome(exec_res.failed, exec_res.value),
+                }, exec_res.failed);
+                switch (guard_action) {
+                    .abort_repeat => {
+                        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Stopped after repeating the exact same tool call 6 times with identical results." });
+                        return;
+                    },
+                    .abort_oscillation => {
+                        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Stopped after oscillating between the same two tool calls without progress." });
+                        return;
+                    },
+                    .abort_js_error => {
+                        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Stopped after 8 consecutive codemode JavaScript errors without progress." });
+                        return;
+                    },
+                    .nudge_repeat, .nudge_oscillation, .nudge_js_error => {
+                        const nudge = switch (guard_action) {
+                            .nudge_repeat => "\n[loop-guard] Exact same call repeated 3 times with identical output. Change approach or report what is blocking you.",
+                            .nudge_oscillation => "\n[loop-guard] Alternating between the same two calls with identical output. Change strategy or report what is blocking you.",
+                            .nudge_js_error => "\n[loop-guard] Consecutive JavaScript errors. Remember codemode is synchronous (no await) and supports writeFile() and bash(cmd, { stdin }).",
+                            else => "",
+                        };
+                        try messages.append(self.allocator, .{
+                            .role = .tool,
+                            .content = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ exec_res.value, nudge }),
+                            .tool_call_id = try self.allocator.dupe(u8, tc.id),
+                            .tool_name = try self.allocator.dupe(u8, tc.name),
+                        });
+                    },
+                    .none => {
+                        try messages.append(self.allocator, .{
+                            .role = .tool,
+                            .content = try self.allocator.dupe(u8, exec_res.value),
+                            .tool_call_id = try self.allocator.dupe(u8, tc.id),
+                            .tool_name = try self.allocator.dupe(u8, tc.name),
+                        });
+                    },
+                }
+            }
+        }
+    }
+
+    fn completeProvider(self: *Orchestrator, request: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+        if (self.serialize_provider_calls) {
+            self.provider_mutex.lockUncancelable(self.io);
+            defer self.provider_mutex.unlock(self.io);
+            return self.opts.provider.complete(self.allocator, self.io, request);
+        }
+        self.provider_mutex.lockUncancelable(self.io);
+        const provider = self.opts.provider;
+        self.provider_mutex.unlock(self.io);
+        return provider.complete(self.allocator, self.io, request);
+    }
+
+    fn currentReasoningEffort(self: *Orchestrator) ?provider_mod.ReasoningEffort {
+        self.provider_mutex.lockUncancelable(self.io);
+        defer self.provider_mutex.unlock(self.io);
+        return self.opts.reasoning_effort;
+    }
+
+    fn applyOwnedWorkerOutcome(self: *Orchestrator, snap: WorkSnapshot, outcome: WorkerActionState.OwnedStepOutcome) !void {
+        switch (outcome) {
+            .finish => |text| {
+                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .finish = text });
+            },
+            .question => |text| {
+                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .question = text });
+            },
+            .split => |owned_specs| {
+                const specs = try self.allocator.alloc(ChildSpec, owned_specs.len);
+                defer self.allocator.free(specs);
+                for (owned_specs, 0..) |os, i| {
+                    specs[i] = .{
+                        .title = os.title,
+                        .goal = os.goal,
+                        .next_action = os.next_action,
+                    };
+                }
+                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .split = specs });
+            },
+        }
+    }
+
+    fn applyPlainReply(self: *Orchestrator, snap: WorkSnapshot, raw_text: []const u8) !void {
+        const trimmed = std.mem.trim(u8, raw_text, " \t\r\n");
+        if (trimmed.len == 0) {
+            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Empty worker reply" });
+            return;
+        }
+
+        if (std.mem.startsWith(u8, trimmed, "NEEDS_YOU:")) {
+            const prompt = std.mem.trim(u8, trimmed["NEEDS_YOU:".len..], " \t\r\n");
+            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{
+                .question = if (prompt.len > 0) prompt else trimmed,
+            });
+            return;
+        }
+
+        if (trimmed[0] == '{') {
+            if (std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    const obj = parsed.value.object;
+                    if (obj.get("action")) |act_val| {
+                        if (act_val == .string) {
+                            const act = act_val.string;
+                            if (std.mem.eql(u8, act, "finish")) {
+                                const text = if (obj.get("text")) |tv| if (tv == .string) tv.string else "" else "";
+                                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .finish = if (text.len > 0) text else trimmed });
+                                return;
+                            }
+                            if (std.mem.eql(u8, act, "question")) {
+                                const text = if (obj.get("text")) |tv| if (tv == .string) tv.string else "" else "";
+                                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .question = if (text.len > 0) text else trimmed });
+                                return;
+                            }
+                            if (std.mem.eql(u8, act, "progress")) {
+                                const text = if (obj.get("text")) |tv| if (tv == .string) tv.string else "" else "";
+                                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = if (text.len > 0) text else trimmed });
+                                return;
+                            }
+                            if (std.mem.eql(u8, act, "split") and snap.can_split) {
+                                if (obj.get("tasks")) |tv| {
+                                    if (tv == .array and tv.array.items.len > 0 and tv.array.items.len <= store_mod.max_children_per_split) {
+                                        var specs = try self.allocator.alloc(ChildSpec, tv.array.items.len);
+                                        defer self.allocator.free(specs);
+                                        var ok = true;
+                                        for (tv.array.items, 0..) |item, i| {
+                                            if (item == .string and item.string.len > 0) {
+                                                specs[i] = .{ .goal = item.string };
+                                            } else {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if (ok) {
+                                            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .split = specs });
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else |_| {}
+        }
+
+        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .finish = trimmed });
+    }
+};
+
+fn formatWorkerContext(allocator: Allocator, snap: WorkSnapshot, worktree_path: []const u8, branch_name: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    try out.print(allocator, "Delegation #{d} ({s}): {s}\n", .{ snap.numeric_id, snap.id, snap.title });
+    try out.print(allocator, "Goal: {s}\n", .{snap.goal});
+    try out.print(allocator, "Recipient: {s}", .{snap.recipient_kind.label()});
+    if (snap.recipient_job_id) |rid| try out.print(allocator, " ({s})", .{rid});
+    try out.print(allocator, "\nNext action: {s}\n", .{snap.next_action});
+    try out.print(allocator, "Isolation: {s}\n", .{@tagName(snap.isolation)});
+    if (snap.isolation == .readonly) {
+        try out.appendSlice(allocator, "Readonly isolation is active: do not modify repository files.\n");
+    } else if (worktree_path.len > 0) {
+        try out.print(allocator, "Managed worktree: {s} (branch {s}) — your cwd is already inside this isolated worktree.\n", .{ worktree_path, branch_name });
+    }
+    try out.print(allocator, "Revision: {d} · can_split={s}\n", .{ snap.rev, if (snap.can_split) "true" else "false" });
+
+    if (snap.events.len > 0) {
+        try out.appendSlice(allocator, "\nPublic event history:\n");
+        const start = snap.events.len -| 24;
+        for (snap.events[start..]) |ev| {
+            try out.print(allocator, "- [{s}] {s}\n", .{ ev.kind.label(), ev.text });
+        }
+    }
+    if (snap.child_outcomes.len > 0) {
+        try out.appendSlice(allocator, "\nDelivered child results:\n");
+        for (snap.child_outcomes) |co| {
+            try out.print(allocator, "- {s}\n", .{co});
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "runner executes real codemode bash/readFile in background worker and wakes TUI pipe" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "trace.txt", .data = "cold_init_ms=860\nwarm_init_ms=42\n" });
+
+    const code_args = "{\"code\":\"const txt = readFile('trace.txt'); delegate.progress('Parsed trace'); delegate.finish('Evidence: ' + txt.trim());\"}";
+    const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "call_1",
+        .name = "codemode",
+        .arguments = code_args,
+    }};
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &calls } },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var orch = Orchestrator.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+        .workspace = tmp.dir,
+    });
+    defer orch.deinit();
+
+    const job_ref = try orch.store.createJob(.{
+        .title = "Diagnose cold starts",
+        .goal = "Read trace.txt and summarize cold vs warm init",
+    });
+    defer job_ref.deinit(allocator);
+
+    try std.testing.expect(try orch.stepOnce());
+
+    const tr = (try orch.store.snapshotTranscript(job_ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
+    try std.testing.expect(std.mem.indexOf(u8, tr.outcome, "cold_init_ms=860") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tr.outcome, "warm_init_ms=42") != null);
+
+    var saw_progress = false;
+    for (tr.events) |ev| {
+        if (ev.kind == .progress and std.mem.indexOf(u8, ev.text, "Parsed trace") != null) saw_progress = true;
+    }
+    try std.testing.expect(saw_progress);
+}
+
+test "delegation worker finishes after more than sixteen model steps" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Scripted = provider_mod.ScriptedChatProvider;
+    const progress_steps = 17;
+    const outcome = "Finished all 17 checks.";
+
+    var calls: [progress_steps][1]Scripted.ScriptedToolCall = undefined;
+    var steps: [progress_steps + 1]Scripted.Step = undefined;
+    inline for (0..progress_steps) |i| {
+        calls[i] = .{.{
+            .id = std.fmt.comptimePrint("call_{d}", .{i + 1}),
+            .name = "codemode",
+            .arguments = std.fmt.comptimePrint("{{\"code\":\"delegate.progress('Checked item {d}')\"}}", .{i + 1}),
+        }};
+        steps[i] = .{ .tool_calls = .{ .tool_calls = &calls[i] } };
+    }
+    steps[progress_steps] = .{ .reply = outcome };
+    var scripted = Scripted.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer orch.deinit();
+    const job = try orch.store.createJob(.{ .goal = "Check 17 items" });
+    defer job.deinit(allocator);
+
+    try std.testing.expect(try orch.stepOnce());
+
+    const tr = (try orch.store.snapshotTranscript(job.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqualStrings(outcome, tr.outcome);
+    try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
+    try std.testing.expectEqual(@as(usize, 18), scripted.recordedCount());
+}
+
+test "runner executes 100-child fan-out, routes sibling evidence silently, and foreground codemode uses delegate.*" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var split_buf: std.ArrayList(u8) = .empty;
+    defer split_buf.deinit(allocator);
+    try split_buf.appendSlice(allocator, "{\"action\":\"split\",\"tasks\":[");
+    for (0..100) |i| {
+        if (i > 0) try split_buf.append(allocator, ',');
+        try split_buf.print(allocator, "\"pkg-{d}\"", .{i + 1});
+    }
+    try split_buf.appendSlice(allocator, "]}");
+
+    var steps: [102]provider_mod.ScriptedChatProvider.Step = undefined;
+    steps[0] = .{ .reply = split_buf.items };
+    for (1..101) |i| steps[i] = .{ .reply = "clean" };
+    steps[101] = .{ .reply = "All 100 packages passed checks." };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var orch = Orchestrator.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+    });
+    defer orch.deinit();
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    const start_res = try codemode_mod.execute(allocator, io, "return delegate.start({ title: 'Package checks', goal: 'Check 100 packages' });", .{
+        .cancelled = &cancelled,
+        .delegation = orch.foregroundBridge(),
+    });
+    defer start_res.deinit(allocator);
+    try std.testing.expect(!start_res.failed);
+    try std.testing.expect(std.mem.indexOf(u8, start_res.value, "dlg_1") != null);
+
+    while (try orch.stepOnce()) {}
+
+    const snap = try orch.store.summarySnapshot();
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), snap.requests.len);
+    try std.testing.expectEqual(@as(usize, 100), snap.requests[0].children_total);
+    try std.testing.expectEqual(@as(usize, 100), snap.requests[0].children_done);
+    try std.testing.expectEqual(store_mod.JobState.ready, snap.requests[0].effective_state);
+    try std.testing.expect(std.mem.indexOf(u8, snap.requests[0].outcome, "All 100 packages passed") != null);
+
+    const follow_ons = try orch.store.takePendingMainFollowOns();
+    defer {
+        for (follow_ons) |f| f.deinit(allocator);
+        allocator.free(follow_ons);
+    }
+    try std.testing.expectEqual(@as(usize, 1), follow_ons.len);
+    try std.testing.expectEqualStrings("dlg_1", follow_ons[0].id);
+}
+
+test "runner discards stale pre-steer work in real background thread and delivers revised scope after acknowledgement" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const SlowThenFast = struct {
+        io: Io,
+        started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        call_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: Allocator,
+            call_io: Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const n = self.call_count.fetchAdd(1, .acq_rel);
+            if (n == 0) {
+                self.started.store(true, .release);
+                while (!self.release.load(.acquire)) {
+                    call_io.sleep(.fromMilliseconds(10), .awake) catch {};
+                }
+                return .{
+                    .model = try alloc.dupe(u8, "test"),
+                    .text = try alloc.dupe(u8, "stale macOS+Linux result"),
+                };
+            }
+            var saw_linux_only = false;
+            for (request.messages) |m| {
+                if (std.mem.indexOf(u8, m.content, "Linux only") != null) saw_linux_only = true;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "test"),
+                .text = try alloc.dupe(u8, if (saw_linux_only) "Revised Linux-only trace ready" else "wrong scope"),
+            };
+        }
+
+        const vtable = ChatProvider.VTable{ .complete = complete };
+
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var prov = SlowThenFast{ .io = io };
+    var orch = Orchestrator.initInMemory(allocator, io, .{
+        .provider = prov.chatProvider(),
+        .max_workers = 1,
+    });
+    defer orch.deinit();
+
+    const ref = try orch.store.createJob(.{
+        .title = "Investigate cold starts",
+        .goal = "Investigate cold starts across platforms",
+    });
+    defer ref.deinit(allocator);
+
+    try orch.startWorkers();
+
+    const wait_start = std.Io.Clock.awake.now(io).toMilliseconds();
+    while (!prov.started.load(.acquire)) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() - wait_start > 5000) return error.TimedOut;
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+
+    const receipt = try orch.store.steer(ref.id, "Linux only");
+    defer receipt.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 1), receipt.rev);
+    try std.testing.expectEqual(@as(u64, 0), receipt.ack_rev);
+
+    prov.release.store(true, .release);
+
+    const wait_done = std.Io.Clock.awake.now(io).toMilliseconds();
+    while (true) {
+        const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+        defer tr.deinit(allocator);
+        if (tr.state == .ready) {
+            try std.testing.expectEqual(@as(u64, 1), tr.ack_rev);
+            try std.testing.expectEqualStrings("Revised Linux-only trace ready", tr.outcome);
+            try std.testing.expect(std.mem.indexOf(u8, tr.outcome, "stale") == null);
+            break;
+        }
+        if (std.Io.Clock.awake.now(io).toMilliseconds() - wait_done > 5000) return error.TimedOut;
+        io.sleep(.fromMilliseconds(15), .awake) catch {};
+    }
+
+    orch.stopWorkers();
+}
+
+test "runner records live bash and reasoning progress events via HostObserver during worker execution" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "c1",
+        .name = "codemode",
+        .arguments = "{\"reasoning\":\"Check current workspace\",\"code\":\"const r = bash('echo hello-worker'); return r.stdout.trim();\"}",
+    }};
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &calls } },
+        .{ .reply = "Checked workspace cleanly." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var orch = Orchestrator.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+        .workspace = tmp.dir,
+    });
+    defer orch.deinit();
+
+    const ref = try orch.store.createJob(.{
+        .title = "Check workspace",
+        .goal = "Run echo in workspace",
+    });
+    defer ref.deinit(allocator);
+
+    try std.testing.expect(try orch.stepOnce());
+
+    const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    var saw_reason = false;
+    var saw_bash = false;
+    for (tr.events) |ev| {
+        if (ev.kind == .progress and std.mem.indexOf(u8, ev.text, "λ Check current workspace") != null) saw_reason = true;
+        if (ev.kind == .progress and std.mem.indexOf(u8, ev.text, "$ echo hello-worker") != null) saw_bash = true;
+    }
+    try std.testing.expect(saw_reason);
+    try std.testing.expect(saw_bash);
+}
+
+test "runner WorkerLoopGuard nudges at 3 repeats and aborts a stuck 6-repeat worker cleanly" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const repeat_call = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "c_rep",
+        .name = "codemode",
+        .arguments = "{\"code\":\"return 'same-result';\"}",
+    }};
+    var steps: [6]provider_mod.ScriptedChatProvider.Step = undefined;
+    for (0..6) |i| steps[i] = .{ .tool_calls = .{ .tool_calls = &repeat_call } };
+
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var orch = Orchestrator.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+    });
+    defer orch.deinit();
+
+    const ref = try orch.store.createJob(.{ .title = "Stuck task", .goal = "Loop forever" });
+    defer ref.deinit(allocator);
+    try std.testing.expect(try orch.stepOnce());
+
+    const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.failed, tr.state);
+    try std.testing.expect(std.mem.indexOf(u8, tr.outcome, "6 times") != null);
+}
+
+test "runner compacts large earlier tool outputs after context-overflow error and completes cleanly" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const OverflowProvider = struct {
+        calls: usize = 0,
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: Allocator,
+            _: Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (self.calls == 1) {
+                const args = "{\"code\":\"return 'x'.repeat(2048);\"}";
+                const tcs = try alloc.alloc(provider_mod.ToolCall, 1);
+                tcs[0] = .{
+                    .id = try alloc.dupe(u8, "c1"),
+                    .name = try alloc.dupe(u8, "codemode"),
+                    .arguments = try alloc.dupe(u8, args),
+                };
+                return .{
+                    .model = try alloc.dupe(u8, "ov"),
+                    .text = try alloc.dupe(u8, ""),
+                    .tool_calls = tcs,
+                };
+            }
+            if (self.calls == 2) {
+                const args = "{\"code\":\"return 'step2';\"}";
+                const tcs = try alloc.alloc(provider_mod.ToolCall, 1);
+                tcs[0] = .{
+                    .id = try alloc.dupe(u8, "c2"),
+                    .name = try alloc.dupe(u8, "codemode"),
+                    .arguments = try alloc.dupe(u8, args),
+                };
+                return .{
+                    .model = try alloc.dupe(u8, "ov"),
+                    .text = try alloc.dupe(u8, ""),
+                    .tool_calls = tcs,
+                };
+            }
+            if (self.calls == 3) {
+                if (request.error_detail) |ed| ed.set("maximum context length exceeded");
+                return error.InvalidResponse;
+            }
+            var saw_compacted = false;
+            for (request.messages) |m| {
+                if (std.mem.indexOf(u8, m.content, "[compacted ") != null) saw_compacted = true;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "ov"),
+                .text = try alloc.dupe(u8, if (saw_compacted) "Recovered after compaction" else "not compacted"),
+            };
+        }
+
+        const vtable = ChatProvider.VTable{ .complete = complete };
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var prov = OverflowProvider{};
+    var orch = Orchestrator.initInMemory(allocator, io, .{
+        .provider = prov.chatProvider(),
+    });
+    defer orch.deinit();
+
+    const ref = try orch.store.createJob(.{ .title = "Long task", .goal = "Large output" });
+    defer ref.deinit(allocator);
+    try std.testing.expect(try orch.stepOnce());
+
+    const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
+    try std.testing.expectEqualStrings("Recovered after compaction", tr.outcome);
+}
+
+test "worker retries transient Unavailable and RateLimited provider errors before succeeding" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .err = error.Unavailable },
+        .{ .err = error.RateLimited },
+        .{ .reply = "Recovered after transient provider errors." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var orch = Orchestrator.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+        .max_transient_retries = 3,
+        .transient_retry_base_ms = 1,
+    });
+    defer orch.deinit();
+
+    const ref = try orch.store.createJob(.{ .title = "Transient retry", .goal = "Survive hiccups" });
+    defer ref.deinit(allocator);
+
+    try std.testing.expect(try orch.stepOnce());
+    const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
+    try std.testing.expectEqualStrings("Recovered after transient provider errors.", tr.outcome);
+
+    var retry_notes: usize = 0;
+    for (tr.events) |ev| {
+        if (ev.kind == .status and std.mem.indexOf(u8, ev.text, "retrying") != null) retry_notes += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), retry_notes);
+}
+
+test "per-job cancelJob aborts an in-flight bash command promptly without hanging" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "sleep_call",
+        .name = "codemode",
+        .arguments = "{\"code\":\"bash('touch started.flag && sleep 30'); return 'finished';\"}",
+    }};
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &calls } },
+        .{ .reply = "Should never reach here" },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var orch = Orchestrator.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+        .workspace = tmp.dir,
+        .max_workers = 1,
+    });
+    defer orch.deinit();
+
+    const ref = try orch.store.createJob(.{ .title = "Long bash", .goal = "Sleep 30s" });
+    defer ref.deinit(allocator);
+
+    try orch.startWorkers();
+    const t0 = std.Io.Clock.awake.now(io).toMilliseconds();
+    while (true) {
+        if (tmp.dir.openFile(io, "started.flag", .{})) |f| {
+            f.close(io);
+            break;
+        } else |_| {}
+        if (std.Io.Clock.awake.now(io).toMilliseconds() - t0 > 5000) return error.TimedOut;
+        try io.sleep(.fromMilliseconds(15), .awake);
+    }
+
+    const cancelled_id = try orch.cancelJob("#1");
+    defer allocator.free(cancelled_id);
+    try std.testing.expectEqualStrings(ref.id, cancelled_id);
+
+    const cancel_t0 = std.Io.Clock.awake.now(io).toMilliseconds();
+    orch.stopWorkers();
+    const cancel_elapsed = std.Io.Clock.awake.now(io).toMilliseconds() - cancel_t0;
+    try std.testing.expect(cancel_elapsed < 5000);
+
+    const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.failed, tr.state);
+    try std.testing.expectEqualStrings("Cancelled.", tr.outcome);
+}
+
+test "worktree isolation runs worker inside a dedicated git worktree without polluting parent checkout" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const init_cmds = [_][]const []const u8{
+        &.{ "git", "init" },
+        &.{ "git", "config", "user.email", "test@simplex.local" },
+        &.{ "git", "config", "user.name", "Simplex Test" },
+    };
+    for (init_cmds) |argv| {
+        var child = try std.process.spawn(io, .{
+            .argv = argv,
+            .cwd = .{ .dir = tmp.dir },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        const term = try child.wait(io);
+        try std.testing.expect(term == .exited and term.exited == 0);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "README.md", .data = "base\n" });
+    const commit_cmds = [_][]const []const u8{
+        &.{ "git", "add", "README.md" },
+        &.{ "git", "commit", "-m", "initial" },
+    };
+    for (commit_cmds) |argv| {
+        var child = try std.process.spawn(io, .{
+            .argv = argv,
+            .cwd = .{ .dir = tmp.dir },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        const term = try child.wait(io);
+        try std.testing.expect(term == .exited and term.exited == 0);
+    }
+
+    const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "wt_call",
+        .name = "codemode",
+        .arguments = "{\"code\":\"writeFile('wt_only.txt', 'isolated'); delegate.finish('branch=' + bash('git rev-parse --abbrev-ref HEAD').stdout.trim());\"}",
+    }};
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &calls } },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var orch = Orchestrator.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+        .workspace = tmp.dir,
+    });
+    defer orch.deinit();
+
+    const ref = try orch.store.createJob(.{
+        .title = "Isolated edit",
+        .goal = "Write wt_only.txt in worktree",
+        .isolation = .worktree,
+    });
+    defer ref.deinit(allocator);
+
+    try std.testing.expect(try orch.stepOnce());
+    const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
+    try std.testing.expectEqualStrings("simplex/dlg_1", tr.branch_name);
+    try std.testing.expectEqualStrings(".simplex/orchestrator/worktrees/dlg_1", tr.worktree_path);
+    try std.testing.expectEqualStrings("branch=simplex/dlg_1", tr.outcome);
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, "wt_only.txt", .{}));
+    const isolated_data = try tmp.dir.readFileAlloc(io, ".simplex/orchestrator/worktrees/dlg_1/wt_only.txt", allocator, .limited(64));
+    defer allocator.free(isolated_data);
+    try std.testing.expectEqualStrings("isolated", isolated_data);
+}

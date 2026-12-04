@@ -1,4 +1,5 @@
 const std = @import("std");
+const http_stream = @import("http_stream.zig");
 const oauth = @import("chatgpt_oauth.zig");
 const provider_mod = @import("provider.zig");
 
@@ -136,30 +137,23 @@ pub const ChatGptProvider = struct {
                 .authorization = .{ .override = bearer },
             },
             .extra_headers = extra_headers,
-        }) catch |err| return provider_mod.mapRequestError(err);
+        }) catch |err| return http_stream.mapRequestError(err);
         defer req.deinit();
 
-        try provider_mod.sendRequestBody(&req, body);
+        try http_stream.sendRequestBody(&req, body);
 
         var redirect_buf: [4096]u8 = undefined;
-        var http_response = req.receiveHead(&redirect_buf) catch |err| return provider_mod.mapReceiveHeadError(err);
-        const hint: ?[]const u8 = if (http_response.head.status == .unauthorized or http_response.head.status == .forbidden)
-            "run `/login` or `simplex-agent login`"
-        else
-            null;
-        try provider_mod.checkHttpResponseStatus(allocator, &http_response, request.error_detail, hint);
+        var http_response = req.receiveHead(&redirect_buf) catch |err| return http_stream.mapReceiveHeadError(err);
+        try http_stream.checkHttpResponseStatus(allocator, &http_response, request.error_detail, "run `/login` or `simplex-agent login`");
 
-        const decompress_buffer = try provider_mod.allocDecompressBuffer(allocator, http_response.head.content_encoding);
-        defer if (decompress_buffer.len > 0) allocator.free(decompress_buffer);
-
-        var transfer_buffer: [256]u8 = undefined;
-        var decompress: std.http.Decompress = undefined;
-        const reader = http_response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+        var body_reader: http_stream.BodyReader = undefined;
+        const reader = try body_reader.init(allocator, &http_response);
+        defer body_reader.deinit(allocator);
 
         var sse = ResponsesSseAccumulator.init(allocator);
         defer sse.deinit();
 
-        try provider_mod.drainSseLines(allocator, reader, &sse, request.stream_sink, request.reasoning_sink);
+        try http_stream.drainSseLines(allocator, reader, &sse, request.stream_sink, request.reasoning_sink);
 
         var response = try sse.toResponse(allocator, self.config.model);
         response.duration_ms = provider_mod.elapsedMsSince(io, started_at);
@@ -203,7 +197,7 @@ pub const ChatGptProvider = struct {
             else => return error.Unavailable,
         };
 
-        try provider_mod.mapHttpStatus(fetch_result.status);
+        try http_stream.mapHttpStatus(fetch_result.status);
         return parseModelSlugs(allocator, response_body.written());
     }
 
@@ -361,11 +355,6 @@ fn writeResponsesTools(jw: *std.json.Stringify, tools: []const provider_mod.Tool
     jw.endArray() catch return error.OutOfMemory;
 }
 
-const SseStatus = enum {
-    more,
-    done,
-};
-
 const PendingResponseToolCall = struct {
     output_index: ?usize = null,
     item_id: std.ArrayList(u8) = .empty,
@@ -407,14 +396,12 @@ pub const ResponsesSseAccumulator = struct {
         line: []const u8,
         sink: ?StreamSink,
         reasoning_sink: ?StreamSink,
-    ) ChatProvider.Error!SseStatus {
-        const trimmed = std.mem.trimEnd(u8, line, "\r");
-        if (trimmed.len == 0 or trimmed[0] == ':') return .more;
-        if (!std.mem.startsWith(u8, trimmed, "data:")) return .more;
-
-        const payload = std.mem.trim(u8, trimmed["data:".len..], " \t");
-        if (payload.len == 0) return .more;
-        if (std.mem.eql(u8, payload, "[DONE]")) return .done;
+    ) ChatProvider.Error!http_stream.SseStatus {
+        const payload = switch (http_stream.SseLine.parse(line)) {
+            .ignore => return .more,
+            .done => return .done,
+            .data => |data| data,
+        };
 
         const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -887,8 +874,8 @@ test "refreshes expired OAuth token on 401 and sends ChatGPT-Account-Id header t
                 }) catch {};
             } else {
                 const sse_reply =
-                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Refreshed reply.\"}\n\n" ++
-                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.3-codex\"}}\n\n";
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Refreshed reply.\"}\r\n\r\n" ++
+                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"response-model\"}}";
                 req.respond(sse_reply, .{
                     .status = .ok,
                     .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
@@ -939,6 +926,7 @@ test "refreshes expired OAuth token on 401 and sends ChatGPT-Account-Id header t
     thread.join();
 
     try std.testing.expectEqualStrings("Refreshed reply.", response.text);
+    try std.testing.expectEqualStrings("response-model", response.model);
     try std.testing.expectEqualStrings("acct_live", stub.seen_account_id[0..stub.seen_account_id_len]);
     try std.testing.expectEqualStrings("Bearer fresh_tok", stub.seen_retry_auth[0..stub.seen_retry_auth_len]);
 

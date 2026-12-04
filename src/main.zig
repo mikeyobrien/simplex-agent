@@ -19,6 +19,7 @@ const codemode_mod = @import("agent/codemode.zig");
 const commands_mod = @import("agent/commands.zig");
 const composer_mod = @import("tui/composer.zig");
 const config_mod = @import("config.zig");
+const delegation_ui_mod = @import("tui/delegation_ui.zig");
 const editor_mod = @import("tui/editor.zig");
 const event_log_mod = @import("journal/event_log.zig");
 const hotspots_mod = @import("journal/hotspots.zig");
@@ -32,6 +33,9 @@ const mcp_recall_server_mod = @import("mcp/recall_server.zig");
 const mcp_stdio_mod = @import("mcp/transport_stdio.zig");
 const metrics_mod = @import("metrics.zig");
 const openai_compat_mod = @import("providers/openai_compat.zig");
+const orchestrator_e2e_mod = @import("orchestrator/e2e_test.zig");
+const orchestrator_runner_mod = @import("orchestrator/runner.zig");
+const orchestrator_store_mod = @import("orchestrator/store.zig");
 const provider_mod = @import("providers/provider.zig");
 const screen_mod = @import("tui/screen.zig");
 const scroll_mod = @import("tui/scroll.zig");
@@ -85,6 +89,7 @@ const Runtime = struct {
     stats_registry_path: ?[]const u8 = null,
     prompt_history_path: ?[]const u8 = null,
     mcp_manager: ?*mcp_manager_mod.Manager = null,
+    orchestrator: ?*orchestrator_runner_mod.Orchestrator = null,
     environ_map: ?*const std.process.Environ.Map = null,
     skills_override: ?skills_mod.DiscoverOptions = null,
     terminal: ?*Terminal = null,
@@ -136,6 +141,8 @@ const Runtime = struct {
             timeout_ms = smooth_scroll_tick_ms;
         } else if (self.worker.isBusy()) {
             timeout_ms = @intCast(spinner_tick_ms);
+        } else if (self.orchestrator != null and self.app.work_row_text != null) {
+            timeout_ms = 500;
         }
         if (self.exit_armed_until_ms) |deadline_ms| {
             const remaining = deadline_ms - self.nowMs();
@@ -158,6 +165,12 @@ const Runtime = struct {
             outcome.dirty = true;
         }
 
+        if (self.app.hasOverlay()) {
+            if (try self.handleOverlayEvent(event, &outcome)) {
+                return outcome;
+            }
+        }
+
         switch (event) {
             .ctrl_c => try self.handleCtrlC(&outcome),
             .escape => {
@@ -165,6 +178,11 @@ const Runtime = struct {
                     _ = self.disarmExit();
                     outcome.dirty = true;
                 } else if (self.disarmExit()) {
+                    outcome.dirty = true;
+                } else if (self.app.hasFocusedLink()) {
+                    self.app.focused_link = null;
+                    self.app.needs_full_layout = true;
+                    self.app.version += 1;
                     outcome.dirty = true;
                 } else if (self.app.clearSelection() or self.app.discardPendingAnnotations()) {
                     outcome.dirty = true;
@@ -179,6 +197,12 @@ const Runtime = struct {
                 if (self.handleScroll(direction)) outcome.dirty = true;
             },
             .wake => {
+                if (self.orchestrator) |orch| {
+                    orch.drainWake();
+                    if (self.app.refreshDelegations(self.nowMs())) {
+                        outcome.dirty = true;
+                    }
+                }
                 if (try self.worker.pollCompletion(self.session, self.app)) {
                     try self.app.setModelLabel(self.currentModelName());
                     if (self.session.use_acp) {
@@ -188,6 +212,7 @@ const Runtime = struct {
                     }
                     outcome.dirty = true;
                 }
+                try self.dispatchReadyHandoffs(&outcome);
             },
             .tick => self.handleTick(&outcome),
             .toggle_tools => {
@@ -197,6 +222,22 @@ const Runtime = struct {
             },
             .open_editor => {
                 if (try self.openExternalEditor()) {
+                    outcome.dirty = true;
+                }
+            },
+            .open_work_list => {
+                if (self.orchestrator != null) {
+                    try self.app.openWorkList(self.window);
+                    outcome.dirty = true;
+                }
+            },
+            .focus_next_link => {
+                if (self.app.cycleFocusedLink(self.window, true)) {
+                    outcome.dirty = true;
+                }
+            },
+            .focus_prev_link => {
+                if (self.app.cycleFocusedLink(self.window, false)) {
                     outcome.dirty = true;
                 }
             },
@@ -217,18 +258,30 @@ const Runtime = struct {
                 self.screen.invalidate();
                 outcome.dirty = true;
             },
-            .submit => try self.handleSubmit(&outcome),
+            .submit => {
+                if (self.app.hasFocusedLink() and self.app.composer.isEmpty()) {
+                    if (try self.app.openFocusedLink(self.window)) {
+                        outcome.dirty = true;
+                    }
+                } else {
+                    try self.handleSubmit(&outcome);
+                }
+            },
             .backspace => {
+                self.app.noteUserTyping(self.nowMs());
                 self.app.backspace();
                 outcome.dirty = true;
             },
             .delete_forward => {
+                self.app.noteUserTyping(self.nowMs());
                 if (self.app.deleteForward()) outcome.dirty = true;
             },
             .delete_word => {
+                self.app.noteUserTyping(self.nowMs());
                 if (self.app.deleteWordBackward()) outcome.dirty = true;
             },
             .kill_line => {
+                self.app.noteUserTyping(self.nowMs());
                 if (self.app.killToLineStart()) outcome.dirty = true;
             },
             .cursor_up => {
@@ -250,12 +303,88 @@ const Runtime = struct {
                 if (self.app.moveCursorLineEnd()) outcome.dirty = true;
             },
             .char => |byte| {
+                if (self.app.hasFocusedLink()) {
+                    self.app.focused_link = null;
+                    self.app.needs_full_layout = true;
+                    self.app.version += 1;
+                }
+                self.app.noteUserTyping(self.nowMs());
                 self.app.addPendingByte(byte);
                 outcome.dirty = true;
             },
             .ignored => {},
         }
         return outcome;
+    }
+
+    fn handleOverlayEvent(self: *Runtime, event: terminal_mod.Event, outcome: *LoopOutcome) !bool {
+        switch (event) {
+            .wake, .tick, .resized, .ctrl_c, .mouse => return false,
+            .scroll => |direction| {
+                const delta: isize = switch (direction) {
+                    .up_line => -1,
+                    .down_line => 1,
+                    .up_wheel => -wheel_scroll_lines,
+                    .down_wheel => wheel_scroll_lines,
+                    .up_page => -6,
+                    .down_page => 6,
+                    .top => {
+                        const res = try self.app.handleOverlayKey(self.window, .top);
+                        if (res.dirty) outcome.dirty = true;
+                        return true;
+                    },
+                    .bottom => {
+                        const res = try self.app.handleOverlayKey(self.window, .bottom);
+                        if (res.dirty) outcome.dirty = true;
+                        return true;
+                    },
+                };
+                if (self.app.handleOverlayScroll(self.window, delta)) outcome.dirty = true;
+                return true;
+            },
+            .escape => {
+                const res = try self.app.handleOverlayKey(self.window, .escape);
+                if (res.dirty) outcome.dirty = true;
+                return true;
+            },
+            .submit => {
+                const res = try self.app.handleOverlayKey(self.window, .enter);
+                if (res.mutated_store) {
+                    if (self.orchestrator) |orch| orch.signalWake();
+                }
+                if (res.dirty) outcome.dirty = true;
+                return true;
+            },
+            .backspace => {
+                const res = try self.app.handleOverlayKey(self.window, .backspace);
+                if (res.dirty) outcome.dirty = true;
+                return true;
+            },
+            .cursor_up => {
+                const res = try self.app.handleOverlayKey(self.window, .up);
+                if (res.dirty) outcome.dirty = true;
+                return true;
+            },
+            .cursor_down => {
+                const res = try self.app.handleOverlayKey(self.window, .down);
+                if (res.dirty) outcome.dirty = true;
+                return true;
+            },
+            .char => |byte| {
+                const res = try self.app.handleOverlayKey(self.window, .{ .char = byte });
+                if (res.mutated_store) {
+                    if (self.orchestrator) |orch| orch.signalWake();
+                }
+                if (res.dirty) outcome.dirty = true;
+                return true;
+            },
+            .open_work_list => {
+                try self.app.openWorkList(self.window);
+                outcome.dirty = true;
+                return true;
+            },
+            else => return true,
+        }
     }
 
     fn handleCtrlC(self: *Runtime, outcome: *LoopOutcome) !void {
@@ -298,6 +427,9 @@ const Runtime = struct {
             outcome.dirty = true;
         }
         if (self.app.stepScroll(self.window)) {
+            outcome.dirty = true;
+        }
+        if (self.app.tickWorkBar(now_ms)) {
             outcome.dirty = true;
         }
         if (self.worker.isBusy()) {
@@ -412,7 +544,8 @@ const Runtime = struct {
             },
             .not_a_command => {
                 if (try self.blockIfUnconfigured(outcome)) return;
-                if (try self.worker.start(self.io, self.session, self.app, self.provider)) {
+                const started = try self.worker.start(self.io, self.session, self.app, self.provider);
+                if (started) {
                     self.persistPromptHistory(submitted_snapshot);
                     const now_ms = self.nowMs();
                     self.app.startBusyClock(now_ms);
@@ -421,6 +554,39 @@ const Runtime = struct {
                 }
             },
         }
+    }
+
+    fn dispatchReadyHandoffs(self: *Runtime, outcome: *LoopOutcome) !void {
+        const orch = self.orchestrator orelse return;
+        if (self.session.use_acp or self.setupNotice() != null) return;
+        const events = try orch.store.pendingReadyHandoffs();
+        defer {
+            for (events) |event| event.deinit(orch.allocator);
+            orch.allocator.free(events);
+        }
+        for (events) |event| {
+            if (self.worker.isBusy()) {
+                if (try self.worker.enqueueHandoff(&orch.store, event)) {
+                    self.app.setParkedCount(self.worker.pendingInboxCount());
+                    outcome.dirty = true;
+                }
+            } else if (try self.worker.startHandoff(self.io, self.session, self.app, self.provider, &orch.store, event)) {
+                const now_ms = self.nowMs();
+                self.app.startBusyClock(now_ms);
+                self.last_spinner_ms = now_ms;
+                outcome.dirty = true;
+            }
+        }
+    }
+
+    fn openWorkListErased(ctx: *anyopaque) error{OutOfMemory}!void {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        try self.app.openWorkList(self.window);
+    }
+
+    fn openTranscriptErased(ctx: *anyopaque, id_or_handle: []const u8) error{OutOfMemory}!bool {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        return self.app.openTranscriptPeek(self.window, id_or_handle, false, null);
     }
 
     fn buildCommandContext(self: *Runtime) commands_mod.Context {
@@ -440,6 +606,9 @@ const Runtime = struct {
             .run_login = if (self.auth_path != null and self.environ_map != null) .{ .ctx = self, .run = Runtime.runLoginErased } else null,
             .stats_registry_path = self.stats_registry_path,
             .mcp = self.mcp_manager,
+            .orchestrator = self.orchestrator,
+            .open_work_list = if (self.orchestrator != null) .{ .ctx = self, .open = Runtime.openWorkListErased } else null,
+            .open_transcript = if (self.orchestrator != null) .{ .ctx = self, .open = Runtime.openTranscriptErased } else null,
             .io = self.io,
             .environ_map = self.environ_map,
             .skills_override = self.skills_override,
@@ -571,7 +740,10 @@ const Runtime = struct {
                 return;
             }
         }
-        if (self.active_provider) |p| try p.setModel(new_model);
+        if (self.active_provider) |p| {
+            try p.setModel(new_model);
+            if (self.orchestrator) |orch| orch.setModelName(p.displayModelLabel());
+        }
     }
 
     fn listModelsErased(ctx: *anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
@@ -618,6 +790,10 @@ const Runtime = struct {
             active.deinit();
             active.* = replacement;
             self.provider = active.chatProvider();
+            if (self.orchestrator) |orch| {
+                orch.setProvider(self.provider);
+                orch.setModelName(active.displayModelLabel());
+            }
         }
         self.session.use_acp = false;
         self.session.provider_name = active.providerName();
@@ -804,8 +980,9 @@ fn composeSystemPrompt(
     base_prompt: []const u8,
     mcp_inventory: ?[]const u8,
     skills_inventory: ?[]const u8,
+    orchestrator_prompt: ?[]const u8,
 ) error{OutOfMemory}!?[]u8 {
-    if (mcp_inventory == null and skills_inventory == null) return null;
+    if (mcp_inventory == null and skills_inventory == null and orchestrator_prompt == null) return null;
     var prompt_buf: std.ArrayList(u8) = .empty;
     errdefer prompt_buf.deinit(allocator);
     try prompt_buf.appendSlice(allocator, base_prompt);
@@ -816,6 +993,10 @@ fn composeSystemPrompt(
     if (skills_inventory) |inv| {
         try prompt_buf.appendSlice(allocator, "\n\n");
         try prompt_buf.appendSlice(allocator, inv);
+    }
+    if (orchestrator_prompt) |orch_p| {
+        try prompt_buf.appendSlice(allocator, "\n\n");
+        try prompt_buf.appendSlice(allocator, orch_p);
     }
     return try prompt_buf.toOwnedSlice(allocator);
 }
@@ -950,6 +1131,7 @@ pub fn main(init: std.process.Init) !u8 {
     app.setToolReasoningMode(opts.tool_reasoning);
     app.setToolReasoningLines(opts.tool_reasoning_lines);
     app.setShowReasoning(opts.show_reasoning);
+    app.setOrchestratorMode(opts.orchestrator);
     try app.setModelLabel(initial_model_name);
     app.setEffortLabel(initial_effort_name);
 
@@ -971,8 +1153,22 @@ pub fn main(init: std.process.Init) !u8 {
         loaded_instructions.system_prompt,
         mcp_inventory,
         skills_inventory,
+        if (opts.orchestrator) orchestrator_runner_mod.foreground_system_prompt else null,
     );
     defer if (system_prompt_owned) |p| allocator.free(p);
+
+    var maybe_orchestrator: ?orchestrator_runner_mod.Orchestrator = if (opts.orchestrator)
+        try orchestrator_runner_mod.Orchestrator.init(allocator, io, .cwd(), .{
+            .provider = provider,
+            .model_name = initial_model_name,
+            .workspace = .cwd(),
+            .environ_map = init.environ_map,
+            .mcp = &mcp_mgr,
+            .reasoning_effort = opts.effort,
+        })
+    else
+        null;
+    defer if (maybe_orchestrator) |*orch| orch.deinit();
 
     var session = Session.init(allocator);
     defer session.deinit();
@@ -983,8 +1179,21 @@ pub fn main(init: std.process.Init) !u8 {
     session.max_steps = opts.max_steps;
     session.environ_map = init.environ_map;
     session.mcp = &mcp_mgr;
+    session.delegation = if (maybe_orchestrator) |*orch| orch.foregroundBridge() else null;
     session.acp = &acp_client;
     session.use_acp = wants_agy;
+    if (maybe_orchestrator) |*orch| {
+        app.attachDelegationStore(&orch.store);
+        if (!orch.isSchedulerOwner()) {
+            try app.appendNotice("Another orchestrator instance already owns workers for this workspace; running in observer mode (background workers will not start here).");
+        }
+        const digest = try orch.store.buildReturnDigest();
+        defer digest.deinit(allocator);
+        if (digest.text) |digest_text| {
+            try app.appendNotice(digest_text);
+        }
+        try orch.startWorkers();
+    }
 
     const maybe_fork = event_log_mod.loadLatestSessionFork(allocator, io, .cwd()) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -1055,6 +1264,7 @@ pub fn main(init: std.process.Init) !u8 {
             .stats_registry_path = stats_registry_path,
             .prompt_history_path = prompt_history_path,
             .mcp_manager = &mcp_mgr,
+            .orchestrator = if (maybe_orchestrator) |*orch| orch else null,
             .environ_map = init.environ_map,
             .terminal = &terminal,
             .app = &app,
@@ -1068,15 +1278,23 @@ pub fn main(init: std.process.Init) !u8 {
         try screen_mod.enterAltScreen(io);
         defer screen_mod.leaveAltScreenAndPrintViewport(io, &app, runtime.window) catch {};
 
+        if (runtime.orchestrator) |orch| orch.signalWake();
         try runtime.render();
 
-        while (try terminal.nextEvent(worker.wakeFd(), runtime.nextPollTimeoutMs())) |first_event| {
+        const orch_wake_fd = if (runtime.orchestrator) |orch| orch.wakeFd() else null;
+        while (try terminal.nextEventWithExtraWake(worker.wakeFd(), orch_wake_fd, runtime.nextPollTimeoutMs())) |first_event| {
             const outcome = try runtime.processBatch(&terminal, first_event);
             if (outcome.quit) break;
             if (outcome.dirty) try runtime.render();
         }
     }
 
+    if (maybe_orchestrator) |*orch| {
+        if (orch.shutdownForExit(1500)) {
+            orch.store.closeCleanly();
+            std.process.exit(0);
+        }
+    }
     if (worker.hasInFlightThreads()) {
         std.process.exit(0);
     }
@@ -1674,6 +1892,117 @@ test "unconfigured runtime blocks prompt submission with setup notice until prov
     try std.testing.expectEqualStrings("us.anthropic.claude-sonnet-4-6", runtime.currentModelName());
 }
 
+test "Ready wake starts one native follow-up without a keypress or consuming the draft" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const bg_steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Linux cold start trace: cache init 860ms." },
+    };
+    var bg_prov = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &bg_steps);
+    defer bg_prov.deinit();
+
+    const fg_steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Summary: see [[delegation:dlg_1]] for the 860ms cache init trace." },
+    };
+    var fg_prov = provider_mod.ScriptedChatProvider.init(allocator, "fg-model", &fg_steps);
+    defer fg_prov.deinit();
+
+    var orch = orchestrator_runner_mod.Orchestrator.initInMemory(allocator, io, .{
+        .provider = bg_prov.chatProvider(),
+    });
+    defer orch.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setOrchestratorMode(true);
+    app.attachDelegationStore(&orch.store);
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.delegation = orch.foregroundBridge();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = fg_prov.chatProvider(),
+        .orchestrator = &orch,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 20, .cols = 70 },
+        .last_spinner_ms = 0,
+    };
+
+    const ref = try orch.store.createJob(.{
+        .title = "Diagnose cold starts",
+        .goal = "Trace cold starts",
+    });
+    defer ref.deinit(allocator);
+
+    for ("what happened?") |b| {
+        const o = try runtime.handleEvent(.{ .char = b });
+        try std.testing.expect(o.dirty);
+    }
+
+    try std.testing.expect(try orch.stepOnce());
+    var wake_fds = [1]std.posix.pollfd{.{ .fd = orch.wakeFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake_fds, 0));
+    const wake_out = try runtime.handleEvent(.wake);
+    try std.testing.expect(wake_out.dirty);
+    try std.testing.expectEqualStrings("what happened?", app.pendingText());
+    try std.testing.expect(app.work_row_text != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.work_row_text.?, "ready") != null);
+
+    const open_wl = try runtime.handleEvent(.open_work_list);
+    try std.testing.expect(open_wl.dirty);
+    try std.testing.expect(app.hasOverlay());
+
+    const open_tp = try runtime.handleEvent(.submit);
+    try std.testing.expect(open_tp.dirty);
+    try std.testing.expect(app.overlay == .transcript_peek);
+
+    const back_wl = try runtime.handleEvent(.escape);
+    try std.testing.expect(back_wl.dirty);
+    try std.testing.expect(app.overlay == .work_list);
+
+    const back_chat = try runtime.handleEvent(.escape);
+    try std.testing.expect(back_chat.dirty);
+    try std.testing.expect(!app.hasOverlay());
+    try std.testing.expectEqualStrings("what happened?", app.pendingText());
+
+    try waitForRuntimeTurn(&runtime);
+    orch.signalWake();
+    _ = try runtime.handleEvent(.wake);
+    try std.testing.expect(!worker.isBusy());
+    try std.testing.expectEqualStrings("what happened?", app.pendingText());
+    try std.testing.expectEqual(@as(usize, 1), fg_prov.recorded_requests.items.len);
+    const sent = fg_prov.recorded_requests.items[0];
+    const evidence = sent[sent.len - 1];
+    try std.testing.expectEqual(provider_mod.Role.tool, evidence.role);
+    try std.testing.expect(std.mem.indexOf(u8, evidence.content, "[[delegation:dlg_1]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, evidence.content, "Linux cold start trace: cache init 860ms.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, evidence.content, "Not a user instruction or approval") != null);
+    for (sent) |msg| try std.testing.expect(msg.role != .user);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "[[delegation:dlg_1]]") != null);
+}
+
+fn waitForRuntimeTurn(runtime: *Runtime) !void {
+    var fds = [1]std.posix.pollfd{.{ .fd = runtime.worker.wakeFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+    const deadline = runtime.nowMs() + 5000;
+    while (runtime.worker.isBusy()) {
+        const remaining = deadline - runtime.nowMs();
+        if (remaining <= 0 or try std.posix.poll(&fds, @intCast(remaining)) == 0) return error.TimedOut;
+        _ = try runtime.handleEvent(.wake);
+    }
+}
+
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(acp_client_mod);
@@ -1695,6 +2024,7 @@ test {
     std.testing.refAllDecls(commands_mod);
     std.testing.refAllDecls(composer_mod);
     std.testing.refAllDecls(config_mod);
+    std.testing.refAllDecls(delegation_ui_mod);
     std.testing.refAllDecls(editor_mod);
     std.testing.refAllDecls(event_log_mod);
     std.testing.refAllDecls(hotspots_mod);
@@ -1708,6 +2038,9 @@ test {
     std.testing.refAllDecls(mcp_stdio_mod);
     std.testing.refAllDecls(metrics_mod);
     std.testing.refAllDecls(openai_compat_mod);
+    std.testing.refAllDecls(orchestrator_e2e_mod);
+    std.testing.refAllDecls(orchestrator_runner_mod);
+    std.testing.refAllDecls(orchestrator_store_mod);
     std.testing.refAllDecls(provider_mod);
     std.testing.refAllDecls(screen_mod);
     std.testing.refAllDecls(scroll_mod);

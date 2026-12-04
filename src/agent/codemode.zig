@@ -62,10 +62,32 @@ pub const ExecutionResult = struct {
     }
 };
 
+pub const DelegationQueued = @import("../orchestrator/queued.zig").Queued;
+
 pub const HostObserver = struct {
     ctx: *anyopaque,
     onToolStarted: *const fn (ctx: *anyopaque, card: tools_mod.ToolCard) void,
     onToolFinished: *const fn (ctx: *anyopaque, card: tools_mod.ToolCard) void,
+    onDelegationQueued: ?*const fn (ctx: *anyopaque, queued: DelegationQueued) void = null,
+};
+
+pub const DelegationCallResult = union(enum) {
+    json: []u8,
+    started: struct { json: []u8, queued: DelegationQueued },
+    err: struct {
+        message: []u8,
+        is_type_error: bool = false,
+    },
+};
+
+pub const DelegationBridge = struct {
+    ctx: *anyopaque,
+    onCall: *const fn (
+        ctx: *anyopaque,
+        allocator: std.mem.Allocator,
+        method: []const u8,
+        args: []const std.json.Value,
+    ) error{OutOfMemory}!DelegationCallResult,
 };
 
 pub const HostOptions = struct {
@@ -77,6 +99,7 @@ pub const HostOptions = struct {
     cancelled: *const std.atomic.Value(bool),
     observer: ?HostObserver = null,
     mcp: ?*mcp_manager.Manager = null,
+    delegation: ?DelegationBridge = null,
 };
 
 pub fn extractCodemodeCode(allocator: std.mem.Allocator, arguments_json: []const u8) error{OutOfMemory}!?[]u8 {
@@ -294,6 +317,8 @@ const HostContext = struct {
             self.handleMcpDescribe(args, out);
         } else if (std.mem.eql(u8, name, "mcp.call")) {
             self.handleMcpCall(args, out);
+        } else if (std.mem.startsWith(u8, name, "delegate.")) {
+            self.handleDelegate(name["delegate.".len..], args, out);
         } else {
             self.setCallError(out, "unknown host function", false);
         }
@@ -665,6 +690,78 @@ const HostContext = struct {
             return;
         };
         obs.onToolFinished(obs.ctx, card);
+    }
+
+    fn emitForegroundDelegateCard(self: *HostContext, method: []const u8, args: []const std.json.Value, ok: bool, detail: []const u8) void {
+        const obs = self.opts.observer orelse return;
+        if (obs.onDelegationQueued == null) return;
+        const show = std.mem.eql(u8, method, "steer") or
+            std.mem.eql(u8, method, "answer") or
+            std.mem.eql(u8, method, "done") or
+            std.mem.eql(u8, method, "cancel");
+        if (!show) return;
+        const target = if (args.len > 0 and args[0] == .string) args[0].string else "";
+        const cmd = if (target.len > 0)
+            std.fmt.allocPrint(self.allocator, "delegate.{s} {s}", .{ method, target }) catch return
+        else
+            std.fmt.allocPrint(self.allocator, "delegate.{s}", .{method}) catch return;
+        defer self.allocator.free(cmd);
+        const clipped_detail = detail[0..@min(detail.len, 240)];
+        const out_copy = self.allocator.dupe(u8, clipped_detail) catch return;
+        const card = self.buildNestedCard(.{
+            .tool_name = "delegate",
+            .command = cmd,
+            .owned_output = out_copy,
+            .state = if (ok) .success else .failed,
+            .elapsed_ms = 0,
+        }) catch {
+            self.allocator.free(out_copy);
+            return;
+        };
+        obs.onToolFinished(obs.ctx, card);
+    }
+
+    fn handleDelegate(self: *HostContext, method: []const u8, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
+        const bridge = self.opts.delegation orelse {
+            self.setCallError(out, "orchestrator mode is not enabled", false);
+            return;
+        };
+        const result = bridge.onCall(bridge.ctx, self.allocator, method, args) catch {
+            out.*.fatal_error = fatal_oom;
+            return;
+        };
+        switch (result) {
+            .json => |buf| {
+                self.emitForegroundDelegateCard(method, args, true, buf);
+                self.setCallJson(out, buf);
+            },
+            .started => |started| {
+                defer started.queued.deinit(self.allocator);
+                if (self.opts.observer) |obs| {
+                    if (obs.onDelegationQueued) |notify| {
+                        if (self.opts.journal) |writer| {
+                            if (self.opts.execution_offset) |exec_off| {
+                                _ = writer.append(.{ .delegation_queued = .{
+                                    .execution = exec_off,
+                                    .queued = started.queued,
+                                } }) catch {
+                                    self.allocator.free(started.json);
+                                    out.*.fatal_error = fatal_log_write;
+                                    return;
+                                };
+                            }
+                        }
+                        notify(obs.ctx, started.queued);
+                    }
+                }
+                self.setCallJson(out, started.json);
+            },
+            .err => |e| {
+                defer self.allocator.free(e.message);
+                self.emitForegroundDelegateCard(method, args, false, e.message);
+                self.setCallError(out, e.message, e.is_type_error);
+            },
+        }
     }
 
     fn handleMcpServers(self: *HostContext, out: *c.SimplexQjsCallOut) void {

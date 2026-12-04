@@ -192,12 +192,14 @@ pub const UiUpdate = union(enum) {
     tool_finished: tools_mod.ToolCard,
     nested_tool_started: tools_mod.ToolCard,
     nested_tool_finished: tools_mod.ToolCard,
+    delegation_queued: codemode_mod.DelegationQueued,
     parked_count: usize,
 
     pub fn deinit(self: UiUpdate, allocator: std.mem.Allocator) void {
         switch (self) {
             .reasoning_prefix, .finish_reasoning, .stream_prefix, .finish_stream => |text| allocator.free(text),
             .tool_started, .tool_finished, .nested_tool_started, .nested_tool_finished => |card| card.deinit(allocator),
+            .delegation_queued => |queued| queued.deinit(allocator),
             .thinking_started, .parked_count => {},
         }
     }
@@ -208,6 +210,7 @@ pub const Session = struct {
     history: std.ArrayList(OwnedMessage) = .empty,
     journal: ?*event_log.SessionWriter = null,
     mcp: ?*mcp_manager.Manager = null,
+    delegation: ?codemode_mod.DelegationBridge = null,
     acp: ?*acp_client.AcpClient = null,
     use_acp: bool = false,
     tools: []const ToolDefinition = tools_mod.default_tools[0..],
@@ -258,16 +261,17 @@ pub const Session = struct {
     }
 
     pub fn attachFork(self: *Session, app: *App, fork: event_log.ForkSnapshot) error{OutOfMemory}!void {
-        for (fork.messages) |msg| {
-            switch (msg.role) {
-                .user => {
-                    try self.appendHistory(.user, msg.text);
-                    try app.appendEntry(.user_prose, msg.text);
+        for (fork.entries) |entry| {
+            switch (entry) {
+                .user => |text| {
+                    try self.appendHistory(.user, text);
+                    try app.appendEntry(.user_prose, text);
                 },
-                .assistant => {
-                    try self.appendHistory(.assistant, msg.text);
-                    try app.appendEntry(.assistant_prose, msg.text);
+                .assistant => |text| {
+                    try self.appendHistory(.assistant, text);
+                    try app.appendEntry(.assistant_prose, text);
                 },
+                .delegation_queued => |queued| try app.appendDelegationQueued(queued),
             }
         }
         app.scroll.pinAuto();
@@ -340,6 +344,11 @@ pub const Session = struct {
         app.clearPending();
         app.setBusy(true);
         return true;
+    }
+
+    pub fn beginHandoffTurn(self: *Session, app: *App) void {
+        self.resetTurnEntries();
+        app.setBusy(true);
     }
 
     pub fn finishTurn(self: *Session, io: std.Io, app: *App, provider: ChatProvider) error{OutOfMemory}!void {
@@ -461,10 +470,12 @@ pub const Session = struct {
             .call_id = call.id,
             .cancelled = never_cancelled,
             .mcp = self.mcp,
+            .delegation = self.delegation,
             .observer = .{
                 .ctx = &sync_obs,
                 .onToolStarted = SyncCodemodeObserver.onStart,
                 .onToolFinished = SyncCodemodeObserver.onFinish,
+                .onDelegationQueued = SyncCodemodeObserver.onDelegationQueued,
             },
         }) catch |err| {
             try self.applyResult(app, err);
@@ -525,6 +536,11 @@ pub const Session = struct {
     const SyncCodemodeObserver = struct {
         app: *App,
         nested_idx: ?usize = null,
+
+        fn onDelegationQueued(ctx: *anyopaque, queued: codemode_mod.DelegationQueued) void {
+            const obs: *SyncCodemodeObserver = @ptrCast(@alignCast(ctx));
+            obs.app.appendDelegationQueued(queued) catch {};
+        }
 
         fn onStart(ctx: *anyopaque, card: tools_mod.ToolCard) void {
             const obs: *SyncCodemodeObserver = @ptrCast(@alignCast(ctx));
@@ -614,6 +630,7 @@ pub const Session = struct {
                 _ = try app.upsertToolCard(self.active_nested_tool_entry_index, try card.clone(app.allocator));
                 self.active_nested_tool_entry_index = null;
             },
+            .delegation_queued => |queued| try app.appendDelegationQueued(queued),
             .parked_count => |count| app.setParkedCount(count),
         }
     }
@@ -623,7 +640,7 @@ pub const Session = struct {
         app: *App,
         result: TurnError!ChatResponse,
     ) error{OutOfMemory}!void {
-        return self.applyResultWithDetail(app, result, null);
+        return self.applyResultWithDetail(app, result, null, true);
     }
 
     pub fn applyResultWithDetail(
@@ -631,6 +648,7 @@ pub const Session = struct {
         app: *App,
         result: TurnError!ChatResponse,
         error_detail: ?[]const u8,
+        has_initial_user: bool,
     ) error{OutOfMemory}!void {
         defer app.setBusy(false);
         const reasoning_index = self.reasoning_entry_index;
@@ -639,7 +657,7 @@ pub const Session = struct {
 
         const response = result catch |err| {
             app.finalizeRunningToolCards(true);
-            self.popLastMessage();
+            if (has_initial_user) self.popLastMessage();
             if (self.use_acp) {
                 if (self.acp) |acp| {
                     if (acp.lastErrorMessage()) |detail| {
@@ -696,9 +714,9 @@ pub const Session = struct {
         }
     }
 
-    pub fn cancelPendingTurn(self: *Session, app: *App) error{OutOfMemory}!void {
+    pub fn cancelPendingTurn(self: *Session, app: *App, has_initial_user: bool) error{OutOfMemory}!void {
         self.resetTurnEntries();
-        self.popLastMessage();
+        if (has_initial_user) self.popLastMessage();
         app.finalizeRunningToolCards(true);
         app.setBusy(false);
         try app.appendNotice("[cancelled]");

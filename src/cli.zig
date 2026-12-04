@@ -204,6 +204,7 @@ pub const ChatFlags = struct {
     region: ?[]const u8 = null,
     prompt: ?[]const u8 = null,
     max_steps: ?usize = null,
+    orchestrator: ?bool = null,
 };
 
 pub const EffectiveOptions = struct {
@@ -213,6 +214,7 @@ pub const EffectiveOptions = struct {
     show_reasoning: bool,
     effort: provider_mod.ReasoningEffort,
     max_steps: ?usize = null,
+    orchestrator: bool = false,
 };
 
 pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
@@ -311,6 +313,14 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
             flags.max_steps = parsed;
             continue;
         }
+        if (std.mem.eql(u8, args[i], "+orchestrator") or std.mem.eql(u8, args[i], "--orchestrator")) {
+            flags.orchestrator = true;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--no-orchestrator")) {
+            flags.orchestrator = false;
+            continue;
+        }
         if (std.mem.eql(u8, args[i], "--reasoning")) {
             flags.show_reasoning = true;
             continue;
@@ -385,6 +395,13 @@ pub fn resolveEffectiveOptions(
     };
     const max_steps: ?usize = if (raw_max_steps) |n| (if (n > 0) n else null) else null;
 
+    const orchestrator = flags.orchestrator orelse blk: {
+        if (environ_map.get("SIMPLEX_ORCHESTRATOR")) |raw| {
+            if (config_mod.parseBoolSetting(raw)) |enabled| break :blk enabled;
+        }
+        break :blk false;
+    };
+
     return .{
         .layout = layout,
         .tool_reasoning = tool_reasoning,
@@ -392,6 +409,7 @@ pub fn resolveEffectiveOptions(
         .show_reasoning = show_reasoning,
         .effort = effort,
         .max_steps = max_steps,
+        .orchestrator = orchestrator,
     };
 }
 
@@ -905,6 +923,7 @@ pub fn runAuthCommand(
             \\
             \\Usage:
             \\  simplex-agent                              Start interactive chat
+            \\  simplex-agent +orchestrator                Start interactive chat in orchestrator mode (alias: --orchestrator)
             \\  simplex-agent --version / -V               Show version and exit
             \\  simplex-agent --help / -h                  Show this help message and exit
             \\  simplex-agent --layout <mode>              Set layout (ordinary, clause_breaks, codeshape, calm)
@@ -940,6 +959,7 @@ pub fn runAuthCommand(
             \\  SIMPLEX_TOOL_REASONING_LINES=<n>
             \\  SIMPLEX_EFFORT=none|minimal|low|medium|high|xhigh
             \\  SIMPLEX_MAX_STEPS=<n>
+            \\  SIMPLEX_ORCHESTRATOR=on|off
             \\  SIMPLEX_HOME=/path/to/global/simplex/dir
             \\  SIMPLEX_AGENTS_FILE=/path/to/extra/AGENTS.md
             \\
@@ -1146,4 +1166,28 @@ test "parseChatFlags and resolveEffectiveOptions handle --max-steps and SIMPLEX_
     const zero_flags = parseChatFlags(&zero_args).?;
     const zero_opts = resolveEffectiveOptions(zero_flags, &env, &empty_cfg);
     try std.testing.expectEqual(@as(?usize, null), zero_opts.max_steps);
+}
+
+test "parseChatFlags supports +orchestrator and --orchestrator combined with other CLI flags" {
+    const allocator = std.testing.allocator;
+    const empty_cfg = config_mod.LoadedConfig{};
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+
+    const plus_args = [_][:0]const u8{ "simplex-agent", "+orchestrator", "--model", "gpt-5", "--effort", "high" };
+    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&plus_args));
+    const plus_flags = parseChatFlags(plus_args[1..]).?;
+    try std.testing.expectEqual(@as(?bool, true), plus_flags.orchestrator);
+    try std.testing.expectEqualStrings("gpt-5", plus_flags.model.?);
+
+    const dash_args = [_][:0]const u8{ "simplex-agent", "--orchestrator", "--provider", "openai" };
+    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&dash_args));
+    const dash_opts = resolveEffectiveOptions(parseChatFlags(dash_args[1..]).?, &env, &empty_cfg);
+    try std.testing.expect(dash_opts.orchestrator);
+
+    try env.put("SIMPLEX_ORCHESTRATOR", "on");
+    const env_opts = resolveEffectiveOptions(.{}, &env, &empty_cfg);
+    try std.testing.expect(env_opts.orchestrator);
+    const no_args = [_][:0]const u8{"--no-orchestrator"};
+    try std.testing.expect(!resolveEffectiveOptions(parseChatFlags(&no_args).?, &env, &empty_cfg).orchestrator);
 }

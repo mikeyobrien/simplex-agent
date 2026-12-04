@@ -1,0 +1,857 @@
+const std = @import("std");
+const app_mod = @import("../tui/app.zig");
+const chat_mod = @import("../agent/chat.zig");
+const codeshape = @import("../codeshape/codeshape.zig");
+const commands_mod = @import("../agent/commands.zig");
+const delegation_ui = @import("../tui/delegation_ui.zig");
+const provider_mod = @import("../providers/provider.zig");
+const runner_mod = @import("runner.zig");
+const screen_mod = @import("../tui/screen.zig");
+const store_mod = @import("store.zig");
+const turn_worker_mod = @import("../agent/turn_worker.zig");
+
+const App = app_mod.App;
+const Orchestrator = runner_mod.Orchestrator;
+const Screen = screen_mod.Screen;
+const Session = chat_mod.Session;
+const Store = store_mod.Store;
+const TurnWorker = turn_worker_mod.TurnWorker;
+const Window = app_mod.Window;
+
+test "interaction check 1: sibling trace handback delivers to diagnosis job with zero chat noise and zero needs_you" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Linux trace: cache_init=860ms, warm=42ms" },
+        .{ .reply = "Diagnosis complete using Linux trace: cache_init dominates cold start (860ms vs 42ms)." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var orch = Orchestrator.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+    });
+    defer orch.deinit();
+
+    const diag = try orch.store.createJob(.{
+        .id_override = "dlg_7k2",
+        .title = "Diagnose cold starts",
+        .goal = "Diagnose Linux cold starts once traces arrive",
+        .recipient_kind = .main_thread,
+    });
+    defer diag.deinit(allocator);
+    const claimed_diag = (try orch.store.claimNextQueued()).?;
+    defer claimed_diag.deinit(allocator);
+    _ = try orch.store.applyStepOutcome(claimed_diag.id, claimed_diag.rev, .{ .split = &.{.{
+        .title = "Find Linux traces",
+        .goal = "Capture Linux cold-start traces",
+        .next_action = "Use the traces as evidence in the diagnosis.",
+    }} });
+
+    try std.testing.expect(try orch.stepOnce());
+
+    const mid_follow_ons = try orch.store.takePendingMainFollowOns();
+    defer {
+        for (mid_follow_ons) |f| f.deinit(allocator);
+        allocator.free(mid_follow_ons);
+    }
+    try std.testing.expectEqual(@as(usize, 0), mid_follow_ons.len);
+
+    const mid_snap = try orch.store.summarySnapshot();
+    defer mid_snap.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), mid_snap.counts.needs_you);
+
+    try std.testing.expect(try orch.stepOnce());
+
+    const diag_tr = (try orch.store.snapshotTranscript("dlg_7k2")).?;
+    defer diag_tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, diag_tr.state);
+    try std.testing.expect(std.mem.indexOf(u8, diag_tr.outcome, "860ms") != null);
+
+    const final_follow_ons = try orch.store.takePendingMainFollowOns();
+    defer {
+        for (final_follow_ons) |f| f.deinit(allocator);
+        allocator.free(final_follow_ons);
+    }
+    try std.testing.expectEqual(@as(usize, 1), final_follow_ons.len);
+    try std.testing.expectEqualStrings("dlg_7k2", final_follow_ons[0].id);
+}
+
+test "interaction check 2: slow background investigation never blocks inline answers, steer shows ack progression, and final summary reflects revised scope" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const SlowWorkerProvider = struct {
+        started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            call_io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const n = self.calls.fetchAdd(1, .acq_rel);
+            if (n == 0) {
+                self.started.store(true, .release);
+                while (!self.release.load(.acquire)) {
+                    call_io.sleep(.fromMilliseconds(10), .awake) catch {};
+                }
+                return .{
+                    .model = try alloc.dupe(u8, "bg"),
+                    .text = try alloc.dupe(u8, "Stale all-platform result"),
+                };
+            }
+            var saw_narrowed = false;
+            for (request.messages) |m| {
+                if (std.mem.indexOf(u8, m.content, "Cold starts only") != null) saw_narrowed = true;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "bg"),
+                .text = try alloc.dupe(u8, if (saw_narrowed) "Cold starts only: cache init 860ms." else "wrong scope"),
+            };
+        }
+
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var bg_prov = SlowWorkerProvider{};
+    var orch = Orchestrator.initInMemory(allocator, io, .{
+        .provider = bg_prov.chatProvider(),
+        .max_workers = 1,
+    });
+    defer orch.deinit();
+
+    const inv = try orch.store.createJob(.{
+        .title = "Investigate startup",
+        .goal = "Investigate startup across all modes",
+    });
+    defer inv.deinit(allocator);
+    try orch.startWorkers();
+
+    const t0 = std.Io.Clock.awake.now(io).toMilliseconds();
+    while (!bg_prov.started.load(.acquire)) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() - t0 > 5000) return error.TimedOut;
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+
+    const fg_steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Inline answer: Zig 0.17.1 is pinned in build.zig.zon." },
+    };
+    var fg_prov = provider_mod.ScriptedChatProvider.init(allocator, "fg", &fg_steps);
+    defer fg_prov.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setOrchestratorMode(true);
+    app.attachDelegationStore(&orch.store);
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    _ = app.addPendingSlice("What Zig version is pinned?");
+    try std.testing.expect(try worker.start(io, &session, &app, fg_prov.chatProvider()));
+    const fg_wait = std.Io.Clock.awake.now(io).toMilliseconds();
+    while (worker.isBusy()) {
+        _ = try worker.pollCompletion(&session, &app);
+        if (std.Io.Clock.awake.now(io).toMilliseconds() - fg_wait > 3000) return error.TimedOut;
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Zig 0.17.1") != null);
+    try std.testing.expect(!bg_prov.release.load(.acquire));
+
+    const receipt = try orch.store.steer(inv.id, "Cold starts only");
+    defer receipt.deinit(allocator);
+    const receipt_str = try receipt.formatAlloc(allocator);
+    defer allocator.free(receipt_str);
+    try std.testing.expect(std.mem.indexOf(u8, receipt_str, "not yet acknowledged") != null);
+
+    bg_prov.release.store(true, .release);
+
+    const bg_wait = std.Io.Clock.awake.now(io).toMilliseconds();
+    while (true) {
+        const tr = (try orch.store.snapshotTranscript(inv.id)).?;
+        defer tr.deinit(allocator);
+        if (tr.state == .ready) {
+            try std.testing.expectEqual(@as(u64, 1), tr.ack_rev);
+            try std.testing.expectEqualStrings("Cold starts only: cache init 860ms.", tr.outcome);
+            try std.testing.expect(std.mem.indexOf(u8, tr.outcome, "Stale") == null);
+            break;
+        }
+        if (std.Io.Clock.awake.now(io).toMilliseconds() - bg_wait > 5000) return error.TimedOut;
+        io.sleep(.fromMilliseconds(15), .awake) catch {};
+    }
+    orch.stopWorkers();
+}
+
+test "interaction check 3 & 5: 100-worker fan-out stays one expandable request, phone resize drops ticker without wrapping, and open/close restores exact draft and cursor" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var split_buf: std.ArrayList(u8) = .empty;
+    defer split_buf.deinit(allocator);
+    try split_buf.appendSlice(allocator, "{\"action\":\"split\",\"tasks\":[");
+    for (0..100) |i| {
+        if (i > 0) try split_buf.append(allocator, ',');
+        try split_buf.print(allocator, "\"pkg-{d}\"", .{i + 1});
+    }
+    try split_buf.appendSlice(allocator, "]}");
+
+    var steps: [103]provider_mod.ScriptedChatProvider.Step = undefined;
+    steps[0] = .{ .reply = split_buf.items };
+    for (1..101) |i| steps[i] = .{ .reply = "ok" };
+    steps[101] = .{ .reply = "All 100 packages verified cleanly." };
+    steps[102] = .{ .reply = "NEEDS_YOU: Confirm deployment window?" };
+
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "w", &steps);
+    defer scripted.deinit();
+
+    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer orch.deinit();
+
+    const pkg = try orch.store.createJob(.{ .title = "Packages", .goal = "Check 100 packages" });
+    defer pkg.deinit(allocator);
+    try std.testing.expect(try orch.stepOnce());
+
+    for (0..74) |_| {
+        try std.testing.expect(try orch.stepOnce());
+    }
+
+    const deploy = try orch.store.createJob(.{ .title = "Deploy plan", .goal = "Check deploy window" });
+    defer deploy.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setOrchestratorMode(true);
+    app.attachDelegationStore(&orch.store);
+
+    const wide_win = Window{ .rows = 24, .cols = 96 };
+    try app.prepareLayout(wide_win.cols);
+    const wide_geom = app.frameGeometry(wide_win);
+    try std.testing.expect(wide_geom.layout.work_row != null);
+    const wide_work = app.rowTextInFrame(wide_geom, wide_geom.layout.work_row.?);
+    try std.testing.expect(std.mem.indexOf(u8, wide_work, "│") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wide_work, "74/100") != null);
+    try std.testing.expect(codeshape.displayWidth(wide_work) <= wide_win.cols);
+
+    _ = app.addPendingSlice("keep this exact draft");
+    for (0..6) |_| _ = app.moveCursorLeft();
+    const saved_cursor = app.composer.cursor;
+    app.noteUserTyping(1000);
+
+    for (0..28) |_| {
+        _ = try orch.stepOnce();
+    }
+    _ = app.refreshDelegations(1200);
+
+    const phone_win = Window{ .rows = 20, .cols = 34 };
+    app.resize(wide_win, phone_win);
+    try app.prepareLayout(phone_win.cols);
+    const phone_geom = app.frameGeometry(phone_win);
+    try std.testing.expect(phone_geom.layout.work_row != null);
+    const phone_work = app.rowTextInFrame(phone_geom, phone_geom.layout.work_row.?);
+    try std.testing.expect(std.mem.indexOf(u8, phone_work, "│") == null);
+    try std.testing.expect(std.mem.indexOf(u8, phone_work, "need you") != null);
+    try std.testing.expect(codeshape.displayWidth(phone_work) <= phone_win.cols);
+
+    const prompt_line = app.rowTextInFrame(phone_geom, phone_geom.layout.prompt_start_row);
+    try std.testing.expect(std.mem.startsWith(u8, prompt_line, "⋔ "));
+    try std.testing.expectEqualStrings("keep this exact draft", app.pendingText());
+    try std.testing.expectEqual(saved_cursor, app.composer.cursor);
+
+    try std.testing.expect(app.handleMouse(phone_win, .press, phone_geom.layout.work_row.?, 2));
+    try std.testing.expect(app.hasOverlay());
+
+    const wl_geom = app.frameGeometry(phone_win);
+    var saw_packages = false;
+    var saw_recipient = false;
+    for (0..phone_win.rows) |r| {
+        const line = app.rowTextInFrame(wl_geom, r);
+        try std.testing.expect(codeshape.displayWidth(line) <= phone_win.cols);
+        if (std.mem.indexOf(u8, line, "Packages") != null) saw_packages = true;
+        if (std.mem.indexOf(u8, line, "For:") != null) saw_recipient = true;
+    }
+    try std.testing.expect(saw_packages);
+    try std.testing.expect(saw_recipient);
+
+    _ = try app.handleOverlayKey(phone_win, .down);
+    _ = try app.handleOverlayKey(phone_win, .{ .char = ' ' });
+    _ = app.frameGeometry(phone_win);
+
+    const esc_res = try app.handleOverlayKey(phone_win, .escape);
+    try std.testing.expect(esc_res.dirty);
+    try std.testing.expect(!app.hasOverlay());
+    try std.testing.expectEqualStrings("keep this exact draft", app.pendingText());
+    try std.testing.expectEqual(saved_cursor, app.composer.cursor);
+}
+
+test "transcript contract checks 1, 2, 3: repeated refs return to exact second occurrence after resize, scroll-lock holds under live events, steer preserves pending approval, and code/forged/revoked IDs never open" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const job = try store.createJob(.{
+        .id_override = "dlg_7k2",
+        .title = "Diagnose cold starts",
+        .goal = "Find why Linux cold starts are slow. Diagnose only.",
+    });
+    defer job.deinit(allocator);
+    for (0..10) |i| {
+        var ev_buf: [64]u8 = undefined;
+        const ev = try std.fmt.bufPrint(&ev_buf, "Sample {d}: cache_init=860ms vs warm=42ms", .{i + 1});
+        _ = try store.appendEvent(job.id, .evidence, ev);
+    }
+    const c = (try store.claimNextQueued()).?;
+    defer c.deinit(allocator);
+    _ = try store.applyStepOutcome(c.id, c.rev, .{ .question = "Apply cache preload fix? Approval is still pending." });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setOrchestratorMode(true);
+    app.attachDelegationStore(&store);
+
+    try app.appendEntry(.assistant_prose, "First mention: see [[delegation:dlg_7k2]] for the initial trace.");
+    for (0..6) |_| {
+        try app.appendEntry(.assistant_prose, "Intermediate discussion paragraph with enough lines to separate the two occurrences across viewports.");
+    }
+    try app.appendEntry(.assistant_prose, "Second mention: reopen [[delegation:dlg_7k2]] to inspect the evidence.");
+    try app.appendEntry(.assistant_prose, "Literal code `[[delegation:dlg_7k2]]`, path [[delegation:../secret]], and forged [[delegation:dlg_forged]].\n```text\n[[delegation:dlg_7k2]]\n```");
+    for (0..6) |_| {
+        try app.appendEntry(.assistant_prose, "Trailing discussion lines after the references so end-of-chat differs from the second occurrence.");
+    }
+
+    const start_win = Window{ .rows = 12, .cols = 42 };
+    try app.prepareLayout(start_win.cols);
+
+    for (app.rendered_rows.items) |row| {
+        try std.testing.expect(std.mem.indexOf(u8, row.text, "\x1b]8;") == null);
+    }
+
+    var unique_anchors: [4]delegation_ui.LinkAnchor = undefined;
+    var unique_len: usize = 0;
+    for (app.rendered_links.items) |span| {
+        const a = delegation_ui.LinkAnchor{ .entry_index = span.entry_index, .occurrence_index = span.occurrence_index };
+        var seen = false;
+        for (unique_anchors[0..unique_len]) |existing| {
+            if (existing.eql(a)) seen = true;
+        }
+        if (!seen) {
+            unique_anchors[unique_len] = a;
+            unique_len += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), unique_len);
+    try std.testing.expect(unique_anchors[0].entry_index < unique_anchors[1].entry_index);
+
+    var saw_unavailable = false;
+    var saw_literal_code = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.indexOf(u8, row.plain, "[delegation unavailable]") != null) saw_unavailable = true;
+        if (std.mem.indexOf(u8, row.plain, "[[delegation:dlg_7k2]]") != null) saw_literal_code = true;
+    }
+    try std.testing.expect(saw_unavailable);
+    try std.testing.expect(saw_literal_code);
+
+    _ = app.addPendingSlice("unrelated composer draft");
+    _ = app.moveCursorLeft();
+    _ = app.moveCursorLeft();
+    const saved_cursor = app.composer.cursor;
+
+    try std.testing.expect(app.cycleFocusedLink(start_win, true));
+    try std.testing.expect(app.focused_link.?.eql(unique_anchors[0]));
+    try std.testing.expect(app.cycleFocusedLink(start_win, true));
+    try std.testing.expect(app.focused_link.?.eql(unique_anchors[1]));
+
+    try std.testing.expect(try app.openFocusedLink(start_win));
+    try std.testing.expect(app.hasOverlay());
+
+    const peek_win = Window{ .rows = 12, .cols = 34 };
+    _ = app.frameGeometry(peek_win);
+
+    try std.testing.expect(app.handleOverlayScroll(peek_win, -5));
+    const locked_scroll = app.overlay.transcript_peek.scroll_top;
+    try std.testing.expect(!app.overlay.transcript_peek.follow_bottom);
+
+    _ = try store.appendEvent(job.id, .progress, "Live background update while user is scrolled up");
+    _ = app.refreshDelegations(5000);
+    _ = app.frameGeometry(peek_win);
+    try std.testing.expectEqual(locked_scroll, app.overlay.transcript_peek.scroll_top);
+
+    _ = try app.handleOverlayKey(peek_win, .{ .char = 's' });
+    try std.testing.expectEqual(delegation_ui.OverlayInputMode.steer, app.overlay.transcript_peek.input_mode);
+    _ = try app.handleOverlayKey(peek_win, .{ .char = 'x' });
+    _ = try app.handleOverlayKey(peek_win, .escape);
+    try std.testing.expectEqual(delegation_ui.OverlayInputMode.none, app.overlay.transcript_peek.input_mode);
+    try std.testing.expect(app.hasOverlay());
+
+    _ = try app.handleOverlayKey(peek_win, .{ .char = 's' });
+    for ("Compare Linux launches only") |b| {
+        _ = try app.handleOverlayKey(peek_win, .{ .char = b });
+    }
+    const send_res = try app.handleOverlayKey(peek_win, .enter);
+    try std.testing.expect(send_res.mutated_store);
+    try std.testing.expectEqual(delegation_ui.OverlayInputMode.none, app.overlay.transcript_peek.input_mode);
+    try std.testing.expect(app.hasOverlay());
+
+    const after_steer_tr = (try store.snapshotTranscript(job.id)).?;
+    defer after_steer_tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.needs_you, after_steer_tr.state);
+    try std.testing.expectEqual(@as(u64, 1), after_steer_tr.rev);
+    try std.testing.expectEqual(@as(u64, 0), after_steer_tr.ack_rev);
+
+    const resized_win = Window{ .rows = 10, .cols = 30 };
+    const close_res = try app.handleOverlayKey(resized_win, .escape);
+    try std.testing.expect(close_res.dirty);
+    try std.testing.expect(!app.hasOverlay());
+
+    try std.testing.expectEqualStrings("unrelated composer draft", app.pendingText());
+    try std.testing.expectEqual(saved_cursor, app.composer.cursor);
+    try std.testing.expect(app.focused_link.?.eql(unique_anchors[1]));
+
+    const post_layout = app.frameGeometry(resized_win);
+    var second_ref_row: ?usize = null;
+    for (app.rendered_links.items) |span| {
+        if (span.entry_index == unique_anchors[1].entry_index and span.occurrence_index == unique_anchors[1].occurrence_index) {
+            second_ref_row = span.rendered_row;
+            break;
+        }
+    }
+    try std.testing.expect(second_ref_row != null);
+    try std.testing.expect(second_ref_row.? >= post_layout.first_visible_row);
+    try std.testing.expect(second_ref_row.? < post_layout.first_visible_row + post_layout.layout.history_rows);
+    try std.testing.expect(post_layout.rows_below_viewport > 0);
+
+    try std.testing.expect(try store.revokeAccess(job.id));
+    try std.testing.expect(try app.openFocusedLink(resized_win));
+    const unavail_geom = app.frameGeometry(resized_win);
+    var saw_unavail_header = false;
+    var saw_steer_btn = false;
+    for (0..resized_win.rows) |r| {
+        const line = app.rowTextInFrame(unavail_geom, r);
+        if (std.mem.indexOf(u8, line, "unavailable") != null) saw_unavail_header = true;
+        if (std.mem.indexOf(u8, line, "[Steer") != null) saw_steer_btn = true;
+    }
+    try std.testing.expect(saw_unavail_header);
+    try std.testing.expect(!saw_steer_btn);
+}
+
+test "mouse click on wrapped narrow inline link opens transcript and Back click restores occurrence, draft, cursor, and pending annotation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const ref = try store.createJob(.{
+        .id_override = "dlg_wrap9",
+        .title = "Investigate long cold start cache initialization",
+        .goal = "Check cache init",
+    });
+    defer ref.deinit(allocator);
+    const c = (try store.claimNextQueued()).?;
+    defer c.deinit(allocator);
+    _ = try store.applyStepOutcome(c.id, c.rev, .{ .question = "Approve cache preload?" });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setOrchestratorMode(true);
+    app.attachDelegationStore(&store);
+
+    try app.appendEntry(.assistant_prose, "First reference [[delegation:dlg_wrap9]].");
+    try app.appendEntry(.assistant_prose, "Annotatable note text on its own line.");
+    try app.appendEntry(.assistant_prose, "Second reference right here: [[delegation:dlg_wrap9]] in narrow viewport.");
+
+    const narrow = Window{ .rows = 14, .cols = 28 };
+    try app.prepareLayout(narrow.cols);
+
+    var note_row: ?usize = null;
+    for (app.rendered_rows.items, 0..) |r, idx| {
+        if (std.mem.indexOf(u8, r.plain, "Annotatable") != null) {
+            note_row = idx;
+            break;
+        }
+    }
+    try std.testing.expect(note_row != null);
+    const geom0 = app.frameGeometry(narrow);
+    const note_screen_row = geom0.layout.first_message_row + (note_row.? - geom0.first_visible_row);
+    try std.testing.expect(app.handleMouse(narrow, .press, note_screen_row, 0));
+    try std.testing.expect(app.handleMouse(narrow, .drag, note_screen_row, 5));
+    try std.testing.expect(app.handleMouse(narrow, .release, note_screen_row, 5));
+    _ = app.addPendingSlice("keep note");
+    try std.testing.expect(try app.pinSelectionNote());
+    try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
+
+    _ = app.addPendingSlice("my pending draft");
+    _ = app.moveCursorLeft();
+    const saved_cursor = app.composer.cursor;
+
+    try app.prepareLayout(narrow.cols);
+    const geom1 = app.frameGeometry(narrow);
+    var second_span: ?delegation_ui.RenderedLinkSpan = null;
+    for (app.rendered_links.items) |span| {
+        if (span.entry_index == 2) {
+            second_span = span;
+        }
+    }
+    try std.testing.expect(second_span != null);
+    const click_screen_row = geom1.layout.first_message_row + (second_span.?.rendered_row - geom1.first_visible_row);
+    try std.testing.expect(app.handleMouse(narrow, .press, click_screen_row, second_span.?.start_col));
+    try std.testing.expect(app.hasOverlay());
+    try std.testing.expect(app.overlay == .transcript_peek);
+
+    try std.testing.expect(app.handleMouse(narrow, .press, 0, 2));
+    try std.testing.expect(!app.hasOverlay());
+    try std.testing.expectEqualStrings("my pending draft", app.pendingText());
+    try std.testing.expectEqual(saved_cursor, app.composer.cursor);
+    try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
+
+    const post_tr = (try store.snapshotTranscript(ref.id)).?;
+    defer post_tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.needs_you, post_tr.state);
+}
+
+test "sgx acceptance tests 1 & 2: only unauthorized fix raises needs_you, and peeking on phone keeps decision actionable on desktop" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var store = try Store.open(allocator, io, tmp.dir);
+        defer store.deinit();
+
+        const diag = try store.createJob(.{ .title = "Diagnose startup", .goal = "Diagnose startup" });
+        defer diag.deinit(allocator);
+        const cd = (try store.claimNextQueued()).?;
+        defer cd.deinit(allocator);
+
+        const traces = try store.createJob(.{
+            .title = "Collect Linux traces",
+            .goal = "Collect Linux traces",
+            .recipient_kind = .job,
+            .recipient_job_id = diag.id,
+        });
+        defer traces.deinit(allocator);
+        const ct = (try store.claimNextQueued()).?;
+        defer ct.deinit(allocator);
+        _ = try store.applyStepOutcome(ct.id, ct.rev, .{ .finish = "traces attached" });
+
+        const check = try store.createJob(.{
+            .title = "Run regression check",
+            .goal = "Run check",
+            .recipient_kind = .user,
+        });
+        defer check.deinit(allocator);
+        const cc = (try store.claimNextQueued()).?;
+        defer cc.deinit(allocator);
+        _ = try store.applyStepOutcome(cc.id, cc.rev, .{ .finish = "check passed" });
+
+        const fix = try store.createJob(.{
+            .title = "Propose cache fix",
+            .goal = "Propose fix",
+            .recipient_kind = .main_thread,
+        });
+        defer fix.deinit(allocator);
+        const cf = (try store.claimNextQueued()).?;
+        defer cf.deinit(allocator);
+        _ = try store.applyStepOutcome(cf.id, cf.rev, .{ .question = "Proposed edit outside diagnose scope. Approve?" });
+
+        var phone_app = App.init(allocator);
+        defer phone_app.deinit();
+        phone_app.setColor(false);
+        phone_app.setOrchestratorMode(true);
+        phone_app.attachDelegationStore(&store);
+
+        const phone_win = Window{ .rows = 16, .cols = 36 };
+        try std.testing.expect(try phone_app.openTranscriptPeek(phone_win, fix.id, false, null));
+        _ = phone_app.frameGeometry(phone_win);
+        try std.testing.expect(phone_app.closeOverlay(phone_win));
+
+        const phone_snap = try store.summarySnapshot();
+        defer phone_snap.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), phone_snap.counts.needs_you);
+        try std.testing.expectEqualStrings("Propose cache fix", phone_snap.requests[0].title);
+        try std.testing.expect(phone_snap.requests[0].seen);
+
+        store.closeCleanly();
+    }
+
+    var desktop_store = try Store.open(allocator, io, tmp.dir);
+    defer desktop_store.deinit();
+
+    const desktop_snap = try desktop_store.summarySnapshot();
+    defer desktop_snap.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), desktop_snap.counts.needs_you);
+    try std.testing.expectEqualStrings("Propose cache fix", desktop_snap.requests[0].title);
+    try std.testing.expect(desktop_snap.requests[0].seen);
+    try std.testing.expectEqual(@as(usize, 1), desktop_snap.counts.paused);
+
+    var desktop_app = App.init(allocator);
+    defer desktop_app.deinit();
+    desktop_app.setColor(false);
+    desktop_app.setOrchestratorMode(true);
+    desktop_app.attachDelegationStore(&desktop_store);
+    _ = desktop_app.addPendingSlice("desktop draft stays intact");
+
+    const desktop_win = Window{ .rows = 30, .cols = 110 };
+    try desktop_app.openWorkList(desktop_win);
+    const open_res = try desktop_app.handleOverlayKey(desktop_win, .enter);
+    try std.testing.expect(open_res.dirty);
+    try std.testing.expect(desktop_app.overlay == .transcript_peek);
+    const peek_geom = desktop_app.frameGeometry(desktop_win);
+    var saw_approval = false;
+    for (0..desktop_win.rows) |r| {
+        if (std.mem.indexOf(u8, desktop_app.rowTextInFrame(peek_geom, r), "Approve?") != null) saw_approval = true;
+    }
+    try std.testing.expect(saw_approval);
+    try std.testing.expectEqualStrings("desktop draft stays intact", desktop_app.pendingText());
+}
+
+test "orchestrator composer prefix ⋔ renders cleanly at narrow widths and computes exact display-column cursor" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setOrchestratorMode(true);
+
+    _ = app.addPendingSlice("abc");
+    try std.testing.expectEqual(@as(usize, 6), app.promptCursorCol(40));
+
+    for ([_]usize{ 1, 2, 3, 4, 10, 40 }) |w| {
+        const line = app.pendingLine(w);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(line));
+        try std.testing.expect(codeshape.displayWidth(line) <= w);
+    }
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    const frame = try screen.renderFrame(&app, .{ .rows = 12, .cols = 40 });
+    try std.testing.expect(std.mem.indexOf(u8, frame, "⋔ abc") != null);
+}
+
+test "foreground starts are clickable before codemode returns and replay once without becoming model messages" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const event_log = @import("../journal/event_log.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const args = try std.json.Stringify.valueAlloc(allocator, .{
+        .reasoning = "Queue two documentation jobs",
+        .code = "const a = delegate.start({title: 'Review examples', goal: 'Check the examples'});" ++
+            "try { delegate.start({title: 'Rejected', goal: '  '}); } catch (_) {}" ++
+            "const b = delegate.start({title: '文書 audit', goal: 'Review documentation'});" ++
+            "if (a.reference !== '[[delegation:dlg_1]]' || a.handle !== '#1' || b.reference !== '[[delegation:dlg_2]]' || b.handle !== '#2') throw Error('Unexpected receipt');" ++
+            "while (bash('test -e continue').exitCode !== 0) bash('sleep 0.05');" ++
+            "return b;",
+    }, .{});
+    defer allocator.free(args);
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "docs", .name = "codemode", .arguments = args }} } },
+        .{ .reply = "" },
+    };
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "test-model", &steps);
+    defer provider.deinit();
+    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = provider.chatProvider() });
+    defer orch.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.attachDelegationStore(&orch.store);
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.delegation = orch.foregroundBridge();
+
+    const session_id = blk: {
+        var writer = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+        defer writer.close();
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+        try session.attachJournal(&app, &writer);
+        _ = app.addPendingSlice("Check the documentation");
+        try std.testing.expect(try worker.start(io, &session, &app, provider.chatProvider()));
+
+        const started = std.Io.Clock.awake.now(io).toMilliseconds();
+        while (app.entryCount() < 4) {
+            if (std.Io.Clock.awake.now(io).toMilliseconds() - started > 5000) return error.TimedOut;
+            _ = try worker.pollCompletion(&session, &app);
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        try std.testing.expect(worker.isBusy());
+        try std.testing.expectEqualStrings("Queued #1 · Review examples", app.entryText(2));
+        try std.testing.expectEqualStrings("Queued #2 · 文書 audit", app.entryText(3));
+
+        const window = Window{ .rows = 24, .cols = 34 };
+        try app.prepareLayout(window.cols);
+        const geom = app.frameGeometry(window);
+        var target: ?delegation_ui.RenderedLinkSpan = null;
+        for (app.rendered_links.items) |span| {
+            if (span.entry_index == 3) {
+                target = span;
+                break;
+            }
+        }
+        const span = target orelse return error.MissingQueuedClickTarget;
+        try std.testing.expectEqualStrings("Queued #2 · 文書 audit", app.rendered_rows.items[span.rendered_row].plain);
+        const col = codeshape.displayWidth("Queued #2 · 文");
+        const screen_row = geom.layout.first_message_row + (span.rendered_row - geom.first_visible_row);
+        try std.testing.expect(app.handleMouse(window, .press, screen_row, col));
+        try std.testing.expect(app.overlay == .transcript_peek);
+        try std.testing.expectEqualStrings("dlg_2", app.overlay.transcript_peek.delegation_id);
+        try std.testing.expect(app.closeOverlay(window));
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "continue", .data = "" });
+        while (worker.isBusy()) {
+            if (std.Io.Clock.awake.now(io).toMilliseconds() - started > 5000) return error.TimedOut;
+            _ = try worker.pollCompletion(&session, &app);
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        var queued_rows: usize = 0;
+        for (app.entries.items) |entry| if (entry.kind == .delegation_queued) {
+            queued_rows += 1;
+        };
+        try std.testing.expectEqual(@as(usize, 2), queued_rows);
+        break :blk try allocator.dupe(u8, writer.currentSessionId());
+    };
+    defer allocator.free(session_id);
+
+    {
+        var log = try event_log.Log.openSession(allocator, io, tmp.dir, session_id);
+        defer log.close();
+        var execution: ?event_log.Offset = null;
+        var queued_events: usize = 0;
+        for (log.entries.items) |entry| {
+            if (entry.kind == .execution) execution = entry.offset;
+            if (entry.kind == .delegation_queued) {
+                try std.testing.expect(execution != null);
+                try std.testing.expectEqual(execution, entry.parent);
+                queued_events += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), queued_events);
+    }
+
+    const fork = (try event_log.loadLatestSessionFork(allocator, io, tmp.dir)).?;
+    defer fork.deinit(allocator);
+    var reloaded = App.init(allocator);
+    defer reloaded.deinit();
+    reloaded.attachDelegationStore(&orch.store);
+    var next_session = Session.init(allocator);
+    defer next_session.deinit();
+    try next_session.attachFork(&reloaded, fork);
+    try std.testing.expectEqual(@as(usize, 1), next_session.history.items.len);
+    try std.testing.expectEqual(@as(usize, 3), reloaded.entryCount());
+    try std.testing.expectEqualStrings("Queued #1 · Review examples", reloaded.entryText(1));
+    try std.testing.expectEqualStrings("Queued #2 · 文書 audit", reloaded.entryText(2));
+    try next_session.applyUiUpdate(&reloaded, .{ .delegation_queued = .{ .id = "dlg_2", .numeric_id = 2, .title = "文書 audit" } });
+    try std.testing.expectEqual(@as(usize, 3), reloaded.entryCount());
+    try reloaded.prepareLayout(60);
+    try std.testing.expectEqual(@as(usize, 2), reloaded.rendered_links.items.len);
+}
+
+test "background codemode start does not emit main-thread Queued rows" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const args = try std.json.Stringify.valueAlloc(allocator, .{
+        .code = "const child = delegate.start({title: 'Child job', goal: 'Check docs', parentId: 'dlg_1'}); return delegate.finish(child.reference);",
+    }, .{});
+    defer allocator.free(args);
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "branch", .name = "codemode", .arguments = args }} } },
+    };
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer provider.deinit();
+    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = provider.chatProvider() });
+    defer orch.deinit();
+    const parent = try orch.store.createJob(.{ .title = "Parent job", .goal = "Audit docs" });
+    defer parent.deinit(allocator);
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.attachDelegationStore(&orch.store);
+    try std.testing.expect(try orch.stepOnce());
+    const child = (try orch.store.snapshotTranscript("dlg_2")).?;
+    defer child.deinit(allocator);
+    try std.testing.expectEqualStrings(parent.id, child.parent_id.?);
+    try app.prepareLayout(50);
+    try std.testing.expectEqual(@as(usize, 0), app.entryCount());
+}
+
+test "foreground delegate.steer and delegate.done emit visible nested ⋔ tool cards" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const bg_steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Initial audit complete." },
+    };
+    var bg_provider = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &bg_steps);
+    defer bg_provider.deinit();
+
+    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = bg_provider.chatProvider() });
+    defer orch.deinit();
+
+    const ref = try orch.store.createJob(.{ .title = "Audit docs", .goal = "Inspect docs" });
+    defer ref.deinit(allocator);
+    try std.testing.expect(try orch.stepOnce());
+
+    const args = try std.json.Stringify.valueAlloc(allocator, .{
+        .reasoning = "Mark the finished delegation handled",
+        .code = "const res = delegate.done('#1'); return res;",
+    }, .{});
+    defer allocator.free(args);
+    const fg_steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "done_1", .name = "codemode", .arguments = args }} } },
+        .{ .reply = "Closed [[delegation:dlg_1]]." },
+    };
+    var fg_provider = provider_mod.ScriptedChatProvider.init(allocator, "fg-model", &fg_steps);
+    defer fg_provider.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.attachDelegationStore(&orch.store);
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.delegation = orch.foregroundBridge();
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    _ = app.addPendingSlice("Close #1");
+    try std.testing.expect(try worker.start(io, &session, &app, fg_provider.chatProvider()));
+    const started = std.Io.Clock.awake.now(io).toMilliseconds();
+    while (worker.isBusy()) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() - started > 5000) return error.TimedOut;
+        _ = try worker.pollCompletion(&session, &app);
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+
+    var saw_delegate_card = false;
+    for (app.entries.items) |entry| {
+        if (entry.kind == .tool_card) {
+            if (entry.tool_card) |card| {
+                if (std.mem.eql(u8, card.tool_name, "delegate") and std.mem.indexOf(u8, card.command, "delegate.done #1") != null) {
+                    saw_delegate_card = true;
+                }
+            }
+        }
+    }
+    try std.testing.expect(saw_delegate_card);
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    const frame = try screen.renderFrame(&app, .{ .rows = 20, .cols = 70 });
+    try std.testing.expect(std.mem.indexOf(u8, frame, "⋔ delegate.done #1") != null);
+}

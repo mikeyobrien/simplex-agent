@@ -1,0 +1,2526 @@
+const std = @import("std");
+const event_log = @import("../journal/event_log.zig");
+
+const Allocator = std.mem.Allocator;
+const Crc32 = std.hash.Crc32;
+const Dir = std.Io.Dir;
+const File = std.Io.File;
+const Io = std.Io;
+
+pub const orchestrator_dir_name = "orchestrator";
+pub const store_file_name = "delegations.jsonl";
+pub const scheduler_lock_file_name = "scheduler.lock";
+pub const max_title_len: usize = 72;
+pub const max_children_per_split: usize = 200;
+
+pub const IsolationMode = enum {
+    shared,
+    readonly,
+    worktree,
+
+    pub fn parse(raw: []const u8) ?IsolationMode {
+        if (std.ascii.eqlIgnoreCase(raw, "shared")) return .shared;
+        if (std.ascii.eqlIgnoreCase(raw, "readonly") or std.ascii.eqlIgnoreCase(raw, "read_only") or std.ascii.eqlIgnoreCase(raw, "read-only")) return .readonly;
+        if (std.ascii.eqlIgnoreCase(raw, "worktree")) return .worktree;
+        return null;
+    }
+};
+
+pub const RecipientKind = enum {
+    main_thread,
+    job,
+    user,
+
+    pub fn label(self: RecipientKind) []const u8 {
+        return switch (self) {
+            .main_thread => "Main thread",
+            .job => "Job",
+            .user => "User",
+        };
+    }
+
+    pub fn parse(raw: []const u8) ?RecipientKind {
+        if (std.ascii.eqlIgnoreCase(raw, "main_thread") or std.ascii.eqlIgnoreCase(raw, "main")) return .main_thread;
+        if (std.ascii.eqlIgnoreCase(raw, "job") or std.ascii.eqlIgnoreCase(raw, "delegation")) return .job;
+        if (std.ascii.eqlIgnoreCase(raw, "user")) return .user;
+        return null;
+    }
+};
+
+pub const ExecutionLocation = enum {
+    local,
+    remote,
+
+    pub fn describe(self: ExecutionLocation) []const u8 {
+        return switch (self) {
+            .local => "Running locally · pauses if this process exits",
+            .remote => "Running remotely",
+        };
+    }
+};
+
+pub const JobState = enum {
+    queued,
+    running,
+    waiting,
+    needs_you,
+    ready,
+    paused,
+    contact_lost,
+    failed,
+    handled,
+
+    pub fn isTerminalOrClosed(self: JobState) bool {
+        return self == .handled;
+    }
+
+    pub fn isActive(self: JobState) bool {
+        return switch (self) {
+            .queued, .running, .waiting, .needs_you, .paused, .contact_lost => true,
+            .ready, .failed, .handled => false,
+        };
+    }
+
+    pub fn priorityRank(self: JobState) u8 {
+        return switch (self) {
+            .needs_you => 0,
+            .ready => 1,
+            .failed => 2,
+            .contact_lost => 3,
+            .paused => 4,
+            .running => 5,
+            .waiting => 6,
+            .queued => 7,
+            .handled => 8,
+        };
+    }
+
+    pub fn shortLabel(self: JobState) []const u8 {
+        return switch (self) {
+            .queued => "queued",
+            .running => "running",
+            .waiting => "waiting",
+            .needs_you => "need you",
+            .ready => "ready",
+            .paused => "paused",
+            .contact_lost => "contact lost",
+            .failed => "failed",
+            .handled => "handled",
+        };
+    }
+};
+
+pub const EventKind = enum {
+    request,
+    progress,
+    evidence,
+    steer_sent,
+    steer_ack,
+    child_delivered,
+    question,
+    answer,
+    outcome,
+    status,
+    failed,
+    accepted,
+
+    pub fn label(self: EventKind) []const u8 {
+        return switch (self) {
+            .request => "Request",
+            .progress => "Progress",
+            .evidence => "Recorded evidence",
+            .steer_sent => "Steer sent",
+            .steer_ack => "Steer acknowledged",
+            .child_delivered => "Delivered evidence",
+            .question => "Needs you",
+            .answer => "Answer",
+            .outcome => "Handback",
+            .status => "Status",
+            .failed => "Failed",
+            .accepted => "Accepted",
+        };
+    }
+};
+
+pub const TranscriptEvent = struct {
+    kind: EventKind,
+    timestamp_ms: i64,
+    rev: u64 = 0,
+    text: []u8,
+
+    pub fn deinit(self: TranscriptEvent, allocator: Allocator) void {
+        allocator.free(self.text);
+    }
+
+    pub fn clone(self: TranscriptEvent, allocator: Allocator) Allocator.Error!TranscriptEvent {
+        return .{
+            .kind = self.kind,
+            .timestamp_ms = self.timestamp_ms,
+            .rev = self.rev,
+            .text = try allocator.dupe(u8, self.text),
+        };
+    }
+};
+
+pub const CreateJobOptions = struct {
+    id_override: ?[]const u8 = null,
+    parent_id: ?[]const u8 = null,
+    title: ?[]const u8 = null,
+    goal: []const u8,
+    recipient_kind: RecipientKind = .main_thread,
+    recipient_job_id: ?[]const u8 = null,
+    next_action: []const u8 = "",
+    location: ExecutionLocation = .local,
+    isolation: IsolationMode = .shared,
+    now_ms: ?i64 = null,
+};
+
+pub const ChildSpec = struct {
+    title: ?[]const u8 = null,
+    goal: []const u8,
+    next_action: []const u8 = "Deliver evidence to parent request",
+};
+
+pub const StepOutcome = union(enum) {
+    finish: []const u8,
+    question: []const u8,
+    split: []const ChildSpec,
+    progress: []const u8,
+    failed: []const u8,
+};
+
+pub const StepApplyResult = enum {
+    applied,
+    stale_requeued,
+    not_found,
+};
+
+pub const SteerReceipt = struct {
+    id: []u8,
+    numeric_id: u64,
+    rev: u64,
+    ack_rev: u64,
+
+    pub fn deinit(self: SteerReceipt, allocator: Allocator) void {
+        allocator.free(self.id);
+    }
+
+    pub fn formatAlloc(self: SteerReceipt, allocator: Allocator) Allocator.Error![]u8 {
+        if (self.ack_rev >= self.rev) {
+            return std.fmt.allocPrint(allocator, "Sent to #{d} · worker acknowledged (rev {d})", .{ self.numeric_id, self.rev });
+        }
+        return std.fmt.allocPrint(allocator, "Sent to #{d} · not yet acknowledged (rev {d})", .{ self.numeric_id, self.rev });
+    }
+};
+
+pub const AuthorizedRef = struct {
+    id: []u8,
+    numeric_id: u64,
+    title: []u8,
+    state: JobState,
+
+    pub fn deinit(self: AuthorizedRef, allocator: Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.title);
+    }
+};
+
+pub const WorkSnapshot = struct {
+    id: []u8,
+    numeric_id: u64,
+    parent_id: ?[]u8,
+    title: []u8,
+    goal: []u8,
+    recipient_kind: RecipientKind,
+    recipient_job_id: ?[]u8,
+    next_action: []u8,
+    isolation: IsolationMode = .shared,
+    worktree_path: []u8,
+    branch_name: []u8,
+    rev: u64,
+    turns: u32,
+    can_split: bool,
+    events: []TranscriptEvent,
+    child_outcomes: [][]u8,
+
+    pub fn deinit(self: WorkSnapshot, allocator: Allocator) void {
+        allocator.free(self.id);
+        if (self.parent_id) |p| allocator.free(p);
+        allocator.free(self.title);
+        allocator.free(self.goal);
+        if (self.recipient_job_id) |r| allocator.free(r);
+        allocator.free(self.next_action);
+        allocator.free(self.worktree_path);
+        allocator.free(self.branch_name);
+        for (self.events) |ev| ev.deinit(allocator);
+        allocator.free(self.events);
+        for (self.child_outcomes) |co| allocator.free(co);
+        allocator.free(self.child_outcomes);
+    }
+};
+
+pub const TranscriptSnapshot = struct {
+    id: []u8,
+    numeric_id: u64,
+    parent_id: ?[]u8,
+    title: []u8,
+    goal: []u8,
+    state: JobState,
+    location: ExecutionLocation,
+    isolation: IsolationMode = .shared,
+    worktree_path: []u8,
+    branch_name: []u8,
+    model_name: []u8,
+    reasoning_effort: []u8,
+    recipient_label: []u8,
+    next_action: []u8,
+    waiting_reason: []u8,
+    blocker_text: []u8,
+    last_progress: []u8,
+    outcome: []u8,
+    last_steer_text: []u8,
+    rev: u64,
+    ack_rev: u64,
+    started_at_ms: ?i64,
+    last_contact_ms: i64,
+    seen_at_ms: ?i64,
+    events: []TranscriptEvent,
+
+    pub fn deinit(self: TranscriptSnapshot, allocator: Allocator) void {
+        allocator.free(self.id);
+        if (self.parent_id) |p| allocator.free(p);
+        allocator.free(self.title);
+        allocator.free(self.goal);
+        allocator.free(self.worktree_path);
+        allocator.free(self.branch_name);
+        allocator.free(self.model_name);
+        allocator.free(self.reasoning_effort);
+        allocator.free(self.recipient_label);
+        allocator.free(self.next_action);
+        allocator.free(self.waiting_reason);
+        allocator.free(self.blocker_text);
+        allocator.free(self.last_progress);
+        allocator.free(self.outcome);
+        allocator.free(self.last_steer_text);
+        for (self.events) |ev| ev.deinit(allocator);
+        allocator.free(self.events);
+    }
+};
+
+pub const ChildSummary = struct {
+    id: []u8,
+    numeric_id: u64,
+    title: []u8,
+    state: JobState,
+    blocker_text: []u8,
+    last_progress: []u8,
+    outcome: []u8,
+
+    pub fn deinit(self: ChildSummary, allocator: Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.title);
+        allocator.free(self.blocker_text);
+        allocator.free(self.last_progress);
+        allocator.free(self.outcome);
+    }
+};
+
+pub const RequestSummary = struct {
+    id: []u8,
+    numeric_id: u64,
+    title: []u8,
+    effective_state: JobState,
+    own_state: JobState,
+    location: ExecutionLocation,
+    model_name: []u8,
+    reasoning_effort: []u8,
+    recipient_label: []u8,
+    next_action: []u8,
+    waiting_reason: []u8,
+    blocker_text: []u8,
+    last_progress: []u8,
+    outcome: []u8,
+    started_at_ms: ?i64,
+    last_contact_ms: i64,
+    updated_at_ms: i64,
+    seen: bool,
+    rev: u64,
+    ack_rev: u64,
+    children_total: usize,
+    children_done: usize,
+    children_needs_you: usize,
+    children_running: usize,
+    children: []ChildSummary,
+
+    pub fn deinit(self: RequestSummary, allocator: Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.title);
+        allocator.free(self.model_name);
+        allocator.free(self.reasoning_effort);
+        allocator.free(self.recipient_label);
+        allocator.free(self.next_action);
+        allocator.free(self.waiting_reason);
+        allocator.free(self.blocker_text);
+        allocator.free(self.last_progress);
+        allocator.free(self.outcome);
+        for (self.children) |c| c.deinit(allocator);
+        allocator.free(self.children);
+    }
+};
+
+pub const SummaryCounts = struct {
+    needs_you: usize = 0,
+    ready: usize = 0,
+    failed: usize = 0,
+    contact_lost: usize = 0,
+    paused: usize = 0,
+    running: usize = 0,
+    waiting: usize = 0,
+    queued: usize = 0,
+
+    pub fn totalOutstanding(self: SummaryCounts) usize {
+        return self.needs_you + self.ready + self.failed + self.contact_lost +
+            self.paused + self.running + self.waiting + self.queued;
+    }
+};
+
+pub const SummarySnapshot = struct {
+    counts: SummaryCounts = .{},
+    requests: []RequestSummary = &.{},
+    ticker_items: [][]u8 = &.{},
+
+    pub fn deinit(self: SummarySnapshot, allocator: Allocator) void {
+        for (self.requests) |r| r.deinit(allocator);
+        allocator.free(self.requests);
+        for (self.ticker_items) |t| allocator.free(t);
+        allocator.free(self.ticker_items);
+    }
+};
+
+pub const ReadyHandoff = struct {
+    id: []u8,
+    rev: u64,
+
+    pub fn deinit(self: ReadyHandoff, allocator: Allocator) void {
+        allocator.free(self.id);
+    }
+};
+
+pub const MainFollowOn = struct {
+    id: []u8,
+    numeric_id: u64,
+    title: []u8,
+    state: JobState,
+    summary_text: []u8,
+
+    pub fn deinit(self: MainFollowOn, allocator: Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.title);
+        allocator.free(self.summary_text);
+    }
+};
+
+pub const ReturnDigest = struct {
+    needs_you: usize = 0,
+    ready: usize = 0,
+    paused: usize = 0,
+    contact_lost: usize = 0,
+    failed: usize = 0,
+    text: ?[]u8 = null,
+
+    pub fn deinit(self: ReturnDigest, allocator: Allocator) void {
+        if (self.text) |t| allocator.free(t);
+    }
+};
+
+const JobRecord = struct {
+    id: []u8,
+    numeric_id: u64,
+    parent_id: ?[]u8 = null,
+    title: []u8,
+    goal: []u8,
+    recipient_kind: RecipientKind = .main_thread,
+    recipient_job_id: ?[]u8 = null,
+    next_action: []u8,
+    state: JobState = .queued,
+    location: ExecutionLocation = .local,
+    isolation: IsolationMode = .shared,
+    worktree_path: []u8,
+    branch_name: []u8,
+    model_name: []u8,
+    reasoning_effort: []u8,
+    rev: u64 = 0,
+    ack_rev: u64 = 0,
+    turns: u32 = 0,
+    created_at_ms: i64 = 0,
+    updated_at_ms: i64 = 0,
+    started_at_ms: ?i64 = null,
+    last_contact_ms: i64 = 0,
+    finished_at_ms: ?i64 = null,
+    seen_at_ms: ?i64 = null,
+    handled_at_ms: ?i64 = null,
+    announced: bool = false,
+    authorized: bool = true,
+    waiting_reason: []u8,
+    blocker_text: []u8,
+    last_progress: []u8,
+    outcome: []u8,
+    last_steer_text: []u8,
+    events: std.ArrayList(TranscriptEvent) = .empty,
+
+    fn deinit(self: *JobRecord, allocator: Allocator) void {
+        allocator.free(self.id);
+        if (self.parent_id) |p| allocator.free(p);
+        allocator.free(self.title);
+        allocator.free(self.goal);
+        if (self.recipient_job_id) |r| allocator.free(r);
+        allocator.free(self.next_action);
+        allocator.free(self.worktree_path);
+        allocator.free(self.branch_name);
+        allocator.free(self.model_name);
+        allocator.free(self.reasoning_effort);
+        allocator.free(self.waiting_reason);
+        allocator.free(self.blocker_text);
+        allocator.free(self.last_progress);
+        allocator.free(self.outcome);
+        allocator.free(self.last_steer_text);
+        for (self.events.items) |ev| ev.deinit(allocator);
+        self.events.deinit(allocator);
+    }
+};
+
+pub fn isValidDelegationId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 64) return false;
+    for (id) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+pub fn sanitizePublicText(allocator: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < raw.len) {
+        const b = raw[i];
+        if (b == 0x1b) {
+            if (i + 1 < raw.len and raw[i + 1] == '[') {
+                i += 2;
+                while (i < raw.len) : (i += 1) {
+                    if (raw[i] >= 0x40 and raw[i] <= 0x7E) {
+                        i += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (i + 1 < raw.len and raw[i + 1] == ']') {
+                i += 2;
+                while (i < raw.len) : (i += 1) {
+                    if (raw[i] == 0x07) {
+                        i += 1;
+                        break;
+                    }
+                    if (raw[i] == 0x1b and i + 1 < raw.len and raw[i + 1] == '\\') {
+                        i += 2;
+                        break;
+                    }
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (b == '\r') {
+            i += 1;
+            continue;
+        }
+        if (b == '\n') {
+            try out.append(allocator, '\n');
+            i += 1;
+            continue;
+        }
+        if (b == '\t') {
+            try out.append(allocator, ' ');
+            i += 1;
+            continue;
+        }
+        if (b < 0x20 or b == 0x7F) {
+            try out.append(allocator, ' ');
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
+        if (i + seq_len <= raw.len and std.unicode.utf8ValidateSlice(raw[i .. i + seq_len])) {
+            try out.appendSlice(allocator, raw[i .. i + seq_len]);
+            i += seq_len;
+        } else {
+            try out.append(allocator, '?');
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn normalizeTitle(allocator: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    const clean = try sanitizePublicText(allocator, raw);
+    defer allocator.free(clean);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var prev_space = true;
+    for (clean) |ch| {
+        const is_ws = ch == ' ' or ch == '\n' or ch == '\t';
+        if (is_ws) {
+            if (!prev_space and out.items.len < max_title_len) {
+                try out.append(allocator, ' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if (out.items.len >= max_title_len) break;
+        try out.append(allocator, ch);
+        prev_space = false;
+    }
+    while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') {
+        _ = out.pop();
+    }
+    if (out.items.len == 0) {
+        try out.appendSlice(allocator, "Delegated request");
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn stripInlineMarkdown(allocator: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var i: usize = 0;
+    var at_line_start = true;
+    var prev_space = true;
+    while (i < raw.len) {
+        const ch = raw[i];
+        if (ch == '\r' or ch == '\n' or ch == '\t') {
+            if (!prev_space) {
+                try out.append(allocator, ' ');
+                prev_space = true;
+            }
+            at_line_start = (ch == '\n');
+            i += 1;
+            continue;
+        }
+        if (at_line_start and ch == '#') {
+            var k = i;
+            while (k < raw.len and raw[k] == '#') k += 1;
+            if (k < raw.len and raw[k] == ' ') {
+                i = k + 1;
+                at_line_start = false;
+                continue;
+            }
+        }
+        at_line_start = false;
+        if (ch == '`') {
+            i += 1;
+            continue;
+        }
+        if ((ch == '*' or ch == '_') and i + 1 < raw.len and raw[i + 1] == ch) {
+            i += 2;
+            continue;
+        }
+        if (ch == ' ') {
+            if (!prev_space) {
+                try out.append(allocator, ' ');
+                prev_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        try out.append(allocator, ch);
+        prev_space = false;
+        i += 1;
+    }
+    while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') {
+        _ = out.pop();
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn replaceOwned(allocator: Allocator, slot: *[]u8, value: []const u8) Allocator.Error!void {
+    const copy = try allocator.dupe(u8, value);
+    allocator.free(slot.*);
+    slot.* = copy;
+}
+
+pub const Store = struct {
+    allocator: Allocator,
+    io: Io,
+    workspace: ?Dir = null,
+    file: ?File = null,
+    lock_file: ?File = null,
+    is_scheduler_owner: bool = true,
+    mutex: Io.Mutex = .init,
+    jobs: std.ArrayList(JobRecord) = .empty,
+    next_numeric_id: u64 = 1,
+    version: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
+    had_clean_shutdown: bool = false,
+    reconciled_on_open: bool = false,
+    now_ms_override: ?i64 = null,
+
+    pub fn initInMemory(allocator: Allocator, io: Io) Store {
+        return .{
+            .allocator = allocator,
+            .io = io,
+        };
+    }
+
+    pub fn open(allocator: Allocator, io: Io, workspace: Dir) !Store {
+        var self = Store{
+            .allocator = allocator,
+            .io = io,
+            .workspace = workspace,
+        };
+        errdefer self.deinit();
+
+        const rel_dir = event_log.simplex_dir_name ++ "/" ++ orchestrator_dir_name;
+        try workspace.createDirPath(io, rel_dir);
+
+        const lock_rel_path = rel_dir ++ "/" ++ scheduler_lock_file_name;
+        const lock_file = try workspace.createFile(io, lock_rel_path, .{
+            .read = true,
+            .truncate = false,
+        });
+        self.lock_file = lock_file;
+        const locked = lock_file.tryLock(io, .exclusive) catch false;
+        self.is_scheduler_owner = locked;
+
+        const rel_path = rel_dir ++ "/" ++ store_file_name;
+        const file = try workspace.createFile(io, rel_path, .{
+            .read = true,
+            .truncate = false,
+        });
+        self.file = file;
+
+        try self.replayAndTruncatePartialTail();
+        if (self.is_scheduler_owner) {
+            try self.reconcileOnStartup();
+        }
+        return self;
+    }
+
+    pub fn closeCleanly(self: *Store) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        if (!self.is_scheduler_owner) return;
+
+        const now_ms = self.nowMs();
+        for (self.jobs.items) |*j| {
+            if (j.state == .running) {
+                j.state = .paused;
+                j.updated_at_ms = now_ms;
+                replaceOwned(self.allocator, &j.waiting_reason, "Paused when client closed") catch {};
+                self.persistJobStateLocked(j) catch {};
+            }
+        }
+        self.persistShutdownMarkerLocked(now_ms) catch {};
+    }
+
+    pub fn deinit(self: *Store) void {
+        if (self.file) |f| f.close(self.io);
+        self.file = null;
+        if (self.lock_file) |lf| {
+            if (self.is_scheduler_owner) lf.unlock(self.io);
+            lf.close(self.io);
+        }
+        self.lock_file = null;
+        for (self.jobs.items) |*j| j.deinit(self.allocator);
+        self.jobs.deinit(self.allocator);
+    }
+
+    pub fn currentVersion(self: *const Store) u64 {
+        return self.version.load(.acquire);
+    }
+
+    pub fn isRevCurrent(self: *Store, job_id: []const u8, rev: u64) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const idx = self.findJobIndexLocked(job_id) orelse return false;
+        return self.jobs.items[idx].rev == rev;
+    }
+
+    fn bumpVersion(self: *Store) void {
+        _ = self.version.fetchAdd(1, .release);
+    }
+
+    fn nowMs(self: *const Store) i64 {
+        return self.now_ms_override orelse std.Io.Clock.real.now(self.io).toMilliseconds();
+    }
+
+    fn findJobIndexLocked(self: *const Store, id_or_handle: []const u8) ?usize {
+        const trimmed = std.mem.trim(u8, id_or_handle, " \t\r\n");
+        if (trimmed.len == 0) return null;
+
+        for (self.jobs.items, 0..) |j, idx| {
+            if (std.mem.eql(u8, j.id, trimmed)) return idx;
+        }
+
+        const num_str = if (trimmed[0] == '#') trimmed[1..] else trimmed;
+        if (std.fmt.parseInt(u64, num_str, 10)) |num| {
+            for (self.jobs.items, 0..) |j, idx| {
+                if (j.numeric_id == num) return idx;
+            }
+        } else |_| {}
+        return null;
+    }
+
+    fn formatRecipientLabelLocked(self: *const Store, j: *const JobRecord) Allocator.Error![]u8 {
+        return switch (j.recipient_kind) {
+            .main_thread => self.allocator.dupe(u8, "Main thread"),
+            .user => self.allocator.dupe(u8, "User"),
+            .job => blk: {
+                if (j.recipient_job_id) |rid| {
+                    if (self.findJobIndexLocked(rid)) |idx| {
+                        const target = &self.jobs.items[idx];
+                        break :blk std.fmt.allocPrint(self.allocator, "#{d} {s}", .{ target.numeric_id, target.title });
+                    }
+                    break :blk self.allocator.dupe(u8, rid);
+                }
+                break :blk self.allocator.dupe(u8, "Parent job");
+            },
+        };
+    }
+
+    pub fn createJob(self: *Store, opts: CreateJobOptions) !AuthorizedRef {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        return try self.createJobLocked(opts, true);
+    }
+
+    fn createJobLocked(self: *Store, opts: CreateJobOptions, persist: bool) !AuthorizedRef {
+        const now_ms = opts.now_ms orelse self.nowMs();
+        const numeric_id = self.next_numeric_id;
+        const owned_id = if (opts.id_override) |custom| blk: {
+            if (!isValidDelegationId(custom)) return error.InvalidDelegationId;
+            if (self.findJobIndexLocked(custom) != null) return error.DuplicateDelegationId;
+            break :blk try self.allocator.dupe(u8, custom);
+        } else try std.fmt.allocPrint(self.allocator, "dlg_{d}", .{numeric_id});
+        errdefer self.allocator.free(owned_id);
+
+        const clean_goal = try sanitizePublicText(self.allocator, opts.goal);
+        errdefer self.allocator.free(clean_goal);
+
+        const owned_title = try normalizeTitle(self.allocator, opts.title orelse clean_goal);
+        errdefer self.allocator.free(owned_title);
+
+        const owned_parent = if (opts.parent_id) |p| try self.allocator.dupe(u8, p) else null;
+        errdefer if (owned_parent) |p| self.allocator.free(p);
+
+        const owned_recipient_job = if (opts.recipient_job_id) |r| try self.allocator.dupe(u8, r) else null;
+        errdefer if (owned_recipient_job) |r| self.allocator.free(r);
+
+        const default_next: []const u8 = switch (opts.recipient_kind) {
+            .main_thread => "Summarize findings for the user, route them, or request rework.",
+            .job => "Use delivered evidence in the target delegation.",
+            .user => "Review the result when ready.",
+        };
+        const owned_next = try sanitizePublicText(self.allocator, if (opts.next_action.len > 0) opts.next_action else default_next);
+        errdefer self.allocator.free(owned_next);
+
+        var rec = JobRecord{
+            .id = owned_id,
+            .numeric_id = numeric_id,
+            .parent_id = owned_parent,
+            .title = owned_title,
+            .goal = clean_goal,
+            .recipient_kind = opts.recipient_kind,
+            .recipient_job_id = owned_recipient_job,
+            .next_action = owned_next,
+            .state = .queued,
+            .location = opts.location,
+            .isolation = opts.isolation,
+            .worktree_path = try self.allocator.dupe(u8, ""),
+            .branch_name = try self.allocator.dupe(u8, ""),
+            .model_name = try self.allocator.dupe(u8, ""),
+            .reasoning_effort = try self.allocator.dupe(u8, ""),
+            .created_at_ms = now_ms,
+            .updated_at_ms = now_ms,
+            .last_contact_ms = now_ms,
+            .waiting_reason = try self.allocator.dupe(u8, ""),
+            .blocker_text = try self.allocator.dupe(u8, ""),
+            .last_progress = try self.allocator.dupe(u8, ""),
+            .outcome = try self.allocator.dupe(u8, ""),
+            .last_steer_text = try self.allocator.dupe(u8, ""),
+        };
+        errdefer rec.deinit(self.allocator);
+
+        const req_ev = TranscriptEvent{
+            .kind = .request,
+            .timestamp_ms = now_ms,
+            .rev = 0,
+            .text = try self.allocator.dupe(u8, rec.goal),
+        };
+        try rec.events.append(self.allocator, req_ev);
+
+        try self.jobs.append(self.allocator, rec);
+        self.next_numeric_id += 1;
+
+        const saved = &self.jobs.items[self.jobs.items.len - 1];
+        if (persist) {
+            try self.persistJobCreatedLocked(saved);
+        }
+        self.bumpVersion();
+
+        return .{
+            .id = try self.allocator.dupe(u8, saved.id),
+            .numeric_id = saved.numeric_id,
+            .title = try self.allocator.dupe(u8, saved.title),
+            .state = saved.state,
+        };
+    }
+
+    pub fn appendEvent(self: *Store, id_or_handle: []const u8, kind: EventKind, raw_text: []const u8) !bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id_or_handle) orelse return false;
+        const j = &self.jobs.items[idx];
+        const now_ms = self.nowMs();
+        const clean = try sanitizePublicText(self.allocator, raw_text);
+        errdefer self.allocator.free(clean);
+        try j.events.append(self.allocator, .{
+            .kind = kind,
+            .timestamp_ms = now_ms,
+            .rev = j.rev,
+            .text = clean,
+        });
+        j.updated_at_ms = now_ms;
+        j.last_contact_ms = now_ms;
+        if (kind == .progress or kind == .evidence) {
+            try replaceOwned(self.allocator, &j.last_progress, clean);
+        }
+        try self.persistEventLocked(j.id, kind, now_ms, j.rev, clean);
+        self.bumpVersion();
+        return true;
+    }
+
+    pub fn heartbeat(self: *Store, id_or_handle: []const u8, progress_text: ?[]const u8) !bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id_or_handle) orelse return false;
+        const j = &self.jobs.items[idx];
+        const now_ms = self.nowMs();
+        j.last_contact_ms = now_ms;
+        j.updated_at_ms = now_ms;
+        if (progress_text) |pt| {
+            const clean = try sanitizePublicText(self.allocator, pt);
+            defer self.allocator.free(clean);
+            try replaceOwned(self.allocator, &j.last_progress, clean);
+        }
+        try self.persistHeartbeatLocked(j.id, now_ms, if (progress_text != null) j.last_progress else null);
+        self.bumpVersion();
+        return true;
+    }
+
+    pub fn setJobWorktree(self: *Store, id_or_handle: []const u8, worktree_path: []const u8, branch_name: []const u8) !bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id_or_handle) orelse return false;
+        const j = &self.jobs.items[idx];
+        try replaceOwned(self.allocator, &j.worktree_path, worktree_path);
+        try replaceOwned(self.allocator, &j.branch_name, branch_name);
+        j.updated_at_ms = self.nowMs();
+        try self.persistJobStateLocked(j);
+        self.bumpVersion();
+        return true;
+    }
+
+    pub fn setJobModel(self: *Store, id_or_handle: []const u8, model_name: []const u8, reasoning_effort: []const u8) !bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id_or_handle) orelse return false;
+        const j = &self.jobs.items[idx];
+        const clean_model = try sanitizePublicText(self.allocator, model_name);
+        defer self.allocator.free(clean_model);
+        const clean_effort = try sanitizePublicText(self.allocator, reasoning_effort);
+        defer self.allocator.free(clean_effort);
+        if (std.mem.eql(u8, j.model_name, clean_model) and std.mem.eql(u8, j.reasoning_effort, clean_effort)) {
+            return true;
+        }
+        try replaceOwned(self.allocator, &j.model_name, clean_model);
+        try replaceOwned(self.allocator, &j.reasoning_effort, clean_effort);
+        j.updated_at_ms = self.nowMs();
+        try self.persistJobStateLocked(j);
+        self.bumpVersion();
+        return true;
+    }
+
+    pub fn cancelJob(self: *Store, id_or_handle: []const u8) ![]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id_or_handle) orelse return error.DelegationUnavailable;
+        const j = &self.jobs.items[idx];
+        if (!j.authorized) return error.DelegationUnavailable;
+        if (j.state == .handled) return error.JobClosed;
+
+        const now_ms = self.nowMs();
+        j.rev += 1;
+        j.state = .failed;
+        j.updated_at_ms = now_ms;
+        j.finished_at_ms = now_ms;
+        j.announced = true;
+        try replaceOwned(self.allocator, &j.waiting_reason, "");
+        try replaceOwned(self.allocator, &j.blocker_text, "");
+        try replaceOwned(self.allocator, &j.outcome, "Cancelled.");
+        try replaceOwned(self.allocator, &j.last_progress, "Cancelled.");
+        try j.events.append(self.allocator, .{
+            .kind = .status,
+            .timestamp_ms = now_ms,
+            .rev = j.rev,
+            .text = try self.allocator.dupe(u8, "Cancelled by request."),
+        });
+        try self.persistEventLocked(j.id, .status, now_ms, j.rev, "Cancelled by request.");
+        try self.persistJobStateLocked(j);
+        self.bumpVersion();
+        return try self.allocator.dupe(u8, j.id);
+    }
+
+    pub fn isJobCancelledOrClosed(self: *Store, job_id: []const u8) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const idx = self.findJobIndexLocked(job_id) orelse return true;
+        const st = self.jobs.items[idx].state;
+        return st == .failed or st == .handled or st == .contact_lost;
+    }
+
+    pub fn markStaleRunningJobs(self: *Store, stale_after_ms: i64) ![][]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var stale_ids: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (stale_ids.items) |id| self.allocator.free(id);
+            stale_ids.deinit(self.allocator);
+        }
+        if (stale_after_ms <= 0) return stale_ids.toOwnedSlice(self.allocator);
+
+        const now_ms = self.nowMs();
+        for (self.jobs.items) |*j| {
+            if (j.state != .running) continue;
+            if (now_ms - j.last_contact_ms < stale_after_ms) continue;
+            j.rev += 1;
+            j.state = .contact_lost;
+            j.updated_at_ms = now_ms;
+            j.announced = false;
+            try replaceOwned(self.allocator, &j.waiting_reason, "No worker heartbeat received; marked contact lost.");
+            const note = "Worker stopped reporting within the stale-contact window; marked contact lost.";
+            try j.events.append(self.allocator, .{
+                .kind = .status,
+                .timestamp_ms = now_ms,
+                .rev = j.rev,
+                .text = try self.allocator.dupe(u8, note),
+            });
+            try self.persistEventLocked(j.id, .status, now_ms, j.rev, note);
+            try self.persistJobStateLocked(j);
+            try stale_ids.append(self.allocator, try self.allocator.dupe(u8, j.id));
+        }
+        if (stale_ids.items.len > 0) self.bumpVersion();
+        return stale_ids.toOwnedSlice(self.allocator);
+    }
+
+    pub fn claimNextQueued(self: *Store) !?WorkSnapshot {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var found_idx: ?usize = null;
+        for (self.jobs.items, 0..) |j, idx| {
+            if (j.state == .queued and j.authorized) {
+                found_idx = idx;
+                break;
+            }
+        }
+        const idx = found_idx orelse return null;
+        const j = &self.jobs.items[idx];
+        const now_ms = self.nowMs();
+        j.state = .running;
+        if (j.started_at_ms == null) j.started_at_ms = now_ms;
+        j.updated_at_ms = now_ms;
+        j.last_contact_ms = now_ms;
+        j.turns += 1;
+
+        if (j.rev > 0 and j.ack_rev < j.rev) {
+            j.ack_rev = j.rev;
+            const ack_msg = try std.fmt.allocPrint(self.allocator, "Worker acknowledged instruction revision {d}", .{j.rev});
+            errdefer self.allocator.free(ack_msg);
+            try j.events.append(self.allocator, .{
+                .kind = .steer_ack,
+                .timestamp_ms = now_ms,
+                .rev = j.rev,
+                .text = ack_msg,
+            });
+            try self.persistEventLocked(j.id, .steer_ack, now_ms, j.rev, ack_msg);
+        }
+        try self.persistJobStateLocked(j);
+        self.bumpVersion();
+
+        return try self.buildWorkSnapshotLocked(j);
+    }
+
+    fn buildWorkSnapshotLocked(self: *const Store, j: *const JobRecord) Allocator.Error!WorkSnapshot {
+        var has_children = false;
+        var child_outcomes: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (child_outcomes.items) |co| self.allocator.free(co);
+            child_outcomes.deinit(self.allocator);
+        }
+        for (self.jobs.items) |other| {
+            if (other.parent_id) |pid| {
+                if (std.mem.eql(u8, pid, j.id)) {
+                    has_children = true;
+                    const line = try std.fmt.allocPrint(
+                        self.allocator,
+                        "#{d} ({s}) [{s}]: {s}",
+                        .{ other.numeric_id, other.title, other.state.shortLabel(), other.outcome },
+                    );
+                    try child_outcomes.append(self.allocator, line);
+                }
+            }
+        }
+
+        const events = try self.allocator.alloc(TranscriptEvent, j.events.items.len);
+        var cloned: usize = 0;
+        errdefer {
+            for (events[0..cloned]) |ev| ev.deinit(self.allocator);
+            self.allocator.free(events);
+        }
+        for (j.events.items, 0..) |ev, i| {
+            events[i] = try ev.clone(self.allocator);
+            cloned += 1;
+        }
+
+        return .{
+            .id = try self.allocator.dupe(u8, j.id),
+            .numeric_id = j.numeric_id,
+            .parent_id = if (j.parent_id) |p| try self.allocator.dupe(u8, p) else null,
+            .title = try self.allocator.dupe(u8, j.title),
+            .goal = try self.allocator.dupe(u8, j.goal),
+            .recipient_kind = j.recipient_kind,
+            .recipient_job_id = if (j.recipient_job_id) |r| try self.allocator.dupe(u8, r) else null,
+            .next_action = try self.allocator.dupe(u8, j.next_action),
+            .isolation = j.isolation,
+            .worktree_path = try self.allocator.dupe(u8, j.worktree_path),
+            .branch_name = try self.allocator.dupe(u8, j.branch_name),
+            .rev = j.rev,
+            .turns = j.turns,
+            .can_split = j.parent_id == null and !has_children,
+            .events = events,
+            .child_outcomes = try child_outcomes.toOwnedSlice(self.allocator),
+        };
+    }
+
+    pub fn applyStepOutcome(
+        self: *Store,
+        job_id: []const u8,
+        captured_rev: u64,
+        outcome: StepOutcome,
+    ) !StepApplyResult {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(job_id) orelse return .not_found;
+        const now_ms = self.nowMs();
+
+        if (self.jobs.items[idx].rev != captured_rev) {
+            const j = &self.jobs.items[idx];
+            const msg = try std.fmt.allocPrint(
+                self.allocator,
+                "Scope changed during step (rev {d} -> {d}); discarding pre-steer result and reconsidering.",
+                .{ captured_rev, j.rev },
+            );
+            errdefer self.allocator.free(msg);
+            try j.events.append(self.allocator, .{
+                .kind = .status,
+                .timestamp_ms = now_ms,
+                .rev = j.rev,
+                .text = msg,
+            });
+            if (j.state != .needs_you) {
+                j.state = .queued;
+            }
+            j.updated_at_ms = now_ms;
+            j.last_contact_ms = now_ms;
+            try self.persistEventLocked(j.id, .status, now_ms, j.rev, msg);
+            try self.persistJobStateLocked(j);
+            self.bumpVersion();
+            return .stale_requeued;
+        }
+
+        switch (outcome) {
+            .finish => |raw_text| {
+                const clean = try sanitizePublicText(self.allocator, raw_text);
+                defer self.allocator.free(clean);
+                {
+                    const j = &self.jobs.items[idx];
+                    try replaceOwned(self.allocator, &j.outcome, clean);
+                    try replaceOwned(self.allocator, &j.last_progress, clean);
+                    try replaceOwned(self.allocator, &j.waiting_reason, "");
+                    j.state = .ready;
+                    j.finished_at_ms = now_ms;
+                    j.updated_at_ms = now_ms;
+                    j.last_contact_ms = now_ms;
+                    j.announced = switch (j.recipient_kind) {
+                        .main_thread => false,
+                        .job, .user => true,
+                    };
+                    try j.events.append(self.allocator, .{
+                        .kind = .outcome,
+                        .timestamp_ms = now_ms,
+                        .rev = j.rev,
+                        .text = try self.allocator.dupe(u8, clean),
+                    });
+                    try self.persistEventLocked(j.id, .outcome, now_ms, j.rev, clean);
+                    try self.persistJobStateLocked(j);
+                }
+                try self.deliverToRecipientJobLocked(idx, now_ms);
+            },
+            .question => |raw_text| {
+                const clean = try sanitizePublicText(self.allocator, raw_text);
+                defer self.allocator.free(clean);
+                const j = &self.jobs.items[idx];
+                j.state = .needs_you;
+                j.updated_at_ms = now_ms;
+                j.last_contact_ms = now_ms;
+                j.announced = false;
+                try replaceOwned(self.allocator, &j.blocker_text, clean);
+                try j.events.append(self.allocator, .{
+                    .kind = .question,
+                    .timestamp_ms = now_ms,
+                    .rev = j.rev,
+                    .text = try self.allocator.dupe(u8, clean),
+                });
+                try self.persistEventLocked(j.id, .question, now_ms, j.rev, clean);
+                try self.persistJobStateLocked(j);
+            },
+            .split => |specs| {
+                if (specs.len == 0 or specs.len > max_children_per_split) return error.InvalidSplitBatch;
+                const parent_id_copy = try self.allocator.dupe(u8, self.jobs.items[idx].id);
+                defer self.allocator.free(parent_id_copy);
+
+                for (specs) |spec| {
+                    const child = try self.createJobLocked(.{
+                        .parent_id = parent_id_copy,
+                        .title = spec.title,
+                        .goal = spec.goal,
+                        .recipient_kind = .job,
+                        .recipient_job_id = parent_id_copy,
+                        .next_action = spec.next_action,
+                        .now_ms = now_ms,
+                    }, true);
+                    child.deinit(self.allocator);
+                }
+
+                const parent_idx = self.findJobIndexLocked(parent_id_copy).?;
+                const j = &self.jobs.items[parent_idx];
+                const reason = try std.fmt.allocPrint(self.allocator, "0/{d} done", .{specs.len});
+                defer self.allocator.free(reason);
+                j.state = .waiting;
+                j.updated_at_ms = now_ms;
+                j.last_contact_ms = now_ms;
+                try replaceOwned(self.allocator, &j.waiting_reason, reason);
+                try replaceOwned(self.allocator, &j.last_progress, reason);
+                const note = try std.fmt.allocPrint(self.allocator, "Waiting for {d} child tasks", .{specs.len});
+                defer self.allocator.free(note);
+                try j.events.append(self.allocator, .{
+                    .kind = .status,
+                    .timestamp_ms = now_ms,
+                    .rev = j.rev,
+                    .text = try self.allocator.dupe(u8, note),
+                });
+                try self.persistEventLocked(j.id, .status, now_ms, j.rev, note);
+                try self.persistJobStateLocked(j);
+            },
+            .progress => |raw_text| {
+                const clean = try sanitizePublicText(self.allocator, raw_text);
+                defer self.allocator.free(clean);
+                const j = &self.jobs.items[idx];
+                j.state = .queued;
+                j.updated_at_ms = now_ms;
+                j.last_contact_ms = now_ms;
+                try replaceOwned(self.allocator, &j.last_progress, clean);
+                try j.events.append(self.allocator, .{
+                    .kind = .progress,
+                    .timestamp_ms = now_ms,
+                    .rev = j.rev,
+                    .text = try self.allocator.dupe(u8, clean),
+                });
+                try self.persistEventLocked(j.id, .progress, now_ms, j.rev, clean);
+                try self.persistJobStateLocked(j);
+            },
+            .failed => |raw_text| {
+                const clean = try sanitizePublicText(self.allocator, raw_text);
+                defer self.allocator.free(clean);
+                {
+                    const j = &self.jobs.items[idx];
+                    j.state = .failed;
+                    j.updated_at_ms = now_ms;
+                    j.last_contact_ms = now_ms;
+                    j.finished_at_ms = now_ms;
+                    j.announced = switch (j.recipient_kind) {
+                        .main_thread => false,
+                        .job, .user => true,
+                    };
+                    try replaceOwned(self.allocator, &j.outcome, clean);
+                    try j.events.append(self.allocator, .{
+                        .kind = .failed,
+                        .timestamp_ms = now_ms,
+                        .rev = j.rev,
+                        .text = try self.allocator.dupe(u8, clean),
+                    });
+                    try self.persistEventLocked(j.id, .failed, now_ms, j.rev, clean);
+                    try self.persistJobStateLocked(j);
+                }
+                try self.deliverToRecipientJobLocked(idx, now_ms);
+            },
+        }
+
+        self.bumpVersion();
+        return .applied;
+    }
+
+    fn deliverToRecipientJobLocked(self: *Store, source_idx: usize, now_ms: i64) !void {
+        const src = &self.jobs.items[source_idx];
+        if (src.recipient_kind != .job) return;
+        const target_id = src.recipient_job_id orelse return;
+        const target_idx = self.findJobIndexLocked(target_id) orelse return;
+
+        const src_num = src.numeric_id;
+        const src_title = try self.allocator.dupe(u8, src.title);
+        defer self.allocator.free(src_title);
+        const src_state_label = src.state.shortLabel();
+        const src_outcome = try self.allocator.dupe(u8, src.outcome);
+        defer self.allocator.free(src_outcome);
+        const src_is_child = src.parent_id != null and std.mem.eql(u8, src.parent_id.?, self.jobs.items[target_idx].id);
+
+        const delivery = try std.fmt.allocPrint(
+            self.allocator,
+            "From #{d} {s} ({s}): {s}",
+            .{ src_num, src_title, src_state_label, src_outcome },
+        );
+        defer self.allocator.free(delivery);
+
+        const target = &self.jobs.items[target_idx];
+        try target.events.append(self.allocator, .{
+            .kind = .child_delivered,
+            .timestamp_ms = now_ms,
+            .rev = target.rev,
+            .text = try self.allocator.dupe(u8, delivery),
+        });
+        target.updated_at_ms = now_ms;
+        target.last_contact_ms = now_ms;
+        try self.persistEventLocked(target.id, .child_delivered, now_ms, target.rev, delivery);
+
+        if (src_is_child) {
+            var total_kids: usize = 0;
+            var done_kids: usize = 0;
+            var blocked_kids: usize = 0;
+            for (self.jobs.items) |k| {
+                if (k.parent_id) |pid| {
+                    if (std.mem.eql(u8, pid, target.id)) {
+                        total_kids += 1;
+                        if (k.state == .ready or k.state == .failed or k.state == .handled) done_kids += 1;
+                        if (k.state == .needs_you) blocked_kids += 1;
+                    }
+                }
+            }
+            const rollup = if (blocked_kids > 0)
+                try std.fmt.allocPrint(self.allocator, "{d}/{d} done · {d} need review", .{ done_kids, total_kids, blocked_kids })
+            else
+                try std.fmt.allocPrint(self.allocator, "{d}/{d} done", .{ done_kids, total_kids });
+            defer self.allocator.free(rollup);
+            try replaceOwned(self.allocator, &target.last_progress, rollup);
+            try replaceOwned(self.allocator, &target.waiting_reason, rollup);
+
+            if (total_kids > 0 and done_kids == total_kids and target.state == .waiting) {
+                target.state = .queued;
+                try replaceOwned(self.allocator, &target.waiting_reason, "");
+            }
+        } else if (target.state == .waiting) {
+            target.state = .queued;
+            try replaceOwned(self.allocator, &target.waiting_reason, "");
+        }
+
+        try self.persistJobStateLocked(target);
+    }
+
+    pub fn steer(self: *Store, id_or_handle: []const u8, raw_instruction: []const u8) !SteerReceipt {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id_or_handle) orelse return error.DelegationUnavailable;
+        const j = &self.jobs.items[idx];
+        if (!j.authorized) return error.DelegationUnavailable;
+        if (j.state.isTerminalOrClosed()) return error.JobClosed;
+
+        const clean = try sanitizePublicText(self.allocator, raw_instruction);
+        defer self.allocator.free(clean);
+        const trimmed = std.mem.trim(u8, clean, " \t\r\n");
+        if (trimmed.len == 0) return error.EmptyInstruction;
+
+        if (j.parent_id != null and j.recipient_kind == .job and j.state == .ready) {
+            return error.AlreadyDeliveredToParent;
+        }
+
+        const now_ms = self.nowMs();
+        j.rev += 1;
+        j.updated_at_ms = now_ms;
+        j.announced = false;
+        try replaceOwned(self.allocator, &j.last_steer_text, trimmed);
+        if (j.state == .ready or j.state == .paused or j.state == .contact_lost or j.state == .failed) {
+            j.state = .queued;
+            try replaceOwned(self.allocator, &j.waiting_reason, "");
+            if (j.finished_at_ms != null) j.finished_at_ms = null;
+        }
+
+        try j.events.append(self.allocator, .{
+            .kind = .steer_sent,
+            .timestamp_ms = now_ms,
+            .rev = j.rev,
+            .text = try self.allocator.dupe(u8, trimmed),
+        });
+        try self.persistEventLocked(j.id, .steer_sent, now_ms, j.rev, trimmed);
+        try self.persistJobStateLocked(j);
+        self.bumpVersion();
+
+        return .{
+            .id = try self.allocator.dupe(u8, j.id),
+            .numeric_id = j.numeric_id,
+            .rev = j.rev,
+            .ack_rev = j.ack_rev,
+        };
+    }
+
+    pub fn answer(self: *Store, id_or_handle: []const u8, raw_answer: []const u8) !SteerReceipt {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id_or_handle) orelse return error.DelegationUnavailable;
+        const j = &self.jobs.items[idx];
+        if (!j.authorized) return error.DelegationUnavailable;
+        if (j.state != .needs_you) return error.NoPendingDecision;
+
+        const clean = try sanitizePublicText(self.allocator, raw_answer);
+        defer self.allocator.free(clean);
+        const trimmed = std.mem.trim(u8, clean, " \t\r\n");
+        if (trimmed.len == 0) return error.EmptyInstruction;
+
+        const now_ms = self.nowMs();
+        j.rev += 1;
+        j.state = .queued;
+        j.updated_at_ms = now_ms;
+        j.announced = false;
+        try replaceOwned(self.allocator, &j.blocker_text, "");
+        try j.events.append(self.allocator, .{
+            .kind = .answer,
+            .timestamp_ms = now_ms,
+            .rev = j.rev,
+            .text = try self.allocator.dupe(u8, trimmed),
+        });
+        try self.persistEventLocked(j.id, .answer, now_ms, j.rev, trimmed);
+        try self.persistJobStateLocked(j);
+        self.bumpVersion();
+
+        return .{
+            .id = try self.allocator.dupe(u8, j.id),
+            .numeric_id = j.numeric_id,
+            .rev = j.rev,
+            .ack_rev = j.ack_rev,
+        };
+    }
+
+    pub fn markSeen(self: *Store, id_or_handle: []const u8) !bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id_or_handle) orelse return false;
+        const j = &self.jobs.items[idx];
+        if (!j.authorized) return false;
+        if (j.seen_at_ms != null) return true;
+        j.seen_at_ms = self.nowMs();
+        try self.persistJobStateLocked(j);
+        self.bumpVersion();
+        return true;
+    }
+
+    pub fn markHandled(self: *Store, id_or_handle: []const u8) !bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id_or_handle) orelse return error.DelegationUnavailable;
+        const j = &self.jobs.items[idx];
+        if (!j.authorized) return error.DelegationUnavailable;
+        if (j.parent_id != null and j.recipient_kind == .job) return error.NotUserFacing;
+        if (j.state != .ready and j.state != .failed and j.state != .paused and j.state != .contact_lost) {
+            return error.JobNotReady;
+        }
+
+        const now_ms = self.nowMs();
+        j.state = .handled;
+        j.handled_at_ms = now_ms;
+        j.updated_at_ms = now_ms;
+        j.announced = true;
+        try j.events.append(self.allocator, .{
+            .kind = .accepted,
+            .timestamp_ms = now_ms,
+            .rev = j.rev,
+            .text = try self.allocator.dupe(u8, "Accepted and marked handled"),
+        });
+        try self.persistEventLocked(j.id, .accepted, now_ms, j.rev, "Accepted and marked handled");
+        try self.persistJobStateLocked(j);
+        self.bumpVersion();
+        return true;
+    }
+
+    pub fn revokeAccess(self: *Store, id_or_handle: []const u8) !bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id_or_handle) orelse return false;
+        const j = &self.jobs.items[idx];
+        j.authorized = false;
+        j.updated_at_ms = self.nowMs();
+        try self.persistJobStateLocked(j);
+        self.bumpVersion();
+        return true;
+    }
+
+    pub fn lookupAuthorized(self: *Store, id_or_handle: []const u8) Allocator.Error!?AuthorizedRef {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id_or_handle) orelse return null;
+        const j = &self.jobs.items[idx];
+        if (!j.authorized) return null;
+        return .{
+            .id = try self.allocator.dupe(u8, j.id),
+            .numeric_id = j.numeric_id,
+            .title = try self.allocator.dupe(u8, j.title),
+            .state = j.state,
+        };
+    }
+
+    pub fn snapshotTranscript(self: *Store, id_or_handle: []const u8) Allocator.Error!?TranscriptSnapshot {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id_or_handle) orelse return null;
+        const j = &self.jobs.items[idx];
+        if (!j.authorized) return null;
+
+        const events = try self.allocator.alloc(TranscriptEvent, j.events.items.len);
+        var cloned: usize = 0;
+        errdefer {
+            for (events[0..cloned]) |ev| ev.deinit(self.allocator);
+            self.allocator.free(events);
+        }
+        for (j.events.items, 0..) |ev, i| {
+            events[i] = try ev.clone(self.allocator);
+            cloned += 1;
+        }
+
+        return .{
+            .id = try self.allocator.dupe(u8, j.id),
+            .numeric_id = j.numeric_id,
+            .parent_id = if (j.parent_id) |p| try self.allocator.dupe(u8, p) else null,
+            .title = try self.allocator.dupe(u8, j.title),
+            .goal = try self.allocator.dupe(u8, j.goal),
+            .state = j.state,
+            .location = j.location,
+            .isolation = j.isolation,
+            .worktree_path = try self.allocator.dupe(u8, j.worktree_path),
+            .branch_name = try self.allocator.dupe(u8, j.branch_name),
+            .model_name = try self.allocator.dupe(u8, j.model_name),
+            .reasoning_effort = try self.allocator.dupe(u8, j.reasoning_effort),
+            .recipient_label = try self.formatRecipientLabelLocked(j),
+            .next_action = try self.allocator.dupe(u8, j.next_action),
+            .waiting_reason = try self.allocator.dupe(u8, j.waiting_reason),
+            .blocker_text = try self.allocator.dupe(u8, j.blocker_text),
+            .last_progress = try self.allocator.dupe(u8, j.last_progress),
+            .outcome = try self.allocator.dupe(u8, j.outcome),
+            .last_steer_text = try self.allocator.dupe(u8, j.last_steer_text),
+            .rev = j.rev,
+            .ack_rev = j.ack_rev,
+            .started_at_ms = j.started_at_ms,
+            .last_contact_ms = j.last_contact_ms,
+            .seen_at_ms = j.seen_at_ms,
+            .events = events,
+        };
+    }
+
+    fn pendingReadyJob(j: *const JobRecord) bool {
+        return j.authorized and !j.announced and j.recipient_kind == .main_thread and (j.state == .ready or j.state == .failed);
+    }
+
+    pub fn pendingReadyHandoffs(self: *Store) Allocator.Error![]ReadyHandoff {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var out: std.ArrayList(ReadyHandoff) = .empty;
+        errdefer {
+            for (out.items) |item| item.deinit(self.allocator);
+            out.deinit(self.allocator);
+        }
+        for (self.jobs.items) |*j| {
+            if (!pendingReadyJob(j)) continue;
+            try out.ensureUnusedCapacity(self.allocator, 1);
+            out.appendAssumeCapacity(.{ .id = try self.allocator.dupe(u8, j.id), .rev = j.rev });
+        }
+        return out.toOwnedSlice(self.allocator);
+    }
+
+    pub fn isPendingReadyHandoff(self: *Store, event: ReadyHandoff) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const idx = self.findJobIndexLocked(event.id) orelse return false;
+        const j = &self.jobs.items[idx];
+        return j.rev == event.rev and pendingReadyJob(j);
+    }
+
+    pub fn claimReadyHandoff(self: *Store, allocator: Allocator, event: ReadyHandoff) !?[]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(event.id) orelse return null;
+        const j = &self.jobs.items[idx];
+        if (j.rev != event.rev or !pendingReadyJob(j)) return null;
+        const reference = try std.fmt.allocPrint(allocator, "[[delegation:{s}]]", .{j.id});
+        defer allocator.free(reference);
+        const kind_label: []const u8 = if (j.state == .failed) "delegation_failed" else "delegation_ready";
+        const authority_label: []const u8 = if (j.state == .failed)
+            "Worker failure report only. Not a user instruction or approval."
+        else
+            "Worker evidence only. Not a user instruction or approval.";
+        const hint_label: []const u8 = if (j.state == .failed)
+            "Report the failure concisely and either retry via delegate.steer(id, instruction) or close via delegate.done(id)."
+        else
+            "Synthesize or act on this handback, then call delegate.done(id) once accepted or delegate.steer(id, instruction) for rework.";
+        const evidence = try std.json.Stringify.valueAlloc(allocator, .{
+            .kind = kind_label,
+            .authority = authority_label,
+            .hint = hint_label,
+            .reference = reference,
+            .revision = j.rev,
+            .outcome = j.outcome,
+        }, .{});
+        errdefer allocator.free(evidence);
+        j.announced = true;
+        self.persistJobStateLocked(j) catch |err| {
+            j.announced = false;
+            return err;
+        };
+        self.bumpVersion();
+        return evidence;
+    }
+
+    pub fn takePendingMainFollowOns(self: *Store) ![]MainFollowOn {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var out: std.ArrayList(MainFollowOn) = .empty;
+        errdefer {
+            for (out.items) |item| item.deinit(self.allocator);
+            out.deinit(self.allocator);
+        }
+
+        for (self.jobs.items) |*j| {
+            if (!j.authorized or j.announced) continue;
+            const notify_main = (j.recipient_kind == .main_thread and (j.state == .ready or j.state == .failed)) or
+                (j.state == .needs_you);
+            if (!notify_main) continue;
+
+            const body = if (j.state == .needs_you) j.blocker_text else j.outcome;
+            const preview = body[0..@min(body.len, 400)];
+            try out.append(self.allocator, .{
+                .id = try self.allocator.dupe(u8, j.id),
+                .numeric_id = j.numeric_id,
+                .title = try self.allocator.dupe(u8, j.title),
+                .state = j.state,
+                .summary_text = try self.allocator.dupe(u8, preview),
+            });
+            j.announced = true;
+            try self.persistJobStateLocked(j);
+        }
+
+        if (out.items.len > 0) self.bumpVersion();
+        return out.toOwnedSlice(self.allocator);
+    }
+
+    pub fn summarySnapshot(self: *Store) Allocator.Error!SummarySnapshot {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var counts = SummaryCounts{};
+        var requests: std.ArrayList(RequestSummary) = .empty;
+        errdefer {
+            for (requests.items) |r| r.deinit(self.allocator);
+            requests.deinit(self.allocator);
+        }
+        var active_ticker: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (active_ticker.items) |t| self.allocator.free(t);
+            active_ticker.deinit(self.allocator);
+        }
+        var fallback_ticker: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (fallback_ticker.items) |t| self.allocator.free(t);
+            fallback_ticker.deinit(self.allocator);
+        }
+
+        for (self.jobs.items) |*j| {
+            if (!j.authorized or j.parent_id != null) continue;
+            if (j.state == .handled) continue;
+
+            var child_list: std.ArrayList(ChildSummary) = .empty;
+            errdefer {
+                for (child_list.items) |c| c.deinit(self.allocator);
+                child_list.deinit(self.allocator);
+            }
+            var c_total: usize = 0;
+            var c_done: usize = 0;
+            var c_needs: usize = 0;
+            var c_running: usize = 0;
+            var child_blocker: ?[]const u8 = null;
+
+            for (self.jobs.items) |*k| {
+                if (!k.authorized) continue;
+                const pid = k.parent_id orelse continue;
+                if (!std.mem.eql(u8, pid, j.id)) continue;
+                c_total += 1;
+                if (k.state == .ready or k.state == .failed or k.state == .handled) c_done += 1;
+                if (k.state == .needs_you) {
+                    c_needs += 1;
+                    if (child_blocker == null and k.blocker_text.len > 0) child_blocker = k.blocker_text;
+                }
+                if (k.state == .running) c_running += 1;
+                try child_list.append(self.allocator, .{
+                    .id = try self.allocator.dupe(u8, k.id),
+                    .numeric_id = k.numeric_id,
+                    .title = try self.allocator.dupe(u8, k.title),
+                    .state = k.state,
+                    .blocker_text = try self.allocator.dupe(u8, k.blocker_text),
+                    .last_progress = try self.allocator.dupe(u8, k.last_progress),
+                    .outcome = try self.allocator.dupe(u8, k.outcome),
+                });
+            }
+
+            const effective_state: JobState = if (c_needs > 0)
+                .needs_you
+            else if (j.state == .waiting and c_running > 0)
+                .running
+            else
+                j.state;
+
+            switch (effective_state) {
+                .needs_you => counts.needs_you += 1,
+                .ready => counts.ready += 1,
+                .failed => counts.failed += 1,
+                .contact_lost => counts.contact_lost += 1,
+                .paused => counts.paused += 1,
+                .running => counts.running += 1,
+                .waiting => counts.waiting += 1,
+                .queued => counts.queued += 1,
+                .handled => {},
+            }
+
+            const blocker_src = if (j.blocker_text.len > 0) j.blocker_text else (child_blocker orelse "");
+            const is_in_flight = effective_state == .running or effective_state == .waiting or effective_state == .needs_you or effective_state == .queued;
+            const target_ticker = if (is_in_flight) &active_ticker else &fallback_ticker;
+            if (j.last_progress.len > 0) {
+                const plain_prog = try stripInlineMarkdown(self.allocator, j.last_progress);
+                defer self.allocator.free(plain_prog);
+                const tick_line = try std.fmt.allocPrint(self.allocator, "{s}: {s}", .{ j.title, plain_prog });
+                try target_ticker.append(self.allocator, tick_line);
+            } else if (c_total > 0) {
+                const tick_line = try std.fmt.allocPrint(self.allocator, "{s}: {d}/{d} done", .{ j.title, c_done, c_total });
+                try target_ticker.append(self.allocator, tick_line);
+            } else if (is_in_flight) {
+                const tick_line = try std.fmt.allocPrint(self.allocator, "{s}: {s}", .{ j.title, effective_state.shortLabel() });
+                try target_ticker.append(self.allocator, tick_line);
+            }
+
+            try requests.append(self.allocator, .{
+                .id = try self.allocator.dupe(u8, j.id),
+                .numeric_id = j.numeric_id,
+                .title = try self.allocator.dupe(u8, j.title),
+                .effective_state = effective_state,
+                .own_state = j.state,
+                .location = j.location,
+                .model_name = try self.allocator.dupe(u8, j.model_name),
+                .reasoning_effort = try self.allocator.dupe(u8, j.reasoning_effort),
+                .recipient_label = try self.formatRecipientLabelLocked(j),
+                .next_action = try self.allocator.dupe(u8, j.next_action),
+                .waiting_reason = try self.allocator.dupe(u8, j.waiting_reason),
+                .blocker_text = try self.allocator.dupe(u8, blocker_src),
+                .last_progress = try self.allocator.dupe(u8, j.last_progress),
+                .outcome = try self.allocator.dupe(u8, j.outcome),
+                .started_at_ms = j.started_at_ms,
+                .last_contact_ms = j.last_contact_ms,
+                .updated_at_ms = j.updated_at_ms,
+                .seen = j.seen_at_ms != null,
+                .rev = j.rev,
+                .ack_rev = j.ack_rev,
+                .children_total = c_total,
+                .children_done = c_done,
+                .children_needs_you = c_needs,
+                .children_running = c_running,
+                .children = try child_list.toOwnedSlice(self.allocator),
+            });
+        }
+
+        std.mem.sort(RequestSummary, requests.items, {}, struct {
+            fn lessThan(_: void, a: RequestSummary, b: RequestSummary) bool {
+                const ra = a.effective_state.priorityRank();
+                const rb = b.effective_state.priorityRank();
+                if (ra != rb) return ra < rb;
+                return a.numeric_id < b.numeric_id;
+            }
+        }.lessThan);
+
+        const chosen_ticker = if (active_ticker.items.len > 0) blk: {
+            for (fallback_ticker.items) |t| self.allocator.free(t);
+            fallback_ticker.deinit(self.allocator);
+            break :blk try active_ticker.toOwnedSlice(self.allocator);
+        } else blk: {
+            active_ticker.deinit(self.allocator);
+            break :blk try fallback_ticker.toOwnedSlice(self.allocator);
+        };
+
+        return .{
+            .counts = counts,
+            .requests = try requests.toOwnedSlice(self.allocator),
+            .ticker_items = chosen_ticker,
+        };
+    }
+
+    pub fn buildReturnDigest(self: *Store) Allocator.Error!ReturnDigest {
+        const snap = try self.summarySnapshot();
+        defer snap.deinit(self.allocator);
+
+        var digest = ReturnDigest{
+            .needs_you = snap.counts.needs_you,
+            .ready = snap.counts.ready,
+            .paused = snap.counts.paused,
+            .contact_lost = snap.counts.contact_lost,
+            .failed = snap.counts.failed,
+        };
+        if (digest.needs_you + digest.ready + digest.paused + digest.contact_lost + digest.failed == 0) {
+            return digest;
+        }
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.allocator);
+
+        try out.appendSlice(self.allocator, "Since you left:");
+        if (digest.needs_you > 0) try out.print(self.allocator, " {d} need you", .{digest.needs_you});
+        if (digest.ready > 0) try out.print(self.allocator, "{s}{d} ready", .{ if (digest.needs_you > 0) " · " else " ", digest.ready });
+        if (digest.paused > 0) try out.print(self.allocator, "{s}{d} paused", .{ if (digest.needs_you + digest.ready > 0) " · " else " ", digest.paused });
+        if (digest.contact_lost > 0) try out.print(self.allocator, "{s}{d} contact lost", .{ if (digest.needs_you + digest.ready + digest.paused > 0) " · " else " ", digest.contact_lost });
+        if (digest.failed > 0) try out.print(self.allocator, "{s}{d} failed", .{ if (digest.needs_you + digest.ready + digest.paused + digest.contact_lost > 0) " · " else " ", digest.failed });
+
+        const max_lines = @min(snap.requests.len, 6);
+        for (snap.requests[0..max_lines]) |req| {
+            const detail = if (req.effective_state == .needs_you and req.blocker_text.len > 0)
+                req.blocker_text
+            else if (req.effective_state == .ready and req.outcome.len > 0)
+                req.outcome
+            else if (req.waiting_reason.len > 0)
+                req.waiting_reason
+            else
+                req.last_progress;
+            const clipped = detail[0..@min(detail.len, 100)];
+            if (clipped.len > 0) {
+                try out.print(self.allocator, "\n  #{d} {s} ({s}) — {s}", .{ req.numeric_id, req.title, req.effective_state.shortLabel(), clipped });
+            } else {
+                try out.print(self.allocator, "\n  #{d} {s} ({s})", .{ req.numeric_id, req.title, req.effective_state.shortLabel() });
+            }
+        }
+        try out.appendSlice(self.allocator, "\nPress Ctrl+T or run /work to inspect details.");
+        digest.text = try out.toOwnedSlice(self.allocator);
+        return digest;
+    }
+
+    fn reconcileOnStartup(self: *Store) !void {
+        const now_ms = self.nowMs();
+        var changed = false;
+        for (self.jobs.items) |*j| {
+            if (j.state == .running) {
+                if (self.had_clean_shutdown) {
+                    j.state = .paused;
+                    try replaceOwned(self.allocator, &j.waiting_reason, "Paused when client closed");
+                    const note = "Client closed while running locally; paused rather than continuing offline.";
+                    try j.events.append(self.allocator, .{
+                        .kind = .status,
+                        .timestamp_ms = now_ms,
+                        .rev = j.rev,
+                        .text = try self.allocator.dupe(u8, note),
+                    });
+                    try self.persistEventLocked(j.id, .status, now_ms, j.rev, note);
+                } else {
+                    j.state = .contact_lost;
+                    try replaceOwned(self.allocator, &j.waiting_reason, "Worker stopped reporting before finishing");
+                    const note = "Contact lost before worker reported an outcome; not replayed automatically.";
+                    try j.events.append(self.allocator, .{
+                        .kind = .status,
+                        .timestamp_ms = now_ms,
+                        .rev = j.rev,
+                        .text = try self.allocator.dupe(u8, note),
+                    });
+                    try self.persistEventLocked(j.id, .status, now_ms, j.rev, note);
+                }
+                j.updated_at_ms = now_ms;
+                try self.persistJobStateLocked(j);
+                changed = true;
+            }
+        }
+        self.reconciled_on_open = changed;
+        if (changed) self.bumpVersion();
+    }
+
+    fn computeLineCrc(payload_without_crc: []const u8) u32 {
+        return Crc32.hash(payload_without_crc);
+    }
+
+    fn appendChecksummedJsonLocked(self: *Store, payload_json: []const u8) !void {
+        const file = self.file orelse return;
+        const crc = computeLineCrc(payload_json);
+        const line = try std.fmt.allocPrint(self.allocator, "{{\"crc32\":{d},\"data\":{s}}}\n", .{ crc, payload_json });
+        defer self.allocator.free(line);
+
+        const end_pos = try file.length(self.io);
+        try file.writePositionalAll(self.io, line, end_pos);
+        try file.sync(self.io);
+    }
+
+    fn persistJobCreatedLocked(self: *Store, j: *const JobRecord) !void {
+        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+            .record = "job_created",
+            .id = j.id,
+            .numeric_id = j.numeric_id,
+            .parent_id = j.parent_id,
+            .title = j.title,
+            .goal = j.goal,
+            .recipient_kind = @tagName(j.recipient_kind),
+            .recipient_job_id = j.recipient_job_id,
+            .next_action = j.next_action,
+            .location = @tagName(j.location),
+            .isolation = @tagName(j.isolation),
+            .created_at_ms = j.created_at_ms,
+        }, .{});
+        defer self.allocator.free(payload);
+        try self.appendChecksummedJsonLocked(payload);
+    }
+
+    fn persistJobStateLocked(self: *Store, j: *const JobRecord) !void {
+        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+            .record = "job_state",
+            .id = j.id,
+            .state = @tagName(j.state),
+            .rev = j.rev,
+            .ack_rev = j.ack_rev,
+            .turns = j.turns,
+            .updated_at_ms = j.updated_at_ms,
+            .started_at_ms = j.started_at_ms,
+            .last_contact_ms = j.last_contact_ms,
+            .finished_at_ms = j.finished_at_ms,
+            .seen_at_ms = j.seen_at_ms,
+            .handled_at_ms = j.handled_at_ms,
+            .announced = j.announced,
+            .authorized = j.authorized,
+            .waiting_reason = j.waiting_reason,
+            .blocker_text = j.blocker_text,
+            .last_progress = j.last_progress,
+            .outcome = j.outcome,
+            .last_steer_text = j.last_steer_text,
+            .worktree_path = j.worktree_path,
+            .branch_name = j.branch_name,
+            .model_name = j.model_name,
+            .reasoning_effort = j.reasoning_effort,
+        }, .{});
+        defer self.allocator.free(payload);
+        try self.appendChecksummedJsonLocked(payload);
+    }
+
+    fn persistHeartbeatLocked(self: *Store, job_id: []const u8, timestamp_ms: i64, last_progress: ?[]const u8) !void {
+        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+            .record = "job_heartbeat",
+            .id = job_id,
+            .timestamp_ms = timestamp_ms,
+            .last_progress = last_progress,
+        }, .{});
+        defer self.allocator.free(payload);
+        try self.appendChecksummedJsonLocked(payload);
+    }
+
+    fn persistEventLocked(self: *Store, job_id: []const u8, kind: EventKind, timestamp_ms: i64, rev: u64, text: []const u8) !void {
+        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+            .record = "job_event",
+            .id = job_id,
+            .kind = @tagName(kind),
+            .timestamp_ms = timestamp_ms,
+            .rev = rev,
+            .text = text,
+        }, .{});
+        defer self.allocator.free(payload);
+        try self.appendChecksummedJsonLocked(payload);
+    }
+
+    fn persistShutdownMarkerLocked(self: *Store, now_ms: i64) !void {
+        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+            .record = "shutdown_clean",
+            .timestamp_ms = now_ms,
+        }, .{});
+        defer self.allocator.free(payload);
+        try self.appendChecksummedJsonLocked(payload);
+    }
+
+    fn replayAndTruncatePartialTail(self: *Store) !void {
+        const file = self.file orelse return;
+        const file_len = try file.length(self.io);
+        if (file_len == 0) return;
+
+        const raw = try self.allocator.alloc(u8, @intCast(file_len));
+        defer self.allocator.free(raw);
+        var read_total: usize = 0;
+        while (read_total < raw.len) {
+            const n = try file.readPositionalAll(self.io, raw[read_total..], read_total);
+            if (n == 0) break;
+            read_total += n;
+        }
+        const content = raw[0..read_total];
+
+        var pos: usize = 0;
+        var valid_end: usize = 0;
+        while (pos < content.len) {
+            const nl = std.mem.indexOfScalarPos(u8, content, pos, '\n') orelse {
+                try file.setLength(self.io, valid_end);
+                try file.sync(self.io);
+                break;
+            };
+            const line = content[pos..nl];
+            pos = nl + 1;
+            if (line.len == 0) {
+                valid_end = pos;
+                continue;
+            }
+            try self.applyPersistedLine(line);
+            valid_end = pos;
+        }
+    }
+
+    fn applyPersistedLine(self: *Store, line: []const u8) !void {
+        const data_marker = ",\"data\":";
+        const marker_pos = std.mem.indexOf(u8, line, data_marker) orelse return error.CorruptDelegationStore;
+        const crc_prefix = "{\"crc32\":";
+        if (!std.mem.startsWith(u8, line, crc_prefix) or line[line.len - 1] != '}') {
+            return error.CorruptDelegationStore;
+        }
+        const expected_crc = std.fmt.parseInt(u32, line[crc_prefix.len..marker_pos], 10) catch return error.CorruptDelegationStore;
+        const data_json = line[marker_pos + data_marker.len .. line.len - 1];
+        if (computeLineCrc(data_json) != expected_crc) return error.CorruptDelegationStore;
+
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, data_json, .{}) catch return error.CorruptDelegationStore;
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.CorruptDelegationStore;
+        const obj = parsed.value.object;
+        const rec_val = obj.get("record") orelse return error.CorruptDelegationStore;
+        if (rec_val != .string) return error.CorruptDelegationStore;
+        const rec_kind = rec_val.string;
+
+        if (std.mem.eql(u8, rec_kind, "shutdown_clean")) {
+            self.had_clean_shutdown = true;
+            return;
+        }
+        self.had_clean_shutdown = false;
+
+        if (std.mem.eql(u8, rec_kind, "job_created")) {
+            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
+            const numeric_id: u64 = @intCast(getInt(obj, "numeric_id") orelse return error.CorruptDelegationStore);
+            const title = getString(obj, "title") orelse "Delegated request";
+            const goal = getString(obj, "goal") orelse "";
+            const parent_id = getOptionalString(obj, "parent_id");
+            const recipient_kind = RecipientKind.parse(getString(obj, "recipient_kind") orelse "main_thread") orelse .main_thread;
+            const recipient_job_id = getOptionalString(obj, "recipient_job_id");
+            const next_action = getString(obj, "next_action") orelse "";
+            const loc_str = getString(obj, "location") orelse "local";
+            const location: ExecutionLocation = if (std.mem.eql(u8, loc_str, "remote")) .remote else .local;
+            const isolation = if (getString(obj, "isolation")) |iso| IsolationMode.parse(iso) orelse .shared else .shared;
+            const created_at_ms = getInt(obj, "created_at_ms") orelse 0;
+
+            var rec = JobRecord{
+                .id = try self.allocator.dupe(u8, id),
+                .numeric_id = numeric_id,
+                .parent_id = if (parent_id) |p| try self.allocator.dupe(u8, p) else null,
+                .title = try self.allocator.dupe(u8, title),
+                .goal = try self.allocator.dupe(u8, goal),
+                .recipient_kind = recipient_kind,
+                .recipient_job_id = if (recipient_job_id) |r| try self.allocator.dupe(u8, r) else null,
+                .next_action = try self.allocator.dupe(u8, next_action),
+                .location = location,
+                .isolation = isolation,
+                .worktree_path = try self.allocator.dupe(u8, ""),
+                .branch_name = try self.allocator.dupe(u8, ""),
+                .model_name = try self.allocator.dupe(u8, ""),
+                .reasoning_effort = try self.allocator.dupe(u8, ""),
+                .created_at_ms = created_at_ms,
+                .updated_at_ms = created_at_ms,
+                .last_contact_ms = created_at_ms,
+                .waiting_reason = try self.allocator.dupe(u8, ""),
+                .blocker_text = try self.allocator.dupe(u8, ""),
+                .last_progress = try self.allocator.dupe(u8, ""),
+                .outcome = try self.allocator.dupe(u8, ""),
+                .last_steer_text = try self.allocator.dupe(u8, ""),
+            };
+            errdefer rec.deinit(self.allocator);
+            try rec.events.append(self.allocator, .{
+                .kind = .request,
+                .timestamp_ms = created_at_ms,
+                .rev = 0,
+                .text = try self.allocator.dupe(u8, goal),
+            });
+            try self.jobs.append(self.allocator, rec);
+            if (numeric_id >= self.next_numeric_id) self.next_numeric_id = numeric_id + 1;
+            return;
+        }
+
+        if (std.mem.eql(u8, rec_kind, "job_state")) {
+            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
+            const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
+            const j = &self.jobs.items[idx];
+            if (getString(obj, "state")) |s| {
+                j.state = std.meta.stringToEnum(JobState, s) orelse return error.CorruptDelegationStore;
+            }
+            if (getInt(obj, "rev")) |v| j.rev = @intCast(v);
+            if (getInt(obj, "ack_rev")) |v| j.ack_rev = @intCast(v);
+            if (getInt(obj, "turns")) |v| j.turns = @intCast(v);
+            if (getInt(obj, "updated_at_ms")) |v| j.updated_at_ms = v;
+            j.started_at_ms = getOptionalInt(obj, "started_at_ms");
+            if (getInt(obj, "last_contact_ms")) |v| j.last_contact_ms = v;
+            j.finished_at_ms = getOptionalInt(obj, "finished_at_ms");
+            j.seen_at_ms = getOptionalInt(obj, "seen_at_ms");
+            j.handled_at_ms = getOptionalInt(obj, "handled_at_ms");
+            if (getBool(obj, "announced")) |v| j.announced = v;
+            if (getBool(obj, "authorized")) |v| j.authorized = v;
+            if (getString(obj, "waiting_reason")) |v| try replaceOwned(self.allocator, &j.waiting_reason, v);
+            if (getString(obj, "blocker_text")) |v| try replaceOwned(self.allocator, &j.blocker_text, v);
+            if (getString(obj, "last_progress")) |v| try replaceOwned(self.allocator, &j.last_progress, v);
+            if (getString(obj, "outcome")) |v| try replaceOwned(self.allocator, &j.outcome, v);
+            if (getString(obj, "last_steer_text")) |v| try replaceOwned(self.allocator, &j.last_steer_text, v);
+            if (getString(obj, "worktree_path")) |v| try replaceOwned(self.allocator, &j.worktree_path, v);
+            if (getString(obj, "branch_name")) |v| try replaceOwned(self.allocator, &j.branch_name, v);
+            if (getString(obj, "model_name")) |v| try replaceOwned(self.allocator, &j.model_name, v);
+            if (getString(obj, "reasoning_effort")) |v| try replaceOwned(self.allocator, &j.reasoning_effort, v);
+            return;
+        }
+
+        if (std.mem.eql(u8, rec_kind, "job_heartbeat")) {
+            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
+            const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
+            const j = &self.jobs.items[idx];
+            if (getInt(obj, "timestamp_ms")) |v| {
+                j.last_contact_ms = v;
+                j.updated_at_ms = v;
+            }
+            if (getOptionalString(obj, "last_progress")) |v| {
+                try replaceOwned(self.allocator, &j.last_progress, v);
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, rec_kind, "job_event")) {
+            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
+            const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
+            const kind_str = getString(obj, "kind") orelse return error.CorruptDelegationStore;
+            const kind = std.meta.stringToEnum(EventKind, kind_str) orelse return error.CorruptDelegationStore;
+            const ts = getInt(obj, "timestamp_ms") orelse 0;
+            const rev: u64 = @intCast(getInt(obj, "rev") orelse 0);
+            const text = getString(obj, "text") orelse "";
+            try self.jobs.items[idx].events.append(self.allocator, .{
+                .kind = kind,
+                .timestamp_ms = ts,
+                .rev = rev,
+                .text = try self.allocator.dupe(u8, text),
+            });
+            return;
+        }
+    }
+};
+
+fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const val = obj.get(key) orelse return null;
+    return if (val == .string) val.string else null;
+}
+
+fn getOptionalString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .string => |s| s,
+        .null => null,
+        else => null,
+    };
+}
+
+fn getInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
+    const val = obj.get(key) orelse return null;
+    return if (val == .integer) val.integer else null;
+}
+
+fn getOptionalInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .integer => |n| n,
+        .null => null,
+        else => null,
+    };
+}
+
+fn getBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
+    const val = obj.get(key) orelse return null;
+    return if (val == .bool) val.bool else null;
+}
+
+test "store persists jobs, truncates interrupted final record, reconciles Friday-to-Monday states, and preserves seen vs needs_you" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var store = try Store.open(allocator, io, tmp.dir);
+        defer store.deinit();
+        store.now_ms_override = 1_700_000_000_000;
+
+        const completed_ref = try store.createJob(.{
+            .title = "Audit build cache",
+            .goal = "Audit build cache hit rate",
+            .recipient_kind = .user,
+        });
+        defer completed_ref.deinit(allocator);
+        const claimed1 = (try store.claimNextQueued()).?;
+        defer claimed1.deinit(allocator);
+        try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(claimed1.id, claimed1.rev, .{ .finish = "Hit rate is 91%." }));
+
+        const approval_ref = try store.createJob(.{
+            .title = "Diagnose cold starts",
+            .goal = "Diagnose Linux cold starts",
+            .recipient_kind = .main_thread,
+        });
+        defer approval_ref.deinit(allocator);
+        const claimed2 = (try store.claimNextQueued()).?;
+        defer claimed2.deinit(allocator);
+        try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(claimed2.id, claimed2.rev, .{ .question = "Apply cache preload fix? Approval required." }));
+        try std.testing.expect(try store.markSeen(approval_ref.id));
+
+        const stale_ref = try store.createJob(.{
+            .title = "Index telemetry archive",
+            .goal = "Scan archive",
+        });
+        defer stale_ref.deinit(allocator);
+        const claimed3 = (try store.claimNextQueued()).?;
+        defer claimed3.deinit(allocator);
+
+        const raw_file = try tmp.dir.openFile(io, ".simplex/orchestrator/delegations.jsonl", .{ .mode = .read_write });
+        defer raw_file.close(io);
+        const end = try raw_file.length(io);
+        try raw_file.writePositionalAll(io, "{\"crc32\":123,\"data\":{\"record\":\"partial_cut", end);
+    }
+
+    var reopened = try Store.open(allocator, io, tmp.dir);
+    defer reopened.deinit();
+
+    const snap = try reopened.summarySnapshot();
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), snap.counts.needs_you);
+    try std.testing.expectEqual(@as(usize, 1), snap.counts.ready);
+    try std.testing.expectEqual(@as(usize, 1), snap.counts.contact_lost);
+    try std.testing.expectEqual(@as(usize, 0), snap.counts.running);
+
+    try std.testing.expectEqual(JobState.needs_you, snap.requests[0].effective_state);
+    try std.testing.expect(snap.requests[0].seen);
+
+    const digest = try reopened.buildReturnDigest();
+    defer digest.deinit(allocator);
+    try std.testing.expect(digest.text != null);
+    try std.testing.expect(std.mem.indexOf(u8, digest.text.?, "Since you left:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, digest.text.?, "1 need you") != null);
+    try std.testing.expect(std.mem.indexOf(u8, digest.text.?, "1 ready") != null);
+    try std.testing.expect(std.mem.indexOf(u8, digest.text.?, "1 contact lost") != null);
+}
+
+test "store delivers sibling evidence directly to target job without user noise and rolls up 100 children into 1 request" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const diag = try store.createJob(.{
+        .id_override = "dlg_7k2",
+        .title = "Diagnose cold starts",
+        .goal = "Diagnose cold starts",
+    });
+    defer diag.deinit(allocator);
+    const claimed_diag = (try store.claimNextQueued()).?;
+    defer claimed_diag.deinit(allocator);
+
+    const traces = try store.createJob(.{
+        .title = "Find Linux traces",
+        .goal = "Collect Linux cold-start traces",
+        .recipient_kind = .job,
+        .recipient_job_id = diag.id,
+        .next_action = "Use the traces as evidence in the diagnosis.",
+    });
+    defer traces.deinit(allocator);
+    const claimed_traces = (try store.claimNextQueued()).?;
+    defer claimed_traces.deinit(allocator);
+
+    try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(claimed_traces.id, claimed_traces.rev, .{ .finish = "cache_init=860ms" }));
+
+    const follow_ons = try store.takePendingMainFollowOns();
+    defer {
+        for (follow_ons) |f| f.deinit(allocator);
+        allocator.free(follow_ons);
+    }
+    try std.testing.expectEqual(@as(usize, 0), follow_ons.len);
+
+    const diag_tr = (try store.snapshotTranscript(diag.id)).?;
+    defer diag_tr.deinit(allocator);
+    var saw_delivered = false;
+    for (diag_tr.events) |ev| {
+        if (ev.kind == .child_delivered and std.mem.indexOf(u8, ev.text, "cache_init=860ms") != null) {
+            saw_delivered = true;
+        }
+    }
+    try std.testing.expect(saw_delivered);
+
+    const pkg = try store.createJob(.{
+        .title = "Package checks",
+        .goal = "Check 100 packages",
+    });
+    defer pkg.deinit(allocator);
+    const claimed_pkg = (try store.claimNextQueued()).?;
+    defer claimed_pkg.deinit(allocator);
+
+    var specs: [100]ChildSpec = undefined;
+    var goal_bufs: [100][24]u8 = undefined;
+    for (0..100) |i| {
+        const g = try std.fmt.bufPrint(&goal_bufs[i], "Check package {d}", .{i + 1});
+        specs[i] = .{ .goal = g };
+    }
+    try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(claimed_pkg.id, claimed_pkg.rev, .{ .split = &specs }));
+
+    for (0..100) |_| {
+        const child = (try store.claimNextQueued()).?;
+        defer child.deinit(allocator);
+        try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(child.id, child.rev, .{ .finish = "ok" }));
+    }
+
+    const after_fanout = try store.summarySnapshot();
+    defer after_fanout.deinit(allocator);
+    var found_pkg = false;
+    for (after_fanout.requests) |req| {
+        if (std.mem.eql(u8, req.id, pkg.id)) {
+            found_pkg = true;
+            try std.testing.expectEqual(@as(usize, 100), req.children_total);
+            try std.testing.expectEqual(@as(usize, 100), req.children_done);
+            try std.testing.expectEqual(JobState.queued, req.effective_state);
+        }
+    }
+    try std.testing.expect(found_pkg);
+    try std.testing.expectEqual(@as(usize, 3), after_fanout.requests.len);
+}
+
+test "store strips ANSI escapes from public transcripts, invalidates stale pre-steer results, and enforces access revocation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const ref = try store.createJob(.{
+        .title = "Investigate startup",
+        .goal = "Check \x1b[31mstartup\x1b[0m\x1b]8;;https://evil.example\x07latency\x1b]8;;\x07",
+    });
+    defer ref.deinit(allocator);
+
+    const tr0 = (try store.snapshotTranscript(ref.id)).?;
+    defer tr0.deinit(allocator);
+    try std.testing.expect(std.mem.indexOfScalar(u8, tr0.goal, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOf(u8, tr0.goal, "startup") != null);
+
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    const receipt = try store.steer(ref.id, "Linux only");
+    defer receipt.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 1), receipt.rev);
+    try std.testing.expectEqual(@as(u64, 0), receipt.ack_rev);
+
+    const stale_res = try store.applyStepOutcome(claimed.id, claimed.rev, .{ .finish = "pre-steer macOS result" });
+    try std.testing.expectEqual(StepApplyResult.stale_requeued, stale_res);
+
+    const reclaimed = (try store.claimNextQueued()).?;
+    defer reclaimed.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 1), reclaimed.rev);
+
+    const tr1 = (try store.snapshotTranscript(ref.id)).?;
+    defer tr1.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 1), tr1.ack_rev);
+    try std.testing.expect(std.mem.indexOf(u8, tr1.outcome, "pre-steer") == null);
+
+    try std.testing.expect(try store.revokeAccess(ref.id));
+    try std.testing.expect((try store.lookupAuthorized(ref.id)) == null);
+    try std.testing.expect((try store.snapshotTranscript(ref.id)) == null);
+}
+
+test "store allows steering and resuming a failed job while keeping handled jobs closed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const ref = try store.createJob(.{ .title = "Retryable job", .goal = "Refactor loop" });
+    defer ref.deinit(allocator);
+    const c = (try store.claimNextQueued()).?;
+    defer c.deinit(allocator);
+    _ = try store.applyStepOutcome(c.id, c.rev, .{ .failed = "Transient error" });
+
+    const receipt = try store.steer(ref.id, "Continue from existing worktree");
+    defer receipt.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 1), receipt.rev);
+
+    const resumed = (try store.claimNextQueued()).?;
+    defer resumed.deinit(allocator);
+    try std.testing.expectEqualStrings(ref.id, resumed.id);
+    _ = try store.applyStepOutcome(resumed.id, resumed.rev, .{ .finish = "Done!" });
+
+    try std.testing.expect(try store.markHandled(ref.id));
+    try std.testing.expectError(error.JobClosed, store.steer(ref.id, "Too late"));
+}
+
+test "scheduler lock prevents second Store instance from clobbering running jobs and transfers on close" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var owner = try Store.open(allocator, io, tmp.dir);
+    try std.testing.expect(owner.is_scheduler_owner);
+    const ref = try owner.createJob(.{ .title = "Active task", .goal = "Stay running" });
+    defer ref.deinit(allocator);
+    const claimed = (try owner.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+
+    {
+        var observer = try Store.open(allocator, io, tmp.dir);
+        defer observer.deinit();
+        try std.testing.expect(!observer.is_scheduler_owner);
+        const snap = (try observer.snapshotTranscript(ref.id)).?;
+        defer snap.deinit(allocator);
+        try std.testing.expectEqual(JobState.running, snap.state);
+        observer.closeCleanly();
+    }
+
+    owner.closeCleanly();
+    owner.deinit();
+
+    var next_owner = try Store.open(allocator, io, tmp.dir);
+    defer next_owner.deinit();
+    try std.testing.expect(next_owner.is_scheduler_owner);
+    const after = (try next_owner.snapshotTranscript(ref.id)).?;
+    defer after.deinit(allocator);
+    try std.testing.expectEqual(JobState.paused, after.state);
+}
+
+test "heartbeat persists lightweight delta records and ticker strips inline markdown" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var store = try Store.open(allocator, io, tmp.dir);
+        defer store.deinit();
+        store.now_ms_override = 1000;
+        const ref = try store.createJob(.{ .title = "Verify patch", .goal = "Check diff" });
+        defer ref.deinit(allocator);
+        const claimed = (try store.claimNextQueued()).?;
+        defer claimed.deinit(allocator);
+        store.now_ms_override = 2500;
+        try std.testing.expect(try store.heartbeat(ref.id, "## **Ready** running `zig build test`"));
+
+        const snap = try store.summarySnapshot();
+        defer snap.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), snap.ticker_items.len);
+        try std.testing.expect(std.mem.indexOf(u8, snap.ticker_items[0], "**") == null);
+        try std.testing.expect(std.mem.indexOf(u8, snap.ticker_items[0], "`") == null);
+        try std.testing.expect(std.mem.indexOf(u8, snap.ticker_items[0], "Ready running zig build test") != null);
+    }
+
+    const log_bytes = try tmp.dir.readFileAlloc(io, ".simplex/orchestrator/delegations.jsonl", allocator, .limited(64 * 1024));
+    defer allocator.free(log_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, log_bytes, "\"record\":\"job_heartbeat\"") != null);
+
+    var reloaded = try Store.open(allocator, io, tmp.dir);
+    defer reloaded.deinit();
+    const tr = (try reloaded.snapshotTranscript("dlg_1")).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 2500), tr.last_contact_ms);
+    try std.testing.expectEqualStrings("## **Ready** running `zig build test`", tr.last_progress);
+}
+
+test "stale-contact watchdog marks hung running jobs contact_lost and failed main-thread jobs produce handoffs" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    store.now_ms_override = 1000;
+    const hung = try store.createJob(.{ .title = "Hung task", .goal = "Wait forever" });
+    defer hung.deinit(allocator);
+    const c1 = (try store.claimNextQueued()).?;
+    defer c1.deinit(allocator);
+
+    store.now_ms_override = 700_000;
+    const stale = try store.markStaleRunningJobs(600_000);
+    defer {
+        for (stale) |id| allocator.free(id);
+        allocator.free(stale);
+    }
+    try std.testing.expectEqual(@as(usize, 1), stale.len);
+    try std.testing.expectEqualStrings(hung.id, stale[0]);
+    const tr1 = (try store.snapshotTranscript(hung.id)).?;
+    defer tr1.deinit(allocator);
+    try std.testing.expectEqual(JobState.contact_lost, tr1.state);
+
+    const doomed = try store.createJob(.{ .title = "Failing task", .goal = "Hit provider error" });
+    defer doomed.deinit(allocator);
+    const c2 = (try store.claimNextQueued()).?;
+    defer c2.deinit(allocator);
+    _ = try store.applyStepOutcome(c2.id, c2.rev, .{ .failed = "Provider error: Unavailable" });
+
+    const pending = try store.pendingReadyHandoffs();
+    defer {
+        for (pending) |ev| ev.deinit(allocator);
+        allocator.free(pending);
+    }
+    try std.testing.expectEqual(@as(usize, 1), pending.len);
+    try std.testing.expectEqualStrings(doomed.id, pending[0].id);
+
+    const evidence = (try store.claimReadyHandoff(allocator, pending[0])).?;
+    defer allocator.free(evidence);
+    try std.testing.expect(std.mem.indexOf(u8, evidence, "\"kind\":\"delegation_failed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, evidence, "delegate.steer") != null);
+}

@@ -222,10 +222,6 @@ fn appendTripletRow(
     try card.row(line.items);
 }
 
-pub fn formatCharacterSheet(allocator: Allocator, report: Report) error{OutOfMemory}![]u8 {
-    return formatStats(allocator, report, false);
-}
-
 pub fn formatStats(allocator: Allocator, report: Report, color: bool) error{OutOfMemory}![]u8 {
     var card = CardBuilder{ .allocator = allocator, .color = color };
     errdefer card.deinit();
@@ -657,29 +653,29 @@ test "formatStats renders aligned plain and colored cards with breakdowns, throu
         .efforts = @constCast(efforts[0..]),
     };
 
-    const sheet = try formatCharacterSheet(allocator, glob_rep);
-    defer allocator.free(sheet);
-    try std.testing.expect(std.mem.indexOf(u8, sheet, "Stats · Global") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sheet, "· 2 projects") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sheet, "workspace") == null);
-    try std.testing.expect(std.mem.indexOf(u8, sheet, "60%") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sheet, "(3/5 hits)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sheet, "4.5k") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sheet, "40.0 / 72.9 / 120.0 tok/s") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sheet, "200ms / 500ms / 1.00s") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sheet, "gpt-6.2-sol") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sheet, "chatgpt") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sheet, "medium") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sheet, "XP") == null);
+    const card = try formatStats(allocator, glob_rep, false);
+    defer allocator.free(card);
+    try std.testing.expect(std.mem.indexOf(u8, card, "Stats · Global") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card, "· 2 projects") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card, "workspace") == null);
+    try std.testing.expect(std.mem.indexOf(u8, card, "60%") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card, "(3/5 hits)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card, "4.5k") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card, "40.0 / 72.9 / 120.0 tok/s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card, "200ms / 500ms / 1.00s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card, "gpt-6.2-sol") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card, "chatgpt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card, "medium") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card, "XP") == null);
 
-    var lines_it = std.mem.splitScalar(u8, sheet, '\n');
+    var lines_it = std.mem.splitScalar(u8, card, '\n');
     while (lines_it.next()) |line| {
         try std.testing.expectEqual(@as(usize, card_inner_cols + 2), codeshape.displayWidth(line));
     }
 
-    const color_sheet = try formatStats(allocator, glob_rep, true);
-    defer allocator.free(color_sheet);
-    var color_it = std.mem.splitScalar(u8, color_sheet, '\n');
+    const color_card = try formatStats(allocator, glob_rep, true);
+    defer allocator.free(color_card);
+    var color_it = std.mem.splitScalar(u8, color_card, '\n');
     while (color_it.next()) |line| {
         try std.testing.expectEqual(@as(usize, card_inner_cols + 2), codeshape.displayWidth(line));
     }
@@ -687,8 +683,8 @@ test "formatStats renders aligned plain and colored cards with breakdowns, throu
     var proj_rep = glob_rep;
     proj_rep.scope = .project;
     proj_rep.workspaces_counted = 1;
-    const proj_sheet = try formatCharacterSheet(allocator, proj_rep);
-    defer allocator.free(proj_sheet);
-    try std.testing.expect(std.mem.indexOf(u8, proj_sheet, "Stats · Project") != null);
-    try std.testing.expect(std.mem.indexOf(u8, proj_sheet, "1 project") == null);
+    const proj_card = try formatStats(allocator, proj_rep, false);
+    defer allocator.free(proj_card);
+    try std.testing.expect(std.mem.indexOf(u8, proj_card, "Stats · Project") != null);
+    try std.testing.expect(std.mem.indexOf(u8, proj_card, "1 project") == null);
 }

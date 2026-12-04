@@ -1,4 +1,5 @@
 const std = @import("std");
+const http_stream = @import("http_stream.zig");
 const openai_compat_mod = @import("openai_compat.zig");
 const provider_mod = @import("provider.zig");
 
@@ -231,31 +232,24 @@ pub const BedrockProvider = struct {
                 .authorization = .{ .override = signed.authorization },
             },
             .extra_headers = extra_buf[0..extra_len],
-        }) catch |err| return provider_mod.mapRequestError(err);
+        }) catch |err| return http_stream.mapRequestError(err);
         defer req.deinit();
 
-        try provider_mod.sendRequestBody(&req, body);
+        try http_stream.sendRequestBody(&req, body);
 
         var redirect_buf: [4096]u8 = undefined;
-        var http_response = req.receiveHead(&redirect_buf) catch |err| return provider_mod.mapReceiveHeadError(err);
-        const hint: ?[]const u8 = if (http_response.head.status == .unauthorized or http_response.head.status == .forbidden)
-            "check Bedrock model access or run `aws login`"
-        else
-            null;
-        try provider_mod.checkHttpResponseStatus(allocator, &http_response, request.error_detail, hint);
+        var http_response = req.receiveHead(&redirect_buf) catch |err| return http_stream.mapReceiveHeadError(err);
+        try http_stream.checkHttpResponseStatus(allocator, &http_response, request.error_detail, "check Bedrock model access or run `aws login`");
         const is_event_stream = isEventStreamContentType(http_response.head.content_type);
 
-        const decompress_buffer = try provider_mod.allocDecompressBuffer(allocator, http_response.head.content_encoding);
-        defer if (decompress_buffer.len > 0) allocator.free(decompress_buffer);
-
-        var transfer_buffer: [256]u8 = undefined;
-        var decompress: std.http.Decompress = undefined;
-        const body_reader = http_response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+        var body_reader: http_stream.BodyReader = undefined;
+        const reader = try body_reader.init(allocator, &http_response);
+        defer body_reader.deinit(allocator);
 
         if (streaming and is_event_stream) {
             var acc = ConverseStreamAccumulator.init(allocator);
             defer acc.deinit();
-            try drainEventStream(allocator, body_reader, &acc, request.stream_sink.?, request.reasoning_sink);
+            try drainEventStream(allocator, reader, &acc, request.stream_sink.?, request.reasoning_sink);
             var response = try acc.finish(self.config.model);
             response.duration_ms = provider_mod.elapsedMsSince(io, started_at);
             return response;
@@ -263,7 +257,7 @@ pub const BedrockProvider = struct {
 
         var raw_body: std.Io.Writer.Allocating = .init(allocator);
         defer raw_body.deinit();
-        _ = body_reader.streamRemaining(&raw_body.writer) catch |err| switch (err) {
+        _ = reader.streamRemaining(&raw_body.writer) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
             error.ReadFailed => return error.Unavailable,
         };
@@ -339,32 +333,25 @@ pub const BedrockProvider = struct {
                 .authorization = .{ .override = signed.authorization },
             },
             .extra_headers = extra_buf[0..extra_len],
-        }) catch |err| return provider_mod.mapRequestError(err);
+        }) catch |err| return http_stream.mapRequestError(err);
         defer req.deinit();
 
-        try provider_mod.sendRequestBody(&req, body);
+        try http_stream.sendRequestBody(&req, body);
 
         var redirect_buf: [4096]u8 = undefined;
-        var http_response = req.receiveHead(&redirect_buf) catch |err| return provider_mod.mapReceiveHeadError(err);
-        const hint: ?[]const u8 = if (http_response.head.status == .unauthorized or http_response.head.status == .forbidden)
-            "check Bedrock credentials or run `aws login`"
-        else
-            null;
-        try provider_mod.checkHttpResponseStatus(allocator, &http_response, request.error_detail, hint);
-        const is_sse = openai_compat_mod.isEventStreamContentType(http_response.head.content_type);
+        var http_response = req.receiveHead(&redirect_buf) catch |err| return http_stream.mapReceiveHeadError(err);
+        try http_stream.checkHttpResponseStatus(allocator, &http_response, request.error_detail, "check Bedrock credentials or run `aws login`");
+        const is_sse = http_stream.isEventStreamContentType(http_response.head.content_type);
 
-        const decompress_buffer = try provider_mod.allocDecompressBuffer(allocator, http_response.head.content_encoding);
-        defer if (decompress_buffer.len > 0) allocator.free(decompress_buffer);
-
-        var transfer_buffer: [256]u8 = undefined;
-        var decompress: std.http.Decompress = undefined;
-        const reader = http_response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+        var body_reader: http_stream.BodyReader = undefined;
+        const reader = try body_reader.init(allocator, &http_response);
+        defer body_reader.deinit(allocator);
 
         if (request.stream_sink) |sink| {
             if (is_sse) {
                 var sse = openai_compat_mod.SseAccumulator.init(allocator);
                 defer sse.deinit();
-                try provider_mod.drainSseLines(allocator, reader, &sse, sink, request.reasoning_sink);
+                try http_stream.drainSseLines(allocator, reader, &sse, sink, request.reasoning_sink);
                 var response = try sse.toResponse(allocator, self.config.model);
                 response.duration_ms = provider_mod.elapsedMsSince(io, started_at);
                 return response;
@@ -531,9 +518,9 @@ fn fetchSignedJson(
         },
         .extra_headers = extra_buf[0..extra_len],
         .response_writer = &response_body.writer,
-    }) catch |err| return provider_mod.mapFetchError(err);
+    }) catch |err| return http_stream.mapFetchError(err);
 
-    try provider_mod.mapHttpStatus(fetch_result.status);
+    try http_stream.mapHttpStatus(fetch_result.status);
     return try allocator.dupe(u8, response_body.written());
 }
 
