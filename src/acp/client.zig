@@ -984,7 +984,7 @@ pub fn renderSimplexAgentProfile(allocator: Allocator, exe_path: []const u8) err
         \\You are Simplex running via ACP. All execution runs through the `simplex` MCP server via `call_mcp_tool` (`ServerName: "simplex"`), matching Simplex's native execution loop:
         \\- `codemode`: `{{"code": "<JS function body>", "reasoning": "<concise imperative Markdown summary>"}}` — executes JavaScript in a fresh QuickJS sandbox with synchronous host functions:
         \\  - `bash(command)` -> `{{ exitCode, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob }}`. Large or binary outputs spill losslessly under `.simplex/blobs/`.
-        \\  - `recall(query, limit = 5)` -> searches earlier workspace session logs under `.simplex/sessions/*.jsonl`.
+        \\  - `recall(query, limit = 5)` -> searches earlier workspace session logs under `.simplex/sessions/*.jsonl`. It is fast and local—reach for it early and often (bundled in the same `codemode` script as file/shell inspection) whenever prior decisions, preferences, bugs, commands, or unfinished work might exist, then verify against current files.
         \\  - `mcp.{{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}}` -> lazily discovers and invokes configured MCP servers.
         \\  Return a value from the JS body to send it back as the tool result. Always include concise, imperative Markdown `reasoning` on every `codemode` call.
         \\- `park`: `{{"action": "add"|"clear"|"list", "message"?: string, "id"?: number, "reasoning"?: string}}` — manages the turn's parking lot for mid-turn follow-up messages.
@@ -1294,6 +1294,7 @@ test "AcpClient writes restricted Simplex agent profile before spawning and fail
     try std.testing.expect(std.mem.indexOf(u8, content, "  - read_file") == null);
     try std.testing.expect(std.mem.indexOf(u8, content, "  - edit_file") == null);
     try std.testing.expect(std.mem.indexOf(u8, content, "  - write_file") == null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "reach for it early and often") != null);
 
     var no_home_env = std.process.Environ.Map.init(allocator);
     defer no_home_env.deinit();

@@ -2607,6 +2607,7 @@ test "codemode loop correlates failing diagnostic by call ID, applies correction
     try std.testing.expectEqualStrings("codemode", session.tools[0].name);
     try std.testing.expectEqualStrings("park", session.tools[1].name);
     try std.testing.expect(std.mem.indexOf(u8, tools_mod.default_system_prompt, "AGENTS.md") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_mod.default_system_prompt, "reach for it early and often") != null);
 
     const sid = blk: {
         var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
