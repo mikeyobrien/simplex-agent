@@ -1,6 +1,9 @@
 const std = @import("std");
 const annotations_mod = @import("annotations.zig");
 const codeshape = @import("codeshape.zig");
+const scroll_mod = @import("scroll.zig");
+
+const ScrollState = scroll_mod.ScrollState;
 
 pub const max_line = 512;
 pub const max_pending = 4096;
@@ -126,9 +129,7 @@ pub const App = struct {
     needs_full_layout: bool = true,
     last_user_start: ?usize = null,
     version: u64 = 0,
-    scroll_top: usize = 0,
-    scroll_target: usize = 0,
-    auto_scroll: bool = true,
+    scroll: ScrollState = .auto,
     color: bool = true,
     layout_mode: LayoutMode = .codeshape,
     pending: [max_pending]u8 = undefined,
@@ -514,32 +515,13 @@ pub const App = struct {
     pub fn scrollBy(self: *App, window: Window, delta: isize) bool {
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
-        const max_scroll = self.rendered_rows.items.len -| layout.history_rows;
-        const current = self.firstVisibleRow(layout.history_rows);
-
-        const next: usize = clampScroll(current, delta, max_scroll);
-        self.auto_scroll = false;
-        self.scroll_target = next;
-        if (next == current) {
-            self.scroll_top = next;
-            return false;
-        }
-        self.scroll_top = next;
-        return true;
+        return self.scroll.jumpBy(self.rendered_rows.items.len, layout.history_rows, self.last_user_start, delta);
     }
 
     pub fn smoothScrollBy(self: *App, window: Window, delta: isize) bool {
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
-        const max_scroll = self.rendered_rows.items.len -| layout.history_rows;
-        const current = self.firstVisibleRow(layout.history_rows);
-        const base_target = if (self.auto_scroll) current else @min(self.scroll_target, max_scroll);
-        const next_target = clampScroll(base_target, delta, max_scroll);
-
-        self.auto_scroll = false;
-        self.scroll_top = current;
-        self.scroll_target = next_target;
-        return self.stepScroll(window);
+        return self.scroll.smoothBy(self.rendered_rows.items.len, layout.history_rows, self.last_user_start, delta);
     }
 
     pub fn scrollPage(self: *App, window: Window, down: bool) bool {
@@ -550,44 +532,18 @@ pub const App = struct {
     }
 
     pub fn isScrolling(self: *const App) bool {
-        return !self.auto_scroll and self.scroll_top != self.scroll_target;
+        return self.scroll.isAnimating();
     }
 
     pub fn stepScroll(self: *App, window: Window) bool {
-        if (self.auto_scroll) return false;
+        if (!self.scroll.isAnimating()) return false;
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
-        const max_scroll = self.rendered_rows.items.len -| layout.history_rows;
-
-        self.scroll_top = @min(self.scroll_top, max_scroll);
-        self.scroll_target = @min(self.scroll_target, max_scroll);
-        if (self.scroll_top == self.scroll_target) return false;
-
-        if (self.scroll_top < self.scroll_target) {
-            const distance = self.scroll_target - self.scroll_top;
-            const step = @max((distance + 2) / 3, 1);
-            self.scroll_top = @min(self.scroll_top + step, self.scroll_target);
-        } else {
-            const distance = self.scroll_top - self.scroll_target;
-            const step = @max((distance + 2) / 3, 1);
-            self.scroll_top = self.scroll_top -| step;
-            if (self.scroll_top < self.scroll_target) self.scroll_top = self.scroll_target;
-        }
-        return true;
+        return self.scroll.step(self.rendered_rows.items.len, layout.history_rows);
     }
 
     fn firstVisibleRow(self: *const App, history_rows: usize) usize {
-        const total = self.rendered_rows.items.len;
-        const max_scroll = total -| history_rows;
-        if (max_scroll == 0) return 0;
-
-        if (self.auto_scroll) {
-            if (self.last_user_start) |user_start| {
-                return @min(user_start, max_scroll);
-            }
-            return max_scroll;
-        }
-        return @min(self.scroll_top, max_scroll);
+        return self.scroll.firstVisible(self.rendered_rows.items.len, history_rows, self.last_user_start);
     }
 
     pub fn rowsBelowViewport(self: *const App, window: Window) usize {
@@ -810,7 +766,7 @@ pub const App = struct {
             .kind = kind,
             .text = owned,
         });
-        self.auto_scroll = true;
+        self.scroll.pinAuto();
         self.version += 1;
     }
 
@@ -893,11 +849,6 @@ pub const App = struct {
         return rendered.text;
     }
 };
-
-fn clampScroll(current: usize, delta: isize, max_scroll: usize) usize {
-    if (delta < 0) return current -| @as(usize, @intCast(-delta));
-    return @min(current + @as(usize, @intCast(delta)), max_scroll);
-}
 
 fn styleUserRow(allocator: std.mem.Allocator, plain_row: []const u8, width: usize) error{OutOfMemory}![]u8 {
     const visible_cols = displayWidth(plain_row);

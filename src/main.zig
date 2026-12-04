@@ -7,6 +7,7 @@ const codeshape_highlight_mod = @import("codeshape_highlight.zig");
 const openai_compat_mod = @import("openai_compat.zig");
 const provider_mod = @import("provider.zig");
 const screen_mod = @import("screen.zig");
+const scroll_mod = @import("scroll.zig");
 const terminal_mod = @import("terminal.zig");
 const wake_pipe_mod = @import("wake_pipe.zig");
 
@@ -218,6 +219,7 @@ test {
     std.testing.refAllDecls(openai_compat_mod);
     std.testing.refAllDecls(provider_mod);
     std.testing.refAllDecls(screen_mod);
+    std.testing.refAllDecls(scroll_mod);
     std.testing.refAllDecls(terminal_mod);
     std.testing.refAllDecls(wake_pipe_mod);
 }
