@@ -10,6 +10,10 @@ pub const bash_parameters_json =
     \\{"type":"object","properties":{"reasoning":{"type":"string","description":"Short phrase (<=12 words) stating the GOAL behind this call — the why-in-context, not the what. Do not restate the command; give the intent or what you expect to find or confirm. Present-tense, no period."},"command":{"type":"string","description":"Shell command to execute with bash -c"}},"required":["reasoning","command"],"additionalProperties":false}
 ;
 
+pub const bash_codeshape_parameters_json =
+    \\{"type":"object","properties":{"reasoning":{"type":"string","description":"Clear 1-2 sentence explanation of the GOAL and reasoning behind this call — why it matters in context and what you expect to find or confirm. Write natural prose (clause structure works well) and do not restate the raw command."},"command":{"type":"string","description":"Shell command to execute with bash -c"}},"required":["reasoning","command"],"additionalProperties":false}
+;
+
 pub const default_tools = [_]provider_mod.ToolDefinition{
     .{
         .name = "bash",
@@ -17,6 +21,21 @@ pub const default_tools = [_]provider_mod.ToolDefinition{
         .parameters_json = bash_parameters_json,
     },
 };
+
+pub const codeshape_tools = [_]provider_mod.ToolDefinition{
+    .{
+        .name = "bash",
+        .description = "Run a bash command in the workspace and return exit_code, stdout, and stderr. Use it to read files, edit code, run builds and tests, and inspect git diffs.",
+        .parameters_json = bash_codeshape_parameters_json,
+    },
+};
+
+pub fn toolsForMode(mode: tool_card_mod.ToolReasoningMode) []const provider_mod.ToolDefinition {
+    return switch (mode) {
+        .single_line => default_tools[0..],
+        .codeshape => codeshape_tools[0..],
+    };
+}
 
 pub const default_system_prompt =
     "You are Simplex, a concise coding assistant running in the user's local workspace. " ++

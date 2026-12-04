@@ -6,6 +6,7 @@ const tool_card_mod = @import("tool_card.zig");
 
 const ScrollState = scroll_mod.ScrollState;
 pub const ToolCard = tool_card_mod.ToolCard;
+pub const ToolReasoningMode = tool_card_mod.ToolReasoningMode;
 
 pub const max_line = 512;
 pub const max_pending = 4096;
@@ -134,6 +135,7 @@ pub const App = struct {
     scroll: ScrollState = .auto,
     color: bool = true,
     layout_mode: LayoutMode = .codeshape,
+    tool_reasoning_mode: ToolReasoningMode = .single_line,
     tools_expanded: bool = false,
     tool_clock_ms: i64 = 0,
     last_tool_tick_sec: ?u64 = null,
@@ -196,6 +198,14 @@ pub const App = struct {
     pub fn setLayoutMode(self: *App, mode: LayoutMode) void {
         if (self.layout_mode != mode) {
             self.layout_mode = mode;
+            self.needs_full_layout = true;
+            self.version += 1;
+        }
+    }
+
+    pub fn setToolReasoningMode(self: *App, mode: ToolReasoningMode) void {
+        if (self.tool_reasoning_mode != mode) {
+            self.tool_reasoning_mode = mode;
             self.needs_full_layout = true;
             self.version += 1;
         }
@@ -438,7 +448,8 @@ pub const App = struct {
         while (entry_index < self.entries.items.len) : (entry_index += 1) {
             const entry = self.entries.items[entry_index];
             const prev_is_tool = entry_index > 0 and self.entries.items[entry_index - 1].kind == .tool_card;
-            const needs_gap = entry_index > 0 and !(prev_is_tool and entry.kind == .tool_card and !self.tools_expanded);
+            const tight_tools = prev_is_tool and entry.kind == .tool_card and !self.tools_expanded and self.tool_reasoning_mode == .single_line;
+            const needs_gap = entry_index > 0 and !tight_tools;
             if (needs_gap) {
                 try self.rendered_rows.append(self.allocator, .{
                     .text = try self.allocator.dupe(u8, ""),
@@ -508,6 +519,7 @@ pub const App = struct {
                 self.color,
                 self.tools_expanded,
                 self.tool_clock_ms,
+                self.tool_reasoning_mode,
             ),
         };
     }

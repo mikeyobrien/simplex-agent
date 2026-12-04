@@ -10,3 +10,10 @@
 - After building changes to `simplex-agent`, always replace the right-hand sibling Rex pane beside `$REX_BLOCK` with a fresh `./zig-out/bin/simplex-agent` instance (locate the sibling pane in the same window via `rex block ls --json` or `rex session inspect --json`; if none exists, split right with `rex split -b "$REX_BLOCK" --split=right --focus=false`).
 - Always restart it unconditionally (send `$'\x03'` to exit the previous run, then launch `./zig-out/bin/simplex-agent`, or close and re-split in the same location) rather than leaving an older binary running.
 - When the change has user-visible TUI or agent behavior, send a prompt into that restarted pane (`rex send -b <block_id> ...`) that exercises the new behavior and inspect the pane (`rex capture -b <block_id> --trim`) so the user can immediately see what changed working live.
+
+# Task Tracking (TASKS.md)
+
+- Use `TASKS.md` as the single ordered backlog for the current milestone: a `# <milestone>` title, a concise `**Done when:**` outcome statement, and an ordered checklist (`- [ ]` / `- [x]`) where each item states its deliverable and a concrete `**Check:**` or `**Done:**` verification criterion.
+- Read `TASKS.md` before starting milestone work and execute items in dependency order unless the user directs otherwise.
+- Mark a checklist item `- [x]` only after its stated check passes end-to-end.
+- Record newly discovered follow-up or deferred work in `TASKS.md` rather than leaving TODO comments in source files.

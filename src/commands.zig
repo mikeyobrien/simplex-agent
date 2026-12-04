@@ -1,10 +1,12 @@
 const std = @import("std");
 const app_mod = @import("app.zig");
 const chat_mod = @import("chat.zig");
+const tools_mod = @import("tools.zig");
 
 const App = app_mod.App;
 const LayoutMode = app_mod.LayoutMode;
 const Session = chat_mod.Session;
+const ToolReasoningMode = app_mod.ToolReasoningMode;
 
 pub const Command = union(enum) {
     help,
@@ -14,6 +16,8 @@ pub const Command = union(enum) {
     models,
     layout: ?LayoutMode,
     invalid_layout: []const u8,
+    tool_reasoning: ?ToolReasoningMode,
+    invalid_tool_reasoning: []const u8,
     model: ?[]const u8,
     unknown: []const u8,
 };
@@ -54,13 +58,14 @@ pub const Context = struct {
 
 pub const help_text =
     \\Slash commands:
-    \\  /help, /?           Show available commands
-    \\  /clear, /new        Clear transcript and start a fresh conversation
-    \\  /layout [mode]      Show or switch layout (ordinary, clause_breaks, codeshape)
-    \\  /model [name]       Show or switch the active model
-    \\  /models             List available models from the active provider
-    \\  /status             Show provider, model, layout, and session counts
-    \\  /quit, /exit        Exit simplex
+    \\  /help, /?               Show available commands
+    \\  /clear, /new            Clear transcript and start a fresh conversation
+    \\  /layout [mode]          Show or switch layout (ordinary, clause_breaks, codeshape)
+    \\  /tool-reasoning [mode]  Show or switch tool reasoning (single_line, codeshape)
+    \\  /model [name]           Show or switch the active model
+    \\  /models                 List available models from the active provider
+    \\  /status                 Show provider, model, layout, and session counts
+    \\  /quit, /exit            Exit simplex
 ;
 
 pub fn parse(input: []const u8) ?Command {
@@ -82,6 +87,15 @@ pub fn parse(input: []const u8) ?Command {
         if (arg.len == 0) return .{ .layout = null };
         if (LayoutMode.parse(arg)) |mode| return .{ .layout = mode };
         return .{ .invalid_layout = arg };
+    }
+
+    if (std.ascii.eqlIgnoreCase(name, "tool-reasoning") or
+        std.ascii.eqlIgnoreCase(name, "tool_reasoning") or
+        std.ascii.eqlIgnoreCase(name, "reasoning"))
+    {
+        if (arg.len == 0) return .{ .tool_reasoning = null };
+        if (ToolReasoningMode.parse(arg)) |mode| return .{ .tool_reasoning = mode };
+        return .{ .invalid_tool_reasoning = arg };
     }
 
     if (std.ascii.eqlIgnoreCase(name, "model")) {
@@ -109,11 +123,12 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
         .status => {
             const msg = try std.fmt.allocPrint(
                 ctx.allocator,
-                "Provider: {s} · Model: {s} · Layout: {s} · Messages: {d} · Pending notes: {d}",
+                "Provider: {s} · Model: {s} · Layout: {s} · Tool reasoning: {s} · Messages: {d} · Pending notes: {d}",
                 .{
                     ctx.provider_name,
                     ctx.model_name,
                     layoutName(ctx.app.layout_mode),
+                    ctx.app.tool_reasoning_mode.name(),
                     ctx.session.history.items.len,
                     ctx.app.pendingAnnotationCount(),
                 },
@@ -176,6 +191,30 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
             try ctx.app.appendEntry(.literal, msg);
             return .handled;
         },
+        .tool_reasoning => |maybe_mode| {
+            if (maybe_mode) |mode| {
+                ctx.app.setToolReasoningMode(mode);
+                ctx.session.tools = tools_mod.toolsForMode(mode);
+            }
+            const msg = try std.fmt.allocPrint(
+                ctx.allocator,
+                "Tool reasoning: {s}",
+                .{ctx.app.tool_reasoning_mode.name()},
+            );
+            defer ctx.allocator.free(msg);
+            try ctx.app.appendEntry(.literal, msg);
+            return .handled;
+        },
+        .invalid_tool_reasoning => |raw| {
+            const msg = try std.fmt.allocPrint(
+                ctx.allocator,
+                "Unknown tool reasoning \"{s}\". Choose: single_line, codeshape",
+                .{raw},
+            );
+            defer ctx.allocator.free(msg);
+            try ctx.app.appendEntry(.literal, msg);
+            return .handled;
+        },
         .model => |maybe_model| {
             if (maybe_model) |new_model| {
                 if (ctx.set_model) |setter| {
@@ -230,9 +269,14 @@ test "parses slash commands case-insensitively and leaves regular prompts untouc
     try std.testing.expectEqual(Command.status, parse("/status").?);
     try std.testing.expectEqual(Command{ .layout = .ordinary }, parse("/layout ordinary").?);
     try std.testing.expectEqual(Command{ .layout = null }, parse("/layout").?);
+    try std.testing.expectEqual(Command{ .tool_reasoning = .codeshape }, parse("/tool-reasoning codeshape").?);
+    try std.testing.expectEqual(Command{ .tool_reasoning = .single_line }, parse("/reasoning single_line").?);
+    try std.testing.expectEqual(Command{ .tool_reasoning = null }, parse("/tool-reasoning").?);
 
     const invalid = parse("/layout bogus").?;
     try std.testing.expectEqualStrings("bogus", invalid.invalid_layout);
+    const invalid_reasoning = parse("/tool-reasoning bogus").?;
+    try std.testing.expectEqualStrings("bogus", invalid_reasoning.invalid_tool_reasoning);
 
     const model_cmd = parse("/model gpt-5.3-codex").?;
     try std.testing.expectEqualStrings("gpt-5.3-codex", model_cmd.model.?);
@@ -277,6 +321,11 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
     try std.testing.expectEqual(LayoutMode.ordinary, app.layout_mode);
     try std.testing.expectEqualStrings("Layout: ordinary", app.copyLatest().?);
 
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/tool-reasoning codeshape"));
+    try std.testing.expectEqual(ToolReasoningMode.codeshape, app.tool_reasoning_mode);
+    try std.testing.expectEqualStrings(tools_mod.bash_codeshape_parameters_json, session.tools[0].parameters_json);
+    try std.testing.expectEqualStrings("Tool reasoning: codeshape", app.copyLatest().?);
+
     try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/model gpt-5.3-codex"));
     try std.testing.expectEqualStrings("gpt-5.3-codex", box.current);
     try std.testing.expectEqualStrings("Model set to gpt-5.3-codex", app.copyLatest().?);
@@ -284,6 +333,7 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
     try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/status"));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Provider: chatgpt") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Model: gpt-5.3-codex") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Tool reasoning: codeshape") != null);
 
     try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/nope"));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Unknown command: /nope") != null);

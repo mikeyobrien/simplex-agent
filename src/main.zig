@@ -82,7 +82,52 @@ fn parseCliCommand(args: []const [:0]const u8) CliCommand {
         if (std.mem.eql(u8, sub, "logout")) return .logout;
         if (std.mem.eql(u8, sub, "status")) return .status;
     }
+    if (isChatFlagArgs(args[1..])) return .chat;
     return .help;
+}
+
+fn isChatFlagArgs(args: []const [:0]const u8) bool {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.startsWith(u8, arg, "--tool-reasoning=")) {
+            if (tool_card_mod.ToolReasoningMode.parse(arg["--tool-reasoning=".len..]) == null) return false;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--tool-reasoning")) {
+            if (i + 1 >= args.len) return false;
+            if (tool_card_mod.ToolReasoningMode.parse(args[i + 1]) == null) return false;
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn parseToolReasoningArg(args: []const [:0]const u8) ?tool_card_mod.ToolReasoningMode {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.startsWith(u8, arg, "--tool-reasoning=")) {
+            return tool_card_mod.ToolReasoningMode.parse(arg["--tool-reasoning=".len..]);
+        }
+        if (std.mem.eql(u8, arg, "--tool-reasoning") and i + 1 < args.len) {
+            return tool_card_mod.ToolReasoningMode.parse(args[i + 1]);
+        }
+    }
+    return null;
+}
+
+fn resolveToolReasoningMode(
+    args: []const [:0]const u8,
+    environ_map: *const std.process.Environ.Map,
+) tool_card_mod.ToolReasoningMode {
+    if (args.len > 1) {
+        if (parseToolReasoningArg(args[1..])) |mode| return mode;
+    }
+    const raw = environ_map.get("SIMPLEX_TOOL_REASONING") orelse return .single_line;
+    return tool_card_mod.ToolReasoningMode.parse(raw) orelse .single_line;
 }
 
 fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
@@ -228,11 +273,16 @@ fn runAuthCommand(
             \\simplex-agent - terminal AI chat
             \\
             \\Usage:
-            \\  simplex-agent                    Start interactive chat
-            \\  simplex-agent login              Sign in with ChatGPT OAuth
-            \\  simplex-agent login --no-browser Print OAuth URL without opening browser
-            \\  simplex-agent status             Show ChatGPT OAuth status
-            \\  simplex-agent logout             Remove stored ChatGPT credentials
+            \\  simplex-agent                              Start interactive chat
+            \\  simplex-agent --tool-reasoning <mode>      Set tool reasoning (single_line, codeshape)
+            \\  simplex-agent login                        Sign in with ChatGPT OAuth
+            \\  simplex-agent login --no-browser           Print OAuth URL without opening browser
+            \\  simplex-agent status                       Show ChatGPT OAuth status
+            \\  simplex-agent logout                       Remove stored ChatGPT credentials
+            \\
+            \\Environment:
+            \\  SIMPLEX_LAYOUT=ordinary|clause_breaks|codeshape
+            \\  SIMPLEX_TOOL_REASONING=single_line|codeshape
             \\
         );
         return;
@@ -484,14 +534,18 @@ pub fn main(init: std.process.Init) !void {
     defer active_provider.deinit();
     const provider = active_provider.chatProvider();
 
+    const tool_reasoning_mode = resolveToolReasoningMode(args, init.environ_map);
+
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(init.environ_map.get("NO_COLOR") == null);
     app.setLayoutMode(loadLayoutMode(init.environ_map));
+    app.setToolReasoningMode(tool_reasoning_mode);
 
     var session = Session.init(allocator);
     defer session.deinit();
     session.system_prompt = tools_mod.default_system_prompt;
+    session.tools = tools_mod.toolsForMode(tool_reasoning_mode);
 
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
@@ -597,6 +651,19 @@ test "escape clears selection, discards annotations, jumps back to bottom, and n
 
     const fourth_esc = try runtime.handleEvent(.escape);
     try std.testing.expect(!fourth_esc.dirty and !fourth_esc.quit);
+}
+
+test "parses --tool-reasoning CLI flags for chat mode and rejects invalid values" {
+    const split_args = [_][:0]const u8{ "simplex-agent", "--tool-reasoning", "codeshape" };
+    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&split_args));
+    try std.testing.expectEqual(tool_card_mod.ToolReasoningMode.codeshape, parseToolReasoningArg(split_args[1..]).?);
+
+    const eq_args = [_][:0]const u8{ "simplex-agent", "--tool-reasoning=single_line" };
+    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&eq_args));
+    try std.testing.expectEqual(tool_card_mod.ToolReasoningMode.single_line, parseToolReasoningArg(eq_args[1..]).?);
+
+    const bad_args = [_][:0]const u8{ "simplex-agent", "--tool-reasoning", "invalid" };
+    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&bad_args));
 }
 
 test {
