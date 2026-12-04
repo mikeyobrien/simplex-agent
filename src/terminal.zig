@@ -315,7 +315,12 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         if (std.mem.eql(u8, params, "4") or std.mem.eql(u8, params, "8")) return .{ .scroll = .bottom };
         if (std.mem.eql(u8, params, "5")) return .{ .scroll = .up_page };
         if (std.mem.eql(u8, params, "6")) return .{ .scroll = .down_page };
+        if (std.mem.eql(u8, params, "27;5;99") or std.mem.eql(u8, params, "27;5;67")) return .quit;
         return null;
+    }
+
+    if (final_byte == 'u') {
+        if (parseCsiUEvent(params)) |event| return event;
     }
 
     if (parseSgrPacket(params, final_byte)) |packet| {
@@ -323,6 +328,34 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         if (decodeSgrMouse(packet)) |mouse| return .{ .mouse = mouse };
     }
 
+    return null;
+}
+
+fn parseCsiUEvent(params: []const u8) ?Event {
+    var parts = std.mem.splitScalar(u8, params, ';');
+    const code_field = parts.next() orelse return null;
+    const mod_field = parts.next();
+
+    const code_end = std.mem.indexOfScalar(u8, code_field, ':') orelse code_field.len;
+    const codepoint = std.fmt.parseInt(u32, code_field[0..code_end], 10) catch return null;
+
+    var modifier: u32 = 1;
+    if (mod_field) |raw_mod| {
+        const mod_end = std.mem.indexOfScalar(u8, raw_mod, ':') orelse raw_mod.len;
+        modifier = std.fmt.parseInt(u32, raw_mod[0..mod_end], 10) catch return null;
+    }
+    const mods = modifier -| 1;
+    const has_ctrl = (mods & 4) != 0;
+
+    if (has_ctrl and (codepoint == 'c' or codepoint == 'C')) return .quit;
+    if (mods == 0) {
+        return switch (codepoint) {
+            27 => .escape,
+            13 => .submit,
+            127, 8 => .backspace,
+            else => null,
+        };
+    }
     return null;
 }
 
@@ -485,6 +518,12 @@ test "parses SGR mouse wheel and keyboard navigation into scroll events" {
     try std.testing.expectEqual(Event{ .scroll = .bottom }, parseCsiEvent("", 'F').?);
     try std.testing.expectEqual(Event{ .scroll = .top }, parseCsiEvent("1", '~').?);
     try std.testing.expectEqual(Event{ .scroll = .bottom }, parseCsiEvent("4", '~').?);
+    try std.testing.expectEqual(Event.quit, parseCsiEvent("99;5", 'u').?);
+    try std.testing.expectEqual(Event.quit, parseCsiEvent("67;5:1", 'u').?);
+    try std.testing.expectEqual(Event.quit, parseCsiEvent("27;5;99", '~').?);
+    try std.testing.expectEqual(Event.escape, parseCsiEvent("27", 'u').?);
+    try std.testing.expectEqual(Event.submit, parseCsiEvent("13", 'u').?);
+    try std.testing.expectEqual(Event.backspace, parseCsiEvent("127", 'u').?);
 }
 
 test "decodes burst of buffered SGR scroll events without extra reads" {

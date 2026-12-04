@@ -280,6 +280,11 @@ pub const TurnWorker = struct {
         return self.active != null;
     }
 
+    pub fn hasInFlightThreads(self: *TurnWorker) bool {
+        self.reapRetired();
+        return self.active != null or self.retired.items.len > 0;
+    }
+
     pub fn start(
         self: *TurnWorker,
         io: std.Io,

@@ -400,9 +400,6 @@ pub fn main(init: std.process.Init) !void {
     defer active_provider.deinit();
     const provider = active_provider.chatProvider();
 
-    var terminal = try Terminal.init();
-    defer terminal.deinit();
-
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(init.environ_map.get("NO_COLOR") == null);
@@ -417,26 +414,35 @@ pub fn main(init: std.process.Init) !void {
     var screen = Screen.init(allocator);
     defer screen.deinit();
 
-    var runtime = Runtime{
-        .io = io,
-        .provider = provider,
-        .app = &app,
-        .session = &session,
-        .worker = &worker,
-        .screen = &screen,
-        .window = terminal.windowSize(),
-        .last_spinner_ms = std.Io.Clock.awake.now(io).toMilliseconds(),
-    };
+    {
+        var terminal = try Terminal.init();
+        defer terminal.deinit();
 
-    try screen_mod.enterAltScreen(io);
-    defer screen_mod.leaveAltScreenAndPrintViewport(io, &app, runtime.window) catch {};
+        var runtime = Runtime{
+            .io = io,
+            .provider = provider,
+            .app = &app,
+            .session = &session,
+            .worker = &worker,
+            .screen = &screen,
+            .window = terminal.windowSize(),
+            .last_spinner_ms = std.Io.Clock.awake.now(io).toMilliseconds(),
+        };
 
-    try runtime.render();
+        try screen_mod.enterAltScreen(io);
+        defer screen_mod.leaveAltScreenAndPrintViewport(io, &app, runtime.window) catch {};
 
-    while (try terminal.nextEvent(worker.wakeFd(), runtime.nextPollTimeoutMs())) |first_event| {
-        const outcome = try runtime.processBatch(&terminal, first_event);
-        if (outcome.quit) break;
-        if (outcome.dirty) try runtime.render();
+        try runtime.render();
+
+        while (try terminal.nextEvent(worker.wakeFd(), runtime.nextPollTimeoutMs())) |first_event| {
+            const outcome = try runtime.processBatch(&terminal, first_event);
+            if (outcome.quit) break;
+            if (outcome.dirty) try runtime.render();
+        }
+    }
+
+    if (worker.hasInFlightThreads()) {
+        std.process.exit(0);
     }
 }
 
