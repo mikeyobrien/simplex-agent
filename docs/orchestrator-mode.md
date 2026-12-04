@@ -51,6 +51,10 @@ Keep **finished**, **seen**, and **handled** distinct. A worker finishing delive
 
 A completion for the main thread becomes a follow-on associated with its originating request. If the conversation is busy, park it and update the row in place. Never steal focus, move the cursor, submit the draft, or inject text into a turn in progress. At a clean turn boundary the main assistant can summarize the result, ask for a decision, or send it for rework. Collect child completions into one reviewable outcome per request; unrelated results remain individually accessible. Clear the row only when no work or decision is outstanding and no unread result remains.
 
+Worker questions appear in the main conversation with the job number and title. Type `/answer #7 <your decision>` in the regular composer. You can omit the number when only one worker is waiting. With multiple pending questions, an untargeted `/answer` asks you to name a worker and sends nothing. Ordinary chat goes to the foreground as usual.
+
+For a routine main-thread completion, the assistant reports the result with its delegation link in final prose. Only then does the item clear automatically; the linked transcript remains available. An interrupted report leaves the item Ready, and reopening the app lets the foreground report it again. Failures do not clear automatically.
+
 ## Inspecting a delegation from chat
 
 **Decision: accepted for orchestrator v1.** Reading a transcript is passive. Steering is one explicitly targeted instruction: send or cancel, then return to reading. No persistent worker composer or extra confirmation for an in-scope instruction. The main thread remains the conversation.

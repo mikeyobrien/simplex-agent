@@ -7,6 +7,7 @@ const block_stream = @import("../codeshape/block_stream.zig");
 const chat_mod = @import("chat.zig");
 const codemode_mod = @import("codemode.zig");
 const codeshape_mod = @import("../codeshape/codeshape.zig");
+const delegation_ui = @import("../tui/delegation_ui.zig");
 const event_log = @import("../journal/event_log.zig");
 const mcp_manager = @import("../mcp/manager.zig");
 const provider_mod = @import("../providers/provider.zig");
@@ -366,6 +367,7 @@ const ActiveTurn = struct {
     acp: ?*acp_client.AcpClient = null,
     request_offset: ?event_log.Offset = null,
     inbox: std.ArrayList(ParkedInput) = .empty,
+    claimed_handoffs: std.ArrayList(ReadyInput) = .empty,
     has_initial_user: bool = true,
     model_parked_count: usize = 0,
     notify_write_fd: std.posix.fd_t,
@@ -540,6 +542,11 @@ const ActiveTurn = struct {
                         else => return error.EventLogWriteFailed,
                     } orelse continue;
                     defer self.allocator.free(evidence);
+                    try self.claimed_handoffs.ensureUnusedCapacity(self.allocator, 1);
+                    self.claimed_handoffs.appendAssumeCapacity(.{
+                        .store = ready.store,
+                        .event = .{ .id = try self.allocator.dupe(u8, ready.event.id), .rev = ready.event.rev },
+                    });
                     try self.appendHandoffEvidence(working, ready.event, evidence);
                 },
             }
@@ -1246,6 +1253,8 @@ const ActiveTurn = struct {
         self.produced_messages.deinit(self.allocator);
         for (self.inbox.items) |input| input.deinit(self.allocator);
         self.inbox.deinit(self.allocator);
+        for (self.claimed_handoffs.items) |ready| ready.event.deinit(self.allocator);
+        self.claimed_handoffs.deinit(self.allocator);
         self.reasoning_stream.deinit(self.allocator);
         self.text_stream.deinit(self.allocator);
         freeOwnedMessages(self.allocator, self.messages);
@@ -1925,10 +1934,33 @@ pub const TurnWorker = struct {
             break :blk true;
         } else |_| false;
 
+        var reported: std.ArrayList(ReadyInput) = .empty;
+        defer reported.deinit(self.allocator);
+        if (result) |response| {
+            if (turn.claimed_handoffs.items.len > 0) {
+                const store = turn.claimed_handoffs.items[0].store;
+                const prose = try delegation_ui.preprocessAssistantProse(self.allocator, response.text, store, 80);
+                defer prose.deinit(self.allocator);
+                for (turn.claimed_handoffs.items) |ready| {
+                    const link_len = "[[delegation:]]".len + ready.event.id.len;
+                    if (std.mem.trim(u8, response.text, " \t\r\n").len <= link_len) continue;
+                    for (prose.occurrences) |occurrence| {
+                        if (!std.mem.eql(u8, occurrence.delegation_id, ready.event.id)) continue;
+                        try reported.append(self.allocator, ready);
+                        break;
+                    }
+                }
+            }
+        } else |_| {}
         const detail_slice = turn.last_error_detail.slice();
         try session.applyResultWithDetail(app, result, if (detail_slice.len > 0) detail_slice else null, turn.has_initial_user);
         if (succeeded) {
             try app.appendTurnSummary(turn.turn_elapsed_ms);
+        }
+        for (reported.items) |ready| {
+            _ = ready.store.finishReadyReport(ready.event) catch {
+                try app.appendNotice("The worker report is visible, but its Work status could not be updated.");
+            };
         }
         return true;
     }

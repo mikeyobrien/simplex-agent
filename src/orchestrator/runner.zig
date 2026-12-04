@@ -32,8 +32,8 @@ pub const foreground_system_prompt =
     "For investigations, multi-step jobs, or uncertain work, call codemode with delegate.start({ title, goal, recipient, nextAction, isolation }) " ++
     "and immediately acknowledge the handoff using the returned [[delegation:<id>]] reference token so control returns to the composer. " ++
     "Use isolation: 'worktree' for parallel code-editing jobs so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'readonly' for audits. " ++
-    "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.answer(id, response), delegate.done(id), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
-    "When you receive a delegation_ready or delegation_failed handoff for the main thread, synthesize or route the result for the user and call delegate.done(id) once accepted so finished jobs clear from the Work bar (or delegate.steer(id, instruction) for rework). " ++
+    "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
+    "Report delegation_ready results in your final response with their exact [[delegation:id]] reference. Ready jobs clear only after that report is displayed. Use delegate.steer(id, instruction) for rework. Report delegation_failed without hiding it. Worker questions appear directly for the user; never infer or submit approval. " ++
     "Cite delegations in prose using exact [[delegation:<id>]] tokens (never inside code spans when linking, never fabricate IDs). " ++
     "If a user steer is ambiguous across multiple active jobs, ask which job they mean instead of guessing. " ++
     "Reading or steering never resolves a pending approval; only an explicit user decision answers a needs_you blocker.";
@@ -961,29 +961,16 @@ pub const Orchestrator = struct {
         if (args.len < 2 or args[0] != .string or args[1] != .string) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.answer(idOrHandle, response) requires two strings"), .is_type_error = true } };
         }
-        const receipt = self.store.answer(args[0].string, args[1].string) catch |err| {
-            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "answer failed: {s}", .{@errorName(err)}) } };
-        };
-        defer receipt.deinit(allocator);
-        self.signalWake();
-        const text = try receipt.formatAlloc(allocator);
-        defer allocator.free(text);
-        return .{ .json = try std.json.Stringify.valueAlloc(allocator, .{
-            .id = receipt.id,
-            .rev = receipt.rev,
-            .receipt = text,
-        }, .{}) };
+        _ = self;
+        return .{ .err = .{ .message = try allocator.dupe(u8, "Only the user can answer a pending worker question. Ask them to use /answer in the composer.") } };
     }
 
     fn handleDelegateDone(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
         if (args.len < 1 or args[0] != .string) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.done(idOrHandle) requires a string"), .is_type_error = true } };
         }
-        _ = self.store.markHandled(args[0].string) catch |err| {
-            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "done failed: {s}", .{@errorName(err)}) } };
-        };
-        self.signalWake();
-        return .{ .json = try allocator.dupe(u8, "{\"ok\":true,\"state\":\"handled\"}") };
+        _ = self;
+        return .{ .err = .{ .message = try allocator.dupe(u8, "Report the result in your final response with its exact [[delegation:id]] reference; the Work bar updates after the report.") } };
     }
 
     fn handleDelegateCancel(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {

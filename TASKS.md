@@ -36,7 +36,7 @@
 - [ ] **Split ACP turn execution out of `src/agent/turn_worker.zig` into `src/acp/turn.zig`.** Move `runAcpTurn`, `AcpTurnTracker`, delta context handoff, ACP journal mirroring, and parking-lot sync out of `src/agent/turn_worker.zig` so native `codemode` and ACP turn execution live in clean peer modules. **Check:** `src/agent/turn_worker.zig` drops substantially in size and `zig build lint-check && zig build test` pass.
 - [ ] **Extract shared NDJSON child-process stdio transport (`src/stdio_rpc.zig`).** Deduplicate `pgid=0` macOS-safe process spawn, `poll()` loops over stdout+stderr, NDJSON line framing, stderr ring buffer draining, `writeStreaming` loops, and `SIGTERM`→`SIGKILL` process-group teardown shared between `src/mcp/transport_stdio.zig` and `src/acp/client.zig`. **Check:** both MCP stdio and ACP client integration/cancellation tests pass through the shared transport with zero regressions.
 - [ ] **Simplify JSON-RPC 2.0 builders across `src/acp/protocol.zig`, `src/mcp/protocol.zig`, and `src/mcp/recall_server.zig`.** Replace verbose manual `jw.objectField` / `jw.write` JSON-RPC frame construction with compact anonymous-struct `std.json.Stringify.valueAlloc` helpers. **Check:** all ACP, MCP, and `mcp serve` protocol unit tests pass with identical wire output.
-- [ ] **Unify shared HTTP/SSE streaming helpers across `src/providers/openai_compat.zig` and `src/providers/chatgpt_provider.zig`.** Extract common SSE `data:` line framing, status-code error mapping, and streaming response reader boilerplate into a shared provider helper module. **Check:** all `openai_compat` and `chatgpt_provider` streaming and error-mapping unit tests pass.
+- [x] **Unify shared HTTP/SSE streaming helpers across `src/providers/openai_compat.zig` and `src/providers/chatgpt_provider.zig`.** Extract common SSE `data:` line framing, status-code error mapping, and streaming response reader boilerplate into a shared provider helper module. **Check:** all `openai_compat` and `chatgpt_provider` streaming and error-mapping unit tests pass.
 
 ## P3: Post-launch roadmap (v0.3+)
 
@@ -46,6 +46,12 @@
 - [ ] **Prototype and benchmark per-call `codemode` workspace diffs.** See [the design and prior art](docs/codemode-diffs.md). **Check:** an already-dirty file shows only the call-window delta without changing the real index; large-repo no-op and edit fixtures quantify latency and preview limits before default enablement.
 - [ ] **Verify click routing and prototype Rex file links.** See [the Rex integration design](docs/rex-integration.md). **Check:** a physical click opens exactly one right-hand editor pane at the requested line; drag, web links, and non-Rex behavior are unchanged.
 - [ ] **Suppress residual `manage_task` tool declaration in `agy acp` when `tools: []` (blocked upstream).** Verified via live `agy acp` probes that `tools: []`, `disallowedTools: [manage_task]`, and `excludeTools: [manage_task]` in `agent.md` are all ignored for `manage_task` and `agy acp` has no CLI flag to disable it; prompt-level prohibition in `simplex/agent.md` remains in place until upstream `agy` supports suppressing `manage_task` when `run_command` is excluded. **Check:** `agy acp --agent simplex` probe reports zero Antigravity built-in shell/task tools in its tool declarations.
+
+## Orchestrator recovery
+
+- [x] **Show worker decisions and report routine completions in the main conversation.** **Done:** scripted tests verify normal chat, explicit versus ambiguous answers, and report-gated clearance; the Rex preview verified two questions and a targeted composer reply.
+- [x] **Bound silent background provider requests.** **Done:** a localhost SSE regression verifies timeout failure, socket closure, and reuse of the worker slot.
+- [ ] **Reconcile the recovered native-turn consolidation with orchestration.** **Check:** retain handoff delivery, delegation cards, and journal replay while removing the duplicate synchronous loop; run the full tests and the recall benchmark. The isolated consolidation is preserved on the native-turn integration branch, not applied on top of the live orchestrator.
 
 ## Completed
 
