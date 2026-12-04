@@ -12,6 +12,7 @@ const codemode_mod = @import("codemode.zig");
 const commands_mod = @import("commands.zig");
 const composer_mod = @import("composer.zig");
 const config_mod = @import("config.zig");
+const editor_mod = @import("editor.zig");
 const event_log_mod = @import("event_log.zig");
 const recall_mod = @import("recall.zig");
 const instructions_mod = @import("instructions.zig");
@@ -599,6 +600,9 @@ const Runtime = struct {
     config_paths: []const []const u8 = &.{},
     config_store: ?*ConfigStore = null,
     stats_registry_path: ?[]const u8 = null,
+    environ_map: ?*const std.process.Environ.Map = null,
+    terminal: ?*Terminal = null,
+    editor_cmd_override: ?[]const u8 = null,
     app: *App,
     session: *Session,
     worker: *TurnWorker,
@@ -684,6 +688,47 @@ const Runtime = struct {
             },
             .toggle_tools => {
                 if (self.app.toggleToolsExpanded()) {
+                    outcome.dirty = true;
+                }
+            },
+            .open_editor => {
+                if (!self.app.hasSelection()) {
+                    const initial = try self.app.expandPendingText(self.allocator);
+                    defer self.allocator.free(initial);
+
+                    if (self.terminal) |term| {
+                        screen_mod.suspendAltScreen(self.io) catch {};
+                        term.suspendRawMode();
+                    }
+                    defer if (self.terminal) |term| {
+                        term.resumeRawMode();
+                        screen_mod.resumeAltScreen(self.io) catch {};
+                        self.window = term.windowSize();
+                        self.screen.invalidate();
+                    };
+
+                    const edited = if (self.editor_cmd_override) |cmd|
+                        editor_mod.editTextWithCommand(
+                            self.allocator,
+                            self.io,
+                            cmd,
+                            editor_mod.resolveTempDir(self.environ_map),
+                            initial,
+                        )
+                    else
+                        editor_mod.editText(self.allocator, self.io, self.environ_map, initial);
+
+                    if (edited) |text| {
+                        defer self.allocator.free(text);
+                        self.app.replacePendingText(text);
+                    } else |err| {
+                        const notice = switch (err) {
+                            error.EditorExitedNonZero => "External editor exited with non-zero status; prompt unchanged.",
+                            error.SpawnFailed => "Could not launch external editor; prompt unchanged.",
+                            else => "External editor failed; prompt unchanged.",
+                        };
+                        try self.app.appendEntry(.literal, notice);
+                    }
                     outcome.dirty = true;
                 }
             },
@@ -909,6 +954,7 @@ pub fn main(init: std.process.Init) !void {
     var session = Session.init(allocator);
     defer session.deinit();
     session.system_prompt = loaded_instructions.system_prompt;
+    session.provider_name = active_provider.providerName();
     session.tools = tools_mod.toolsForMode(opts.tool_reasoning);
     session.reasoning_effort = opts.effort;
 
@@ -916,6 +962,7 @@ pub fn main(init: std.process.Init) !void {
         .provider = active_provider.providerName(),
         .model = active_provider.modelName(),
         .effort = opts.effort.wireName(),
+        .layout = @tagName(opts.layout),
     }) catch |err| {
         std.log.err("cannot open .simplex/sessions/: {s}", .{@errorName(err)});
         return err;
@@ -950,6 +997,8 @@ pub fn main(init: std.process.Init) !void {
             .config_paths = loaded_config.paths,
             .config_store = &config_store,
             .stats_registry_path = stats_registry_path,
+            .environ_map = init.environ_map,
+            .terminal = &terminal,
             .app = &app,
             .session = &session,
             .worker = &worker,
@@ -1062,6 +1111,51 @@ test "parses --tool-reasoning CLI flags for chat mode and rejects invalid values
     try std.testing.expectEqual(provider_mod.ReasoningEffort.high, parseChatFlags(effort_args[1..]).?.effort.?.level);
 }
 
+test "Ctrl-G expands pasted prompt into external editor, pipes edits back, and preserves draft on failure" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var concrete = OpenAiCompatProvider.init(.{
+        .base_url = default_base_url,
+        .model = default_model,
+    });
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .provider = concrete.chatProvider(),
+        .editor_cmd_override = "sh -c 'orig=$(cat \"$1\"); printf \"%s\\nedited in vim\\n\" \"$orig\" > \"$1\"' _",
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 24, .cols = 80 },
+        .last_spinner_ms = 0,
+    };
+
+    _ = app.addPendingSlice("intro: ");
+    _ = try app.addPastedText("line1\nline2");
+
+    const ok_outcome = try runtime.handleEvent(.open_editor);
+    try std.testing.expect(ok_outcome.dirty and !ok_outcome.quit);
+    try std.testing.expectEqualStrings("intro: line1\nline2\nedited in vim", app.pendingText());
+    try std.testing.expectEqual(@as(usize, 0), app.composer.pasted_blocks.items.len);
+    try std.testing.expectEqual(app.pendingText().len, app.composer.cursor);
+
+    runtime.editor_cmd_override = "sh -c 'printf \"discarded\" > \"$1\"; exit 1' _";
+    const fail_outcome = try runtime.handleEvent(.open_editor);
+    try std.testing.expect(fail_outcome.dirty and !fail_outcome.quit);
+    try std.testing.expectEqualStrings("intro: line1\nline2\nedited in vim", app.pendingText());
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "prompt unchanged") != null);
+}
+
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(annotations_mod);
@@ -1076,6 +1170,7 @@ test {
     std.testing.refAllDecls(commands_mod);
     std.testing.refAllDecls(composer_mod);
     std.testing.refAllDecls(config_mod);
+    std.testing.refAllDecls(editor_mod);
     std.testing.refAllDecls(event_log_mod);
     std.testing.refAllDecls(recall_mod);
     std.testing.refAllDecls(instructions_mod);

@@ -120,6 +120,7 @@ pub const Usage = struct {
     prompt_tokens: ?u64 = null,
     completion_tokens: ?u64 = null,
     reasoning_tokens: ?u64 = null,
+    cached_tokens: ?u64 = null,
 };
 
 pub const ChatResponse = struct {

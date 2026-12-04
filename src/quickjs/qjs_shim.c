@@ -42,10 +42,21 @@ static JSValue js_host_bash(JSContext *ctx, JSValueConst this_val, int argc, JSV
     const char *cmd = JS_ToCStringLen(ctx, &cmd_len, argv[0]);
     if (!cmd) return JS_EXCEPTION;
 
+    const char *reason = NULL;
+    size_t reason_len = 0;
+    if (argc >= 2 && JS_IsString(argv[1])) {
+        reason = JS_ToCStringLen(ctx, &reason_len, argv[1]);
+        if (!reason) {
+            JS_FreeCString(ctx, cmd);
+            return JS_EXCEPTION;
+        }
+    }
+
     SimplexQjsBashOut res;
     memset(&res, 0, sizeof(res));
-    st->host->on_bash(st->host->ctx, cmd, cmd_len, &res);
+    st->host->on_bash(st->host->ctx, cmd, cmd_len, reason ? reason : "", reason_len, &res);
     JS_FreeCString(ctx, cmd);
+    if (reason) JS_FreeCString(ctx, reason);
 
     if (res.fatal_error != 0) {
         st->fatal_error = res.fatal_error;
@@ -96,19 +107,37 @@ static JSValue js_host_recall(JSContext *ctx, JSValueConst this_val, int argc, J
     if (!query) return JS_EXCEPTION;
 
     size_t limit = 5;
+    const char *reason = NULL;
+    size_t reason_len = 0;
     if (argc >= 2 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
-        int32_t lim = 5;
-        if (JS_ToInt32(ctx, &lim, argv[1]) < 0) {
+        if (JS_IsString(argv[1])) {
+            reason = JS_ToCStringLen(ctx, &reason_len, argv[1]);
+            if (!reason) {
+                JS_FreeCString(ctx, query);
+                return JS_EXCEPTION;
+            }
+        } else {
+            int32_t lim = 5;
+            if (JS_ToInt32(ctx, &lim, argv[1]) < 0) {
+                JS_FreeCString(ctx, query);
+                return JS_EXCEPTION;
+            }
+            limit = lim > 0 ? (size_t)lim : 0;
+        }
+    }
+    if (argc >= 3 && !reason && JS_IsString(argv[2])) {
+        reason = JS_ToCStringLen(ctx, &reason_len, argv[2]);
+        if (!reason) {
             JS_FreeCString(ctx, query);
             return JS_EXCEPTION;
         }
-        limit = lim > 0 ? (size_t)lim : 0;
     }
 
     SimplexQjsRecallOut res;
     memset(&res, 0, sizeof(res));
-    st->host->on_recall(st->host->ctx, query, query_len, limit, &res);
+    st->host->on_recall(st->host->ctx, query, query_len, limit, reason ? reason : "", reason_len, &res);
     JS_FreeCString(ctx, query);
+    if (reason) JS_FreeCString(ctx, reason);
 
     if (res.fatal_error != 0) {
         st->fatal_error = res.fatal_error;

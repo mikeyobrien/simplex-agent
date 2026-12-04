@@ -638,6 +638,11 @@ pub const ResponsesSseAccumulator = struct {
                 const u = usage_val.object;
                 self.usage.prompt_tokens = getU64(u, "input_tokens");
                 self.usage.completion_tokens = getU64(u, "output_tokens");
+                if (u.get("input_tokens_details")) |in_details| {
+                    if (in_details == .object) {
+                        self.usage.cached_tokens = getU64(in_details.object, "cached_tokens");
+                    }
+                }
                 if (u.get("output_tokens_details")) |details_val| {
                     if (details_val == .object) {
                         self.usage.reasoning_tokens = getU64(details_val.object, "reasoning_tokens");

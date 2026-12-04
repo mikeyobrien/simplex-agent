@@ -32,9 +32,9 @@ const c = struct {
     pub const SimplexQjsHost = extern struct {
         ctx: ?*anyopaque,
         is_cancelled: *const fn (?*anyopaque) callconv(.c) bool,
-        on_bash: *const fn (?*anyopaque, [*]const u8, usize, *SimplexQjsBashOut) callconv(.c) void,
+        on_bash: *const fn (?*anyopaque, [*]const u8, usize, [*]const u8, usize, *SimplexQjsBashOut) callconv(.c) void,
         on_bash_free: *const fn (?*anyopaque, *SimplexQjsBashOut) callconv(.c) void,
-        on_recall: *const fn (?*anyopaque, [*]const u8, usize, usize, *SimplexQjsRecallOut) callconv(.c) void,
+        on_recall: *const fn (?*anyopaque, [*]const u8, usize, usize, [*]const u8, usize, *SimplexQjsRecallOut) callconv(.c) void,
         on_recall_free: *const fn (?*anyopaque, *SimplexQjsRecallOut) callconv(.c) void,
     };
 
@@ -78,12 +78,19 @@ pub const ExecutionResult = struct {
     }
 };
 
+pub const HostObserver = struct {
+    ctx: *anyopaque,
+    onToolStarted: *const fn (ctx: *anyopaque, card: tools_mod.ToolCard) void,
+    onToolFinished: *const fn (ctx: *anyopaque, card: tools_mod.ToolCard) void,
+};
+
 pub const HostOptions = struct {
     workspace: ?std.Io.Dir = null,
     journal: ?*event_log.SessionWriter = null,
     execution_offset: ?event_log.Offset = null,
     call_id: []const u8 = "",
     cancelled: *const std.atomic.Value(bool),
+    observer: ?HostObserver = null,
 };
 
 pub fn extractCodemodeCode(allocator: std.mem.Allocator, arguments_json: []const u8) error{OutOfMemory}!?[]u8 {
@@ -95,7 +102,16 @@ pub fn extractCodemodeCode(allocator: std.mem.Allocator, arguments_json: []const
 
     if (parsed.value != .object) return null;
     const obj = parsed.value.object;
-    if (obj.count() != 1) return null;
+    if (obj.count() == 0 or obj.count() > 2) return null;
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        if (!std.mem.eql(u8, entry.key_ptr.*, "code") and !std.mem.eql(u8, entry.key_ptr.*, "reasoning")) {
+            return null;
+        }
+    }
+    if (obj.get("reasoning")) |reason_val| {
+        if (reason_val != .string) return null;
+    }
     const code_val = obj.get("code") orelse return null;
     if (code_val != .string) return null;
     if (std.mem.trim(u8, code_val.string, " \t\r\n").len == 0) return null;
@@ -123,14 +139,116 @@ const HostContext = struct {
         return self.opts.cancelled.load(.acquire);
     }
 
+    fn emitNestedBashStart(self: *HostContext, command: []const u8, now_ms: i64) void {
+        const obs = self.opts.observer orelse return;
+        const tool_name = self.allocator.dupe(u8, "bash") catch return;
+        const reason_copy = self.allocator.dupe(u8, "") catch {
+            self.allocator.free(tool_name);
+            return;
+        };
+        const cmd_copy = self.allocator.dupe(u8, command) catch {
+            self.allocator.free(tool_name);
+            self.allocator.free(reason_copy);
+            return;
+        };
+        const out_copy = self.allocator.dupe(u8, "") catch {
+            self.allocator.free(tool_name);
+            self.allocator.free(reason_copy);
+            self.allocator.free(cmd_copy);
+            return;
+        };
+        obs.onToolStarted(obs.ctx, .{
+            .tool_name = tool_name,
+            .reasoning = reason_copy,
+            .command = cmd_copy,
+            .output = out_copy,
+            .state = .running,
+            .started_at_ms = now_ms,
+            .depth = 1,
+        });
+    }
+
+    fn emitNestedBashFinish(
+        self: *HostContext,
+        command: []const u8,
+        bash_result: tools_mod.BashResult,
+        elapsed_ms: u64,
+    ) void {
+        const obs = self.opts.observer orelse return;
+        const tool_name = self.allocator.dupe(u8, "bash") catch return;
+        const reason_copy = self.allocator.dupe(u8, "") catch {
+            self.allocator.free(tool_name);
+            return;
+        };
+        const cmd_copy = self.allocator.dupe(u8, command) catch {
+            self.allocator.free(tool_name);
+            self.allocator.free(reason_copy);
+            return;
+        };
+        const out_copy = formatBashPreview(self.allocator, bash_result.stdout, bash_result.stderr) catch {
+            self.allocator.free(tool_name);
+            self.allocator.free(reason_copy);
+            self.allocator.free(cmd_copy);
+            return;
+        };
+        obs.onToolFinished(obs.ctx, .{
+            .tool_name = tool_name,
+            .reasoning = reason_copy,
+            .command = cmd_copy,
+            .output = out_copy,
+            .state = if (bash_result.exit_code == 0) .success else .failed,
+            .exit_code = bash_result.exit_code,
+            .elapsed_ms = elapsed_ms,
+            .depth = 1,
+        });
+    }
+
+    fn emitNestedRecallFinish(
+        self: *HostContext,
+        query: []const u8,
+        hits: []const recall_mod.Hit,
+        elapsed_ms: u64,
+    ) void {
+        const obs = self.opts.observer orelse return;
+        const tool_name = self.allocator.dupe(u8, "recall") catch return;
+        const noun = if (hits.len == 1) "match" else "matches";
+        const reason_copy = std.fmt.allocPrint(self.allocator, "\"{s}\" ({d} {s})", .{ query, hits.len, noun }) catch {
+            self.allocator.free(tool_name);
+            return;
+        };
+        const cmd_copy = self.allocator.dupe(u8, "") catch {
+            self.allocator.free(tool_name);
+            self.allocator.free(reason_copy);
+            return;
+        };
+        const out_copy = formatRecallPreview(self.allocator, query, hits) catch {
+            self.allocator.free(tool_name);
+            self.allocator.free(reason_copy);
+            self.allocator.free(cmd_copy);
+            return;
+        };
+        obs.onToolFinished(obs.ctx, .{
+            .tool_name = tool_name,
+            .reasoning = reason_copy,
+            .command = cmd_copy,
+            .output = out_copy,
+            .state = .success,
+            .elapsed_ms = elapsed_ms,
+            .depth = 1,
+        });
+    }
+
     fn onBashCb(
         raw_ctx: ?*anyopaque,
         cmd_ptr: [*]const u8,
         cmd_len: usize,
+        reason_ptr: [*]const u8,
+        reason_len: usize,
         out: *c.SimplexQjsBashOut,
     ) callconv(.c) void {
         const self: *HostContext = @ptrCast(@alignCast(raw_ctx.?));
         const command = cmd_ptr[0..cmd_len];
+        const reasoning = std.mem.trim(u8, reason_ptr[0..reason_len], " \t\r\n");
         const started = std.Io.Clock.awake.now(self.io);
 
         if (self.opts.cancelled.load(.acquire)) {
@@ -147,12 +265,15 @@ const HostContext = struct {
                 .execution = exec_off,
                 .command = command,
                 .call_id = self.opts.call_id,
+                .reasoning = if (reasoning.len > 0) reasoning else null,
                 .cwd = writer.cwd,
             } }) catch {
                 out.*.fatal_error = fatal_log_write;
                 return;
             };
         } else null;
+
+        self.emitNestedBashStart(command, started.toMilliseconds());
 
         const bash_result = tools_mod.runBashWithWorkspace(
             self.allocator,
@@ -196,6 +317,8 @@ const HostContext = struct {
             };
         }
 
+        self.emitNestedBashFinish(command, bash_result, elapsed_ms);
+
         self.bash_calls += 1;
         if (self.active_bash) |prev| prev.deinit(self.allocator);
         self.active_bash = bash_result;
@@ -234,10 +357,13 @@ const HostContext = struct {
         query_ptr: [*]const u8,
         query_len: usize,
         limit: usize,
+        reason_ptr: [*]const u8,
+        reason_len: usize,
         out: *c.SimplexQjsRecallOut,
     ) callconv(.c) void {
         const self: *HostContext = @ptrCast(@alignCast(raw_ctx.?));
         const query = query_ptr[0..query_len];
+        _ = reason_ptr[0..reason_len];
         const started = std.Io.Clock.awake.now(self.io);
 
         if (self.opts.cancelled.load(.acquire)) {
@@ -316,6 +442,7 @@ const HostContext = struct {
             out.*.fatal_error = fatal_oom;
             return;
         };
+        self.emitNestedRecallFinish(query, hits, elapsed_ms);
         if (self.active_recall_json) |prev| self.allocator.free(prev);
         self.active_recall_json = encoded;
         self.invoked_recall = true;
@@ -337,6 +464,36 @@ const HostContext = struct {
         }
     }
 };
+
+fn formatBashPreview(allocator: std.mem.Allocator, stdout: []const u8, stderr: []const u8) error{OutOfMemory}![]u8 {
+    const out_trim = std.mem.trimEnd(u8, stdout, "\r\n");
+    const err_trim = std.mem.trimEnd(u8, stderr, "\r\n");
+    if (out_trim.len > 0 and err_trim.len > 0) {
+        return std.fmt.allocPrint(allocator, "{s}\nstderr:\n{s}", .{ out_trim, err_trim });
+    }
+    if (out_trim.len > 0) return allocator.dupe(u8, out_trim);
+    if (err_trim.len > 0) return allocator.dupe(u8, err_trim);
+    return allocator.dupe(u8, "");
+}
+
+fn formatRecallPreview(
+    allocator: std.mem.Allocator,
+    query: []const u8,
+    hits: []const recall_mod.Hit,
+) error{OutOfMemory}![]u8 {
+    if (hits.len == 0) {
+        return std.fmt.allocPrint(allocator, "No recall matches for \"{s}\".", .{query});
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (hits, 0..) |h, idx| {
+        if (idx > 0) try out.appendSlice(allocator, "\n\n");
+        const clean = std.mem.trim(u8, h.snippet, " \t\r\n");
+        const preview = if (clean.len > 120) clean[0..120] else clean;
+        try out.print(allocator, "{d}. {s}\n   {s}", .{ idx + 1, @tagName(h.kind), preview });
+    }
+    return out.toOwnedSlice(allocator);
+}
 
 fn encodeRecallHitsJson(allocator: std.mem.Allocator, hits: []const recall_mod.Hit) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);

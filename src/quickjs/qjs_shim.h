@@ -31,9 +31,24 @@ typedef struct {
 } SimplexQjsRecallOut;
 
 typedef bool (*SimplexQjsCancelFn)(void *ctx);
-typedef void (*SimplexQjsBashFn)(void *ctx, const char *cmd_ptr, size_t cmd_len, SimplexQjsBashOut *out);
+typedef void (*SimplexQjsBashFn)(
+    void *ctx,
+    const char *cmd_ptr,
+    size_t cmd_len,
+    const char *reason_ptr,
+    size_t reason_len,
+    SimplexQjsBashOut *out
+);
 typedef void (*SimplexQjsBashFreeFn)(void *ctx, SimplexQjsBashOut *out);
-typedef void (*SimplexQjsRecallFn)(void *ctx, const char *query_ptr, size_t query_len, size_t limit, SimplexQjsRecallOut *out);
+typedef void (*SimplexQjsRecallFn)(
+    void *ctx,
+    const char *query_ptr,
+    size_t query_len,
+    size_t limit,
+    const char *reason_ptr,
+    size_t reason_len,
+    SimplexQjsRecallOut *out
+);
 typedef void (*SimplexQjsRecallFreeFn)(void *ctx, SimplexQjsRecallOut *out);
 
 typedef struct {

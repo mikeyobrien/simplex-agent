@@ -1329,6 +1329,10 @@ pub const App = struct {
         self.composer.clear(self.allocator);
     }
 
+    pub fn replacePendingText(self: *App, text: []const u8) void {
+        self.composer.setText(self.allocator, text);
+    }
+
     pub fn clearTranscript(self: *App) void {
         for (self.entries.items) |entry| {
             self.allocator.free(entry.text);

@@ -136,6 +136,11 @@ pub const help_text =
     \\  /stats [session|project|global]          Show read-only RPG-style historical stats (default: project)
     \\  /status                                  Show provider, model, layout, and session counts
     \\  /quit, /exit                             Exit simplex
+    \\
+    \\Shortcuts:
+    \\  Ctrl+G                                   Edit current prompt in $VISUAL / $EDITOR
+    \\  Ctrl+O                                   Expand or collapse tool outputs
+    \\  Esc / Ctrl+C                             Cancel active turn or quit
 ;
 
 pub fn parse(input: []const u8) ?Command {
@@ -280,6 +285,7 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
                     .provider = ctx.provider_name,
                     .model = ctx.model_name,
                     .effort = (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName(),
+                    .layout = @tagName(ctx.app.layout_mode),
                 }) catch {};
             }
             return .handled;
@@ -599,7 +605,8 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
                 }
             else
                 stats_mod.Report{ .scope = scope };
-            const sheet = try stats_mod.formatCharacterSheet(ctx.allocator, report);
+            defer report.deinit(ctx.allocator);
+            const sheet = try stats_mod.formatStats(ctx.allocator, report, ctx.app.color);
             defer ctx.allocator.free(sheet);
             try ctx.app.appendEntry(.literal, sheet);
             return .handled;
@@ -709,6 +716,7 @@ fn recallKindLabel(kind: @TypeOf(@as(@import("event_log.zig").Entry, undefined).
         .bash_result => "bash result",
         .execution_result => "result",
         .park_event => "parked",
+        .turn_end => "turn end",
         .session_start => "session",
         .execution => "exec",
         .recall_call => "recall",
@@ -869,7 +877,7 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
 
     try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/tool-reasoning codeshape"));
     try std.testing.expectEqual(ToolReasoningMode.codeshape, app.tool_reasoning_mode);
-    try std.testing.expectEqualStrings(tools_mod.codemode_parameters_json, session.tools[0].parameters_json);
+    try std.testing.expectEqualStrings(tools_mod.codemode_codeshape_parameters_json, session.tools[0].parameters_json);
     try std.testing.expectEqualStrings("Tool reasoning: codeshape", app.copyLatest().?);
 
     try std.testing.expect(!app.show_reasoning);
@@ -901,9 +909,11 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Tool reasoning: codeshape") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Instructions (1):\n  /repo/AGENTS.md") != null);
 
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/effort medium"));
+    try std.testing.expectEqual(ReasoningEffort.medium, session.reasoning_effort.?);
     try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/effort default"));
-    try std.testing.expectEqual(config_mod.default_effort, session.reasoning_effort.?);
-    try std.testing.expectEqualStrings("Effort: medium", app.copyLatest().?);
+    try std.testing.expectEqual(ReasoningEffort.high, session.reasoning_effort.?);
+    try std.testing.expectEqualStrings("Effort: high", app.copyLatest().?);
 
     try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/nope"));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Unknown command: /nope") != null);
@@ -989,15 +999,23 @@ test "/stats renders read-only character sheets for session, project, and global
         .model_name = "stub",
     };
 
+    const codeshape = @import("codeshape.zig");
+
     try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/stats"));
-    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Character Sheet · Project") != null);
-    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "TOP_SECRET_USER_PROMPT") == null);
+    const proj_plain = try codeshape.stripAnsi(allocator, app.copyLatest().?);
+    defer allocator.free(proj_plain);
+    try std.testing.expect(std.mem.indexOf(u8, proj_plain, "Stats · Project") != null);
+    try std.testing.expect(std.mem.indexOf(u8, proj_plain, "TOP_SECRET_USER_PROMPT") == null);
 
     try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/stats session"));
-    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Character Sheet · Session") != null);
+    const sess_plain = try codeshape.stripAnsi(allocator, app.copyLatest().?);
+    defer allocator.free(sess_plain);
+    try std.testing.expect(std.mem.indexOf(u8, sess_plain, "Stats · Session") != null);
 
     try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/stats global"));
-    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Character Sheet · Global") != null);
+    const glob_plain = try codeshape.stripAnsi(allocator, app.copyLatest().?);
+    defer allocator.free(glob_plain);
+    try std.testing.expect(std.mem.indexOf(u8, glob_plain, "Stats · Global") != null);
 
     try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/stats bogus"));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Unknown stats scope") != null);

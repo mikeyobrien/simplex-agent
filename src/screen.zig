@@ -197,6 +197,14 @@ pub fn enterAltScreen(io: std.Io) !void {
     try writeStdout(io, ansi.enter_alt_screen ++ ansi.enable_mouse ++ ansi.enable_bracketed_paste);
 }
 
+pub fn suspendAltScreen(io: std.Io) !void {
+    try writeStdout(io, ansi.disable_bracketed_paste ++ ansi.disable_mouse ++ ansi.show_cursor ++ ansi.leave_alt_screen);
+}
+
+pub fn resumeAltScreen(io: std.Io) !void {
+    try writeStdout(io, ansi.enter_alt_screen ++ ansi.enable_mouse ++ ansi.enable_bracketed_paste);
+}
+
 pub fn leaveAltScreenAndPrintViewport(io: std.Io, app: *App, window: Window) !void {
     try writeStdout(io, ansi.disable_bracketed_paste ++ ansi.disable_mouse ++ ansi.show_cursor ++ ansi.leave_alt_screen);
 

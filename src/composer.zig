@@ -438,6 +438,11 @@ pub const Composer = struct {
         self.revision += 1;
     }
 
+    pub fn setText(self: *Composer, allocator: std.mem.Allocator, input: []const u8) void {
+        self.clear(allocator);
+        _ = self.addSlice(allocator, input);
+    }
+
     pub fn visualLineCount(self: *const Composer, available_cols: usize) usize {
         var iter = VisualLineIter.init(self.text(), available_cols);
         var count: usize = 0;

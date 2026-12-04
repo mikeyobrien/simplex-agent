@@ -23,6 +23,7 @@ pub const Usage = struct {
     prompt_tokens: ?u64 = null,
     completion_tokens: ?u64 = null,
     reasoning_tokens: ?u64 = null,
+    cached_tokens: ?u64 = null,
 };
 
 pub const SessionStart = struct {
@@ -31,8 +32,16 @@ pub const SessionStart = struct {
     provider: []const u8 = "",
     model: []const u8 = "",
     effort: ?[]const u8 = null,
+    layout: ?[]const u8 = null,
+    tz_offset_min: ?i16 = null,
     git_branch: ?[]const u8 = null,
     git_head: ?[]const u8 = null,
+};
+
+pub const TurnOutcome = enum {
+    completed,
+    cancelled,
+    failed,
 };
 
 pub const UserRequestSource = enum {
@@ -63,6 +72,7 @@ pub const Event = union(enum) {
     user_request: UserRequest,
     model_reply: struct {
         model: []const u8,
+        provider: ?[]const u8 = null,
         kind: enum { answer, codemode, tool_calls },
         text: []const u8,
         tool_calls: []const ToolCall = &.{},
@@ -80,6 +90,8 @@ pub const Event = union(enum) {
         value: []const u8,
         failed: bool,
         invoked_recall: bool = false,
+        elapsed_ms: u64 = 0,
+        bash_calls: usize = 0,
     },
     bash_call: struct {
         execution: Offset,
@@ -118,6 +130,12 @@ pub const Event = union(enum) {
         item_id: ?usize = null,
         message: ?[]const u8 = null,
         remaining_count: usize = 0,
+    },
+    turn_end: struct {
+        request: Offset,
+        outcome: TurnOutcome,
+        elapsed_ms: u64 = 0,
+        model_calls: usize = 0,
     },
 };
 
@@ -645,6 +663,7 @@ pub const Log = struct {
         recall_call: struct { execution: Offset },
         recall_result: struct { call: Offset },
         park_event: struct { execution: Offset },
+        turn_end: struct { request: Offset },
     };
 
     const RecoveryRecord = struct {
@@ -750,6 +769,7 @@ pub const Log = struct {
             .recall_call => |e| .{ e.execution, .execution, false },
             .recall_result => |e| .{ e.call, .recall_call, true },
             .park_event => |e| .{ e.execution, .execution, false },
+            .turn_end => |e| .{ e.request, .user_request, false },
         };
         const i = self.find(parent[0]) orelse return error.InvalidLink;
         const entry = self.entries.items[i];
@@ -785,6 +805,7 @@ pub const Log = struct {
             .recall_call => |e| .{ e.execution, .execution, false },
             .recall_result => |e| .{ e.call, .recall_call, true },
             .park_event => |e| .{ e.execution, .execution, false },
+            .turn_end => |e| .{ e.request, .user_request, false },
         };
         const i = self.find(parent[0]) orelse return error.InvalidLink;
         const entry = self.entries.items[i];
@@ -932,6 +953,7 @@ pub const SessionWriter = struct {
         if (merged.cwd.len == 0) merged.cwd = ws.cwd;
         if (merged.git_branch == null) merged.git_branch = ws.git_branch;
         if (merged.git_head == null) merged.git_head = ws.git_head;
+        if (merged.tz_offset_min == null) merged.tz_offset_min = detectLocalTzOffsetMin(io);
 
         const session_off = try log.startSessionWithMeta(merged);
         return .{
@@ -982,6 +1004,7 @@ pub const SessionWriter = struct {
         if (merged.cwd.len == 0) merged.cwd = self.cwd;
         if (merged.git_branch == null) merged.git_branch = self.git_branch;
         if (merged.git_head == null) merged.git_head = self.git_head;
+        if (merged.tz_offset_min == null) merged.tz_offset_min = detectLocalTzOffsetMin(io);
 
         const next_session = next_log.startSessionWithMeta(merged) catch return error.EventLogWriteFailed;
         self.log.close();
@@ -1133,6 +1156,34 @@ fn openLocked(io: Io, dir: Dir, filename: []const u8) !File {
             else => return err,
         };
     }
+}
+
+const PosixTm = extern struct {
+    tm_sec: c_int = 0,
+    tm_min: c_int = 0,
+    tm_hour: c_int = 0,
+    tm_mday: c_int = 0,
+    tm_mon: c_int = 0,
+    tm_year: c_int = 0,
+    tm_wday: c_int = 0,
+    tm_yday: c_int = 0,
+    tm_isdst: c_int = 0,
+    tm_gmtoff: c_long = 0,
+    tm_zone: ?[*:0]const u8 = null,
+};
+
+extern "c" fn localtime_r(timer: *const c_long, result: *PosixTm) ?*PosixTm;
+
+pub fn detectLocalTzOffsetMin(io: Io) ?i16 {
+    if (comptime builtin.os.tag == .macos or builtin.os.tag == .linux) {
+        const secs: c_long = @intCast(@divTrunc(std.Io.Clock.real.now(io).toMilliseconds(), 1000));
+        var tm_val: PosixTm = .{};
+        if (localtime_r(&secs, &tm_val) != null) {
+            const mins = @divTrunc(tm_val.tm_gmtoff, 60);
+            if (mins >= -840 and mins <= 840) return @intCast(mins);
+        }
+    }
+    return null;
 }
 
 pub fn syncDir(io: Io, dir: Dir) !void {

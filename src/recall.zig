@@ -399,7 +399,7 @@ fn loadCandidates(
 fn isIndexableKind(kind: std.meta.Tag(event_log.Event)) bool {
     return switch (kind) {
         .user_request, .model_reply, .bash_call, .bash_result, .execution_result, .park_event => true,
-        .session_start, .execution, .recall_call, .recall_result => false,
+        .session_start, .execution, .recall_call, .recall_result, .turn_end => false,
     };
 }
 
@@ -461,7 +461,7 @@ fn extractEventText(allocator: Allocator, event: event_log.Event) error{OutOfMem
         },
         .execution_result => |e| allocator.dupe(u8, std.mem.trim(u8, e.value, " \t\r\n")),
         .park_event => |p| if (p.message) |m| allocator.dupe(u8, m) else allocator.dupe(u8, ""),
-        .session_start, .execution, .recall_call, .recall_result => allocator.dupe(u8, ""),
+        .session_start, .execution, .recall_call, .recall_result, .turn_end => allocator.dupe(u8, ""),
     };
 }
 

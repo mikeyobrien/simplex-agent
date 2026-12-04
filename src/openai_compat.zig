@@ -312,6 +312,10 @@ const WireChoice = struct {
     message: ?WireResponseMessage = null,
 };
 
+const WirePromptDetails = struct {
+    cached_tokens: ?u64 = null,
+};
+
 const WireCompletionDetails = struct {
     reasoning_tokens: ?u64 = null,
 };
@@ -319,6 +323,7 @@ const WireCompletionDetails = struct {
 const WireUsage = struct {
     prompt_tokens: ?u64 = null,
     completion_tokens: ?u64 = null,
+    prompt_tokens_details: ?WirePromptDetails = null,
     completion_tokens_details: ?WireCompletionDetails = null,
 };
 
@@ -394,6 +399,7 @@ pub fn parseChatResponse(
         .prompt_tokens = u.prompt_tokens,
         .completion_tokens = u.completion_tokens,
         .reasoning_tokens = if (u.completion_tokens_details) |d| d.reasoning_tokens else null,
+        .cached_tokens = if (u.prompt_tokens_details) |d| d.cached_tokens else null,
     } else .{};
 
     return .{
@@ -516,6 +522,7 @@ pub const SseAccumulator = struct {
                 .prompt_tokens = u.prompt_tokens,
                 .completion_tokens = u.completion_tokens,
                 .reasoning_tokens = if (u.completion_tokens_details) |d| d.reasoning_tokens else null,
+                .cached_tokens = if (u.prompt_tokens_details) |d| d.cached_tokens else null,
             };
         }
 

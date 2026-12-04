@@ -9,6 +9,7 @@ const key = struct {
     const ctrl_a: u8 = 1;
     const ctrl_c: u8 = 3;
     const ctrl_e: u8 = 5;
+    const ctrl_g: u8 = 7;
     const ctrl_o: u8 = 15;
     const ctrl_u: u8 = 21;
     const ctrl_w: u8 = 23;
@@ -66,6 +67,7 @@ pub const Event = union(enum) {
     cursor_end,
     submit,
     toggle_tools,
+    open_editor,
     paste_start,
     paste_end,
     paste_clipboard,
@@ -193,6 +195,24 @@ pub const Terminal = struct {
         }
     }
 
+    pub fn suspendRawMode(self: *Terminal) void {
+        if (self.saved_termios) |original| {
+            std.posix.tcsetattr(self.stdin_fd, .FLUSH, original) catch {};
+        }
+    }
+
+    pub fn resumeRawMode(self: *Terminal) void {
+        if (self.saved_termios) |original| {
+            applyRawMode(self.stdin_fd, original) catch {};
+        }
+        self.input.start = 0;
+        self.input.end = 0;
+        self.in_paste = false;
+        self.paste_saw_cr = false;
+        self.resize_watcher.drain();
+        self.last_window = detectWindow();
+    }
+
     pub fn windowSize(self: *const Terminal) Window {
         return self.last_window;
     }
@@ -263,6 +283,7 @@ pub const Terminal = struct {
             key.ctrl_a => .cursor_home,
             key.ctrl_c => .quit,
             key.ctrl_e => .cursor_end,
+            key.ctrl_g => .open_editor,
             key.ctrl_o => .toggle_tools,
             key.ctrl_u => .kill_line,
             key.ctrl_w => .delete_word,
@@ -302,6 +323,11 @@ fn enterRawModeIfTty(fd: std.posix.fd_t) !?std.posix.termios {
         else => return err,
     };
 
+    try applyRawMode(fd, original);
+    return original;
+}
+
+fn applyRawMode(fd: std.posix.fd_t, original: std.posix.termios) !void {
     var raw = original;
     raw.iflag.ICRNL = false;
     raw.iflag.IXON = false;
@@ -312,8 +338,6 @@ fn enterRawModeIfTty(fd: std.posix.fd_t) !?std.posix.termios {
     raw.cc[@backingInt(std.posix.V.MIN)] = 1;
     raw.cc[@backingInt(std.posix.V.TIME)] = 0;
     try std.posix.tcsetattr(fd, .FLUSH, raw);
-
-    return original;
 }
 
 fn decodePasteEscape(input: *InputBuffer, stdin_fd: std.posix.fd_t) bool {
@@ -412,6 +436,7 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         if (std.mem.eql(u8, params, "6")) return .{ .scroll = .down_page };
         if (std.mem.eql(u8, params, "27;2;13") or std.mem.eql(u8, params, "27;3;13")) return .{ .char = '\n' };
         if (std.mem.eql(u8, params, "27;5;99") or std.mem.eql(u8, params, "27;5;67")) return .quit;
+        if (std.mem.eql(u8, params, "27;5;103") or std.mem.eql(u8, params, "27;5;71")) return .open_editor;
         if (std.mem.eql(u8, params, "27;5;111") or std.mem.eql(u8, params, "27;5;79")) return .toggle_tools;
         return null;
     }
@@ -448,6 +473,7 @@ fn parseCsiUEvent(params: []const u8) ?Event {
     if (has_ctrl and (codepoint == 'a' or codepoint == 'A')) return .cursor_home;
     if (has_ctrl and (codepoint == 'c' or codepoint == 'C')) return .quit;
     if (has_ctrl and (codepoint == 'e' or codepoint == 'E')) return .cursor_end;
+    if (has_ctrl and (codepoint == 'g' or codepoint == 'G')) return .open_editor;
     if (has_ctrl and (codepoint == 'j' or codepoint == 'J')) return .{ .char = '\n' };
     if (has_ctrl and (codepoint == 'o' or codepoint == 'O')) return .toggle_tools;
     if (has_ctrl and (codepoint == 'u' or codepoint == 'U')) return .kill_line;
@@ -700,4 +726,17 @@ test "decodes bracketed paste with multiline CRLF, UTF-8, and embedded Ctrl-C wi
     try std.testing.expectEqual(Event.delete_forward, parseCsiEvent("3", '~').?);
     try std.testing.expectEqual(Event.cursor_home, parseCsiEvent("97;5", 'u').?);
     try std.testing.expectEqual(Event.cursor_end, parseCsiEvent("101;5", 'u').?);
+    try std.testing.expectEqual(Event.open_editor, parseCsiEvent("103;5", 'u').?);
+    try std.testing.expectEqual(Event.open_editor, parseCsiEvent("71;5:1", 'u').?);
+    try std.testing.expectEqual(Event.open_editor, parseCsiEvent("27;5;103", '~').?);
+
+    var ctrl_g_term = Terminal{
+        .stdin_fd = -1,
+        .saved_termios = null,
+        .resize_watcher = .{},
+        .last_window = .{},
+    };
+    ctrl_g_term.input.data[0] = 7;
+    ctrl_g_term.input.end = 1;
+    try std.testing.expectEqual(Event.open_editor, ctrl_g_term.tryNextBufferedEvent().?);
 }

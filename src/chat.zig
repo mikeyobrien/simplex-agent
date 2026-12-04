@@ -187,12 +187,14 @@ const UiUpdate = union(enum) {
     finish_stream: []u8,
     tool_started: tools_mod.ToolCard,
     tool_finished: tools_mod.ToolCard,
+    nested_tool_started: tools_mod.ToolCard,
+    nested_tool_finished: tools_mod.ToolCard,
     parked_count: usize,
 
     fn deinit(self: UiUpdate, allocator: std.mem.Allocator) void {
         switch (self) {
             .reasoning_prefix, .finish_reasoning, .stream_prefix, .finish_stream => |text| allocator.free(text),
-            .tool_started, .tool_finished => |card| card.deinit(allocator),
+            .tool_started, .tool_finished, .nested_tool_started, .nested_tool_finished => |card| card.deinit(allocator),
             .thinking_started, .parked_count => {},
         }
     }
@@ -204,10 +206,12 @@ pub const Session = struct {
     journal: ?*event_log.SessionWriter = null,
     tools: []const ToolDefinition = tools_mod.default_tools[0..],
     system_prompt: ?[]const u8 = null,
+    provider_name: ?[]const u8 = null,
     reasoning_effort: ?provider_mod.ReasoningEffort = null,
     reasoning_entry_index: ?usize = null,
     streaming_entry_index: ?usize = null,
     active_tool_entry_index: ?usize = null,
+    active_nested_tool_entry_index: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator) Session {
         return .{ .allocator = allocator };
@@ -377,11 +381,37 @@ pub const Session = struct {
                 const start_card = try tools_mod.makeRunningCard(self.allocator, io, call);
                 const tool_idx = try app.upsertToolCard(null, start_card);
 
+                const SyncObserver = struct {
+                    app: *App,
+                    nested_idx: ?usize = null,
+
+                    fn onStart(ctx: *anyopaque, card: tools_mod.ToolCard) void {
+                        const obs: *@This() = @ptrCast(@alignCast(ctx));
+                        obs.nested_idx = obs.app.upsertToolCard(null, card) catch blk: {
+                            card.deinit(obs.app.allocator);
+                            break :blk null;
+                        };
+                    }
+
+                    fn onFinish(ctx: *anyopaque, card: tools_mod.ToolCard) void {
+                        const obs: *@This() = @ptrCast(@alignCast(ctx));
+                        _ = obs.app.upsertToolCard(obs.nested_idx, card) catch {
+                            card.deinit(obs.app.allocator);
+                        };
+                        obs.nested_idx = null;
+                    }
+                };
+                var sync_obs = SyncObserver{ .app = app };
                 const exec_res = codemode_mod.execute(self.allocator, io, code, .{
                     .workspace = if (self.journal) |w| w.workspace else null,
                     .journal = self.journal,
                     .call_id = call.id,
                     .cancelled = &never_cancelled,
+                    .observer = .{
+                        .ctx = &sync_obs,
+                        .onToolStarted = SyncObserver.onStart,
+                        .onToolFinished = SyncObserver.onFinish,
+                    },
                 }) catch |err| {
                     try self.applyResult(app, err);
                     return;
@@ -440,6 +470,7 @@ pub const Session = struct {
         self.reasoning_entry_index = null;
         self.streaming_entry_index = null;
         self.active_tool_entry_index = null;
+        self.active_nested_tool_entry_index = null;
     }
 
     fn appendTrimmedReasoning(app: *App, reasoning: ?[]const u8) error{OutOfMemory}!void {
@@ -489,11 +520,21 @@ pub const Session = struct {
                 app.setBusyPhase(.working);
                 self.reasoning_entry_index = null;
                 self.streaming_entry_index = null;
+                self.active_nested_tool_entry_index = null;
                 self.active_tool_entry_index = try app.upsertToolCard(null, try card.clone(app.allocator));
             },
             .tool_finished => |card| {
                 self.active_tool_entry_index = try app.upsertToolCard(self.active_tool_entry_index, try card.clone(app.allocator));
                 self.active_tool_entry_index = null;
+                self.active_nested_tool_entry_index = null;
+            },
+            .nested_tool_started => |card| {
+                app.setBusyPhase(.working);
+                self.active_nested_tool_entry_index = try app.upsertToolCard(null, try card.clone(app.allocator));
+            },
+            .nested_tool_finished => |card| {
+                _ = try app.upsertToolCard(self.active_nested_tool_entry_index, try card.clone(app.allocator));
+                self.active_nested_tool_entry_index = null;
             },
             .parked_count => |count| app.setParkedCount(count),
         }
@@ -642,6 +683,7 @@ const ActiveTurn = struct {
     provider: ChatProvider,
     system_prompt: ?[]const u8,
     tools: []const ToolDefinition,
+    provider_name: ?[]const u8 = null,
     reasoning_effort: ?provider_mod.ReasoningEffort = null,
     messages: []OwnedMessage,
     produced_messages: std.ArrayList(OwnedMessage) = .empty,
@@ -660,6 +702,16 @@ const ActiveTurn = struct {
     ui_updates: std.ArrayList(UiUpdate) = .empty,
     result: ?(TurnError!ChatResponse) = null,
     thread: std.Thread = undefined,
+
+    fn onNestedToolStarted(ctx: *anyopaque, card: tools_mod.ToolCard) void {
+        const self: *ActiveTurn = @ptrCast(@alignCast(ctx));
+        _ = self.pushUiUpdate(.{ .nested_tool_started = card });
+    }
+
+    fn onNestedToolFinished(ctx: *anyopaque, card: tools_mod.ToolCard) void {
+        const self: *ActiveTurn = @ptrCast(@alignCast(ctx));
+        _ = self.pushUiUpdate(.{ .nested_tool_finished = card });
+    }
 
     fn pushUiUpdate(self: *ActiveTurn, update: UiUpdate) bool {
         self.mutex.lockUncancelable(self.io);
@@ -803,12 +855,34 @@ const ActiveTurn = struct {
         return self.inbox.items.len > 0;
     }
 
+    fn recordTurnEnd(self: *ActiveTurn, outcome: event_log.TurnOutcome, elapsed_ms: u64, model_calls: usize) void {
+        const journal = self.journal orelse return;
+        const req = self.request_offset orelse return;
+        _ = journal.append(.{ .turn_end = .{
+            .request = req,
+            .outcome = outcome,
+            .elapsed_ms = elapsed_ms,
+            .model_calls = model_calls,
+        } }) catch {};
+    }
+
     fn run(self: *ActiveTurn) void {
+        const turn_started = std.Io.Clock.awake.now(self.io);
         defer {
             self.completed.store(true, .release);
             WakePipe.notifyFd(self.notify_write_fd);
         }
-        self.result = self.runLoop();
+        var model_calls: usize = 0;
+        const res = self.runLoop(&model_calls);
+        const signed = turn_started.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds();
+        const turn_elapsed_ms: u64 = if (signed > 0) @intCast(signed) else 0;
+        if (res) |_| {
+            self.recordTurnEnd(.completed, turn_elapsed_ms, model_calls);
+        } else |err| {
+            const outcome: event_log.TurnOutcome = if (err == error.Cancelled or self.cancelled.load(.acquire)) .cancelled else .failed;
+            self.recordTurnEnd(outcome, turn_elapsed_ms, model_calls);
+        }
+        self.result = res;
     }
 
     fn appendTurnMessage(
@@ -896,16 +970,19 @@ const ActiveTurn = struct {
         }
         const maybe_usage: ?event_log.Usage = if (response.usage.prompt_tokens != null or
             response.usage.completion_tokens != null or
-            response.usage.reasoning_tokens != null)
+            response.usage.reasoning_tokens != null or
+            response.usage.cached_tokens != null)
             .{
                 .prompt_tokens = response.usage.prompt_tokens,
                 .completion_tokens = response.usage.completion_tokens,
                 .reasoning_tokens = response.usage.reasoning_tokens,
+                .cached_tokens = response.usage.cached_tokens,
             }
         else
             null;
         return try journal.append(.{ .model_reply = .{
             .model = response.model,
+            .provider = self.provider_name,
             .kind = if (calls.len == 0)
                 .answer
             else if (calls.len == 1 and std.mem.eql(u8, calls[0].name, "codemode"))
@@ -924,7 +1001,7 @@ const ActiveTurn = struct {
         } });
     }
 
-    fn runLoop(self: *ActiveTurn) TurnError!ChatResponse {
+    fn runLoop(self: *ActiveTurn, model_calls: *usize) TurnError!ChatResponse {
         var parking_lot = tools_mod.ParkingLot{};
         defer parking_lot.deinit(self.allocator);
 
@@ -952,6 +1029,7 @@ const ActiveTurn = struct {
             defer self.allocator.free(wire);
 
             const call_started = std.Io.Clock.awake.now(self.io);
+            model_calls.* += 1;
             self.mutex.lockUncancelable(self.io);
             self.call_started_ts = call_started;
             self.first_token_ms = null;
@@ -1068,6 +1146,11 @@ const ActiveTurn = struct {
                     .execution_offset = exec_off,
                     .call_id = call.id,
                     .cancelled = &self.cancelled,
+                    .observer = .{
+                        .ctx = self,
+                        .onToolStarted = ActiveTurn.onNestedToolStarted,
+                        .onToolFinished = ActiveTurn.onNestedToolFinished,
+                    },
                 });
                 defer exec_res.deinit(self.allocator);
 
@@ -1077,6 +1160,8 @@ const ActiveTurn = struct {
                         .value = exec_res.value,
                         .failed = exec_res.failed,
                         .invoked_recall = exec_res.invoked_recall,
+                        .elapsed_ms = exec_res.elapsed_ms,
+                        .bash_calls = exec_res.bash_calls,
                     } });
                 }
 
@@ -1215,6 +1300,7 @@ pub const TurnWorker = struct {
             .provider = provider,
             .system_prompt = session.system_prompt,
             .tools = session.tools,
+            .provider_name = session.provider_name,
             .reasoning_effort = session.reasoning_effort,
             .messages = snapshot,
             .journal = session.journal,
@@ -1698,7 +1784,10 @@ test "a Bash turn feeds output back to the model and reopens with durable linked
     defer log.close();
     const events = try log.offsets(allocator, 0);
     defer allocator.free(events);
-    try std.testing.expectEqual(@as(usize, 7), events.len);
+    try std.testing.expectEqual(@as(usize, 8), events.len);
+    const turn_end = try log.read(allocator, events[7]);
+    defer turn_end.deinit();
+    try std.testing.expectEqual(event_log.TurnOutcome.completed, turn_end.value.event.turn_end.outcome);
     const request = try log.read(allocator, events[1]);
     defer request.deinit();
     try std.testing.expectEqualStrings("run echo", request.value.event.user_request.text);
@@ -2696,4 +2785,106 @@ test "shared history payloads keep worker snapshot intact across live history mu
     }
     _ = try worker.pollCompletion(&session, &app);
     try std.testing.expect(fake2.saw_expected.load(.acquire));
+}
+
+test "codemode displays script reasoning and live nested bash and recall cards with Markdown reasoning and journaled reasoning" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    _ = try journal.append(.{ .user_request = .{ .text = "prior note about xyzzymarker" } });
+
+    const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
+        .{
+            .id = "cm_nested_1",
+            .name = "codemode",
+            .arguments = "{\"reasoning\":\"Check workspace and recall **nested** context\",\"code\":\"const b = bash('echo nested_ok --long-arg-for-truncation **keep_stars**'); const h = recall('xyzzymarker', 3); return b.stdout.trim() + ':' + h.length;\"}",
+        },
+    };
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .text = "", .tool_calls = &calls } },
+        .{ .reply = "Verified nested cards." },
+    };
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "scripted", &steps);
+    defer fake.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setToolReasoningMode(.codeshape);
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "check nested cards");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+    try waitForTurn(&worker, &session, &app);
+
+    try app.prepareLayout(52);
+    var saw_parent = false;
+    var saw_nested_bash = false;
+    var saw_nested_recall = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.indexOf(u8, row.plain, "λ Check workspace and recall nested context") != null) {
+            saw_parent = true;
+            try std.testing.expect(std.mem.indexOf(u8, row.text, codeshape_mod.palette.bold) != null);
+        }
+        if (std.mem.startsWith(u8, row.plain, "  $ echo nested_ok")) {
+            saw_nested_bash = true;
+            try std.testing.expect(codeshape_mod.displayWidth(row.plain) <= 52);
+            try std.testing.expect(std.mem.indexOf(u8, row.plain, "…") != null);
+        }
+        if (std.mem.indexOf(u8, row.plain, "  ? \"xyzzymarker\" (1 match)") != null) {
+            saw_nested_recall = true;
+        }
+    }
+    try std.testing.expect(saw_parent);
+    try std.testing.expect(saw_nested_bash);
+    try std.testing.expect(saw_nested_recall);
+
+    try app.prepareLayout(100);
+    var saw_literal_stars = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.indexOf(u8, row.plain, "  $ echo nested_ok --long-arg-for-truncation **keep_stars**") != null) {
+            saw_literal_stars = true;
+        }
+    }
+    try std.testing.expect(saw_literal_stars);
+
+    _ = app.toggleToolsExpanded();
+    try app.prepareLayout(90);
+    var saw_nested_output = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.indexOf(u8, row.plain, "nested_ok") != null) saw_nested_output = true;
+    }
+    try std.testing.expect(saw_nested_output);
+
+    const offsets = try journal.log.offsets(allocator, journal.session);
+    defer allocator.free(offsets);
+    var saw_turn_end = false;
+    var saw_exec_bash_calls = false;
+    var saw_tz = false;
+    for (offsets) |off| {
+        const rec = try journal.log.read(allocator, off);
+        defer rec.deinit();
+        switch (rec.value.event) {
+            .session_start => |s| {
+                if (s.tz_offset_min != null) saw_tz = true;
+            },
+            .execution_result => |er| {
+                if (er.bash_calls == 1) saw_exec_bash_calls = true;
+            },
+            .turn_end => |te| {
+                if (te.outcome == .completed and te.model_calls == 2) saw_turn_end = true;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_turn_end);
+    try std.testing.expect(saw_exec_bash_calls);
+    try std.testing.expect(saw_tz);
 }

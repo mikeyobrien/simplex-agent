@@ -36,15 +36,36 @@ pub const park_codeshape_parameters_json =
     \\{"type":"object","properties":{"reasoning":{"type":"string","description":"Clear 1-2 Markdown sentences explaining why you are parking, listing, or clearing this item in context; use `inline code` for commands/symbols and **bold** sparingly if needed."},"action":{"type":"string","enum":["add","clear","list"],"description":"Action on the parking lot: add a message to hold for later in this turn, clear an addressed item (by id, or omit id to clear all), or list parked items. Defaults to add."},"message":{"type":"string","description":"The user message or follow-up item to park (required when action is add)."},"id":{"type":"integer","description":"Parked item ID to clear (optional when action is clear; omit to clear all)."}},"required":["reasoning"],"additionalProperties":false}
 ;
 
-pub const codemode_parameters_json =
-    \\{"type":"object","properties":{"code":{"type":"string","description":"JavaScript function body executed in a sandboxed QuickJS context with synchronous bash(command) and recall(query, limit) host functions. Return a value to send back as the tool result."}},"required":["code"],"additionalProperties":false}
-;
+pub const codemode_parameters_json = codemodeParametersJson(
+    "Short imperative Markdown phrase (<=12 words) stating what this script checks or changes. Start directly with an action verb; never use first-person openers like I'll, I will, I'm, Let me, or We'll. Wrap key commands/files in inline code backticks (like `zig build test`) and use **bold** sparingly. Example: Read `AGENTS.md` and locate the default effort setting.",
+);
+
+pub const codemode_codeshape_parameters_json = codemodeParametersJson(
+    "In 1-2 imperative Markdown sentences, state what this script checks or changes and why. Start directly with an action verb; never use first-person openers like I'll, I will, I'm, Let me, or We'll. Wrap key commands/files in inline code backticks (like `git diff` or `src/main.zig`) and use **bold** sparingly when emphasis helps. Example: Check `TASKS.md` and update the default effort fallback in `src/config.zig`.",
+);
+
+fn codemodeParametersJson(comptime reasoning_description: []const u8) []const u8 {
+    return "{\"type\":\"object\",\"properties\":{\"reasoning\":{\"type\":\"string\",\"description\":\"" ++
+        reasoning_description ++
+        "\"},\"code\":{\"type\":\"string\",\"description\":\"JavaScript function body executed in a sandboxed QuickJS context with synchronous bash(command) and recall(query, limit) host functions. Return a value to send back as the tool result.\"}},\"required\":[\"code\"],\"additionalProperties\":false}";
+}
+
+const codemode_description =
+    "Run a JavaScript function body in a fresh QuickJS sandbox. Provide clear Markdown `reasoning` on the `codemode` call explaining what the script checks or changes and why. Available synchronous host functions: bash(command) -> {exitCode, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob}, and recall(query, limit = 5) -> [{sessionId, offset, seq, turnId, timestampMs, kind, score, text, stdoutBlob, stderrBlob}]. Nested commands display automatically as compact single-line rows under the script reasoning. Return a value to pass back as the tool result. Prefer short, focused calls with simple commands. Call codemode at most once per reply, and inspect each result before making the next call. Group closely related commands when simple; avoid deeply nested shell and language quoting.";
 
 pub const codemode_tools = [_]provider_mod.ToolDefinition{
     .{
         .name = "codemode",
-        .description = "Run a JavaScript function body in a fresh QuickJS sandbox. Available synchronous host functions: bash(command) -> {exitCode, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob}, and recall(query, limit = 5) -> [{sessionId, offset, seq, turnId, timestampMs, kind, score, text, stdoutBlob, stderrBlob}]. Return a value to pass back as the tool result.",
+        .description = codemode_description,
         .parameters_json = codemode_parameters_json,
+    },
+};
+
+pub const codemode_codeshape_tools = [_]provider_mod.ToolDefinition{
+    .{
+        .name = "codemode",
+        .description = codemode_description,
+        .parameters_json = codemode_codeshape_parameters_json,
     },
 };
 
@@ -63,7 +84,7 @@ pub const legacy_tools = [_]provider_mod.ToolDefinition{
 
 pub const default_tools = codemode_tools;
 
-pub const codeshape_tools = codemode_tools;
+pub const codeshape_tools = codemode_codeshape_tools;
 
 pub fn toolsForMode(mode: tool_card_mod.ToolReasoningMode) []const provider_mod.ToolDefinition {
     return switch (mode) {
@@ -73,9 +94,10 @@ pub fn toolsForMode(mode: tool_card_mod.ToolReasoningMode) []const provider_mod.
 }
 
 pub const default_system_prompt =
-    "You are simplex, a terminal coding agent. You have one tool: `codemode`, which runs a JavaScript function body `{ \"code\": \"...\" }` in a fresh QuickJS sandbox with two synchronous host functions:\n" ++
+    "You are simplex, a terminal coding agent. You have one tool: `codemode`, which runs a JavaScript function body `{ \"reasoning\": \"...\", \"code\": \"...\" }` in a fresh QuickJS sandbox with two synchronous host functions:\n" ++
     "- `bash(command)` runs a shell command in the workspace and returns `{ exitCode, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob }`. Large or binary outputs are saved losslessly to `stdoutBlob`/`stderrBlob` under `.simplex/blobs/`.\n" ++
     "- `recall(query, limit = 5)` searches earlier workspace session logs under `.simplex/sessions/*.jsonl` and returns matching events.\n\n" ++
+    "Always include concise, imperative Markdown `reasoning` on every `codemode` call—start directly with an action verb (never `I'll`, `I will`, `Let me`, or `We'll`), wrap key commands/files in backticks like `git diff` or `src/config.zig`, and use **bold** sparingly. Nested `bash()` and `recall()` calls render automatically as compact single-line rows under the script reasoning.\n" ++
     "When working in a repository, read `AGENTS.md` via `bash(\"cat AGENTS.md\")` inside a `codemode` script before making changes, inspect relevant files, run build/test/lint checks, and inspect `git diff`.\n" ++
     "Only structured `codemode` tool calls execute; assistant prose, tags, and fenced code blocks are never executed. Call `codemode` at most once per reply and return a concise result from the script. Keep final answers clear and grounded in observed tool output.";
 
@@ -309,11 +331,24 @@ fn extractCardSummary(
             if (p.value == .object) {
                 if (p.value.object.get("code")) |code_val| {
                     if (code_val == .string) {
-                        var preview: std.ArrayList(u8) = .empty;
-                        errdefer preview.deinit(allocator);
-                        try preview.appendSlice(allocator, "`codemode` ");
-                        try appendSingleLinePreview(allocator, &preview, code_val.string, 48);
-                        const reasoning = try preview.toOwnedSlice(allocator);
+                        const explicit_reason: ?[]const u8 = if (p.value.object.get("reasoning")) |rv|
+                            (if (rv == .string) std.mem.trim(u8, rv.string, " \t\r\n") else null)
+                        else
+                            null;
+                        const reasoning = if (explicit_reason) |r| blk: {
+                            if (r.len > 0) break :blk try allocator.dupe(u8, r);
+                            var preview: std.ArrayList(u8) = .empty;
+                            errdefer preview.deinit(allocator);
+                            try preview.appendSlice(allocator, "`codemode` ");
+                            try appendSingleLinePreview(allocator, &preview, code_val.string, 48);
+                            break :blk try preview.toOwnedSlice(allocator);
+                        } else blk: {
+                            var preview: std.ArrayList(u8) = .empty;
+                            errdefer preview.deinit(allocator);
+                            try preview.appendSlice(allocator, "`codemode` ");
+                            try appendSingleLinePreview(allocator, &preview, code_val.string, 48);
+                            break :blk try preview.toOwnedSlice(allocator);
+                        };
                         errdefer allocator.free(reasoning);
                         const command = try allocator.dupe(u8, code_val.string);
                         return .{ .reasoning = reasoning, .command = command };

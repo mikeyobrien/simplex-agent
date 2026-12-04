@@ -55,6 +55,7 @@ pub const ToolCard = struct {
     exit_code: ?i32 = null,
     started_at_ms: i64 = 0,
     elapsed_ms: u64 = 0,
+    depth: u8 = 0,
     output_revision: u64 = 0,
     cached_omitted_lines: ?usize = null,
     cached_output_revision: u64 = 0,
@@ -94,6 +95,7 @@ pub const ToolCard = struct {
             .exit_code = self.exit_code,
             .started_at_ms = self.started_at_ms,
             .elapsed_ms = self.elapsed_ms,
+            .depth = self.depth,
             .output_revision = self.output_revision,
         };
     }
@@ -105,7 +107,13 @@ pub const ToolCard = struct {
     }
 
     pub fn plainSummary(self: ToolCard, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
-        const reason = try collapseOneLine(allocator, if (self.reasoning.len > 0) self.reasoning else self.command);
+        const cleaned_reason = if (self.reasoning.len > 0)
+            try normalizeReasoningLead(allocator, self.reasoning)
+        else
+            null;
+        defer if (cleaned_reason) |r| allocator.free(r);
+
+        const reason = try collapseOneLine(allocator, cleaned_reason orelse self.command);
         defer allocator.free(reason);
 
         var elapsed_buf: [24]u8 = undefined;
@@ -175,11 +183,21 @@ pub fn renderCardMut(
     reasoning_mode: ToolReasoningMode,
     max_reasoning_lines: ?usize,
 ) error{OutOfMemory}![][]u8 {
-    const width = @max(viewport_width, 1);
+    const outer_width = @max(viewport_width, 1);
+    const nest_cols: usize = if (card.depth > 0 and outer_width > 8)
+        @min(@as(usize, card.depth) * 2, outer_width - 8)
+    else
+        0;
+    const width = outer_width - nest_cols;
 
     const target = try collapseOneLine(allocator, card.command);
     defer allocator.free(target);
-    const reason = try collapseOneLine(allocator, if (card.reasoning.len > 0) card.reasoning else target);
+    const display_reasoning = if (card.reasoning.len > 0)
+        try normalizeReasoningLead(allocator, card.reasoning)
+    else
+        null;
+    defer if (display_reasoning) |r| allocator.free(r);
+    const reason = try collapseOneLine(allocator, display_reasoning orelse target);
     defer allocator.free(reason);
 
     var elapsed_buf: [24]u8 = undefined;
@@ -191,18 +209,33 @@ pub fn renderCardMut(
         rows.deinit(allocator);
     }
 
-    const line_cap: ?usize = if (expanded) null else if (max_reasoning_lines) |limit| (if (limit > 0) limit else null) else null;
+    const is_codemode = std.mem.eql(u8, card.tool_name, "codemode");
+    const line_cap: ?usize = if (expanded or is_codemode) null else if (max_reasoning_lines) |limit| (if (limit > 0) limit else null) else null;
 
-    if (reasoning_mode == .codeshape and std.mem.trim(u8, card.reasoning, " \t\r\n").len > 0) {
-        try appendCodeShapeHeaderLines(allocator, &rows, card.*, elapsed, width, color, line_cap);
+    const literal_command_header = card.depth > 0 and std.mem.trim(u8, card.reasoning, " \t\r\n").len == 0;
+    const shaped_reasoning = display_reasoning orelse card.reasoning;
+    if (card.depth == 0 and reasoning_mode == .codeshape and std.mem.trim(u8, shaped_reasoning, " \t\r\n").len > 0) {
+        try appendCodeShapeHeaderLines(allocator, &rows, card.*, shaped_reasoning, elapsed, width, color, line_cap);
     } else {
-        try rows.append(allocator, try renderHeaderLine(allocator, card.*, reason, elapsed, width, color));
+        try rows.append(allocator, try renderHeaderLine(allocator, card.*, reason, elapsed, width, color, literal_command_header));
     }
 
     if (expanded and card.state != .running) {
         try appendExpandedLines(allocator, &rows, card, width, color);
-    } else if (card.state == .failed and target.len > 0) {
+    } else if (card.state == .failed and target.len > 0 and !literal_command_header) {
         try rows.append(allocator, try renderFailedCommandLine(allocator, target, width, color));
+    }
+
+    if (nest_cols > 0) {
+        var pad_buf: [16]u8 = undefined;
+        const pad_len = @min(nest_cols, pad_buf.len);
+        @memset(pad_buf[0..pad_len], ' ');
+        const prefix = pad_buf[0..pad_len];
+        for (rows.items) |*row| {
+            const indented = try std.mem.concat(allocator, u8, &.{ prefix, row.* });
+            allocator.free(row.*);
+            row.* = indented;
+        }
     }
 
     return rows.toOwnedSlice(allocator);
@@ -212,6 +245,7 @@ fn appendCodeShapeHeaderLines(
     allocator: std.mem.Allocator,
     out: *std.ArrayList([]u8),
     card: ToolCard,
+    reasoning_text: []const u8,
     elapsed: []const u8,
     width: usize,
     color: bool,
@@ -225,23 +259,23 @@ fn appendCodeShapeHeaderLines(
     defer allocator.free(glyph_prefix);
     const prefix_cols = codeshape.displayWidth(glyph_prefix);
     if (width <= prefix_cols) {
-        const fallback = try collapseOneLine(allocator, card.reasoning);
+        const fallback = try collapseOneLine(allocator, reasoning_text);
         defer allocator.free(fallback);
-        try out.append(allocator, try renderHeaderLine(allocator, card, fallback, elapsed, width, color));
+        try out.append(allocator, try renderHeaderLine(allocator, card, fallback, elapsed, width, color, false));
         return;
     }
     const body_width = width - prefix_cols;
 
-    const shaped = try codeshape.formatProseStyled(allocator, card.reasoning, body_width, .{
+    const shaped = try codeshape.formatProseStyled(allocator, reasoning_text, body_width, .{
         .color = color,
         .layout = .codeshape,
     });
     defer codeshape.freeRows(allocator, shaped);
 
     if (shaped.len == 0) {
-        const fallback = try collapseOneLine(allocator, card.reasoning);
+        const fallback = try collapseOneLine(allocator, reasoning_text);
         defer allocator.free(fallback);
-        try out.append(allocator, try renderHeaderLine(allocator, card, fallback, elapsed, width, color));
+        try out.append(allocator, try renderHeaderLine(allocator, card, fallback, elapsed, width, color, false));
         return;
     }
 
@@ -293,6 +327,74 @@ fn appendCodeShapeHeaderLines(
             try out.append(allocator, try truncateAnsi(allocator, tail_line, width, color));
         }
     }
+}
+
+pub fn normalizeReasoningLead(allocator: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return allocator.dupe(u8, raw);
+
+    const lead_adverbs = [_][]const u8{
+        "now, ",
+        "now ",
+        "first, ",
+        "first ",
+        "next, ",
+        "next ",
+        "then, ",
+        "then ",
+    };
+    const openers = [_][]const u8{
+        "i'm going to ",
+        "i’m going to ",
+        "i am going to ",
+        "i'll just ",
+        "i’ll just ",
+        "i'll ",
+        "i’ll ",
+        "i will just ",
+        "i will ",
+        "i'm ",
+        "i’m ",
+        "i am ",
+        "let me just ",
+        "let me ",
+        "we'll ",
+        "we’ll ",
+        "we will ",
+        "let's ",
+        "let’s ",
+    };
+
+    var candidate = trimmed;
+    for (lead_adverbs) |adv| {
+        if (startsWithIgnoreCase(candidate, adv)) {
+            candidate = std.mem.trimStart(u8, candidate[adv.len..], " \t");
+            break;
+        }
+    }
+
+    var stripped: ?[]const u8 = null;
+    for (openers) |opener| {
+        if (startsWithIgnoreCase(candidate, opener)) {
+            const rest = std.mem.trimStart(u8, candidate[opener.len..], " \t");
+            if (rest.len > 0) {
+                stripped = rest;
+            }
+            break;
+        }
+    }
+
+    const body = stripped orelse return allocator.dupe(u8, raw);
+    const out = try allocator.dupe(u8, body);
+    if (out.len > 0 and out[0] >= 'a' and out[0] <= 'z') {
+        out[0] = std.ascii.toUpper(out[0]);
+    }
+    return out;
+}
+
+fn startsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (haystack.len < needle.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
 }
 
 pub fn applyReasoningTone(
@@ -366,12 +468,13 @@ fn renderHeaderLine(
     elapsed: []const u8,
     width: usize,
     color: bool,
+    literal_text: bool,
 ) error{OutOfMemory}![]u8 {
     const glyph = toolGlyph(card.tool_name);
     const tail = try buildTail(allocator, card, elapsed, color);
     defer allocator.free(tail);
 
-    const head = try buildHead(allocator, card.state, glyph, reason, color);
+    const head = try buildHead(allocator, card.state, glyph, reason, color, literal_text);
     defer allocator.free(head);
 
     const tail_width = codeshape.displayWidth(tail);
@@ -396,6 +499,7 @@ fn buildHead(
     glyph: []const u8,
     reason: []const u8,
     color: bool,
+    literal_text: bool,
 ) error{OutOfMemory}![]u8 {
     if (reason.len == 0) {
         if (!color) return allocator.dupe(u8, glyph);
@@ -404,6 +508,14 @@ fn buildHead(
             .success => std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_dim, glyph, ansi_reset }),
             .failed => std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_red, glyph, ansi_reset }),
         };
+    }
+
+    if (literal_text) {
+        if (!color) return std.fmt.allocPrint(allocator, "{s} {s}", .{ glyph, reason });
+        const glyph_prefix = try buildGlyphPrefix(allocator, state, glyph, true);
+        defer allocator.free(glyph_prefix);
+        const body_fg = if (state == .failed) ansi_failed_reason_fg else ansi_dim;
+        return std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ glyph_prefix, body_fg, reason, ansi_reset });
     }
 
     const highlighted = try codeshape.highlightProse(allocator, reason, false);
@@ -857,4 +969,63 @@ test "caches omitted tool output line count across repeated renders and refreshe
     defer codeshape.freeRows(allocator, third);
     try std.testing.expectEqualStrings("  updated 000: payload text", third[2]);
     try std.testing.expectEqualStrings("  … (86 more lines)", third[third.len - 1]);
+}
+
+test "codemode top-level reasoning ignores max_reasoning_lines so full reasoning is never truncated" {
+    const allocator = std.testing.allocator;
+    const card = ToolCard{
+        .tool_name = @constCast("codemode"),
+        .reasoning = @constCast("I'll read `AGENTS.md` and `TASKS.md`, find the default effort setting in `src/config.zig`, and update the shared fallback plus tests."),
+        .command = @constCast(""),
+        .output = @constCast(""),
+        .state = .success,
+        .elapsed_ms = 61,
+    };
+
+    const rows = try renderCard(allocator, card, 48, false, false, 0, .codeshape, 2);
+    defer codeshape.freeRows(allocator, rows);
+
+    try std.testing.expect(rows.len > 2);
+    const joined = try std.mem.join(allocator, "\n", rows);
+    defer allocator.free(joined);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "plus tests.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "…") == null);
+}
+
+test "normalizeReasoningLead strips first-person narration openers and capitalizes the leading verb" {
+    const allocator = std.testing.allocator;
+
+    const a = try normalizeReasoningLead(allocator, "I'll read `AGENTS.md` and check config.");
+    defer allocator.free(a);
+    try std.testing.expectEqualStrings("Read `AGENTS.md` and check config.", a);
+
+    const b = try normalizeReasoningLead(allocator, "I’ll update `src/config.zig` and tests.");
+    defer allocator.free(b);
+    try std.testing.expectEqualStrings("Update `src/config.zig` and tests.", b);
+
+    const c = try normalizeReasoningLead(allocator, "Now, let me inspect `src/main.zig`.");
+    defer allocator.free(c);
+    try std.testing.expectEqualStrings("Inspect `src/main.zig`.", c);
+
+    const d = try normalizeReasoningLead(allocator, "I'm going to `git diff` the changes.");
+    defer allocator.free(d);
+    try std.testing.expectEqualStrings("`git diff` the changes.", d);
+
+    const e = try normalizeReasoningLead(allocator, "First, read `TASKS.md`.");
+    defer allocator.free(e);
+    try std.testing.expectEqualStrings("First, read `TASKS.md`.", e);
+
+    const card = ToolCard{
+        .tool_name = @constCast("codemode"),
+        .reasoning = @constCast("I’ll check `TASKS.md` and update `src/config.zig`."),
+        .command = @constCast(""),
+        .output = @constCast(""),
+        .state = .success,
+        .elapsed_ms = 42,
+    };
+    const rows = try renderCard(allocator, card, 80, true, false, 0, .codeshape, null);
+    defer codeshape.freeRows(allocator, rows);
+    const plain = try codeshape.stripAnsi(allocator, rows[0]);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.startsWith(u8, plain, "λ Check TASKS.md"));
 }
