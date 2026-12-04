@@ -11,6 +11,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
 
+const WakePipe = @import("../tui/wake_pipe.zig").WakePipe;
+const max_pending_requests = 32;
 const max_line_bytes: usize = 4 * 1024 * 1024;
 
 pub const ServerContext = struct {
@@ -18,6 +20,7 @@ pub const ServerContext = struct {
     mcp_manager: ?*mcp_manager_mod.Manager = null,
     parking_lot: ?*tools_mod.ParkingLot = null,
     event_sender: ?*event_bus.EventSender = null,
+    cancelled: ?*const std.atomic.Value(bool) = null,
 };
 
 pub fn filterSelfProxyingServers(allocator: Allocator, cfg: *mcp_config_mod.LoadedConfig) error{OutOfMemory}!void {
@@ -61,12 +64,265 @@ fn isSelfProxyingServer(srv: mcp_config_mod.ServerConfig) bool {
     return false;
 }
 
+var shutdown_write_fd = std.atomic.Value(std.posix.fd_t).init(-1);
+
+fn notifyShutdown(_: std.posix.SIG) callconv(.c) void {
+    WakePipe.notifyFd(shutdown_write_fd.load(.monotonic));
+}
+
+const ShutdownSignals = struct {
+    previous_int: std.posix.Sigaction,
+    previous_term: std.posix.Sigaction,
+
+    fn install(pipe: WakePipe) ShutdownSignals {
+        shutdown_write_fd.store(pipe.write_fd, .release);
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = notifyShutdown },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        var signals: ShutdownSignals = undefined;
+        std.posix.sigaction(.INT, &action, &signals.previous_int);
+        std.posix.sigaction(.TERM, &action, &signals.previous_term);
+        return signals;
+    }
+
+    fn restore(self: ShutdownSignals) void {
+        std.posix.sigaction(.INT, &self.previous_int, null);
+        std.posix.sigaction(.TERM, &self.previous_term, null);
+        shutdown_write_fd.store(-1, .release);
+    }
+};
+
+const Request = struct {
+    parsed: ?std.json.Parsed(std.json.Value),
+    id: ?std.json.Value,
+    cancelled: std.atomic.Value(bool) = .init(false),
+
+    fn deinit(self: *Request, allocator: Allocator) void {
+        if (self.parsed) |parsed| parsed.deinit();
+        allocator.destroy(self);
+    }
+
+    fn cancelIfMatching(self: *Request, id: std.json.Value) bool {
+        const own_id = self.id orelse return false;
+        if (std.meta.activeTag(own_id) != std.meta.activeTag(id)) return false;
+        const matching = switch (id) {
+            .integer => |n| own_id.integer == n,
+            .string => |s| std.mem.eql(u8, own_id.string, s),
+            .number_string => |s| std.mem.eql(u8, own_id.number_string, s),
+            else => false,
+        };
+        if (matching) self.cancelled.store(true, .release);
+        return matching;
+    }
+};
+
+const StdioSession = struct {
+    allocator: Allocator,
+    io: Io,
+    ctx: ServerContext,
+    shutdown: WakePipe,
+    mutex: Io.Mutex = .init,
+    available: Io.Condition = .init,
+    stopping: bool = false,
+    pending: std.ArrayList(*Request) = .empty,
+    active: ?*Request = null,
+    worker_error: ?anyerror = null,
+
+    fn deinit(self: *StdioSession) void {
+        for (self.pending.items) |request| request.deinit(self.allocator);
+        self.pending.deinit(self.allocator);
+    }
+
+    fn stop(self: *StdioSession) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.stopping = true;
+        if (self.active) |request| request.cancelled.store(true, .release);
+        self.available.signal(self.io);
+        self.shutdown.notify();
+    }
+
+    fn cancel(self: *StdioSession, id: std.json.Value) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.active) |request| {
+            if (request.cancelIfMatching(id)) return;
+        }
+        for (self.pending.items) |request| {
+            if (request.cancelIfMatching(id)) return;
+        }
+    }
+
+    fn receive(self: *StdioSession, raw_line: []const u8) !void {
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
+        if (trimmed.len == 0) return;
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        };
+        errdefer if (parsed) |value| value.deinit();
+
+        var id: ?std.json.Value = null;
+        if (parsed) |value| {
+            if (value.value != .object) {
+                value.deinit();
+                return;
+            }
+            const obj = value.value.object;
+            if (obj.get("id")) |request_id| {
+                id = request_id;
+            } else {
+                defer value.deinit();
+                if (cancellationId(obj)) |request_id| self.cancel(request_id);
+                return;
+            }
+        }
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.pending.items.len == max_pending_requests) return error.TooManyPendingRequests;
+        const request = try self.allocator.create(Request);
+        errdefer self.allocator.destroy(request);
+        request.* = .{ .parsed = parsed, .id = id };
+        try self.pending.append(self.allocator, request);
+        self.available.signal(self.io);
+    }
+
+    fn next(self: *StdioSession) ?*Request {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (!self.stopping and self.pending.items.len == 0) {
+            self.available.waitUncancelable(self.io, &self.mutex);
+        }
+        if (self.stopping) return null;
+        const request = self.pending.orderedRemove(0);
+        self.active = request;
+        return request;
+    }
+
+    fn complete(self: *StdioSession) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const cancelled = self.active.?.cancelled.load(.acquire);
+        self.active = null;
+        return !cancelled and !self.stopping;
+    }
+
+    fn runWorker(self: *StdioSession) void {
+        self.serveRequests() catch |err| {
+            self.worker_error = err;
+            self.stop();
+        };
+    }
+
+    fn serveRequests(self: *StdioSession) !void {
+        const stdout_fd = Io.File.stdout().handle;
+        while (self.next()) |request| {
+            defer request.deinit(self.allocator);
+            const reply = self.execute(request);
+            const send = self.complete();
+            if (try reply) |bytes| {
+                defer self.allocator.free(bytes);
+                if (send and !try self.writeReply(stdout_fd, bytes)) {
+                    self.stop();
+                    return;
+                }
+            }
+            _ = self.ctx.mcp_manager.?.reapIdle();
+        }
+    }
+
+    fn execute(self: *StdioSession, request: *Request) !?[]u8 {
+        if (request.cancelled.load(.acquire)) return null;
+        var ctx = self.ctx;
+        ctx.cancelled = &request.cancelled;
+        const parsed = request.parsed orelse return try buildErrorResponse(self.allocator, "null", -32700, "Parse error");
+        return handleRequestValue(self.allocator, self.io, ctx, parsed.value);
+    }
+
+    fn writeReply(self: *const StdioSession, fd: std.posix.fd_t, bytes: []const u8) !bool {
+        for ([_][]const u8{ bytes, "\n" }) |part| {
+            var remaining = part;
+            while (remaining.len > 0) {
+                var fds = [_]std.posix.pollfd{
+                    .{ .fd = self.shutdown.read_fd, .events = std.posix.POLL.IN, .revents = 0 },
+                    .{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 },
+                };
+                _ = try std.posix.poll(&fds, -1);
+                if (fds[0].revents != 0) return false;
+                if (fds[1].revents & std.posix.POLL.OUT == 0) return false;
+                const n = std.c.write(fd, remaining.ptr, remaining.len);
+                if (n <= 0) switch (std.posix.errno(n)) {
+                    .AGAIN, .INTR => continue,
+                    .PIPE => return false,
+                    else => return error.WriteFailed,
+                };
+                remaining = remaining[@intCast(n)..];
+            }
+        }
+        return true;
+    }
+
+    fn readRequests(self: *StdioSession) !void {
+        const stdin_fd = Io.File.stdin().handle;
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(self.allocator);
+        var oversized = false;
+        while (true) {
+            var fds = [_]std.posix.pollfd{
+                .{ .fd = self.shutdown.read_fd, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = stdin_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            _ = try std.posix.poll(&fds, -1);
+            if (fds[0].revents != 0) return;
+            var buf: [8192]u8 = undefined;
+            const n = std.c.read(stdin_fd, &buf, buf.len);
+            if (n == 0) return;
+            if (n < 0) switch (std.posix.errno(n)) {
+                .AGAIN, .INTR => continue,
+                else => return error.ReadFailed,
+            };
+            var rest = buf[0..@intCast(n)];
+            while (rest.len > 0) {
+                const nl = std.mem.indexOfScalar(u8, rest, '\n');
+                const part = rest[0 .. nl orelse rest.len];
+                if (!oversized) {
+                    oversized = line.items.len + part.len > max_line_bytes;
+                    if (!oversized) try line.appendSlice(self.allocator, part);
+                }
+                if (nl) |end| {
+                    if (!oversized) try self.receive(line.items);
+                    oversized = false;
+                    line.clearRetainingCapacity();
+                    rest = rest[end + 1 ..];
+                } else break;
+            }
+        }
+    }
+};
+
+fn cancellationId(obj: std.json.ObjectMap) ?std.json.Value {
+    const method = obj.get("method") orelse return null;
+    if (method != .string or !std.mem.eql(u8, method.string, "notifications/cancelled")) return null;
+    const params = obj.get("params") orelse return null;
+    if (params != .object) return null;
+    return params.object.get("requestId");
+}
+
 pub fn runStdio(
     allocator: Allocator,
     io: Io,
     workspace: Dir,
     environ_map: *const std.process.Environ.Map,
 ) !void {
+    var shutdown = WakePipe.init();
+    defer shutdown.deinit();
+    if (shutdown.readFd() == null) return error.WakePipeFailed;
+    const signals = ShutdownSignals.install(shutdown);
+    defer signals.restore();
+
     var mcp_cfg = mcp_config_mod.loadForWorkspace(allocator, io, environ_map) catch mcp_config_mod.LoadedConfig{};
     try filterSelfProxyingServers(allocator, &mcp_cfg);
     const mcp_cache_path = mcp_config_mod.resolveCachePath(allocator, environ_map) catch null;
@@ -95,66 +351,21 @@ pub fn runStdio(
         .event_sender = if (event_sender != null) &event_sender.? else null,
     };
 
-    const stdin_file = std.Io.File.stdin();
-    const stdout_file = std.Io.File.stdout();
+    const stdout_fd = Io.File.stdout().handle;
+    const stdout_flags = std.c.fcntl(stdout_fd, std.posix.F.GETFL);
+    if (stdout_flags < 0) return error.WriteFailed;
+    const nonblock: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
+    if (std.c.fcntl(stdout_fd, std.posix.F.SETFL, stdout_flags | nonblock) < 0) return error.WriteFailed;
+    defer _ = std.c.fcntl(stdout_fd, std.posix.F.SETFL, stdout_flags);
 
-    var read_buf: [8192]u8 = undefined;
-    var reader = stdin_file.reader(io, &read_buf);
-    var line_buf: std.ArrayList(u8) = .empty;
-    defer line_buf.deinit(allocator);
-
-    while (true) {
-        const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => return err,
-        };
-        if (chunk.len == 0) break;
-
-        var start: usize = 0;
-        while (start < chunk.len) {
-            if (std.mem.indexOfScalarPos(u8, chunk, start, '\n')) |nl| {
-                const part = chunk[start..nl];
-                if (line_buf.items.len + part.len <= max_line_bytes) {
-                    try line_buf.appendSlice(allocator, part);
-                    const reply = try handleRequestLineWithContext(allocator, io, ctx, line_buf.items);
-                    if (reply) |bytes| {
-                        defer allocator.free(bytes);
-                        try writeAll(io, stdout_file, bytes);
-                        try writeAll(io, stdout_file, "\n");
-                    }
-                    _ = mcp_mgr.reapIdle();
-                }
-                line_buf.clearRetainingCapacity();
-                start = nl + 1;
-            } else {
-                const rest = chunk[start..];
-                if (line_buf.items.len + rest.len <= max_line_bytes) {
-                    try line_buf.appendSlice(allocator, rest);
-                } else {
-                    line_buf.clearRetainingCapacity();
-                }
-                start = chunk.len;
-            }
-        }
-        reader.interface.toss(chunk.len);
-    }
-
-    if (line_buf.items.len > 0) {
-        if (try handleRequestLineWithContext(allocator, io, ctx, line_buf.items)) |bytes| {
-            defer allocator.free(bytes);
-            try writeAll(io, stdout_file, bytes);
-            try writeAll(io, stdout_file, "\n");
-        }
-    }
-}
-
-fn writeAll(io: Io, file: std.Io.File, bytes: []const u8) !void {
-    var offset: usize = 0;
-    while (offset < bytes.len) {
-        const n = try file.writeStreaming(io, &.{}, &.{bytes[offset..]}, 1);
-        if (n == 0) return error.WriteFailed;
-        offset += n;
-    }
+    var session: StdioSession = .{ .allocator = allocator, .io = io, .ctx = ctx, .shutdown = shutdown };
+    defer session.deinit();
+    const worker = try std.Thread.spawn(.{}, StdioSession.runWorker, .{&session});
+    const read_result = session.readRequests();
+    session.stop();
+    worker.join();
+    try read_result;
+    if (session.worker_error) |err| return err;
 }
 
 pub fn handleRequestLine(
@@ -180,8 +391,17 @@ pub fn handleRequestLineWithContext(
     };
     defer parsed.deinit();
 
-    if (parsed.value != .object) return null;
-    const obj = parsed.value.object;
+    return handleRequestValue(allocator, io, ctx, parsed.value);
+}
+
+fn handleRequestValue(
+    allocator: Allocator,
+    io: Io,
+    ctx: ServerContext,
+    value: std.json.Value,
+) error{OutOfMemory}!?[]u8 {
+    if (value != .object) return null;
+    const obj = value.object;
     const id_val = obj.get("id") orelse return null;
     const id_json = try std.json.Stringify.valueAlloc(allocator, id_val, .{});
     defer allocator.free(id_json);
@@ -311,7 +531,7 @@ fn handleCodemodeTool(
     var cancelled = std.atomic.Value(bool).init(false);
     const exec_res = try codemode_mod.execute(allocator, io, code, .{
         .workspace = ctx.workspace,
-        .cancelled = &cancelled,
+        .cancelled = ctx.cancelled orelse &cancelled,
         .mcp = ctx.mcp_manager,
         .observer = host_obs,
     });
@@ -338,7 +558,7 @@ fn handleParkTool(
         .id = @constCast("mcp_park"),
         .name = @constCast("park"),
         .arguments = args_json,
-    }, &cancelled, lot);
+    }, ctx.cancelled orelse &cancelled, lot);
     allocator.free(exec.output_preview);
     return .{
         .text = exec.output_json,
