@@ -199,7 +199,7 @@ test "redraws history when new same-length entries scroll viewport" {
     try app_mod.sendText(&app, "msg-999");
     const frame = try screen.renderFrame(&app, window);
 
-    try std.testing.expect(std.mem.indexOf(u8, frame, "> msg-999") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "msg-999") != null);
 }
 
 test "does not emit clear-to-eol after full-width rows" {

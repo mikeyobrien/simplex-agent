@@ -6,7 +6,8 @@ pub const max_pending = 4096;
 pub const max_viewport_rows = 1024;
 pub const separator_char = "─";
 pub const prompt_prefix = "> ";
-pub const user_continuation_prefix = "  ";
+pub const user_bar = "▎";
+pub const user_gutter = user_bar ++ " ";
 pub const spinner_frames = [_][]const u8{
     "⠋",
     "⠙",
@@ -22,6 +23,9 @@ pub const spinner_frames = [_][]const u8{
 const working_label = "Working";
 const working_border_style = "\x1b[2;36m";
 const working_label_style = "\x1b[0;36m";
+const user_band_bg = "\x1b[48;2;24;38;54m";
+const user_bar_fg = "\x1b[36m";
+const default_fg = "\x1b[39m";
 const ansi_reset = "\x1b[0m";
 const separator_buffer_capacity = max_line * separator_char.len + 64;
 
@@ -149,7 +153,11 @@ pub const App = struct {
         if (self.rendered_width == safe_width and self.rendered_version == self.version) return;
 
         self.clearRenderedRows();
-        for (self.entries.items) |entry| {
+        for (self.entries.items, 0..) |entry, entry_index| {
+            if (entry_index > 0) {
+                try self.rendered_rows.append(self.allocator, try self.allocator.dupe(u8, ""));
+            }
+
             const rows = try self.formatEntry(entry, safe_width);
             errdefer codeshape.freeRows(self.allocator, rows);
 
@@ -166,16 +174,34 @@ pub const App = struct {
 
     fn formatEntry(self: *App, entry: Entry, width: usize) error{OutOfMemory}![][]u8 {
         return switch (entry.kind) {
-            .user_prose => codeshape.formatProseWithPrefix(
-                self.allocator,
-                entry.text,
-                width,
-                prompt_prefix,
-                user_continuation_prefix,
-            ),
+            .user_prose => self.formatUserEntry(entry.text, width),
             .assistant_prose => codeshape.formatProse(self.allocator, entry.text, width),
             .literal => codeshape.formatLiteral(self.allocator, entry.text, width),
         };
+    }
+
+    fn formatUserEntry(self: *App, text: []const u8, width: usize) error{OutOfMemory}![][]u8 {
+        const plain_rows = try codeshape.formatProseWithPrefix(
+            self.allocator,
+            text,
+            width,
+            user_gutter,
+            user_gutter,
+        );
+        defer codeshape.freeRows(self.allocator, plain_rows);
+
+        const styled_rows = try self.allocator.alloc([]u8, plain_rows.len);
+        var built: usize = 0;
+        errdefer {
+            for (styled_rows[0..built]) |row| self.allocator.free(row);
+            self.allocator.free(styled_rows);
+        }
+
+        for (plain_rows, 0..) |plain, index| {
+            styled_rows[index] = try styleUserRow(self.allocator, plain, width);
+            built += 1;
+        }
+        return styled_rows;
     }
 
     pub fn rowText(self: *App, window: Window, row: usize) []const u8 {
@@ -344,6 +370,27 @@ pub const App = struct {
     }
 };
 
+fn styleUserRow(allocator: std.mem.Allocator, plain_row: []const u8, width: usize) error{OutOfMemory}![]u8 {
+    const visible_cols = displayWidth(plain_row);
+    const pad_cols = width -| visible_cols;
+    const has_bar = std.mem.startsWith(u8, plain_row, user_bar);
+    const body = if (has_bar) plain_row[user_bar.len..] else plain_row;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    try out.appendSlice(allocator, user_band_bg);
+    if (has_bar) {
+        try out.appendSlice(allocator, user_bar_fg);
+        try out.appendSlice(allocator, user_bar);
+        try out.appendSlice(allocator, default_fg);
+    }
+    try out.appendSlice(allocator, body);
+    try out.appendNTimes(allocator, ' ', pad_cols);
+    try out.appendSlice(allocator, ansi_reset);
+    return out.toOwnedSlice(allocator);
+}
+
 fn clipToWidth(line: []const u8, width: usize) []const u8 {
     if (width == 0) return "";
     return line[0..codeshape.nextColumnEnd(line, width)];
@@ -354,15 +401,37 @@ pub fn sendText(app: *App, text: []const u8) error{OutOfMemory}!void {
     try app.send();
 }
 
-test "displays submitted user messages with a '>' prefix" {
+test "renders submitted user messages in a full-width shaded band with a left bar" {
     var app = App.init(std.testing.allocator);
     defer app.deinit();
 
     try sendText(&app, "hi");
 
     const window = Window{ .rows = 6, .cols = 20 };
+    const row = app.rowText(window, 3);
     try std.testing.expectEqualStrings("hi", app.entryText(0));
-    try std.testing.expectEqualStrings("> hi", app.rowText(window, 3));
+    try std.testing.expectEqual(@as(usize, 20), displayWidth(row));
+    try std.testing.expect(std.mem.startsWith(u8, row, user_band_bg));
+    try std.testing.expect(std.mem.indexOf(u8, row, user_bar_fg ++ user_bar ++ default_fg ++ " hi") != null);
+    try std.testing.expect(std.mem.endsWith(u8, row, ansi_reset));
+}
+
+test "inserts a blank row between user message and assistant response" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+
+    try sendText(&app, "ping");
+    try app.appendEntry(.assistant_prose, "pong");
+
+    const window = Window{ .rows = 8, .cols = 24 };
+    const user_row = app.rowText(window, 3);
+    const gap_row = app.rowText(window, 4);
+    const reply_row = app.rowText(window, 5);
+
+    try std.testing.expect(std.mem.indexOf(u8, user_row, "ping") != null);
+    try std.testing.expect(std.mem.startsWith(u8, user_row, user_band_bg));
+    try std.testing.expectEqualStrings("", gap_row);
+    try std.testing.expectEqualStrings("pong", reply_row);
 }
 
 test "places the separator directly above the prompt" {
