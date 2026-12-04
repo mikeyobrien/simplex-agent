@@ -1,0 +1,350 @@
+const std = @import("std");
+
+pub const max_instruction_bytes: usize = 32 * 1024;
+
+pub const LoadedInstructions = struct {
+    system_prompt: []u8,
+    paths: [][]u8,
+
+    pub fn deinit(self: LoadedInstructions, allocator: std.mem.Allocator) void {
+        allocator.free(self.system_prompt);
+        for (self.paths) |path| allocator.free(path);
+        allocator.free(self.paths);
+    }
+};
+
+pub const LoadOptions = struct {
+    cwd: []const u8,
+    global_dir: ?[]const u8 = null,
+    extra_file: ?[]const u8 = null,
+    max_bytes: usize = max_instruction_bytes,
+};
+
+pub fn resolveGlobalDir(
+    allocator: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+) error{OutOfMemory}!?[]u8 {
+    if (environ_map.get("SIMPLEX_HOME")) |override| {
+        if (override.len > 0) return try allocator.dupe(u8, override);
+    }
+    const home = environ_map.get("HOME") orelse return null;
+    if (home.len == 0) return null;
+    return try std.fs.path.join(allocator, &.{ home, ".simplex" });
+}
+
+pub fn loadForWorkspace(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    base_prompt: []const u8,
+    environ_map: *const std.process.Environ.Map,
+) !LoadedInstructions {
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = try std.Io.Dir.cwd().realPath(io, &cwd_buf);
+    const cwd = cwd_buf[0..cwd_len];
+
+    const global_dir = try resolveGlobalDir(allocator, environ_map);
+    defer if (global_dir) |dir| allocator.free(dir);
+
+    const extra_file = environ_map.get("SIMPLEX_AGENTS_FILE") orelse environ_map.get("SIMPLEX_INSTRUCTIONS_FILE");
+
+    return load(allocator, io, base_prompt, .{
+        .cwd = cwd,
+        .global_dir = global_dir,
+        .extra_file = extra_file,
+    });
+}
+
+pub fn load(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    base_prompt: []const u8,
+    options: LoadOptions,
+) !LoadedInstructions {
+    var candidates: std.ArrayList([]u8) = .empty;
+    defer {
+        for (candidates.items) |path| allocator.free(path);
+        candidates.deinit(allocator);
+    }
+
+    if (options.global_dir) |global_dir| {
+        try collectDirCandidates(allocator, io, &candidates, global_dir);
+    }
+
+    const project_dirs = try collectProjectDirs(allocator, io, options.cwd);
+    defer {
+        for (project_dirs) |dir| allocator.free(dir);
+        allocator.free(project_dirs);
+    }
+    for (project_dirs) |dir| {
+        try collectDirCandidates(allocator, io, &candidates, dir);
+    }
+
+    if (options.extra_file) |extra| {
+        if (extra.len > 0) {
+            try appendUniqueCandidate(allocator, io, &candidates, extra);
+        }
+    }
+
+    var prompt: std.ArrayList(u8) = .empty;
+    errdefer prompt.deinit(allocator);
+    try prompt.appendSlice(allocator, base_prompt);
+
+    var loaded_paths: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (loaded_paths.items) |path| allocator.free(path);
+        loaded_paths.deinit(allocator);
+    }
+
+    var remaining = options.max_bytes;
+    for (candidates.items) |path| {
+        if (remaining == 0) break;
+
+        const raw = readFileCapped(allocator, io, path, remaining + 1) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        } orelse continue;
+        defer allocator.free(raw);
+
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) continue;
+
+        const slice = if (trimmed.len > remaining)
+            truncateUtf8(trimmed, remaining)
+        else
+            trimmed;
+
+        try prompt.appendSlice(allocator, "\n\n# Instructions from ");
+        try prompt.appendSlice(allocator, path);
+        try prompt.appendSlice(allocator, "\n\n");
+        try prompt.appendSlice(allocator, slice);
+
+        try loaded_paths.append(allocator, try allocator.dupe(u8, path));
+        remaining -|= slice.len;
+    }
+
+    return .{
+        .system_prompt = try prompt.toOwnedSlice(allocator),
+        .paths = try loaded_paths.toOwnedSlice(allocator),
+    };
+}
+
+fn collectProjectDirs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: []const u8,
+) error{OutOfMemory}![][]u8 {
+    var reversed: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (reversed.items) |dir| allocator.free(dir);
+        reversed.deinit(allocator);
+    }
+
+    var found_git = false;
+    var current: []const u8 = cwd;
+    while (true) {
+        try reversed.append(allocator, try allocator.dupe(u8, current));
+        if (hasGitMarker(allocator, io, current)) {
+            found_git = true;
+            break;
+        }
+        const parent = std.fs.path.dirname(current) orelse break;
+        if (std.mem.eql(u8, parent, current)) break;
+        current = parent;
+    }
+
+    if (!found_git and reversed.items.len > 1) {
+        for (reversed.items[1..]) |dir| allocator.free(dir);
+        reversed.shrinkRetainingCapacity(1);
+    }
+
+    std.mem.reverse([]u8, reversed.items);
+    return reversed.toOwnedSlice(allocator);
+}
+
+fn hasGitMarker(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
+    const marker = std.fs.path.join(allocator, &.{ dir, ".git" }) catch return false;
+    defer allocator.free(marker);
+    std.Io.Dir.cwd().access(io, marker, .{}) catch return false;
+    return true;
+}
+
+fn collectDirCandidates(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    out: *std.ArrayList([]u8),
+    dir: []const u8,
+) error{OutOfMemory}!void {
+    const override_path = try std.fs.path.join(allocator, &.{ dir, "AGENTS.override.md" });
+    defer allocator.free(override_path);
+
+    if (fileExistsNonEmpty(io, override_path)) {
+        try appendUniqueCandidate(allocator, io, out, override_path);
+    } else {
+        const primary_path = try std.fs.path.join(allocator, &.{ dir, "AGENTS.md" });
+        defer allocator.free(primary_path);
+        if (fileExistsNonEmpty(io, primary_path)) {
+            try appendUniqueCandidate(allocator, io, out, primary_path);
+        }
+    }
+
+    const local_path = try std.fs.path.join(allocator, &.{ dir, "AGENTS.local.md" });
+    defer allocator.free(local_path);
+    if (fileExistsNonEmpty(io, local_path)) {
+        try appendUniqueCandidate(allocator, io, out, local_path);
+    }
+}
+
+fn appendUniqueCandidate(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    out: *std.ArrayList([]u8),
+    raw_path: []const u8,
+) error{OutOfMemory}!void {
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const canonical = if (std.Io.Dir.cwd().realPathFile(io, raw_path, &real_buf)) |len|
+        real_buf[0..len]
+    else |_|
+        raw_path;
+
+    for (out.items) |existing| {
+        if (std.mem.eql(u8, existing, canonical)) return;
+    }
+    try out.append(allocator, try allocator.dupe(u8, canonical));
+}
+
+fn fileExistsNonEmpty(io: std.Io, path: []const u8) bool {
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return false;
+    defer file.close(io);
+    const stat = file.stat(io) catch return false;
+    return stat.kind == .file and stat.size > 0;
+}
+
+fn readFileCapped(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    limit: usize,
+) !?[]u8 {
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.AccessDenied => return null,
+        else => return err,
+    };
+    defer file.close(io);
+
+    const stat = file.stat(io) catch return null;
+    if (stat.kind != .file) return null;
+
+    var read_buf: [4096]u8 = undefined;
+    var reader = file.reader(io, &read_buf);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    var remaining = limit;
+    while (remaining > 0) {
+        const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        const take = @min(chunk.len, remaining);
+        try out.writer.writeAll(chunk[0..take]);
+        reader.interface.toss(take);
+        remaining -= take;
+    }
+
+    return try out.toOwnedSlice();
+}
+
+fn truncateUtf8(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var end = max_bytes;
+    while (end > 0 and (text[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return text[0..end];
+}
+
+test "loads global, repo-root, nested override, local, and extra AGENTS.md layers in precedence order" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.simplex");
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/packages/app");
+    try tmp.dir.createDirPath(io, "outside");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.simplex/AGENTS.md", .data = "global rule" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/AGENTS.md", .data = "repo root rule" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/AGENTS.local.md", .data = "repo local rule" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/packages/app/AGENTS.md", .data = "ignored by override" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/packages/app/AGENTS.override.md", .data = "nested override rule" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/extra.md", .data = "explicit extra rule" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const global_dir = try std.fs.path.join(allocator, &.{ root, "home", ".simplex" });
+    defer allocator.free(global_dir);
+    const nested_cwd = try std.fs.path.join(allocator, &.{ root, "repo", "packages", "app" });
+    defer allocator.free(nested_cwd);
+    const extra_file = try std.fs.path.join(allocator, &.{ root, "outside", "extra.md" });
+    defer allocator.free(extra_file);
+
+    const loaded = try load(allocator, io, "BASE", .{
+        .cwd = nested_cwd,
+        .global_dir = global_dir,
+        .extra_file = extra_file,
+    });
+    defer loaded.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 5), loaded.paths.len);
+    try std.testing.expect(std.mem.endsWith(u8, loaded.paths[0], "home/.simplex/AGENTS.md"));
+    try std.testing.expect(std.mem.endsWith(u8, loaded.paths[1], "repo/AGENTS.md"));
+    try std.testing.expect(std.mem.endsWith(u8, loaded.paths[2], "repo/AGENTS.local.md"));
+    try std.testing.expect(std.mem.endsWith(u8, loaded.paths[3], "repo/packages/app/AGENTS.override.md"));
+    try std.testing.expect(std.mem.endsWith(u8, loaded.paths[4], "outside/extra.md"));
+
+    const pos_global = std.mem.indexOf(u8, loaded.system_prompt, "global rule").?;
+    const pos_repo = std.mem.indexOf(u8, loaded.system_prompt, "repo root rule").?;
+    const pos_local = std.mem.indexOf(u8, loaded.system_prompt, "repo local rule").?;
+    const pos_override = std.mem.indexOf(u8, loaded.system_prompt, "nested override rule").?;
+    const pos_extra = std.mem.indexOf(u8, loaded.system_prompt, "explicit extra rule").?;
+
+    try std.testing.expect(pos_global < pos_repo);
+    try std.testing.expect(pos_repo < pos_local);
+    try std.testing.expect(pos_local < pos_override);
+    try std.testing.expect(pos_override < pos_extra);
+    try std.testing.expect(std.mem.indexOf(u8, loaded.system_prompt, "ignored by override") == null);
+}
+
+test "does not walk above non-git cwd, deduplicates overlapping dirs, and enforces byte budget" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "parent/child");
+    try tmp.dir.writeFile(io, .{ .sub_path = "parent/AGENTS.md", .data = "parent should not load without git" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "parent/child/AGENTS.md", .data = "0123456789abcdefghij" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const child_cwd = try std.fs.path.join(allocator, &.{ root, "parent", "child" });
+    defer allocator.free(child_cwd);
+
+    const loaded = try load(allocator, io, "BASE", .{
+        .cwd = child_cwd,
+        .global_dir = child_cwd,
+        .max_bytes = 10,
+    });
+    defer loaded.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.paths.len);
+    try std.testing.expect(std.mem.indexOf(u8, loaded.system_prompt, "parent should not load") == null);
+    try std.testing.expect(std.mem.indexOf(u8, loaded.system_prompt, "0123456789") != null);
+    try std.testing.expect(std.mem.indexOf(u8, loaded.system_prompt, "abcdefghij") == null);
+}

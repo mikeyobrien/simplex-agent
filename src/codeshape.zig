@@ -204,7 +204,7 @@ fn shapeLines(
 
         if (parseFenceHeader(trimmed)) |fence| {
             try appendBlankSeparator(allocator, out, start_len, quote_depth);
-            try appendCodeFenceHeader(allocator, out, fence.language, @min(target_width, viewport_width), quote_depth);
+            try appendCodeFenceHeader(allocator, out, fence.language, viewport_width, quote_depth);
             index += 1;
             const code_kind: RowKind = if (std.ascii.eqlIgnoreCase(fence.language, "diff") or
                 std.ascii.eqlIgnoreCase(fence.language, "patch")) .diff else .code;
@@ -212,7 +212,7 @@ fn shapeLines(
                 const code_line = lines[index];
                 const closing = isClosingFence(std.mem.trim(u8, code_line, " \t"), fence);
                 if (closing) {
-                    try appendCodeFenceFooter(allocator, out, @min(target_width, viewport_width), quote_depth);
+                    try appendCodeFenceFooter(allocator, out, viewport_width, quote_depth);
                     index += 1;
                     break;
                 }
@@ -1773,10 +1773,12 @@ test "shapes explanatory prose while keeping fenced bash blocks and indentation 
     try std.testing.expectEqualStrings("    because replay needs the original decision.", rows[2]);
     try std.testing.expectEqualStrings("", rows[3]);
     try std.testing.expect(std.mem.startsWith(u8, rows[4], "─ bash ─"));
+    try std.testing.expectEqual(@as(usize, 80), displayWidth(rows[4]));
     try std.testing.expectEqualStrings("if true; then", rows[5]);
     try std.testing.expectEqualStrings("    echo \"hello because world\"", rows[6]);
     try std.testing.expectEqualStrings("fi", rows[7]);
     try std.testing.expect(std.mem.startsWith(u8, rows[8], "────"));
+    try std.testing.expectEqual(@as(usize, 80), displayWidth(rows[8]));
 }
 
 test "rewraps prose to narrower viewport while keeping literal code intact" {

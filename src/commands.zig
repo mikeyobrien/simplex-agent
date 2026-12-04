@@ -52,6 +52,7 @@ pub const Context = struct {
     session: *Session,
     provider_name: []const u8,
     model_name: []const u8,
+    instruction_paths: []const []const u8 = &.{},
     set_model: ?ModelSetter = null,
     list_models: ?ModelLister = null,
 };
@@ -121,7 +122,10 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
         },
         .quit => return .quit,
         .status => {
-            const msg = try std.fmt.allocPrint(
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(ctx.allocator);
+
+            const summary = try std.fmt.allocPrint(
                 ctx.allocator,
                 "Provider: {s} · Model: {s} · Layout: {s} · Tool reasoning: {s} · Messages: {d} · Pending notes: {d}",
                 .{
@@ -133,8 +137,20 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
                     ctx.app.pendingAnnotationCount(),
                 },
             );
-            defer ctx.allocator.free(msg);
-            try ctx.app.appendEntry(.literal, msg);
+            defer ctx.allocator.free(summary);
+            try out.appendSlice(ctx.allocator, summary);
+
+            if (ctx.instruction_paths.len > 0) {
+                const header = try std.fmt.allocPrint(ctx.allocator, "\nInstructions ({d}):", .{ctx.instruction_paths.len});
+                defer ctx.allocator.free(header);
+                try out.appendSlice(ctx.allocator, header);
+                for (ctx.instruction_paths) |path| {
+                    try out.appendSlice(ctx.allocator, "\n  ");
+                    try out.appendSlice(ctx.allocator, path);
+                }
+            }
+
+            try ctx.app.appendEntry(.literal, out.items);
             return .handled;
         },
         .models => {
@@ -302,45 +318,48 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
     };
     var box = ModelBox{};
 
+    const sample_paths = [_][]const u8{"/repo/AGENTS.md"};
     const makeCtx = struct {
-        fn build(alloc: std.mem.Allocator, a: *App, s: *Session, b: *ModelBox) Context {
+        fn build(alloc: std.mem.Allocator, a: *App, s: *Session, b: *ModelBox, paths: []const []const u8) Context {
             return .{
                 .allocator = alloc,
                 .app = a,
                 .session = s,
                 .provider_name = "chatgpt",
                 .model_name = b.current,
+                .instruction_paths = paths,
                 .set_model = .{ .ctx = b, .set = ModelBox.set },
             };
         }
     }.build;
 
-    try std.testing.expectEqual(Result.not_a_command, try tryExecute(makeCtx(allocator, &app, &session, &box), "normal prompt"));
+    try std.testing.expectEqual(Result.not_a_command, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "normal prompt"));
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/layout ordinary"));
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/layout ordinary"));
     try std.testing.expectEqual(LayoutMode.ordinary, app.layout_mode);
     try std.testing.expectEqualStrings("Layout: ordinary", app.copyLatest().?);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/tool-reasoning codeshape"));
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/tool-reasoning codeshape"));
     try std.testing.expectEqual(ToolReasoningMode.codeshape, app.tool_reasoning_mode);
     try std.testing.expectEqualStrings(tools_mod.bash_codeshape_parameters_json, session.tools[0].parameters_json);
     try std.testing.expectEqualStrings("Tool reasoning: codeshape", app.copyLatest().?);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/model gpt-5.3-codex"));
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/model gpt-5.3-codex"));
     try std.testing.expectEqualStrings("gpt-5.3-codex", box.current);
     try std.testing.expectEqualStrings("Model set to gpt-5.3-codex", app.copyLatest().?);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/status"));
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/status"));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Provider: chatgpt") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Model: gpt-5.3-codex") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Tool reasoning: codeshape") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Instructions (1):\n  /repo/AGENTS.md") != null);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/nope"));
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/nope"));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Unknown command: /nope") != null);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box), "/clear"));
+    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/clear"));
     try std.testing.expectEqual(@as(usize, 0), app.entryCount());
     try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
 
-    try std.testing.expectEqual(Result.quit, try tryExecute(makeCtx(allocator, &app, &session, &box), "/quit"));
+    try std.testing.expectEqual(Result.quit, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/quit"));
 }

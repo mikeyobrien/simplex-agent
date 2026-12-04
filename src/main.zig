@@ -8,6 +8,7 @@ const chatgpt_provider_mod = @import("chatgpt_provider.zig");
 const codeshape_mod = @import("codeshape.zig");
 const codeshape_highlight_mod = @import("codeshape_highlight.zig");
 const commands_mod = @import("commands.zig");
+const instructions_mod = @import("instructions.zig");
 const openai_compat_mod = @import("openai_compat.zig");
 const provider_mod = @import("provider.zig");
 const screen_mod = @import("screen.zig");
@@ -283,6 +284,8 @@ fn runAuthCommand(
             \\Environment:
             \\  SIMPLEX_LAYOUT=ordinary|clause_breaks|codeshape
             \\  SIMPLEX_TOOL_REASONING=single_line|codeshape
+            \\  SIMPLEX_HOME=/path/to/global/simplex/dir
+            \\  SIMPLEX_AGENTS_FILE=/path/to/extra/AGENTS.md
             \\
         );
         return;
@@ -371,6 +374,7 @@ const Runtime = struct {
     io: std.Io,
     provider: provider_mod.ChatProvider,
     active_provider: ?*ActiveProvider = null,
+    instruction_paths: []const []const u8 = &.{},
     app: *App,
     session: *Session,
     worker: *TurnWorker,
@@ -467,6 +471,7 @@ const Runtime = struct {
                             .session = self.session,
                             .provider_name = if (self.active_provider) |p| p.providerName() else "custom",
                             .model_name = if (self.active_provider) |p| p.modelName() else default_model,
+                            .instruction_paths = self.instruction_paths,
                             .set_model = if (self.active_provider) |p| .{ .ctx = p, .set = ActiveProvider.setModelErased } else null,
                             .list_models = if (self.active_provider) |p| .{ .ctx = p, .list = ActiveProvider.listModelsErased } else null,
                         };
@@ -542,9 +547,17 @@ pub fn main(init: std.process.Init) !void {
     app.setLayoutMode(loadLayoutMode(init.environ_map));
     app.setToolReasoningMode(tool_reasoning_mode);
 
+    const loaded_instructions = try instructions_mod.loadForWorkspace(
+        allocator,
+        io,
+        tools_mod.default_system_prompt,
+        init.environ_map,
+    );
+    defer loaded_instructions.deinit(allocator);
+
     var session = Session.init(allocator);
     defer session.deinit();
-    session.system_prompt = tools_mod.default_system_prompt;
+    session.system_prompt = loaded_instructions.system_prompt;
     session.tools = tools_mod.toolsForMode(tool_reasoning_mode);
 
     var worker = TurnWorker.init(allocator);
@@ -562,6 +575,7 @@ pub fn main(init: std.process.Init) !void {
             .io = io,
             .provider = provider,
             .active_provider = &active_provider,
+            .instruction_paths = loaded_instructions.paths,
             .app = &app,
             .session = &session,
             .worker = &worker,
@@ -677,6 +691,7 @@ test {
     std.testing.refAllDecls(codeshape_mod);
     std.testing.refAllDecls(codeshape_highlight_mod);
     std.testing.refAllDecls(commands_mod);
+    std.testing.refAllDecls(instructions_mod);
     std.testing.refAllDecls(openai_compat_mod);
     std.testing.refAllDecls(provider_mod);
     std.testing.refAllDecls(screen_mod);
