@@ -40,14 +40,23 @@ const abbreviations = [_][]const u8{
 };
 
 pub const LayoutMode = enum {
-    ordinary,
-    clause_breaks,
+    plain,
+    clauses,
     codeshape,
     calm,
 
     pub fn parse(text: []const u8) ?LayoutMode {
-        if (std.ascii.eqlIgnoreCase(text, "ordinary")) return .ordinary;
-        if (std.ascii.eqlIgnoreCase(text, "clause_breaks")) return .clause_breaks;
+        if (std.ascii.eqlIgnoreCase(text, "plain") or
+            std.ascii.eqlIgnoreCase(text, "ordinary"))
+        {
+            return .plain;
+        }
+        if (std.ascii.eqlIgnoreCase(text, "clauses") or
+            std.ascii.eqlIgnoreCase(text, "clause_breaks") or
+            std.ascii.eqlIgnoreCase(text, "clause-breaks"))
+        {
+            return .clauses;
+        }
         if (std.ascii.eqlIgnoreCase(text, "codeshape")) return .codeshape;
         if (std.ascii.eqlIgnoreCase(text, "calm") or
             std.ascii.eqlIgnoreCase(text, "calm_codeprose") or
@@ -57,6 +66,10 @@ pub const LayoutMode = enum {
             return .calm;
         }
         return null;
+    }
+
+    pub fn name(self: LayoutMode) []const u8 {
+        return @tagName(self);
     }
 
     pub fn usesCodeShapeIndent(self: LayoutMode) bool {
@@ -519,7 +532,7 @@ fn shapeLines(
                 quote_lines.items,
                 inner_viewport,
                 inner_target,
-                .ordinary,
+                .plain,
                 next_quote_depth,
             );
             continue;
@@ -834,7 +847,7 @@ fn shapeBlock(
 }
 
 fn shouldJoinProse(prev_line: []const u8, layout: LayoutMode) bool {
-    if (layout == .ordinary) return true;
+    if (layout == .plain) return true;
     return isJoinableProseLine(prev_line);
 }
 
@@ -947,7 +960,7 @@ fn shapeProseParagraph(
     layout: LayoutMode,
     quote_depth: usize,
 ) error{OutOfMemory}!void {
-    if (layout == .ordinary) {
+    if (layout == .plain) {
         try appendWrappedLine(allocator, out, paragraph, 0, viewport_width, target_width, .prose, true, quote_depth);
         return;
     }
@@ -1898,16 +1911,22 @@ test "formats documented subordinate clause example at default width" {
     try std.testing.expectEqualStrings("    because replay needs the original decision.", rows[2]);
 }
 
-test "supports ordinary, clause_breaks, and codeshape layout modes at the same width" {
+test "supports plain, clauses, and codeshape layout modes at the same width" {
     const allocator = std.testing.allocator;
+    try std.testing.expectEqual(LayoutMode.plain, LayoutMode.parse("plain").?);
+    try std.testing.expectEqual(LayoutMode.plain, LayoutMode.parse("ordinary").?);
+    try std.testing.expectEqual(LayoutMode.clauses, LayoutMode.parse("clauses").?);
+    try std.testing.expectEqual(LayoutMode.clauses, LayoutMode.parse("clause_breaks").?);
+    try std.testing.expectEqual(LayoutMode.clauses, LayoutMode.parse("clause-breaks").?);
+
     const input = "The agent records the command before it starts the shell because replay needs the original decision.";
 
-    const ordinary = try formatProseStyled(allocator, input, 80, .{ .layout = .ordinary });
-    defer freeRows(allocator, ordinary);
-    try std.testing.expectEqual(@as(usize, 2), ordinary.len);
-    try std.testing.expect(!std.mem.startsWith(u8, ordinary[1], "  "));
+    const plain_rows = try formatProseStyled(allocator, input, 80, .{ .layout = .plain });
+    defer freeRows(allocator, plain_rows);
+    try std.testing.expectEqual(@as(usize, 2), plain_rows.len);
+    try std.testing.expect(!std.mem.startsWith(u8, plain_rows[1], "  "));
 
-    const breaks_only = try formatProseStyled(allocator, input, 80, .{ .layout = .clause_breaks });
+    const breaks_only = try formatProseStyled(allocator, input, 80, .{ .layout = .clauses });
     defer freeRows(allocator, breaks_only);
     try std.testing.expectEqual(@as(usize, 3), breaks_only.len);
     try std.testing.expectEqualStrings("The agent records the command", breaks_only[0]);
@@ -2232,7 +2251,7 @@ test "preserves Markdown bold across line wraps without displaying markers" {
     const allocator = std.testing.allocator;
     const input = "**Bold words stay together** then plain.";
 
-    for ([_]LayoutMode{ .codeshape, .clause_breaks, .ordinary }) |layout| {
+    for ([_]LayoutMode{ .codeshape, .clauses, .plain }) |layout| {
         const rows = try formatProseStyled(allocator, input, 18, .{ .color = true, .layout = layout });
         defer freeRows(allocator, rows);
 

@@ -17,8 +17,17 @@ pub const Scope = enum {
 
     pub fn parse(text: []const u8) ?Scope {
         if (std.ascii.eqlIgnoreCase(text, "session")) return .session;
-        if (std.ascii.eqlIgnoreCase(text, "project")) return .project;
-        if (std.ascii.eqlIgnoreCase(text, "global")) return .global;
+        if (std.ascii.eqlIgnoreCase(text, "project") or
+            std.ascii.eqlIgnoreCase(text, "workspace") or
+            std.ascii.eqlIgnoreCase(text, "local"))
+        {
+            return .project;
+        }
+        if (std.ascii.eqlIgnoreCase(text, "global") or
+            std.ascii.eqlIgnoreCase(text, "user"))
+        {
+            return .global;
+        }
         return null;
     }
 

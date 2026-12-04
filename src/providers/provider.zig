@@ -90,7 +90,7 @@ pub const ReasoningEffort = enum {
     low,
     medium,
     high,
-    xhigh,
+    max,
 
     pub fn parse(text: []const u8) ?ReasoningEffort {
         if (std.ascii.eqlIgnoreCase(text, "none") or std.ascii.eqlIgnoreCase(text, "off")) return .none;
@@ -98,14 +98,28 @@ pub const ReasoningEffort = enum {
         if (std.ascii.eqlIgnoreCase(text, "low")) return .low;
         if (std.ascii.eqlIgnoreCase(text, "medium") or std.ascii.eqlIgnoreCase(text, "med")) return .medium;
         if (std.ascii.eqlIgnoreCase(text, "high")) return .high;
-        if (std.ascii.eqlIgnoreCase(text, "xhigh") or std.ascii.eqlIgnoreCase(text, "max")) return .xhigh;
+        if (std.ascii.eqlIgnoreCase(text, "max") or std.ascii.eqlIgnoreCase(text, "xhigh")) return .max;
         return null;
     }
 
-    pub fn wireName(self: ReasoningEffort) []const u8 {
+    pub fn name(self: ReasoningEffort) []const u8 {
         return @tagName(self);
     }
+
+    pub fn wireName(self: ReasoningEffort) []const u8 {
+        return switch (self) {
+            .max => "xhigh",
+            else => @tagName(self),
+        };
+    }
 };
+
+test "ReasoningEffort uses max as canonical name while preserving xhigh wireName and alias" {
+    try std.testing.expectEqual(ReasoningEffort.max, ReasoningEffort.parse("max").?);
+    try std.testing.expectEqual(ReasoningEffort.max, ReasoningEffort.parse("xhigh").?);
+    try std.testing.expectEqualStrings("max", ReasoningEffort.max.name());
+    try std.testing.expectEqualStrings("xhigh", ReasoningEffort.max.wireName());
+}
 
 pub const ErrorDetail = struct {
     buf: [384]u8 = undefined,

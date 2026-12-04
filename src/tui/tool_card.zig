@@ -21,15 +21,15 @@ pub const ToolState = enum {
 };
 
 pub const ToolReasoningMode = enum {
-    single_line,
+    compact,
     codeshape,
 
     pub fn parse(text: []const u8) ?ToolReasoningMode {
-        if (std.ascii.eqlIgnoreCase(text, "single_line") or
-            std.ascii.eqlIgnoreCase(text, "single") or
-            std.ascii.eqlIgnoreCase(text, "compact"))
+        if (std.ascii.eqlIgnoreCase(text, "compact") or
+            std.ascii.eqlIgnoreCase(text, "single_line") or
+            std.ascii.eqlIgnoreCase(text, "single"))
         {
-            return .single_line;
+            return .compact;
         }
         if (std.ascii.eqlIgnoreCase(text, "codeshape") or
             std.ascii.eqlIgnoreCase(text, "multiline"))
@@ -41,7 +41,7 @@ pub const ToolReasoningMode = enum {
 
     pub fn name(self: ToolReasoningMode) []const u8 {
         return switch (self) {
-            .single_line => "single_line",
+            .compact => "compact",
             .codeshape => "codeshape",
         };
     }
@@ -841,7 +841,7 @@ test "renders quiet single-line glyph and reason without elapsed time and expand
         .elapsed_ms = 2300,
     };
 
-    const collapsed = try renderCard(allocator, card, 30, true, false, 0, .single_line, null);
+    const collapsed = try renderCard(allocator, card, 30, true, false, 0, .compact, null);
     defer codeshape.freeRows(allocator, collapsed);
     try std.testing.expectEqual(@as(usize, 1), collapsed.len);
     try std.testing.expect(codeshape.displayWidth(collapsed[0]) <= 30);
@@ -851,7 +851,7 @@ test "renders quiet single-line glyph and reason without elapsed time and expand
     try std.testing.expect(std.mem.startsWith(u8, plain, "$ run the full"));
     try std.testing.expect(std.mem.indexOf(u8, plain, "2s") == null);
 
-    const expanded = try renderCard(allocator, card, 60, false, true, 0, .single_line, null);
+    const expanded = try renderCard(allocator, card, 60, false, true, 0, .compact, null);
     defer codeshape.freeRows(allocator, expanded);
     try std.testing.expectEqual(@as(usize, 4), expanded.len);
     try std.testing.expectEqualStrings("$ run the full test suite to confirm green", expanded[0]);
@@ -871,7 +871,7 @@ test "auto-reveals failed command on non-zero exit and omits elapsed time on run
         .state = .running,
         .started_at_ms = 10_000,
     };
-    const run_rows = try renderCard(allocator, running, 50, false, true, 14_200, .single_line, null);
+    const run_rows = try renderCard(allocator, running, 50, false, true, 14_200, .compact, null);
     defer codeshape.freeRows(allocator, run_rows);
     try std.testing.expectEqual(@as(usize, 1), run_rows.len);
     try std.testing.expectEqualStrings("$ build project", run_rows[0]);
@@ -885,7 +885,7 @@ test "auto-reveals failed command on non-zero exit and omits elapsed time on run
         .exit_code = 1,
         .elapsed_ms = 1200,
     };
-    const fail_rows = try renderCard(allocator, failed, 60, false, false, 0, .single_line, null);
+    const fail_rows = try renderCard(allocator, failed, 60, false, false, 0, .compact, null);
     defer codeshape.freeRows(allocator, fail_rows);
     try std.testing.expectEqual(@as(usize, 2), fail_rows.len);
     try std.testing.expectEqualStrings("$ lint changed files  ✗ exit 1", fail_rows[0]);
@@ -894,8 +894,10 @@ test "auto-reveals failed command on non-zero exit and omits elapsed time on run
 
 test "renders multiline CodeShape tool reasoning with clause indentation and semantic color without elapsed tail" {
     const allocator = std.testing.allocator;
-    try std.testing.expectEqual(ToolReasoningMode.single_line, ToolReasoningMode.parse("single_line").?);
-    try std.testing.expectEqual(ToolReasoningMode.single_line, ToolReasoningMode.parse("compact").?);
+    try std.testing.expectEqual(ToolReasoningMode.compact, ToolReasoningMode.parse("compact").?);
+    try std.testing.expectEqual(ToolReasoningMode.compact, ToolReasoningMode.parse("single_line").?);
+    try std.testing.expectEqual(ToolReasoningMode.compact, ToolReasoningMode.parse("single").?);
+    try std.testing.expectEqualStrings("compact", ToolReasoningMode.compact.name());
     try std.testing.expectEqual(ToolReasoningMode.codeshape, ToolReasoningMode.parse("codeshape").?);
     try std.testing.expectEqual(ToolReasoningMode.codeshape, ToolReasoningMode.parse("multiline").?);
     try std.testing.expect(ToolReasoningMode.parse("bogus") == null);
@@ -991,7 +993,7 @@ test "renders Markdown inline code and bold inside tool reasoning in both single
         .elapsed_ms = 12,
     };
 
-    const single = try renderCard(allocator, card, 80, true, false, 0, .single_line, null);
+    const single = try renderCard(allocator, card, 80, true, false, 0, .compact, null);
     defer codeshape.freeRows(allocator, single);
     try std.testing.expectEqual(@as(usize, 1), single.len);
     try std.testing.expect(std.mem.indexOf(u8, single[0], codeshape.palette.inline_code ++ "git status") != null);
@@ -1131,7 +1133,7 @@ test "truncating a tool card mid-URL closes the OSC 8 hyperlink before the ellip
         .elapsed_ms = 1200,
     };
 
-    const single_rows = try renderCard(allocator, card, 40, true, false, 0, .single_line, null);
+    const single_rows = try renderCard(allocator, card, 40, true, false, 0, .compact, null);
     defer codeshape.freeRows(allocator, single_rows);
     try std.testing.expectEqual(@as(usize, 1), single_rows.len);
     try std.testing.expect(codeshape.displayWidth(single_rows[0]) <= 40);

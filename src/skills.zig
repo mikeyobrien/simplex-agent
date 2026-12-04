@@ -7,14 +7,14 @@ const max_scan_depth: usize = 3;
 const max_description_preview_bytes: usize = 240;
 
 pub const Scope = enum {
-    user,
-    workspace,
+    global,
+    project,
     extra,
 
     pub fn label(self: Scope) []const u8 {
         return switch (self) {
-            .user => "user",
-            .workspace => "workspace",
+            .global => "global",
+            .project => "project",
             .extra => "extra",
         };
     }
@@ -29,18 +29,18 @@ pub const Source = enum {
 
     pub fn scope(self: Source) Scope {
         return switch (self) {
-            .user_agents, .user_simplex => .user,
-            .project_agents, .project_simplex => .workspace,
+            .user_agents, .user_simplex => .global,
+            .project_agents, .project_simplex => .project,
             .extra => .extra,
         };
     }
 
     pub fn label(self: Source) []const u8 {
         return switch (self) {
-            .user_agents => "user/.agents",
-            .user_simplex => "user/.simplex",
-            .project_agents => "workspace/.agents",
-            .project_simplex => "workspace/.simplex",
+            .user_agents => "global/.agents",
+            .user_simplex => "global/.simplex",
+            .project_agents => "project/.agents",
+            .project_simplex => "project/.simplex",
             .extra => "extra",
         };
     }
@@ -332,7 +332,7 @@ pub fn formatSkillList(
         }
         try out.append(allocator, '\n');
     }
-    try out.appendSlice(allocator, "\nInvoke with /skill:<name> [prompt] or filter with /skills [workspace|user|<query>].");
+    try out.appendSlice(allocator, "\nInvoke with /skill:<name> [prompt] or filter with /skills [project|global|<query>].");
     return try out.toOwnedSlice(allocator);
 }
 
@@ -635,11 +635,16 @@ fn resolveAbsoluteDir(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8,
 
 fn matchesFilter(skill: Skill, filter: []const u8) bool {
     if (filter.len == 0 or std.ascii.eqlIgnoreCase(filter, "all")) return true;
-    if (std.ascii.eqlIgnoreCase(filter, "workspace") or std.ascii.eqlIgnoreCase(filter, "project")) {
-        return skill.source.scope() == .workspace;
+    if (std.ascii.eqlIgnoreCase(filter, "project") or
+        std.ascii.eqlIgnoreCase(filter, "workspace") or
+        std.ascii.eqlIgnoreCase(filter, "local"))
+    {
+        return skill.source.scope() == .project;
     }
-    if (std.ascii.eqlIgnoreCase(filter, "user") or std.ascii.eqlIgnoreCase(filter, "global")) {
-        return skill.source.scope() == .user;
+    if (std.ascii.eqlIgnoreCase(filter, "global") or
+        std.ascii.eqlIgnoreCase(filter, "user"))
+    {
+        return skill.source.scope() == .global;
     }
     if (std.ascii.eqlIgnoreCase(filter, "extra")) {
         return skill.source.scope() == .extra;
@@ -906,8 +911,8 @@ test "discover merges .agents and .simplex across user, repo-root, nested-cwd, s
 
     const ws_list = try formatSkillList(allocator, catalog, "workspace");
     defer allocator.free(ws_list);
-    try std.testing.expect(std.mem.indexOf(u8, ws_list, "/skill:shared [workspace/.simplex]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ws_list, "/skill:root-only [workspace/.agents]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ws_list, "/skill:shared [project/.simplex]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ws_list, "/skill:root-only [project/.agents]") != null);
     try std.testing.expect(std.mem.indexOf(u8, ws_list, "model-only") == null);
     try std.testing.expect(std.mem.indexOf(u8, ws_list, "user-agents-only") == null);
 

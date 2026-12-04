@@ -241,7 +241,7 @@ pub fn formatMarginNoteLines(
 
     const wrapped = try codeshape.formatProseStyled(allocator, annotation.note, body_width, .{
         .color = false,
-        .layout = .ordinary,
+        .layout = .plain,
     });
     defer codeshape.freeRows(allocator, wrapped);
 

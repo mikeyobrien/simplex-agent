@@ -29,13 +29,13 @@ pub const default_stale_contact_ms: i64 = 10 * 60 * 1000;
 pub const foreground_system_prompt =
     "Simplex orchestrator mode is active. This single native chat owns the conversation; delegations own background work. " ++
     "Answer short, predictable questions inline (treat 15 seconds as a ceiling for foreground work, not a delay before handing off). " ++
-    "For investigations, multi-step jobs, or uncertain work, call codemode with delegate.start({ title, goal, recipient, nextAction, isolation }) " ++
+    "For investigations, multi-step delegations, or uncertain work, call codemode with delegate.start({ title, goal, recipient, nextAction, isolation }) " ++
     "and immediately acknowledge the handoff using the returned [[delegation:<id>]] reference token so control returns to the composer. " ++
-    "Use isolation: 'worktree' for parallel code-editing jobs so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'readonly' for audits. " ++
-    "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.done(id) (for contact_lost, failed, or paused jobs), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
-    "Report delegation_ready results in your final response with their exact [[delegation:id]] reference. Ready jobs clear only after that report is displayed. Use delegate.steer(id, instruction) for rework. Report delegation_failed without hiding it. Worker questions appear directly for the user; never infer or submit approval. " ++
+    "Use isolation: 'worktree' for parallel code-editing delegations so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'read-only' for audits. " ++
+    "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.done(id) (for contact_lost, failed, or paused delegations), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
+    "Report delegation_ready results in your final response with their exact [[delegation:id]] reference. Ready delegations clear only after that report is displayed. Use delegate.steer(id, instruction) for rework. Report delegation_failed without hiding it. Worker questions appear directly for the user; never infer or submit approval. " ++
     "Cite delegations in prose using exact [[delegation:<id>]] tokens (never inside code spans when linking, never fabricate IDs). " ++
-    "If a user steer is ambiguous across multiple active jobs, ask which job they mean instead of guessing. " ++
+    "If a user steer is ambiguous across multiple active delegations, ask which delegation they mean instead of guessing. " ++
     "Reading or steering never resolves a pending approval; only an explicit user decision answers a needs_you blocker.";
 
 pub const worker_system_prompt =
@@ -772,21 +772,21 @@ pub const Orchestrator = struct {
                         if (RecipientKind.parse(rv.string)) |rk| {
                             opts.recipient_kind = rk;
                         } else {
-                            opts.recipient_kind = .job;
+                            opts.recipient_kind = .delegation;
                             opts.recipient_job_id = rv.string;
                         }
                     }
                 }
-                if (obj.get("recipientJobId")) |rjv| {
+                if (obj.get("recipientDelegationId") orelse obj.get("recipientJobId")) |rjv| {
                     if (rjv == .string) {
-                        opts.recipient_kind = .job;
+                        opts.recipient_kind = .delegation;
                         opts.recipient_job_id = rjv.string;
                     }
                 }
                 if (obj.get("isolation")) |iv| {
                     if (iv == .string) {
                         opts.isolation = store_mod.IsolationMode.parse(iv.string) orelse {
-                            return .{ .err = .{ .message = try allocator.dupe(u8, "isolation must be 'shared', 'readonly', or 'worktree'"), .is_type_error = true } };
+                            return .{ .err = .{ .message = try allocator.dupe(u8, "isolation must be 'shared', 'read-only', or 'worktree'"), .is_type_error = true } };
                         };
                     }
                 }
@@ -1138,7 +1138,7 @@ pub const Orchestrator = struct {
             for (messages.items, 0..) |m, i| wire[i] = m.asWire();
 
             const step_effort = self.currentReasoningEffort();
-            const effort_name: []const u8 = if (step_effort) |e| e.wireName() else "";
+            const effort_name: []const u8 = if (step_effort) |e| e.name() else "";
             const configured_model = try self.currentModelNameAlloc();
             defer self.allocator.free(configured_model);
             if (configured_model.len > 0 or effort_name.len > 0) {
@@ -1159,7 +1159,7 @@ pub const Orchestrator = struct {
             var err_detail = provider_mod.ErrorDetail{};
             const resp = self.completeProviderBounded(snap, &job_cancel, .{
                 .messages = wire,
-                .tools = tools_mod.toolsForMode(.single_line),
+                .tools = tools_mod.toolsForMode(.compact),
                 .reasoning_effort = step_effort,
                 .error_detail = &err_detail,
             }) catch |err| {

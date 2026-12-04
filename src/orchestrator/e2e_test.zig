@@ -541,7 +541,7 @@ test "sgx acceptance tests 1 & 2: only unauthorized fix raises needs_you, and pe
         const traces = try store.createJob(.{
             .title = "Collect Linux traces",
             .goal = "Collect Linux traces",
-            .recipient_kind = .job,
+            .recipient_kind = .delegation,
             .recipient_job_id = diag.id,
         });
         defer traces.deinit(allocator);

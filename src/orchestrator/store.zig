@@ -18,9 +18,17 @@ pub const IsolationMode = enum {
     readonly,
     worktree,
 
+    pub fn name(self: IsolationMode) []const u8 {
+        return switch (self) {
+            .shared => "shared",
+            .readonly => "read-only",
+            .worktree => "worktree",
+        };
+    }
+
     pub fn parse(raw: []const u8) ?IsolationMode {
         if (std.ascii.eqlIgnoreCase(raw, "shared")) return .shared;
-        if (std.ascii.eqlIgnoreCase(raw, "readonly") or std.ascii.eqlIgnoreCase(raw, "read_only") or std.ascii.eqlIgnoreCase(raw, "read-only")) return .readonly;
+        if (std.ascii.eqlIgnoreCase(raw, "read-only") or std.ascii.eqlIgnoreCase(raw, "readonly") or std.ascii.eqlIgnoreCase(raw, "read_only")) return .readonly;
         if (std.ascii.eqlIgnoreCase(raw, "worktree")) return .worktree;
         return null;
     }
@@ -28,24 +36,34 @@ pub const IsolationMode = enum {
 
 pub const RecipientKind = enum {
     main_thread,
-    job,
+    delegation,
     user,
 
     pub fn label(self: RecipientKind) []const u8 {
         return switch (self) {
             .main_thread => "Main thread",
-            .job => "Job",
+            .delegation => "Delegation",
             .user => "User",
         };
     }
 
     pub fn parse(raw: []const u8) ?RecipientKind {
         if (std.ascii.eqlIgnoreCase(raw, "main_thread") or std.ascii.eqlIgnoreCase(raw, "main")) return .main_thread;
-        if (std.ascii.eqlIgnoreCase(raw, "job") or std.ascii.eqlIgnoreCase(raw, "delegation")) return .job;
+        if (std.ascii.eqlIgnoreCase(raw, "delegation") or std.ascii.eqlIgnoreCase(raw, "job")) return .delegation;
         if (std.ascii.eqlIgnoreCase(raw, "user")) return .user;
         return null;
     }
 };
+
+test "IsolationMode and RecipientKind emit canonical names and accept legacy aliases" {
+    try std.testing.expectEqualStrings("read-only", IsolationMode.readonly.name());
+    try std.testing.expectEqual(IsolationMode.readonly, IsolationMode.parse("read-only").?);
+    try std.testing.expectEqual(IsolationMode.readonly, IsolationMode.parse("readonly").?);
+    try std.testing.expectEqual(IsolationMode.readonly, IsolationMode.parse("read_only").?);
+    try std.testing.expectEqualStrings("Delegation", RecipientKind.delegation.label());
+    try std.testing.expectEqual(RecipientKind.delegation, RecipientKind.parse("delegation").?);
+    try std.testing.expectEqual(RecipientKind.delegation, RecipientKind.parse("job").?);
+}
 
 pub const ExecutionLocation = enum {
     local,
@@ -795,7 +813,7 @@ pub const Store = struct {
         return switch (j.recipient_kind) {
             .main_thread => self.allocator.dupe(u8, "Main thread"),
             .user => self.allocator.dupe(u8, "User"),
-            .job => blk: {
+            .delegation => blk: {
                 if (j.recipient_job_id) |rid| {
                     if (self.findJobIndexLocked(rid)) |idx| {
                         const target = &self.jobs.items[idx];
@@ -839,7 +857,7 @@ pub const Store = struct {
 
         const default_next: []const u8 = switch (opts.recipient_kind) {
             .main_thread => "Summarize findings for the user, route them, or request rework.",
-            .job => "Use delivered evidence in the target delegation.",
+            .delegation => "Use delivered evidence in the target delegation.",
             .user => "Review the result when ready.",
         };
         const owned_next = try sanitizePublicText(self.allocator, if (opts.next_action.len > 0) opts.next_action else default_next);
@@ -1193,7 +1211,7 @@ pub const Store = struct {
                     j.last_contact_ms = now_ms;
                     j.announced = switch (j.recipient_kind) {
                         .main_thread => false,
-                        .job, .user => true,
+                        .delegation, .user => true,
                     };
                     try j.events.append(self.allocator, .{
                         .kind = .outcome,
@@ -1234,7 +1252,7 @@ pub const Store = struct {
                         .parent_id = parent_id_copy,
                         .title = spec.title,
                         .goal = spec.goal,
-                        .recipient_kind = .job,
+                        .recipient_kind = .delegation,
                         .recipient_job_id = parent_id_copy,
                         .next_action = spec.next_action,
                         .now_ms = now_ms,
@@ -1290,7 +1308,7 @@ pub const Store = struct {
                     j.finished_at_ms = now_ms;
                     j.announced = switch (j.recipient_kind) {
                         .main_thread => false,
-                        .job, .user => true,
+                        .delegation, .user => true,
                     };
                     try replaceOwned(self.allocator, &j.outcome, clean);
                     try j.events.append(self.allocator, .{
@@ -1312,7 +1330,7 @@ pub const Store = struct {
 
     fn deliverToRecipientJobLocked(self: *Store, source_idx: usize, now_ms: i64) !void {
         const src = &self.jobs.items[source_idx];
-        if (src.recipient_kind != .job) return;
+        if (src.recipient_kind != .delegation) return;
         const target_id = src.recipient_job_id orelse return;
         const target_idx = self.findJobIndexLocked(target_id) orelse return;
 
@@ -1389,7 +1407,7 @@ pub const Store = struct {
         const trimmed = std.mem.trim(u8, clean, " \t\r\n");
         if (trimmed.len == 0) return error.EmptyInstruction;
 
-        if (j.parent_id != null and j.recipient_kind == .job and j.state == .ready) {
+        if (j.parent_id != null and j.recipient_kind == .delegation and j.state == .ready) {
             return error.AlreadyDeliveredToParent;
         }
 
@@ -1486,7 +1504,7 @@ pub const Store = struct {
         const idx = self.findJobIndexLocked(id_or_handle) orelse return error.DelegationUnavailable;
         const j = &self.jobs.items[idx];
         if (!j.authorized) return error.DelegationUnavailable;
-        if (j.parent_id != null and j.recipient_kind == .job) return error.NotUserFacing;
+        if (j.parent_id != null and j.recipient_kind == .delegation) return error.NotUserFacing;
         if (j.state != .ready and j.state != .failed and j.state != .paused and j.state != .contact_lost) {
             return error.JobNotReady;
         }
@@ -1500,7 +1518,7 @@ pub const Store = struct {
         const idx = self.findJobIndexLocked(id_or_handle) orelse return error.DelegationUnavailable;
         const j = &self.jobs.items[idx];
         if (!j.authorized) return error.DelegationUnavailable;
-        if (j.parent_id != null and j.recipient_kind == .job) return error.NotUserFacing;
+        if (j.parent_id != null and j.recipient_kind == .delegation) return error.NotUserFacing;
         if (j.state == .ready) return error.ReportRequired;
         if (j.state != .failed and j.state != .paused and j.state != .contact_lost) {
             return error.JobNotReady;
@@ -1997,7 +2015,7 @@ pub const Store = struct {
             .recipient_job_id = j.recipient_job_id,
             .next_action = j.next_action,
             .location = @tagName(j.location),
-            .isolation = @tagName(j.isolation),
+            .isolation = j.isolation.name(),
             .created_at_ms = j.created_at_ms,
         }, .{});
         defer self.allocator.free(payload);
@@ -2358,7 +2376,7 @@ test "store delivers sibling evidence directly to target job without user noise 
     const traces = try store.createJob(.{
         .title = "Find Linux traces",
         .goal = "Collect Linux cold-start traces",
-        .recipient_kind = .job,
+        .recipient_kind = .delegation,
         .recipient_job_id = diag.id,
         .next_action = "Use the traces as evidence in the diagnosis.",
     });

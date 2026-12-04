@@ -265,7 +265,7 @@ pub const App = struct {
     scroll: ScrollState = .auto,
     color: bool = true,
     layout_mode: LayoutMode = .codeshape,
-    tool_reasoning_mode: ToolReasoningMode = .single_line,
+    tool_reasoning_mode: ToolReasoningMode = .compact,
     tool_reasoning_lines: ?usize = null,
     show_reasoning: bool = false,
     tools_expanded: bool = false,
@@ -3800,7 +3800,7 @@ test "consecutive tool cards render without blank linebreaks between them in cod
         .elapsed_ms = 45,
     });
 
-    for ([_]ToolReasoningMode{ .single_line, .codeshape }) |mode| {
+    for ([_]ToolReasoningMode{ .compact, .codeshape }) |mode| {
         app.setToolReasoningMode(mode);
         for ([_]bool{ false, true }) |expanded| {
             app.tools_expanded = expanded;

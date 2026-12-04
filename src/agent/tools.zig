@@ -109,7 +109,7 @@ pub const codeshape_tools = codemode_codeshape_tools;
 
 pub fn toolsForMode(mode: tool_card_mod.ToolReasoningMode) []const provider_mod.ToolDefinition {
     return switch (mode) {
-        .single_line => default_tools[0..],
+        .compact => default_tools[0..],
         .codeshape => codeshape_tools[0..],
     };
 }

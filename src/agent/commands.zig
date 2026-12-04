@@ -207,11 +207,11 @@ pub const help_text =
     \\Slash commands:
     \\  /help, /?                                Show available commands
     \\  /clear, /new                             Clear transcript and start a fresh conversation
-    \\  /layout [mode]                           Show or switch layout (ordinary, clause_breaks, codeshape, calm)
-    \\  /reasoning [on|off]                      Toggle or set model reasoning display
-    \\  /tool-reasoning [mode]                   Show or switch tool reasoning (single_line, codeshape)
-    \\  /effort [level]                          Show or switch reasoning effort (none, minimal, low, medium, high, xhigh)
-    \\  /config [set|unset] [--local] <k> [v]    Show or edit .simplex/config.json
+    \\  /layout [mode]                           Show or switch layout (plain, clauses, codeshape, calm)
+    \\  /thinking [on|off]                       Toggle or set model thinking display
+    \\  /tool-cards [mode]                       Show or switch tool cards (compact, codeshape)
+    \\  /effort [level]                          Show or switch reasoning effort (none, minimal, low, medium, high, max)
+    \\  /config [set|unset] [--project] <k> [v]  Show or edit .simplex/config.json
     \\  /login                                   Sign in with ChatGPT OAuth and switch to chatgpt
     \\  /provider [agy|bedrock|chatgpt|openai]   Show or switch active provider mid-session
     \\  /acp reset                               Restart the agy ACP subprocess and start a fresh ACP session
@@ -221,7 +221,7 @@ pub const help_text =
     \\  /hotspots [promote <skill-name>]         Analyze recurring cross-session hotspots or promote a skill
     \\  /stats [session|project|global]          Show read-only historical stats (default: project)
     \\  /mcp [status|tools|refresh|stop] [name]  Inspect or manage lazy MCP servers and cached tools
-    \\  /skills [workspace|user|<query>]         List discovered SKILL.md skills
+    \\  /skills [project|global|<query>]         List discovered SKILL.md skills
     \\  /skill:<name> [prompt]                   Invoke a SKILL.md skill directly
     \\  /delegate <goal>                         Start a background delegation (orchestrator mode)
     \\  /work                                    Open the grouped delegation work list (Ctrl+T)
@@ -267,7 +267,9 @@ pub fn parse(input: []const u8) ?Command {
         return .{ .invalid_layout = arg };
     }
 
-    if (std.ascii.eqlIgnoreCase(name, "tool-reasoning") or
+    if (std.ascii.eqlIgnoreCase(name, "tool-cards") or
+        std.ascii.eqlIgnoreCase(name, "tool_cards") or
+        std.ascii.eqlIgnoreCase(name, "tool-reasoning") or
         std.ascii.eqlIgnoreCase(name, "tool_reasoning"))
     {
         if (arg.len == 0) return .{ .tool_reasoning = null };
@@ -275,7 +277,9 @@ pub fn parse(input: []const u8) ?Command {
         return .{ .invalid_tool_reasoning = arg };
     }
 
-    if (std.ascii.eqlIgnoreCase(name, "reasoning")) {
+    if (std.ascii.eqlIgnoreCase(name, "thinking") or
+        std.ascii.eqlIgnoreCase(name, "reasoning"))
+    {
         if (arg.len == 0 or std.ascii.eqlIgnoreCase(arg, "toggle")) return .{ .reasoning = .toggle };
         if (config_mod.parseBoolSetting(arg)) |enabled| {
             return .{ .reasoning = if (enabled) .on else .off };
@@ -351,13 +355,13 @@ fn parseMcpAction(arg: []const u8) McpAction {
     return .usage;
 }
 
-const known_keys_hint = "layout, reasoning, tool_reasoning, tool_reasoning_lines, effort, provider, model, base_url, region, api_key";
+const known_keys_hint = "layout, thinking, tool_cards, tool_card_lines, effort, provider, model, base_url, region, api_key";
 
 fn consumeConfigScope(tokens: []const []const u8, idx: *usize) config_mod.Scope {
     if (idx.* < tokens.len) {
-        if (std.mem.eql(u8, tokens[idx.*], "--local") or std.mem.eql(u8, tokens[idx.*], "--project")) {
+        if (std.mem.eql(u8, tokens[idx.*], "--project") or std.mem.eql(u8, tokens[idx.*], "--local")) {
             idx.* += 1;
-            return .local;
+            return .project;
         }
         if (std.mem.eql(u8, tokens[idx.*], "--global")) {
             idx.* += 1;
@@ -436,8 +440,8 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
                 journal.prepareNewSession(.{
                     .provider = ctx.provider_name,
                     .model = ctx.model_name,
-                    .effort = (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName(),
-                    .layout = @tagName(ctx.app.layout_mode),
+                    .effort = (ctx.session.reasoning_effort orelse config_mod.default_effort).name(),
+                    .layout = ctx.app.layout_mode.name(),
                 }) catch {};
             }
             return .handled;
@@ -457,11 +461,11 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
         },
         .layout => |maybe_mode| {
             if (maybe_mode) |mode| ctx.app.setLayoutMode(mode);
-            try appendFormatted(ctx, "Layout: {s}", .{@tagName(ctx.app.layout_mode)});
+            try appendFormatted(ctx, "Layout: {s}", .{ctx.app.layout_mode.name()});
             return .handled;
         },
         .invalid_layout => |raw| {
-            try appendFormatted(ctx, "Unknown layout \"{s}\". Choose: ordinary, clause_breaks, codeshape, calm", .{raw});
+            try appendFormatted(ctx, "Unknown layout \"{s}\". Choose: plain, clauses, codeshape, calm", .{raw});
             return .handled;
         },
         .tool_reasoning => |maybe_mode| {
@@ -469,11 +473,11 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
                 ctx.app.setToolReasoningMode(mode);
                 ctx.session.tools = tools_mod.toolsForMode(mode);
             }
-            try appendFormatted(ctx, "Tool reasoning: {s}", .{ctx.app.tool_reasoning_mode.name()});
+            try appendFormatted(ctx, "Tool cards: {s}", .{ctx.app.tool_reasoning_mode.name()});
             return .handled;
         },
         .invalid_tool_reasoning => |raw| {
-            try appendFormatted(ctx, "Unknown tool reasoning \"{s}\". Choose: single_line, codeshape", .{raw});
+            try appendFormatted(ctx, "Unknown tool cards mode \"{s}\". Choose: compact, codeshape", .{raw});
             return .handled;
         },
         .reasoning => |arg| {
@@ -483,11 +487,11 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
                 .off => false,
             };
             ctx.app.setShowReasoning(next);
-            try appendFormatted(ctx, "Reasoning: {s}", .{if (ctx.app.show_reasoning) "on" else "off"});
+            try appendFormatted(ctx, "Thinking: {s}", .{if (ctx.app.show_reasoning) "on" else "off"});
             return .handled;
         },
         .invalid_reasoning => |raw| {
-            try appendFormatted(ctx, "Unknown reasoning setting \"{s}\". Choose: on, off, toggle", .{raw});
+            try appendFormatted(ctx, "Unknown thinking setting \"{s}\". Choose: on, off, toggle", .{raw});
             return .handled;
         },
         .effort => |arg| {
@@ -495,7 +499,7 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
             return .handled;
         },
         .invalid_effort => |raw| {
-            try appendFormatted(ctx, "Unknown effort \"{s}\". Choose: none, minimal, low, medium, high, xhigh", .{raw});
+            try appendFormatted(ctx, "Unknown effort \"{s}\". Choose: none, minimal, low, medium, high, max", .{raw});
             return .handled;
         },
         .config => |action| {
@@ -587,13 +591,13 @@ fn executeStatusCommand(ctx: Context) error{OutOfMemory}!void {
 
     try out.print(
         ctx.allocator,
-        "Provider: {s} · Model: {s} · Effort: {s} · Reasoning: {s} · Layout: {s} · Tool reasoning: {s} · Messages: {d} · Pending notes: {d}",
+        "Provider: {s} · Model: {s} · Effort: {s} · Thinking: {s} · Layout: {s} · Tool cards: {s} · Messages: {d} · Pending notes: {d}",
         .{
             ctx.provider_name,
             ctx.model_name,
-            (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName(),
+            (ctx.session.reasoning_effort orelse config_mod.default_effort).name(),
             if (ctx.app.show_reasoning) "on" else "off",
-            @tagName(ctx.app.layout_mode),
+            ctx.app.layout_mode.name(),
             ctx.app.tool_reasoning_mode.name(),
             ctx.session.history.items.len,
             ctx.app.pendingAnnotationCount(),
@@ -717,11 +721,13 @@ fn executeEffortCommand(ctx: Context, arg: EffortArg) error{OutOfMemory}!void {
         .default => ctx.session.reasoning_effort = config_mod.default_effort,
         .level => |effort| ctx.session.reasoning_effort = effort,
     }
-    const label = (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName();
+    const eff = ctx.session.reasoning_effort orelse config_mod.default_effort;
+    const label = eff.name();
     if (ctx.session.use_acp) {
         if (ctx.session.acp) |acp| {
             if (arg != .show) acp.setEffort(label) catch {};
-            const active = acp.effortName() orelse label;
+            const raw_active = acp.effortName() orelse label;
+            const active = if (ReasoningEffort.parse(raw_active)) |parsed_eff| parsed_eff.name() else raw_active;
             ctx.app.setEffortLabel(active);
             if (arg != .show and !std.mem.eql(u8, active, label)) {
                 try appendFormatted(ctx, "Effort: {s} (agy ACP does not advertise \"{s}\")", .{ active, label });
@@ -1045,7 +1051,7 @@ fn splitTargetAndRest(raw: []const u8) ?struct { target: []const u8, body: []con
 
 fn requireOrchestrator(ctx: Context) error{OutOfMemory}!?*orchestrator_runner.Orchestrator {
     if (ctx.orchestrator) |orch| return orch;
-    try ctx.app.appendEntry(.literal, "Orchestrator mode is off. Launch with `simplex-agent +orchestrator` (or `--orchestrator`).");
+    try ctx.app.appendEntry(.literal, "Orchestrator mode is off. Launch with `simplex-agent --orchestrator` (or `+orchestrator`).");
     return null;
 }
 
@@ -1308,7 +1314,7 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
         .usage => {
             try ctx.app.appendEntry(
                 .literal,
-                "Usage: /config [show] | /config set [--local] <key> <value> | /config unset [--local] <key>\nKeys: " ++ known_keys_hint,
+                "Usage: /config [show] | /config set [--project] <key> <value> | /config unset [--project] <key>\nKeys: " ++ known_keys_hint,
             );
         },
         .show => {
@@ -1320,13 +1326,13 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
                 std.fmt.bufPrint(&lines_buf, "{d}", .{limit}) catch "unlimited"
             else
                 "unlimited";
-            const effort_label = (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName();
+            const effort_label = (ctx.session.reasoning_effort orelse config_mod.default_effort).name();
 
             const body = try std.fmt.allocPrint(
                 ctx.allocator,
-                "Config:\n  layout = {s}\n  reasoning = {s}\n  tool_reasoning = {s}\n  tool_reasoning_lines = {s}\n  effort = {s}\n  provider = {s}\n  model = {s}",
+                "Config:\n  layout = {s}\n  thinking = {s}\n  tool_cards = {s}\n  tool_card_lines = {s}\n  effort = {s}\n  provider = {s}\n  model = {s}",
                 .{
-                    @tagName(ctx.app.layout_mode),
+                    ctx.app.layout_mode.name(),
                     if (ctx.app.show_reasoning) "on" else "off",
                     ctx.app.tool_reasoning_mode.name(),
                     lines_label,
@@ -1451,7 +1457,7 @@ fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) e
                 if (LayoutMode.parse(val)) |mode| ctx.app.setLayoutMode(mode);
             }
         },
-        .tool_reasoning => {
+        .tool_cards => {
             if (maybe_value) |val| {
                 if (ToolReasoningMode.parse(val)) |mode| {
                     ctx.app.setToolReasoningMode(mode);
@@ -1459,14 +1465,14 @@ fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) e
                 }
             }
         },
-        .tool_reasoning_lines => ctx.app.setToolReasoningLines(if (maybe_value) |val| config_mod.parseToolReasoningLines(val) else null),
-        .reasoning => ctx.app.setShowReasoning(if (maybe_value) |val| (config_mod.parseBoolSetting(val) orelse false) else false),
+        .tool_card_lines => ctx.app.setToolReasoningLines(if (maybe_value) |val| config_mod.parseToolCardLines(val) else null),
+        .thinking => ctx.app.setShowReasoning(if (maybe_value) |val| (config_mod.parseBoolSetting(val) orelse false) else false),
         .effort => {
             ctx.session.reasoning_effort = if (maybe_value) |val| switch (config_mod.parseEffortSetting(val)) {
                 .level => |effort| effort,
                 .default, .invalid => config_mod.default_effort,
             } else config_mod.default_effort;
-            ctx.app.setEffortLabel((ctx.session.reasoning_effort orelse config_mod.default_effort).wireName());
+            ctx.app.setEffortLabel((ctx.session.reasoning_effort orelse config_mod.default_effort).name());
         },
         .model => {
             if (maybe_value) |val| {
@@ -1496,16 +1502,21 @@ test "parses slash commands case-insensitively and leaves regular prompts untouc
     try std.testing.expectEqual(Command.quit, parse("/quit").?);
     try std.testing.expectEqual(Command.quit, parse("/exit").?);
     try std.testing.expectEqual(Command.status, parse("/status").?);
-    try std.testing.expectEqual(Command{ .layout = .ordinary }, parse("/layout ordinary").?);
+    try std.testing.expectEqual(Command{ .layout = .plain }, parse("/layout plain").?);
+    try std.testing.expectEqual(Command{ .layout = .plain }, parse("/layout ordinary").?);
+    try std.testing.expectEqual(Command{ .layout = .clauses }, parse("/layout clauses").?);
+    try std.testing.expectEqual(Command{ .layout = .clauses }, parse("/layout clause_breaks").?);
     try std.testing.expectEqual(Command{ .layout = .calm }, parse("/layout calm").?);
     try std.testing.expectEqual(Command{ .layout = .calm }, parse("/layout codeprose").?);
     try std.testing.expectEqual(Command{ .hotspots = null }, parse("/hotspots").?);
     try std.testing.expectEqual(Command{ .layout = null }, parse("/layout").?);
+    try std.testing.expectEqual(Command{ .tool_reasoning = .codeshape }, parse("/tool-cards codeshape").?);
+    try std.testing.expectEqual(Command{ .tool_reasoning = .compact }, parse("/tool-cards compact").?);
     try std.testing.expectEqual(Command{ .tool_reasoning = .codeshape }, parse("/tool-reasoning codeshape").?);
-    try std.testing.expectEqual(Command{ .tool_reasoning = .single_line }, parse("/tool_reasoning single_line").?);
-    try std.testing.expectEqual(Command{ .tool_reasoning = null }, parse("/tool-reasoning").?);
-    try std.testing.expectEqual(Command{ .reasoning = .toggle }, parse("/reasoning").?);
-    try std.testing.expectEqual(Command{ .reasoning = .on }, parse("/reasoning on").?);
+    try std.testing.expectEqual(Command{ .tool_reasoning = .compact }, parse("/tool_reasoning single_line").?);
+    try std.testing.expectEqual(Command{ .tool_reasoning = null }, parse("/tool-cards").?);
+    try std.testing.expectEqual(Command{ .reasoning = .toggle }, parse("/thinking").?);
+    try std.testing.expectEqual(Command{ .reasoning = .on }, parse("/thinking on").?);
     try std.testing.expectEqual(Command{ .reasoning = .off }, parse("/reasoning off").?);
 
     const invalid = parse("/layout bogus").?;
@@ -1516,10 +1527,12 @@ test "parses slash commands case-insensitively and leaves regular prompts untouc
     try std.testing.expectEqualStrings("bogus", invalid_reasoning.invalid_reasoning);
 
     try std.testing.expectEqual(ConfigAction.show, parse("/config").?.config);
-    const cfg_set = parse("/config set --local tool_reasoning codeshape").?.config.set;
-    try std.testing.expectEqual(config_mod.Scope.local, cfg_set.scope);
-    try std.testing.expectEqualStrings("tool_reasoning", cfg_set.key);
+    const cfg_set = parse("/config set --project tool_cards codeshape").?.config.set;
+    try std.testing.expectEqual(config_mod.Scope.project, cfg_set.scope);
+    try std.testing.expectEqualStrings("tool_cards", cfg_set.key);
     try std.testing.expectEqualStrings("codeshape", cfg_set.value);
+    const cfg_set_alias = parse("/config set --local tool_reasoning codeshape").?.config.set;
+    try std.testing.expectEqual(config_mod.Scope.project, cfg_set_alias.scope);
     const cfg_unset = parse("/config unset model").?.config.unset;
     try std.testing.expectEqual(config_mod.Scope.global, cfg_unset.scope);
     try std.testing.expectEqualStrings("model", cfg_unset.key);
@@ -1565,27 +1578,27 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .not_a_command), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "normal prompt")));
 
-    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/layout ordinary")));
-    try std.testing.expectEqual(LayoutMode.ordinary, app.layout_mode);
-    try std.testing.expectEqualStrings("Layout: ordinary", app.copyLatest().?);
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/layout plain")));
+    try std.testing.expectEqual(LayoutMode.plain, app.layout_mode);
+    try std.testing.expectEqualStrings("Layout: plain", app.copyLatest().?);
 
-    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/tool-reasoning codeshape")));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/tool-cards codeshape")));
     try std.testing.expectEqual(ToolReasoningMode.codeshape, app.tool_reasoning_mode);
     try std.testing.expectEqualStrings(tools_mod.codemode_codeshape_parameters_json, session.tools[0].parameters_json);
-    try std.testing.expectEqualStrings("Tool reasoning: codeshape", app.copyLatest().?);
+    try std.testing.expectEqualStrings("Tool cards: codeshape", app.copyLatest().?);
 
     try std.testing.expect(!app.show_reasoning);
-    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/reasoning")));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/thinking")));
     try std.testing.expect(app.show_reasoning);
-    try std.testing.expectEqualStrings("Reasoning: on", app.copyLatest().?);
+    try std.testing.expectEqualStrings("Thinking: on", app.copyLatest().?);
 
-    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/reasoning off")));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/thinking off")));
     try std.testing.expect(!app.show_reasoning);
-    try std.testing.expectEqualStrings("Reasoning: off", app.copyLatest().?);
+    try std.testing.expectEqualStrings("Thinking: off", app.copyLatest().?);
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/reasoning on")));
     try std.testing.expect(app.show_reasoning);
-    try std.testing.expectEqualStrings("Reasoning: on", app.copyLatest().?);
+    try std.testing.expectEqualStrings("Thinking: on", app.copyLatest().?);
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/model gpt-5.3-codex")));
     try std.testing.expectEqualStrings("gpt-5.3-codex", box.current);
@@ -1599,8 +1612,8 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Provider: chatgpt") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Model: gpt-5.3-codex") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Effort: high") != null);
-    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Reasoning: on") != null);
-    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Tool reasoning: codeshape") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Thinking: on") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Tool cards: codeshape") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Instructions (1):\n  /repo/AGENTS.md") != null);
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/effort medium")));
@@ -1858,7 +1871,7 @@ test "slash /skills lists discovered skills and /skill:<name> expands SKILL.md i
     };
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/skills")));
-    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "/skill:demo [user/.agents]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "/skill:demo [global/.agents]") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "private-bg") == null);
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/skill:missing")));

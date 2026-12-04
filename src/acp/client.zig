@@ -243,11 +243,11 @@ pub const AcpClient = struct {
         defer self.mutex.unlock(self.io);
 
         if (self.child != null and self.session_id != null) {
-            if (!self.isAdvertisedEffortLocked(effort_name)) return;
+            const wire_effort = self.resolveAdvertisedEffortLocked(effort_name) orelse return;
             var never_cancel = std.atomic.Value(bool).init(false);
-            self.applyConfigOptionLocked("thought_level", effort_name, &never_cancel) catch return;
+            self.applyConfigOptionLocked("thought_level", wire_effort, &never_cancel) catch return;
 
-            const cur_copy = try self.allocator.dupe(u8, effort_name);
+            const cur_copy = try self.allocator.dupe(u8, wire_effort);
             errdefer self.allocator.free(cur_copy);
             const des_copy = try self.allocator.dupe(u8, effort_name);
             if (self.current_effort) |old| self.allocator.free(old);
@@ -481,9 +481,9 @@ pub const AcpClient = struct {
             }
         }
         if (self.desired_effort) |de| {
-            if (self.isAdvertisedEffortLocked(de)) {
-                if (self.applyConfigOptionLocked("thought_level", de, cancelled)) |_| {
-                    const applied = try self.allocator.dupe(u8, de);
+            if (self.resolveAdvertisedEffortLocked(de)) |wire_effort| {
+                if (self.applyConfigOptionLocked("thought_level", wire_effort, cancelled)) |_| {
+                    const applied = try self.allocator.dupe(u8, wire_effort);
                     if (self.current_effort) |old| self.allocator.free(old);
                     self.current_effort = applied;
                 } else |_| {}
@@ -586,12 +586,23 @@ pub const AcpClient = struct {
         return false;
     }
 
-    fn isAdvertisedEffortLocked(self: *const AcpClient, effort: []const u8) bool {
-        if (self.available_efforts.len == 0) return true;
+    fn resolveAdvertisedEffortLocked(self: *const AcpClient, effort: []const u8) ?[]const u8 {
+        if (self.available_efforts.len == 0) return effort;
         for (self.available_efforts) |e| {
-            if (std.mem.eql(u8, e, effort)) return true;
+            if (std.mem.eql(u8, e, effort)) return e;
         }
-        return false;
+        const sibling: ?[]const u8 = if (std.ascii.eqlIgnoreCase(effort, "max"))
+            "xhigh"
+        else if (std.ascii.eqlIgnoreCase(effort, "xhigh"))
+            "max"
+        else
+            null;
+        if (sibling) |alt| {
+            for (self.available_efforts) |e| {
+                if (std.mem.eql(u8, e, alt)) return e;
+            }
+        }
+        return null;
     }
 
     fn closeProcessLocked(self: *AcpClient) void {

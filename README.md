@@ -112,8 +112,8 @@ simplex-agent --provider agy   # override binary via SIMPLEX_AGY_BIN
 simplex-agent                                      # Interactive TUI
 simplex-agent -p "summarize git status"            # Single-turn headless run
 simplex-agent --provider bedrock -m <model-id>     # Explicit provider and model
-simplex-agent --effort high                        # none|minimal|low|medium|high|xhigh
-simplex-agent --layout calm                        # ordinary|clause_breaks|codeshape|calm
+simplex-agent --effort high                        # none|minimal|low|medium|high|max
+simplex-agent --layout calm                        # plain|clauses|codeshape|calm
 simplex-agent mcp serve                            # Expose Simplex codemode & recall over stdio MCP
 simplex-agent config                               # Inspect or edit .simplex/config.json
 simplex-agent --help                               # Full CLI and environment reference
@@ -126,8 +126,8 @@ Configure external MCP servers in `~/.simplex/mcp.json`, `.mcp.json`, or `.simpl
 | Command | Action |
 | --- | --- |
 | `/provider`, `/models`, `/model <id>` | Switch provider, browse catalogs, and select a model |
-| `/effort <level>`, `/reasoning [on\|off]` | Adjust reasoning effort and visibility |
-| `/layout <mode>`, `/tool-reasoning <mode>` | Switch prose (`codeshape`, `calm`, `clause_breaks`, `ordinary`) and tool-card layouts |
+| `/effort <level>`, `/thinking [on\|off]` | Adjust reasoning effort and model thinking visibility |
+| `/layout <mode>`, `/tool-cards <mode>` | Switch prose (`codeshape`, `calm`, `clauses`, `plain`) and tool-card (`compact`, `codeshape`) layouts |
 | `/mcp` | Inspect, refresh, list tools on, or stop lazy MCP servers |
 | `/recall <query>` | Search past workspace sessions from the local journal |
 | `/hotspots`, `/stats [session\|project\|global]` | View workspace activity and read-only session telemetry |

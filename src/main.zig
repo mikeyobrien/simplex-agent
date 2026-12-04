@@ -885,7 +885,7 @@ const Runtime = struct {
         self.session.use_acp = false;
         self.session.provider_name = active.providerName();
         try self.app.setModelLabel(active.displayModelLabel());
-        if (self.session.reasoning_effort) |eff| self.app.setEffortLabel(eff.wireName());
+        if (self.session.reasoning_effort) |eff| self.app.setEffortLabel(eff.name());
         return std.fmt.allocPrint(allocator, "Switched provider to {s} · Model: {s}", .{ active.providerName(), active.displayModelLabel() });
     }
 
@@ -1217,7 +1217,7 @@ pub fn main(init: std.process.Init) !u8 {
         .delegation_bridge = if (maybe_orchestrator) |*orch| orch.foregroundBridge() else null,
     });
     defer acp_client.deinit();
-    acp_client.setEffort(opts.effort.wireName()) catch {};
+    acp_client.setEffort(opts.effort.name()) catch {};
     if (wants_agy) {
         if (chat_flags.model orelse init.environ_map.get("SIMPLEX_MODEL") orelse init.environ_map.get("SIMPLE_AGENT_MODEL") orelse loaded_config.model) |explicit_model| {
             acp_client.setModel(explicit_model) catch {};
@@ -1234,7 +1234,8 @@ pub fn main(init: std.process.Init) !u8 {
 
     const initial_provider_name: []const u8 = if (wants_agy) "agy" else active_provider.providerName();
     const initial_model_name: []const u8 = if (wants_agy) acp_client.modelName() else active_provider.displayModelLabel();
-    const initial_effort_name: []const u8 = if (wants_agy) (acp_client.effortName() orelse opts.effort.wireName()) else opts.effort.wireName();
+    const raw_initial_effort: []const u8 = if (wants_agy) (acp_client.effortName() orelse opts.effort.name()) else opts.effort.name();
+    const initial_effort_name: []const u8 = if (provider_mod.ReasoningEffort.parse(raw_initial_effort)) |eff| eff.name() else raw_initial_effort;
 
     var app = App.init(allocator);
     defer app.deinit();

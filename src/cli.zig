@@ -267,12 +267,12 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
     var flags = ChatFlags{};
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if (consumeFlagValue(args, &i, "--tool-reasoning")) |raw| {
+        if (consumeFlagValue(args, &i, "--tool-cards") orelse consumeFlagValue(args, &i, "--tool-reasoning")) |raw| {
             flags.tool_reasoning = tool_card_mod.ToolReasoningMode.parse(raw) orelse return null;
             continue;
         }
-        if (consumeFlagValue(args, &i, "--tool-reasoning-lines")) |raw| {
-            flags.tool_reasoning_lines = config_mod.parseToolReasoningLines(raw) orelse return null;
+        if (consumeFlagValue(args, &i, "--tool-card-lines") orelse consumeFlagValue(args, &i, "--tool-reasoning-lines")) |raw| {
+            flags.tool_reasoning_lines = config_mod.parseToolCardLines(raw) orelse return null;
             continue;
         }
         if (consumeFlagValue(args, &i, "--layout")) |raw| {
@@ -321,12 +321,16 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
             flags.orchestrator = false;
             continue;
         }
-        if (std.mem.eql(u8, args[i], "--reasoning")) {
+        if (std.mem.eql(u8, args[i], "--thinking") or std.mem.eql(u8, args[i], "--reasoning")) {
             flags.show_reasoning = true;
             continue;
         }
-        if (std.mem.eql(u8, args[i], "--no-reasoning")) {
+        if (std.mem.eql(u8, args[i], "--no-thinking") or std.mem.eql(u8, args[i], "--no-reasoning")) {
             flags.show_reasoning = false;
+            continue;
+        }
+        if (std.mem.startsWith(u8, args[i], "--thinking=")) {
+            flags.show_reasoning = config_mod.parseBoolSetting(args[i]["--thinking=".len..]) orelse return null;
             continue;
         }
         if (std.mem.startsWith(u8, args[i], "--reasoning=")) {
@@ -351,17 +355,17 @@ pub fn resolveEffectiveOptions(
     };
 
     const tool_reasoning = flags.tool_reasoning orelse blk: {
-        if (environ_map.get("SIMPLEX_TOOL_REASONING")) |raw| {
+        if (environ_map.get("SIMPLEX_TOOL_CARDS") orelse environ_map.get("SIMPLEX_TOOL_REASONING")) |raw| {
             if (tool_card_mod.ToolReasoningMode.parse(raw)) |mode| break :blk mode;
         }
-        break :blk cfg.tool_reasoning orelse .single_line;
+        break :blk cfg.tool_cards orelse .compact;
     };
 
     const raw_lines = flags.tool_reasoning_lines orelse blk: {
-        if (environ_map.get("SIMPLEX_TOOL_REASONING_LINES")) |raw| {
-            if (config_mod.parseToolReasoningLines(raw)) |limit| break :blk limit;
+        if (environ_map.get("SIMPLEX_TOOL_CARD_LINES") orelse environ_map.get("SIMPLEX_TOOL_REASONING_LINES")) |raw| {
+            if (config_mod.parseToolCardLines(raw)) |limit| break :blk limit;
         }
-        break :blk cfg.tool_reasoning_lines;
+        break :blk cfg.tool_card_lines;
     };
     const tool_reasoning_lines: ?usize = if (raw_lines) |n| (if (n > 0) n else null) else null;
 
@@ -380,10 +384,10 @@ pub fn resolveEffectiveOptions(
         cfg.effort orelse config_mod.default_effort;
 
     const show_reasoning = flags.show_reasoning orelse blk: {
-        if (environ_map.get("SIMPLEX_REASONING")) |raw| {
+        if (environ_map.get("SIMPLEX_THINKING") orelse environ_map.get("SIMPLEX_REASONING")) |raw| {
             if (config_mod.parseBoolSetting(raw)) |enabled| break :blk enabled;
         }
-        break :blk cfg.reasoning orelse false;
+        break :blk cfg.thinking orelse false;
     };
 
     const raw_max_steps = flags.max_steps orelse blk: {
@@ -797,13 +801,13 @@ pub fn runConfigCommand(
         defer out.deinit(allocator);
         const header = try std.fmt.allocPrint(
             allocator,
-            "layout = {s}\nreasoning = {s}\ntool_reasoning = {s}\ntool_reasoning_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\nregion = {s}\napi_key = {s}\n",
+            "layout = {s}\nthinking = {s}\ntool_cards = {s}\ntool_card_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\nregion = {s}\napi_key = {s}\n",
             .{
-                @tagName(opts.layout),
+                opts.layout.name(),
                 if (opts.show_reasoning) "on" else "off",
                 opts.tool_reasoning.name(),
                 lines_label,
-                opts.effort.wireName(),
+                opts.effort.name(),
                 environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider orelse "(unset)",
                 environ_map.get("SIMPLEX_MODEL") orelse cfg.model orelse "(unset)",
                 resolveExplicitBaseUrl(environ_map, &cfg) orelse "(unset)",
@@ -831,8 +835,8 @@ pub fn runConfigCommand(
     if (std.mem.eql(u8, action, "set") or std.mem.eql(u8, action, "unset")) {
         var idx: usize = 1;
         var scope: config_mod.Scope = .global;
-        if (idx < sub_args.len and (std.mem.eql(u8, sub_args[idx], "--local") or std.mem.eql(u8, sub_args[idx], "--project"))) {
-            scope = .local;
+        if (idx < sub_args.len and (std.mem.eql(u8, sub_args[idx], "--project") or std.mem.eql(u8, sub_args[idx], "--local"))) {
+            scope = .project;
             idx += 1;
         } else if (idx < sub_args.len and std.mem.eql(u8, sub_args[idx], "--global")) {
             scope = .global;
@@ -842,7 +846,7 @@ pub fn runConfigCommand(
         const is_set = std.mem.eql(u8, action, "set");
         const needed: usize = if (is_set) 2 else 1;
         if (sub_args.len - idx != needed) {
-            try printStderr(io, "Usage: simplex-agent config set [--local] <key> <value> | unset [--local] <key>\n");
+            try printStderr(io, "Usage: simplex-agent config set [--project] <key> <value> | unset [--project] <key>\n");
             return error.InvalidArguments;
         }
 
@@ -850,13 +854,13 @@ pub fn runConfigCommand(
         const maybe_val: ?[]const u8 = if (is_set) sub_args[idx + 1] else null;
         const target_path = switch (scope) {
             .global => try config_mod.resolveGlobalConfigPath(allocator, environ_map) orelse return error.MissingHomeDirectory,
-            .local => try config_mod.resolveLocalConfigPath(allocator, io),
+            .project => try config_mod.resolveProjectConfigPath(allocator, io),
         };
         defer allocator.free(target_path);
 
         config_mod.setKeyInFile(allocator, io, target_path, key, maybe_val) catch |err| switch (err) {
             error.UnknownKey => {
-                const msg = try std.fmt.allocPrint(allocator, "Unknown config key \"{s}\". Known keys: layout, reasoning, tool_reasoning, tool_reasoning_lines, effort, provider, model, base_url, region, api_key.\n", .{key});
+                const msg = try std.fmt.allocPrint(allocator, "Unknown config key \"{s}\". Known keys: layout, thinking, tool_cards, tool_card_lines, effort, provider, model, base_url, region, api_key.\n", .{key});
                 defer allocator.free(msg);
                 try printStderr(io, msg);
                 return err;
@@ -881,7 +885,7 @@ pub fn runConfigCommand(
         return;
     }
 
-    try printStderr(io, "Usage: simplex-agent config [show | set [--local] <key> <value> | unset [--local] <key>]\n");
+    try printStderr(io, "Usage: simplex-agent config [show | set [--project] <key> <value> | unset [--project] <key>]\n");
     return error.InvalidArguments;
 }
 
@@ -899,7 +903,7 @@ pub const ConfigStore = struct {
         const self: *ConfigStore = @ptrCast(@alignCast(ctx));
         const path = switch (scope) {
             .global => try config_mod.resolveGlobalConfigPath(allocator, self.environ_map) orelse return error.MissingHomeDirectory,
-            .local => try config_mod.resolveLocalConfigPath(allocator, self.io),
+            .project => try config_mod.resolveProjectConfigPath(allocator, self.io),
         };
         errdefer allocator.free(path);
         try config_mod.setKeyInFile(allocator, self.io, path, key, maybe_value);
@@ -923,14 +927,14 @@ pub fn runAuthCommand(
             \\
             \\Usage:
             \\  simplex-agent                              Start interactive chat
-            \\  simplex-agent +orchestrator                Start interactive chat in orchestrator mode (alias: --orchestrator)
+            \\  simplex-agent --orchestrator               Start interactive chat in orchestrator mode (alias: +orchestrator)
             \\  simplex-agent --version / -V               Show version and exit
             \\  simplex-agent --help / -h                  Show this help message and exit
-            \\  simplex-agent --layout <mode>              Set layout (ordinary, clause_breaks, codeshape, calm)
-            \\  simplex-agent --reasoning / --no-reasoning Show or hide model reasoning
-            \\  simplex-agent --tool-reasoning <mode>      Set tool reasoning (single_line, codeshape)
-            \\  simplex-agent --tool-reasoning-lines <n>   Max collapsed reasoning lines (0 = unlimited)
-            \\  simplex-agent --effort <level>             Set reasoning effort (none, minimal, low, medium, high, xhigh)
+            \\  simplex-agent --layout <mode>              Set layout (plain, clauses, codeshape, calm)
+            \\  simplex-agent --thinking / --no-thinking   Show or hide model thinking
+            \\  simplex-agent --tool-cards <mode>          Set tool cards (compact, codeshape)
+            \\  simplex-agent --tool-card-lines <n>        Max collapsed tool-card lines in codeshape mode (0 = unlimited)
+            \\  simplex-agent --effort <level>             Set reasoning effort (none, minimal, low, medium, high, max)
             \\  simplex-agent --provider <name>            Set provider (agy, bedrock, chatgpt, openai, auto)
             \\  simplex-agent -m, --model <id>             Set model ID
             \\  simplex-agent --region <region>            Set AWS region for Bedrock
@@ -953,11 +957,11 @@ pub fn runAuthCommand(
             \\  SIMPLEX_BEDROCK_MAX_TOKENS=8192
             \\  SIMPLEX_BEDROCK_ENDPOINT=https://...
             \\  SIMPLEX_AGY_BIN=/path/to/agy
-            \\  SIMPLEX_LAYOUT=ordinary|clause_breaks|codeshape|calm
-            \\  SIMPLEX_REASONING=on|off
-            \\  SIMPLEX_TOOL_REASONING=single_line|codeshape
-            \\  SIMPLEX_TOOL_REASONING_LINES=<n>
-            \\  SIMPLEX_EFFORT=none|minimal|low|medium|high|xhigh
+            \\  SIMPLEX_LAYOUT=plain|clauses|codeshape|calm
+            \\  SIMPLEX_THINKING=on|off
+            \\  SIMPLEX_TOOL_CARDS=compact|codeshape
+            \\  SIMPLEX_TOOL_CARD_LINES=<n>
+            \\  SIMPLEX_EFFORT=none|minimal|low|medium|high|max
             \\  SIMPLEX_MAX_STEPS=<n>
             \\  SIMPLEX_ORCHESTRATOR=on|off
             \\  SIMPLEX_HOME=/path/to/global/simplex/dir
@@ -1027,18 +1031,28 @@ pub fn runAuthCommand(
     }
 }
 
-test "parses --tool-reasoning CLI flags for chat mode and rejects invalid values" {
-    const split_args = [_][:0]const u8{ "simplex-agent", "--tool-reasoning", "codeshape", "--tool-reasoning-lines=3" };
+test "parses --tool-cards, --thinking, --layout, and legacy alias CLI flags for chat mode" {
+    const split_args = [_][:0]const u8{ "simplex-agent", "--tool-cards", "codeshape", "--tool-card-lines=3", "--thinking" };
     try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&split_args));
     const parsed_split = parseChatFlags(split_args[1..]).?;
     try std.testing.expectEqual(tool_card_mod.ToolReasoningMode.codeshape, parsed_split.tool_reasoning.?);
     try std.testing.expectEqual(@as(usize, 3), parsed_split.tool_reasoning_lines.?);
+    try std.testing.expectEqual(true, parsed_split.show_reasoning.?);
 
-    const eq_args = [_][:0]const u8{ "simplex-agent", "--tool-reasoning=single_line", "--layout", "ordinary" };
+    const eq_args = [_][:0]const u8{ "simplex-agent", "--tool-cards=compact", "--layout", "plain", "--effort", "max" };
     try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&eq_args));
     const parsed_eq = parseChatFlags(eq_args[1..]).?;
-    try std.testing.expectEqual(tool_card_mod.ToolReasoningMode.single_line, parsed_eq.tool_reasoning.?);
-    try std.testing.expectEqual(codeshape_mod.LayoutMode.ordinary, parsed_eq.layout.?);
+    try std.testing.expectEqual(tool_card_mod.ToolReasoningMode.compact, parsed_eq.tool_reasoning.?);
+    try std.testing.expectEqual(codeshape_mod.LayoutMode.plain, parsed_eq.layout.?);
+    try std.testing.expectEqual(provider_mod.ReasoningEffort.max, parsed_eq.effort.?.level);
+
+    const alias_args = [_][:0]const u8{ "simplex-agent", "--tool-reasoning=single_line", "--layout", "ordinary", "--reasoning", "--effort", "xhigh" };
+    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&alias_args));
+    const parsed_alias = parseChatFlags(alias_args[1..]).?;
+    try std.testing.expectEqual(tool_card_mod.ToolReasoningMode.compact, parsed_alias.tool_reasoning.?);
+    try std.testing.expectEqual(codeshape_mod.LayoutMode.plain, parsed_alias.layout.?);
+    try std.testing.expectEqual(true, parsed_alias.show_reasoning.?);
+    try std.testing.expectEqual(provider_mod.ReasoningEffort.max, parsed_alias.effort.?.level);
 
     const bad_args = [_][:0]const u8{ "simplex-agent", "--tool-reasoning", "invalid" };
     try std.testing.expectEqual(CliCommand.help, parseCliCommand(&bad_args));
