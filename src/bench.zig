@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const app_mod = @import("tui/app.zig");
 const chat_mod = @import("agent/chat.zig");
+const codemode_mod = @import("agent/codemode.zig");
 const event_log = @import("journal/event_log.zig");
 const metrics = @import("metrics.zig");
 const provider_mod = @import("providers/provider.zig");
@@ -558,6 +559,7 @@ pub fn main(init: std.process.Init) !void {
     try benchJournalRecovery(allocator, io);
     try benchSubmitWithHistory(allocator, io);
     try benchRecallEfficiency(allocator, io);
+    try benchCodemodeSandbox(allocator, io);
 }
 
 const BenchLexicalIndex = struct {
@@ -1024,6 +1026,110 @@ fn benchRecallEfficiency(allocator: std.mem.Allocator, io: std.Io) !void {
             baseline_bytes_to_model,
             structured_round_trips,
             structured_bytes_to_model,
+        },
+    );
+}
+
+fn benchCodemodeSandbox(allocator: std.mem.Allocator, io: std.Io) !void {
+    const pure_warmup: usize = 10;
+    const pure_reps: usize = 100;
+    const file_warmup: usize = 5;
+    const file_reps: usize = 50;
+
+    var rand_bytes: [8]u8 = undefined;
+    io.randomSecure(&rand_bytes) catch io.random(&rand_bytes);
+    const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_path = try std.fmt.allocPrint(allocator, "/tmp/simplex-bench-cm-{s}", .{&rand_hex});
+    defer allocator.free(tmp_path);
+
+    try std.Io.Dir.cwd().createDirPath(io, tmp_path);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_path) catch {};
+
+    const tmp_dir = try std.Io.Dir.openDirAbsolute(io, tmp_path, .{ .iterate = true });
+    defer tmp_dir.close(io);
+
+    const cancelled = std.atomic.Value(bool).init(false);
+    const pure_code =
+        \\const rows = [];
+        \\for (let i = 0; i < 64; i++) rows.push({ id: i, ok: i % 2 === 0 });
+        \\const even = rows.filter(r => r.ok);
+        \\return { total: rows.length, even: even.length, last: even[even.length - 1].id };
+    ;
+    const file_code =
+        \\const payload = "line-0\nline-1\nline-2\nline-3\n".repeat(32);
+        \\writeFile("bench-roundtrip.txt", payload);
+        \\const got = readFile("bench-roundtrip.txt");
+        \\return { bytes: got.length, match: got === payload };
+    ;
+
+    for (0..pure_warmup) |_| {
+        const exec_res = try codemode_mod.execute(allocator, io, pure_code, .{
+            .workspace = tmp_dir,
+            .cancelled = &cancelled,
+        });
+        exec_res.deinit(allocator);
+    }
+
+    var counting = CountingAllocator{ .child = allocator };
+    const pure_samples = try allocator.alloc(u64, pure_reps);
+    defer allocator.free(pure_samples);
+
+    var total_allocs: u64 = 0;
+    var total_bytes: u64 = 0;
+    for (0..pure_reps) |i| {
+        counting.reset();
+        const start = std.Io.Clock.awake.now(io);
+        const exec_res = try codemode_mod.execute(counting.allocator(), io, pure_code, .{
+            .workspace = tmp_dir,
+            .cancelled = &cancelled,
+        });
+        pure_samples[i] = elapsedNs(io, start);
+        if (exec_res.failed) return error.BenchmarkFailed;
+        exec_res.deinit(counting.allocator());
+        total_allocs += counting.alloc_count;
+        total_bytes += counting.alloc_bytes;
+    }
+
+    for (0..file_warmup) |_| {
+        const exec_res = try codemode_mod.execute(allocator, io, file_code, .{
+            .workspace = tmp_dir,
+            .cancelled = &cancelled,
+        });
+        exec_res.deinit(allocator);
+    }
+
+    const file_samples = try allocator.alloc(u64, file_reps);
+    defer allocator.free(file_samples);
+    for (0..file_reps) |i| {
+        const start = std.Io.Clock.awake.now(io);
+        const exec_res = try codemode_mod.execute(allocator, io, file_code, .{
+            .workspace = tmp_dir,
+            .cancelled = &cancelled,
+        });
+        file_samples[i] = elapsedNs(io, start);
+        if (exec_res.failed) return error.BenchmarkFailed;
+        exec_res.deinit(allocator);
+    }
+
+    const st_pure = computeStats(pure_samples);
+    const st_file = computeStats(file_samples);
+    printFmt(
+        allocator,
+        io,
+        "8. codemode_sandbox_exec (pure JS {d} reps, file roundtrip {d} reps):\n" ++
+            "   pure_js_eval:         p50={d:.1}us p95={d:.1}us mean={d:.1}us allocs/exec={d} bytes/exec={d}\n" ++
+            "   file_write_read:      p50={d:.1}us p95={d:.1}us mean={d:.1}us\n",
+        .{
+            pure_reps,
+            file_reps,
+            @as(f64, @floatFromInt(st_pure.p50_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_pure.p95_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_pure.mean_ns)) / 1000.0,
+            total_allocs / pure_reps,
+            total_bytes / pure_reps,
+            @as(f64, @floatFromInt(st_file.p50_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_file.p95_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_file.mean_ns)) / 1000.0,
         },
     );
 }
