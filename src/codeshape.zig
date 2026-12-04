@@ -187,7 +187,39 @@ fn shapeDocument(
             continue;
         }
 
-        if (isPreformattedLine(line)) {
+        if (isTableLine(trimmed)) {
+            try appendBlankSeparator(allocator, out);
+            while (index < lines.items.len) {
+                const raw_trimmed = std.mem.trim(u8, lines.items[index].text, " \t");
+                if (!isTableLine(raw_trimmed)) break;
+                try appendShapedLiteral(allocator, out, raw_trimmed, viewport_width, .literal);
+                index += 1;
+            }
+            continue;
+        }
+
+        if (isHorizontalRule(trimmed)) {
+            try appendBlankSeparator(allocator, out);
+            try appendHorizontalRule(allocator, out, target_width);
+            index += 1;
+            continue;
+        }
+
+        if (parseBlockquoteLine(trimmed) != null) {
+            try appendBlankSeparator(allocator, out);
+            var quote_lines: std.ArrayList([]const u8) = .empty;
+            defer quote_lines.deinit(allocator);
+            while (index < lines.items.len) {
+                const raw_trimmed = std.mem.trim(u8, lines.items[index].text, " \t");
+                const quote_body = parseBlockquoteLine(raw_trimmed) orelse break;
+                try quote_lines.append(allocator, quote_body);
+                index += 1;
+            }
+            try shapeBlockquote(allocator, out, quote_lines.items, target_width);
+            continue;
+        }
+
+        if (isPreformattedLine(line) and parseListItem(line) == null) {
             try appendBlankSeparator(allocator, out);
             while (index < lines.items.len) {
                 const raw_line = lines.items[index].text;
@@ -210,7 +242,15 @@ fn shapeDocument(
             const current_trimmed = std.mem.trim(u8, current, " \t");
             if (current_trimmed.len == 0) break;
             if (parseFenceHeader(current_trimmed) != null) break;
-            try block_lines.append(allocator, current_trimmed);
+            if (isTableLine(current_trimmed)) break;
+            if (isHorizontalRule(current_trimmed)) break;
+            if (parseBlockquoteLine(current_trimmed) != null) break;
+
+            const kept = if (parseListItem(current) != null)
+                std.mem.trimEnd(u8, current, " \t")
+            else
+                current_trimmed;
+            try block_lines.append(allocator, kept);
             index += 1;
         }
 
@@ -225,6 +265,104 @@ const Fence = struct {
 
 fn isPreformattedLine(line: []const u8) bool {
     return std.mem.startsWith(u8, line, "    ") or std.mem.startsWith(u8, line, "\t");
+}
+
+fn isTableLine(trimmed: []const u8) bool {
+    if (trimmed.len < 3 or trimmed[0] != '|') return false;
+    return std.mem.indexOfScalarPos(u8, trimmed, 1, '|') != null;
+}
+
+fn isHorizontalRule(trimmed: []const u8) bool {
+    if (trimmed.len < 3) return false;
+    const marker = trimmed[0];
+    if (marker != '-' and marker != '*' and marker != '_') return false;
+    var count: usize = 0;
+    for (trimmed) |byte| {
+        if (byte == marker) {
+            count += 1;
+        } else if (byte != ' ' and byte != '\t') {
+            return false;
+        }
+    }
+    return count >= 3;
+}
+
+fn appendHorizontalRule(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(ShapedRow),
+    target_width: usize,
+) error{OutOfMemory}!void {
+    const cols = @max(@min(target_width, 24), 1);
+    const dash = "─";
+    const buf = try allocator.alloc(u8, cols * dash.len);
+    for (0..cols) |i| {
+        @memcpy(buf[i * dash.len .. (i + 1) * dash.len], dash);
+    }
+    try out.append(allocator, .{
+        .text = buf,
+        .kind = .rule,
+    });
+}
+
+fn parseBlockquoteLine(trimmed: []const u8) ?[]const u8 {
+    if (trimmed.len == 0 or trimmed[0] != '>') return null;
+    const rest = trimmed[1..];
+    if (rest.len > 0 and rest[0] == ' ') return rest[1..];
+    return rest;
+}
+
+fn shapeBlockquote(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(ShapedRow),
+    quote_lines: []const []const u8,
+    target_width: usize,
+) error{OutOfMemory}!void {
+    const inner_width = if (target_width > 2) target_width - 2 else 1;
+    var paragraph: std.ArrayList(u8) = .empty;
+    defer paragraph.deinit(allocator);
+
+    for (quote_lines) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t");
+        if (trimmed.len == 0) {
+            if (paragraph.items.len > 0) {
+                try emitBlockquoteParagraph(allocator, out, paragraph.items, inner_width);
+                paragraph.clearRetainingCapacity();
+                try out.append(allocator, .{
+                    .text = try allocator.dupe(u8, "│"),
+                    .kind = .blockquote,
+                });
+            }
+            continue;
+        }
+        if (paragraph.items.len > 0) try paragraph.append(allocator, ' ');
+        try paragraph.appendSlice(allocator, trimmed);
+    }
+
+    if (paragraph.items.len > 0) {
+        try emitBlockquoteParagraph(allocator, out, paragraph.items, inner_width);
+    }
+}
+
+fn emitBlockquoteParagraph(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(ShapedRow),
+    paragraph: []const u8,
+    inner_width: usize,
+) error{OutOfMemory}!void {
+    var inner_rows: std.ArrayList(ShapedRow) = .empty;
+    defer {
+        for (inner_rows.items) |row| allocator.free(row.text);
+        inner_rows.deinit(allocator);
+    }
+
+    try shapeProseParagraph(allocator, &inner_rows, paragraph, inner_width);
+    for (inner_rows.items) |row| {
+        try out.append(allocator, .{
+            .text = try std.mem.concat(allocator, u8, &.{ "│ ", row.text }),
+            .kind = .blockquote,
+            .sentence_start = row.sentence_start,
+        });
+    }
 }
 
 fn parseFenceHeader(trimmed: []const u8) ?Fence {
@@ -360,21 +498,27 @@ fn stripHeadingPrefix(line: []const u8) []const u8 {
 }
 
 const ListItem = struct {
+    nest_level: usize,
     marker: []const u8,
     body: []const u8,
 };
 
 fn parseListItem(line: []const u8) ?ListItem {
-    if (line.len >= 3 and (line[0] == '-' or line[0] == '*') and line[1] == ' ') {
-        const body = std.mem.trimStart(u8, line[2..], " \t");
-        if (body.len > 0) return .{ .marker = "-", .body = body };
+    var leading_spaces: usize = 0;
+    while (leading_spaces < line.len and line[leading_spaces] == ' ') : (leading_spaces += 1) {}
+    const trimmed = line[leading_spaces..];
+    const nest_level = @min(leading_spaces / 2, 2);
+
+    if (trimmed.len >= 3 and (trimmed[0] == '-' or trimmed[0] == '*') and trimmed[1] == ' ') {
+        const body = std.mem.trimStart(u8, trimmed[2..], " \t");
+        if (body.len > 0) return .{ .nest_level = nest_level, .marker = "-", .body = body };
     }
 
     var digits: usize = 0;
-    while (digits < line.len and digits < 3 and std.ascii.isDigit(line[digits])) : (digits += 1) {}
-    if (digits >= 1 and digits + 2 < line.len and (line[digits] == '.' or line[digits] == ')') and line[digits + 1] == ' ') {
-        const body = std.mem.trimStart(u8, line[digits + 2 ..], " \t");
-        if (body.len > 0) return .{ .marker = line[0 .. digits + 1], .body = body };
+    while (digits < trimmed.len and digits < 3 and std.ascii.isDigit(trimmed[digits])) : (digits += 1) {}
+    if (digits >= 1 and digits + 2 < trimmed.len and (trimmed[digits] == '.' or trimmed[digits] == ')') and trimmed[digits + 1] == ' ') {
+        const body = std.mem.trimStart(u8, trimmed[digits + 2 ..], " \t");
+        if (body.len > 0) return .{ .nest_level = nest_level, .marker = trimmed[0 .. digits + 1], .body = body };
     }
 
     return null;
@@ -397,22 +541,35 @@ fn shapeListItem(
         return;
     };
 
-    const marker_prefix = try std.fmt.allocPrint(allocator, "  {s} ", .{parsed.marker});
+    const base_indent_cols = @min(2 + parsed.nest_level * 2, if (target_width > 6) target_width - 6 else 0);
+    const base_spaces = try allocator.alloc(u8, base_indent_cols);
+    defer allocator.free(base_spaces);
+    @memset(base_spaces, ' ');
+
+    const marker_prefix = try std.fmt.allocPrint(allocator, "{s}{s} ", .{ base_spaces, parsed.marker });
     defer allocator.free(marker_prefix);
-    const continuation_indent = "    ";
 
     const prefix_cols = displayWidth(marker_prefix);
+    const continuation_indent = try allocator.alloc(u8, prefix_cols);
+    defer allocator.free(continuation_indent);
+    @memset(continuation_indent, ' ');
+
     const body_width = if (target_width > prefix_cols) target_width - prefix_cols else 1;
 
-    const wrapped = try wrapText(allocator, parsed.body, body_width);
-    defer freeRows(allocator, wrapped);
+    var inner_rows: std.ArrayList(ShapedRow) = .empty;
+    defer {
+        for (inner_rows.items) |row| allocator.free(row.text);
+        inner_rows.deinit(allocator);
+    }
+    try shapeProseParagraph(allocator, &inner_rows, parsed.body, body_width);
 
-    for (wrapped, 0..) |segment, line_index| {
+    for (inner_rows.items, 0..) |inner, line_index| {
         const prefix = if (line_index == 0) marker_prefix else continuation_indent;
         try out.append(allocator, .{
-            .text = try std.mem.concat(allocator, u8, &.{ prefix, segment }),
-            .kind = .list,
-            .sentence_start = line_index == 0,
+            .text = try std.mem.concat(allocator, u8, &.{ prefix, inner.text }),
+            .kind = if (line_index == 0) .list else inner.kind,
+            .sentence_start = if (line_index == 0) true else inner.sentence_start,
+            .indent_guides = inner.indent_guides,
         });
     }
 }
@@ -1192,6 +1349,63 @@ test "highlights connectors, negations, numbers, strings, and keeps code blocks 
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.keyword ++ "because" ++ palette.default_fg) != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.number ++ "100%" ++ palette.default_fg) != null);
     try std.testing.expectEqualStrings("echo \"not and 42\"", colored[colored.len - 2]);
+}
+
+test "shapes clauses inside list items and preserves nested bullet indentation" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\- The agent records the command before it starts the shell because replay needs the original decision.
+        \\  - Nested child item.
+    ;
+
+    const rows = try formatProse(allocator, input, 80);
+    defer freeRows(allocator, rows);
+
+    try std.testing.expectEqual(@as(usize, 4), rows.len);
+    try std.testing.expectEqualStrings("  - The agent records the command", rows[0]);
+    try std.testing.expectEqualStrings("      before it starts the shell", rows[1]);
+    try std.testing.expectEqualStrings("        because replay needs the original decision.", rows[2]);
+    try std.testing.expectEqualStrings("    - Nested child item.", rows[3]);
+}
+
+test "preserves markdown pipe tables literally alongside shaped prose" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\Summary:
+        \\
+        \\| Tool | Behavior |
+        \\| --- | --- |
+        \\| bash | runs shell |
+    ;
+
+    const rows = try formatProse(allocator, input, 80);
+    defer freeRows(allocator, rows);
+
+    try std.testing.expectEqual(@as(usize, 5), rows.len);
+    try std.testing.expectEqualStrings("Summary:", rows[0]);
+    try std.testing.expectEqualStrings("", rows[1]);
+    try std.testing.expectEqualStrings("| Tool | Behavior |", rows[2]);
+    try std.testing.expectEqualStrings("| --- | --- |", rows[3]);
+    try std.testing.expectEqualStrings("| bash | runs shell |", rows[4]);
+}
+
+test "formats blockquotes with a quote bar and horizontal rules as dividers" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\> The agent records the command before it starts the shell because replay needs the original decision.
+        \\
+        \\---
+    ;
+
+    const rows = try formatProse(allocator, input, 80);
+    defer freeRows(allocator, rows);
+
+    try std.testing.expectEqual(@as(usize, 5), rows.len);
+    try std.testing.expectEqualStrings("│ The agent records the command", rows[0]);
+    try std.testing.expectEqualStrings("│   before it starts the shell", rows[1]);
+    try std.testing.expectEqualStrings("│     because replay needs the original decision.", rows[2]);
+    try std.testing.expectEqualStrings("", rows[3]);
+    try std.testing.expectEqual(@as(usize, 24), displayWidth(rows[4]));
 }
 
 test "displays literal payloads verbatim even when containing English sentences" {
