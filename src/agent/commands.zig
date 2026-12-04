@@ -5,6 +5,7 @@ const config_mod = @import("../config.zig");
 const hotspots_mod = @import("../journal/hotspots.zig");
 const mcp_manager = @import("../mcp/manager.zig");
 const recall_mod = @import("../journal/recall.zig");
+const skills_mod = @import("../skills.zig");
 const stats_mod = @import("../journal/stats.zig");
 const stats_render_mod = @import("../journal/stats_render.zig");
 const tools_mod = @import("tools.zig");
@@ -73,13 +74,25 @@ pub const Command = union(enum) {
     stats: stats_mod.Scope,
     invalid_stats: []const u8,
     mcp: McpAction,
+    skills: skills_mod.SkillCommand,
     unknown: []const u8,
 };
 
-pub const Result = enum {
+pub const ExpandedPrompt = struct {
+    display_text: []u8,
+    model_text: []u8,
+
+    pub fn deinit(self: ExpandedPrompt, allocator: std.mem.Allocator) void {
+        allocator.free(self.display_text);
+        allocator.free(self.model_text);
+    }
+};
+
+pub const Result = union(enum) {
     not_a_command,
     handled,
     quit,
+    prompt: ExpandedPrompt,
 };
 
 pub const ModelSetter = struct {
@@ -144,6 +157,9 @@ pub const Context = struct {
     set_config: ?ConfigSetter = null,
     stats_registry_path: ?[]const u8 = null,
     mcp: ?*mcp_manager.Manager = null,
+    io: ?std.Io = null,
+    environ_map: ?*const std.process.Environ.Map = null,
+    skills_override: ?skills_mod.DiscoverOptions = null,
 };
 
 pub const help_text =
@@ -163,6 +179,8 @@ pub const help_text =
     \\  /hotspots [promote <skill-name>]         Analyze recurring cross-session hotspots or promote a skill
     \\  /stats [session|project|global]          Show read-only RPG-style historical stats (default: project)
     \\  /mcp [status|tools|refresh|stop] [name]  Inspect or manage lazy MCP servers and cached tools
+    \\  /skills [workspace|user|<query>]         List discovered SKILL.md skills
+    \\  /skill:<name> [prompt]                   Invoke a SKILL.md skill directly
     \\  /status                                  Show provider, model, layout, and session counts
     \\  /quit, /exit                             Exit simplex
     \\
@@ -178,6 +196,7 @@ pub const help_text =
 pub fn parse(input: []const u8) ?Command {
     const trimmed = std.mem.trim(u8, input, " \t\r\n");
     if (trimmed.len == 0 or trimmed[0] != '/') return null;
+    if (skills_mod.parseSkillCommand(trimmed)) |skill_cmd| return .{ .skills = skill_cmd };
 
     const rest = trimmed[1..];
     const space_idx = std.mem.indexOfAny(u8, rest, " \t");
@@ -333,16 +352,18 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
 
     const before_entries = ctx.app.entryCount();
     ctx.app.clearPending();
-    _ = try ctx.app.recordPromptHistory(raw_input);
 
-    const result = try executeCommand(ctx, command);
-    if (result == .handled and ctx.app.entryCount() > before_entries) {
-        ctx.app.anchorAutoScrollAt(before_entries);
+    const result = try executeCommand(ctx, command, raw_input);
+    if (result == .handled) {
+        _ = try ctx.app.recordPromptHistory(raw_input);
+        if (ctx.app.entryCount() > before_entries) {
+            ctx.app.anchorAutoScrollAt(before_entries);
+        }
     }
     return result;
 }
 
-fn executeCommand(ctx: Context, command: Command) error{OutOfMemory}!Result {
+fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{OutOfMemory}!Result {
     switch (command) {
         .help => {
             try ctx.app.appendEntry(.literal, help_text);
@@ -363,76 +384,11 @@ fn executeCommand(ctx: Context, command: Command) error{OutOfMemory}!Result {
         },
         .quit => return .quit,
         .status => {
-            var out: std.ArrayList(u8) = .empty;
-            defer out.deinit(ctx.allocator);
-
-            const summary = try std.fmt.allocPrint(
-                ctx.allocator,
-                "Provider: {s} · Model: {s} · Effort: {s} · Reasoning: {s} · Layout: {s} · Tool reasoning: {s} · Messages: {d} · Pending notes: {d}",
-                .{
-                    ctx.provider_name,
-                    ctx.model_name,
-                    (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName(),
-                    if (ctx.app.show_reasoning) "on" else "off",
-                    @tagName(ctx.app.layout_mode),
-                    ctx.app.tool_reasoning_mode.name(),
-                    ctx.session.history.items.len,
-                    ctx.app.pendingAnnotationCount(),
-                },
-            );
-            defer ctx.allocator.free(summary);
-            try out.appendSlice(ctx.allocator, summary);
-
-            if (ctx.session.journal) |journal| {
-                const sid = journal.currentSessionId();
-                if (sid.len > 0) {
-                    const short_sid = sid[0..@min(sid.len, 8)];
-                    const sess_part = try std.fmt.allocPrint(ctx.allocator, " · Session: {s}", .{short_sid});
-                    defer ctx.allocator.free(sess_part);
-                    try out.appendSlice(ctx.allocator, sess_part);
-                }
-            }
-
-            if (ctx.instruction_paths.len > 0) {
-                const header = try std.fmt.allocPrint(ctx.allocator, "\nInstructions ({d}):", .{ctx.instruction_paths.len});
-                defer ctx.allocator.free(header);
-                try out.appendSlice(ctx.allocator, header);
-                for (ctx.instruction_paths) |path| {
-                    try out.appendSlice(ctx.allocator, "\n  ");
-                    try out.appendSlice(ctx.allocator, path);
-                }
-            }
-
-            try ctx.app.appendEntry(.literal, out.items);
+            try executeStatusCommand(ctx);
             return .handled;
         },
         .models => {
-            const fallback_model = try ctx.allocator.dupe(u8, ctx.model_name);
-            defer ctx.allocator.free(fallback_model);
-            if (ctx.list_models) |lister| {
-                if (try lister.call(ctx.allocator)) |slugs| {
-                    defer {
-                        for (slugs) |slug| ctx.allocator.free(slug);
-                        ctx.allocator.free(slugs);
-                    }
-                    if (slugs.len > 0) {
-                        const active_model = ctx.app.model_label orelse fallback_model;
-                        var out: std.ArrayList(u8) = .empty;
-                        defer out.deinit(ctx.allocator);
-                        try out.appendSlice(ctx.allocator, "Available models (active: ");
-                        try out.appendSlice(ctx.allocator, active_model);
-                        try out.appendSlice(ctx.allocator, "):");
-                        for (slugs) |slug| {
-                            try out.appendSlice(ctx.allocator, "\n  ");
-                            try out.appendSlice(ctx.allocator, slug);
-                        }
-                        try ctx.app.appendEntry(.literal, out.items);
-                        return .handled;
-                    }
-                }
-            }
-            const active_model = ctx.app.model_label orelse fallback_model;
-            try appendFormatted(ctx, "Active model: {s} (use /model <name> to switch)", .{active_model});
+            try executeModelsCommand(ctx);
             return .handled;
         },
         .layout => |maybe_mode| {
@@ -471,30 +427,7 @@ fn executeCommand(ctx: Context, command: Command) error{OutOfMemory}!Result {
             return .handled;
         },
         .effort => |arg| {
-            switch (arg) {
-                .show => {},
-                .default => ctx.session.reasoning_effort = config_mod.default_effort,
-                .level => |effort| ctx.session.reasoning_effort = effort,
-            }
-            const label = (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName();
-            if (ctx.session.use_acp) {
-                if (ctx.session.acp) |acp| {
-                    if (arg != .show) acp.setEffort(label) catch {};
-                    const active = acp.effortName() orelse label;
-                    ctx.app.setEffortLabel(active);
-                    if (arg != .show and !std.mem.eql(u8, active, label)) {
-                        try appendFormatted(ctx, "Effort: {s} (agy ACP does not advertise \"{s}\")", .{ active, label });
-                    } else {
-                        try appendFormatted(ctx, "Effort: {s}", .{active});
-                    }
-                    return .handled;
-                }
-            }
-            if (ctx.session.acp) |acp| {
-                acp.setEffort(label) catch {};
-            }
-            ctx.app.setEffortLabel(label);
-            try appendFormatted(ctx, "Effort: {s}", .{label});
+            try executeEffortCommand(ctx, arg);
             return .handled;
         },
         .invalid_effort => |raw| {
@@ -506,31 +439,7 @@ fn executeCommand(ctx: Context, command: Command) error{OutOfMemory}!Result {
             return .handled;
         },
         .provider => |maybe_target| {
-            if (maybe_target) |target| {
-                if (ctx.switch_provider) |switcher| {
-                    const msg = switcher.call(ctx.allocator, target) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => {
-                            if (ctx.session.acp) |acp| {
-                                if (std.ascii.eqlIgnoreCase(target, "agy") or std.ascii.eqlIgnoreCase(target, "agy-acp")) {
-                                    if (acp.lastErrorMessage()) |detail| {
-                                        try appendFormatted(ctx, "Could not switch provider to \"{s}\": {s} ({s})", .{ target, @errorName(err), detail });
-                                        return .handled;
-                                    }
-                                }
-                            }
-                            try appendFormatted(ctx, "Could not switch provider to \"{s}\": {s}", .{ target, @errorName(err) });
-                            return .handled;
-                        },
-                    };
-                    defer ctx.allocator.free(msg);
-                    try ctx.app.appendEntry(.literal, msg);
-                } else {
-                    try ctx.app.appendEntry(.literal, "Provider switching is unavailable.");
-                }
-            } else {
-                try appendFormatted(ctx, "Provider: {s} · Model: {s} (use /provider agy|chatgpt|openai)", .{ ctx.provider_name, ctx.model_name });
-            }
+            try executeProviderCommand(ctx, maybe_target);
             return .handled;
         },
         .acp_reset => {
@@ -547,214 +456,19 @@ fn executeCommand(ctx: Context, command: Command) error{OutOfMemory}!Result {
             return .handled;
         },
         .model => |maybe_model| {
-            if (maybe_model) |new_model| {
-                if (ctx.set_model) |setter| {
-                    setter.call(new_model) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => {
-                            if (ctx.session.use_acp) {
-                                if (ctx.session.acp) |acp| {
-                                    if (acp.lastErrorMessage()) |detail| {
-                                        try appendFormatted(ctx, "Could not set model to \"{s}\": {s} ({s})", .{ new_model, @errorName(err), detail });
-                                        return .handled;
-                                    }
-                                }
-                            }
-                            try appendFormatted(ctx, "Could not set model to \"{s}\": {s}", .{ new_model, @errorName(err) });
-                            return .handled;
-                        },
-                    };
-                    try ctx.app.setModelLabel(new_model);
-                    try appendFormatted(ctx, "Model set to {s}", .{new_model});
-                } else {
-                    try ctx.app.appendEntry(.literal, "Model switching is unavailable.");
-                }
-            } else {
-                try appendFormatted(ctx, "Provider: {s} · Model: {s}", .{ ctx.provider_name, ctx.model_name });
-            }
+            try executeModelCommand(ctx, maybe_model);
             return .handled;
         },
         .recall => |query| {
-            const journal = ctx.session.journal orelse {
-                try ctx.app.appendEntry(.literal, "Event log is unavailable.");
-                return .handled;
-            };
-            const started = std.Io.Clock.awake.now(journal.log.io);
-            const hits = recall_mod.search(ctx.allocator, journal.log.io, journal.workspace, .{
-                .query = query,
-                .limit = 5,
-            }) catch |err| {
-                const elapsed_signed = started.durationTo(std.Io.Clock.awake.now(journal.log.io)).toMilliseconds();
-                const elapsed_ms: u64 = if (elapsed_signed > 0) @intCast(elapsed_signed) else 0;
-                const tool_name = try ctx.allocator.dupe(u8, "recall");
-                errdefer ctx.allocator.free(tool_name);
-                const reasoning = if (query.len == 0)
-                    try ctx.allocator.dupe(u8, "recall recent")
-                else
-                    try std.fmt.allocPrint(ctx.allocator, "recall \"{s}\"", .{query});
-                errdefer ctx.allocator.free(reasoning);
-                const command_text = try ctx.allocator.dupe(u8, if (query.len == 0) "recent" else query);
-                errdefer ctx.allocator.free(command_text);
-                const output_text = try std.fmt.allocPrint(ctx.allocator, "Recall failed: {s}", .{@errorName(err)});
-                const card: app_mod.ToolCard = .{
-                    .tool_name = tool_name,
-                    .reasoning = reasoning,
-                    .command = command_text,
-                    .output = output_text,
-                    .state = .failed,
-                    .elapsed_ms = elapsed_ms,
-                };
-                _ = try ctx.app.upsertToolCard(null, card);
-                return .handled;
-            };
-            defer {
-                for (hits) |h| h.deinit(ctx.allocator);
-                ctx.allocator.free(hits);
-            }
-            const elapsed_signed = started.durationTo(std.Io.Clock.awake.now(journal.log.io)).toMilliseconds();
-            const elapsed_ms: u64 = if (elapsed_signed > 0) @intCast(elapsed_signed) else 0;
-
-            const reasoning = if (query.len == 0) blk: {
-                const noun = if (hits.len == 1) "event" else "events";
-                break :blk try std.fmt.allocPrint(ctx.allocator, "recall recent ({d} {s})", .{ hits.len, noun });
-            } else blk: {
-                const noun = if (hits.len == 1) "match" else "matches";
-                break :blk try std.fmt.allocPrint(ctx.allocator, "recall \"{s}\" ({d} {s})", .{ query, hits.len, noun });
-            };
-            defer ctx.allocator.free(reasoning);
-
-            var out: std.ArrayList(u8) = .empty;
-            defer out.deinit(ctx.allocator);
-            if (hits.len == 0) {
-                const empty_msg = if (query.len == 0)
-                    try ctx.allocator.dupe(u8, "No recorded events yet.")
-                else
-                    try std.fmt.allocPrint(ctx.allocator, "No recall matches for \"{s}\".", .{query});
-                defer ctx.allocator.free(empty_msg);
-                try out.appendSlice(ctx.allocator, empty_msg);
-            } else {
-                for (hits, 0..) |h, idx| {
-                    if (idx > 0) try out.appendSlice(ctx.allocator, "\n\n");
-                    const clean = try singleLineSnippet(ctx.allocator, h.snippet, 120);
-                    defer ctx.allocator.free(clean);
-                    const item = try std.fmt.allocPrint(
-                        ctx.allocator,
-                        "{d}. {s}\n   {s}",
-                        .{ idx + 1, recallKindLabel(h.kind), clean },
-                    );
-                    defer ctx.allocator.free(item);
-                    try out.appendSlice(ctx.allocator, item);
-                    if (h.stdout_blob) |blob| {
-                        const blob_line = try std.fmt.allocPrint(ctx.allocator, "\n   blob: {s}", .{blob});
-                        defer ctx.allocator.free(blob_line);
-                        try out.appendSlice(ctx.allocator, blob_line);
-                    }
-                }
-            }
-
-            const tool_name = try ctx.allocator.dupe(u8, "recall");
-            errdefer ctx.allocator.free(tool_name);
-            const reasoning_copy = try ctx.allocator.dupe(u8, reasoning);
-            errdefer ctx.allocator.free(reasoning_copy);
-            const command_text = try ctx.allocator.dupe(u8, "");
-            errdefer ctx.allocator.free(command_text);
-            const output_text = try out.toOwnedSlice(ctx.allocator);
-            const card: app_mod.ToolCard = .{
-                .tool_name = tool_name,
-                .reasoning = reasoning_copy,
-                .command = command_text,
-                .output = output_text,
-                .state = .success,
-                .elapsed_ms = elapsed_ms,
-            };
-            _ = try ctx.app.upsertToolCard(null, card);
+            try executeRecallCommand(ctx, query);
             return .handled;
         },
         .hotspots => |maybe_arg| {
-            const journal = ctx.session.journal orelse {
-                try ctx.app.appendEntry(.literal, "Event log is unavailable.");
-                return .handled;
-            };
-            if (maybe_arg) |arg| {
-                const promote_prefix = "promote ";
-                if (std.mem.startsWith(u8, arg, promote_prefix)) {
-                    const skill_name = std.mem.trim(u8, arg[promote_prefix.len..], " \t");
-                    const written = hotspots_mod.promoteHotspotsToSkill(ctx.allocator, journal.log.io, journal.workspace, skill_name, 2) catch |err| {
-                        try appendFormatted(ctx, "Hotspot skill promotion failed: {s}", .{@errorName(err)});
-                        return .handled;
-                    };
-                    defer ctx.allocator.free(written);
-                    try appendFormatted(ctx, "Promoted cross-session hotspots to {s}", .{written});
-                    return .handled;
-                }
-                try ctx.app.appendEntry(.literal, "Usage: /hotspots [promote <skill-name>]");
-                return .handled;
-            }
-
-            const started = std.Io.Clock.awake.now(journal.log.io);
-            const report = hotspots_mod.analyzeHotspots(ctx.allocator, journal.log.io, journal.workspace, 2) catch |err| {
-                try appendFormatted(ctx, "Hotspot analysis failed: {s}", .{@errorName(err)});
-                return .handled;
-            };
-            defer report.deinit(ctx.allocator);
-            const elapsed_signed = started.durationTo(std.Io.Clock.awake.now(journal.log.io)).toMilliseconds();
-            const elapsed_ms: u64 = if (elapsed_signed > 0) @intCast(elapsed_signed) else 0;
-
-            var out: std.ArrayList(u8) = .empty;
-            defer out.deinit(ctx.allocator);
-            if (report.totalPatterns() == 0) {
-                try out.print(ctx.allocator, "No recurring patterns found across {d} sessions.", .{report.sessions_scanned});
-            } else {
-                for (report.bash_fix_loops, 0..) |item, idx| {
-                    if (out.items.len > 0) try out.appendSlice(ctx.allocator, "\n");
-                    try out.print(ctx.allocator, "fix {d}. {s} -> {s} ({d} sessions)", .{ idx + 1, item.failing_command, item.fix_command, item.session_count });
-                }
-                for (report.recall_queries, 0..) |item, idx| {
-                    if (out.items.len > 0) try out.appendSlice(ctx.allocator, "\n");
-                    try out.print(ctx.allocator, "recall {d}. \"{s}\" ({d} sessions)", .{ idx + 1, item.sample_query, item.session_count });
-                }
-                for (report.retrieved_events, 0..) |item, idx| {
-                    if (out.items.len > 0) try out.appendSlice(ctx.allocator, "\n");
-                    try out.print(ctx.allocator, "hit {d}. [{s}] {s} ({d} sessions)", .{ idx + 1, @tagName(item.kind), item.snippet, item.session_count });
-                }
-            }
-
-            const noun = if (report.totalPatterns() == 1) "pattern" else "patterns";
-            const tool_name = try ctx.allocator.dupe(u8, "recall");
-            errdefer ctx.allocator.free(tool_name);
-            const reasoning_copy = try std.fmt.allocPrint(ctx.allocator, "hotspots across {d} sessions ({d} {s})", .{ report.sessions_scanned, report.totalPatterns(), noun });
-            errdefer ctx.allocator.free(reasoning_copy);
-            const command_text = try ctx.allocator.dupe(u8, "");
-            errdefer ctx.allocator.free(command_text);
-            const output_text = try out.toOwnedSlice(ctx.allocator);
-            const card: app_mod.ToolCard = .{
-                .tool_name = tool_name,
-                .reasoning = reasoning_copy,
-                .command = command_text,
-                .output = output_text,
-                .state = .success,
-                .elapsed_ms = elapsed_ms,
-            };
-            _ = try ctx.app.upsertToolCard(null, card);
+            try executeHotspotsCommand(ctx, maybe_arg);
             return .handled;
         },
         .stats => |scope| {
-            const journal = ctx.session.journal;
-            const report = if (journal) |j|
-                stats_mod.collect(ctx.allocator, j.log.io, j.workspace, .{
-                    .scope = scope,
-                    .active_session_id = j.currentSessionId(),
-                    .registry_path = ctx.stats_registry_path,
-                }) catch |err| {
-                    try appendFormatted(ctx, "Stats unavailable: {s}", .{@errorName(err)});
-                    return .handled;
-                }
-            else
-                stats_mod.Report{ .scope = scope };
-            defer report.deinit(ctx.allocator);
-            const sheet = try stats_render_mod.formatStats(ctx.allocator, report, ctx.app.color);
-            defer ctx.allocator.free(sheet);
-            try ctx.app.appendEntry(.literal, sheet);
+            try executeStatsCommand(ctx, scope);
             return .handled;
         },
         .invalid_stats => |raw| {
@@ -765,9 +479,387 @@ fn executeCommand(ctx: Context, command: Command) error{OutOfMemory}!Result {
             try executeMcpCommand(ctx, action);
             return .handled;
         },
+        .skills => |skill_cmd| {
+            return executeSkillCommand(ctx, skill_cmd, raw_input);
+        },
         .unknown => |name| {
             try appendFormatted(ctx, "Unknown command: /{s}. Type /help for available commands.", .{name});
             return .handled;
+        },
+    }
+}
+
+fn executeStatusCommand(ctx: Context) error{OutOfMemory}!void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(ctx.allocator);
+
+    try out.print(
+        ctx.allocator,
+        "Provider: {s} · Model: {s} · Effort: {s} · Reasoning: {s} · Layout: {s} · Tool reasoning: {s} · Messages: {d} · Pending notes: {d}",
+        .{
+            ctx.provider_name,
+            ctx.model_name,
+            (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName(),
+            if (ctx.app.show_reasoning) "on" else "off",
+            @tagName(ctx.app.layout_mode),
+            ctx.app.tool_reasoning_mode.name(),
+            ctx.session.history.items.len,
+            ctx.app.pendingAnnotationCount(),
+        },
+    );
+
+    if (ctx.session.journal) |journal| {
+        const sid = journal.currentSessionId();
+        if (sid.len > 0) {
+            const short_sid = sid[0..@min(sid.len, 8)];
+            try out.print(ctx.allocator, " · Session: {s}", .{short_sid});
+        }
+    }
+
+    if (ctx.instruction_paths.len > 0) {
+        try out.print(ctx.allocator, "\nInstructions ({d}):", .{ctx.instruction_paths.len});
+        for (ctx.instruction_paths) |path| {
+            try out.appendSlice(ctx.allocator, "\n  ");
+            try out.appendSlice(ctx.allocator, path);
+        }
+    }
+
+    try ctx.app.appendEntry(.literal, out.items);
+}
+
+fn executeModelsCommand(ctx: Context) error{OutOfMemory}!void {
+    const fallback_model = try ctx.allocator.dupe(u8, ctx.model_name);
+    defer ctx.allocator.free(fallback_model);
+    if (ctx.list_models) |lister| {
+        if (try lister.call(ctx.allocator)) |slugs| {
+            defer {
+                for (slugs) |slug| ctx.allocator.free(slug);
+                ctx.allocator.free(slugs);
+            }
+            if (slugs.len > 0) {
+                const active_model = ctx.app.model_label orelse fallback_model;
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(ctx.allocator);
+                try out.appendSlice(ctx.allocator, "Available models (active: ");
+                try out.appendSlice(ctx.allocator, active_model);
+                try out.appendSlice(ctx.allocator, "):");
+                for (slugs) |slug| {
+                    try out.appendSlice(ctx.allocator, "\n  ");
+                    try out.appendSlice(ctx.allocator, slug);
+                }
+                try ctx.app.appendEntry(.literal, out.items);
+                return;
+            }
+        }
+    }
+    const active_model = ctx.app.model_label orelse fallback_model;
+    try appendFormatted(ctx, "Active model: {s} (use /model <name> to switch)", .{active_model});
+}
+
+fn executeEffortCommand(ctx: Context, arg: EffortArg) error{OutOfMemory}!void {
+    switch (arg) {
+        .show => {},
+        .default => ctx.session.reasoning_effort = config_mod.default_effort,
+        .level => |effort| ctx.session.reasoning_effort = effort,
+    }
+    const label = (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName();
+    if (ctx.session.use_acp) {
+        if (ctx.session.acp) |acp| {
+            if (arg != .show) acp.setEffort(label) catch {};
+            const active = acp.effortName() orelse label;
+            ctx.app.setEffortLabel(active);
+            if (arg != .show and !std.mem.eql(u8, active, label)) {
+                try appendFormatted(ctx, "Effort: {s} (agy ACP does not advertise \"{s}\")", .{ active, label });
+            } else {
+                try appendFormatted(ctx, "Effort: {s}", .{active});
+            }
+            return;
+        }
+    }
+    if (ctx.session.acp) |acp| {
+        acp.setEffort(label) catch {};
+    }
+    ctx.app.setEffortLabel(label);
+    try appendFormatted(ctx, "Effort: {s}", .{label});
+}
+
+fn executeProviderCommand(ctx: Context, maybe_target: ?[]const u8) error{OutOfMemory}!void {
+    const target = maybe_target orelse {
+        try appendFormatted(ctx, "Provider: {s} · Model: {s} (use /provider agy|chatgpt|openai)", .{ ctx.provider_name, ctx.model_name });
+        return;
+    };
+    const switcher = ctx.switch_provider orelse {
+        try ctx.app.appendEntry(.literal, "Provider switching is unavailable.");
+        return;
+    };
+    const msg = switcher.call(ctx.allocator, target) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            if (ctx.session.acp) |acp| {
+                if (std.ascii.eqlIgnoreCase(target, "agy") or std.ascii.eqlIgnoreCase(target, "agy-acp")) {
+                    if (acp.lastErrorMessage()) |detail| {
+                        try appendFormatted(ctx, "Could not switch provider to \"{s}\": {s} ({s})", .{ target, @errorName(err), detail });
+                        return;
+                    }
+                }
+            }
+            try appendFormatted(ctx, "Could not switch provider to \"{s}\": {s}", .{ target, @errorName(err) });
+            return;
+        },
+    };
+    defer ctx.allocator.free(msg);
+    try ctx.app.appendEntry(.literal, msg);
+}
+
+fn executeModelCommand(ctx: Context, maybe_model: ?[]const u8) error{OutOfMemory}!void {
+    const new_model = maybe_model orelse {
+        try appendFormatted(ctx, "Provider: {s} · Model: {s}", .{ ctx.provider_name, ctx.model_name });
+        return;
+    };
+    const setter = ctx.set_model orelse {
+        try ctx.app.appendEntry(.literal, "Model switching is unavailable.");
+        return;
+    };
+    setter.call(new_model) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            if (ctx.session.use_acp) {
+                if (ctx.session.acp) |acp| {
+                    if (acp.lastErrorMessage()) |detail| {
+                        try appendFormatted(ctx, "Could not set model to \"{s}\": {s} ({s})", .{ new_model, @errorName(err), detail });
+                        return;
+                    }
+                }
+            }
+            try appendFormatted(ctx, "Could not set model to \"{s}\": {s}", .{ new_model, @errorName(err) });
+            return;
+        },
+    };
+    try ctx.app.setModelLabel(new_model);
+    try appendFormatted(ctx, "Model set to {s}", .{new_model});
+}
+
+fn executeRecallCommand(ctx: Context, query: []const u8) error{OutOfMemory}!void {
+    const journal = ctx.session.journal orelse {
+        try ctx.app.appendEntry(.literal, "Event log is unavailable.");
+        return;
+    };
+    const started = std.Io.Clock.awake.now(journal.log.io);
+    const hits = recall_mod.search(ctx.allocator, journal.log.io, journal.workspace, .{
+        .query = query,
+        .limit = 5,
+    }) catch |err| {
+        const reasoning = if (query.len == 0)
+            try ctx.allocator.dupe(u8, "recall recent")
+        else
+            try std.fmt.allocPrint(ctx.allocator, "recall \"{s}\"", .{query});
+        defer ctx.allocator.free(reasoning);
+        const output_text = try std.fmt.allocPrint(ctx.allocator, "Recall failed: {s}", .{@errorName(err)});
+        defer ctx.allocator.free(output_text);
+        try appendRecallCard(
+            ctx,
+            reasoning,
+            if (query.len == 0) "recent" else query,
+            output_text,
+            .failed,
+            elapsedMsSince(journal.log.io, started),
+        );
+        return;
+    };
+    defer {
+        for (hits) |h| h.deinit(ctx.allocator);
+        ctx.allocator.free(hits);
+    }
+
+    const reasoning = if (query.len == 0) blk: {
+        const noun = if (hits.len == 1) "event" else "events";
+        break :blk try std.fmt.allocPrint(ctx.allocator, "recall recent ({d} {s})", .{ hits.len, noun });
+    } else blk: {
+        const noun = if (hits.len == 1) "match" else "matches";
+        break :blk try std.fmt.allocPrint(ctx.allocator, "recall \"{s}\" ({d} {s})", .{ query, hits.len, noun });
+    };
+    defer ctx.allocator.free(reasoning);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(ctx.allocator);
+    if (hits.len == 0) {
+        if (query.len == 0) {
+            try out.appendSlice(ctx.allocator, "No recorded events yet.");
+        } else {
+            try out.print(ctx.allocator, "No recall matches for \"{s}\".", .{query});
+        }
+    } else {
+        for (hits, 0..) |h, idx| {
+            if (idx > 0) try out.appendSlice(ctx.allocator, "\n\n");
+            const clean = try singleLineSnippet(ctx.allocator, h.snippet, 120);
+            defer ctx.allocator.free(clean);
+            try out.print(ctx.allocator, "{d}. {s}\n   {s}", .{ idx + 1, recallKindLabel(h.kind), clean });
+            if (h.stdout_blob) |blob| {
+                try out.print(ctx.allocator, "\n   blob: {s}", .{blob});
+            }
+        }
+    }
+
+    try appendRecallCard(ctx, reasoning, "", out.items, .success, elapsedMsSince(journal.log.io, started));
+}
+
+fn executeHotspotsCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!void {
+    const journal = ctx.session.journal orelse {
+        try ctx.app.appendEntry(.literal, "Event log is unavailable.");
+        return;
+    };
+    if (maybe_arg) |arg| {
+        const promote_prefix = "promote ";
+        if (std.mem.startsWith(u8, arg, promote_prefix)) {
+            const skill_name = std.mem.trim(u8, arg[promote_prefix.len..], " \t");
+            const written = hotspots_mod.promoteHotspotsToSkill(ctx.allocator, journal.log.io, journal.workspace, skill_name, 2) catch |err| {
+                try appendFormatted(ctx, "Hotspot skill promotion failed: {s}", .{@errorName(err)});
+                return;
+            };
+            defer ctx.allocator.free(written);
+            try appendFormatted(ctx, "Promoted cross-session hotspots to {s}", .{written});
+            return;
+        }
+        try ctx.app.appendEntry(.literal, "Usage: /hotspots [promote <skill-name>]");
+        return;
+    }
+
+    const started = std.Io.Clock.awake.now(journal.log.io);
+    const report = hotspots_mod.analyzeHotspots(ctx.allocator, journal.log.io, journal.workspace, 2) catch |err| {
+        try appendFormatted(ctx, "Hotspot analysis failed: {s}", .{@errorName(err)});
+        return;
+    };
+    defer report.deinit(ctx.allocator);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(ctx.allocator);
+    if (report.totalPatterns() == 0) {
+        try out.print(ctx.allocator, "No recurring patterns found across {d} sessions.", .{report.sessions_scanned});
+    } else {
+        for (report.bash_fix_loops, 0..) |item, idx| {
+            if (out.items.len > 0) try out.appendSlice(ctx.allocator, "\n");
+            try out.print(ctx.allocator, "fix {d}. {s} -> {s} ({d} sessions)", .{ idx + 1, item.failing_command, item.fix_command, item.session_count });
+        }
+        for (report.recall_queries, 0..) |item, idx| {
+            if (out.items.len > 0) try out.appendSlice(ctx.allocator, "\n");
+            try out.print(ctx.allocator, "recall {d}. \"{s}\" ({d} sessions)", .{ idx + 1, item.sample_query, item.session_count });
+        }
+        for (report.retrieved_events, 0..) |item, idx| {
+            if (out.items.len > 0) try out.appendSlice(ctx.allocator, "\n");
+            try out.print(ctx.allocator, "hit {d}. [{s}] {s} ({d} sessions)", .{ idx + 1, @tagName(item.kind), item.snippet, item.session_count });
+        }
+    }
+
+    const noun = if (report.totalPatterns() == 1) "pattern" else "patterns";
+    const reasoning = try std.fmt.allocPrint(ctx.allocator, "hotspots across {d} sessions ({d} {s})", .{ report.sessions_scanned, report.totalPatterns(), noun });
+    defer ctx.allocator.free(reasoning);
+    try appendRecallCard(ctx, reasoning, "", out.items, .success, elapsedMsSince(journal.log.io, started));
+}
+
+fn executeStatsCommand(ctx: Context, scope: stats_mod.Scope) error{OutOfMemory}!void {
+    const journal = ctx.session.journal;
+    const report = if (journal) |j|
+        stats_mod.collect(ctx.allocator, j.log.io, j.workspace, .{
+            .scope = scope,
+            .active_session_id = j.currentSessionId(),
+            .registry_path = ctx.stats_registry_path,
+        }) catch |err| {
+            try appendFormatted(ctx, "Stats unavailable: {s}", .{@errorName(err)});
+            return;
+        }
+    else
+        stats_mod.Report{ .scope = scope };
+    defer report.deinit(ctx.allocator);
+    const sheet = try stats_render_mod.formatStats(ctx.allocator, report, ctx.app.color);
+    defer ctx.allocator.free(sheet);
+    try ctx.app.appendEntry(.literal, sheet);
+}
+
+fn appendRecallCard(
+    ctx: Context,
+    reasoning: []const u8,
+    command_text: []const u8,
+    output_text: []const u8,
+    state: app_mod.ToolState,
+    elapsed_ms: u64,
+) error{OutOfMemory}!void {
+    const tool_name = try ctx.allocator.dupe(u8, "recall");
+    errdefer ctx.allocator.free(tool_name);
+    const owned_reasoning = try ctx.allocator.dupe(u8, reasoning);
+    errdefer ctx.allocator.free(owned_reasoning);
+    const owned_command = try ctx.allocator.dupe(u8, command_text);
+    errdefer ctx.allocator.free(owned_command);
+    const owned_output = try ctx.allocator.dupe(u8, output_text);
+    const card: app_mod.ToolCard = .{
+        .tool_name = tool_name,
+        .reasoning = owned_reasoning,
+        .command = owned_command,
+        .output = owned_output,
+        .state = state,
+        .elapsed_ms = elapsed_ms,
+    };
+    _ = try ctx.app.upsertToolCard(null, card);
+}
+
+fn elapsedMsSince(io: std.Io, started: std.Io.Timestamp) u64 {
+    const signed = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    return if (signed > 0) @intCast(signed) else 0;
+}
+
+fn executeSkillCommand(
+    ctx: Context,
+    skill_cmd: skills_mod.SkillCommand,
+    raw_input: []const u8,
+) error{OutOfMemory}!Result {
+    const io = ctx.io orelse {
+        try ctx.app.appendEntry(.literal, "Skills discovery is unavailable.");
+        return .handled;
+    };
+
+    const catalog = blk: {
+        if (ctx.skills_override) |opts| {
+            break :blk skills_mod.discover(ctx.allocator, io, opts) catch |err| {
+                try appendFormatted(ctx, "Failed to discover skills: {s}", .{@errorName(err)});
+                return .handled;
+            };
+        }
+        const env = ctx.environ_map orelse {
+            try ctx.app.appendEntry(.literal, "Skills discovery is unavailable.");
+            return .handled;
+        };
+        break :blk skills_mod.discoverForWorkspace(ctx.allocator, io, env) catch |err| {
+            try appendFormatted(ctx, "Failed to discover skills: {s}", .{@errorName(err)});
+            return .handled;
+        };
+    };
+    defer catalog.deinit(ctx.allocator);
+
+    switch (skill_cmd) {
+        .list => |filter| {
+            const listing = try skills_mod.formatSkillList(ctx.allocator, catalog, filter);
+            defer ctx.allocator.free(listing);
+            try ctx.app.appendEntry(.literal, listing);
+            return .handled;
+        },
+        .invoke => |inv| {
+            const skill = catalog.find(inv.name) orelse {
+                try appendFormatted(ctx, "Unknown skill \"{s}\". Run /skills to list available skills.", .{inv.name});
+                return .handled;
+            };
+            if (!skill.user_invocable) {
+                try appendFormatted(ctx, "Skill \"{s}\" cannot be invoked directly via /skill.", .{skill.name});
+                return .handled;
+            }
+            const model_text = skills_mod.expandInvocation(ctx.allocator, io, skill, inv.args) catch |err| {
+                try appendFormatted(ctx, "Failed to read skill \"{s}\": {s}", .{ skill.name, @errorName(err) });
+                return .handled;
+            };
+            errdefer ctx.allocator.free(model_text);
+            const display_text = try ctx.allocator.dupe(u8, raw_input);
+            return .{ .prompt = .{
+                .display_text = display_text,
+                .model_text = model_text,
+            } };
         },
     }
 }
@@ -1109,39 +1201,39 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
         }
     }.build;
 
-    try std.testing.expectEqual(Result.not_a_command, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "normal prompt"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .not_a_command), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "normal prompt")));
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/layout ordinary"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/layout ordinary")));
     try std.testing.expectEqual(LayoutMode.ordinary, app.layout_mode);
     try std.testing.expectEqualStrings("Layout: ordinary", app.copyLatest().?);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/tool-reasoning codeshape"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/tool-reasoning codeshape")));
     try std.testing.expectEqual(ToolReasoningMode.codeshape, app.tool_reasoning_mode);
     try std.testing.expectEqualStrings(tools_mod.codemode_codeshape_parameters_json, session.tools[0].parameters_json);
     try std.testing.expectEqualStrings("Tool reasoning: codeshape", app.copyLatest().?);
 
     try std.testing.expect(!app.show_reasoning);
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/reasoning"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/reasoning")));
     try std.testing.expect(app.show_reasoning);
     try std.testing.expectEqualStrings("Reasoning: on", app.copyLatest().?);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/reasoning off"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/reasoning off")));
     try std.testing.expect(!app.show_reasoning);
     try std.testing.expectEqualStrings("Reasoning: off", app.copyLatest().?);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/reasoning on"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/reasoning on")));
     try std.testing.expect(app.show_reasoning);
     try std.testing.expectEqualStrings("Reasoning: on", app.copyLatest().?);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/model gpt-5.3-codex"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/model gpt-5.3-codex")));
     try std.testing.expectEqualStrings("gpt-5.3-codex", box.current);
     try std.testing.expectEqualStrings("Model set to gpt-5.3-codex", app.copyLatest().?);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/effort high"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/effort high")));
     try std.testing.expectEqual(ReasoningEffort.high, session.reasoning_effort.?);
     try std.testing.expectEqualStrings("Effort: high", app.copyLatest().?);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/status"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/status")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Provider: chatgpt") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Model: gpt-5.3-codex") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Effort: high") != null);
@@ -1149,20 +1241,20 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Tool reasoning: codeshape") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Instructions (1):\n  /repo/AGENTS.md") != null);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/effort medium"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/effort medium")));
     try std.testing.expectEqual(ReasoningEffort.medium, session.reasoning_effort.?);
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/effort default"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/effort default")));
     try std.testing.expectEqual(ReasoningEffort.high, session.reasoning_effort.?);
     try std.testing.expectEqualStrings("Effort: high", app.copyLatest().?);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/nope"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/nope")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Unknown command: /nope") != null);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/clear"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/clear")));
     try std.testing.expectEqual(@as(usize, 0), app.entryCount());
     try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
 
-    try std.testing.expectEqual(Result.quit, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/quit"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .quit), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/quit")));
 }
 
 test "recall slash command searches across workspace sessions and reports hits and misses" {
@@ -1190,7 +1282,7 @@ test "recall slash command searches across workspace sessions and reports hits a
         .model_name = "stub",
     };
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/recall blob spill"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/recall blob spill")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "? recall \"blob spill\" (1 match)") != null);
     try app.prepareLayout(80);
     var saw_collapsed_match_body = false;
@@ -1211,7 +1303,7 @@ test "recall slash command searches across workspace sessions and reports hits a
     }
     try std.testing.expect(saw_expanded_match_body);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/recall nonexistent_token_xyz"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/recall nonexistent_token_xyz")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "? recall \"nonexistent_token_xyz\" (0 matches)") != null);
 }
 
@@ -1241,23 +1333,23 @@ test "/stats renders read-only character sheets for session, project, and global
 
     const codeshape = @import("../codeshape/codeshape.zig");
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/stats"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/stats")));
     const proj_plain = try codeshape.stripAnsi(allocator, app.copyLatest().?);
     defer allocator.free(proj_plain);
     try std.testing.expect(std.mem.indexOf(u8, proj_plain, "Stats · Project") != null);
     try std.testing.expect(std.mem.indexOf(u8, proj_plain, "TOP_SECRET_USER_PROMPT") == null);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/stats session"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/stats session")));
     const sess_plain = try codeshape.stripAnsi(allocator, app.copyLatest().?);
     defer allocator.free(sess_plain);
     try std.testing.expect(std.mem.indexOf(u8, sess_plain, "Stats · Session") != null);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/stats global"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/stats global")));
     const glob_plain = try codeshape.stripAnsi(allocator, app.copyLatest().?);
     defer allocator.free(glob_plain);
     try std.testing.expect(std.mem.indexOf(u8, glob_plain, "Stats · Global") != null);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/stats bogus"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/stats bogus")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Unknown stats scope") != null);
 }
 
@@ -1308,16 +1400,16 @@ test "/mcp status, refresh, tools, and stop manage lazy servers without model tu
         .mcp = &mgr,
     };
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/mcp"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/mcp")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "demo  [dormant · lazy · stdio]  uncached") != null);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/mcp refresh demo"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/mcp refresh demo")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "1 server(s) updated") != null);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/mcp tools demo"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/mcp tools demo")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "demo.echo") != null);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/mcp stop"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/mcp stop")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Stopped 0 running MCP server(s).") != null);
 }
 
@@ -1347,16 +1439,79 @@ test "slash /provider and /acp reset commands parse and dispatch cleanly" {
         .switch_provider = .{ .ctx = &switcher, .switchTo = FakeSwitcher.switchTo },
     };
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/provider"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/provider")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Provider: chatgpt") != null);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/provider agy"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/provider agy")));
     try std.testing.expectEqualStrings("agy", switcher.switched_to.?);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Switched provider to agy") != null);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/acp"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/acp")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Usage: /acp reset") != null);
 
-    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/acp reset"));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/acp reset")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "ACP client is unavailable.") != null);
+}
+
+test "slash /skills lists discovered skills and /skill:<name> expands SKILL.md into a turn prompt" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.agents/skills/demo");
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/.simplex/skills/private-bg");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.agents/skills/demo/SKILL.md",
+        .data = "---\nname: demo\ndescription: Demo skill instructions\n---\nStep 1: inspect tests.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.simplex/skills/private-bg/SKILL.md",
+        .data = "---\nname: private-bg\ndescription: Background only\nuser-invocable: false\n---\nHidden\n",
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    const home_dir = try std.fs.path.join(allocator, &.{ root, "home" });
+    defer allocator.free(home_dir);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo_dir);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    const ctx = Context{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "openai",
+        .model_name = "gpt-5.4",
+        .io = io,
+        .skills_override = .{ .cwd = repo_dir, .home_dir = home_dir },
+    };
+
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/skills")));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "/skill:demo [user/.agents]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "private-bg") == null);
+
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/skill:missing")));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Unknown skill \"missing\"") != null);
+
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/skill:private-bg")));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "cannot be invoked directly") != null);
+
+    const res = try tryExecute(ctx, "/skill:demo check scroll.zig");
+    switch (res) {
+        .prompt => |expanded| {
+            defer expanded.deinit(allocator);
+            try std.testing.expectEqualStrings("/skill:demo check scroll.zig", expanded.display_text);
+            try std.testing.expect(std.mem.indexOf(u8, expanded.model_text, "Step 1: inspect tests.") != null);
+            try std.testing.expect(std.mem.indexOf(u8, expanded.model_text, "check scroll.zig") != null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
 }

@@ -369,27 +369,8 @@ pub const AcpClient = struct {
 
         var mcp_specs: [1]protocol.McpServerSpec = undefined;
         var mcp_env: [1]protocol.McpEnvVar = undefined;
-        var mcp_env_len: usize = 0;
-        if (self.event_server) |*ev_srv| {
-            mcp_env[0] = .{
-                .name = event_bus.env_var_name,
-                .value = ev_srv.socketPath(),
-            };
-            mcp_env_len = 1;
-        }
-        var mcp_count: usize = 0;
         const recall_args = [_][]const u8{ "mcp", "serve" };
-        if (self.mcp_recall_exe) |exe_path| {
-            if (exe_path.len > 0) {
-                mcp_specs[0] = .{
-                    .name = "simplex",
-                    .command = exe_path,
-                    .args = &recall_args,
-                    .env = mcp_env[0..mcp_env_len],
-                };
-                mcp_count = 1;
-            }
-        }
+        const mcp_slice = self.buildMcpServerSpecsLocked(&mcp_specs, &mcp_env, &recall_args);
 
         if (self.session_id) |existing_sid| {
             const load_id = self.allocId();
@@ -398,7 +379,7 @@ pub const AcpClient = struct {
                 load_id,
                 existing_sid,
                 self.cwd,
-                mcp_specs[0..mcp_count],
+                mcp_slice,
             );
             defer self.allocator.free(load_req);
             if (self.exchangeSimpleLocked(load_req, load_id, handshake_timeout_ms, cancelled)) |res_json| {
@@ -415,7 +396,7 @@ pub const AcpClient = struct {
             self.allocator,
             new_id,
             self.cwd,
-            mcp_specs[0..mcp_count],
+            mcp_slice,
             self.system_prompt_append,
         );
         defer self.allocator.free(new_req);
@@ -426,27 +407,54 @@ pub const AcpClient = struct {
         const meta = protocol.parseSessionNewResult(self.allocator, res_json) catch return error.InvalidResponse;
         defer meta.deinit(self.allocator);
 
+        try self.applySessionMetaLocked(meta);
+        try self.applyDesiredOptionsLocked(cancelled);
+    }
+
+    fn buildMcpServerSpecsLocked(
+        self: *AcpClient,
+        specs_buf: *[1]protocol.McpServerSpec,
+        env_buf: *[1]protocol.McpEnvVar,
+        recall_args: []const []const u8,
+    ) []const protocol.McpServerSpec {
+        const exe_path = self.mcp_recall_exe orelse return &.{};
+        if (exe_path.len == 0) return &.{};
+        var env_len: usize = 0;
+        if (self.event_server) |*ev_srv| {
+            env_buf[0] = .{
+                .name = event_bus.env_var_name,
+                .value = ev_srv.socketPath(),
+            };
+            env_len = 1;
+        }
+        specs_buf[0] = .{
+            .name = "simplex",
+            .command = exe_path,
+            .args = recall_args,
+            .env = env_buf[0..env_len],
+        };
+        return specs_buf[0..1];
+    }
+
+    fn applySessionMetaLocked(self: *AcpClient, meta: protocol.SessionMeta) error{OutOfMemory}!void {
+        const new_sid = try self.allocator.dupe(u8, meta.session_id);
         if (self.session_id) |old| self.allocator.free(old);
-        self.session_id = try self.allocator.dupe(u8, meta.session_id);
+        self.session_id = new_sid;
 
+        const new_model = try self.allocator.dupe(u8, meta.current_model);
         self.allocator.free(self.current_model);
-        self.current_model = try self.allocator.dupe(u8, meta.current_model);
+        self.current_model = new_model;
 
-        for (self.available_models) |m| self.allocator.free(m);
-        if (self.available_models.len > 0) self.allocator.free(self.available_models);
-        var mlist: std.ArrayList([]u8) = .empty;
-        for (meta.available_models) |m| try mlist.append(self.allocator, try self.allocator.dupe(u8, m));
-        self.available_models = try mlist.toOwnedSlice(self.allocator);
+        try replaceStringList(self.allocator, &self.available_models, meta.available_models);
 
+        const new_effort = if (meta.current_effort) |e| try self.allocator.dupe(u8, e) else null;
         if (self.current_effort) |old| self.allocator.free(old);
-        self.current_effort = if (meta.current_effort) |e| try self.allocator.dupe(u8, e) else null;
+        self.current_effort = new_effort;
 
-        for (self.available_efforts) |e| self.allocator.free(e);
-        if (self.available_efforts.len > 0) self.allocator.free(self.available_efforts);
-        var elist: std.ArrayList([]u8) = .empty;
-        for (meta.available_efforts) |e| try elist.append(self.allocator, try self.allocator.dupe(u8, e));
-        self.available_efforts = try elist.toOwnedSlice(self.allocator);
+        try replaceStringList(self.allocator, &self.available_efforts, meta.available_efforts);
+    }
 
+    fn applyDesiredOptionsLocked(self: *AcpClient, cancelled: *const std.atomic.Value(bool)) ClientError!void {
         if (self.desired_model) |dm| {
             if (!std.mem.eql(u8, dm, self.current_model)) {
                 if (!self.isAdvertisedModelLocked(dm)) {
@@ -729,36 +737,15 @@ pub const AcpClient = struct {
                     .session_update => |u| {
                         defer u.deinit(self.allocator);
                         if (cancel_sent_ms != null) continue;
-                        switch (u) {
-                            .agent_message_chunk => |chunk| {
-                                if (ttft_ms.* == null and chunk.len > 0) ttft_ms.* = elapsedSince(self.io, started);
-                                try text_buf.appendSlice(out_allocator, chunk);
-                                if (observer) |obs| {
-                                    if (obs.onMessageDelta) |cb| cb(obs.ctx, chunk);
-                                }
-                            },
-                            .agent_thought_chunk => |chunk| {
-                                if (ttft_ms.* == null and chunk.len > 0) ttft_ms.* = elapsedSince(self.io, started);
-                                try thought_buf.appendSlice(out_allocator, chunk);
-                                if (observer) |obs| {
-                                    if (obs.onReasoningDelta) |cb| cb(obs.ctx, chunk);
-                                }
-                            },
-                            .tool_call => |ev| {
-                                if (observer) |obs| {
-                                    if (obs.onToolUpdate) |cb| cb(obs.ctx, false, ev);
-                                }
-                            },
-                            .tool_call_update => |ev| {
-                                if (ev.status.isTerminal()) {
-                                    self.drainNestedEventsLocked(observer);
-                                }
-                                if (observer) |obs| {
-                                    if (obs.onToolUpdate) |cb| cb(obs.ctx, true, ev);
-                                }
-                            },
-                            .other => {},
-                        }
+                        try self.applyPromptSessionUpdateLocked(
+                            out_allocator,
+                            u,
+                            started,
+                            observer,
+                            text_buf,
+                            thought_buf,
+                            ttft_ms,
+                        );
                     },
                     .other_notification => {},
                 }
@@ -799,6 +786,48 @@ pub const AcpClient = struct {
             if (cancel_sent_ms == null and !cancelled.load(.acquire) and std.mem.indexOfScalar(u8, self.stdout_buf.items, '\n') == null) {
                 self.drainNestedEventsLocked(observer);
             }
+        }
+    }
+
+    fn applyPromptSessionUpdateLocked(
+        self: *AcpClient,
+        out_allocator: Allocator,
+        update: protocol.SessionUpdate,
+        started: std.Io.Timestamp,
+        observer: ?PromptObserver,
+        text_buf: *std.ArrayList(u8),
+        thought_buf: *std.ArrayList(u8),
+        ttft_ms: *?u64,
+    ) error{OutOfMemory}!void {
+        switch (update) {
+            .agent_message_chunk => |chunk| {
+                if (ttft_ms.* == null and chunk.len > 0) ttft_ms.* = elapsedSince(self.io, started);
+                try text_buf.appendSlice(out_allocator, chunk);
+                if (observer) |obs| {
+                    if (obs.onMessageDelta) |cb| cb(obs.ctx, chunk);
+                }
+            },
+            .agent_thought_chunk => |chunk| {
+                if (ttft_ms.* == null and chunk.len > 0) ttft_ms.* = elapsedSince(self.io, started);
+                try thought_buf.appendSlice(out_allocator, chunk);
+                if (observer) |obs| {
+                    if (obs.onReasoningDelta) |cb| cb(obs.ctx, chunk);
+                }
+            },
+            .tool_call => |ev| {
+                if (observer) |obs| {
+                    if (obs.onToolUpdate) |cb| cb(obs.ctx, false, ev);
+                }
+            },
+            .tool_call_update => |ev| {
+                if (ev.status.isTerminal()) {
+                    self.drainNestedEventsLocked(observer);
+                }
+                if (observer) |obs| {
+                    if (obs.onToolUpdate) |cb| cb(obs.ctx, true, ev);
+                }
+            },
+            .other => {},
         }
     }
 
@@ -912,6 +941,21 @@ pub const AcpClient = struct {
         return n;
     }
 };
+
+fn replaceStringList(allocator: Allocator, slot: *[][]u8, source: []const []const u8) error{OutOfMemory}!void {
+    var list: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (list.items) |item| allocator.free(item);
+        list.deinit(allocator);
+    }
+    for (source) |item| {
+        try list.append(allocator, try allocator.dupe(u8, item));
+    }
+    const owned = try list.toOwnedSlice(allocator);
+    for (slot.*) |old| allocator.free(old);
+    if (slot.*.len > 0) allocator.free(slot.*);
+    slot.* = owned;
+}
 
 fn elapsedSince(io: Io, started: std.Io.Timestamp) u64 {
     const ms = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();

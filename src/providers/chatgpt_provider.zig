@@ -1,6 +1,5 @@
 const std = @import("std");
 const oauth = @import("chatgpt_oauth.zig");
-const openai_compat = @import("openai_compat.zig");
 const provider_mod = @import("provider.zig");
 
 const ChatProvider = provider_mod.ChatProvider;
@@ -116,21 +115,12 @@ pub const ChatGptProvider = struct {
         defer allocator.free(bearer);
 
         var extra_headers_buf: [5]std.http.Header = undefined;
-        var extra_len: usize = 0;
-        extra_headers_buf[extra_len] = .{ .name = "accept", .value = "text/event-stream" };
-        extra_len += 1;
-        extra_headers_buf[extra_len] = .{ .name = "openai-beta", .value = "responses=experimental" };
-        extra_len += 1;
-        extra_headers_buf[extra_len] = .{ .name = "originator", .value = self.config.oauth_config.originator };
-        extra_len += 1;
-        extra_headers_buf[extra_len] = .{ .name = "user-agent", .value = default_user_agent };
-        extra_len += 1;
-        if (creds.account_id) |account_id| {
-            if (account_id.len > 0) {
-                extra_headers_buf[extra_len] = .{ .name = "chatgpt-account-id", .value = account_id };
-                extra_len += 1;
-            }
-        }
+        const extra_headers = buildChatGptHeaders(
+            &extra_headers_buf,
+            "text/event-stream",
+            self.config.oauth_config.originator,
+            creds.account_id,
+        );
 
         var client: std.http.Client = .{
             .allocator = allocator,
@@ -145,28 +135,17 @@ pub const ChatGptProvider = struct {
                 .content_type = .{ .override = "application/json" },
                 .authorization = .{ .override = bearer },
             },
-            .extra_headers = extra_headers_buf[0..extra_len],
-        }) catch |err| return mapRequestError(err);
+            .extra_headers = extra_headers,
+        }) catch |err| return provider_mod.mapRequestError(err);
         defer req.deinit();
 
-        req.transfer_encoding = .{ .content_length = body.len };
-        var body_writer = req.sendBodyUnflushed(&.{}) catch return error.Unavailable;
-        body_writer.writer.writeAll(body) catch return error.Unavailable;
-        body_writer.end() catch return error.Unavailable;
-        if (req.connection) |conn| {
-            conn.flush() catch return error.Unavailable;
-        }
+        try provider_mod.sendRequestBody(&req, body);
 
         var redirect_buf: [4096]u8 = undefined;
-        var http_response = req.receiveHead(&redirect_buf) catch |err| return mapReceiveHeadError(err);
-        try openai_compat.mapHttpStatus(http_response.head.status);
+        var http_response = req.receiveHead(&redirect_buf) catch |err| return provider_mod.mapReceiveHeadError(err);
+        try provider_mod.mapHttpStatus(http_response.head.status);
 
-        const decompress_buffer: []u8 = switch (http_response.head.content_encoding) {
-            .identity => &.{},
-            .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
-            .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
-            .compress => return error.InvalidResponse,
-        };
+        const decompress_buffer = try provider_mod.allocDecompressBuffer(allocator, http_response.head.content_encoding);
         defer if (decompress_buffer.len > 0) allocator.free(decompress_buffer);
 
         var transfer_buffer: [256]u8 = undefined;
@@ -176,29 +155,10 @@ pub const ChatGptProvider = struct {
         var sse = ResponsesSseAccumulator.init(allocator);
         defer sse.deinit();
 
-        var line_buf: std.Io.Writer.Allocating = .init(allocator);
-        defer line_buf.deinit();
-
-        while (true) {
-            line_buf.clearRetainingCapacity();
-            _ = reader.streamDelimiterEnding(&line_buf.writer, '\n') catch |err| switch (err) {
-                error.WriteFailed => return error.OutOfMemory,
-                error.ReadFailed => return error.Unavailable,
-            };
-            const hit_delimiter = reader.seek < reader.end;
-            if (hit_delimiter) reader.toss(1);
-
-            const line = std.mem.trimEnd(u8, line_buf.written(), "\r");
-            if (line.len > 0) {
-                const status = try sse.feedLine(line, request.stream_sink, request.reasoning_sink);
-                if (status == .done) break;
-            }
-            if (!hit_delimiter) break;
-        }
+        try provider_mod.drainSseLines(allocator, reader, &sse, request.stream_sink, request.reasoning_sink);
 
         var response = try sse.toResponse(allocator, self.config.model);
-        const elapsed_ms_signed = started_at.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-        response.duration_ms = if (elapsed_ms_signed > 0) @intCast(elapsed_ms_signed) else 0;
+        response.duration_ms = provider_mod.elapsedMsSince(io, started_at);
         return response;
     }
 
@@ -210,21 +170,12 @@ pub const ChatGptProvider = struct {
         defer allocator.free(bearer);
 
         var extra_headers_buf: [5]std.http.Header = undefined;
-        var extra_len: usize = 0;
-        extra_headers_buf[extra_len] = .{ .name = "accept", .value = "application/json" };
-        extra_len += 1;
-        extra_headers_buf[extra_len] = .{ .name = "openai-beta", .value = "responses=experimental" };
-        extra_len += 1;
-        extra_headers_buf[extra_len] = .{ .name = "originator", .value = self.config.oauth_config.originator };
-        extra_len += 1;
-        extra_headers_buf[extra_len] = .{ .name = "user-agent", .value = default_user_agent };
-        extra_len += 1;
-        if (creds.account_id) |account_id| {
-            if (account_id.len > 0) {
-                extra_headers_buf[extra_len] = .{ .name = "chatgpt-account-id", .value = account_id };
-                extra_len += 1;
-            }
-        }
+        const extra_headers = buildChatGptHeaders(
+            &extra_headers_buf,
+            "application/json",
+            self.config.oauth_config.originator,
+            creds.account_id,
+        );
 
         var client: std.http.Client = .{
             .allocator = allocator,
@@ -241,14 +192,14 @@ pub const ChatGptProvider = struct {
             .headers = .{
                 .authorization = .{ .override = bearer },
             },
-            .extra_headers = extra_headers_buf[0..extra_len],
+            .extra_headers = extra_headers,
             .response_writer = &response_body.writer,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Unavailable,
         };
 
-        try openai_compat.mapHttpStatus(fetch_result.status);
+        try provider_mod.mapHttpStatus(fetch_result.status);
         return parseModelSlugs(allocator, response_body.written());
     }
 
@@ -295,45 +246,68 @@ pub fn encodeResponsesRequest(
     jw.objectField("instructions") catch return error.OutOfMemory;
     jw.write(instructions) catch return error.OutOfMemory;
 
+    try writeResponsesInputMessages(&jw, request.messages);
+
+    if (request.tools.len > 0) {
+        try writeResponsesTools(&jw, request.tools);
+    }
+
+    if (request.reasoning_effort != null or request.include_reasoning_summary) {
+        jw.objectField("reasoning") catch return error.OutOfMemory;
+        jw.beginObject() catch return error.OutOfMemory;
+        if (request.reasoning_effort) |effort| {
+            jw.objectField("effort") catch return error.OutOfMemory;
+            jw.write(effort.wireName()) catch return error.OutOfMemory;
+        }
+        if (request.include_reasoning_summary) {
+            jw.objectField("summary") catch return error.OutOfMemory;
+            jw.write("auto") catch return error.OutOfMemory;
+        }
+        jw.endObject() catch return error.OutOfMemory;
+    }
+
+    jw.objectField("store") catch return error.OutOfMemory;
+    jw.write(false) catch return error.OutOfMemory;
+    jw.objectField("stream") catch return error.OutOfMemory;
+    jw.write(true) catch return error.OutOfMemory;
+    jw.endObject() catch return error.OutOfMemory;
+
+    return out.toOwnedSlice();
+}
+
+fn writeResponsesMessage(
+    jw: *std.json.Stringify,
+    role: []const u8,
+    content_type: []const u8,
+    text: []const u8,
+) error{OutOfMemory}!void {
+    jw.beginObject() catch return error.OutOfMemory;
+    jw.objectField("type") catch return error.OutOfMemory;
+    jw.write("message") catch return error.OutOfMemory;
+    jw.objectField("role") catch return error.OutOfMemory;
+    jw.write(role) catch return error.OutOfMemory;
+    jw.objectField("content") catch return error.OutOfMemory;
+    jw.beginArray() catch return error.OutOfMemory;
+    jw.beginObject() catch return error.OutOfMemory;
+    jw.objectField("type") catch return error.OutOfMemory;
+    jw.write(content_type) catch return error.OutOfMemory;
+    jw.objectField("text") catch return error.OutOfMemory;
+    jw.write(text) catch return error.OutOfMemory;
+    jw.endObject() catch return error.OutOfMemory;
+    jw.endArray() catch return error.OutOfMemory;
+    jw.endObject() catch return error.OutOfMemory;
+}
+
+fn writeResponsesInputMessages(jw: *std.json.Stringify, messages: []const Message) error{OutOfMemory}!void {
     jw.objectField("input") catch return error.OutOfMemory;
     jw.beginArray() catch return error.OutOfMemory;
-    for (request.messages) |message| {
+    for (messages) |message| {
         switch (message.role) {
             .system => {},
-            .user => {
-                jw.beginObject() catch return error.OutOfMemory;
-                jw.objectField("type") catch return error.OutOfMemory;
-                jw.write("message") catch return error.OutOfMemory;
-                jw.objectField("role") catch return error.OutOfMemory;
-                jw.write("user") catch return error.OutOfMemory;
-                jw.objectField("content") catch return error.OutOfMemory;
-                jw.beginArray() catch return error.OutOfMemory;
-                jw.beginObject() catch return error.OutOfMemory;
-                jw.objectField("type") catch return error.OutOfMemory;
-                jw.write("input_text") catch return error.OutOfMemory;
-                jw.objectField("text") catch return error.OutOfMemory;
-                jw.write(message.content) catch return error.OutOfMemory;
-                jw.endObject() catch return error.OutOfMemory;
-                jw.endArray() catch return error.OutOfMemory;
-                jw.endObject() catch return error.OutOfMemory;
-            },
+            .user => try writeResponsesMessage(jw, "user", "input_text", message.content),
             .assistant => {
                 if (message.content.len > 0 or message.tool_calls.len == 0) {
-                    jw.beginObject() catch return error.OutOfMemory;
-                    jw.objectField("type") catch return error.OutOfMemory;
-                    jw.write("message") catch return error.OutOfMemory;
-                    jw.objectField("role") catch return error.OutOfMemory;
-                    jw.write("assistant") catch return error.OutOfMemory;
-                    jw.objectField("content") catch return error.OutOfMemory;
-                    jw.beginArray() catch return error.OutOfMemory;
-                    jw.beginObject() catch return error.OutOfMemory;
-                    jw.objectField("type") catch return error.OutOfMemory;
-                    jw.write("output_text") catch return error.OutOfMemory;
-                    jw.objectField("text") catch return error.OutOfMemory;
-                    jw.write(message.content) catch return error.OutOfMemory;
-                    jw.endObject() catch return error.OutOfMemory;
-                    jw.endArray() catch return error.OutOfMemory;
-                    jw.endObject() catch return error.OutOfMemory;
+                    try writeResponsesMessage(jw, "assistant", "output_text", message.content);
                 }
                 for (message.tool_calls) |tc| {
                     jw.beginObject() catch return error.OutOfMemory;
@@ -361,48 +335,26 @@ pub fn encodeResponsesRequest(
         }
     }
     jw.endArray() catch return error.OutOfMemory;
+}
 
-    if (request.tools.len > 0) {
-        jw.objectField("tools") catch return error.OutOfMemory;
-        jw.beginArray() catch return error.OutOfMemory;
-        for (request.tools) |tool| {
-            jw.beginObject() catch return error.OutOfMemory;
-            jw.objectField("type") catch return error.OutOfMemory;
-            jw.write("function") catch return error.OutOfMemory;
-            jw.objectField("name") catch return error.OutOfMemory;
-            jw.write(tool.name) catch return error.OutOfMemory;
-            jw.objectField("description") catch return error.OutOfMemory;
-            jw.write(tool.description) catch return error.OutOfMemory;
-            jw.objectField("parameters") catch return error.OutOfMemory;
-            jw.beginWriteRaw() catch return error.OutOfMemory;
-            jw.writer.writeAll(tool.parameters_json) catch return error.OutOfMemory;
-            jw.endWriteRaw();
-            jw.endObject() catch return error.OutOfMemory;
-        }
-        jw.endArray() catch return error.OutOfMemory;
-    }
-
-    if (request.reasoning_effort != null or request.include_reasoning_summary) {
-        jw.objectField("reasoning") catch return error.OutOfMemory;
+fn writeResponsesTools(jw: *std.json.Stringify, tools: []const provider_mod.ToolDefinition) error{OutOfMemory}!void {
+    jw.objectField("tools") catch return error.OutOfMemory;
+    jw.beginArray() catch return error.OutOfMemory;
+    for (tools) |tool| {
         jw.beginObject() catch return error.OutOfMemory;
-        if (request.reasoning_effort) |effort| {
-            jw.objectField("effort") catch return error.OutOfMemory;
-            jw.write(effort.wireName()) catch return error.OutOfMemory;
-        }
-        if (request.include_reasoning_summary) {
-            jw.objectField("summary") catch return error.OutOfMemory;
-            jw.write("auto") catch return error.OutOfMemory;
-        }
+        jw.objectField("type") catch return error.OutOfMemory;
+        jw.write("function") catch return error.OutOfMemory;
+        jw.objectField("name") catch return error.OutOfMemory;
+        jw.write(tool.name) catch return error.OutOfMemory;
+        jw.objectField("description") catch return error.OutOfMemory;
+        jw.write(tool.description) catch return error.OutOfMemory;
+        jw.objectField("parameters") catch return error.OutOfMemory;
+        jw.beginWriteRaw() catch return error.OutOfMemory;
+        jw.writer.writeAll(tool.parameters_json) catch return error.OutOfMemory;
+        jw.endWriteRaw();
         jw.endObject() catch return error.OutOfMemory;
     }
-
-    jw.objectField("store") catch return error.OutOfMemory;
-    jw.write(false) catch return error.OutOfMemory;
-    jw.objectField("stream") catch return error.OutOfMemory;
-    jw.write(true) catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-
-    return out.toOwnedSlice();
+    jw.endArray() catch return error.OutOfMemory;
 }
 
 const SseStatus = enum {
@@ -776,26 +728,28 @@ fn getU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
     return @intCast(val.integer);
 }
 
-fn mapRequestError(err: std.http.Client.RequestError) ChatProvider.Error {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.Canceled => error.Cancelled,
-        error.UnsupportedUriScheme,
-        error.UriMissingHost,
-        => error.InvalidResponse,
-        else => error.Unavailable,
-    };
-}
-
-fn mapReceiveHeadError(err: std.http.Client.Request.ReceiveHeadError) ChatProvider.Error {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.Canceled => error.Cancelled,
-        error.UnsupportedUriScheme,
-        error.UriMissingHost,
-        => error.InvalidResponse,
-        else => error.Unavailable,
-    };
+fn buildChatGptHeaders(
+    buf: *[5]std.http.Header,
+    accept: []const u8,
+    originator: []const u8,
+    account_id: ?[]const u8,
+) []const std.http.Header {
+    var len: usize = 0;
+    buf[len] = .{ .name = "accept", .value = accept };
+    len += 1;
+    buf[len] = .{ .name = "openai-beta", .value = "responses=experimental" };
+    len += 1;
+    buf[len] = .{ .name = "originator", .value = originator };
+    len += 1;
+    buf[len] = .{ .name = "user-agent", .value = default_user_agent };
+    len += 1;
+    if (account_id) |id| {
+        if (id.len > 0) {
+            buf[len] = .{ .name = "chatgpt-account-id", .value = id };
+            len += 1;
+        }
+    }
+    return buf[0..len];
 }
 
 test "encodes ChatGPT Responses API request with instructions, message input roles, store=false, and stream=true" {

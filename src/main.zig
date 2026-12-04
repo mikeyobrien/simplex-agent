@@ -34,6 +34,7 @@ const openai_compat_mod = @import("providers/openai_compat.zig");
 const provider_mod = @import("providers/provider.zig");
 const screen_mod = @import("tui/screen.zig");
 const scroll_mod = @import("tui/scroll.zig");
+const skills_mod = @import("skills.zig");
 const stats_mod = @import("journal/stats.zig");
 const stats_render_mod = @import("journal/stats_render.zig");
 const terminal_mod = @import("tui/terminal.zig");
@@ -86,6 +87,7 @@ const Runtime = struct {
     prompt_history_path: ?[]const u8 = null,
     mcp_manager: ?*mcp_manager_mod.Manager = null,
     environ_map: ?*const std.process.Environ.Map = null,
+    skills_override: ?skills_mod.DiscoverOptions = null,
     terminal: ?*Terminal = null,
     editor_cmd_override: ?[]const u8 = null,
     app: *App,
@@ -158,25 +160,7 @@ const Runtime = struct {
         }
 
         switch (event) {
-            .ctrl_c => {
-                if (try self.worker.cancel(self.session, self.app)) {
-                    _ = self.disarmExit();
-                    outcome.dirty = true;
-                } else {
-                    const now_ms = self.nowMs();
-                    if (self.isExitArmedAt(now_ms)) {
-                        _ = self.disarmExit();
-                        outcome.quit = true;
-                    } else {
-                        if (self.app.pendingText().len > 0) {
-                            self.app.clearPending();
-                        }
-                        _ = self.app.clearSelection();
-                        self.armExit(now_ms);
-                        outcome.dirty = true;
-                    }
-                }
-            },
+            .ctrl_c => try self.handleCtrlC(&outcome),
             .escape => {
                 if (try self.worker.cancel(self.session, self.app)) {
                     _ = self.disarmExit();
@@ -193,17 +177,7 @@ const Runtime = struct {
                 }
             },
             .scroll => |direction| {
-                const moved = switch (direction) {
-                    .up_line => self.app.scrollBy(self.window, -1),
-                    .down_line => self.app.scrollBy(self.window, 1),
-                    .up_wheel => self.app.smoothScrollBy(self.window, -wheel_scroll_lines),
-                    .down_wheel => self.app.smoothScrollBy(self.window, wheel_scroll_lines),
-                    .up_page => self.app.scrollPage(self.window, false),
-                    .down_page => self.app.scrollPage(self.window, true),
-                    .top => self.app.scrollToTop(self.window),
-                    .bottom => self.app.scrollToBottom(self.window),
-                };
-                if (moved) outcome.dirty = true;
+                if (self.handleScroll(direction)) outcome.dirty = true;
             },
             .wake => {
                 if (try self.worker.pollCompletion(self.session, self.app)) {
@@ -216,26 +190,7 @@ const Runtime = struct {
                     outcome.dirty = true;
                 }
             },
-            .tick => {
-                const now_ms = self.nowMs();
-                if (self.mcp_manager) |mgr| _ = mgr.reapIdle();
-                if (self.expireArmedExitIfDue(now_ms)) {
-                    outcome.dirty = true;
-                }
-                if (self.app.stepScroll(self.window)) {
-                    outcome.dirty = true;
-                }
-                if (self.worker.isBusy()) {
-                    if (self.app.tickToolCards(now_ms)) {
-                        outcome.dirty = true;
-                    }
-                    if (now_ms - self.last_spinner_ms >= spinner_tick_ms) {
-                        self.app.advanceSpinner();
-                        self.last_spinner_ms = now_ms;
-                        outcome.dirty = true;
-                    }
-                }
-            },
+            .tick => self.handleTick(&outcome),
             .toggle_tools => {
                 if (self.app.toggleToolsExpandedInWindow(self.window)) {
                     outcome.dirty = true;
@@ -246,20 +201,14 @@ const Runtime = struct {
                     outcome.dirty = true;
                 }
             },
-            .paste_start => {
-                self.app.beginPaste();
-            },
+            .paste_start => self.app.beginPaste(),
             .paste_end => {
-                if (try self.app.finishPaste()) {
-                    outcome.dirty = true;
-                }
+                if (try self.app.finishPaste()) outcome.dirty = true;
             },
             .paste_clipboard => {
                 if (readClipboard(self.allocator, self.io)) |text| {
                     defer self.allocator.free(text);
-                    if (try self.app.addPastedText(text)) {
-                        outcome.dirty = true;
-                    }
+                    if (try self.app.addPastedText(text)) outcome.dirty = true;
                 }
             },
             .resized => |new_window| {
@@ -269,77 +218,7 @@ const Runtime = struct {
                 self.screen.invalidate();
                 outcome.dirty = true;
             },
-            .submit => {
-                if (!self.app.hasSelection() and self.app.replaceTrailingBackslashWithNewline()) {
-                    outcome.dirty = true;
-                } else if (self.worker.isBusy()) {
-                    const pending = std.mem.trim(u8, self.app.pendingText(), " \t\r\n");
-                    if (pending.len > 0 and pending[0] != '/') {
-                        const expanded = try self.app.expandPendingText(self.allocator);
-                        defer self.allocator.free(expanded);
-                        const enqueued = self.worker.enqueueUserMessage(expanded) catch |err| switch (err) {
-                            error.EventLogWriteFailed => {
-                                try self.app.appendNotice(chat_mod.log_write_message);
-                                return .{ .dirty = true };
-                            },
-                            else => |other| return other,
-                        };
-                        if (enqueued) {
-                            self.session.reasoning_entry_index = null;
-                            self.session.streaming_entry_index = null;
-                            try self.app.send();
-                            self.persistPromptHistory(expanded);
-                            self.app.setParkedCount(self.worker.pendingInboxCount());
-                            outcome.dirty = true;
-                        } else {
-                            _ = try self.worker.pollCompletion(self.session, self.app);
-                            if (try self.worker.start(self.io, self.session, self.app, self.provider)) {
-                                self.persistPromptHistory(expanded);
-                                self.last_spinner_ms = self.nowMs();
-                                outcome.dirty = true;
-                            }
-                        }
-                    }
-                } else {
-                    if (self.app.hasSelection()) {
-                        if (try self.app.pinSelectionNote()) {
-                            outcome.dirty = true;
-                        }
-                    } else {
-                        const cmd_ctx = commands_mod.Context{
-                            .allocator = self.allocator,
-                            .app = self.app,
-                            .session = self.session,
-                            .provider_name = self.currentProviderName(),
-                            .model_name = self.currentModelName(),
-                            .instruction_paths = self.instruction_paths,
-                            .config_paths = self.config_paths,
-                            .set_model = if (self.active_provider != null or self.acp_client != null) .{ .ctx = self, .set = Runtime.setModelErased } else null,
-                            .list_models = if (self.active_provider != null or self.acp_client != null) .{ .ctx = self, .list = Runtime.listModelsErased } else null,
-                            .switch_provider = if (self.active_provider != null or self.acp_client != null) .{ .ctx = self, .switchTo = Runtime.switchProviderErased } else null,
-                            .set_config = if (self.config_store) |s| .{ .ctx = s, .set = ConfigStore.setErased } else null,
-                            .stats_registry_path = self.stats_registry_path,
-                            .mcp = self.mcp_manager,
-                        };
-                        const submitted_snapshot = try self.app.expandPendingText(self.allocator);
-                        defer self.allocator.free(submitted_snapshot);
-                        switch (try commands_mod.tryExecute(cmd_ctx, submitted_snapshot)) {
-                            .handled => {
-                                self.persistPromptHistory(std.mem.trim(u8, submitted_snapshot, " \t\r\n"));
-                                outcome.dirty = true;
-                            },
-                            .quit => outcome.quit = true,
-                            .not_a_command => {
-                                if (try self.worker.start(self.io, self.session, self.app, self.provider)) {
-                                    self.persistPromptHistory(submitted_snapshot);
-                                    self.last_spinner_ms = self.nowMs();
-                                    outcome.dirty = true;
-                                }
-                            },
-                        }
-                    }
-                }
-            },
+            .submit => try self.handleSubmit(&outcome),
             .backspace => {
                 self.app.backspace();
                 outcome.dirty = true;
@@ -378,6 +257,213 @@ const Runtime = struct {
             .ignored => {},
         }
         return outcome;
+    }
+
+    fn handleCtrlC(self: *Runtime, outcome: *LoopOutcome) !void {
+        if (try self.worker.cancel(self.session, self.app)) {
+            _ = self.disarmExit();
+            outcome.dirty = true;
+            return;
+        }
+        const now_ms = self.nowMs();
+        if (self.isExitArmedAt(now_ms)) {
+            _ = self.disarmExit();
+            outcome.quit = true;
+            return;
+        }
+        if (self.app.pendingText().len > 0) {
+            self.app.clearPending();
+        }
+        _ = self.app.clearSelection();
+        self.armExit(now_ms);
+        outcome.dirty = true;
+    }
+
+    fn handleScroll(self: *Runtime, direction: terminal_mod.ScrollDirection) bool {
+        return switch (direction) {
+            .up_line => self.app.scrollBy(self.window, -1),
+            .down_line => self.app.scrollBy(self.window, 1),
+            .up_wheel => self.app.smoothScrollBy(self.window, -wheel_scroll_lines),
+            .down_wheel => self.app.smoothScrollBy(self.window, wheel_scroll_lines),
+            .up_page => self.app.scrollPage(self.window, false),
+            .down_page => self.app.scrollPage(self.window, true),
+            .top => self.app.scrollToTop(self.window),
+            .bottom => self.app.scrollToBottom(self.window),
+        };
+    }
+
+    fn handleTick(self: *Runtime, outcome: *LoopOutcome) void {
+        const now_ms = self.nowMs();
+        if (self.mcp_manager) |mgr| _ = mgr.reapIdle();
+        if (self.expireArmedExitIfDue(now_ms)) {
+            outcome.dirty = true;
+        }
+        if (self.app.stepScroll(self.window)) {
+            outcome.dirty = true;
+        }
+        if (self.worker.isBusy()) {
+            if (self.app.tickToolCards(now_ms)) {
+                outcome.dirty = true;
+            }
+            if (now_ms - self.last_spinner_ms >= spinner_tick_ms) {
+                self.app.advanceSpinner();
+                self.last_spinner_ms = now_ms;
+                outcome.dirty = true;
+            }
+        }
+    }
+
+    fn handleSubmit(self: *Runtime, outcome: *LoopOutcome) !void {
+        if (!self.app.hasSelection() and self.app.replaceTrailingBackslashWithNewline()) {
+            outcome.dirty = true;
+            return;
+        }
+        if (self.worker.isBusy()) {
+            try self.handleSubmitWhileBusy(outcome);
+            return;
+        }
+        if (self.app.hasSelection()) {
+            if (try self.app.pinSelectionNote()) {
+                outcome.dirty = true;
+            }
+            return;
+        }
+        try self.handleSubmitIdle(outcome);
+    }
+
+    fn handleSubmitWhileBusy(self: *Runtime, outcome: *LoopOutcome) !void {
+        const pending = std.mem.trim(u8, self.app.pendingText(), " \t\r\n");
+        const is_skill_invoke = if (skills_mod.parseSkillCommand(pending)) |cmd| cmd == .invoke else false;
+        if (pending.len == 0 or (pending[0] == '/' and !is_skill_invoke)) return;
+
+        const raw_expanded = try self.app.expandPendingText(self.allocator);
+        defer self.allocator.free(raw_expanded);
+        const skill_expanded = if (is_skill_invoke)
+            try self.tryExpandSkillPrompt(raw_expanded)
+        else
+            null;
+        defer if (skill_expanded) |buf| self.allocator.free(buf);
+        if (is_skill_invoke and skill_expanded == null) {
+            outcome.dirty = true;
+            return;
+        }
+
+        const model_payload = skill_expanded orelse raw_expanded;
+        const enqueued = self.worker.enqueueUserMessage(model_payload) catch |err| switch (err) {
+            error.EventLogWriteFailed => {
+                try self.app.appendNotice(chat_mod.log_write_message);
+                outcome.dirty = true;
+                return;
+            },
+            else => |other| return other,
+        };
+        if (enqueued) {
+            self.session.reasoning_entry_index = null;
+            self.session.streaming_entry_index = null;
+            try self.app.send();
+            self.persistPromptHistory(raw_expanded);
+            self.app.setParkedCount(self.worker.pendingInboxCount());
+            outcome.dirty = true;
+            return;
+        }
+
+        _ = try self.worker.pollCompletion(self.session, self.app);
+        const started = if (skill_expanded) |model_text|
+            try self.worker.startWithPrompt(self.io, self.session, self.app, self.provider, raw_expanded, model_text)
+        else
+            try self.worker.start(self.io, self.session, self.app, self.provider);
+        if (started) {
+            self.persistPromptHistory(raw_expanded);
+            self.last_spinner_ms = self.nowMs();
+            outcome.dirty = true;
+        }
+    }
+
+    fn handleSubmitIdle(self: *Runtime, outcome: *LoopOutcome) !void {
+        const submitted_snapshot = try self.app.expandPendingText(self.allocator);
+        defer self.allocator.free(submitted_snapshot);
+        switch (try commands_mod.tryExecute(self.buildCommandContext(), submitted_snapshot)) {
+            .handled => {
+                self.persistPromptHistory(std.mem.trim(u8, submitted_snapshot, " \t\r\n"));
+                outcome.dirty = true;
+            },
+            .quit => outcome.quit = true,
+            .prompt => |expanded| {
+                defer expanded.deinit(self.allocator);
+                if (try self.worker.startWithPrompt(
+                    self.io,
+                    self.session,
+                    self.app,
+                    self.provider,
+                    expanded.display_text,
+                    expanded.model_text,
+                )) {
+                    self.persistPromptHistory(expanded.display_text);
+                    self.last_spinner_ms = self.nowMs();
+                    outcome.dirty = true;
+                }
+            },
+            .not_a_command => {
+                if (try self.worker.start(self.io, self.session, self.app, self.provider)) {
+                    self.persistPromptHistory(submitted_snapshot);
+                    self.last_spinner_ms = self.nowMs();
+                    outcome.dirty = true;
+                }
+            },
+        }
+    }
+
+    fn buildCommandContext(self: *Runtime) commands_mod.Context {
+        const has_provider_ctl = self.active_provider != null or self.acp_client != null;
+        return .{
+            .allocator = self.allocator,
+            .app = self.app,
+            .session = self.session,
+            .provider_name = self.currentProviderName(),
+            .model_name = self.currentModelName(),
+            .instruction_paths = self.instruction_paths,
+            .config_paths = self.config_paths,
+            .set_model = if (has_provider_ctl) .{ .ctx = self, .set = Runtime.setModelErased } else null,
+            .list_models = if (has_provider_ctl) .{ .ctx = self, .list = Runtime.listModelsErased } else null,
+            .switch_provider = if (has_provider_ctl) .{ .ctx = self, .switchTo = Runtime.switchProviderErased } else null,
+            .set_config = if (self.config_store) |s| .{ .ctx = s, .set = ConfigStore.setErased } else null,
+            .stats_registry_path = self.stats_registry_path,
+            .mcp = self.mcp_manager,
+            .io = self.io,
+            .environ_map = self.environ_map,
+            .skills_override = self.skills_override,
+        };
+    }
+
+    fn tryExpandSkillPrompt(self: *Runtime, raw_input: []const u8) error{OutOfMemory}!?[]u8 {
+        const cmd = skills_mod.parseSkillCommand(raw_input) orelse return null;
+        const inv = switch (cmd) {
+            .invoke => |v| v,
+            .list => return null,
+        };
+        const catalog = blk: {
+            if (self.skills_override) |opts| {
+                break :blk skills_mod.discover(self.allocator, self.io, opts) catch return null;
+            }
+            const env = self.environ_map orelse return null;
+            break :blk skills_mod.discoverForWorkspace(self.allocator, self.io, env) catch return null;
+        };
+        defer catalog.deinit(self.allocator);
+        const skill = catalog.find(inv.name) orelse {
+            const msg = try std.fmt.allocPrint(self.allocator, "Unknown skill \"{s}\". Run /skills to list available skills.", .{inv.name});
+            defer self.allocator.free(msg);
+            self.app.clearPending();
+            try self.app.appendNotice(msg);
+            return null;
+        };
+        if (!skill.user_invocable) {
+            const msg = try std.fmt.allocPrint(self.allocator, "Skill \"{s}\" cannot be invoked directly via /skill.", .{skill.name});
+            defer self.allocator.free(msg);
+            self.app.clearPending();
+            try self.app.appendNotice(msg);
+            return null;
+        }
+        return skills_mod.expandInvocation(self.allocator, self.io, skill, inv.args) catch return null;
     }
 
     fn openExternalEditor(self: *Runtime) !bool {
@@ -510,15 +596,37 @@ const Runtime = struct {
 };
 
 fn runHeadlessPrompt(
+    allocator: std.mem.Allocator,
     io: std.Io,
+    environ_map: *const std.process.Environ.Map,
     session: *Session,
     app: *App,
     worker: *TurnWorker,
     provider: provider_mod.ChatProvider,
     prompt_text: []const u8,
 ) !u8 {
-    _ = try app.addPastedText(prompt_text);
-    const started = try worker.start(io, session, app, provider);
+    var expanded_skill: ?[]u8 = null;
+    defer if (expanded_skill) |buf| allocator.free(buf);
+    if (skills_mod.parseSkillCommand(prompt_text)) |cmd| {
+        switch (cmd) {
+            .invoke => |inv| {
+                const catalog = try skills_mod.discoverForWorkspace(allocator, io, environ_map);
+                defer catalog.deinit(allocator);
+                if (catalog.find(inv.name)) |skill| {
+                    if (skill.user_invocable) {
+                        expanded_skill = try skills_mod.expandInvocation(allocator, io, skill, inv.args);
+                    }
+                }
+            },
+            .list => {},
+        }
+    }
+    const started = if (expanded_skill) |model_text|
+        try worker.startWithPrompt(io, session, app, provider, prompt_text, model_text)
+    else blk: {
+        _ = try app.addPastedText(prompt_text);
+        break :blk try worker.start(io, session, app, provider);
+    };
     if (!started) return 1;
 
     while (worker.isBusy()) {
@@ -600,6 +708,27 @@ fn readClipboard(allocator: std.mem.Allocator, io: std.Io) ?[]u8 {
         out.deinit(allocator);
         return null;
     };
+}
+
+fn composeSystemPrompt(
+    allocator: std.mem.Allocator,
+    base_prompt: []const u8,
+    mcp_inventory: ?[]const u8,
+    skills_inventory: ?[]const u8,
+) error{OutOfMemory}!?[]u8 {
+    if (mcp_inventory == null and skills_inventory == null) return null;
+    var prompt_buf: std.ArrayList(u8) = .empty;
+    errdefer prompt_buf.deinit(allocator);
+    try prompt_buf.appendSlice(allocator, base_prompt);
+    if (mcp_inventory) |inv| {
+        try prompt_buf.appendSlice(allocator, "\n\n");
+        try prompt_buf.appendSlice(allocator, inv);
+    }
+    if (skills_inventory) |inv| {
+        try prompt_buf.appendSlice(allocator, "\n\n");
+        try prompt_buf.appendSlice(allocator, inv);
+    }
+    return try prompt_buf.toOwnedSlice(allocator);
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -711,10 +840,17 @@ pub fn main(init: std.process.Init) !u8 {
     );
     defer loaded_instructions.deinit(allocator);
 
-    const system_prompt_owned: ?[]u8 = if (mcp_inventory) |inv|
-        try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ loaded_instructions.system_prompt, inv })
-    else
-        null;
+    const discovered_skills = skills_mod.discoverForWorkspace(allocator, io, init.environ_map) catch skills_mod.Catalog{};
+    defer discovered_skills.deinit(allocator);
+    const skills_inventory = try skills_mod.formatPromptInventory(allocator, discovered_skills);
+    defer if (skills_inventory) |inv| allocator.free(inv);
+
+    const system_prompt_owned = try composeSystemPrompt(
+        allocator,
+        loaded_instructions.system_prompt,
+        mcp_inventory,
+        skills_inventory,
+    );
     defer if (system_prompt_owned) |p| allocator.free(p);
 
     var session = Session.init(allocator);
@@ -743,7 +879,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer worker.deinit();
 
     if (chat_flags.prompt) |prompt_text| {
-        return try runHeadlessPrompt(io, &session, &app, &worker, provider, prompt_text);
+        return try runHeadlessPrompt(allocator, io, init.environ_map, &session, &app, &worker, provider, prompt_text);
     }
 
     var screen = Screen.init(allocator);
@@ -1263,6 +1399,84 @@ test "Runtime Up and Down arrows recall submitted prompts and slash commands wit
     try std.testing.expectEqualStrings("first question", (try reloaded.prev(allocator, "")).?);
 }
 
+test "Runtime /skill:<name> shows concise invocation in TUI, sends expanded SKILL.md to provider, and saves to prompt history" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/.simplex/skills/audit");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.simplex/skills/audit/SKILL.md",
+        .data = "---\nname: audit\ndescription: Audit code carefully\n---\nAlways check edge cases first.\n",
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
+    defer allocator.free(repo_dir);
+
+    const CaptureProvider = struct {
+        captured: ?[]u8 = null,
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+        fn complete(ptr: *anyopaque, alloc: std.mem.Allocator, _: std.Io, req: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (req.messages.len > 0) {
+                const last = req.messages[req.messages.len - 1];
+                if (self.captured) |old| alloc.free(old);
+                self.captured = alloc.dupe(u8, last.content) catch null;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, "audited"),
+            };
+        }
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var provider_impl = CaptureProvider{};
+    defer if (provider_impl.captured) |c| allocator.free(c);
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider_impl.chatProvider(),
+        .skills_override = .{ .cwd = repo_dir },
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 12, .cols = 60 },
+        .last_spinner_ms = 0,
+    };
+
+    _ = app.addPendingSlice("/skill:audit inspect scroll.zig");
+    _ = try runtime.handleEvent(.submit);
+    while (worker.isBusy()) {
+        _ = try worker.pollCompletion(&session, &app);
+        std.Thread.yield() catch {};
+    }
+
+    try std.testing.expectEqualStrings("/skill:audit inspect scroll.zig", app.entryText(0));
+    try std.testing.expectEqualStrings("audited", app.copyLatest().?);
+    try std.testing.expect(std.mem.indexOf(u8, provider_impl.captured.?, "Always check edge cases first.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, provider_impl.captured.?, "inspect scroll.zig") != null);
+
+    try std.testing.expect((try runtime.handleEvent(.cursor_up)).dirty);
+    try std.testing.expectEqualStrings("/skill:audit inspect scroll.zig", app.pendingText());
+}
+
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(acp_client_mod);
@@ -1299,6 +1513,7 @@ test {
     std.testing.refAllDecls(provider_mod);
     std.testing.refAllDecls(screen_mod);
     std.testing.refAllDecls(scroll_mod);
+    std.testing.refAllDecls(skills_mod);
     std.testing.refAllDecls(stats_mod);
     std.testing.refAllDecls(stats_render_mod);
     std.testing.refAllDecls(terminal_mod);

@@ -10,6 +10,7 @@ const PromptHistory = composer_mod.PromptHistory;
 const ScrollState = scroll_mod.ScrollState;
 pub const ToolCard = tool_card_mod.ToolCard;
 pub const ToolReasoningMode = tool_card_mod.ToolReasoningMode;
+pub const ToolState = tool_card_mod.ToolState;
 
 pub const max_line = 512;
 pub const max_pending = composer_mod.max_pending;

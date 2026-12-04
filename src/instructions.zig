@@ -128,7 +128,7 @@ pub fn load(
     };
 }
 
-fn collectProjectDirs(
+pub fn collectProjectDirs(
     allocator: std.mem.Allocator,
     io: std.Io,
     cwd: []const u8,
@@ -219,14 +219,14 @@ fn fileExistsNonEmpty(io: std.Io, path: []const u8) bool {
     return stat.kind == .file and stat.size > 0;
 }
 
-fn readFileCapped(
+pub fn readFileCapped(
     allocator: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
     limit: usize,
 ) !?[]u8 {
     const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir, error.AccessDenied => return null,
+        error.FileNotFound, error.NotDir, error.IsDir, error.AccessDenied => return null,
         else => return err,
     };
     defer file.close(io);
@@ -254,7 +254,7 @@ fn readFileCapped(
     return try out.toOwnedSlice();
 }
 
-fn truncateUtf8(text: []const u8, max_bytes: usize) []const u8 {
+pub fn truncateUtf8(text: []const u8, max_bytes: usize) []const u8 {
     if (text.len <= max_bytes) return text;
     var end = max_bytes;
     while (end > 0 and (text[end] & 0xC0) == 0x80) : (end -= 1) {}

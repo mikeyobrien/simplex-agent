@@ -418,6 +418,101 @@ const ActiveTurn = struct {
         } });
     }
 
+    fn beginModelCall(self: *ActiveTurn, model_calls: *usize) std.Io.Timestamp {
+        self.resetStreamBuffer();
+        const call_started = std.Io.Clock.awake.now(self.io);
+        model_calls.* += 1;
+        self.mutex.lockUncancelable(self.io);
+        self.call_started_ts = call_started;
+        self.first_token_ms = null;
+        self.mutex.unlock(self.io);
+        return call_started;
+    }
+
+    fn appendToolResultMessage(
+        self: *ActiveTurn,
+        working: *std.ArrayList(OwnedMessage),
+        call: provider_mod.ToolCall,
+        output_json: []const u8,
+    ) TurnError!void {
+        const message: OwnedMessage = blk: {
+            const content = try self.allocator.dupe(u8, output_json);
+            errdefer self.allocator.free(content);
+            const tool_call_id = try self.allocator.dupe(u8, call.id);
+            errdefer self.allocator.free(tool_call_id);
+            const tool_name = try self.allocator.dupe(u8, call.name);
+            break :blk try OwnedMessage.create(self.allocator, .tool, content, &.{}, tool_call_id, tool_name);
+        };
+        try self.appendTurnMessage(working, message);
+    }
+
+    fn executeCodemodeCall(
+        self: *ActiveTurn,
+        working: *std.ArrayList(OwnedMessage),
+        call: provider_mod.ToolCall,
+        reply: ?event_log.Offset,
+    ) TurnError!void {
+        const code = (try codemode_mod.extractCodemodeCode(self.allocator, call.arguments)).?;
+        defer self.allocator.free(code);
+
+        const exec_off: ?event_log.Offset = if (self.journal) |writer|
+            try writer.append(.{ .execution = .{ .reply = reply.? } })
+        else
+            null;
+
+        const start_card = try tools_mod.makeRunningCard(self.allocator, self.io, call);
+        if (!self.pushUiUpdate(.{ .tool_started = start_card })) return error.OutOfMemory;
+
+        const exec_res = try codemode_mod.execute(self.allocator, self.io, code, .{
+            .workspace = if (self.journal) |writer| writer.workspace else null,
+            .journal = self.journal,
+            .execution_offset = exec_off,
+            .call_id = call.id,
+            .cancelled = &self.cancelled,
+            .mcp = self.mcp,
+            .observer = .{
+                .ctx = self,
+                .onToolStarted = ActiveTurn.onNestedToolStarted,
+                .onToolFinished = ActiveTurn.onNestedToolFinished,
+            },
+        });
+        defer exec_res.deinit(self.allocator);
+
+        if (self.journal) |writer| {
+            _ = try writer.append(.{ .execution_result = .{
+                .execution = exec_off.?,
+                .value = exec_res.value,
+                .failed = exec_res.failed,
+                .invoked_recall = exec_res.invoked_recall,
+                .elapsed_ms = exec_res.elapsed_ms,
+                .bash_calls = exec_res.bash_calls,
+            } });
+        }
+
+        const output_json = try formatCodemodeToolOutput(self.allocator, exec_res);
+        defer self.allocator.free(output_json);
+
+        const done_card = try tools_mod.makeFinishedCard(self.allocator, call, .{
+            .output_json = output_json,
+            .output_preview = exec_res.value,
+            .ok = !exec_res.failed,
+            .elapsed_ms = exec_res.elapsed_ms,
+        });
+        if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
+
+        try self.appendToolResultMessage(working, call, output_json);
+    }
+
+    fn makeParkingLimitResponse(self: *const ActiveTurn, model_name: []const u8) error{OutOfMemory}!ChatResponse {
+        const model_copy = try self.allocator.dupe(u8, model_name);
+        errdefer self.allocator.free(model_copy);
+        const text_copy = try self.allocator.dupe(u8, parking_limit_message);
+        return .{
+            .model = model_copy,
+            .text = text_copy,
+        };
+    }
+
     fn runLoop(self: *ActiveTurn, model_calls: *usize) TurnError!ChatResponse {
         if (self.acp) |acp| {
             return self.runAcpTurn(acp, model_calls);
@@ -442,17 +537,11 @@ const ActiveTurn = struct {
             if (self.cancelled.load(.acquire)) return error.Cancelled;
 
             _ = try self.drainInboxInto(&working, parking_lot.count());
-            self.resetStreamBuffer();
+            const call_started = self.beginModelCall(model_calls);
 
             const wire = try toWireMessages(self.allocator, self.system_prompt, working.items);
             defer self.allocator.free(wire);
 
-            const call_started = std.Io.Clock.awake.now(self.io);
-            model_calls.* += 1;
-            self.mutex.lockUncancelable(self.io);
-            self.call_started_ts = call_started;
-            self.first_token_ms = null;
-            self.mutex.unlock(self.io);
             const response = try self.provider.complete(self.allocator, self.io, .{
                 .messages = wire,
                 .tools = self.tools,
@@ -467,8 +556,7 @@ const ActiveTurn = struct {
                     .onDelta = ActiveTurn.onReasoningDelta,
                 },
             });
-            const signed_ms = call_started.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds();
-            const reply_elapsed_ms: u64 = if (signed_ms > 0) @intCast(signed_ms) else 0;
+            const reply_elapsed_ms = provider_mod.elapsedMsSince(self.io, call_started);
             self.mutex.lockUncancelable(self.io);
             const reply_ttft_ms = self.first_token_ms;
             self.mutex.unlock(self.io);
@@ -527,78 +615,14 @@ const ActiveTurn = struct {
                 if (try codemodeValidationError(self.allocator, response.tool_calls)) |err_json| {
                     defer self.allocator.free(err_json);
                     for (response.tool_calls) |call| {
-                        const message: OwnedMessage = blk: {
-                            const content = try self.allocator.dupe(u8, err_json);
-                            errdefer self.allocator.free(content);
-                            const tool_call_id = try self.allocator.dupe(u8, call.id);
-                            errdefer self.allocator.free(tool_call_id);
-                            const tool_name = try self.allocator.dupe(u8, call.name);
-                            break :blk try OwnedMessage.create(self.allocator, .tool, content, &.{}, tool_call_id, tool_name);
-                        };
-                        try self.appendTurnMessage(&working, message);
+                        try self.appendToolResultMessage(&working, call, err_json);
                     }
                     continue;
                 }
 
                 const call = response.tool_calls[0];
                 if (std.mem.eql(u8, call.name, "codemode")) {
-                    const code = (try codemode_mod.extractCodemodeCode(self.allocator, call.arguments)).?;
-                    defer self.allocator.free(code);
-
-                    const exec_off: ?event_log.Offset = if (self.journal) |writer|
-                        try writer.append(.{ .execution = .{ .reply = reply.? } })
-                    else
-                        null;
-
-                    const start_card = try tools_mod.makeRunningCard(self.allocator, self.io, call);
-                    if (!self.pushUiUpdate(.{ .tool_started = start_card })) return error.OutOfMemory;
-
-                    const exec_res = try codemode_mod.execute(self.allocator, self.io, code, .{
-                        .workspace = if (self.journal) |writer| writer.workspace else null,
-                        .journal = self.journal,
-                        .execution_offset = exec_off,
-                        .call_id = call.id,
-                        .cancelled = &self.cancelled,
-                        .mcp = self.mcp,
-                        .observer = .{
-                            .ctx = self,
-                            .onToolStarted = ActiveTurn.onNestedToolStarted,
-                            .onToolFinished = ActiveTurn.onNestedToolFinished,
-                        },
-                    });
-                    defer exec_res.deinit(self.allocator);
-
-                    if (self.journal) |writer| {
-                        _ = try writer.append(.{ .execution_result = .{
-                            .execution = exec_off.?,
-                            .value = exec_res.value,
-                            .failed = exec_res.failed,
-                            .invoked_recall = exec_res.invoked_recall,
-                            .elapsed_ms = exec_res.elapsed_ms,
-                            .bash_calls = exec_res.bash_calls,
-                        } });
-                    }
-
-                    const output_json = try formatCodemodeToolOutput(self.allocator, exec_res);
-                    defer self.allocator.free(output_json);
-
-                    const done_card = try tools_mod.makeFinishedCard(self.allocator, call, .{
-                        .output_json = output_json,
-                        .output_preview = exec_res.value,
-                        .ok = !exec_res.failed,
-                        .elapsed_ms = exec_res.elapsed_ms,
-                    });
-                    if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
-
-                    const message: OwnedMessage = blk: {
-                        const content = try self.allocator.dupe(u8, output_json);
-                        errdefer self.allocator.free(content);
-                        const tool_call_id = try self.allocator.dupe(u8, call.id);
-                        errdefer self.allocator.free(tool_call_id);
-                        const tool_name = try self.allocator.dupe(u8, call.name);
-                        break :blk try OwnedMessage.create(self.allocator, .tool, content, &.{}, tool_call_id, tool_name);
-                    };
-                    try self.appendTurnMessage(&working, message);
+                    try self.executeCodemodeCall(&working, call, reply);
                     continue;
                 }
             }
@@ -610,13 +634,7 @@ const ActiveTurn = struct {
             try self.executeTurnToolCalls(&working, &parking_lot, response.tool_calls, bash_journal);
         }
 
-        const model_copy = try self.allocator.dupe(u8, "simplex");
-        errdefer self.allocator.free(model_copy);
-        const text_copy = try self.allocator.dupe(u8, parking_limit_message);
-        return .{
-            .model = model_copy,
-            .text = text_copy,
-        };
+        return self.makeParkingLimitResponse("simplex");
     }
 
     fn runAcpTurn(self: *ActiveTurn, acp: *acp_client.AcpClient, model_calls: *usize) TurnError!ChatResponse {
@@ -641,13 +659,7 @@ const ActiveTurn = struct {
             };
             defer tracker.deinit();
 
-            self.resetStreamBuffer();
-            const call_started = std.Io.Clock.awake.now(self.io);
-            model_calls.* += 1;
-            self.mutex.lockUncancelable(self.io);
-            self.call_started_ts = call_started;
-            self.first_token_ms = null;
-            self.mutex.unlock(self.io);
+            _ = self.beginModelCall(model_calls);
 
             const outcome = acp.prompt(self.allocator, current_prompt, &self.cancelled, .{
                 .ctx = &tracker,
@@ -693,22 +705,7 @@ const ActiveTurn = struct {
 
             if (is_final) {
                 acp.last_synced_history_len = synced_history_count + 1;
-                const model_copy = try self.allocator.dupe(u8, outcome.model);
-                errdefer self.allocator.free(model_copy);
-                const text_copy = try self.allocator.dupe(u8, display_text);
-                errdefer self.allocator.free(text_copy);
-                const reasoning_copy: ?[]u8 = if (tracker.had_tool_calls)
-                    null
-                else if (outcome.reasoning) |r|
-                    try self.allocator.dupe(u8, r)
-                else
-                    null;
-                return .{
-                    .model = model_copy,
-                    .text = text_copy,
-                    .reasoning = reasoning_copy,
-                    .usage = outcome.usage orelse .{},
-                };
+                return self.buildFinalAcpResponse(outcome, display_text, tracker.had_tool_calls);
             }
 
             try self.flushInterimReasoning(if (tracker.had_tool_calls) null else outcome.reasoning);
@@ -752,12 +749,30 @@ const ActiveTurn = struct {
         }
 
         acp.last_synced_history_len = synced_history_count + 1;
-        const model_copy = try self.allocator.dupe(u8, acp.modelName());
+        return self.makeParkingLimitResponse(acp.modelName());
+    }
+
+    fn buildFinalAcpResponse(
+        self: *const ActiveTurn,
+        outcome: acp_client.PromptOutcome,
+        display_text: []const u8,
+        had_tool_calls: bool,
+    ) error{OutOfMemory}!ChatResponse {
+        const model_copy = try self.allocator.dupe(u8, outcome.model);
         errdefer self.allocator.free(model_copy);
-        const text_copy = try self.allocator.dupe(u8, parking_limit_message);
+        const text_copy = try self.allocator.dupe(u8, display_text);
+        errdefer self.allocator.free(text_copy);
+        const reasoning_copy: ?[]u8 = if (had_tool_calls)
+            null
+        else if (outcome.reasoning) |r|
+            try self.allocator.dupe(u8, r)
+        else
+            null;
         return .{
             .model = model_copy,
             .text = text_copy,
+            .reasoning = reasoning_copy,
+            .usage = outcome.usage orelse .{},
         };
     }
 
@@ -898,106 +913,99 @@ const AcpTurnTracker = struct {
         const allocator = self.turn.allocator;
         const now_ms = std.Io.Clock.awake.now(self.turn.io).toMilliseconds();
 
-        var existing_idx: ?usize = null;
-        for (self.tools.items, 0..) |item, i| {
-            if (std.mem.eql(u8, item.id, ev.tool_call_id)) {
-                existing_idx = i;
-                break;
-            }
-        }
+        const idx = self.findToolIndex(ev.tool_call_id) orelse
+            (self.registerToolCall(ev, now_ms) orelse return);
 
-        if (existing_idx == null) {
-            self.had_tool_calls = true;
-            self.turn.flushInterimReasoning(null) catch {};
-            if (std.mem.trim(u8, self.segment_text.items, " \t\r\n").len > 0) {
-                self.turn.flushInterimProse(self.segment_text.items) catch {};
-                self.flushed_any_prose = true;
-            }
-            self.segment_text.clearRetainingCapacity();
-            self.turn.resetStreamBuffer();
-
-            const id_copy = allocator.dupe(u8, ev.tool_call_id) catch return;
-            errdefer allocator.free(id_copy);
-            const name_copy = allocator.dupe(u8, ev.name) catch return;
-            errdefer allocator.free(name_copy);
-            const kind_copy = allocator.dupe(u8, ev.kind) catch return;
-            errdefer allocator.free(kind_copy);
-            const title_copy = allocator.dupe(u8, ev.title) catch return;
-            errdefer allocator.free(title_copy);
-            const cmd_copy = allocator.dupe(u8, ev.command) catch return;
-            errdefer allocator.free(cmd_copy);
-            const out_copy = allocator.dupe(u8, ev.output) catch return;
-            errdefer allocator.free(out_copy);
-
-            const is_bash = isAcpBashTool(ev.kind, ev.name);
-            self.tools.append(allocator, .{
-                .id = id_copy,
-                .name = name_copy,
-                .kind = kind_copy,
-                .title = title_copy,
-                .command = cmd_copy,
-                .output = out_copy,
-                .is_bash = is_bash,
-                .started_at_ms = now_ms,
-            }) catch return;
-            existing_idx = self.tools.items.len - 1;
-
-            const t = &self.tools.items[existing_idx.?];
-            if (buildAcpToolCard(allocator, t.*, .running)) |card| {
-                _ = self.turn.pushUiUpdate(.{ .tool_started = card });
-            } else |_| {}
-        }
-
-        const tool = &self.tools.items[existing_idx.?];
+        const tool = &self.tools.items[idx];
         if (ev.name.len > 0 and (tool.name.len == 0 or std.mem.eql(u8, tool.name, "call_mcp_tool"))) {
-            if (allocator.dupe(u8, ev.name)) |s| {
-                allocator.free(tool.name);
-                tool.name = s;
-            } else |_| {}
+            replaceOwnedSlice(allocator, &tool.name, ev.name);
         }
-        if (ev.kind.len > 0 and (tool.kind.len == 0 or std.mem.eql(u8, ev.kind, "mcp"))) {
-            if (allocator.dupe(u8, ev.kind)) |s| {
-                allocator.free(tool.kind);
-                tool.kind = s;
-            } else |_| {}
+        if (ev.kind.len > 0 and (tool.kind.len == 0 or std.mem.eql(u8, tool.kind, "mcp"))) {
+            replaceOwnedSlice(allocator, &tool.kind, ev.kind);
         }
         tool.is_bash = isAcpBashTool(tool.kind, tool.name);
-        if (ev.title.len > 0) {
-            if (allocator.dupe(u8, ev.title)) |s| {
-                allocator.free(tool.title);
-                tool.title = s;
-            } else |_| {}
-        }
-        if (ev.command.len > 0) {
-            if (allocator.dupe(u8, ev.command)) |s| {
-                allocator.free(tool.command);
-                tool.command = s;
-            } else |_| {}
-        }
-        if (ev.output.len > 0) {
-            if (allocator.dupe(u8, ev.output)) |s| {
-                allocator.free(tool.output);
-                tool.output = s;
-            } else |_| {}
-        }
+        if (ev.title.len > 0) replaceOwnedSlice(allocator, &tool.title, ev.title);
+        if (ev.command.len > 0) replaceOwnedSlice(allocator, &tool.command, ev.command);
+        if (ev.output.len > 0) replaceOwnedSlice(allocator, &tool.output, ev.output);
 
         if (ev.status.isTerminal() and !tool.finished) {
-            tool.finished = true;
-            tool.failed = ev.status == .failed;
-            tool.elapsed_ms = if (now_ms > tool.started_at_ms) @intCast(now_ms - tool.started_at_ms) else 0;
-            if (!tool.failed and (std.mem.eql(u8, tool.name, "simplex.park") or std.mem.eql(u8, tool.name, "park"))) {
-                if (syncParkingLotFromParkOutput(allocator, self.parking_lot, tool.output)) {
-                    const total_parked = self.turn.setModelParkedCount(self.parking_lot.count());
-                    _ = self.turn.pushUiUpdate(.{ .parked_count = total_parked });
-                }
-            }
-            const state: @FieldType(tools_mod.ToolCard, "state") = if (tool.failed) .failed else .success;
-            if (buildAcpToolCard(allocator, tool.*, state)) |card| {
-                _ = self.turn.pushUiUpdate(.{ .tool_finished = card });
-            } else |_| {}
+            self.finishToolCall(tool, ev.status == .failed, now_ms);
         }
     }
+
+    fn findToolIndex(self: *const AcpTurnTracker, tool_call_id: []const u8) ?usize {
+        for (self.tools.items, 0..) |item, i| {
+            if (std.mem.eql(u8, item.id, tool_call_id)) return i;
+        }
+        return null;
+    }
+
+    fn registerToolCall(self: *AcpTurnTracker, ev: acp_protocol.ToolEvent, now_ms: i64) ?usize {
+        const allocator = self.turn.allocator;
+        self.had_tool_calls = true;
+        self.turn.flushInterimReasoning(null) catch {};
+        if (std.mem.trim(u8, self.segment_text.items, " \t\r\n").len > 0) {
+            self.turn.flushInterimProse(self.segment_text.items) catch {};
+            self.flushed_any_prose = true;
+        }
+        self.segment_text.clearRetainingCapacity();
+        self.turn.resetStreamBuffer();
+
+        const id_copy = allocator.dupe(u8, ev.tool_call_id) catch return null;
+        errdefer allocator.free(id_copy);
+        const name_copy = allocator.dupe(u8, ev.name) catch return null;
+        errdefer allocator.free(name_copy);
+        const kind_copy = allocator.dupe(u8, ev.kind) catch return null;
+        errdefer allocator.free(kind_copy);
+        const title_copy = allocator.dupe(u8, ev.title) catch return null;
+        errdefer allocator.free(title_copy);
+        const cmd_copy = allocator.dupe(u8, ev.command) catch return null;
+        errdefer allocator.free(cmd_copy);
+        const out_copy = allocator.dupe(u8, ev.output) catch return null;
+        errdefer allocator.free(out_copy);
+
+        self.tools.append(allocator, .{
+            .id = id_copy,
+            .name = name_copy,
+            .kind = kind_copy,
+            .title = title_copy,
+            .command = cmd_copy,
+            .output = out_copy,
+            .is_bash = isAcpBashTool(ev.kind, ev.name),
+            .started_at_ms = now_ms,
+        }) catch return null;
+
+        const idx = self.tools.items.len - 1;
+        if (buildAcpToolCard(allocator, self.tools.items[idx], .running)) |card| {
+            _ = self.turn.pushUiUpdate(.{ .tool_started = card });
+        } else |_| {}
+        return idx;
+    }
+
+    fn finishToolCall(self: *AcpTurnTracker, tool: *TrackedAcpTool, failed: bool, now_ms: i64) void {
+        const allocator = self.turn.allocator;
+        tool.finished = true;
+        tool.failed = failed;
+        tool.elapsed_ms = if (now_ms > tool.started_at_ms) @intCast(now_ms - tool.started_at_ms) else 0;
+        if (!tool.failed and (std.mem.eql(u8, tool.name, "simplex.park") or std.mem.eql(u8, tool.name, "park"))) {
+            if (syncParkingLotFromParkOutput(allocator, self.parking_lot, tool.output)) {
+                const total_parked = self.turn.setModelParkedCount(self.parking_lot.count());
+                _ = self.turn.pushUiUpdate(.{ .parked_count = total_parked });
+            }
+        }
+        const state: @FieldType(tools_mod.ToolCard, "state") = if (tool.failed) .failed else .success;
+        if (buildAcpToolCard(allocator, tool.*, state)) |card| {
+            _ = self.turn.pushUiUpdate(.{ .tool_finished = card });
+        } else |_| {}
+    }
 };
+
+fn replaceOwnedSlice(allocator: std.mem.Allocator, slot: *[]u8, value: []const u8) void {
+    if (allocator.dupe(u8, value)) |copy| {
+        allocator.free(slot.*);
+        slot.* = copy;
+    } else |_| {}
+}
 
 fn syncParkingLotFromParkOutput(
     allocator: std.mem.Allocator,
@@ -1311,6 +1319,31 @@ pub const TurnWorker = struct {
         if (self.active != null) return false;
         const had_review_notes = app.pendingAnnotationCount() > 0;
         if (!try session.beginTurn(app)) return false;
+        return self.startPrepared(io, session, app, provider, had_review_notes);
+    }
+
+    pub fn startWithPrompt(
+        self: *TurnWorker,
+        io: std.Io,
+        session: *Session,
+        app: *App,
+        provider: ChatProvider,
+        display_text: []const u8,
+        model_text: []const u8,
+    ) !bool {
+        if (self.active != null) return false;
+        if (!try session.beginTurnWithPrompt(app, display_text, model_text)) return false;
+        return self.startPrepared(io, session, app, provider, false);
+    }
+
+    fn startPrepared(
+        self: *TurnWorker,
+        io: std.Io,
+        session: *Session,
+        app: *App,
+        provider: ChatProvider,
+        had_review_notes: bool,
+    ) !bool {
         var req_offset: ?event_log.Offset = null;
         if (session.journal) |journal| {
             const user = session.history.items[session.history.items.len - 1];

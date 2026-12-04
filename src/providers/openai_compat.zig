@@ -67,9 +67,8 @@ pub const OpenAiCompatProvider = struct {
                 .authorization = if (auth_header) |header| .{ .override = header } else .omit,
             },
             .response_writer = &response_body.writer,
-        }) catch |err| return mapFetchError(err);
-        const elapsed_ms_signed = started_at.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-        const elapsed_ms: u64 = if (elapsed_ms_signed > 0) @intCast(elapsed_ms_signed) else 0;
+        }) catch |err| return provider_mod.mapFetchError(err);
+        const elapsed_ms = provider_mod.elapsedMsSince(io, started_at);
 
         try mapHttpStatus(fetch_result.status);
         var response = try parseChatResponse(allocator, self.config.model, response_body.written());
@@ -105,28 +104,17 @@ pub const OpenAiCompatProvider = struct {
             .extra_headers = &.{
                 .{ .name = "accept", .value = "text/event-stream, application/json" },
             },
-        }) catch |err| return mapRequestError(err);
+        }) catch |err| return provider_mod.mapRequestError(err);
         defer req.deinit();
 
-        req.transfer_encoding = .{ .content_length = body.len };
-        var body_writer = req.sendBodyUnflushed(&.{}) catch return error.Unavailable;
-        body_writer.writer.writeAll(body) catch return error.Unavailable;
-        body_writer.end() catch return error.Unavailable;
-        if (req.connection) |conn| {
-            conn.flush() catch return error.Unavailable;
-        }
+        try provider_mod.sendRequestBody(&req, body);
 
         var redirect_buf: [4096]u8 = undefined;
-        var http_response = req.receiveHead(&redirect_buf) catch |err| return mapReceiveHeadError(err);
+        var http_response = req.receiveHead(&redirect_buf) catch |err| return provider_mod.mapReceiveHeadError(err);
         try mapHttpStatus(http_response.head.status);
         const is_event_stream = isEventStreamContentType(http_response.head.content_type);
 
-        const decompress_buffer: []u8 = switch (http_response.head.content_encoding) {
-            .identity => &.{},
-            .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
-            .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
-            .compress => return error.InvalidResponse,
-        };
+        const decompress_buffer = try provider_mod.allocDecompressBuffer(allocator, http_response.head.content_encoding);
         defer if (decompress_buffer.len > 0) allocator.free(decompress_buffer);
 
         var transfer_buffer: [256]u8 = undefined;
@@ -145,38 +133,17 @@ pub const OpenAiCompatProvider = struct {
             if (response.text.len > 0 and !sink.emit(response.text)) {
                 return error.Cancelled;
             }
-            const elapsed_ms_signed = started_at.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-            response.duration_ms = if (elapsed_ms_signed > 0) @intCast(elapsed_ms_signed) else 0;
+            response.duration_ms = provider_mod.elapsedMsSince(io, started_at);
             return response;
         }
 
         var sse = SseAccumulator.init(allocator);
         defer sse.deinit();
 
-        var line_buf: std.Io.Writer.Allocating = .init(allocator);
-        defer line_buf.deinit();
-
-        while (true) {
-            line_buf.clearRetainingCapacity();
-            _ = reader.streamDelimiterEnding(&line_buf.writer, '\n') catch |err| switch (err) {
-                error.WriteFailed => return error.OutOfMemory,
-                error.ReadFailed => return error.Unavailable,
-            };
-            const hit_delimiter = reader.seek < reader.end;
-            if (hit_delimiter) reader.toss(1);
-
-            const line = std.mem.trimEnd(u8, line_buf.written(), "\r");
-            if (line.len > 0) {
-                const status = try sse.feedLine(line, sink, reasoning_sink);
-                if (status == .done) break;
-            }
-
-            if (!hit_delimiter) break;
-        }
+        try provider_mod.drainSseLines(allocator, reader, &sse, sink, reasoning_sink);
 
         var response = try sse.toResponse(allocator, self.config.model);
-        const elapsed_ms_signed = started_at.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-        response.duration_ms = if (elapsed_ms_signed > 0) @intCast(elapsed_ms_signed) else 0;
+        response.duration_ms = provider_mod.elapsedMsSince(io, started_at);
         return response;
     }
 
@@ -419,14 +386,7 @@ pub fn parseChatResponse(
     };
 }
 
-pub fn mapHttpStatus(status: std.http.Status) ChatProvider.Error!void {
-    const code: u16 = @backingInt(status);
-    if (code >= 200 and code < 300) return;
-    if (status == .unauthorized or status == .forbidden) return error.Unauthorized;
-    if (status == .too_many_requests) return error.RateLimited;
-    if (code >= 500 and code < 600) return error.Unavailable;
-    return error.InvalidResponse;
-}
+pub const mapHttpStatus = provider_mod.mapHttpStatus;
 
 fn bearerHeaderValue(allocator: std.mem.Allocator, api_key: ?[]const u8) error{OutOfMemory}!?[]u8 {
     const key = api_key orelse return null;
@@ -633,41 +593,6 @@ pub const SseAccumulator = struct {
 fn isEventStreamContentType(content_type: ?[]const u8) bool {
     const raw = content_type orelse return false;
     return std.ascii.startsWithIgnoreCase(std.mem.trimStart(u8, raw, " \t"), "text/event-stream");
-}
-
-fn mapRequestError(err: std.http.Client.RequestError) ChatProvider.Error {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.Canceled => error.Cancelled,
-        error.UnsupportedUriScheme,
-        error.UriMissingHost,
-        => error.InvalidResponse,
-        else => error.Unavailable,
-    };
-}
-
-fn mapReceiveHeadError(err: std.http.Client.Request.ReceiveHeadError) ChatProvider.Error {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.Canceled => error.Cancelled,
-        error.UnsupportedUriScheme,
-        error.UriMissingHost,
-        => error.InvalidResponse,
-        else => error.Unavailable,
-    };
-}
-
-fn mapFetchError(err: std.http.Client.FetchError) ChatProvider.Error {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.Canceled => error.Cancelled,
-        error.InvalidFormat,
-        error.InvalidPort,
-        error.UnsupportedUriScheme,
-        error.UriMissingHost,
-        => error.InvalidResponse,
-        else => error.Unavailable,
-    };
 }
 
 test "builds chat completions url with or without trailing slash" {

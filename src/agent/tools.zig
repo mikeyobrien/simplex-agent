@@ -636,24 +636,9 @@ fn executeParkTool(
             return makeToolError(allocator, io, started_at, "park add requires a non-empty message");
         };
         const id = try lot.add(allocator, message);
-        if (journal) |j| {
-            _ = try j.writer.append(.{ .park_event = .{
-                .execution = j.execution,
-                .action = .add,
-                .item_id = id,
-                .message = message,
-                .remaining_count = lot.count(),
-            } });
-        }
-        const payload = try encodeParkingLotState(allocator, "add", id, null, lot);
-        errdefer allocator.free(payload);
         const preview = try std.fmt.allocPrint(allocator, "parked #{d}: {s}", .{ id, message });
-        return .{
-            .output_json = payload,
-            .output_preview = preview,
-            .ok = true,
-            .elapsed_ms = elapsedSince(io, started_at),
-        };
+        errdefer allocator.free(preview);
+        return finishParkAction(allocator, io, lot, started_at, journal, .add, id, null, message, preview);
     }
 
     if (std.ascii.eqlIgnoreCase(parsed.action, "clear")) {
@@ -669,63 +654,53 @@ fn executeParkTool(
                     .elapsed_ms = elapsedSince(io, started_at),
                 };
             }
-            if (journal) |j| {
-                _ = try j.writer.append(.{ .park_event = .{
-                    .execution = j.execution,
-                    .action = .clear,
-                    .item_id = id,
-                    .remaining_count = lot.count(),
-                } });
-            }
-            const payload = try encodeParkingLotState(allocator, "clear", id, 1, lot);
-            errdefer allocator.free(payload);
             const preview = try std.fmt.allocPrint(allocator, "cleared #{d} ({d} remaining)", .{ id, lot.count() });
-            return .{
-                .output_json = payload,
-                .output_preview = preview,
-                .ok = true,
-                .elapsed_ms = elapsedSince(io, started_at),
-            };
+            errdefer allocator.free(preview);
+            return finishParkAction(allocator, io, lot, started_at, journal, .clear, id, 1, null, preview);
         }
         const cleared = lot.clearAll(allocator);
-        if (journal) |j| {
-            _ = try j.writer.append(.{ .park_event = .{
-                .execution = j.execution,
-                .action = .clear,
-                .remaining_count = lot.count(),
-            } });
-        }
-        const payload = try encodeParkingLotState(allocator, "clear", null, cleared, lot);
-        errdefer allocator.free(payload);
         const preview = try std.fmt.allocPrint(allocator, "cleared {d} parked item(s)", .{cleared});
-        return .{
-            .output_json = payload,
-            .output_preview = preview,
-            .ok = true,
-            .elapsed_ms = elapsedSince(io, started_at),
-        };
+        errdefer allocator.free(preview);
+        return finishParkAction(allocator, io, lot, started_at, journal, .clear, null, cleared, null, preview);
     }
 
     if (std.ascii.eqlIgnoreCase(parsed.action, "list")) {
-        if (journal) |j| {
-            _ = try j.writer.append(.{ .park_event = .{
-                .execution = j.execution,
-                .action = .list,
-                .remaining_count = lot.count(),
-            } });
-        }
-        const payload = try encodeParkingLotState(allocator, "list", null, null, lot);
-        errdefer allocator.free(payload);
         const preview = try lot.formatPreview(allocator);
-        return .{
-            .output_json = payload,
-            .output_preview = preview,
-            .ok = true,
-            .elapsed_ms = elapsedSince(io, started_at),
-        };
+        errdefer allocator.free(preview);
+        return finishParkAction(allocator, io, lot, started_at, journal, .list, null, null, null, preview);
     }
 
     return makeToolError(allocator, io, started_at, "unknown park action; expected add, clear, or list");
+}
+
+fn finishParkAction(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    lot: *const ParkingLot,
+    started_at: std.Io.Timestamp,
+    journal: ?BashJournal,
+    action: event_log.ParkAction,
+    item_id: ?usize,
+    cleared: ?usize,
+    message: ?[]const u8,
+    preview: []u8,
+) (error{OutOfMemory} || event_log.WriteError)!ToolExecution {
+    if (journal) |j| {
+        _ = try j.writer.append(.{ .park_event = .{
+            .execution = j.execution,
+            .action = action,
+            .item_id = item_id,
+            .message = message,
+            .remaining_count = lot.count(),
+        } });
+    }
+    const payload = try encodeParkingLotState(allocator, @tagName(action), item_id, cleared, lot);
+    return .{
+        .output_json = payload,
+        .output_preview = preview,
+        .ok = true,
+        .elapsed_ms = elapsedSince(io, started_at),
+    };
 }
 
 fn encodeParkingLotState(

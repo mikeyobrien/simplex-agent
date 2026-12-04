@@ -879,32 +879,7 @@ pub fn highlightProseWithOptions(
         if (matchEmphasisSpan(text, index)) |span| {
             const inner = try highlightProseWithOptions(allocator, text[span.inner_start..span.inner_end], first_word, opts);
             defer allocator.free(inner);
-            switch (span.kind) {
-                .strikethrough => {
-                    try out.appendSlice(allocator, palette.muted);
-                    try out.appendSlice(allocator, palette.strikethrough);
-                    try out.appendSlice(allocator, inner);
-                    try out.appendSlice(allocator, palette.no_strikethrough);
-                    try out.appendSlice(allocator, palette.default_fg);
-                },
-                .bold_italic => {
-                    try out.appendSlice(allocator, palette.bold);
-                    try out.appendSlice(allocator, palette.italic);
-                    try out.appendSlice(allocator, inner);
-                    try out.appendSlice(allocator, palette.no_italic);
-                    try out.appendSlice(allocator, palette.normal_weight);
-                },
-                .bold => {
-                    try out.appendSlice(allocator, palette.bold);
-                    try out.appendSlice(allocator, inner);
-                    try out.appendSlice(allocator, palette.normal_weight);
-                },
-                .italic => {
-                    try out.appendSlice(allocator, palette.italic);
-                    try out.appendSlice(allocator, inner);
-                    try out.appendSlice(allocator, palette.no_italic);
-                },
-            }
+            try appendStyledEmphasisSpan(allocator, &out, span.kind, inner);
             index = span.next_index;
             first_word = false;
             continue;
@@ -1006,6 +981,40 @@ pub fn highlightProseWithOptions(
     }
 
     return out.toOwnedSlice(allocator);
+}
+
+fn appendStyledEmphasisSpan(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    kind: EmphasisKind,
+    inner: []const u8,
+) error{OutOfMemory}!void {
+    switch (kind) {
+        .strikethrough => {
+            try out.appendSlice(allocator, palette.muted);
+            try out.appendSlice(allocator, palette.strikethrough);
+            try out.appendSlice(allocator, inner);
+            try out.appendSlice(allocator, palette.no_strikethrough);
+            try out.appendSlice(allocator, palette.default_fg);
+        },
+        .bold_italic => {
+            try out.appendSlice(allocator, palette.bold);
+            try out.appendSlice(allocator, palette.italic);
+            try out.appendSlice(allocator, inner);
+            try out.appendSlice(allocator, palette.no_italic);
+            try out.appendSlice(allocator, palette.normal_weight);
+        },
+        .bold => {
+            try out.appendSlice(allocator, palette.bold);
+            try out.appendSlice(allocator, inner);
+            try out.appendSlice(allocator, palette.normal_weight);
+        },
+        .italic => {
+            try out.appendSlice(allocator, palette.italic);
+            try out.appendSlice(allocator, inner);
+            try out.appendSlice(allocator, palette.no_italic);
+        },
+    }
 }
 
 const EmphasisSpan = struct {

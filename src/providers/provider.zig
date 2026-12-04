@@ -413,6 +413,105 @@ pub const ScriptedChatProvider = struct {
     }
 };
 
+pub fn mapHttpStatus(status: std.http.Status) ChatProvider.Error!void {
+    const code: u16 = @backingInt(status);
+    if (code >= 200 and code < 300) return;
+    if (status == .unauthorized or status == .forbidden) return error.Unauthorized;
+    if (status == .too_many_requests) return error.RateLimited;
+    if (code >= 500 and code < 600) return error.Unavailable;
+    return error.InvalidResponse;
+}
+
+pub fn mapRequestError(err: std.http.Client.RequestError) ChatProvider.Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Cancelled,
+        error.UnsupportedUriScheme,
+        error.UriMissingHost,
+        => error.InvalidResponse,
+        else => error.Unavailable,
+    };
+}
+
+pub fn mapReceiveHeadError(err: std.http.Client.Request.ReceiveHeadError) ChatProvider.Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Cancelled,
+        error.UnsupportedUriScheme,
+        error.UriMissingHost,
+        => error.InvalidResponse,
+        else => error.Unavailable,
+    };
+}
+
+pub fn mapFetchError(err: std.http.Client.FetchError) ChatProvider.Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Cancelled,
+        error.InvalidFormat,
+        error.InvalidPort,
+        error.UnsupportedUriScheme,
+        error.UriMissingHost,
+        => error.InvalidResponse,
+        else => error.Unavailable,
+    };
+}
+
+pub fn sendRequestBody(req: *std.http.Client.Request, body: []const u8) ChatProvider.Error!void {
+    req.transfer_encoding = .{ .content_length = body.len };
+    var body_writer = req.sendBodyUnflushed(&.{}) catch return error.Unavailable;
+    body_writer.writer.writeAll(body) catch return error.Unavailable;
+    body_writer.end() catch return error.Unavailable;
+    if (req.connection) |conn| {
+        conn.flush() catch return error.Unavailable;
+    }
+}
+
+pub fn allocDecompressBuffer(
+    allocator: std.mem.Allocator,
+    content_encoding: std.http.ContentEncoding,
+) ChatProvider.Error![]u8 {
+    return switch (content_encoding) {
+        .identity => &.{},
+        .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.InvalidResponse,
+    };
+}
+
+pub fn elapsedMsSince(io: std.Io, started_at: std.Io.Timestamp) u64 {
+    const signed = started_at.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    return if (signed > 0) @intCast(signed) else 0;
+}
+
+pub fn drainSseLines(
+    allocator: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    sse: anytype,
+    stream_sink: anytype,
+    reasoning_sink: ?StreamSink,
+) ChatProvider.Error!void {
+    var line_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer line_buf.deinit();
+
+    while (true) {
+        line_buf.clearRetainingCapacity();
+        _ = reader.streamDelimiterEnding(&line_buf.writer, '\n') catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            error.ReadFailed => return error.Unavailable,
+        };
+        const hit_delimiter = reader.seek < reader.end;
+        if (hit_delimiter) reader.toss(1);
+
+        const line = std.mem.trimEnd(u8, line_buf.written(), "\r");
+        if (line.len > 0) {
+            const status = try sse.feedLine(line, stream_sink, reasoning_sink);
+            if (status == .done) break;
+        }
+        if (!hit_delimiter) break;
+    }
+}
+
 test "scripted provider replays replies and errors in order and records sent messages" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

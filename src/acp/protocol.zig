@@ -540,97 +540,18 @@ fn parseToolEvent(allocator: Allocator, obj: std.json.ObjectMap) error{OutOfMemo
     errdefer allocator.free(id_copy);
 
     if (raw_input_obj) |ri| {
-        const mcp_server = getStringField(ri, "ServerName") orelse getStringField(ri, "server_name");
-        const mcp_tool = getStringField(ri, "ToolName") orelse getStringField(ri, "tool_name");
-        if (mcp_server != null and mcp_tool != null and mcp_server.?.len > 0 and mcp_tool.?.len > 0) {
-            const srv = mcp_server.?;
-            const tl = mcp_tool.?;
-            const name_copy = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ srv, tl });
-            errdefer allocator.free(name_copy);
-            const kind_copy = try allocator.dupe(u8, "mcp");
-            errdefer allocator.free(kind_copy);
-
-            const args_val = ri.get("Arguments") orelse ri.get("arguments");
-            const args_obj: ?std.json.ObjectMap = if (args_val) |av| (if (av == .object) av.object else null) else null;
-
-            const title_copy: []u8 = blk: {
-                if (args_obj) |ao| {
-                    if (getStringField(ao, "reasoning")) |r| {
-                        const trimmed = std.mem.trim(u8, r, " \t\r\n");
-                        if (trimmed.len > 0) break :blk try allocator.dupe(u8, trimmed);
-                    }
-                    if (std.mem.eql(u8, tl, "recall_search")) {
-                        if (getStringField(ao, "query")) |q| {
-                            const trimmed = std.mem.trim(u8, q, " \t\r\n");
-                            if (trimmed.len > 0) break :blk try std.fmt.allocPrint(allocator, "recall \"{s}\"", .{trimmed});
-                        }
-                        break :blk try allocator.dupe(u8, "recall recent");
-                    }
-                    if (std.mem.eql(u8, tl, "park")) {
-                        const action = getStringField(ao, "action") orelse "add";
-                        if (std.ascii.eqlIgnoreCase(action, "clear")) {
-                            if (ao.get("id")) |id_v| {
-                                if (id_v == .integer and id_v.integer >= 0) {
-                                    break :blk try std.fmt.allocPrint(allocator, "park clear #{d}", .{id_v.integer});
-                                }
-                            }
-                            break :blk try allocator.dupe(u8, "park clear all");
-                        }
-                        if (std.ascii.eqlIgnoreCase(action, "list")) {
-                            break :blk try allocator.dupe(u8, "park list");
-                        }
-                        if (getStringField(ao, "message")) |m| {
-                            const trimmed = std.mem.trim(u8, m, " \t\r\n");
-                            if (trimmed.len > 0) break :blk try std.fmt.allocPrint(allocator, "park: {s}", .{trimmed});
-                        }
-                        break :blk try allocator.dupe(u8, "park");
-                    }
-                }
-                if (std.mem.eql(u8, tl, "codemode")) break :blk try allocator.dupe(u8, "codemode");
-                if (std.mem.eql(u8, tl, "park")) break :blk try allocator.dupe(u8, "park");
-                if (std.ascii.eqlIgnoreCase(srv, "simplex")) break :blk try allocator.dupe(u8, tl);
-                break :blk try std.fmt.allocPrint(allocator, "{s}.{s}", .{ srv, tl });
-            };
-            errdefer allocator.free(title_copy);
-
-            const cmd_copy: []u8 = blk: {
-                if (args_obj) |ao| {
-                    if (std.mem.eql(u8, tl, "codemode")) {
-                        if (getStringField(ao, "code")) |code| {
-                            if (code.len > 0) break :blk try allocator.dupe(u8, code);
-                        }
-                    }
-                }
-                if (args_val) |av| {
-                    if (av != .null) break :blk try std.json.Stringify.valueAlloc(allocator, av, .{});
-                }
-                if (std.ascii.eqlIgnoreCase(srv, "simplex")) break :blk try allocator.dupe(u8, tl);
-                break :blk try std.fmt.allocPrint(allocator, "{s}.{s}", .{ srv, tl });
-            };
-
-            return .{
-                .tool_call_id = id_copy,
-                .name = name_copy,
-                .kind = kind_copy,
-                .title = title_copy,
-                .command = cmd_copy,
-                .output = output_owned,
-                .status = ToolStatus.parse(status_s),
-            };
+        if (try tryParseMcpToolEvent(allocator, ri, id_copy, output_owned, ToolStatus.parse(status_s))) |ev| {
+            return ev;
         }
     }
 
     var cmd_s: []const u8 = title_s;
     if (raw_input_obj) |ri| {
-        if (getStringField(ri, "CommandLine")) |c| {
-            cmd_s = c;
-        } else if (getStringField(ri, "command")) |c| {
-            cmd_s = c;
-        } else if (getStringField(ri, "Path")) |p| {
-            cmd_s = p;
-        } else if (getStringField(ri, "query")) |q| {
-            cmd_s = q;
-        }
+        cmd_s = getStringField(ri, "CommandLine") orelse
+            getStringField(ri, "command") orelse
+            getStringField(ri, "Path") orelse
+            getStringField(ri, "query") orelse
+            cmd_s;
     }
     if (cmd_s.len == 0) cmd_s = name_s;
 
@@ -651,6 +572,109 @@ fn parseToolEvent(allocator: Allocator, obj: std.json.ObjectMap) error{OutOfMemo
         .output = output_owned,
         .status = ToolStatus.parse(status_s),
     };
+}
+
+fn tryParseMcpToolEvent(
+    allocator: Allocator,
+    ri: std.json.ObjectMap,
+    id_copy: []u8,
+    output_owned: []u8,
+    status: ToolStatus,
+) error{OutOfMemory}!?ToolEvent {
+    const srv = getStringField(ri, "ServerName") orelse getStringField(ri, "server_name") orelse return null;
+    const tl = getStringField(ri, "ToolName") orelse getStringField(ri, "tool_name") orelse return null;
+    if (srv.len == 0 or tl.len == 0) return null;
+
+    const name_copy = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ srv, tl });
+    errdefer allocator.free(name_copy);
+    const kind_copy = try allocator.dupe(u8, "mcp");
+    errdefer allocator.free(kind_copy);
+
+    const args_val = ri.get("Arguments") orelse ri.get("arguments");
+    const args_obj: ?std.json.ObjectMap = if (args_val) |av| (if (av == .object) av.object else null) else null;
+
+    const title_copy = try formatMcpToolTitle(allocator, srv, tl, args_obj);
+    errdefer allocator.free(title_copy);
+    const cmd_copy = try formatMcpToolCommand(allocator, srv, tl, args_val, args_obj);
+
+    return .{
+        .tool_call_id = id_copy,
+        .name = name_copy,
+        .kind = kind_copy,
+        .title = title_copy,
+        .command = cmd_copy,
+        .output = output_owned,
+        .status = status,
+    };
+}
+
+fn formatMcpToolTitle(
+    allocator: Allocator,
+    srv: []const u8,
+    tl: []const u8,
+    args_obj: ?std.json.ObjectMap,
+) error{OutOfMemory}![]u8 {
+    if (args_obj) |ao| {
+        if (getStringField(ao, "reasoning")) |r| {
+            const trimmed = std.mem.trim(u8, r, " \t\r\n");
+            if (trimmed.len > 0) return allocator.dupe(u8, trimmed);
+        }
+        if (std.mem.eql(u8, tl, "recall_search")) {
+            if (getStringField(ao, "query")) |q| {
+                const trimmed = std.mem.trim(u8, q, " \t\r\n");
+                if (trimmed.len > 0) return std.fmt.allocPrint(allocator, "recall \"{s}\"", .{trimmed});
+            }
+            return allocator.dupe(u8, "recall recent");
+        }
+        if (std.mem.eql(u8, tl, "park")) {
+            return formatMcpParkTitle(allocator, ao);
+        }
+    }
+    if (std.mem.eql(u8, tl, "codemode")) return allocator.dupe(u8, "codemode");
+    if (std.mem.eql(u8, tl, "park")) return allocator.dupe(u8, "park");
+    if (std.ascii.eqlIgnoreCase(srv, "simplex")) return allocator.dupe(u8, tl);
+    return std.fmt.allocPrint(allocator, "{s}.{s}", .{ srv, tl });
+}
+
+fn formatMcpParkTitle(allocator: Allocator, ao: std.json.ObjectMap) error{OutOfMemory}![]u8 {
+    const action = getStringField(ao, "action") orelse "add";
+    if (std.ascii.eqlIgnoreCase(action, "clear")) {
+        if (ao.get("id")) |id_v| {
+            if (id_v == .integer and id_v.integer >= 0) {
+                return std.fmt.allocPrint(allocator, "park clear #{d}", .{id_v.integer});
+            }
+        }
+        return allocator.dupe(u8, "park clear all");
+    }
+    if (std.ascii.eqlIgnoreCase(action, "list")) {
+        return allocator.dupe(u8, "park list");
+    }
+    if (getStringField(ao, "message")) |m| {
+        const trimmed = std.mem.trim(u8, m, " \t\r\n");
+        if (trimmed.len > 0) return std.fmt.allocPrint(allocator, "park: {s}", .{trimmed});
+    }
+    return allocator.dupe(u8, "park");
+}
+
+fn formatMcpToolCommand(
+    allocator: Allocator,
+    srv: []const u8,
+    tl: []const u8,
+    args_val: ?std.json.Value,
+    args_obj: ?std.json.ObjectMap,
+) error{OutOfMemory}![]u8 {
+    if (args_obj) |ao| {
+        if (std.mem.eql(u8, tl, "codemode")) {
+            if (getStringField(ao, "code")) |code| {
+                if (code.len > 0) return allocator.dupe(u8, code);
+            }
+        }
+    }
+    if (args_val) |av| {
+        if (av != .null) return std.json.Stringify.valueAlloc(allocator, av, .{});
+    }
+    if (std.ascii.eqlIgnoreCase(srv, "simplex")) return allocator.dupe(u8, tl);
+    return std.fmt.allocPrint(allocator, "{s}.{s}", .{ srv, tl });
 }
 
 fn extractToolOutputText(allocator: Allocator, obj: std.json.ObjectMap) error{OutOfMemory}![]u8 {
@@ -741,38 +765,13 @@ pub fn parseSessionNewResult(allocator: Allocator, result_json: []const u8) !Ses
     }
 
     if (models_list.items.len == 0) {
-        if (obj.get("models")) |m_val| {
-            if (m_val == .object) {
-                if (getStringField(m_val.object, "currentModelId")) |c| current_model = c;
-                if (m_val.object.get("availableModels")) |av| {
-                    if (av == .array) {
-                        for (av.array.items) |item| {
-                            if (item != .object) continue;
-                            if (getStringField(item.object, "modelId")) |mid| {
-                                try models_list.append(allocator, try allocator.dupe(u8, mid));
-                            }
-                        }
-                    }
-                }
-            }
+        if (try collectFallbackSelectValues(allocator, obj, "models", "currentModelId", "availableModels", "modelId", &models_list)) |c| {
+            current_model = c;
         }
     }
-
     if (modes_list.items.len == 0) {
-        if (obj.get("modes")) |md_val| {
-            if (md_val == .object) {
-                if (getStringField(md_val.object, "currentModeId")) |c| current_mode = c;
-                if (md_val.object.get("availableModes")) |av| {
-                    if (av == .array) {
-                        for (av.array.items) |item| {
-                            if (item != .object) continue;
-                            if (getStringField(item.object, "id")) |mid| {
-                                try modes_list.append(allocator, try allocator.dupe(u8, mid));
-                            }
-                        }
-                    }
-                }
-            }
+        if (try collectFallbackSelectValues(allocator, obj, "modes", "currentModeId", "availableModes", "id", &modes_list)) |c| {
+            current_mode = c;
         }
     }
 
@@ -794,6 +793,30 @@ pub fn parseSessionNewResult(allocator: Allocator, result_json: []const u8) !Ses
         .current_mode = mode_copy,
         .available_modes = try modes_list.toOwnedSlice(allocator),
     };
+}
+
+fn collectFallbackSelectValues(
+    allocator: Allocator,
+    root: std.json.ObjectMap,
+    section_key: []const u8,
+    current_key: []const u8,
+    available_key: []const u8,
+    item_id_key: []const u8,
+    out: *std.ArrayList([]u8),
+) error{OutOfMemory}!?[]const u8 {
+    const section_val = root.get(section_key) orelse return null;
+    if (section_val != .object) return null;
+    if (section_val.object.get(available_key)) |av| {
+        if (av == .array) {
+            for (av.array.items) |item| {
+                if (item != .object) continue;
+                if (getStringField(item.object, item_id_key)) |item_id| {
+                    try out.append(allocator, try allocator.dupe(u8, item_id));
+                }
+            }
+        }
+    }
+    return getStringField(section_val.object, current_key);
 }
 
 pub fn parsePromptResult(allocator: Allocator, result_json: []const u8) !PromptResponse {

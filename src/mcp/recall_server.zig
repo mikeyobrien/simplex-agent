@@ -230,175 +230,225 @@ fn dispatchToolCall(
     tool_name: []const u8,
     args_obj: ?std.json.ObjectMap,
 ) !ToolCallOutput {
-    const workspace = ctx.workspace;
-
     if (std.mem.eql(u8, tool_name, "codemode")) {
-        const args = args_obj orelse return .{
-            .text = try allocator.dupe(u8, "Missing arguments: code"),
-            .is_error = true,
-        };
-        const code = if (args.get("code")) |v| (if (v == .string) v.string else "") else "";
-        if (std.mem.trim(u8, code, " \t\r\n").len == 0) {
-            return .{
-                .text = try allocator.dupe(u8, "Expected non-empty string 'code' argument"),
-                .is_error = true,
-            };
-        }
-        const SocketObserver = struct {
-            allocator: Allocator,
-            sender: *event_bus.EventSender,
-
-            fn onStart(raw_ctx: *anyopaque, card: tools_mod.ToolCard) void {
-                const self_obs: *@This() = @ptrCast(@alignCast(raw_ctx));
-                defer card.deinit(self_obs.allocator);
-                self_obs.sender.send(.started, card);
-            }
-
-            fn onFinish(raw_ctx: *anyopaque, card: tools_mod.ToolCard) void {
-                const self_obs: *@This() = @ptrCast(@alignCast(raw_ctx));
-                defer card.deinit(self_obs.allocator);
-                self_obs.sender.send(.finished, card);
-            }
-        };
-        var sock_obs: SocketObserver = undefined;
-        var host_obs: ?codemode_mod.HostObserver = null;
-        if (ctx.event_sender) |sender| {
-            sock_obs = .{ .allocator = allocator, .sender = sender };
-            host_obs = .{
-                .ctx = &sock_obs,
-                .onToolStarted = SocketObserver.onStart,
-                .onToolFinished = SocketObserver.onFinish,
-            };
-        }
-        var cancelled = std.atomic.Value(bool).init(false);
-        const exec_res = try codemode_mod.execute(allocator, io, code, .{
-            .workspace = workspace,
-            .cancelled = &cancelled,
-            .mcp = ctx.mcp_manager,
-            .observer = host_obs,
-        });
-        return .{
-            .text = exec_res.value,
-            .is_error = exec_res.failed,
-        };
+        return handleCodemodeTool(allocator, io, ctx, args_obj);
     }
     if (std.mem.eql(u8, tool_name, "park")) {
-        const lot = ctx.parking_lot orelse return .{
-            .text = try allocator.dupe(u8, "Parking lot is unavailable"),
-            .is_error = true,
-        };
-        const args_json = if (args_obj) |ao|
-            try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = ao }, .{})
-        else
-            try allocator.dupe(u8, "{}");
-        defer allocator.free(args_json);
-        var cancelled = std.atomic.Value(bool).init(false);
-        const exec = try tools_mod.executeToolCallWithParkingLot(allocator, io, .{
-            .id = @constCast("mcp_park"),
-            .name = @constCast("park"),
-            .arguments = args_json,
-        }, &cancelled, lot);
-        allocator.free(exec.output_preview);
-        return .{
-            .text = exec.output_json,
-            .is_error = !exec.ok,
-        };
+        return handleParkTool(allocator, io, ctx, args_obj);
     }
-
     if (std.mem.eql(u8, tool_name, "recall_search")) {
-        var opts = recall.QueryOptions{};
-        if (args_obj) |args| {
-            if (args.get("query")) |v| {
-                if (v == .string) opts.query = v.string;
-            }
-            if (args.get("limit")) |v| {
-                if (v == .integer and v.integer > 0) opts.limit = @intCast(@min(v.integer, 25));
-            }
-            if (args.get("session_id")) |v| {
-                if (v == .string and v.string.len > 0) opts.session_id = v.string;
-            }
-            if (args.get("git_branch")) |v| {
-                if (v == .string and v.string.len > 0) opts.git_branch = v.string;
-            }
-            if (args.get("kind")) |v| {
-                if (v == .string and v.string.len > 0) {
-                    opts.kind = parseEventKind(v.string);
-                }
-            }
-        }
-        const hits = try recall.search(allocator, io, workspace, opts);
-        defer {
-            for (hits) |h| h.deinit(allocator);
-            allocator.free(hits);
-        }
-
-        const HitJson = struct {
-            session_id: []const u8,
-            offset: u64,
-            seq: u64,
-            turn_id: ?u64,
-            timestamp_ms: i64,
-            kind: []const u8,
-            git_branch: ?[]const u8,
-            score: f64,
-            snippet: []const u8,
-            stdout_blob: ?[]const u8,
-            stderr_blob: ?[]const u8,
-        };
-        const rows = try allocator.alloc(HitJson, hits.len);
-        defer allocator.free(rows);
-        for (hits, 0..) |h, i| {
-            rows[i] = .{
-                .session_id = h.session_id,
-                .offset = h.offset,
-                .seq = h.seq,
-                .turn_id = h.turn_id,
-                .timestamp_ms = h.timestamp_ms,
-                .kind = @tagName(h.kind),
-                .git_branch = h.git_branch,
-                .score = h.score,
-                .snippet = h.snippet,
-                .stdout_blob = h.stdout_blob,
-                .stderr_blob = h.stderr_blob,
-            };
-        }
-        return .{ .text = try std.json.Stringify.valueAlloc(allocator, rows, .{}) };
+        return handleRecallSearchTool(allocator, io, ctx.workspace, args_obj);
     }
-
     if (std.mem.eql(u8, tool_name, "recall_read_event")) {
-        const args = args_obj orelse return .{ .text = try allocator.dupe(u8, "Missing arguments: session_id and offset"), .is_error = true };
-        const sid = if (args.get("session_id")) |v| (if (v == .string) v.string else "") else "";
-        const off_int = if (args.get("offset")) |v| (if (v == .integer and v.integer >= 0) v.integer else -1) else -1;
-        if (sid.len == 0 or off_int < 0) {
-            return .{ .text = try allocator.dupe(u8, "Expected string session_id and non-negative integer offset"), .is_error = true };
-        }
-        const loaded = try recall.readEvent(allocator, io, workspace, sid, @intCast(off_int));
-        defer loaded.deinit(allocator);
-        return .{ .text = try std.json.Stringify.valueAlloc(allocator, loaded.parsed.value, .{}) };
+        return handleRecallReadEventTool(allocator, io, ctx.workspace, args_obj);
     }
-
     if (std.mem.eql(u8, tool_name, "recall_read_turn")) {
-        const args = args_obj orelse return .{ .text = try allocator.dupe(u8, "Missing arguments: session_id and turn_id"), .is_error = true };
-        const sid = if (args.get("session_id")) |v| (if (v == .string) v.string else "") else "";
-        const tid_int = if (args.get("turn_id")) |v| (if (v == .integer and v.integer >= 0) v.integer else -1) else -1;
-        if (sid.len == 0 or tid_int < 0) {
-            return .{ .text = try allocator.dupe(u8, "Expected string session_id and non-negative integer turn_id"), .is_error = true };
-        }
-        const events = try recall.readTurn(allocator, io, workspace, sid, @intCast(tid_int));
-        defer {
-            for (events) |e| e.deinit(allocator);
-            allocator.free(events);
-        }
-        const records = try allocator.alloc(event_log.Record, events.len);
-        defer allocator.free(records);
-        for (events, 0..) |e, i| records[i] = e.parsed.value;
-        return .{ .text = try std.json.Stringify.valueAlloc(allocator, records, .{}) };
+        return handleRecallReadTurnTool(allocator, io, ctx.workspace, args_obj);
     }
-
     return .{
         .text = try std.fmt.allocPrint(allocator, "Unknown tool: {s}", .{tool_name}),
         .is_error = true,
     };
+}
+
+fn errorToolOutput(allocator: Allocator, message: []const u8) error{OutOfMemory}!ToolCallOutput {
+    return .{
+        .text = try allocator.dupe(u8, message),
+        .is_error = true,
+    };
+}
+
+fn jsonStringArg(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const value = args.get(key) orelse return null;
+    return if (value == .string) value.string else null;
+}
+
+fn jsonNonNegIntArg(args: std.json.ObjectMap, key: []const u8) ?u64 {
+    const value = args.get(key) orelse return null;
+    if (value != .integer or value.integer < 0) return null;
+    return @intCast(value.integer);
+}
+
+const SocketObserver = struct {
+    allocator: Allocator,
+    sender: *event_bus.EventSender,
+
+    fn onStart(raw_ctx: *anyopaque, card: tools_mod.ToolCard) void {
+        const self_obs: *SocketObserver = @ptrCast(@alignCast(raw_ctx));
+        defer card.deinit(self_obs.allocator);
+        self_obs.sender.send(.started, card);
+    }
+
+    fn onFinish(raw_ctx: *anyopaque, card: tools_mod.ToolCard) void {
+        const self_obs: *SocketObserver = @ptrCast(@alignCast(raw_ctx));
+        defer card.deinit(self_obs.allocator);
+        self_obs.sender.send(.finished, card);
+    }
+};
+
+fn handleCodemodeTool(
+    allocator: Allocator,
+    io: Io,
+    ctx: ServerContext,
+    args_obj: ?std.json.ObjectMap,
+) !ToolCallOutput {
+    const args = args_obj orelse return errorToolOutput(allocator, "Missing arguments: code");
+    const code = jsonStringArg(args, "code") orelse "";
+    if (std.mem.trim(u8, code, " \t\r\n").len == 0) {
+        return errorToolOutput(allocator, "Expected non-empty string 'code' argument");
+    }
+
+    var sock_obs: SocketObserver = undefined;
+    var host_obs: ?codemode_mod.HostObserver = null;
+    if (ctx.event_sender) |sender| {
+        sock_obs = .{ .allocator = allocator, .sender = sender };
+        host_obs = .{
+            .ctx = &sock_obs,
+            .onToolStarted = SocketObserver.onStart,
+            .onToolFinished = SocketObserver.onFinish,
+        };
+    }
+    var cancelled = std.atomic.Value(bool).init(false);
+    const exec_res = try codemode_mod.execute(allocator, io, code, .{
+        .workspace = ctx.workspace,
+        .cancelled = &cancelled,
+        .mcp = ctx.mcp_manager,
+        .observer = host_obs,
+    });
+    return .{
+        .text = exec_res.value,
+        .is_error = exec_res.failed,
+    };
+}
+
+fn handleParkTool(
+    allocator: Allocator,
+    io: Io,
+    ctx: ServerContext,
+    args_obj: ?std.json.ObjectMap,
+) !ToolCallOutput {
+    const lot = ctx.parking_lot orelse return errorToolOutput(allocator, "Parking lot is unavailable");
+    const args_json = if (args_obj) |ao|
+        try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = ao }, .{})
+    else
+        try allocator.dupe(u8, "{}");
+    defer allocator.free(args_json);
+    var cancelled = std.atomic.Value(bool).init(false);
+    const exec = try tools_mod.executeToolCallWithParkingLot(allocator, io, .{
+        .id = @constCast("mcp_park"),
+        .name = @constCast("park"),
+        .arguments = args_json,
+    }, &cancelled, lot);
+    allocator.free(exec.output_preview);
+    return .{
+        .text = exec.output_json,
+        .is_error = !exec.ok,
+    };
+}
+
+fn handleRecallSearchTool(
+    allocator: Allocator,
+    io: Io,
+    workspace: Dir,
+    args_obj: ?std.json.ObjectMap,
+) !ToolCallOutput {
+    var opts = recall.QueryOptions{};
+    if (args_obj) |args| {
+        if (jsonStringArg(args, "query")) |q| opts.query = q;
+        if (args.get("limit")) |v| {
+            if (v == .integer and v.integer > 0) opts.limit = @intCast(@min(v.integer, 25));
+        }
+        if (jsonStringArg(args, "session_id")) |sid| {
+            if (sid.len > 0) opts.session_id = sid;
+        }
+        if (jsonStringArg(args, "git_branch")) |branch| {
+            if (branch.len > 0) opts.git_branch = branch;
+        }
+        if (jsonStringArg(args, "kind")) |kind_str| {
+            if (kind_str.len > 0) opts.kind = parseEventKind(kind_str);
+        }
+    }
+    const hits = try recall.search(allocator, io, workspace, opts);
+    defer {
+        for (hits) |h| h.deinit(allocator);
+        allocator.free(hits);
+    }
+
+    const HitJson = struct {
+        session_id: []const u8,
+        offset: u64,
+        seq: u64,
+        turn_id: ?u64,
+        timestamp_ms: i64,
+        kind: []const u8,
+        git_branch: ?[]const u8,
+        score: f64,
+        snippet: []const u8,
+        stdout_blob: ?[]const u8,
+        stderr_blob: ?[]const u8,
+    };
+    const rows = try allocator.alloc(HitJson, hits.len);
+    defer allocator.free(rows);
+    for (hits, 0..) |h, i| {
+        rows[i] = .{
+            .session_id = h.session_id,
+            .offset = h.offset,
+            .seq = h.seq,
+            .turn_id = h.turn_id,
+            .timestamp_ms = h.timestamp_ms,
+            .kind = @tagName(h.kind),
+            .git_branch = h.git_branch,
+            .score = h.score,
+            .snippet = h.snippet,
+            .stdout_blob = h.stdout_blob,
+            .stderr_blob = h.stderr_blob,
+        };
+    }
+    return .{ .text = try std.json.Stringify.valueAlloc(allocator, rows, .{}) };
+}
+
+fn handleRecallReadEventTool(
+    allocator: Allocator,
+    io: Io,
+    workspace: Dir,
+    args_obj: ?std.json.ObjectMap,
+) !ToolCallOutput {
+    const args = args_obj orelse return errorToolOutput(allocator, "Missing arguments: session_id and offset");
+    const sid = jsonStringArg(args, "session_id") orelse "";
+    const offset = jsonNonNegIntArg(args, "offset") orelse {
+        return errorToolOutput(allocator, "Expected string session_id and non-negative integer offset");
+    };
+    if (sid.len == 0) {
+        return errorToolOutput(allocator, "Expected string session_id and non-negative integer offset");
+    }
+    const loaded = try recall.readEvent(allocator, io, workspace, sid, offset);
+    defer loaded.deinit(allocator);
+    return .{ .text = try std.json.Stringify.valueAlloc(allocator, loaded.parsed.value, .{}) };
+}
+
+fn handleRecallReadTurnTool(
+    allocator: Allocator,
+    io: Io,
+    workspace: Dir,
+    args_obj: ?std.json.ObjectMap,
+) !ToolCallOutput {
+    const args = args_obj orelse return errorToolOutput(allocator, "Missing arguments: session_id and turn_id");
+    const sid = jsonStringArg(args, "session_id") orelse "";
+    const turn_id = jsonNonNegIntArg(args, "turn_id") orelse {
+        return errorToolOutput(allocator, "Expected string session_id and non-negative integer turn_id");
+    };
+    if (sid.len == 0) {
+        return errorToolOutput(allocator, "Expected string session_id and non-negative integer turn_id");
+    }
+    const events = try recall.readTurn(allocator, io, workspace, sid, turn_id);
+    defer {
+        for (events) |e| e.deinit(allocator);
+        allocator.free(events);
+    }
+    const records = try allocator.alloc(event_log.Record, events.len);
+    defer allocator.free(records);
+    for (events, 0..) |e, i| records[i] = e.parsed.value;
+    return .{ .text = try std.json.Stringify.valueAlloc(allocator, records, .{}) };
 }
 
 fn parseEventKind(name: []const u8) ?std.meta.Tag(event_log.Event) {

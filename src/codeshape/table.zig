@@ -400,22 +400,16 @@ pub fn appendFormattedTable(
     viewport_width: usize,
     quote_depth: usize,
 ) error{OutOfMemory}!bool {
-    if (raw_lines.len < 2) {
-        return false;
-    }
+    if (raw_lines.len < 2) return false;
 
     const delim_cells = try splitTableCells(allocator, raw_lines[1]);
     defer allocator.free(delim_cells);
-    if (delim_cells.len == 0) {
-        return false;
-    }
+    if (delim_cells.len == 0) return false;
 
     var parsed_aligns: std.ArrayList(TableAlign) = .empty;
     defer parsed_aligns.deinit(allocator);
     for (delim_cells) |cell| {
-        const alignment = parseTableDelimiterCell(cell) orelse {
-            return false;
-        };
+        const alignment = parseTableDelimiterCell(cell) orelse return false;
         try parsed_aligns.append(allocator, alignment);
     }
 
@@ -454,7 +448,34 @@ pub fn appendFormattedTable(
         }
     }
 
-    const sep_cols = (num_cols - 1) * 3;
+    if (!fitColumnWidths(col_widths, min_widths, viewport_width)) {
+        try appendStackedTable(allocator, out, parsed_rows.items, num_cols, viewport_width, quote_depth);
+        return true;
+    }
+
+    const wrapped_cols = try allocator.alloc([][]u8, num_cols);
+    defer allocator.free(wrapped_cols);
+
+    for (parsed_rows.items, 0..) |row_cells, row_index| {
+        try appendTableRow(
+            allocator,
+            out,
+            row_cells,
+            wrapped_cols,
+            col_widths,
+            alignments,
+            if (row_index == 0) .table_header else .table_row,
+            quote_depth,
+        );
+        if (row_index == 0) {
+            try appendTableHeaderDivider(allocator, out, col_widths, quote_depth);
+        }
+    }
+    return true;
+}
+
+fn fitColumnWidths(col_widths: []usize, min_widths: []usize, viewport_width: usize) bool {
+    const sep_cols = (col_widths.len - 1) * 3;
     var total_width = sep_cols;
     var min_total = sep_cols;
     for (col_widths, 0..) |w, col| {
@@ -463,100 +484,113 @@ pub fn appendFormattedTable(
         min_total += min_widths[col];
     }
 
-    if (total_width > viewport_width) {
-        if (viewport_width < min_total) {
-            try appendStackedTable(allocator, out, parsed_rows.items, num_cols, viewport_width, quote_depth);
-            return true;
-        }
-        while (total_width > viewport_width) {
-            var shrink_col: ?usize = null;
-            var best_excess: usize = 0;
-            for (col_widths, 0..) |w, col| {
-                if (w > min_widths[col]) {
-                    const excess = w - min_widths[col];
-                    if (excess > best_excess) {
-                        best_excess = excess;
-                        shrink_col = col;
-                    }
+    if (total_width <= viewport_width) return true;
+    if (viewport_width < min_total) return false;
+
+    while (total_width > viewport_width) {
+        var shrink_col: ?usize = null;
+        var best_excess: usize = 0;
+        for (col_widths, 0..) |w, col| {
+            if (w > min_widths[col]) {
+                const excess = w - min_widths[col];
+                if (excess > best_excess) {
+                    best_excess = excess;
+                    shrink_col = col;
                 }
             }
-            const col = shrink_col orelse break;
-            col_widths[col] -= 1;
-            total_width -= 1;
         }
-        if (total_width > viewport_width) {
-            try appendStackedTable(allocator, out, parsed_rows.items, num_cols, viewport_width, quote_depth);
-            return true;
-        }
+        const col = shrink_col orelse break;
+        col_widths[col] -= 1;
+        total_width -= 1;
+    }
+    return total_width <= viewport_width;
+}
+
+fn appendTableRow(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(ShapedRow),
+    row_cells: []const []const u8,
+    wrapped_cols: [][][]u8,
+    col_widths: []const usize,
+    alignments: []const TableAlign,
+    kind: @FieldType(ShapedRow, "kind"),
+    quote_depth: usize,
+) error{OutOfMemory}!void {
+    const num_cols = col_widths.len;
+    var wrapped_count: usize = 0;
+    defer {
+        for (wrapped_cols[0..wrapped_count]) |cell_lines| freeRows(allocator, cell_lines);
     }
 
-    const wrapped_cols = try allocator.alloc([][]u8, num_cols);
-    defer allocator.free(wrapped_cols);
+    var row_height: usize = 1;
+    for (0..num_cols) |col| {
+        const raw_cell = if (col < row_cells.len) row_cells[col] else "";
+        wrapped_cols[col] = try wrapTableCell(allocator, raw_cell, col_widths[col]);
+        wrapped_count = col + 1;
+        row_height = @max(row_height, wrapped_cols[col].len);
+    }
 
-    for (parsed_rows.items, 0..) |row_cells, row_index| {
-        var wrapped_count: usize = 0;
-        defer {
-            for (wrapped_cols[0..wrapped_count]) |cell_lines| freeRows(allocator, cell_lines);
-        }
+    for (0..row_height) |sub| {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(allocator);
 
-        var row_height: usize = 1;
         for (0..num_cols) |col| {
-            const raw_cell = if (col < row_cells.len) row_cells[col] else "";
-            wrapped_cols[col] = try wrapTableCell(allocator, raw_cell, col_widths[col]);
-            wrapped_count = col + 1;
-            row_height = @max(row_height, wrapped_cols[col].len);
+            if (col > 0) try buf.appendSlice(allocator, " │ ");
+            const cell_line = if (sub < wrapped_cols[col].len) wrapped_cols[col][sub] else "";
+            try appendAlignedCell(allocator, &buf, cell_line, col_widths[col], alignments[col]);
         }
 
-        for (0..row_height) |sub| {
-            var buf: std.ArrayList(u8) = .empty;
-            errdefer buf.deinit(allocator);
-
-            for (0..num_cols) |col| {
-                if (col > 0) try buf.appendSlice(allocator, " │ ");
-                const cell_line = if (sub < wrapped_cols[col].len) wrapped_cols[col][sub] else "";
-                const width = col_widths[col];
-                const cell_cols = renderedProseWidth(cell_line);
-                const pad = if (width > cell_cols) width - cell_cols else 0;
-
-                switch (alignments[col]) {
-                    .left => {
-                        try buf.appendSlice(allocator, cell_line);
-                        try buf.appendNTimes(allocator, ' ', pad);
-                    },
-                    .right => {
-                        try buf.appendNTimes(allocator, ' ', pad);
-                        try buf.appendSlice(allocator, cell_line);
-                    },
-                    .center => {
-                        const left_pad = pad / 2;
-                        const right_pad = pad - left_pad;
-                        try buf.appendNTimes(allocator, ' ', left_pad);
-                        try buf.appendSlice(allocator, cell_line);
-                        try buf.appendNTimes(allocator, ' ', right_pad);
-                    },
-                }
-            }
-
-            try out.append(allocator, .{
-                .text = try buf.toOwnedSlice(allocator),
-                .kind = if (row_index == 0) .table_header else .table_row,
-                .quote_depth = quote_depth,
-            });
-        }
-
-        if (row_index == 0) {
-            var divider: std.ArrayList(u8) = .empty;
-            errdefer divider.deinit(allocator);
-            for (col_widths, 0..) |w, col| {
-                if (col > 0) try divider.appendSlice(allocator, "─┼─");
-                for (0..w) |_| try divider.appendSlice(allocator, "─");
-            }
-            try out.append(allocator, .{
-                .text = try divider.toOwnedSlice(allocator),
-                .kind = .rule,
-                .quote_depth = quote_depth,
-            });
-        }
+        try out.append(allocator, .{
+            .text = try buf.toOwnedSlice(allocator),
+            .kind = kind,
+            .quote_depth = quote_depth,
+        });
     }
-    return true;
+}
+
+fn appendAlignedCell(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    cell_line: []const u8,
+    width: usize,
+    alignment: TableAlign,
+) error{OutOfMemory}!void {
+    const cell_cols = renderedProseWidth(cell_line);
+    const pad = if (width > cell_cols) width - cell_cols else 0;
+    switch (alignment) {
+        .left => {
+            try buf.appendSlice(allocator, cell_line);
+            try buf.appendNTimes(allocator, ' ', pad);
+        },
+        .right => {
+            try buf.appendNTimes(allocator, ' ', pad);
+            try buf.appendSlice(allocator, cell_line);
+        },
+        .center => {
+            const left_pad = pad / 2;
+            const right_pad = pad - left_pad;
+            try buf.appendNTimes(allocator, ' ', left_pad);
+            try buf.appendSlice(allocator, cell_line);
+            try buf.appendNTimes(allocator, ' ', right_pad);
+        },
+    }
+}
+
+fn appendTableHeaderDivider(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(ShapedRow),
+    col_widths: []const usize,
+    quote_depth: usize,
+) error{OutOfMemory}!void {
+    var divider: std.ArrayList(u8) = .empty;
+    errdefer divider.deinit(allocator);
+    for (col_widths, 0..) |w, col| {
+        if (col > 0) try divider.appendSlice(allocator, "─┼─");
+        for (0..w) |_| try divider.appendSlice(allocator, "─");
+    }
+    try out.append(allocator, .{
+        .text = try divider.toOwnedSlice(allocator),
+        .kind = .rule,
+        .quote_depth = quote_depth,
+    });
 }

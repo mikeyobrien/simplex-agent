@@ -148,126 +148,6 @@ pub fn searchHybrid(
     var total_docs: usize = 0;
     var total_len: usize = 0;
 
-    const ScanCtx = struct {
-        ca: Allocator,
-        opts: QueryOptions,
-        sid: []const u8,
-        is_recent_only: bool,
-        need_all_for_dense: bool,
-        query_tokens: []const []u8,
-        tf_scratch: []usize,
-        sess_df: []usize,
-        sess_docs: usize = 0,
-        sess_total_len: usize = 0,
-        session_branch: ?[]const u8 = null,
-        candidates: *std.ArrayList(Candidate),
-        global_cutoff: ?Candidate = null,
-
-        fn onRecord(self: *@This(), offset: event_log.Offset, rec: event_log.Record) !void {
-            const kind = std.meta.activeTag(rec.event);
-            if (kind == .session_start) {
-                if (rec.event.session_start.git_branch) |b| {
-                    self.session_branch = try self.ca.dupe(u8, b);
-                }
-                return;
-            }
-            if (!isIndexableKind(kind)) return;
-            if (self.opts.kind) |want_kind| {
-                if (kind != want_kind) return;
-            }
-            if (self.opts.after_ms) |after| {
-                if (rec.timestamp_ms < after) return;
-            }
-            if (self.opts.before_ms) |before| {
-                if (rec.timestamp_ms > before) return;
-            }
-            if (self.opts.git_branch) |want_branch| {
-                const cur_branch = self.session_branch orelse return;
-                if (!std.mem.eql(u8, cur_branch, want_branch)) return;
-            }
-            if (!hasIndexableText(rec.event)) return;
-
-            const turn_id = rec.turn_id orelse (if (kind == .user_request) offset else null);
-
-            if (self.is_recent_only) {
-                if (self.global_cutoff) |cut| {
-                    if (!isNewerKey(rec.timestamp_ms, self.sid, rec.seq, cut.timestamp_ms, cut.session_id, cut.seq)) {
-                        return;
-                    }
-                }
-                const snippet = try makeEventSnippet(self.ca, rec.event, max_snippet_bytes);
-                var stdout_blob: ?[]const u8 = null;
-                var stderr_blob: ?[]const u8 = null;
-                if (rec.event == .bash_result) {
-                    if (rec.event.bash_result.stdout_blob) |p| stdout_blob = try self.ca.dupe(u8, p);
-                    if (rec.event.bash_result.stderr_blob) |p| stderr_blob = try self.ca.dupe(u8, p);
-                }
-                try self.candidates.append(self.ca, .{
-                    .session_id = self.sid,
-                    .offset = offset,
-                    .seq = rec.seq,
-                    .turn_id = turn_id,
-                    .timestamp_ms = rec.timestamp_ms,
-                    .kind = kind,
-                    .git_branch = self.session_branch,
-                    .snippet = snippet,
-                    .stdout_blob = stdout_blob,
-                    .stderr_blob = stderr_blob,
-                });
-                return;
-            }
-
-            @memset(self.tf_scratch, 0);
-            const doc_len = scanEventTokens(rec.event, self.query_tokens, self.tf_scratch);
-            self.sess_docs += 1;
-            self.sess_total_len += doc_len;
-
-            var any_match = false;
-            for (self.tf_scratch, 0..) |count, qi| {
-                if (count > 0) {
-                    self.sess_df[qi] += 1;
-                    any_match = true;
-                }
-            }
-            if (!any_match and !self.need_all_for_dense) return;
-
-            const snippet = try makeEventSnippet(self.ca, rec.event, max_snippet_bytes);
-            const text: []const u8 = if (self.need_all_for_dense)
-                try extractEventText(self.ca, rec.event)
-            else
-                "";
-
-            var stdout_blob: ?[]const u8 = null;
-            var stderr_blob: ?[]const u8 = null;
-            if (rec.event == .bash_result) {
-                if (rec.event.bash_result.stdout_blob) |p| stdout_blob = try self.ca.dupe(u8, p);
-                if (rec.event.bash_result.stderr_blob) |p| stderr_blob = try self.ca.dupe(u8, p);
-            }
-
-            const tf_copy: []usize = if (any_match) blk: {
-                const buf = try self.ca.alloc(usize, self.tf_scratch.len);
-                @memcpy(buf, self.tf_scratch);
-                break :blk buf;
-            } else &.{};
-
-            try self.candidates.append(self.ca, .{
-                .session_id = self.sid,
-                .offset = offset,
-                .seq = rec.seq,
-                .turn_id = turn_id,
-                .timestamp_ms = rec.timestamp_ms,
-                .kind = kind,
-                .git_branch = self.session_branch,
-                .text = text,
-                .snippet = snippet,
-                .stdout_blob = stdout_blob,
-                .stderr_blob = stderr_blob,
-                .doc_len = doc_len,
-                .tf = tf_copy,
-            });
-        }
-    };
-
     for (session_ids) |sid| {
         if (opts.session_id) |only_sid| {
             if (!std.mem.eql(u8, sid, only_sid)) continue;
@@ -284,7 +164,7 @@ pub fn searchHybrid(
         else
             null;
 
-        var scan_ctx = ScanCtx{
+        var scan_ctx = SessionScanContext{
             .ca = ca,
             .opts = opts,
             .sid = sid_in_arena,
@@ -305,7 +185,7 @@ pub fn searchHybrid(
             &read_buf,
             &line_arena,
             &scan_ctx,
-            ScanCtx.onRecord,
+            SessionScanContext.onRecord,
         ) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
@@ -332,22 +212,161 @@ pub fn searchHybrid(
         return materializeHits(allocator, candidates.items, opts.limit, false);
     }
 
-    scoreBm25(candidates.items, total_docs, total_len, df);
+    return rankAndMaterializeHits(
+        allocator,
+        ca,
+        candidates.items,
+        trimmed_query,
+        total_docs,
+        total_len,
+        df,
+        opts.limit,
+        maybe_embedder,
+    );
+}
+
+const SessionScanContext = struct {
+    ca: Allocator,
+    opts: QueryOptions,
+    sid: []const u8,
+    is_recent_only: bool,
+    need_all_for_dense: bool,
+    query_tokens: []const []u8,
+    tf_scratch: []usize,
+    sess_df: []usize,
+    sess_docs: usize = 0,
+    sess_total_len: usize = 0,
+    session_branch: ?[]const u8 = null,
+    candidates: *std.ArrayList(Candidate),
+    global_cutoff: ?Candidate = null,
+
+    fn onRecord(self: *SessionScanContext, offset: event_log.Offset, rec: event_log.Record) !void {
+        const kind = std.meta.activeTag(rec.event);
+        if (kind == .session_start) {
+            if (rec.event.session_start.git_branch) |b| {
+                self.session_branch = try self.ca.dupe(u8, b);
+            }
+            return;
+        }
+        if (!self.matchesFilters(kind, rec)) return;
+
+        if (self.is_recent_only) {
+            if (self.global_cutoff) |cut| {
+                if (!isNewerKey(rec.timestamp_ms, self.sid, rec.seq, cut.timestamp_ms, cut.session_id, cut.seq)) {
+                    return;
+                }
+            }
+            try self.appendCandidate(offset, rec, kind, "", 0, &.{});
+            return;
+        }
+
+        @memset(self.tf_scratch, 0);
+        const doc_len = scanEventTokens(rec.event, self.query_tokens, self.tf_scratch);
+        self.sess_docs += 1;
+        self.sess_total_len += doc_len;
+
+        var any_match = false;
+        for (self.tf_scratch, 0..) |count, qi| {
+            if (count > 0) {
+                self.sess_df[qi] += 1;
+                any_match = true;
+            }
+        }
+        if (!any_match and !self.need_all_for_dense) return;
+
+        const text: []const u8 = if (self.need_all_for_dense)
+            try extractEventText(self.ca, rec.event)
+        else
+            "";
+        const tf_copy: []usize = if (any_match) blk: {
+            const buf = try self.ca.alloc(usize, self.tf_scratch.len);
+            @memcpy(buf, self.tf_scratch);
+            break :blk buf;
+        } else &.{};
+
+        try self.appendCandidate(offset, rec, kind, text, doc_len, tf_copy);
+    }
+
+    fn matchesFilters(self: *const SessionScanContext, kind: std.meta.Tag(event_log.Event), rec: event_log.Record) bool {
+        if (!isIndexableKind(kind)) return false;
+        if (self.opts.kind) |want_kind| {
+            if (kind != want_kind) return false;
+        }
+        if (self.opts.after_ms) |after| {
+            if (rec.timestamp_ms < after) return false;
+        }
+        if (self.opts.before_ms) |before| {
+            if (rec.timestamp_ms > before) return false;
+        }
+        if (self.opts.git_branch) |want_branch| {
+            const cur_branch = self.session_branch orelse return false;
+            if (!std.mem.eql(u8, cur_branch, want_branch)) return false;
+        }
+        return hasIndexableText(rec.event);
+    }
+
+    fn appendCandidate(
+        self: *SessionScanContext,
+        offset: event_log.Offset,
+        rec: event_log.Record,
+        kind: std.meta.Tag(event_log.Event),
+        text: []const u8,
+        doc_len: usize,
+        tf: []usize,
+    ) !void {
+        const turn_id = rec.turn_id orelse (if (kind == .user_request) offset else null);
+        const snippet = try makeEventSnippet(self.ca, rec.event, max_snippet_bytes);
+        var stdout_blob: ?[]const u8 = null;
+        var stderr_blob: ?[]const u8 = null;
+        if (rec.event == .bash_result) {
+            if (rec.event.bash_result.stdout_blob) |p| stdout_blob = try self.ca.dupe(u8, p);
+            if (rec.event.bash_result.stderr_blob) |p| stderr_blob = try self.ca.dupe(u8, p);
+        }
+        try self.candidates.append(self.ca, .{
+            .session_id = self.sid,
+            .offset = offset,
+            .seq = rec.seq,
+            .turn_id = turn_id,
+            .timestamp_ms = rec.timestamp_ms,
+            .kind = kind,
+            .git_branch = self.session_branch,
+            .text = text,
+            .snippet = snippet,
+            .stdout_blob = stdout_blob,
+            .stderr_blob = stderr_blob,
+            .doc_len = doc_len,
+            .tf = tf,
+        });
+    }
+};
+
+fn rankAndMaterializeHits(
+    allocator: Allocator,
+    ca: Allocator,
+    candidates: []Candidate,
+    trimmed_query: []const u8,
+    total_docs: usize,
+    total_len: usize,
+    df: []const usize,
+    limit: usize,
+    maybe_embedder: ?Embedder,
+) ![]Hit {
+    scoreBm25(candidates, total_docs, total_len, df);
 
     var has_dense = false;
     if (maybe_embedder) |embedder| {
-        if (scoreDense(allocator, candidates.items, trimmed_query, embedder)) {
+        if (scoreDense(allocator, candidates, trimmed_query, embedder)) {
             has_dense = true;
         } else |_| {}
     }
 
     if (has_dense) {
-        try fuseRrf(ca, candidates.items);
+        try fuseRrf(ca, candidates);
     } else {
-        for (candidates.items) |*c| c.combined_score = c.bm25_score;
+        for (candidates) |*c| c.combined_score = c.bm25_score;
     }
 
-    std.mem.sort(Candidate, candidates.items, {}, struct {
+    std.mem.sort(Candidate, candidates, {}, struct {
         fn better(_: void, a: Candidate, b: Candidate) bool {
             if (a.combined_score != b.combined_score) return a.combined_score > b.combined_score;
             if (a.timestamp_ms != b.timestamp_ms) return a.timestamp_ms > b.timestamp_ms;
@@ -355,7 +374,7 @@ pub fn searchHybrid(
         }
     }.better);
 
-    return materializeHits(allocator, candidates.items, opts.limit, true);
+    return materializeHits(allocator, candidates, limit, true);
 }
 
 fn isNewerKey(
