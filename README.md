@@ -1,8 +1,42 @@
 # simplex
 
-simplex is a terminal coding agent written in Zig. Its public repository and executable use the name `simplex-agent`.
+[![CI](https://github.com/mikeyobrien/simplex-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/mikeyobrien/simplex-agent/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mikeyobrien/simplex-agent)](https://github.com/mikeyobrien/simplex-agent/releases)
+[![License](https://img.shields.io/github/license/mikeyobrien/simplex-agent)](LICENSE)
+
+A one-fold terminal coding agent written in Zig, built around Rich Sutton's [Bitter Lesson](http://www.incompleteideas.net/IncIdeas/BitterLesson.html).
+
+![simplex terminal session showing a collapsed codemode card and CodeShape reply](docs/assets/banner.png)
+
+*Simplex*, Latin for "one-fold": single and uncompounded, the opposite of *complex* ("braided together").
+
+The Bitter Lesson observes that general methods scale with compute while hand-engineered scaffolding ages out. Coding harnesses tend to grow heavier over time, accumulating dozens of narrow tool schemas, rigid workflows, and workarounds for yesterday's model quirks. Simplex goes the other direction: code mode with two tools, a ~300-word base prompt, and one lossless workspace journal. As models get better, the agent gets better without the harness getting in the way.
+
+
+## Why one-fold
+
+1. **Code mode, two tools, ~300-word prompt.** Out of the box, Simplex exposes just two tools (`codemode` and `park`) and a ~300-word base system prompt (plus your workspace's `AGENTS.md`). Inside `codemode`, the model writes code in an embedded JavaScript sandbox with `bash(command)`, `recall(query, limit)`, and lazy `mcp.{servers, search, describe, call}` discovery. It composes commands, branches on output, and returns only what matters in one turn. Assistant prose is never executed.
+
+   ```js
+   // Search workspace history, inspect changes, and return stderr only on failure
+   const prior = recall("bedrock sigv4", 3);
+   const diff = bash("git diff --stat");
+   const check = bash("zig build test");
+   return {
+     priorCount: prior.length,
+     diff: diff.stdout,
+     passed: check.exitCode === 0,
+     stderr: check.exitCode === 0 ? "" : check.stderr,
+   };
+   ```
+
+2. **One lossless workspace journal.** Every prompt, reply, script execution, and tool output is recorded under `.simplex/sessions/` (with large or binary outputs stored alongside in `.simplex/blobs/`). Past sessions stay searchable from inside the agent via `recall()`.
+
+3. **Built to protect your attention.** Prose breaks at natural clause boundaries with [CodeShape](https://codeshape.vercel.app/) so dense replies scan cleanly instead of turning into a wall of text. Tool runs stay collapsed to a single quiet line until you expand them (`Ctrl+O`), and you can park follow-up thoughts mid-turn without interrupting active work.
 
 ## Install
+
+The public repository and compiled executable use the name `simplex-agent`.
 
 Install the latest prebuilt binary (macOS arm64/amd64, Linux arm64/amd64) with SHA-256 verification:
 
@@ -26,42 +60,51 @@ zig build
 zig build run
 ```
 
-Zig downloads the pinned QuickJS-ng source on the first build with an empty cache. Subsequent builds reuse the cached source. The compiled executable is written to `zig-out/bin/simplex-agent`.
+Zig downloads pinned dependencies on the first build with an empty cache and reuses them on subsequent builds. The compiled binary is written to `zig-out/bin/simplex-agent`.
 
 ## Providers & model selection
 
-Simplex ships with **no hardcoded default model or endpoint**. Configure a provider and select a model via environment variables, CLI flags, `.simplex/config.json` (`simplex-agent config`), or interactively inside the TUI (`/provider`, `/models`, `/model <id>`):
+Configure a provider and select a model via environment variables, CLI flags, `.simplex/config.json` (`simplex-agent config`), or interactively inside the TUI (`/provider`, `/models`, `/model <id>`).
 
-- **Amazon Bedrock (`--provider bedrock`)**
-  Unified provider supporting both Bedrock Runtime (`ConverseStream`: Anthropic Claude, Amazon Nova, Meta Llama, Cohere, Mistral, cross-region inference profiles `us.*`/`eu.*`/`global.*`) and Bedrock Mantle (OpenAI-compatible open-weight models like GPT-OSS, Qwen, GLM, DeepSeek, Kimi) automatically behind one interface. `/models` merges both catalogs and routes each model to the right Bedrock surface automatically. Authenticates with `AWS_BEARER_TOKEN_BEDROCK` or standard AWS IAM/CLI credentials (`aws login`, `AWS_PROFILE`, env keys) via SigV4, with explicit `maxTokens` (`SIMPLEX_BEDROCK_MAX_TOKENS`, default `8192`).
-  ```sh
-  export AWS_REGION=us-east-1
-  # Authenticate with a Bedrock API key OR standard AWS IAM/CLI credentials:
-  export AWS_BEARER_TOKEN_BEDROCK=your-bedrock-api-key
-  simplex-agent --provider bedrock
-  # Inside the TUI: /models then /model <id> (or pass -m <model-id>)
-  ```
-- **OpenAI & OpenAI-compatible endpoints (`--provider openai`)**
-  ```sh
-  # OpenAI API (defaults to https://api.openai.com/v1 when OPENAI_API_KEY is set):
-  export OPENAI_API_KEY=your-api-key
-  simplex-agent   # then /models and /model <id>
+### Amazon Bedrock (`--provider bedrock`)
 
-  # Or any OpenAI-compatible server (vLLM, Ollama, OpenRouter, etc.):
-  export SIMPLEX_BASE_URL=http://localhost:8000/v1
-  export SIMPLEX_MODEL=your-model-name
-  export SIMPLEX_API_KEY=your-api-key # optional for local servers
-  ```
-- **ChatGPT OAuth (`--provider chatgpt`)**
-  ```sh
-  simplex-agent login        # or run /login directly inside the TUI
-  simplex-agent --provider chatgpt
-  # Inside the TUI: /models [filter] then /model <id> (persists automatically)
-  ```
-- **ACP frontend (`--provider agy`)**
-  ```sh
-  simplex-agent --provider agy   # override binary via SIMPLEX_AGY_BIN
-  ```
+Unified provider covering both Bedrock Runtime (`ConverseStream`: Anthropic Claude, Amazon Nova, Meta Llama, Cohere, Mistral, and cross-region inference profiles `us.*`/`eu.*`/`global.*`) and Bedrock Mantle (OpenAI-compatible open-weight models including GPT-OSS, Qwen, GLM, DeepSeek, and Kimi). `/models` merges both catalogs and routes each model automatically. Authenticates with `AWS_BEARER_TOKEN_BEDROCK` or standard AWS IAM/CLI credentials (`aws login`, `AWS_PROFILE`, env keys) via SigV4, with explicit `maxTokens` (`SIMPLEX_BEDROCK_MAX_TOKENS`, default `8192`).
+
+```sh
+export AWS_REGION=us-east-1
+export AWS_BEARER_TOKEN_BEDROCK=your-bedrock-api-key   # or standard AWS IAM/CLI credentials
+simplex-agent --provider bedrock
+# Inside the TUI: /models then /model <id> (or pass -m <model-id>)
+```
+
+### OpenAI & OpenAI-compatible endpoints (`--provider openai`)
+
+```sh
+# OpenAI API (defaults to https://api.openai.com/v1 when OPENAI_API_KEY is set)
+export OPENAI_API_KEY=your-api-key
+simplex-agent   # then /models and /model <id>
+
+# Local or third-party servers (vLLM, Ollama, OpenRouter, etc.)
+export SIMPLEX_BASE_URL=http://localhost:8000/v1
+export SIMPLEX_MODEL=your-model-name
+export SIMPLEX_API_KEY=your-api-key   # optional for local servers
+```
+
+### ChatGPT OAuth (`--provider chatgpt`)
+
+```sh
+simplex-agent login        # or run /login inside the TUI
+simplex-agent --provider chatgpt
+# Inside the TUI: /models [filter] then /model <id> (persists automatically)
+```
+
+### ACP frontend (`--provider agy`)
+
+Runs Simplex as a TUI frontend for an external ACP agent while routing execution through `simplex-agent mcp serve` so tool calls, prose formatting, and session telemetry stay unified.
+
+```sh
+simplex-agent --provider agy   # override binary via SIMPLEX_AGY_BIN
+```
 
 ## Usage
 
@@ -72,13 +115,35 @@ simplex-agent --provider bedrock -m <model-id>     # Explicit provider and model
 simplex-agent --effort high                        # none|minimal|low|medium|high|xhigh
 simplex-agent --layout calm                        # ordinary|clause_breaks|codeshape|calm
 simplex-agent mcp serve                            # Expose Simplex codemode & recall over stdio MCP
+simplex-agent config                               # Inspect or edit .simplex/config.json
 simplex-agent --help                               # Full CLI and environment reference
 ```
 
-### Codemode, MCP, and durable journals
+Configure external MCP servers in `~/.simplex/mcp.json`, `.mcp.json`, or `.simplex/mcp.json`, and inspect or refresh them live with `/mcp`.
 
-- **QuickJS `codemode`:** Models execute JavaScript inside a sandboxed QuickJS-ng runtime with synchronous `bash(command)`, `recall(query, limit)`, and lazy `mcp.{servers, search, describe, call}` host functions. Configure MCP servers in `~/.simplex/mcp.json`, `.mcp.json`, or `.simplex/mcp.json`, and manage them interactively with `/mcp`.
-- **Lossless session journal:** Prompts, replies, executions, and tool outputs are written to per-session JSONL files under `.simplex/sessions/<uuidv7>.jsonl` in the launch directory, spilling outputs larger than 32 KiB (or binary output) losslessly to `.simplex/blobs/<sha256>`. Multiple sessions can run concurrently in the same workspace. On restart, a Bash or MCP call with no recorded result in an inactive session is reported by session ID and offset as **outcome unknown** and is never rerun automatically.
+### Interactive commands
+
+| Command | Action |
+| --- | --- |
+| `/provider`, `/models`, `/model <id>` | Switch provider, browse catalogs, and select a model |
+| `/effort <level>`, `/reasoning [on\|off]` | Adjust reasoning effort and visibility |
+| `/layout <mode>`, `/tool-reasoning <mode>` | Switch prose (`codeshape`, `calm`, `clause_breaks`, `ordinary`) and tool-card layouts |
+| `/mcp` | Inspect, refresh, list tools on, or stop lazy MCP servers |
+| `/recall <query>` | Search past workspace sessions from the local journal |
+| `/hotspots`, `/stats [session\|project\|global]` | View workspace activity and read-only session telemetry |
+| `/config`, `/status`, `/clear`, `/help` | Manage settings, inspect session state, start fresh, or list commands |
+
+## Further reading
+
+| Document | Topic |
+| --- | --- |
+| [VISION.md](VISION.md) | Native and ACP execution modes |
+| [docs/architecture.md](docs/architecture.md) | Process boundaries and core invariants |
+| [docs/codeshape.md](docs/codeshape.md) | CodeShape terminal prose renderer |
+| [docs/mcp.md](docs/mcp.md) | Lazy MCP discovery inside `codemode` |
+| [docs/loop-guard.md](docs/loop-guard.md) | Why Simplex avoids fixed step caps |
+| [docs/recall-efficiency.md](docs/recall-efficiency.md) | Journal search and bounded reads |
+| [docs/eval.md](docs/eval.md) | Local harness evaluation |
 
 ## Development
 
@@ -90,7 +155,7 @@ zig build
 
 ### Cutting a release
 
-Tagging `v*` triggers [.github/workflows/release.yml](.github/workflows/release.yml), which runs lint + tests on Linux and macOS, cross-compiles all four release archives (`darwin-arm64`, `darwin-amd64`, `linux-amd64`, `linux-arm64`) with `SHA256SUMS.txt`, and publishes a GitHub Release:
+Tagging `v*` triggers [.github/workflows/release.yml](.github/workflows/release.yml), which runs lint and tests on Linux and macOS, cross-compiles all four release archives (`darwin-arm64`, `darwin-amd64`, `linux-amd64`, `linux-arm64`) with `SHA256SUMS.txt`, and publishes a GitHub Release:
 
 ```sh
 git tag v0.1.0
@@ -99,6 +164,11 @@ git push origin v0.1.0
 
 You can also trigger a release manually via `gh workflow run release.yml -f tag=v0.1.0`.
 
+## Acknowledgements
+
+- [Pi](https://github.com/badlogic/pi-mono) inspired much of Simplex's minimal harness design, lazy MCP discovery, and interactive loop.
+- [CodeShape](https://codeshape.vercel.app/) by [@oynickj](https://x.com/oynickj) inspired Simplex's clause-shaped terminal prose renderer.
+
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
