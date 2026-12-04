@@ -215,6 +215,91 @@ pub fn parseCallbackTarget(allocator: std.mem.Allocator, target: []const u8) err
     } };
 }
 
+pub fn parsePastedCallback(
+    allocator: std.mem.Allocator,
+    raw_input: []const u8,
+    expected_state: []const u8,
+) OAuthError!?[]u8 {
+    const trimmed = std.mem.trim(u8, raw_input, " \t\r\n\"'<>");
+    if (trimmed.len == 0) return null;
+
+    if (std.mem.indexOfScalar(u8, trimmed, '?')) |q_idx| {
+        const after_q = trimmed[q_idx + 1 ..];
+        const query = if (std.mem.indexOfScalar(u8, after_q, '#')) |hash_idx|
+            after_q[0..hash_idx]
+        else
+            after_q;
+        return try parseQueryCode(allocator, query, expected_state);
+    }
+
+    if (std.mem.indexOf(u8, trimmed, "code=") != null or std.mem.indexOf(u8, trimmed, "error=") != null) {
+        const query = if (std.mem.indexOfScalar(u8, trimmed, '#')) |hash_idx|
+            trimmed[0..hash_idx]
+        else
+            trimmed;
+        return try parseQueryCode(allocator, query, expected_state);
+    }
+
+    if (std.mem.indexOfScalar(u8, trimmed, '#')) |hash_idx| {
+        const raw_code = trimmed[0..hash_idx];
+        const raw_state = trimmed[hash_idx + 1 ..];
+        if (raw_code.len == 0) return error.CallbackFailed;
+        if (raw_state.len > 0 and !std.mem.eql(u8, raw_state, expected_state)) {
+            return error.StateMismatch;
+        }
+        return try decodeUrlComponent(allocator, raw_code);
+    }
+
+    if (std.mem.indexOfAny(u8, trimmed, " \t/\\:") != null) {
+        return error.CallbackFailed;
+    }
+
+    return try allocator.dupe(u8, trimmed);
+}
+
+fn parseQueryCode(
+    allocator: std.mem.Allocator,
+    query: []const u8,
+    expected_state: []const u8,
+) OAuthError![]u8 {
+    var code: ?[]u8 = null;
+    errdefer if (code) |v| allocator.free(v);
+    var state: ?[]u8 = null;
+    defer if (state) |v| allocator.free(v);
+    var err_code: ?[]u8 = null;
+    defer if (err_code) |v| allocator.free(v);
+
+    var pairs = std.mem.splitScalar(u8, query, '&');
+    while (pairs.next()) |pair| {
+        if (pair.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        const key = pair[0..eq];
+        const raw_val = pair[eq + 1 ..];
+
+        if (std.mem.eql(u8, key, "code") and code == null) {
+            code = try decodeUrlComponent(allocator, raw_val);
+        } else if (std.mem.eql(u8, key, "state") and state == null) {
+            state = try decodeUrlComponent(allocator, raw_val);
+        } else if (std.mem.eql(u8, key, "error") and err_code == null) {
+            err_code = try decodeUrlComponent(allocator, raw_val);
+        }
+    }
+
+    if (err_code != null) return error.AuthorizationDenied;
+
+    const found_code = code orelse return error.CallbackFailed;
+    if (found_code.len == 0) return error.CallbackFailed;
+
+    if (state) |found_state| {
+        if (found_state.len > 0 and !std.mem.eql(u8, found_state, expected_state)) {
+            return error.StateMismatch;
+        }
+    }
+
+    code = null;
+    return found_code;
+}
+
 pub fn extractJwtClaims(allocator: std.mem.Allocator, jwt: []const u8) error{OutOfMemory}!JwtClaims {
     var parts = std.mem.splitScalar(u8, jwt, '.');
     _ = parts.next() orelse return .{};
@@ -538,18 +623,23 @@ pub fn loginInteractive(
     defer allocator.free(auth_url);
 
     const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", config.callback_port);
-    var server = try address.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
+    var maybe_server: ?std.Io.net.Server = address.listen(io, .{ .reuse_address = true }) catch null;
+    defer if (maybe_server) |*server| server.deinit(io);
 
     try writeStdout(io, "Open this URL in your browser to sign in to ChatGPT:\n");
     try writeStdout(io, auth_url);
-    try writeStdout(io, "\nWaiting for OAuth callback...\n");
+    if (maybe_server != null) {
+        try writeStdout(io, "\nWaiting for OAuth callback (or paste the redirect URL here and press Enter)...\n");
+    } else {
+        try writeStdout(io, "\nLocal callback port unavailable. Paste the redirect URL (or code) here and press Enter:\n");
+    }
 
     if (launch_browser) {
         tryOpenBrowser(io, auth_url);
     }
 
-    const code = try waitForCallbackCode(allocator, io, &server, &pkce.state);
+    const server_ptr: ?*std.Io.net.Server = if (maybe_server != null) &maybe_server.? else null;
+    const code = try waitForCallbackCode(allocator, io, server_ptr, std.posix.STDIN_FILENO, &pkce.state);
     defer allocator.free(code);
 
     const creds = try exchangeAuthorizationCode(allocator, io, config, code, &pkce.verifier);
@@ -562,59 +652,161 @@ pub fn loginInteractive(
 fn waitForCallbackCode(
     allocator: std.mem.Allocator,
     io: std.Io,
-    server: *std.Io.net.Server,
+    maybe_server: ?*std.Io.net.Server,
+    stdin_fd: std.posix.fd_t,
     expected_state: []const u8,
 ) ![]u8 {
+    var stdin_open = stdin_fd >= 0;
+    var stdin_buf: std.ArrayList(u8) = .empty;
+    defer stdin_buf.deinit(allocator);
+
     while (true) {
-        const stream = try server.accept(io);
-        defer stream.close(io);
+        var poll_fds: [2]std.posix.pollfd = undefined;
+        var poll_len: usize = 0;
+        var server_slot: ?usize = null;
+        var stdin_slot: ?usize = null;
 
-        var read_buf: [4096]u8 = undefined;
-        var write_buf: [4096]u8 = undefined;
-        var net_reader = stream.reader(io, &read_buf);
-        var net_writer = stream.writer(io, &write_buf);
-        var http_server = std.http.Server.init(&net_reader.interface, &net_writer.interface);
-
-        var request = http_server.receiveHead() catch continue;
-        const parsed = try parseCallbackTarget(allocator, request.head.target);
-        defer parsed.deinit(allocator);
-
-        switch (parsed) {
-            .ignored => {
-                request.respond("Not found\n", .{
-                    .status = .not_found,
-                    .extra_headers = &.{.{ .name = "content-type", .value = "text/plain; charset=utf-8" }},
-                }) catch {};
-            },
-            .invalid => {
-                request.respond(errorHtml("Missing OAuth authorization code."), .{
-                    .status = .bad_request,
-                    .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }},
-                }) catch {};
-                return error.CallbackFailed;
-            },
-            .denied => {
-                request.respond(errorHtml("Sign-in was cancelled or denied."), .{
-                    .status = .bad_request,
-                    .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }},
-                }) catch {};
-                return error.AuthorizationDenied;
-            },
-            .authorized => |auth| {
-                if (!std.mem.eql(u8, auth.state, expected_state)) {
-                    request.respond(errorHtml("OAuth state mismatch. Please retry login."), .{
-                        .status = .bad_request,
-                        .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }},
-                    }) catch {};
-                    return error.StateMismatch;
-                }
-                request.respond(successHtml(), .{
-                    .status = .ok,
-                    .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }},
-                }) catch {};
-                return allocator.dupe(u8, auth.code);
-            },
+        if (maybe_server) |server| {
+            server_slot = poll_len;
+            poll_fds[poll_len] = .{
+                .fd = server.socket.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            };
+            poll_len += 1;
         }
+        if (stdin_open) {
+            stdin_slot = poll_len;
+            poll_fds[poll_len] = .{
+                .fd = stdin_fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            };
+            poll_len += 1;
+        }
+
+        if (poll_len == 0) return error.CallbackFailed;
+
+        const ready = std.posix.poll(poll_fds[0..poll_len], -1) catch return error.CallbackFailed;
+        if (ready == 0) continue;
+
+        if (server_slot) |slot| {
+            if ((poll_fds[slot].revents & std.posix.POLL.IN) != 0) {
+                if (try acceptSingleCallback(allocator, io, maybe_server.?, expected_state)) |code| {
+                    return code;
+                }
+            }
+        }
+
+        if (stdin_slot) |slot| {
+            const revents = poll_fds[slot].revents;
+            if ((revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                var chunk: [1024]u8 = undefined;
+                const count = std.posix.read(stdin_fd, &chunk) catch 0;
+                if (count == 0) {
+                    stdin_open = false;
+                    if (stdin_buf.items.len > 0) {
+                        if (try consumePastedLine(allocator, io, stdin_buf.items, expected_state)) |code| {
+                            return code;
+                        }
+                        stdin_buf.clearRetainingCapacity();
+                    }
+                } else {
+                    try stdin_buf.appendSlice(allocator, chunk[0..count]);
+                    while (std.mem.indexOfScalar(u8, stdin_buf.items, '\n')) |nl| {
+                        const line = try allocator.dupe(u8, stdin_buf.items[0..nl]);
+                        defer allocator.free(line);
+
+                        const remaining = stdin_buf.items.len - (nl + 1);
+                        if (remaining > 0) {
+                            std.mem.copyForwards(u8, stdin_buf.items[0..remaining], stdin_buf.items[nl + 1 ..]);
+                        }
+                        stdin_buf.items.len = remaining;
+
+                        if (try consumePastedLine(allocator, io, line, expected_state)) |code| {
+                            return code;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn consumePastedLine(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    line: []const u8,
+    expected_state: []const u8,
+) !?[]u8 {
+    return parsePastedCallback(allocator, line, expected_state) catch |err| switch (err) {
+        error.CallbackFailed => {
+            try writeStdout(io, "Could not parse callback URL or code. Paste the full redirect URL and press Enter:\n");
+            return null;
+        },
+        error.StateMismatch => {
+            try writeStdout(io, "OAuth state mismatch. Paste the redirect URL from this login session:\n");
+            return null;
+        },
+        else => return err,
+    };
+}
+
+fn acceptSingleCallback(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    server: *std.Io.net.Server,
+    expected_state: []const u8,
+) !?[]u8 {
+    const stream = try server.accept(io);
+    defer stream.close(io);
+
+    var read_buf: [4096]u8 = undefined;
+    var write_buf: [4096]u8 = undefined;
+    var net_reader = stream.reader(io, &read_buf);
+    var net_writer = stream.writer(io, &write_buf);
+    var http_server = std.http.Server.init(&net_reader.interface, &net_writer.interface);
+
+    var request = http_server.receiveHead() catch return null;
+    const parsed = try parseCallbackTarget(allocator, request.head.target);
+    defer parsed.deinit(allocator);
+
+    switch (parsed) {
+        .ignored => {
+            request.respond("Not found\n", .{
+                .status = .not_found,
+                .extra_headers = &.{.{ .name = "content-type", .value = "text/plain; charset=utf-8" }},
+            }) catch {};
+            return null;
+        },
+        .invalid => {
+            request.respond(errorHtml("Missing OAuth authorization code."), .{
+                .status = .bad_request,
+                .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }},
+            }) catch {};
+            return error.CallbackFailed;
+        },
+        .denied => {
+            request.respond(errorHtml("Sign-in was cancelled or denied."), .{
+                .status = .bad_request,
+                .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }},
+            }) catch {};
+            return error.AuthorizationDenied;
+        },
+        .authorized => |auth| {
+            if (!std.mem.eql(u8, auth.state, expected_state)) {
+                request.respond(errorHtml("OAuth state mismatch. Please retry login."), .{
+                    .status = .bad_request,
+                    .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }},
+                }) catch {};
+                return error.StateMismatch;
+            }
+            request.respond(successHtml(), .{
+                .status = .ok,
+                .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }},
+            }) catch {};
+            return try allocator.dupe(u8, auth.code);
+        },
     }
 }
 
@@ -733,6 +925,44 @@ test "parses OAuth callback query parameters, denies errors, and ignores unrelat
     const invalid = try parseCallbackTarget(allocator, "/auth/callback?state=only");
     defer invalid.deinit(allocator);
     try std.testing.expect(invalid == .invalid);
+}
+
+test "parses pasted redirect URL, query string, code#state, and bare code while rejecting mismatched state" {
+    const allocator = std.testing.allocator;
+
+    const full_url = (try parsePastedCallback(
+        allocator,
+        "  \"http://localhost:1455/auth/callback?code=abc%2F1&state=expected_st#done\" \n",
+        "expected_st",
+    )).?;
+    defer allocator.free(full_url);
+    try std.testing.expectEqualStrings("abc/1", full_url);
+
+    const query_only = (try parsePastedCallback(allocator, "code=q_code&state=expected_st", "expected_st")).?;
+    defer allocator.free(query_only);
+    try std.testing.expectEqualStrings("q_code", query_only);
+
+    const hash_pair = (try parsePastedCallback(allocator, "hash_code#expected_st", "expected_st")).?;
+    defer allocator.free(hash_pair);
+    try std.testing.expectEqualStrings("hash_code", hash_pair);
+
+    const bare = (try parsePastedCallback(allocator, "bare_code_123", "expected_st")).?;
+    defer allocator.free(bare);
+    try std.testing.expectEqualStrings("bare_code_123", bare);
+
+    try std.testing.expect((try parsePastedCallback(allocator, "   \r\n", "expected_st")) == null);
+    try std.testing.expectError(
+        error.StateMismatch,
+        parsePastedCallback(allocator, "http://localhost:1455/auth/callback?code=ok&state=wrong", "expected_st"),
+    );
+    try std.testing.expectError(
+        error.AuthorizationDenied,
+        parsePastedCallback(allocator, "http://localhost:1455/auth/callback?error=access_denied&state=expected_st", "expected_st"),
+    );
+    try std.testing.expectError(
+        error.CallbackFailed,
+        parsePastedCallback(allocator, "https://example.com/no-code", "expected_st"),
+    );
 }
 
 test "extracts chatgpt_account_id and email from JWT payload claims" {
