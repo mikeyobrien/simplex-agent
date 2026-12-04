@@ -310,38 +310,34 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         return null;
     }
 
-    if (parseSgrWheel(params, final_byte)) |direction| {
-        return .{ .scroll = direction };
-    }
-
-    if (parseSgrMouse(params, final_byte)) |mouse| {
-        return .{ .mouse = mouse };
+    if (parseSgrPacket(params, final_byte)) |packet| {
+        if (decodeSgrWheel(packet)) |direction| return .{ .scroll = direction };
+        if (decodeSgrMouse(packet)) |mouse| return .{ .mouse = mouse };
     }
 
     return null;
 }
 
-pub fn parseSgrWheel(params: []const u8, final_byte: u8) ?ScrollDirection {
-    if (final_byte != 'M') return null;
-    if (params.len < 6 or params[0] != '<') return null;
+const SgrPacket = struct {
+    cb: u16,
+    col: usize,
+    row: usize,
+    released: bool,
 
-    var parts = std.mem.splitScalar(u8, params[1..], ';');
-    const cb_text = parts.next() orelse return null;
-    _ = parts.next() orelse return null;
-    _ = parts.next() orelse return null;
-    if (parts.next() != null) return null;
+    fn isWheel(self: SgrPacket) bool {
+        return (self.cb & 64) != 0;
+    }
 
-    const cb = std.fmt.parseInt(u16, cb_text, 10) catch return null;
-    if ((cb & 64) == 0) return null;
+    fn button(self: SgrPacket) u16 {
+        return self.cb & 0x03;
+    }
 
-    return switch (cb & 0x03) {
-        0 => .up_wheel,
-        1 => .down_wheel,
-        else => null,
-    };
-}
+    fn isMotion(self: SgrPacket) bool {
+        return (self.cb & 32) != 0;
+    }
+};
 
-pub fn parseSgrMouse(params: []const u8, final_byte: u8) ?MouseEvent {
+fn parseSgrPacket(params: []const u8, final_byte: u8) ?SgrPacket {
     if (final_byte != 'M' and final_byte != 'm') return null;
     if (params.len < 6 or params[0] != '<') return null;
 
@@ -355,25 +351,49 @@ pub fn parseSgrMouse(params: []const u8, final_byte: u8) ?MouseEvent {
     const cx = std.fmt.parseInt(usize, cx_text, 10) catch return null;
     const cy = std.fmt.parseInt(usize, cy_text, 10) catch return null;
 
-    const is_wheel = (cb & 64) != 0;
-    if (is_wheel) return null;
+    return .{
+        .cb = cb,
+        .col = cx -| 1,
+        .row = cy -| 1,
+        .released = final_byte == 'm',
+    };
+}
 
-    const button = cb & 0x03;
-    if (button != 0) return null;
+fn decodeSgrWheel(packet: SgrPacket) ?ScrollDirection {
+    if (packet.released or !packet.isWheel()) return null;
 
-    const is_motion = (cb & 32) != 0;
-    const kind: MouseKind = if (final_byte == 'm')
+    return switch (packet.button()) {
+        0 => .up_wheel,
+        1 => .down_wheel,
+        else => null,
+    };
+}
+
+fn decodeSgrMouse(packet: SgrPacket) ?MouseEvent {
+    if (packet.isWheel() or packet.button() != 0) return null;
+
+    const kind: MouseKind = if (packet.released)
         .release
-    else if (is_motion)
+    else if (packet.isMotion())
         .drag
     else
         .press;
 
     return .{
         .kind = kind,
-        .row = cy -| 1,
-        .col = cx -| 1,
+        .row = packet.row,
+        .col = packet.col,
     };
+}
+
+pub fn parseSgrWheel(params: []const u8, final_byte: u8) ?ScrollDirection {
+    const packet = parseSgrPacket(params, final_byte) orelse return null;
+    return decodeSgrWheel(packet);
+}
+
+pub fn parseSgrMouse(params: []const u8, final_byte: u8) ?MouseEvent {
+    const packet = parseSgrPacket(params, final_byte) orelse return null;
+    return decodeSgrMouse(packet);
 }
 
 var sigwinch_write_fd = std.atomic.Value(std.posix.fd_t).init(-1);
