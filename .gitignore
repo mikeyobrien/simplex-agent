@@ -1,0 +1,16 @@
+/.zig-cache/
+/zig-out/
+.simple-agent/
+
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+
+.env
+.env.*
+
+.DS_Store
+*.swp
+*~
