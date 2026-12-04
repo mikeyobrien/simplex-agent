@@ -51,6 +51,21 @@ pub const Session = struct {
     }
 
     pub fn beginTurn(self: *Session, app: *App) error{OutOfMemory}!bool {
+        if (app.pendingAnnotationCount() > 0) {
+            const summary = try self.allocator.dupe(u8, std.mem.trim(u8, app.pendingText(), " \t\r\n"));
+            defer self.allocator.free(summary);
+
+            const review = (try app.takePendingReview(self.allocator)) orelse return false;
+            defer self.allocator.free(review);
+
+            try self.appendHistory(.user, review);
+            if (summary.len > 0) {
+                try app.appendEntry(.user_prose, summary);
+            }
+            app.setBusy(true);
+            return true;
+        }
+
         const text = app.pendingText();
         if (text.len == 0) return false;
 
@@ -464,4 +479,46 @@ test "interrupted delayed reply leaves no partial answer on screen" {
         try std.testing.expect(std.mem.indexOf(u8, app.entryText(index), "late answer") == null);
     }
     try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
+}
+
+test "sends batched margin annotations as one model review turn and keeps notes in the margin" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const first_reply = "The agent records the command before it starts the shell because replay needs the original decision.";
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = first_reply },
+        .{ .reply = "Updated to surface fsync errors cleanly." },
+    };
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "inkling-2-mini", &steps);
+    defer fake.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    const window = app_mod.Window{ .rows = 14, .cols = 100 };
+
+    typeText(&app, "explain crash recovery");
+    try std.testing.expect(try session.beginTurn(&app));
+    try session.finishTurn(io, &app, fake.chatProvider());
+
+    try app.prepareLayout(window.cols);
+    const clause_row: usize = 10;
+    try std.testing.expect(app.handleMouse(window, .press, clause_row, 2));
+    try std.testing.expect(app.handleMouse(window, .drag, clause_row, 27));
+    try std.testing.expect(app.handleMouse(window, .release, clause_row, 27));
+    typeText(&app, "what if fsync fails?");
+    try std.testing.expect(try app.pinSelectionNote());
+
+    try std.testing.expect(try session.beginTurn(&app));
+    try session.finishTurn(io, &app, fake.chatProvider());
+
+    const second_call = fake.recordedMessages(1);
+    try std.testing.expectEqual(@as(usize, 3), second_call.len);
+    try std.testing.expect(std.mem.indexOf(u8, second_call[2].content, "Regarding \"before it starts the shell\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second_call[2].content, "what if fsync fails?") != null);
+    try std.testing.expectEqual(@as(usize, 0), app.pendingAnnotationCount());
+    try std.testing.expectEqualStrings("Updated to surface fsync errors cleanly.", app.entryText(app.entryCount() - 1));
 }

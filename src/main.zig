@@ -25,13 +25,21 @@ fn loadProviderConfig(environ_map: *const std.process.Environ.Map) openai_compat
     return .{
         .base_url = environ_map.get("SIMPLEX_BASE_URL") orelse environ_map.get("SIMPLE_AGENT_BASE_URL") orelse default_base_url,
         .model = environ_map.get("SIMPLEX_MODEL") orelse environ_map.get("SIMPLE_AGENT_MODEL") orelse default_model,
-        .api_key = environ_map.get("SIMPLEX_API_KEY") orelse environ_map.get("SIMPLE_AGENT_API_KEY"),
+        .api_key = environ_map.get("SIMPLEX_AGENT_API_KEY") orelse environ_map.get("SIMPLE_AGENT_API_KEY"),
     };
 }
 
 fn loadLayoutMode(environ_map: *const std.process.Environ.Map) app_mod.LayoutMode {
     const raw = environ_map.get("SIMPLEX_LAYOUT") orelse return .codeshape;
     return app_mod.LayoutMode.parse(raw) orelse .codeshape;
+}
+
+fn toMouseAction(kind: terminal_mod.MouseKind) app_mod.MouseAction {
+    return switch (kind) {
+        .press => .press,
+        .drag => .drag,
+        .release => .release,
+    };
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -67,14 +75,29 @@ pub fn main(init: std.process.Init) !void {
 
     while (try terminal.nextEvent(worker.wakeFd(), if (worker.isBusy()) spinner_tick_ms else -1)) |event| {
         switch (event) {
-            .quit, .escape => {
+            .quit => {
                 if (try worker.cancel(&session, &app)) {
                     try screen.render(io, &app, window);
                 } else {
                     break;
                 }
             },
-            .mouse => {},
+            .escape => {
+                if (try worker.cancel(&session, &app)) {
+                    try screen.render(io, &app, window);
+                } else if (app.clearSelection() or app.discardPendingAnnotations()) {
+                    try screen.render(io, &app, window);
+                } else {
+                    break;
+                }
+            },
+            .mouse => |mouse| {
+                if (!worker.isBusy()) {
+                    if (app.handleMouse(window, toMouseAction(mouse.kind), mouse.row, mouse.col)) {
+                        try screen.render(io, &app, window);
+                    }
+                }
+            },
             .wake => {
                 if (try worker.pollCompletion(&session, &app)) {
                     try screen.render(io, &app, window);
@@ -92,8 +115,14 @@ pub fn main(init: std.process.Init) !void {
                 try screen.render(io, &app, window);
             },
             .submit => {
-                if (try worker.start(io, &session, &app, provider)) {
-                    try screen.render(io, &app, window);
+                if (!worker.isBusy()) {
+                    if (app.hasSelection()) {
+                        if (try app.pinSelectionNote()) {
+                            try screen.render(io, &app, window);
+                        }
+                    } else if (try worker.start(io, &session, &app, provider)) {
+                        try screen.render(io, &app, window);
+                    }
                 }
             },
             .backspace => {
@@ -111,6 +140,17 @@ pub fn main(init: std.process.Init) !void {
             .ignored => {},
         }
     }
+}
+
+test "provider credentials ignore the unrelated Simplex CLI key and prefer the agent key" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_API_KEY", "other-cli");
+    try std.testing.expect(loadProviderConfig(&env).api_key == null);
+    try env.put("SIMPLE_AGENT_API_KEY", "legacy-agent");
+    try std.testing.expectEqualStrings("legacy-agent", loadProviderConfig(&env).api_key.?);
+    try env.put("SIMPLEX_AGENT_API_KEY", "current-agent");
+    try std.testing.expectEqualStrings("current-agent", loadProviderConfig(&env).api_key.?);
 }
 
 test {
