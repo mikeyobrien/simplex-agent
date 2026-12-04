@@ -174,11 +174,11 @@ fn formatPlainRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemor
 
     for (0..row.quote_depth) |level| {
         try out.appendSlice(allocator, "│");
-        if (row.text.len > 0 or row.kind == .code or level + 1 < row.quote_depth) {
+        if (row.text.len > 0 or row.kind == .code or row.kind == .diff or level + 1 < row.quote_depth) {
             try out.append(allocator, ' ');
         }
     }
-    if (row.kind == .code) {
+    if (row.kind == .code or row.kind == .diff) {
         try out.appendSlice(allocator, "│ ");
     }
     try out.appendSlice(allocator, row.text);
@@ -211,6 +211,8 @@ fn shapeLines(
             try appendCodeFenceHeader(allocator, out, fence.language, @min(target_width, viewport_width), quote_depth);
             index += 1;
             const code_width = if (viewport_width > 2) viewport_width - 2 else 1;
+            const code_kind: RowKind = if (std.ascii.eqlIgnoreCase(fence.language, "diff") or
+                std.ascii.eqlIgnoreCase(fence.language, "patch")) .diff else .code;
             while (index < lines.len) {
                 const code_line = lines[index];
                 const closing = isClosingFence(std.mem.trim(u8, code_line, " \t"), fence);
@@ -224,7 +226,7 @@ fn shapeLines(
                     out,
                     code_line,
                     code_width,
-                    .code,
+                    code_kind,
                     quote_depth,
                 );
                 index += 1;
@@ -234,12 +236,13 @@ fn shapeLines(
 
         if (isTableLine(trimmed)) {
             try appendBlankSeparator(allocator, out, start_len, quote_depth);
+            const table_start = index;
             while (index < lines.len) {
                 const raw_trimmed = std.mem.trim(u8, lines[index], " \t");
                 if (!isTableLine(raw_trimmed)) break;
-                try appendShapedLiteral(allocator, out, raw_trimmed, viewport_width, .literal, quote_depth);
                 index += 1;
             }
+            try appendFormattedTable(allocator, out, lines[table_start..index], viewport_width, quote_depth);
             continue;
         }
 
@@ -357,6 +360,242 @@ fn isPreformattedLine(line: []const u8) bool {
 fn isTableLine(trimmed: []const u8) bool {
     if (trimmed.len < 3 or trimmed[0] != '|') return false;
     return std.mem.indexOfScalarPos(u8, trimmed, 1, '|') != null;
+}
+
+const TableAlign = enum {
+    left,
+    center,
+    right,
+};
+
+fn splitTableCells(allocator: std.mem.Allocator, raw_line: []const u8) error{OutOfMemory}![][]const u8 {
+    var trimmed = std.mem.trim(u8, raw_line, " \t");
+    if (trimmed.len > 0 and trimmed[0] == '|') {
+        trimmed = trimmed[1..];
+    }
+    if (trimmed.len > 0 and trimmed[trimmed.len - 1] == '|') {
+        var backslashes: usize = 0;
+        var scan = trimmed.len - 1;
+        while (scan > 0 and trimmed[scan - 1] == '\\') : (scan -= 1) {
+            backslashes += 1;
+        }
+        if (backslashes % 2 == 0) {
+            trimmed = trimmed[0 .. trimmed.len - 1];
+        }
+    }
+
+    var cells: std.ArrayList([]const u8) = .empty;
+    errdefer cells.deinit(allocator);
+
+    var start: usize = 0;
+    var index: usize = 0;
+    while (index < trimmed.len) : (index += 1) {
+        if (trimmed[index] == '\\' and index + 1 < trimmed.len) {
+            index += 1;
+            continue;
+        }
+        if (trimmed[index] == '|') {
+            try cells.append(allocator, std.mem.trim(u8, trimmed[start..index], " \t"));
+            start = index + 1;
+        }
+    }
+    try cells.append(allocator, std.mem.trim(u8, trimmed[start..], " \t"));
+    return cells.toOwnedSlice(allocator);
+}
+
+fn parseTableDelimiterCell(cell: []const u8) ?TableAlign {
+    if (cell.len == 0) return null;
+    const left_colon = cell[0] == ':';
+    const right_colon = cell[cell.len - 1] == ':';
+    const start: usize = if (left_colon) 1 else 0;
+    const end: usize = if (right_colon and cell.len > start) cell.len - 1 else cell.len;
+    if (end <= start) return null;
+    for (cell[start..end]) |ch| {
+        if (ch != '-') return null;
+    }
+    if (left_colon and right_colon) return .center;
+    if (right_colon) return .right;
+    return .left;
+}
+
+fn hasMarkdownSyntax(cell: []const u8) bool {
+    return std.mem.indexOfAny(u8, cell, "`[*_~\\<") != null;
+}
+
+fn appendTableFallback(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(ShapedRow),
+    raw_lines: []const []const u8,
+    viewport_width: usize,
+    quote_depth: usize,
+) error{OutOfMemory}!void {
+    for (raw_lines) |raw_line| {
+        const trimmed = std.mem.trim(u8, raw_line, " \t");
+        try appendShapedLiteral(allocator, out, trimmed, viewport_width, .literal, quote_depth);
+    }
+}
+
+fn appendFormattedTable(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(ShapedRow),
+    raw_lines: []const []const u8,
+    viewport_width: usize,
+    quote_depth: usize,
+) error{OutOfMemory}!void {
+    if (raw_lines.len < 2) {
+        try appendTableFallback(allocator, out, raw_lines, viewport_width, quote_depth);
+        return;
+    }
+
+    const delim_cells = try splitTableCells(allocator, raw_lines[1]);
+    defer allocator.free(delim_cells);
+    if (delim_cells.len == 0) {
+        try appendTableFallback(allocator, out, raw_lines, viewport_width, quote_depth);
+        return;
+    }
+
+    var parsed_aligns: std.ArrayList(TableAlign) = .empty;
+    defer parsed_aligns.deinit(allocator);
+    for (delim_cells) |cell| {
+        const alignment = parseTableDelimiterCell(cell) orelse {
+            try appendTableFallback(allocator, out, raw_lines, viewport_width, quote_depth);
+            return;
+        };
+        try parsed_aligns.append(allocator, alignment);
+    }
+
+    var parsed_rows: std.ArrayList([][]const u8) = .empty;
+    defer {
+        for (parsed_rows.items) |row_cells| allocator.free(row_cells);
+        parsed_rows.deinit(allocator);
+    }
+
+    var num_cols: usize = parsed_aligns.items.len;
+    const header_cells = try splitTableCells(allocator, raw_lines[0]);
+    try parsed_rows.append(allocator, header_cells);
+    num_cols = @max(num_cols, header_cells.len);
+
+    for (raw_lines[2..]) |body_line| {
+        const body_cells = try splitTableCells(allocator, body_line);
+        try parsed_rows.append(allocator, body_cells);
+        num_cols = @max(num_cols, body_cells.len);
+    }
+
+    const alignments = try allocator.alloc(TableAlign, num_cols);
+    defer allocator.free(alignments);
+    const col_widths = try allocator.alloc(usize, num_cols);
+    defer allocator.free(col_widths);
+
+    for (0..num_cols) |col| {
+        alignments[col] = if (col < parsed_aligns.items.len) parsed_aligns.items[col] else .left;
+        col_widths[col] = 1;
+    }
+
+    for (parsed_rows.items) |row_cells| {
+        for (row_cells, 0..) |cell, col| {
+            col_widths[col] = @max(col_widths[col], renderedProseWidth(cell));
+        }
+    }
+
+    const sep_cols = (num_cols - 1) * 3;
+    var total_width = sep_cols;
+    for (col_widths) |w| total_width += w;
+
+    if (total_width > viewport_width) {
+        if (viewport_width < sep_cols + num_cols * 3) {
+            try appendTableFallback(allocator, out, raw_lines, viewport_width, quote_depth);
+            return;
+        }
+        while (total_width > viewport_width) {
+            var widest_col: ?usize = null;
+            var widest_val: usize = 3;
+            for (col_widths, 0..) |w, col| {
+                if (w > widest_val) {
+                    widest_val = w;
+                    widest_col = col;
+                }
+            }
+            const col = widest_col orelse break;
+            col_widths[col] -= 1;
+            total_width -= 1;
+        }
+        if (total_width > viewport_width) {
+            try appendTableFallback(allocator, out, raw_lines, viewport_width, quote_depth);
+            return;
+        }
+        for (parsed_rows.items) |row_cells| {
+            for (row_cells, 0..) |cell, col| {
+                if (renderedProseWidth(cell) > col_widths[col] and hasMarkdownSyntax(cell)) {
+                    try appendTableFallback(allocator, out, raw_lines, viewport_width, quote_depth);
+                    return;
+                }
+            }
+        }
+    }
+
+    for (parsed_rows.items, 0..) |row_cells, row_index| {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(allocator);
+
+        for (0..num_cols) |col| {
+            if (col > 0) try buf.appendSlice(allocator, " │ ");
+            const raw_cell = if (col < row_cells.len) row_cells[col] else "";
+            const width = col_widths[col];
+            const cell_cols = renderedProseWidth(raw_cell);
+
+            if (cell_cols > width) {
+                if (width >= 2) {
+                    const end = nextColumnEnd(raw_cell, width - 1);
+                    try buf.appendSlice(allocator, raw_cell[0..end]);
+                    try buf.appendSlice(allocator, "…");
+                    const used = displayWidth(raw_cell[0..end]) + 1;
+                    if (width > used) try buf.appendNTimes(allocator, ' ', width - used);
+                } else {
+                    try buf.appendSlice(allocator, "…");
+                }
+                continue;
+            }
+
+            const pad = width - cell_cols;
+            switch (alignments[col]) {
+                .left => {
+                    try buf.appendSlice(allocator, raw_cell);
+                    try buf.appendNTimes(allocator, ' ', pad);
+                },
+                .right => {
+                    try buf.appendNTimes(allocator, ' ', pad);
+                    try buf.appendSlice(allocator, raw_cell);
+                },
+                .center => {
+                    const left_pad = pad / 2;
+                    const right_pad = pad - left_pad;
+                    try buf.appendNTimes(allocator, ' ', left_pad);
+                    try buf.appendSlice(allocator, raw_cell);
+                    try buf.appendNTimes(allocator, ' ', right_pad);
+                },
+            }
+        }
+
+        try out.append(allocator, .{
+            .text = try buf.toOwnedSlice(allocator),
+            .kind = if (row_index == 0) .table_header else .table_row,
+            .quote_depth = quote_depth,
+        });
+
+        if (row_index == 0) {
+            var divider: std.ArrayList(u8) = .empty;
+            errdefer divider.deinit(allocator);
+            for (col_widths, 0..) |w, col| {
+                if (col > 0) try divider.appendSlice(allocator, "─┼─");
+                for (0..w) |_| try divider.appendSlice(allocator, "─");
+            }
+            try out.append(allocator, .{
+                .text = try divider.toOwnedSlice(allocator),
+                .kind = .rule,
+                .quote_depth = quote_depth,
+            });
+        }
+    }
 }
 
 fn isHorizontalRule(trimmed: []const u8) bool {
@@ -776,6 +1015,13 @@ fn tokenizeProse(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemo
                 if (highlight.findClosingBacktick(text, index)) |close_end| {
                     atomic = true;
                     index = close_end;
+                    continue;
+                }
+            }
+            if (text[index] == '!' and index + 1 < text.len and text[index + 1] == '[') {
+                if (highlight.matchMarkdownImage(text, index)) |img| {
+                    atomic = true;
+                    index = img.end;
                     continue;
                 }
             }
@@ -1632,25 +1878,61 @@ test "shapes clauses inside list items and preserves nested bullet indentation" 
     try std.testing.expectEqualStrings("    - Nested child item.", rows[3]);
 }
 
-test "preserves markdown pipe tables literally alongside shaped prose" {
+test "formats GFM pipe tables with column alignment, divider, and inline markdown" {
     const allocator = std.testing.allocator;
     const input =
         \\Summary:
         \\
-        \\| Tool | Behavior |
-        \\| --- | --- |
-        \\| bash | runs shell |
+        \\| Tool | Status | Count |
+        \\| :--- | :---: | ---: |
+        \\| `bash` | ok | 12 |
+        \\| git | fail | 3 |
     ;
 
-    const rows = try formatProse(allocator, input, 80);
-    defer freeRows(allocator, rows);
+    const colored = try formatProseStyled(allocator, input, 80, .{ .color = true });
+    defer freeRows(allocator, colored);
 
-    try std.testing.expectEqual(@as(usize, 5), rows.len);
-    try std.testing.expectEqualStrings("Summary:", rows[0]);
-    try std.testing.expectEqualStrings("", rows[1]);
-    try std.testing.expectEqualStrings("| Tool | Behavior |", rows[2]);
-    try std.testing.expectEqualStrings("| --- | --- |", rows[3]);
-    try std.testing.expectEqualStrings("| bash | runs shell |", rows[4]);
+    try std.testing.expectEqual(@as(usize, 6), colored.len);
+
+    const header_plain = try stripAnsi(allocator, colored[2]);
+    defer allocator.free(header_plain);
+    const divider_plain = try stripAnsi(allocator, colored[3]);
+    defer allocator.free(divider_plain);
+    const row1_plain = try stripAnsi(allocator, colored[4]);
+    defer allocator.free(row1_plain);
+    const row2_plain = try stripAnsi(allocator, colored[5]);
+    defer allocator.free(row2_plain);
+
+    try std.testing.expectEqualStrings("Tool │ Status │ Count", header_plain);
+    try std.testing.expectEqualStrings("─────┼────────┼──────", divider_plain);
+    try std.testing.expectEqualStrings("bash │   ok   │    12", row1_plain);
+    try std.testing.expectEqualStrings("git  │  fail  │     3", row2_plain);
+
+    try std.testing.expect(std.mem.indexOf(u8, colored[2], palette.bold) != null);
+    try std.testing.expect(std.mem.indexOf(u8, colored[4], palette.inline_code_bg ++ palette.inline_code ++ "bash") != null);
+}
+
+test "highlights diff fenced blocks with added, removed, and hunk colors" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\```diff
+        \\--- a/main.zig
+        \\+++ b/main.zig
+        \\@@ -1,2 +1,2 @@
+        \\-const old = 1;
+        \\+const new = 2;
+        \\```
+    ;
+
+    const colored = try formatProseStyled(allocator, input, 80, .{ .color = true });
+    defer freeRows(allocator, colored);
+
+    try std.testing.expectEqual(@as(usize, 7), colored.len);
+    try std.testing.expect(std.mem.startsWith(u8, colored[0], palette.muted ++ "─ diff ─"));
+    try std.testing.expect(std.mem.indexOf(u8, colored[1], palette.muted ++ "--- a/main.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, colored[3], palette.inline_code ++ "@@ -1,2 +1,2 @@") != null);
+    try std.testing.expect(std.mem.indexOf(u8, colored[4], palette.negation ++ "-const old = 1;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, colored[5], palette.string ++ "+const new = 2;") != null);
 }
 
 test "displays literal payloads verbatim even when containing English sentences" {
