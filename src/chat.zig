@@ -88,35 +88,60 @@ fn formatCodemodeToolOutput(allocator: std.mem.Allocator, exec_res: codemode_mod
     return std.json.Stringify.valueAlloc(allocator, .{ .@"error" = exec_res.value }, .{});
 }
 
-const OwnedMessage = struct {
-    role: Role,
+const SharedMessagePayload = struct {
+    refs: std.atomic.Value(usize),
     content: []u8,
     tool_calls: []ToolCall = &.{},
     tool_call_id: ?[]u8 = null,
     tool_name: ?[]u8 = null,
+};
 
-    fn deinit(self: OwnedMessage, allocator: std.mem.Allocator) void {
-        allocator.free(self.content);
-        provider_mod.freeToolCalls(allocator, self.tool_calls);
-        if (self.tool_call_id) |id| allocator.free(id);
-        if (self.tool_name) |name| allocator.free(name);
-    }
+const OwnedMessage = struct {
+    role: Role,
+    payload: *SharedMessagePayload,
 
-    fn clone(self: OwnedMessage, allocator: std.mem.Allocator) error{OutOfMemory}!OwnedMessage {
-        const content = try allocator.dupe(u8, self.content);
-        errdefer allocator.free(content);
-        const tool_calls = try provider_mod.cloneToolCalls(allocator, self.tool_calls);
-        errdefer provider_mod.freeToolCalls(allocator, tool_calls);
-        const tool_call_id = if (self.tool_call_id) |id| try allocator.dupe(u8, id) else null;
-        errdefer if (tool_call_id) |id| allocator.free(id);
-        const tool_name = if (self.tool_name) |name| try allocator.dupe(u8, name) else null;
-        return .{
-            .role = self.role,
+    fn create(
+        allocator: std.mem.Allocator,
+        role: Role,
+        content: []u8,
+        tool_calls: []ToolCall,
+        tool_call_id: ?[]u8,
+        tool_name: ?[]u8,
+    ) error{OutOfMemory}!OwnedMessage {
+        const payload = allocator.create(SharedMessagePayload) catch |err| {
+            allocator.free(content);
+            provider_mod.freeToolCalls(allocator, tool_calls);
+            if (tool_call_id) |id| allocator.free(id);
+            if (tool_name) |name| allocator.free(name);
+            return err;
+        };
+        payload.* = .{
+            .refs = std.atomic.Value(usize).init(1),
             .content = content,
             .tool_calls = tool_calls,
             .tool_call_id = tool_call_id,
             .tool_name = tool_name,
         };
+        return .{ .role = role, .payload = payload };
+    }
+
+    fn deinit(self: OwnedMessage, allocator: std.mem.Allocator) void {
+        if (self.payload.refs.fetchSub(1, .acq_rel) == 1) {
+            allocator.free(self.payload.content);
+            provider_mod.freeToolCalls(allocator, self.payload.tool_calls);
+            if (self.payload.tool_call_id) |id| allocator.free(id);
+            if (self.payload.tool_name) |name| allocator.free(name);
+            allocator.destroy(self.payload);
+        }
+    }
+
+    fn clone(self: OwnedMessage, _: std.mem.Allocator) error{OutOfMemory}!OwnedMessage {
+        _ = self.payload.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    fn contentSlice(self: OwnedMessage) []const u8 {
+        return self.payload.content;
     }
 };
 
@@ -145,10 +170,10 @@ fn toWireMessages(
     for (owned, 0..) |item, index| {
         slice[offset + index] = .{
             .role = item.role,
-            .content = item.content,
-            .tool_calls = item.tool_calls,
-            .tool_call_id = item.tool_call_id,
-            .tool_name = item.tool_name,
+            .content = item.payload.content,
+            .tool_calls = item.payload.tool_calls,
+            .tool_call_id = item.payload.tool_call_id,
+            .tool_name = item.payload.tool_name,
         };
     }
     return slice;
@@ -298,18 +323,14 @@ pub const Session = struct {
                     if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
                         try app.appendEntry(.assistant_prose, response.text);
                         try self.appendHistory(.assistant, response.text);
-                        try working.append(self.allocator, .{
-                            .role = .assistant,
-                            .content = try self.allocator.dupe(u8, response.text),
-                        });
+                        try working.append(self.allocator, try self.history.items[self.history.items.len - 1].clone(self.allocator));
                     }
                     parking_nudges += 1;
                     if (parking_nudges > max_parking_nudges) break;
                     const reminder = try parking_lot.formatUnfinishedPrompt(self.allocator);
-                    try working.append(self.allocator, .{
-                        .role = .user,
-                        .content = reminder,
-                    });
+                    const msg = try OwnedMessage.create(self.allocator, .user, reminder, &.{}, null, null);
+                    errdefer msg.deinit(self.allocator);
+                    try working.append(self.allocator, msg);
                     continue;
                 }
                 try self.applyResult(app, response);
@@ -331,19 +352,10 @@ pub const Session = struct {
                 if (try codemodeValidationError(self.allocator, response.tool_calls)) |err_json| {
                     defer self.allocator.free(err_json);
                     try self.appendAssistantToolCalls(response.text, response.tool_calls);
-                    try working.append(self.allocator, .{
-                        .role = .assistant,
-                        .content = try self.allocator.dupe(u8, response.text),
-                        .tool_calls = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls),
-                    });
+                    try working.append(self.allocator, try self.history.items[self.history.items.len - 1].clone(self.allocator));
                     for (response.tool_calls) |call| {
                         try self.appendToolResult(call.id, call.name, err_json);
-                        try working.append(self.allocator, .{
-                            .role = .tool,
-                            .content = try self.allocator.dupe(u8, err_json),
-                            .tool_call_id = try self.allocator.dupe(u8, call.id),
-                            .tool_name = try self.allocator.dupe(u8, call.name),
-                        });
+                        try working.append(self.allocator, try self.history.items[self.history.items.len - 1].clone(self.allocator));
                     }
                     continue;
                 }
@@ -360,11 +372,7 @@ pub const Session = struct {
                 defer self.allocator.free(code);
 
                 try self.appendAssistantToolCalls(response.text, response.tool_calls);
-                try working.append(self.allocator, .{
-                    .role = .assistant,
-                    .content = try self.allocator.dupe(u8, response.text),
-                    .tool_calls = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls),
-                });
+                try working.append(self.allocator, try self.history.items[self.history.items.len - 1].clone(self.allocator));
 
                 const start_card = try tools_mod.makeRunningCard(self.allocator, io, call);
                 const tool_idx = try app.upsertToolCard(null, start_card);
@@ -391,21 +399,12 @@ pub const Session = struct {
                 _ = try app.upsertToolCard(tool_idx, done_card);
 
                 try self.appendToolResult(call.id, call.name, output_json);
-                try working.append(self.allocator, .{
-                    .role = .tool,
-                    .content = try self.allocator.dupe(u8, output_json),
-                    .tool_call_id = try self.allocator.dupe(u8, call.id),
-                    .tool_name = try self.allocator.dupe(u8, call.name),
-                });
+                try working.append(self.allocator, try self.history.items[self.history.items.len - 1].clone(self.allocator));
                 continue;
             }
 
             try self.appendAssistantToolCalls(response.text, response.tool_calls);
-            try working.append(self.allocator, .{
-                .role = .assistant,
-                .content = try self.allocator.dupe(u8, response.text),
-                .tool_calls = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls),
-            });
+            try working.append(self.allocator, try self.history.items[self.history.items.len - 1].clone(self.allocator));
 
             for (response.tool_calls) |call| {
                 const start_card = try tools_mod.makeRunningCard(self.allocator, io, call);
@@ -428,12 +427,7 @@ pub const Session = struct {
                 _ = try app.upsertToolCard(tool_idx, done_card);
 
                 try self.appendToolResult(call.id, call.name, exec.output_json);
-                try working.append(self.allocator, .{
-                    .role = .tool,
-                    .content = try self.allocator.dupe(u8, exec.output_json),
-                    .tool_call_id = try self.allocator.dupe(u8, call.id),
-                    .tool_name = try self.allocator.dupe(u8, call.name),
-                });
+                try working.append(self.allocator, try self.history.items[self.history.items.len - 1].clone(self.allocator));
             }
         }
 
@@ -571,23 +565,20 @@ pub const Session = struct {
 
     fn appendHistory(self: *Session, role: Role, content: []const u8) error{OutOfMemory}!void {
         const owned = try self.allocator.dupe(u8, content);
-        errdefer self.allocator.free(owned);
-        try self.history.append(self.allocator, .{
-            .role = role,
-            .content = owned,
-        });
+        const msg = try OwnedMessage.create(self.allocator, role, owned, &.{}, null, null);
+        errdefer msg.deinit(self.allocator);
+        try self.history.append(self.allocator, msg);
     }
 
     fn appendAssistantToolCalls(self: *Session, content: []const u8, calls: []const ToolCall) error{OutOfMemory}!void {
         const owned = try self.allocator.dupe(u8, content);
         errdefer self.allocator.free(owned);
         const owned_calls = try provider_mod.cloneToolCalls(self.allocator, calls);
-        errdefer provider_mod.freeToolCalls(self.allocator, owned_calls);
-        try self.history.append(self.allocator, .{
-            .role = .assistant,
-            .content = owned,
-            .tool_calls = owned_calls,
-        });
+        const msg = OwnedMessage.create(self.allocator, .assistant, owned, owned_calls, null, null) catch |err| {
+            return err;
+        };
+        errdefer msg.deinit(self.allocator);
+        try self.history.append(self.allocator, msg);
     }
 
     fn appendToolResult(self: *Session, call_id: []const u8, tool_name: []const u8, output: []const u8) error{OutOfMemory}!void {
@@ -596,13 +587,11 @@ pub const Session = struct {
         const owned_id = try self.allocator.dupe(u8, call_id);
         errdefer self.allocator.free(owned_id);
         const owned_name = try self.allocator.dupe(u8, tool_name);
-        errdefer self.allocator.free(owned_name);
-        try self.history.append(self.allocator, .{
-            .role = .tool,
-            .content = owned,
-            .tool_call_id = owned_id,
-            .tool_name = owned_name,
-        });
+        const msg = OwnedMessage.create(self.allocator, .tool, owned, &.{}, owned_id, owned_name) catch |err| {
+            return err;
+        };
+        errdefer msg.deinit(self.allocator);
+        try self.history.append(self.allocator, msg);
     }
 
     fn appendOwnedMessages(self: *Session, items: []const OwnedMessage) error{OutOfMemory}!void {
@@ -784,13 +773,15 @@ const ActiveTurn = struct {
 
         for (drained, 0..) |text, idx| {
             errdefer {
-                for (drained[idx..]) |rem| self.allocator.free(rem);
+                for (drained[idx + 1 ..]) |rem| self.allocator.free(rem);
             }
-            const copy = try self.allocator.dupe(u8, text);
-            errdefer self.allocator.free(copy);
+            const msg = try OwnedMessage.create(self.allocator, .user, text, &.{}, null, null);
+            errdefer msg.deinit(self.allocator);
+            try working.ensureUnusedCapacity(self.allocator, 1);
             try self.produced_messages.ensureUnusedCapacity(self.allocator, 1);
-            try working.append(self.allocator, .{ .role = .user, .content = text });
-            self.produced_messages.appendAssumeCapacity(.{ .role = .user, .content = copy });
+            const copy = try msg.clone(self.allocator);
+            working.appendAssumeCapacity(msg);
+            self.produced_messages.appendAssumeCapacity(copy);
         }
         return true;
     }
@@ -814,13 +805,12 @@ const ActiveTurn = struct {
         working: *std.ArrayList(OwnedMessage),
         msg: OwnedMessage,
     ) error{OutOfMemory}!void {
-        var owned = msg;
-        errdefer owned.deinit(self.allocator);
-        const copy = try owned.clone(self.allocator);
-        errdefer copy.deinit(self.allocator);
-        try working.append(self.allocator, owned);
-        owned = .{ .role = .user, .content = &.{} };
-        try self.produced_messages.append(self.allocator, copy);
+        errdefer msg.deinit(self.allocator);
+        try working.ensureUnusedCapacity(self.allocator, 1);
+        try self.produced_messages.ensureUnusedCapacity(self.allocator, 1);
+        const copy = try msg.clone(self.allocator);
+        working.appendAssumeCapacity(msg);
+        self.produced_messages.appendAssumeCapacity(copy);
     }
 
     fn flushInterimReasoning(self: *ActiveTurn, reasoning: ?[]const u8) error{OutOfMemory}!void {
@@ -879,12 +869,8 @@ const ActiveTurn = struct {
                 errdefer self.allocator.free(content);
                 const tool_call_id = try self.allocator.dupe(u8, call.id);
                 errdefer self.allocator.free(tool_call_id);
-                break :blk .{
-                    .role = .tool,
-                    .content = content,
-                    .tool_call_id = tool_call_id,
-                    .tool_name = try self.allocator.dupe(u8, call.name),
-                };
+                const tool_name = try self.allocator.dupe(u8, call.name);
+                break :blk try OwnedMessage.create(self.allocator, .tool, content, &.{}, tool_call_id, tool_name);
             };
             try self.appendTurnMessage(working, message);
         }
@@ -991,18 +977,17 @@ const ActiveTurn = struct {
                 try self.flushInterimReasoning(response.reasoning);
                 if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
                     try self.flushInterimProse(response.text);
-                    try self.appendTurnMessage(&working, .{
-                        .role = .assistant,
-                        .content = try self.allocator.dupe(u8, response.text),
-                    });
+                    const content = try self.allocator.dupe(u8, response.text);
+                    try self.appendTurnMessage(&working, try OwnedMessage.create(self.allocator, .assistant, content, &.{}, null, null));
                 }
                 if (inbox_waiting) _ = try self.drainInboxInto(&working);
                 if (lot_non_empty) {
                     parking_nudges += 1;
                     if (parking_nudges > max_parking_nudges) break;
                     const reminder = try parking_lot.formatUnfinishedPrompt(self.allocator);
-                    errdefer self.allocator.free(reminder);
-                    try working.append(self.allocator, .{ .role = .user, .content = reminder });
+                    const msg = try OwnedMessage.create(self.allocator, .user, reminder, &.{}, null, null);
+                    errdefer msg.deinit(self.allocator);
+                    try working.append(self.allocator, msg);
                 }
                 continue;
             }
@@ -1014,11 +999,8 @@ const ActiveTurn = struct {
             const assistant: OwnedMessage = blk: {
                 const content = try self.allocator.dupe(u8, response.text);
                 errdefer self.allocator.free(content);
-                break :blk .{
-                    .role = .assistant,
-                    .content = content,
-                    .tool_calls = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls),
-                };
+                const calls_copy = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls);
+                break :blk try OwnedMessage.create(self.allocator, .assistant, content, calls_copy, null, null);
             };
             try self.appendTurnMessage(&working, assistant);
 
@@ -1031,12 +1013,8 @@ const ActiveTurn = struct {
                             errdefer self.allocator.free(content);
                             const tool_call_id = try self.allocator.dupe(u8, call.id);
                             errdefer self.allocator.free(tool_call_id);
-                            break :blk .{
-                                .role = .tool,
-                                .content = content,
-                                .tool_call_id = tool_call_id,
-                                .tool_name = try self.allocator.dupe(u8, call.name),
-                            };
+                            const tool_name = try self.allocator.dupe(u8, call.name);
+                            break :blk try OwnedMessage.create(self.allocator, .tool, content, &.{}, tool_call_id, tool_name);
                         };
                         try self.appendTurnMessage(&working, message);
                     }
@@ -1099,12 +1077,8 @@ const ActiveTurn = struct {
                     errdefer self.allocator.free(content);
                     const tool_call_id = try self.allocator.dupe(u8, call.id);
                     errdefer self.allocator.free(tool_call_id);
-                    break :blk .{
-                        .role = .tool,
-                        .content = content,
-                        .tool_call_id = tool_call_id,
-                        .tool_name = try self.allocator.dupe(u8, call.name),
-                    };
+                    const tool_name = try self.allocator.dupe(u8, call.name);
+                    break :blk try OwnedMessage.create(self.allocator, .tool, content, &.{}, tool_call_id, tool_name);
                 };
                 try self.appendTurnMessage(&working, message);
                 continue;
@@ -1202,7 +1176,7 @@ pub const TurnWorker = struct {
         if (session.journal) |journal| {
             const user = session.history.items[session.history.items.len - 1];
             req_offset = journal.append(.{ .user_request = .{
-                .text = user.content,
+                .text = user.contentSlice(),
                 .source = if (had_review_notes) .review else .prompt,
             } }) catch |err| {
                 try session.applyResult(app, err);
@@ -2232,7 +2206,7 @@ test "parking lot blocker sends an invisible nudge not shown in transcript or st
         try std.testing.expect(std.mem.indexOf(u8, entry.text, "The parking lot still has") == null);
     }
     for (session.history.items) |msg| {
-        try std.testing.expect(std.mem.indexOf(u8, msg.content, "The parking lot still has") == null);
+        try std.testing.expect(std.mem.indexOf(u8, msg.contentSlice(), "The parking lot still has") == null);
     }
 }
 
@@ -2492,4 +2466,215 @@ test "cancelling a codemode turn stops running shell children and returns contro
     const elapsed_ms = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
     try std.testing.expect(elapsed_ms < 2500);
     try std.testing.expect(!worker.isBusy());
+}
+
+test "streamed Markdown answers match non-streamed render across single-chunk, byte-by-byte, and random partitions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const sample =
+        "## Heading — café 🚀\n" ++
+        "A paragraph with **bold words stay together**, *italic*, and `code_span` plus 日本語 text.\n\n" ++
+        "```zig\n" ++
+        "const label = \"```not a fence\";\n\n" ++
+        "pub fn run() void {}\n" ++
+        "```\n" ++
+        "| Item | Count | Detail |\n" ++
+        "| :--- | :---: | ---: |\n" ++
+        "| **alpha** | `12` | café |\n" ++
+        "| beta | 日本語 | 34 |\n\n" ++
+        "- bullet one with **bold** and `tick`\n" ++
+        "- bullet two\n\n" ++
+        "Final closing remark without trailing newline.";
+
+    const ChunkedProvider = struct {
+        text: []const u8,
+        chunk_sizes: []const usize,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var pos: usize = 0;
+            var idx: usize = 0;
+            while (pos < self.text.len) {
+                const step = if (idx < self.chunk_sizes.len) self.chunk_sizes[idx] else self.text.len - pos;
+                idx += 1;
+                const end = @min(pos + @max(step, 1), self.text.len);
+                if (request.stream_sink) |stream| {
+                    if (!stream.emit(self.text[pos..end])) {
+                        return error.Cancelled;
+                    }
+                }
+                pos = end;
+            }
+            const model_copy = try alloc.dupe(u8, "chunked-test");
+            errdefer alloc.free(model_copy);
+            return .{
+                .model = model_copy,
+                .text = try alloc.dupe(u8, self.text),
+            };
+        }
+
+        const vtable = ChatProvider.VTable{ .complete = complete };
+
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{
+                .ptr = self,
+                .vtable = &vtable,
+            };
+        }
+    };
+
+    const viewport_width: usize = 64;
+
+    var baseline_app = App.init(allocator);
+    defer baseline_app.deinit();
+    try baseline_app.appendEntry(.user_prose, "render");
+    try baseline_app.appendEntry(.assistant_prose, sample);
+    try baseline_app.prepareLayout(viewport_width);
+
+    var prng = std.Random.DefaultPrng.init(0x2026c0de);
+    const rand = prng.random();
+
+    for (0..18) |case_idx| {
+        var sizes: std.ArrayList(usize) = .empty;
+        defer sizes.deinit(allocator);
+        switch (case_idx) {
+            0 => try sizes.append(allocator, sample.len),
+            1 => {
+                for (0..sample.len) |_| try sizes.append(allocator, 1);
+            },
+            else => {
+                var rem = sample.len;
+                while (rem > 0) {
+                    const step = @min(rem, rand.intRangeAtMost(usize, 1, 19));
+                    try sizes.append(allocator, step);
+                    rem -= step;
+                }
+            },
+        }
+
+        var fake = ChunkedProvider{ .text = sample, .chunk_sizes = sizes.items };
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+
+        typeText(&app, "render");
+        try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+        var fds = [1]std.posix.pollfd{.{ .fd = worker.wakeFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+        while (worker.isBusy()) {
+            _ = try std.posix.poll(&fds, 50);
+            _ = try worker.pollCompletion(&session, &app);
+            try app.prepareLayout(viewport_width);
+        }
+        try app.prepareLayout(viewport_width);
+
+        try std.testing.expectEqual(baseline_app.rendered_rows.items.len, app.rendered_rows.items.len);
+        for (baseline_app.rendered_rows.items, app.rendered_rows.items) |exp, act| {
+            try std.testing.expectEqualStrings(exp.text, act.text);
+            try std.testing.expectEqualStrings(exp.plain, act.plain);
+        }
+
+        if (case_idx <= 2) {
+            try baseline_app.prepareLayout(30);
+            try app.prepareLayout(30);
+            try std.testing.expectEqual(baseline_app.rendered_rows.items.len, app.rendered_rows.items.len);
+            for (baseline_app.rendered_rows.items, app.rendered_rows.items) |exp, act| {
+                try std.testing.expectEqualStrings(exp.text, act.text);
+                try std.testing.expectEqualStrings(exp.plain, act.plain);
+            }
+            try baseline_app.prepareLayout(viewport_width);
+        }
+    }
+}
+
+test "shared history payloads keep worker snapshot intact across live history mutations and cancellation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const SlowInspectProvider = struct {
+        entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        saw_expected: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            provider_io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            defer self.done.store(true, .release);
+            self.entered.store(true, .release);
+            while (!self.release.load(.acquire)) {
+                provider_io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+            const ok = request.messages.len == 3 and
+                std.mem.eql(u8, request.messages[0].content, "turn zero") and
+                std.mem.eql(u8, request.messages[1].content, "reply zero") and
+                std.mem.eql(u8, request.messages[2].content, "turn one");
+            self.saw_expected.store(ok, .release);
+            const model_copy = try alloc.dupe(u8, "inspect");
+            errdefer alloc.free(model_copy);
+            return .{
+                .model = model_copy,
+                .text = try alloc.dupe(u8, "done"),
+            };
+        }
+
+        const vtable = ChatProvider.VTable{ .complete = complete };
+
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    try session.appendHistory(.user, "turn zero");
+    try session.appendHistory(.assistant, "reply zero");
+
+    var fake = SlowInspectProvider{};
+    typeText(&app, "turn one");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+    while (!fake.entered.load(.acquire)) {
+        io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+
+    session.clearHistory();
+    try session.appendHistory(.user, "completely different live history");
+
+    fake.release.store(true, .release);
+    try waitForTurn(&worker, &session, &app);
+    try std.testing.expect(fake.saw_expected.load(.acquire));
+
+    var fake2 = SlowInspectProvider{};
+    session.clearHistory();
+    try session.appendHistory(.user, "turn zero");
+    try session.appendHistory(.assistant, "reply zero");
+    typeText(&app, "turn one");
+    try std.testing.expect(try worker.start(io, &session, &app, fake2.chatProvider()));
+    while (!fake2.entered.load(.acquire)) {
+        io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expect(try worker.cancel(&session, &app));
+    session.clearHistory();
+    fake2.release.store(true, .release);
+    while (!fake2.done.load(.acquire)) {
+        io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+    _ = try worker.pollCompletion(&session, &app);
+    try std.testing.expect(fake2.saw_expected.load(.acquire));
 }

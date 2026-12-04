@@ -32,3 +32,15 @@ Recorded before starting the rendering and performance optimizations in [TASKS.m
 - **Reuse completed Markdown blocks during streaming (`StreamBlockCache`):**
   - `streamed_markdown_reply`: p50 `7.32 ms` → `0.98 ms` (**7.47× faster, -86.6%**), p95 `7.92 ms` → `1.03 ms` (**7.69× faster, -87.0%**), mean `7.35 ms` → `0.99 ms`.
   - Correctness: verified chunked streaming matches full render byte-for-byte including code fences, wrapped bold, lists, and resize (153/153 tests passed).
+- **Lay out the composer in one pass (`Composer.layoutFrame`):**
+  - `keystroke_multiline_draft`: p50 `452.0 µs` → `24.2 µs` (**18.7× faster than post-geometry, 44.8× faster than baseline**), p95 `565.0 µs` → `25.8 µs` (**21.9× faster than post-geometry, 46.7× faster than baseline**).
+  - Correctness: verified `layoutFrame` matches multi-pass `visualLineCount`, `cursorPosition`, `syncScroll`, and `visualLineAt` identically across wrapping and vertical scrolling (154/154 tests passed).
+- **Avoid rescanning hidden tool output (`ToolCard.cached_omitted_lines`):**
+  - `large_tool_card_toggle`: `scanned/expand` `31,490 B` → `5,512 B` (**5.71× fewer bytes scanned**; subsequent expands scan only the first 64 lines), p95 `58.7–68.6 µs` → `55.3 µs`, mean `27.9 µs`.
+  - Correctness: verified identical displayed lines and exact omitted count across repeated renders, and cache invalidation when output updates via `setOutput` (155/155 tests passed).
+- **Buffer journal recovery reads (`Log.recover` 128 KiB buffer + reusable scratch arena + `RecoveryRecord`):**
+  - `journal_recovery`: `reads/open` `17` → `3` (**5.67× fewer reads**), `allocs/open` `3,019` → `4` (**755× fewer allocations**), `bytes/open` `586,144 B` → `263,917 B` (**2.22× fewer bytes**), p50 `3,111.5 µs` → `2,467.0 µs` (**-20.7%**).
+  - Correctness: verified CRC32 checks, stable offsets, byte-by-byte partial-tail cut-point sweep, and corrupt middle record rejection (160/160 tests passed).
+- **Avoid deep-copying history at turn start (`SharedMessagePayload` atomic refcounting):**
+  - `submit_to_provider`: `allocs/turn` `421` → `18` (**23.4× fewer allocations**), `bytes/turn` `94,568 B` → `23,184 B` (**4.08× fewer bytes**), p50 `48.7–58.2 µs` → `47.6 µs`, p95 `91.2–105.8 µs` → `75.7 µs` (**-23.1%**).
+  - Correctness: verified live history clear/mutation and mid-turn cancellation cannot invalidate or alter the worker's snapshot, with zero leaks (161/161 tests passed).

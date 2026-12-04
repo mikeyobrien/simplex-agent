@@ -85,6 +85,18 @@ pub const VisualLineIter = struct {
     }
 };
 
+pub const max_frame_lines: usize = 8;
+
+pub const FrameLayout = struct {
+    total_lines: usize = 1,
+    cursor_line: usize = 0,
+    cursor_col: usize = 0,
+    scroll_top: usize = 0,
+    visible_rows: usize = 1,
+    visible_lines: [max_frame_lines]VisualLine = undefined,
+    visible_count: usize = 0,
+};
+
 pub const Composer = struct {
     pending: [max_pending]u8 = undefined,
     pending_len: usize = 0,
@@ -495,6 +507,83 @@ pub const Composer = struct {
         return top;
     }
 
+    pub fn layoutFrame(self: *Composer, available_cols: usize, max_visible_rows: usize) FrameLayout {
+        const raw = self.text();
+        var iter = VisualLineIter.init(raw, available_cols);
+        var buf: [256]VisualLine = undefined;
+        var line_idx: usize = 0;
+        var last_line: VisualLine = .{ .start = 0, .end = 0, .cols = 0 };
+        var last_idx: usize = 0;
+        var found_cursor = false;
+        var cursor_line: usize = 0;
+        var cursor_col: usize = 0;
+
+        while (iter.next()) |line| {
+            if (line_idx < buf.len) buf[line_idx] = line;
+            if (!found_cursor) {
+                if (self.cursor >= line.start and self.cursor < line.end) {
+                    cursor_line = line_idx;
+                    cursor_col = sliceDisplayWidth(raw[line.start..self.cursor]);
+                    found_cursor = true;
+                } else if (self.cursor == line.end) {
+                    const is_hard_eol = line.end >= raw.len or raw[line.end] == '\n';
+                    if (is_hard_eol) {
+                        cursor_line = line_idx;
+                        cursor_col = line.cols;
+                        found_cursor = true;
+                    }
+                }
+            }
+            last_line = line;
+            last_idx = line_idx;
+            line_idx += 1;
+        }
+
+        if (!found_cursor) {
+            cursor_line = last_idx;
+            cursor_col = last_line.cols;
+        }
+
+        const total = @max(line_idx, 1);
+        const cap = @min(@max(max_visible_rows, 1), max_frame_lines);
+        const visible_rows = @min(total, cap);
+
+        var top: usize = 0;
+        if (total > visible_rows) {
+            top = @min(self.scroll_top, total - visible_rows);
+            if (cursor_line < top) {
+                top = cursor_line;
+            } else if (cursor_line >= top + visible_rows) {
+                top = cursor_line + 1 - visible_rows;
+            }
+        }
+        self.scroll_top = top;
+
+        var out: FrameLayout = .{
+            .total_lines = total,
+            .cursor_line = cursor_line,
+            .cursor_col = cursor_col,
+            .scroll_top = top,
+            .visible_rows = visible_rows,
+            .visible_count = 0,
+        };
+
+        var vis_i: usize = 0;
+        while (vis_i < visible_rows) : (vis_i += 1) {
+            const target = top + vis_i;
+            if (target < line_idx) {
+                if (target < buf.len) {
+                    out.visible_lines[vis_i] = buf[target];
+                    out.visible_count = vis_i + 1;
+                } else if (self.visualLineAt(available_cols, target)) |vis| {
+                    out.visible_lines[vis_i] = vis;
+                    out.visible_count = vis_i + 1;
+                }
+            }
+        }
+        return out;
+    }
+
     pub fn visibleTail(self: *const Composer, available_cols: usize) VisibleTail {
         const slice = self.text();
         if (slice.len == 0 or available_cols == 0) return .{ .start = slice.len, .cols = 0 };
@@ -652,4 +741,157 @@ test "Composer wraps multiline text, tracks 2D cursor, and supports mid-buffer e
     composer.addByte(allocator, '\\');
     try std.testing.expect(composer.replaceTrailingBackslashWithNewline());
     try std.testing.expectEqualStrings("firs!t line\n\nsecond line here", composer.text());
+}
+
+test "single-pass layoutFrame matches multi-pass count, cursor, scroll, and visible line ranges" {
+    const allocator = std.testing.allocator;
+    var c: Composer = .{};
+    defer c.deinit(allocator);
+
+    _ = c.addSlice(allocator, "alpha beta gamma delta epsilon\nsecond line wraps nicely here\nthird\nfourth\nfifth\nsixth");
+    const avail: usize = 14;
+    const max_vis: usize = 4;
+
+    var c_ref: Composer = .{};
+    defer c_ref.deinit(allocator);
+    _ = c_ref.addSlice(allocator, c.text());
+
+    for (0..5) |_| {
+        const frame = c.layoutFrame(avail, max_vis);
+        const ref_total = c_ref.visualLineCount(avail);
+        const ref_vis = @min(ref_total, max_vis);
+        const ref_scroll = c_ref.syncScroll(avail, ref_vis);
+        const ref_cur = c_ref.cursorPosition(avail);
+
+        try std.testing.expectEqual(ref_total, frame.total_lines);
+        try std.testing.expectEqual(ref_vis, frame.visible_rows);
+        try std.testing.expectEqual(ref_scroll, frame.scroll_top);
+        try std.testing.expectEqual(ref_cur.line, frame.cursor_line);
+        try std.testing.expectEqual(ref_cur.col, frame.cursor_col);
+        for (0..frame.visible_count) |i| {
+            const ref_line = c_ref.visualLineAt(avail, ref_scroll + i).?;
+            try std.testing.expectEqual(ref_line, frame.visible_lines[i]);
+        }
+
+        _ = c.moveVertical(avail, -1);
+        _ = c_ref.moveVertical(avail, -1);
+    }
+}
+
+test "seeded random composer edits match reference Unicode code-point editor" {
+    const allocator = std.testing.allocator;
+
+    const Op = union(enum) {
+        insert: u21,
+        left,
+        right,
+        backspace,
+        delete_forward,
+    };
+
+    const RefEditor = struct {
+        chars: std.ArrayList(u21) = .empty,
+        cursor: usize = 0,
+
+        fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            self.chars.deinit(alloc);
+        }
+
+        fn apply(self: *@This(), alloc: std.mem.Allocator, op: Op) !void {
+            switch (op) {
+                .insert => |cp| {
+                    try self.chars.insert(alloc, self.cursor, cp);
+                    self.cursor += 1;
+                },
+                .left => {
+                    if (self.cursor > 0) self.cursor -= 1;
+                },
+                .right => {
+                    if (self.cursor < self.chars.items.len) self.cursor += 1;
+                },
+                .backspace => {
+                    if (self.cursor > 0) {
+                        self.cursor -= 1;
+                        _ = self.chars.orderedRemove(self.cursor);
+                    }
+                },
+                .delete_forward => {
+                    if (self.cursor < self.chars.items.len) {
+                        _ = self.chars.orderedRemove(self.cursor);
+                    }
+                },
+            }
+        }
+
+        fn toUtf8(self: *const @This(), alloc: std.mem.Allocator) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(alloc);
+            var buf: [4]u8 = undefined;
+            for (self.chars.items) |cp| {
+                const n = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+                try out.appendSlice(alloc, buf[0..n]);
+            }
+            return out.toOwnedSlice(alloc);
+        }
+
+        fn cursorByteOffset(self: *const @This()) usize {
+            var offset: usize = 0;
+            for (self.chars.items[0..self.cursor]) |cp| {
+                offset += std.unicode.utf8CodepointSequenceLength(cp) catch unreachable;
+            }
+            return offset;
+        }
+    };
+
+    const alphabet = [_]u21{ 'a', 'Z', '0', ' ', '\t', '\n', 'é', 'ñ', '─', '日', '本', '🚀' };
+
+    for (0..32) |seed_idx| {
+        const seed: u64 = 0x9e3779b97f4a7c15 ^ (@as(u64, seed_idx) *% 0xbf58476d1ce4e5b9);
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rand = prng.random();
+
+        var composer: Composer = .{};
+        defer composer.deinit(allocator);
+        var ref: RefEditor = .{};
+        defer ref.deinit(allocator);
+        var history: std.ArrayList(Op) = .empty;
+        defer history.deinit(allocator);
+
+        for (0..200) |step| {
+            const pick = rand.uintLessThan(u8, 10);
+            const op: Op = switch (pick) {
+                0, 1, 2, 3 => .{ .insert = alphabet[rand.uintLessThan(usize, alphabet.len)] },
+                4, 5 => .left,
+                6, 7 => .right,
+                8 => .backspace,
+                else => .delete_forward,
+            };
+            try history.append(allocator, op);
+
+            switch (op) {
+                .insert => |cp| {
+                    var buf: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+                    _ = composer.addSlice(allocator, buf[0..n]);
+                },
+                .left => _ = composer.moveLeft(),
+                .right => _ = composer.moveRight(),
+                .backspace => composer.backspace(allocator),
+                .delete_forward => _ = composer.deleteForward(allocator),
+            }
+            try ref.apply(allocator, op);
+
+            const expected_utf8 = try ref.toUtf8(allocator);
+            defer allocator.free(expected_utf8);
+            const expected_cursor = ref.cursorByteOffset();
+
+            if (!std.mem.eql(u8, expected_utf8, composer.text()) or expected_cursor != composer.cursor) {
+                std.debug.print("composer reference mismatch: seed=0x{x} step={d} ops={d}\n", .{ seed, step, history.items.len });
+                for (history.items, 0..) |recorded, idx| {
+                    std.debug.print("  [{d}] {any}\n", .{ idx, recorded });
+                }
+                return error.TestExpectedEqual;
+            }
+        }
+    }
 }

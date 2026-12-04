@@ -979,7 +979,7 @@ const EmphasisSpan = struct {
     next_index: usize,
 };
 
-fn isEscapableMarkdownChar(byte: u8) bool {
+pub fn isEscapableMarkdownChar(byte: u8) bool {
     return std.mem.indexOfScalar(u8, "\\`*_{}[]()#+-.!~<>|", byte) != null;
 }
 
@@ -990,13 +990,13 @@ fn matchUnderscoreSpan(text: []const u8, start: usize, delim: []const u8) ?Empha
     return span;
 }
 
-const Autolink = struct {
+pub const Autolink = struct {
     url_start: usize,
     url_end: usize,
     end: usize,
 };
 
-fn matchAutolink(text: []const u8, start: usize) ?Autolink {
+pub fn matchAutolink(text: []const u8, start: usize) ?Autolink {
     if (start >= text.len or text[start] != '<') return null;
     const inner = text[start + 1 ..];
     if (!std.mem.startsWith(u8, inner, "http://") and !std.mem.startsWith(u8, inner, "https://")) return null;
@@ -1009,21 +1009,21 @@ fn matchAutolink(text: []const u8, start: usize) ?Autolink {
     };
 }
 
-const EmphasisKind = enum {
+pub const EmphasisKind = enum {
     strikethrough,
     bold_italic,
     bold,
     italic,
 };
 
-const MatchedEmphasis = struct {
+pub const MatchedEmphasis = struct {
     kind: EmphasisKind,
     inner_start: usize,
     inner_end: usize,
     next_index: usize,
 };
 
-fn matchEmphasisSpan(text: []const u8, start: usize) ?MatchedEmphasis {
+pub fn matchEmphasisSpan(text: []const u8, start: usize) ?MatchedEmphasis {
     const rule_table = [_]struct {
         delim: []const u8,
         kind: EmphasisKind,

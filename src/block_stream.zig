@@ -218,3 +218,50 @@ test "emits completed list items, tables, and blockquotes at clean block boundar
         quote_then_prose[0..completedPrefixLen(quote_then_prose)],
     );
 }
+
+test "streamed block prefix extraction stays monotonic and lossless across arbitrary chunk boundaries" {
+    const allocator = std.testing.allocator;
+    const sample =
+        "## Summary — café 🚀\n" ++
+        "Intro with **bold spanning words**, *italic*, and `inline_code` plus 日本語.\n\n" ++
+        "```zig\n" ++
+        "const x = \"**not bold**\";\n\n" ++
+        "return x;\n" ++
+        "```\n" ++
+        "| Key | Value | Note |\n" ++
+        "| --- | :---: | ---: |\n" ++
+        "| **alpha** | `10` | café |\n" ++
+        "| beta | 日本語 | 42 |\n" ++
+        "- first item with **emphasis**\n" ++
+        "- second item\n\n" ++
+        "> quoted line with — dash\n\n" ++
+        "Final trailing sentence.";
+
+    var prng = std.Random.DefaultPrng.init(0x51a7e2026);
+    const rand = prng.random();
+
+    for (0..34) |mode| {
+        var acc: std.ArrayList(u8) = .empty;
+        defer acc.deinit(allocator);
+        var committed: usize = 0;
+        var pos: usize = 0;
+        while (pos < sample.len) {
+            const step: usize = switch (mode) {
+                0 => sample.len,
+                1 => 1,
+                else => rand.intRangeAtMost(usize, 1, 17),
+            };
+            const end = @min(pos + step, sample.len);
+            try acc.appendSlice(allocator, sample[pos..end]);
+            pos = end;
+
+            const next_committed = completedPrefixLen(acc.items);
+            try std.testing.expect(next_committed >= committed);
+            try std.testing.expect(next_committed <= acc.items.len);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(acc.items[0..next_committed]));
+            committed = next_committed;
+        }
+        try std.testing.expectEqualStrings(sample, acc.items);
+        try std.testing.expect(committed <= sample.len);
+    }
+}

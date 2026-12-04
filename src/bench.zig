@@ -5,8 +5,10 @@ const chat_mod = @import("chat.zig");
 const event_log = @import("event_log.zig");
 const metrics = @import("metrics.zig");
 const provider_mod = @import("provider.zig");
+const recall_mod = @import("recall.zig");
 const screen_mod = @import("screen.zig");
 const tool_card_mod = @import("tool_card.zig");
+const tools_mod = @import("tools.zig");
 
 const App = app_mod.App;
 const Screen = screen_mod.Screen;
@@ -554,4 +556,473 @@ pub fn main(init: std.process.Init) !void {
     try benchLargeToolCardToggle(allocator, io);
     try benchJournalRecovery(allocator, io);
     try benchSubmitWithHistory(allocator, io);
+    try benchRecallEfficiency(allocator, io);
+}
+
+const BenchLexicalIndex = struct {
+    const Posting = struct {
+        session_idx: usize,
+        offset: event_log.Offset,
+        seq: u64,
+    };
+
+    session_ids: std.ArrayList([]u8) = .empty,
+    postings: std.StringHashMapUnmanaged(std.ArrayList(Posting)) = .empty,
+
+    fn deinit(self: *BenchLexicalIndex, allocator: std.mem.Allocator) void {
+        for (self.session_ids.items) |sid| allocator.free(sid);
+        self.session_ids.deinit(allocator);
+        var it = self.postings.iterator();
+        while (it.next()) |kv| {
+            allocator.free(kv.key_ptr.*);
+            kv.value_ptr.deinit(allocator);
+        }
+        self.postings.deinit(allocator);
+    }
+
+    fn indexSession(self: *BenchLexicalIndex, allocator: std.mem.Allocator, io: std.Io, workspace: std.Io.Dir, sid: []const u8) !void {
+        var log = try event_log.Log.openSharedReadOnly(allocator, io, workspace, sid);
+        defer log.close();
+        const session_idx = self.session_ids.items.len;
+        try self.session_ids.append(allocator, try allocator.dupe(u8, sid));
+
+        for (log.entries.items) |entry| {
+            if (entry.kind == .session_start or entry.kind == .execution or entry.kind == .recall_call or entry.kind == .recall_result) continue;
+            const rec = log.read(allocator, entry.offset) catch continue;
+            defer rec.deinit();
+            const text: []const u8 = switch (rec.value.event) {
+                .user_request => |r| r.text,
+                .model_reply => |r| r.text,
+                .bash_call => |c| c.command,
+                .bash_result => |r| r.stdout,
+                .execution_result => |r| r.value,
+                .park_event => |p| p.message orelse "",
+                else => "",
+            };
+            var tok_it = std.mem.tokenizeAny(u8, text, " \t\r\n.,:;()[]{}\"'`=/\\|-");
+            while (tok_it.next()) |raw_tok| {
+                if (raw_tok.len < 2 or raw_tok.len > 48) continue;
+                var lower_buf: [48]u8 = undefined;
+                for (raw_tok, 0..) |ch, i| lower_buf[i] = std.ascii.toLower(ch);
+                const lower = lower_buf[0..raw_tok.len];
+                const gop = try self.postings.getOrPut(allocator, lower);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = try allocator.dupe(u8, lower);
+                    gop.value_ptr.* = .empty;
+                }
+                const list = gop.value_ptr;
+                if (list.items.len == 0 or list.items[list.items.len - 1].offset != entry.offset or list.items[list.items.len - 1].session_idx != session_idx) {
+                    try list.append(allocator, .{ .session_idx = session_idx, .offset = entry.offset, .seq = entry.seq });
+                }
+            }
+        }
+    }
+
+    fn lookup(self: *const BenchLexicalIndex, token_lower: []const u8) []const Posting {
+        if (self.postings.get(token_lower)) |list| return list.items;
+        return &.{};
+    }
+};
+
+fn benchRecallEfficiency(allocator: std.mem.Allocator, io: std.Io) !void {
+    const tmp_name = ".simplex-bench-recall-tmp";
+    std.Io.Dir.cwd().deleteTree(io, tmp_name) catch {};
+    try std.Io.Dir.cwd().createDir(io, tmp_name, .fromMode(0o700));
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_name) catch {};
+
+    var tmp_dir = try std.Io.Dir.cwd().openDir(io, tmp_name, .{ .iterate = true });
+    defer tmp_dir.close(io);
+
+    const branches = [_][]const u8{ "main", "feat-auth", "fix-parser" };
+    const session_count: usize = 12;
+    const turns_per_session: usize = 15;
+
+    var target_sid: []u8 = &.{};
+    defer if (target_sid.len > 0) allocator.free(target_sid);
+    var target_turn_id: event_log.Offset = 0;
+    var target_res_off: event_log.Offset = 0;
+    var target_res_seq: u64 = 0;
+    var target_blob_path: []u8 = &.{};
+    defer if (target_blob_path.len > 0) allocator.free(target_blob_path);
+    var target_ts_ms: i64 = 0;
+    var last_sid: []u8 = &.{};
+    defer if (last_sid.len > 0) allocator.free(last_sid);
+
+    var big_stdout: std.ArrayList(u8) = .empty;
+    defer big_stdout.deinit(allocator);
+    for (0..500) |line_i| {
+        try big_stdout.print(allocator, "[auth-diag {d:0>3}] oauth token refresh check verbose padding line\n", .{line_i});
+    }
+    try big_stdout.appendSlice(allocator, "EVIDENCE_TAIL_MARKER: oauth_token_refresh_root_cause=clock_skew_47s\n");
+
+    const base_ts_ms: i64 = 1_760_000_000_000;
+    for (0..session_count) |s_idx| {
+        var sid_buf: [32]u8 = undefined;
+        const sid = try std.fmt.bufPrint(&sid_buf, "bench-sess-{d:0>2}", .{s_idx});
+        const branch = branches[s_idx % branches.len];
+        var writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp_dir, .{
+            .session_id = sid,
+            .git_branch = branch,
+            .git_head = "abc123456789",
+            .provider = "scripted",
+            .model = "bench-model",
+        });
+        defer writer.close();
+
+        if (s_idx + 1 == session_count) {
+            if (last_sid.len > 0) allocator.free(last_sid);
+            last_sid = try allocator.dupe(u8, sid);
+        }
+
+        for (0..turns_per_session) |t_idx| {
+            const ts_ms = base_ts_ms + @as(i64, @intCast((s_idx * 100 + t_idx) * 1000));
+            const is_target = (s_idx == 7 and t_idx == 10);
+            const is_decoy = (t_idx == 10 and s_idx != 7);
+
+            const req_text = if (is_target)
+                "Diagnose oauth token refresh failure on feat-auth branch"
+            else if (is_decoy)
+                "Review oauth token refresh documentation and notes"
+            else
+                "Routine workspace check and build verification";
+
+            const req_off = try writer.log.append(.{
+                .session = writer.session,
+                .timestamp_ms = ts_ms,
+                .event = .{ .user_request = .{ .text = req_text } },
+            });
+            const rep_off = try writer.log.append(.{
+                .session = writer.session,
+                .timestamp_ms = ts_ms + 10,
+                .event = .{ .model_reply = .{ .model = "bench-model", .kind = .tool_calls, .text = "", .request = req_off } },
+            });
+            const exec_off = try writer.log.append(.{
+                .session = writer.session,
+                .timestamp_ms = ts_ms + 20,
+                .event = .{ .execution = .{ .reply = rep_off } },
+            });
+            const call_off = try writer.log.append(.{
+                .session = writer.session,
+                .timestamp_ms = ts_ms + 30,
+                .event = .{ .bash_call = .{
+                    .execution = exec_off,
+                    .command = if (is_target) "./scripts/auth_diag.sh --verbose" else "zig build test",
+                } },
+            });
+
+            if (is_target) {
+                target_blob_path = try event_log.writeBlob(allocator, io, tmp_dir, big_stdout.items);
+                target_res_off = try writer.log.append(.{
+                    .session = writer.session,
+                    .timestamp_ms = ts_ms + 40,
+                    .event = .{ .bash_result = .{
+                        .call = call_off,
+                        .exit_code = 1,
+                        .stdout = "oauth token refresh failed (see full log)\n",
+                        .stderr = "",
+                        .stdout_bytes = big_stdout.items.len,
+                        .stderr_bytes = 0,
+                        .stdout_blob = target_blob_path,
+                        .stdout_truncated = true,
+                    } },
+                });
+                const p = try writer.log.read(allocator, target_res_off);
+                defer p.deinit();
+                target_res_seq = p.value.seq;
+                target_sid = try allocator.dupe(u8, sid);
+                target_turn_id = req_off;
+                target_ts_ms = ts_ms;
+            } else {
+                _ = try writer.log.append(.{
+                    .session = writer.session,
+                    .timestamp_ms = ts_ms + 40,
+                    .event = .{ .bash_result = .{
+                        .call = call_off,
+                        .exit_code = 0,
+                        .stdout = if (is_decoy) "oauth token refresh docs ok\n" else "all tests passed\n",
+                        .stderr = "",
+                    } },
+                });
+            }
+
+            _ = try writer.log.append(.{
+                .session = writer.session,
+                .timestamp_ms = ts_ms + 50,
+                .event = .{ .model_reply = .{
+                    .model = "bench-model",
+                    .kind = .answer,
+                    .text = if (is_target) "Captured failing oauth token refresh output." else "Checked.",
+                    .request = req_off,
+                    .final = true,
+                } },
+            });
+        }
+    }
+
+    const reps: usize = 25;
+    const s_unfiltered = try allocator.alloc(u64, reps);
+    defer allocator.free(s_unfiltered);
+    const s_branch_kind = try allocator.alloc(u64, reps);
+    defer allocator.free(s_branch_kind);
+    const s_session_kind = try allocator.alloc(u64, reps);
+    defer allocator.free(s_session_kind);
+    const s_indexed = try allocator.alloc(u64, reps);
+    defer allocator.free(s_indexed);
+
+    const e_event = try allocator.alloc(u64, reps);
+    defer allocator.free(e_event);
+    const e_window = try allocator.alloc(u64, reps);
+    defer allocator.free(e_window);
+    const e_turn = try allocator.alloc(u64, reps);
+    defer allocator.free(e_turn);
+    const e_blob = try allocator.alloc(u64, reps);
+    defer allocator.free(e_blob);
+    const e_bash_full = try allocator.alloc(u64, reps);
+    defer allocator.free(e_bash_full);
+
+    var index = BenchLexicalIndex{};
+    defer index.deinit(allocator);
+    const idx_build_start = std.Io.Clock.awake.now(io);
+    const all_ids = try event_log.listSessionIds(allocator, io, tmp_dir);
+    defer {
+        for (all_ids) |id| allocator.free(id);
+        allocator.free(all_ids);
+    }
+    for (all_ids) |id| try index.indexSession(allocator, io, tmp_dir, id);
+    const idx_build_ns = elapsedNs(io, idx_build_start);
+
+    var inc_index = BenchLexicalIndex{};
+    defer inc_index.deinit(allocator);
+    const idx_inc_start = std.Io.Clock.awake.now(io);
+    try inc_index.indexSession(allocator, io, tmp_dir, last_sid);
+    const idx_inc_ns = elapsedNs(io, idx_inc_start);
+
+    for (0..reps) |r| {
+        {
+            const st0 = std.Io.Clock.awake.now(io);
+            const hits = try recall_mod.search(allocator, io, tmp_dir, .{ .query = "oauth token refresh", .limit = 5 });
+            s_unfiltered[r] = elapsedNs(io, st0);
+            for (hits) |h| h.deinit(allocator);
+            allocator.free(hits);
+        }
+        {
+            const st0 = std.Io.Clock.awake.now(io);
+            const hits = try recall_mod.search(allocator, io, tmp_dir, .{
+                .query = "oauth token refresh",
+                .git_branch = "feat-auth",
+                .kind = .bash_result,
+                .after_ms = target_ts_ms - 5000,
+                .before_ms = target_ts_ms + 5000,
+                .limit = 5,
+            });
+            s_branch_kind[r] = elapsedNs(io, st0);
+            if (hits.len == 0 or hits[0].offset != target_res_off) return error.UnexpectedRecallResult;
+            for (hits) |h| h.deinit(allocator);
+            allocator.free(hits);
+        }
+        {
+            const st0 = std.Io.Clock.awake.now(io);
+            const hits = try recall_mod.search(allocator, io, tmp_dir, .{
+                .query = "oauth token refresh",
+                .session_id = target_sid,
+                .kind = .bash_result,
+                .limit = 5,
+            });
+            s_session_kind[r] = elapsedNs(io, st0);
+            if (hits.len == 0 or hits[0].offset != target_res_off) return error.UnexpectedRecallResult;
+            for (hits) |h| h.deinit(allocator);
+            allocator.free(hits);
+        }
+        {
+            const st0 = std.Io.Clock.awake.now(io);
+            const postings = index.lookup("oauth");
+            var matched = false;
+            for (postings) |p| {
+                if (p.offset == target_res_off and p.seq == target_res_seq) {
+                    matched = true;
+                    break;
+                }
+            }
+            s_indexed[r] = elapsedNs(io, st0);
+            if (!matched) return error.UnexpectedRecallResult;
+        }
+        {
+            const st0 = std.Io.Clock.awake.now(io);
+            const ev = try recall_mod.readEvent(allocator, io, tmp_dir, target_sid, target_res_off);
+            e_event[r] = elapsedNs(io, st0);
+            ev.deinit(allocator);
+        }
+        {
+            const st0 = std.Io.Clock.awake.now(io);
+            const win = try recall_mod.readWindow(allocator, io, tmp_dir, target_sid, target_res_seq, 1, 1);
+            e_window[r] = elapsedNs(io, st0);
+            for (win) |ev| ev.deinit(allocator);
+            allocator.free(win);
+        }
+        {
+            const st0 = std.Io.Clock.awake.now(io);
+            const turn = try recall_mod.readTurn(allocator, io, tmp_dir, target_sid, target_turn_id);
+            e_turn[r] = elapsedNs(io, st0);
+            for (turn) |ev| ev.deinit(allocator);
+            allocator.free(turn);
+        }
+        {
+            const st0 = std.Io.Clock.awake.now(io);
+            const ev = try recall_mod.readEvent(allocator, io, tmp_dir, target_sid, target_res_off);
+            defer ev.deinit(allocator);
+            const out = try recall_mod.readBashOutput(allocator, io, tmp_dir, ev.parsed.value);
+            e_blob[r] = elapsedNs(io, st0);
+            defer out.deinit(allocator);
+            if (std.mem.indexOf(u8, out.stdout, "EVIDENCE_TAIL_MARKER") == null) return error.UnexpectedRecallResult;
+        }
+        {
+            var never_cancel = std.atomic.Value(bool).init(false);
+            const st0 = std.Io.Clock.awake.now(io);
+            const cmd_session = try std.fmt.allocPrint(allocator, "cat .simplex/sessions/{s}.jsonl", .{target_sid});
+            defer allocator.free(cmd_session);
+            const cmd_blob = try std.fmt.allocPrint(allocator, "cat {s}", .{target_blob_path});
+            defer allocator.free(cmd_blob);
+            const r1 = try tools_mod.runBashWithWorkspace(allocator, io, cmd_session, &never_cancel, tmp_dir);
+            defer r1.deinit(allocator);
+            const r2 = try tools_mod.runBashWithWorkspace(allocator, io, cmd_blob, &never_cancel, tmp_dir);
+            defer r2.deinit(allocator);
+            e_bash_full[r] = elapsedNs(io, st0);
+        }
+    }
+
+    var baseline_round_trips: usize = 0;
+    var baseline_bytes_to_model: usize = 0;
+    {
+        const arg1 = "{\"code\":\"return recall('oauth token refresh', 5);\"}";
+        const arg2 = try std.fmt.allocPrint(allocator, "{{\"code\":\"return bash('cat .simplex/sessions/{s}.jsonl').stdout;\"}}", .{target_sid});
+        defer allocator.free(arg2);
+        const arg3 = try std.fmt.allocPrint(allocator, "{{\"code\":\"return bash('cat {s}').stdout;\"}}", .{target_blob_path});
+        defer allocator.free(arg3);
+
+        const c1 = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{ .id = "r_base_1", .name = "codemode", .arguments = arg1 }};
+        const c2 = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{ .id = "r_base_2", .name = "codemode", .arguments = arg2 }};
+        const c3 = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{ .id = "r_base_3", .name = "codemode", .arguments = arg3 }};
+        const final_answer = try std.fmt.allocPrint(allocator, "{s}#{d}@{d} EVIDENCE_TAIL_MARKER", .{ target_sid, target_res_seq, target_res_off });
+        defer allocator.free(final_answer);
+
+        const steps = [_]provider_mod.ScriptedChatProvider.Step{
+            .{ .tool_calls = .{ .text = "", .tool_calls = &c1 } },
+            .{ .tool_calls = .{ .text = "", .tool_calls = &c2 } },
+            .{ .tool_calls = .{ .text = "", .tool_calls = &c3 } },
+            .{ .reply = final_answer },
+        };
+        var fake = provider_mod.ScriptedChatProvider.init(allocator, "bench-scripted", &steps);
+        defer fake.deinit();
+
+        var journal = try event_log.SessionWriter.open(allocator, io, tmp_dir);
+        defer journal.close();
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        session.tools = &tools_mod.codemode_tools;
+        try session.attachJournal(&app, &journal);
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+
+        _ = app.addPendingSlice("Find oauth token refresh root cause on feat-auth");
+        _ = try worker.start(io, &session, &app, fake.chatProvider());
+        var fds = [1]std.posix.pollfd{.{ .fd = worker.wakeFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+        while (worker.isBusy()) {
+            _ = try std.posix.poll(&fds, 50);
+            _ = try worker.pollCompletion(&session, &app);
+        }
+        baseline_round_trips = fake.recordedCount();
+        const last_req = fake.recordedMessages(baseline_round_trips - 1);
+        for (last_req) |msg| {
+            if (msg.role == .tool) baseline_bytes_to_model += msg.content.len;
+        }
+    }
+
+    var structured_bytes_to_model: usize = 0;
+    const structured_round_trips: usize = 2;
+    {
+        const hits = try recall_mod.search(allocator, io, tmp_dir, .{
+            .query = "oauth token refresh",
+            .git_branch = "feat-auth",
+            .kind = .bash_result,
+            .after_ms = target_ts_ms - 5000,
+            .before_ms = target_ts_ms + 5000,
+            .limit = 1,
+        });
+        defer {
+            for (hits) |h| h.deinit(allocator);
+            allocator.free(hits);
+        }
+        const win = try recall_mod.readWindow(allocator, io, tmp_dir, hits[0].session_id, hits[0].seq, 1, 1);
+        defer {
+            for (win) |ev| ev.deinit(allocator);
+            allocator.free(win);
+        }
+        const full_out = try recall_mod.readBashOutput(allocator, io, tmp_dir, win[1].parsed.value);
+        defer full_out.deinit(allocator);
+        const tail_start = if (full_out.stdout.len > 256) full_out.stdout.len - 256 else 0;
+        const bounded_payload = try std.fmt.allocPrint(
+            allocator,
+            "{{\"sessionId\":\"{s}\",\"seq\":{d},\"offset\":{d},\"windowCount\":{d},\"tail\":\"{s}\"}}",
+            .{ hits[0].session_id, hits[0].seq, hits[0].offset, win.len, std.mem.trimEnd(u8, full_out.stdout[tail_start..], "\n") },
+        );
+        defer allocator.free(bounded_payload);
+        structured_bytes_to_model = bounded_payload.len;
+    }
+
+    const st_unfilt = computeStats(s_unfiltered);
+    const st_bkind = computeStats(s_branch_kind);
+    const st_skind = computeStats(s_session_kind);
+    const st_idx = computeStats(s_indexed);
+    const st_ev = computeStats(e_event);
+    const st_win = computeStats(e_window);
+    const st_turn = computeStats(e_turn);
+    const st_blob = computeStats(e_blob);
+    const st_bash = computeStats(e_bash_full);
+
+    printFmt(
+        allocator,
+        io,
+        "7. recall_efficiency ({d} sessions, {d} records, {d} reps):\n" ++
+            "   search unfiltered:    p50={d:.1}us p95={d:.1}us\n" ++
+            "   search branch+kind+t: p50={d:.1}us p95={d:.1}us\n" ++
+            "   search session+kind:  p50={d:.1}us p95={d:.1}us\n" ++
+            "   search lexical index: p50={d:.2}us p95={d:.2}us (build={d:.1}us inc_1sess={d:.1}us)\n" ++
+            "   expand readEvent:     p50={d:.1}us p95={d:.1}us\n" ++
+            "   expand readWindow±1:  p50={d:.1}us p95={d:.1}us\n" ++
+            "   expand readTurn:      p50={d:.1}us p95={d:.1}us\n" ++
+            "   expand readBashBlob:  p50={d:.1}us p95={d:.1}us\n" ++
+            "   expand bash cat+blob: p50={d:.1}us p95={d:.1}us\n" ++
+            "   scripted workflow:    baseline={d} trips / {d}B  vs  structured+bounded={d} trips / {d}B\n",
+        .{
+            session_count,
+            session_count * (1 + turns_per_session * 6),
+            reps,
+            @as(f64, @floatFromInt(st_unfilt.p50_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_unfilt.p95_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_bkind.p50_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_bkind.p95_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_skind.p50_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_skind.p95_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_idx.p50_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_idx.p95_ns)) / 1000.0,
+            @as(f64, @floatFromInt(idx_build_ns)) / 1000.0,
+            @as(f64, @floatFromInt(idx_inc_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_ev.p50_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_ev.p95_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_win.p50_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_win.p95_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_turn.p50_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_turn.p95_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_blob.p50_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_blob.p95_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_bash.p50_ns)) / 1000.0,
+            @as(f64, @floatFromInt(st_bash.p95_ns)) / 1000.0,
+            baseline_round_trips,
+            baseline_bytes_to_model,
+            structured_round_trips,
+            structured_bytes_to_model,
+        },
+    );
 }

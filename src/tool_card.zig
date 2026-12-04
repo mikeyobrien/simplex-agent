@@ -55,12 +55,26 @@ pub const ToolCard = struct {
     exit_code: ?i32 = null,
     started_at_ms: i64 = 0,
     elapsed_ms: u64 = 0,
+    output_revision: u64 = 0,
+    cached_omitted_lines: ?usize = null,
+    cached_output_revision: u64 = 0,
+    cached_output_ptr: ?[*]const u8 = null,
+    cached_output_len: usize = 0,
 
     pub fn deinit(self: ToolCard, allocator: std.mem.Allocator) void {
         allocator.free(self.tool_name);
         allocator.free(self.reasoning);
         allocator.free(self.command);
         allocator.free(self.output);
+    }
+
+    pub fn setOutput(self: *ToolCard, allocator: std.mem.Allocator, new_output: []u8) void {
+        allocator.free(self.output);
+        self.output = new_output;
+        self.output_revision +%= 1;
+        self.cached_omitted_lines = null;
+        self.cached_output_ptr = null;
+        self.cached_output_len = 0;
     }
 
     pub fn clone(self: ToolCard, allocator: std.mem.Allocator) error{OutOfMemory}!ToolCard {
@@ -80,6 +94,7 @@ pub const ToolCard = struct {
             .exit_code = self.exit_code,
             .started_at_ms = self.started_at_ms,
             .elapsed_ms = self.elapsed_ms,
+            .output_revision = self.output_revision,
         };
     }
 
@@ -146,6 +161,20 @@ pub fn renderCard(
     reasoning_mode: ToolReasoningMode,
     max_reasoning_lines: ?usize,
 ) error{OutOfMemory}![][]u8 {
+    var local_card = card;
+    return renderCardMut(allocator, &local_card, viewport_width, color, expanded, now_ms, reasoning_mode, max_reasoning_lines);
+}
+
+pub fn renderCardMut(
+    allocator: std.mem.Allocator,
+    card: *ToolCard,
+    viewport_width: usize,
+    color: bool,
+    expanded: bool,
+    now_ms: i64,
+    reasoning_mode: ToolReasoningMode,
+    max_reasoning_lines: ?usize,
+) error{OutOfMemory}![][]u8 {
     const width = @max(viewport_width, 1);
 
     const target = try collapseOneLine(allocator, card.command);
@@ -165,9 +194,9 @@ pub fn renderCard(
     const line_cap: ?usize = if (expanded) null else if (max_reasoning_lines) |limit| (if (limit > 0) limit else null) else null;
 
     if (reasoning_mode == .codeshape and std.mem.trim(u8, card.reasoning, " \t\r\n").len > 0) {
-        try appendCodeShapeHeaderLines(allocator, &rows, card, elapsed, width, color, line_cap);
+        try appendCodeShapeHeaderLines(allocator, &rows, card.*, elapsed, width, color, line_cap);
     } else {
-        try rows.append(allocator, try renderHeaderLine(allocator, card, reason, elapsed, width, color));
+        try rows.append(allocator, try renderHeaderLine(allocator, card.*, reason, elapsed, width, color));
     }
 
     if (expanded and card.state != .running) {
@@ -439,7 +468,7 @@ fn renderFailedCommandLine(
 fn appendExpandedLines(
     allocator: std.mem.Allocator,
     out: *std.ArrayList([]u8),
-    card: ToolCard,
+    card: *ToolCard,
     width: usize,
     color: bool,
 ) error{OutOfMemory}!void {
@@ -465,6 +494,10 @@ fn appendExpandedLines(
 
     const trimmed_out = std.mem.trimEnd(u8, card.output, " \t\r\n");
     if (trimmed_out.len > 0) {
+        const cache_hit = card.cached_omitted_lines != null and
+            card.cached_output_revision == card.output_revision and
+            card.cached_output_ptr == trimmed_out.ptr and
+            card.cached_output_len == trimmed_out.len;
         var out_lines = std.mem.splitScalar(u8, trimmed_out, '\n');
         var emitted: usize = 0;
         var omitted: usize = 0;
@@ -480,9 +513,19 @@ fn appendExpandedLines(
                 defer allocator.free(raw);
                 try out.append(allocator, try truncateAnsi(allocator, raw, width, color));
                 emitted += 1;
+                if (cache_hit and emitted == max_expanded_output_lines) {
+                    omitted = card.cached_omitted_lines.?;
+                    break;
+                }
             } else {
                 omitted += 1;
             }
+        }
+        if (!cache_hit) {
+            card.cached_omitted_lines = omitted;
+            card.cached_output_revision = card.output_revision;
+            card.cached_output_ptr = trimmed_out.ptr;
+            card.cached_output_len = trimmed_out.len;
         }
         if (omitted > 0) {
             var note_buf: [64]u8 = undefined;
@@ -761,4 +804,57 @@ test "renders Markdown inline code and bold inside tool reasoning in both single
     defer codeshape.freeRows(allocator, shaped);
     try std.testing.expect(std.mem.indexOf(u8, shaped[0], codeshape.palette.inline_code ++ "git status") != null);
     try std.testing.expect(std.mem.indexOf(u8, shaped[0], codeshape.palette.normal_weight ++ codeshape.palette.bold ++ "clean" ++ codeshape.palette.normal_weight ++ ansi_dim) != null);
+}
+
+test "caches omitted tool output line count across repeated renders and refreshes after output update" {
+    const allocator = std.testing.allocator;
+    var initial: std.ArrayList(u8) = .empty;
+    defer initial.deinit(allocator);
+    for (0..120) |i| {
+        try initial.print(allocator, "line {d:0>3}: payload text\n", .{i});
+    }
+
+    var card: ToolCard = .{
+        .tool_name = try allocator.dupe(u8, "bash"),
+        .reasoning = try allocator.dupe(u8, "inspect large output"),
+        .command = try allocator.dupe(u8, "cat large.log"),
+        .output = try allocator.dupe(u8, initial.items),
+        .state = .success,
+        .exit_code = 0,
+        .elapsed_ms = 10,
+    };
+    defer card.deinit(allocator);
+
+    const prev_enabled = metrics.enabled;
+    metrics.enabled = true;
+    defer metrics.enabled = prev_enabled;
+
+    metrics.reset();
+    const first = try renderCardMut(allocator, &card, 80, false, true, 0, .codeshape, null);
+    defer codeshape.freeRows(allocator, first);
+    const first_scanned = metrics.tool_output_bytes_scanned;
+
+    metrics.reset();
+    const second = try renderCardMut(allocator, &card, 80, false, true, 0, .codeshape, null);
+    defer codeshape.freeRows(allocator, second);
+    const second_scanned = metrics.tool_output_bytes_scanned;
+
+    try std.testing.expectEqual(first.len, second.len);
+    for (first, second) |a, b| {
+        try std.testing.expectEqualStrings(a, b);
+    }
+    try std.testing.expectEqualStrings("  … (56 more lines)", second[second.len - 1]);
+    try std.testing.expect(second_scanned < first_scanned);
+
+    var updated: std.ArrayList(u8) = .empty;
+    defer updated.deinit(allocator);
+    for (0..150) |i| {
+        try updated.print(allocator, "updated {d:0>3}: payload text\n", .{i});
+    }
+    card.setOutput(allocator, try updated.toOwnedSlice(allocator));
+
+    const third = try renderCardMut(allocator, &card, 80, false, true, 0, .codeshape, null);
+    defer codeshape.freeRows(allocator, third);
+    try std.testing.expectEqualStrings("  updated 000: payload text", third[2]);
+    try std.testing.expectEqualStrings("  … (86 more lines)", third[third.len - 1]);
 }

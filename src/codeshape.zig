@@ -339,6 +339,11 @@ fn appendAnsiWrapped(
 }
 
 fn formatPlainRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
+    if (row.kind == .table_header or row.kind == .table_row) {
+        const highlighted = try highlight.highlightRow(allocator, row);
+        defer allocator.free(highlighted);
+        return stripAnsi(allocator, highlighted);
+    }
     if (row.quote_depth == 0 or row.text.len == 0) {
         return allocator.dupe(u8, row.text);
     }
@@ -584,8 +589,325 @@ fn parseTableDelimiterCell(cell: []const u8) ?TableAlign {
     return .left;
 }
 
-fn hasMarkdownSyntax(cell: []const u8) bool {
-    return std.mem.indexOfAny(u8, cell, "`[*_~\\<") != null;
+const CellStyle = enum {
+    plain,
+    bold,
+    italic,
+    bold_italic,
+    strikethrough,
+    code,
+};
+
+const StyledGlyph = struct {
+    bytes: []const u8,
+    width: usize,
+    style: CellStyle,
+};
+
+fn collectCellGlyphs(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(StyledGlyph),
+    text: []const u8,
+    style: CellStyle,
+) error{OutOfMemory}!void {
+    if (style == .code) {
+        var idx: usize = 0;
+        while (idx < text.len) {
+            const step = utf8SequenceLen(text[idx]);
+            const end = @min(idx + step, text.len);
+            const slice = text[idx..end];
+            try out.append(allocator, .{ .bytes = slice, .width = displayWidth(slice), .style = .code });
+            idx = end;
+        }
+        return;
+    }
+
+    var idx: usize = 0;
+    while (idx < text.len) {
+        const byte = text[idx];
+        if (byte == '\\' and idx + 1 < text.len and highlight.isEscapableMarkdownChar(text[idx + 1])) {
+            const slice = text[idx + 1 .. idx + 2];
+            try out.append(allocator, .{ .bytes = slice, .width = 1, .style = style });
+            idx += 2;
+            continue;
+        }
+        if (byte == '`') {
+            if (highlight.findClosingBacktick(text, idx)) |close_end| {
+                const inner = highlight.stripInlineCodeDelimiters(text[idx..close_end]);
+                try collectCellGlyphs(allocator, out, inner, .code);
+                idx = close_end;
+                continue;
+            }
+        }
+        if (highlight.matchEmphasisSpan(text, idx)) |span| {
+            const next_style: CellStyle = switch (span.kind) {
+                .bold => .bold,
+                .italic => .italic,
+                .bold_italic => .bold_italic,
+                .strikethrough => .strikethrough,
+            };
+            try collectCellGlyphs(allocator, out, text[span.inner_start..span.inner_end], next_style);
+            idx = span.next_index;
+            continue;
+        }
+        if (byte == '!' and idx + 1 < text.len and text[idx + 1] == '[') {
+            if (highlight.matchMarkdownImage(text, idx)) |img| {
+                const alt = text[img.label_start..img.label_end];
+                try collectCellGlyphs(allocator, out, if (alt.len > 0) alt else "image", style);
+                idx = img.end;
+                continue;
+            }
+        }
+        if (byte == '[') {
+            if (highlight.matchMarkdownLink(text, idx)) |link| {
+                try collectCellGlyphs(allocator, out, text[link.label_start..link.label_end], style);
+                idx = link.end;
+                continue;
+            }
+        }
+        if (byte == '<') {
+            if (highlight.matchAutolink(text, idx)) |auto| {
+                try collectCellGlyphs(allocator, out, text[auto.url_start..auto.url_end], style);
+                idx = auto.end;
+                continue;
+            }
+        }
+        const step = utf8SequenceLen(byte);
+        const end = @min(idx + step, text.len);
+        const slice = text[idx..end];
+        try out.append(allocator, .{ .bytes = slice, .width = displayWidth(slice), .style = style });
+        idx = end;
+    }
+}
+
+fn isGlyphSpace(g: StyledGlyph) bool {
+    return g.bytes.len == 1 and (g.bytes[0] == ' ' or g.bytes[0] == '\t');
+}
+
+fn appendStyledRun(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    glyphs: []const StyledGlyph,
+    style: CellStyle,
+) error{OutOfMemory}!void {
+    if (glyphs.len == 0) return;
+
+    if (style == .plain) {
+        for (glyphs) |g| {
+            if (g.bytes.len == 1 and (g.bytes[0] == '*' or g.bytes[0] == '_' or g.bytes[0] == '`' or g.bytes[0] == '~' or g.bytes[0] == '\\')) {
+                try out.append(allocator, '\\');
+            }
+            try out.appendSlice(allocator, g.bytes);
+        }
+        return;
+    }
+
+    if (style == .code) {
+        var has_backtick = false;
+        for (glyphs) |g| {
+            if (std.mem.indexOfScalar(u8, g.bytes, '`') != null) {
+                has_backtick = true;
+                break;
+            }
+        }
+        const delim = if (has_backtick) "``" else "`";
+        const needs_pad = has_backtick and (glyphs[0].bytes[0] == '`' or glyphs[glyphs.len - 1].bytes[glyphs[glyphs.len - 1].bytes.len - 1] == '`');
+        try out.appendSlice(allocator, delim);
+        if (needs_pad) try out.append(allocator, ' ');
+        for (glyphs) |g| try out.appendSlice(allocator, g.bytes);
+        if (needs_pad) try out.append(allocator, ' ');
+        try out.appendSlice(allocator, delim);
+        return;
+    }
+
+    var first: usize = 0;
+    while (first < glyphs.len and isGlyphSpace(glyphs[first])) : (first += 1) {
+        try out.appendSlice(allocator, glyphs[first].bytes);
+    }
+    var last = glyphs.len;
+    while (last > first and isGlyphSpace(glyphs[last - 1])) : (last -= 1) {}
+    if (first < last) {
+        const delim = switch (style) {
+            .bold => "**",
+            .italic => "*",
+            .bold_italic => "***",
+            .strikethrough => "~~",
+            .plain, .code => unreachable,
+        };
+        try out.appendSlice(allocator, delim);
+        for (glyphs[first..last]) |g| try out.appendSlice(allocator, g.bytes);
+        try out.appendSlice(allocator, delim);
+    }
+    for (glyphs[last..]) |g| try out.appendSlice(allocator, g.bytes);
+}
+
+fn serializeStyledLine(
+    allocator: std.mem.Allocator,
+    glyphs: []const StyledGlyph,
+) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var idx: usize = 0;
+    while (idx < glyphs.len) {
+        const style = glyphs[idx].style;
+        var end = idx + 1;
+        while (end < glyphs.len and glyphs[end].style == style) : (end += 1) {}
+        try appendStyledRun(allocator, &out, glyphs[idx..end], style);
+        idx = end;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn wrapTableCell(
+    allocator: std.mem.Allocator,
+    raw_cell: []const u8,
+    max_cols: usize,
+) error{OutOfMemory}![][]u8 {
+    const limit = @max(max_cols, 1);
+    if (renderedProseWidth(raw_cell) <= limit) {
+        const single = try allocator.alloc([]u8, 1);
+        errdefer allocator.free(single);
+        single[0] = try allocator.dupe(u8, raw_cell);
+        return single;
+    }
+
+    var glyphs: std.ArrayList(StyledGlyph) = .empty;
+    defer glyphs.deinit(allocator);
+    try collectCellGlyphs(allocator, &glyphs, raw_cell, .plain);
+
+    var lines: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (lines.items) |line| allocator.free(line);
+        lines.deinit(allocator);
+    }
+
+    var current: std.ArrayList(StyledGlyph) = .empty;
+    defer current.deinit(allocator);
+    var current_cols: usize = 0;
+
+    var idx: usize = 0;
+    while (idx < glyphs.items.len) {
+        while (idx < glyphs.items.len and isGlyphSpace(glyphs.items[idx])) : (idx += 1) {}
+        if (idx >= glyphs.items.len) break;
+
+        const word_start = idx;
+        var word_cols: usize = 0;
+        while (idx < glyphs.items.len and !isGlyphSpace(glyphs.items[idx])) : (idx += 1) {
+            word_cols += glyphs.items[idx].width;
+        }
+        const word = glyphs.items[word_start..idx];
+
+        if (current_cols > 0 and current_cols + 1 + word_cols <= limit) {
+            const space_style: CellStyle = if (current.items[current.items.len - 1].style == word[0].style and word[0].style == .code) .code else .plain;
+            try current.append(allocator, .{ .bytes = " ", .width = 1, .style = space_style });
+            try current.appendSlice(allocator, word);
+            current_cols += 1 + word_cols;
+            continue;
+        }
+
+        if (current_cols == 0 and word_cols <= limit) {
+            try current.appendSlice(allocator, word);
+            current_cols = word_cols;
+            continue;
+        }
+
+        if (word_cols <= limit) {
+            try lines.append(allocator, try serializeStyledLine(allocator, current.items));
+            current.clearRetainingCapacity();
+            try current.appendSlice(allocator, word);
+            current_cols = word_cols;
+            continue;
+        }
+
+        if (current_cols > 0) {
+            try lines.append(allocator, try serializeStyledLine(allocator, current.items));
+            current.clearRetainingCapacity();
+            current_cols = 0;
+        }
+
+        for (word) |g| {
+            if (current_cols > 0 and current_cols + g.width > limit) {
+                try lines.append(allocator, try serializeStyledLine(allocator, current.items));
+                current.clearRetainingCapacity();
+                current_cols = 0;
+            }
+            try current.append(allocator, g);
+            current_cols += g.width;
+        }
+    }
+
+    if (current.items.len > 0 or lines.items.len == 0) {
+        try lines.append(allocator, try serializeStyledLine(allocator, current.items));
+    }
+    return lines.toOwnedSlice(allocator);
+}
+
+fn appendStackedTable(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(ShapedRow),
+    parsed_rows: []const [][]const u8,
+    num_cols: usize,
+    viewport_width: usize,
+    quote_depth: usize,
+) error{OutOfMemory}!void {
+    const header_cells = parsed_rows[0];
+    const width = @max(viewport_width, 1);
+
+    if (parsed_rows.len == 1) {
+        for (0..num_cols) |col| {
+            const header_text = if (col < header_cells.len) header_cells[col] else "";
+            if (header_text.len == 0) continue;
+            const wrapped = try wrapTableCell(allocator, header_text, width);
+            defer freeRows(allocator, wrapped);
+            for (wrapped) |line| {
+                try out.append(allocator, .{
+                    .text = try allocator.dupe(u8, line),
+                    .kind = .table_header,
+                    .quote_depth = quote_depth,
+                });
+            }
+        }
+        return;
+    }
+
+    for (parsed_rows[1..], 0..) |row_cells, body_idx| {
+        if (body_idx > 0) {
+            var rule: std.ArrayList(u8) = .empty;
+            errdefer rule.deinit(allocator);
+            const rule_cols = @min(width, 16);
+            for (0..rule_cols) |_| try rule.appendSlice(allocator, "─");
+            try out.append(allocator, .{
+                .text = try rule.toOwnedSlice(allocator),
+                .kind = .rule,
+                .quote_depth = quote_depth,
+            });
+        }
+
+        for (0..num_cols) |col| {
+            const header_text = if (col < header_cells.len) header_cells[col] else "";
+            const val_text = if (col < row_cells.len) row_cells[col] else "";
+            if (header_text.len == 0 and val_text.len == 0) continue;
+
+            const combined = if (header_text.len > 0) blk: {
+                if (std.mem.indexOfScalar(u8, header_text, '*') == null) {
+                    break :blk try std.fmt.allocPrint(allocator, "**{s}:** {s}", .{ header_text, val_text });
+                }
+                break :blk try std.fmt.allocPrint(allocator, "{s}: {s}", .{ header_text, val_text });
+            } else try allocator.dupe(u8, val_text);
+            defer allocator.free(combined);
+
+            const wrapped = try wrapTableCell(allocator, combined, width);
+            defer freeRows(allocator, wrapped);
+            for (wrapped) |line| {
+                try out.append(allocator, .{
+                    .text = try allocator.dupe(u8, line),
+                    .kind = .prose,
+                    .quote_depth = quote_depth,
+                });
+            }
+        }
+    }
 }
 
 fn appendTableFallback(
@@ -651,6 +973,8 @@ fn appendFormattedTable(
     defer allocator.free(alignments);
     const col_widths = try allocator.alloc(usize, num_cols);
     defer allocator.free(col_widths);
+    const min_widths = try allocator.alloc(usize, num_cols);
+    defer allocator.free(min_widths);
 
     for (0..num_cols) |col| {
         alignments[col] = if (col < parsed_aligns.items.len) parsed_aligns.items[col] else .left;
@@ -665,88 +989,93 @@ fn appendFormattedTable(
 
     const sep_cols = (num_cols - 1) * 3;
     var total_width = sep_cols;
-    for (col_widths) |w| total_width += w;
+    var min_total = sep_cols;
+    for (col_widths, 0..) |w, col| {
+        total_width += w;
+        min_widths[col] = @min(w, 6);
+        min_total += min_widths[col];
+    }
 
     if (total_width > viewport_width) {
-        if (viewport_width < sep_cols + num_cols * 3) {
-            try appendTableFallback(allocator, out, raw_lines, viewport_width, quote_depth);
+        if (viewport_width < min_total) {
+            try appendStackedTable(allocator, out, parsed_rows.items, num_cols, viewport_width, quote_depth);
             return;
         }
         while (total_width > viewport_width) {
-            var widest_col: ?usize = null;
-            var widest_val: usize = 3;
+            var shrink_col: ?usize = null;
+            var best_excess: usize = 0;
             for (col_widths, 0..) |w, col| {
-                if (w > widest_val) {
-                    widest_val = w;
-                    widest_col = col;
+                if (w > min_widths[col]) {
+                    const excess = w - min_widths[col];
+                    if (excess > best_excess) {
+                        best_excess = excess;
+                        shrink_col = col;
+                    }
                 }
             }
-            const col = widest_col orelse break;
+            const col = shrink_col orelse break;
             col_widths[col] -= 1;
             total_width -= 1;
         }
         if (total_width > viewport_width) {
-            try appendTableFallback(allocator, out, raw_lines, viewport_width, quote_depth);
+            try appendStackedTable(allocator, out, parsed_rows.items, num_cols, viewport_width, quote_depth);
             return;
-        }
-        for (parsed_rows.items) |row_cells| {
-            for (row_cells, 0..) |cell, col| {
-                if (renderedProseWidth(cell) > col_widths[col] and hasMarkdownSyntax(cell)) {
-                    try appendTableFallback(allocator, out, raw_lines, viewport_width, quote_depth);
-                    return;
-                }
-            }
         }
     }
 
+    const wrapped_cols = try allocator.alloc([][]u8, num_cols);
+    defer allocator.free(wrapped_cols);
+
     for (parsed_rows.items, 0..) |row_cells, row_index| {
-        var buf: std.ArrayList(u8) = .empty;
-        errdefer buf.deinit(allocator);
-
-        for (0..num_cols) |col| {
-            if (col > 0) try buf.appendSlice(allocator, " │ ");
-            const raw_cell = if (col < row_cells.len) row_cells[col] else "";
-            const width = col_widths[col];
-            const cell_cols = renderedProseWidth(raw_cell);
-
-            if (cell_cols > width) {
-                if (width >= 2) {
-                    const end = nextColumnEnd(raw_cell, width - 1);
-                    try buf.appendSlice(allocator, raw_cell[0..end]);
-                    try buf.appendSlice(allocator, "…");
-                    const used = displayWidth(raw_cell[0..end]) + 1;
-                    if (width > used) try buf.appendNTimes(allocator, ' ', width - used);
-                } else {
-                    try buf.appendSlice(allocator, "…");
-                }
-                continue;
-            }
-
-            const pad = width - cell_cols;
-            switch (alignments[col]) {
-                .left => {
-                    try buf.appendSlice(allocator, raw_cell);
-                    try buf.appendNTimes(allocator, ' ', pad);
-                },
-                .right => {
-                    try buf.appendNTimes(allocator, ' ', pad);
-                    try buf.appendSlice(allocator, raw_cell);
-                },
-                .center => {
-                    const left_pad = pad / 2;
-                    const right_pad = pad - left_pad;
-                    try buf.appendNTimes(allocator, ' ', left_pad);
-                    try buf.appendSlice(allocator, raw_cell);
-                    try buf.appendNTimes(allocator, ' ', right_pad);
-                },
-            }
+        var wrapped_count: usize = 0;
+        defer {
+            for (wrapped_cols[0..wrapped_count]) |cell_lines| freeRows(allocator, cell_lines);
         }
 
-        try out.append(allocator, .{
-            .text = try buf.toOwnedSlice(allocator),
-            .kind = if (row_index == 0) .table_header else .table_row,
-            .quote_depth = quote_depth,
-        });
+        var row_height: usize = 1;
+        for (0..num_cols) |col| {
+            const raw_cell = if (col < row_cells.len) row_cells[col] else "";
+            wrapped_cols[col] = try wrapTableCell(allocator, raw_cell, col_widths[col]);
+            wrapped_count = col + 1;
+            row_height = @max(row_height, wrapped_cols[col].len);
+        }
+
+        for (0..row_height) |sub| {
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(allocator);
+
+            for (0..num_cols) |col| {
+                if (col > 0) try buf.appendSlice(allocator, " │ ");
+                const cell_line = if (sub < wrapped_cols[col].len) wrapped_cols[col][sub] else "";
+                const width = col_widths[col];
+                const cell_cols = renderedProseWidth(cell_line);
+                const pad = if (width > cell_cols) width - cell_cols else 0;
+
+                switch (alignments[col]) {
+                    .left => {
+                        try buf.appendSlice(allocator, cell_line);
+                        try buf.appendNTimes(allocator, ' ', pad);
+                    },
+                    .right => {
+                        try buf.appendNTimes(allocator, ' ', pad);
+                        try buf.appendSlice(allocator, cell_line);
+                    },
+                    .center => {
+                        const left_pad = pad / 2;
+                        const right_pad = pad - left_pad;
+                        try buf.appendNTimes(allocator, ' ', left_pad);
+                        try buf.appendSlice(allocator, cell_line);
+                        try buf.appendNTimes(allocator, ' ', right_pad);
+                    },
+                }
+            }
+
+            try out.append(allocator, .{
+                .text = try buf.toOwnedSlice(allocator),
+                .kind = if (row_index == 0) .table_header else .table_row,
+                .quote_depth = quote_depth,
+            });
+        }
 
         if (row_index == 0) {
             var divider: std.ArrayList(u8) = .empty;
@@ -2490,4 +2819,107 @@ test "never linebreaks filepaths or links in prose and keeps inline code styling
     }
     try std.testing.expect(std.mem.indexOf(u8, joined_narrow.items, "system-prompt.js") != null);
     try std.testing.expect(std.mem.indexOf(u8, joined_narrow.items, "Zig_(programming_language)") != null);
+}
+
+test "renders GFM tables aligned by display width with inline markdown and wide Unicode across narrow widths without losing cell text" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\| Component | Locale | Notes | Count |
+        \\| :--- | :---: | :--- | ---: |
+        \\| `event_log` | 日本語 | **durable append** and recovery | 12 |
+        \\| `codeshape` | café 🚀 | *aligned* columns with `inline_code` | 420 |
+    ;
+
+    const wide = try formatProseStyled(allocator, input, 90, .{ .color = true });
+    defer freeRows(allocator, wide);
+    try std.testing.expectEqual(@as(usize, 4), wide.len);
+
+    var pipe_positions: [4][3]usize = undefined;
+    for (wide, 0..) |row, r| {
+        try std.testing.expect(displayWidth(row) <= 90);
+        const plain = try stripAnsi(allocator, row);
+        defer allocator.free(plain);
+        if (r == 1) continue;
+        var col_x: usize = 0;
+        var found: usize = 0;
+        var i: usize = 0;
+        while (i < plain.len) {
+            const step = utf8SequenceLen(plain[i]);
+            const end = @min(i + step, plain.len);
+            if (std.mem.eql(u8, plain[i..end], "│")) {
+                pipe_positions[r][found] = col_x;
+                found += 1;
+            }
+            col_x += displayWidth(plain[i..end]);
+            i = end;
+        }
+        try std.testing.expectEqual(@as(usize, 3), found);
+    }
+    try std.testing.expectEqualSlices(usize, &pipe_positions[0], &pipe_positions[2]);
+    try std.testing.expectEqualSlices(usize, &pipe_positions[0], &pipe_positions[3]);
+
+    const wide_plain = try formatProseStyled(allocator, input, 90, .{ .color = false });
+    defer freeRows(allocator, wide_plain);
+    try std.testing.expectEqual(wide.len, wide_plain.len);
+    for (wide, wide_plain) |c_row, p_row| {
+        const stripped = try stripAnsi(allocator, c_row);
+        defer allocator.free(stripped);
+        try std.testing.expectEqualStrings(stripped, p_row);
+    }
+
+    for ([_]usize{ 44, 34, 22 }) |narrow_width| {
+        const rows = try formatProseStyled(allocator, input, narrow_width, .{ .color = true });
+        defer freeRows(allocator, rows);
+        try std.testing.expect(rows.len >= 4);
+
+        var combined: std.ArrayList(u8) = .empty;
+        defer combined.deinit(allocator);
+        var cols_joined: [4]std.ArrayList(u8) = .{ .empty, .empty, .empty, .empty };
+        defer for (&cols_joined) |*c| c.deinit(allocator);
+
+        var saw_pipes = false;
+        for (rows) |row| {
+            try std.testing.expect(displayWidth(row) <= narrow_width);
+            const plain = try stripAnsi(allocator, row);
+            defer allocator.free(plain);
+            try combined.appendSlice(allocator, plain);
+            try combined.append(allocator, '\n');
+
+            if (std.mem.indexOf(u8, plain, " │ ") != null) {
+                saw_pipes = true;
+                var parts = std.mem.splitSequence(u8, plain, " │ ");
+                var c_idx: usize = 0;
+                while (parts.next()) |part| : (c_idx += 1) {
+                    if (c_idx < 4) {
+                        const cell_trimmed = std.mem.trim(u8, part, " ");
+                        try cols_joined[c_idx].appendSlice(allocator, cell_trimmed);
+                    }
+                }
+            }
+        }
+        try std.testing.expect(std.mem.indexOf(u8, combined.items, "**") == null);
+        try std.testing.expect(std.mem.indexOf(u8, combined.items, "`") == null);
+
+        if (saw_pipes) {
+            try std.testing.expect(std.mem.indexOf(u8, cols_joined[0].items, "event_log") != null);
+            try std.testing.expect(std.mem.indexOf(u8, cols_joined[0].items, "codeshape") != null);
+            try std.testing.expect(std.mem.indexOf(u8, cols_joined[1].items, "日本語") != null);
+            try std.testing.expect(std.mem.indexOf(u8, cols_joined[1].items, "café") != null);
+            try std.testing.expect(std.mem.indexOf(u8, cols_joined[1].items, "🚀") != null);
+            try std.testing.expect(std.mem.indexOf(u8, cols_joined[2].items, "durable") != null);
+            try std.testing.expect(std.mem.indexOf(u8, cols_joined[2].items, "recovery") != null);
+            try std.testing.expect(std.mem.indexOf(u8, cols_joined[2].items, "inline_code") != null);
+            try std.testing.expect(std.mem.indexOf(u8, cols_joined[3].items, "420") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, combined.items, "event_log") != null);
+            try std.testing.expect(std.mem.indexOf(u8, combined.items, "日本語") != null);
+            try std.testing.expect(std.mem.indexOf(u8, combined.items, "durable") != null);
+            try std.testing.expect(std.mem.indexOf(u8, combined.items, "recovery") != null);
+            try std.testing.expect(std.mem.indexOf(u8, combined.items, "codeshape") != null);
+            try std.testing.expect(std.mem.indexOf(u8, combined.items, "café") != null);
+            try std.testing.expect(std.mem.indexOf(u8, combined.items, "🚀") != null);
+            try std.testing.expect(std.mem.indexOf(u8, combined.items, "inline_code") != null);
+            try std.testing.expect(std.mem.indexOf(u8, combined.items, "420") != null);
+        }
+    }
 }

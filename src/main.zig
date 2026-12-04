@@ -20,6 +20,7 @@ const openai_compat_mod = @import("openai_compat.zig");
 const provider_mod = @import("provider.zig");
 const screen_mod = @import("screen.zig");
 const scroll_mod = @import("scroll.zig");
+const stats_mod = @import("stats.zig");
 const terminal_mod = @import("terminal.zig");
 const tool_card_mod = @import("tool_card.zig");
 const tools_mod = @import("tools.zig");
@@ -597,6 +598,7 @@ const Runtime = struct {
     instruction_paths: []const []const u8 = &.{},
     config_paths: []const []const u8 = &.{},
     config_store: ?*ConfigStore = null,
+    stats_registry_path: ?[]const u8 = null,
     app: *App,
     session: *Session,
     worker: *TurnWorker,
@@ -751,6 +753,7 @@ const Runtime = struct {
                             .set_model = if (self.active_provider) |p| .{ .ctx = p, .set = ActiveProvider.setModelErased } else null,
                             .list_models = if (self.active_provider) |p| .{ .ctx = p, .list = ActiveProvider.listModelsErased } else null,
                             .set_config = if (self.config_store) |s| .{ .ctx = s, .set = ConfigStore.setErased } else null,
+                            .stats_registry_path = self.stats_registry_path,
                         };
                         switch (try commands_mod.tryExecute(cmd_ctx, self.app.pendingText())) {
                             .handled => outcome.dirty = true,
@@ -935,6 +938,9 @@ pub fn main(init: std.process.Init) !void {
         var terminal = try Terminal.init();
         defer terminal.deinit();
 
+        const stats_registry_path = try stats_mod.resolveRegistryPath(allocator, init.environ_map);
+        defer if (stats_registry_path) |p| allocator.free(p);
+
         var runtime = Runtime{
             .allocator = allocator,
             .io = io,
@@ -943,6 +949,7 @@ pub fn main(init: std.process.Init) !void {
             .instruction_paths = loaded_instructions.paths,
             .config_paths = loaded_config.paths,
             .config_store = &config_store,
+            .stats_registry_path = stats_registry_path,
             .app = &app,
             .session = &session,
             .worker = &worker,
@@ -1077,6 +1084,7 @@ test {
     std.testing.refAllDecls(provider_mod);
     std.testing.refAllDecls(screen_mod);
     std.testing.refAllDecls(scroll_mod);
+    std.testing.refAllDecls(stats_mod);
     std.testing.refAllDecls(terminal_mod);
     std.testing.refAllDecls(tool_card_mod);
     std.testing.refAllDecls(tools_mod);

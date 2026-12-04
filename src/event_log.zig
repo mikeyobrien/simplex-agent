@@ -633,34 +633,74 @@ pub const Log = struct {
         return result.toOwnedSlice(allocator);
     }
 
+    const RecoveryEvent = union(std.meta.Tag(Event)) {
+        session_start: struct {},
+        user_request: struct {},
+        model_reply: struct { request: ?Offset = null },
+        execution: struct { reply: Offset },
+        execution_result: struct { execution: Offset },
+        bash_call: struct { execution: Offset },
+        bash_result: struct { call: Offset },
+        recall_call: struct { execution: Offset },
+        recall_result: struct { call: Offset },
+        park_event: struct { execution: Offset },
+    };
+
+    const RecoveryRecord = struct {
+        session: Offset,
+        seq: u64 = 0,
+        turn_id: ?Offset = null,
+        timestamp_ms: i64 = 0,
+        event: RecoveryEvent,
+    };
+
     fn recover(self: *Log) !void {
         const len = try self.file.length(self.io);
         if (len == 0) return;
 
+        const max_line_bytes = max_payload + crc_header_len + 1;
+        const read_chunk_size: usize = 128 * 1024;
+        const initial_buf_cap: usize = @intCast(@min(len, read_chunk_size));
+
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
-        var chunk: [16 * 1024]u8 = undefined;
-        var file_pos: Offset = 0;
+        try buf.ensureTotalCapacityPrecise(self.allocator, initial_buf_cap);
 
+        const est_entries: usize = @max(16, @as(usize, @intCast(@min(len / 200, 4096))));
+        try self.entries.ensureTotalCapacityPrecise(self.allocator, est_entries);
+
+        var scratch_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch_arena.deinit();
+
+        var file_pos: Offset = 0;
         while (file_pos < len) {
-            const to_read: usize = @intCast(@min(len - file_pos, chunk.len));
-            const got = try self.file.readPositionalAll(self.io, chunk[0..to_read], file_pos);
+            const avail_cap = if (buf.capacity > buf.items.len) buf.capacity - buf.items.len else 0;
+            const desired = if (avail_cap >= 4096) avail_cap else read_chunk_size;
+            const to_read: usize = @intCast(@min(len - file_pos, desired));
+            try buf.ensureUnusedCapacity(self.allocator, to_read);
+            const dest = buf.unusedCapacitySlice()[0..to_read];
+            const got = try self.file.readPositionalAll(self.io, dest, file_pos);
             if (got == 0) break;
+            buf.items.len += got;
             file_pos += got;
-            try buf.appendSlice(self.allocator, chunk[0..got]);
-            if (buf.items.len > max_payload + crc_header_len + 1) return error.CorruptLog;
 
             var consumed: usize = 0;
             while (std.mem.indexOfScalarPos(u8, buf.items, consumed, '\n')) |nl_idx| {
                 const raw_line = buf.items[consumed..nl_idx];
                 const line_len = (nl_idx - consumed) + 1;
-                if (raw_line.len == 0) return error.CorruptLog;
+                if (raw_line.len == 0 or line_len > max_line_bytes) return error.CorruptLog;
                 const crc = try verifyLine(raw_line);
-                const parsed = try parseRecordSlice(self.allocator, raw_line);
-                defer parsed.deinit();
-                const link = self.validate(parsed.value, self.end) catch return error.CorruptLog;
+                const rec = std.json.parseFromSliceLeaky(RecoveryRecord, scratch_arena.allocator(), raw_line, .{
+                    .allocate = .alloc_if_needed,
+                    .ignore_unknown_fields = true,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.CorruptLog,
+                };
+                const link = self.validateRecovery(rec, self.end) catch return error.CorruptLog;
                 try self.entries.ensureUnusedCapacity(self.allocator, 1);
-                self.index(parsed.value, @intCast(line_len), crc, link);
+                self.indexMeta(rec.session, rec.seq, rec.turn_id, rec.timestamp_ms, std.meta.activeTag(rec.event), @intCast(line_len), crc, link);
+                _ = scratch_arena.reset(.retain_capacity);
                 consumed = nl_idx + 1;
             }
             if (consumed > 0) {
@@ -670,6 +710,7 @@ pub const Log = struct {
                 }
                 buf.shrinkRetainingCapacity(remaining);
             }
+            if (buf.items.len > max_line_bytes) return error.CorruptLog;
         }
 
         if (self.end != len and !self.read_only) {
@@ -682,6 +723,41 @@ pub const Log = struct {
         turn_id: ?Offset = null,
         result_target: ?usize = null,
     };
+
+    fn validateRecovery(self: *const Log, record: RecoveryRecord, offset: Offset) !LinkInfo {
+        if (record.event == .session_start) {
+            if (record.session != offset) return error.InvalidSession;
+            return .{};
+        }
+        const session = self.find(record.session) orelse return error.InvalidSession;
+        if (self.entries.items[session].kind != .session_start) return error.InvalidSession;
+        if (record.turn_id) |tid| {
+            if (!(record.event == .user_request and tid == offset)) {
+                const ti = self.find(tid) orelse return error.InvalidLink;
+                const turn_entry = self.entries.items[ti];
+                if (turn_entry.kind != .user_request or turn_entry.session != record.session) return error.InvalidLink;
+            }
+        }
+        const parent: struct { Offset, std.meta.Tag(Event), bool } = switch (record.event) {
+            .session_start => unreachable,
+            .user_request => return .{ .turn_id = offset },
+            .model_reply => |r| if (r.request) |req_off| .{ req_off, .user_request, false } else return .{ .turn_id = record.turn_id },
+            .execution => |e| .{ e.reply, .model_reply, false },
+            .execution_result => |e| .{ e.execution, .execution, true },
+            .bash_call => |e| .{ e.execution, .execution, false },
+            .bash_result => |e| .{ e.call, .bash_call, true },
+            .recall_call => |e| .{ e.execution, .execution, false },
+            .recall_result => |e| .{ e.call, .recall_call, true },
+            .park_event => |e| .{ e.execution, .execution, false },
+        };
+        const i = self.find(parent[0]) orelse return error.InvalidLink;
+        const entry = self.entries.items[i];
+        if (entry.kind != parent[1] or entry.session != record.session) return error.InvalidLink;
+        const inherited_turn = record.turn_id orelse entry.turn_id;
+        if (!parent[2]) return .{ .parent = parent[0], .turn_id = inherited_turn };
+        if (entry.result != null) return error.DuplicateResult;
+        return .{ .parent = parent[0], .turn_id = inherited_turn, .result_target = i };
+    }
 
     fn validate(self: *const Log, record: Record, offset: Offset) !LinkInfo {
         if (record.event == .session_start) {
@@ -719,20 +795,34 @@ pub const Log = struct {
     }
 
     fn index(self: *Log, record: Record, line_len: u32, payload_crc32: u32, link: LinkInfo) void {
+        self.indexMeta(record.session, record.seq, record.turn_id, record.timestamp_ms, std.meta.activeTag(record.event), line_len, payload_crc32, link);
+    }
+
+    fn indexMeta(
+        self: *Log,
+        session: Offset,
+        seq: u64,
+        turn_id: ?Offset,
+        timestamp_ms: i64,
+        kind: std.meta.Tag(Event),
+        line_len: u32,
+        payload_crc32: u32,
+        link: LinkInfo,
+    ) void {
         if (link.result_target) |i| self.entries.items[i].result = self.end;
-        const seq_val: u64 = if (record.seq != 0 or self.entries.items.len == 0)
-            record.seq
+        const seq_val: u64 = if (seq != 0 or self.entries.items.len == 0)
+            seq
         else
             @intCast(self.entries.items.len);
         self.entries.appendAssumeCapacity(.{
             .offset = self.end,
             .seq = seq_val,
-            .session = record.session,
-            .turn_id = record.turn_id orelse link.turn_id,
-            .kind = record.event,
+            .session = session,
+            .turn_id = turn_id orelse link.turn_id,
+            .kind = kind,
             .line_len = line_len,
             .payload_crc32 = payload_crc32,
-            .timestamp_ms = record.timestamp_ms,
+            .timestamp_ms = timestamp_ms,
             .parent = link.parent,
         });
         self.end += @as(u64, line_len);
@@ -1425,4 +1515,71 @@ test "blob store deduplicates by sha256 and rejects path traversal" {
 
     try std.testing.expectError(error.InvalidBlobPath, readBlob(allocator, io, tmp.dir, ".simplex/blobs/../../etc/passwd", null));
     try std.testing.expectError(error.InvalidBlobPath, readBlob(allocator, io, tmp.dir, "/etc/passwd", null));
+}
+
+test "sweeps journal recovery across every final bash_result cut point before terminating newline" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var expected: [6]Offset = undefined;
+    var pre_result_len: u64 = 0;
+    {
+        var log = try Log.openSession(allocator, io, tmp.dir, "sess-sweep-src");
+        defer log.close();
+        expected[0] = try log.startSession();
+        expected[1] = try log.append(.{ .session = expected[0], .event = .{ .user_request = .{ .text = "run check" } } });
+        expected[2] = try log.append(.{ .session = expected[0], .event = .{ .model_reply = .{
+            .model = "scripted",
+            .kind = .tool_calls,
+            .text = "",
+            .request = expected[1],
+        } } });
+        expected[3] = try log.append(.{ .session = expected[0], .event = .{ .execution = .{ .reply = expected[2] } } });
+        expected[4] = try log.append(.{ .session = expected[0], .event = .{ .bash_call = .{
+            .execution = expected[3],
+            .command = "echo ok",
+        } } });
+        pre_result_len = try log.file.length(io);
+        expected[5] = try log.append(.{ .session = expected[0], .event = .{ .bash_result = .{
+            .call = expected[4],
+            .exit_code = 0,
+            .stdout = "line 1\n日本語 \"quoted\"\n",
+            .stderr = "",
+        } } });
+    }
+
+    const full_bytes = try tmp.dir.readFileAlloc(io, ".simplex/sessions/sess-sweep-src.jsonl", allocator, .limited(64 * 1024));
+    defer allocator.free(full_bytes);
+    try std.testing.expect(full_bytes.len > pre_result_len + 1);
+    try std.testing.expectEqual(@as(u8, '\n'), full_bytes[full_bytes.len - 1]);
+
+    {
+        try tmp.dir.writeFile(io, .{ .sub_path = ".simplex/sessions/sess-control.jsonl", .data = full_bytes });
+        var control = try Log.openSession(allocator, io, tmp.dir, "sess-control");
+        defer control.close();
+        const control_offsets = try control.offsets(allocator, expected[0]);
+        defer allocator.free(control_offsets);
+        try std.testing.expectEqualSlices(Offset, &expected, control_offsets);
+        const control_unknown = try control.unknownBashCalls(allocator);
+        defer allocator.free(control_unknown);
+        try std.testing.expectEqual(@as(usize, 0), control_unknown.len);
+    }
+
+    var cut: usize = @intCast(pre_result_len + 1);
+    while (cut < full_bytes.len) : (cut += 1) {
+        try tmp.dir.writeFile(io, .{ .sub_path = ".simplex/sessions/sess-cut.jsonl", .data = full_bytes[0..cut] });
+        var reopened = try Log.openSession(allocator, io, tmp.dir, "sess-cut");
+        defer reopened.close();
+
+        const offsets = try reopened.offsets(allocator, expected[0]);
+        defer allocator.free(offsets);
+        try std.testing.expectEqualSlices(Offset, expected[0..5], offsets);
+
+        const unknown = try reopened.unknownBashCalls(allocator);
+        defer allocator.free(unknown);
+        try std.testing.expectEqualSlices(Offset, &.{expected[4]}, unknown);
+        try std.testing.expectEqual(pre_result_len, try reopened.file.length(io));
+    }
 }

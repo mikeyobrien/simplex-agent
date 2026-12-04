@@ -3,6 +3,7 @@ const app_mod = @import("app.zig");
 const chat_mod = @import("chat.zig");
 const config_mod = @import("config.zig");
 const recall_mod = @import("recall.zig");
+const stats_mod = @import("stats.zig");
 const tools_mod = @import("tools.zig");
 
 const App = app_mod.App;
@@ -54,6 +55,9 @@ pub const Command = union(enum) {
     config: ConfigAction,
     model: ?[]const u8,
     recall: []const u8,
+    hotspots: ?[]const u8,
+    stats: stats_mod.Scope,
+    invalid_stats: []const u8,
     unknown: []const u8,
 };
 
@@ -113,6 +117,7 @@ pub const Context = struct {
     set_model: ?ModelSetter = null,
     list_models: ?ModelLister = null,
     set_config: ?ConfigSetter = null,
+    stats_registry_path: ?[]const u8 = null,
 };
 
 pub const help_text =
@@ -127,6 +132,8 @@ pub const help_text =
     \\  /model [name]                            Show or switch the active model
     \\  /models                                  List available models from the active provider
     \\  /recall [query]                          Search past session events across this workspace
+    \\  /hotspots [promote <skill-name>]         Analyze recurring cross-session hotspots or curate a skill
+    \\  /stats [session|project|global]          Show read-only RPG-style historical stats (default: project)
     \\  /status                                  Show provider, model, layout, and session counts
     \\  /quit, /exit                             Exit simplex
 ;
@@ -187,6 +194,16 @@ pub fn parse(input: []const u8) ?Command {
 
     if (std.ascii.eqlIgnoreCase(name, "recall")) {
         return .{ .recall = arg };
+    }
+
+    if (std.ascii.eqlIgnoreCase(name, "hotspots")) {
+        return .{ .hotspots = if (arg.len > 0) arg else null };
+    }
+
+    if (std.ascii.eqlIgnoreCase(name, "stats")) {
+        if (arg.len == 0) return .{ .stats = .project };
+        if (stats_mod.Scope.parse(arg)) |scope| return .{ .stats = scope };
+        return .{ .invalid_stats = arg };
     }
 
     return .{ .unknown = name };
@@ -499,6 +516,96 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
                 .elapsed_ms = elapsed_ms,
             };
             _ = try ctx.app.upsertToolCard(null, card);
+            return .handled;
+        },
+        .hotspots => |maybe_arg| {
+            const journal = ctx.session.journal orelse {
+                try ctx.app.appendEntry(.literal, "Event log is unavailable.");
+                return .handled;
+            };
+            if (maybe_arg) |arg| {
+                const promote_prefix = "promote ";
+                if (std.mem.startsWith(u8, arg, promote_prefix)) {
+                    const skill_name = std.mem.trim(u8, arg[promote_prefix.len..], " \t");
+                    const written = recall_mod.promoteHotspotsToSkill(ctx.allocator, journal.log.io, journal.workspace, skill_name, 2) catch |err| {
+                        try appendFormatted(ctx, "Hotspot skill promotion failed: {s}", .{@errorName(err)});
+                        return .handled;
+                    };
+                    defer ctx.allocator.free(written);
+                    try appendFormatted(ctx, "Promoted cross-session hotspots to {s}", .{written});
+                    return .handled;
+                }
+                try ctx.app.appendEntry(.literal, "Usage: /hotspots [promote <skill-name>]");
+                return .handled;
+            }
+
+            const started = std.Io.Clock.awake.now(journal.log.io);
+            const report = recall_mod.analyzeHotspots(ctx.allocator, journal.log.io, journal.workspace, 2) catch |err| {
+                try appendFormatted(ctx, "Hotspot analysis failed: {s}", .{@errorName(err)});
+                return .handled;
+            };
+            defer report.deinit(ctx.allocator);
+            const elapsed_signed = started.durationTo(std.Io.Clock.awake.now(journal.log.io)).toMilliseconds();
+            const elapsed_ms: u64 = if (elapsed_signed > 0) @intCast(elapsed_signed) else 0;
+
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(ctx.allocator);
+            if (report.totalPatterns() == 0) {
+                try out.print(ctx.allocator, "No recurring patterns found across {d} sessions.", .{report.sessions_scanned});
+            } else {
+                for (report.bash_fix_loops, 0..) |item, idx| {
+                    if (out.items.len > 0) try out.appendSlice(ctx.allocator, "\n");
+                    try out.print(ctx.allocator, "fix {d}. {s} -> {s} ({d} sessions)", .{ idx + 1, item.failing_command, item.fix_command, item.session_count });
+                }
+                for (report.recall_queries, 0..) |item, idx| {
+                    if (out.items.len > 0) try out.appendSlice(ctx.allocator, "\n");
+                    try out.print(ctx.allocator, "recall {d}. \"{s}\" ({d} sessions)", .{ idx + 1, item.sample_query, item.session_count });
+                }
+                for (report.retrieved_events, 0..) |item, idx| {
+                    if (out.items.len > 0) try out.appendSlice(ctx.allocator, "\n");
+                    try out.print(ctx.allocator, "hit {d}. [{s}] {s} ({d} sessions)", .{ idx + 1, @tagName(item.kind), item.snippet, item.session_count });
+                }
+            }
+
+            const noun = if (report.totalPatterns() == 1) "pattern" else "patterns";
+            const tool_name = try ctx.allocator.dupe(u8, "recall");
+            errdefer ctx.allocator.free(tool_name);
+            const reasoning_copy = try std.fmt.allocPrint(ctx.allocator, "hotspots across {d} sessions ({d} {s})", .{ report.sessions_scanned, report.totalPatterns(), noun });
+            errdefer ctx.allocator.free(reasoning_copy);
+            const command_text = try ctx.allocator.dupe(u8, "");
+            errdefer ctx.allocator.free(command_text);
+            const output_text = try out.toOwnedSlice(ctx.allocator);
+            const card: app_mod.ToolCard = .{
+                .tool_name = tool_name,
+                .reasoning = reasoning_copy,
+                .command = command_text,
+                .output = output_text,
+                .state = .success,
+                .elapsed_ms = elapsed_ms,
+            };
+            _ = try ctx.app.upsertToolCard(null, card);
+            return .handled;
+        },
+        .stats => |scope| {
+            const journal = ctx.session.journal;
+            const report = if (journal) |j|
+                stats_mod.collect(ctx.allocator, j.log.io, j.workspace, .{
+                    .scope = scope,
+                    .active_session_id = j.currentSessionId(),
+                    .registry_path = ctx.stats_registry_path,
+                }) catch |err| {
+                    try appendFormatted(ctx, "Stats unavailable: {s}", .{@errorName(err)});
+                    return .handled;
+                }
+            else
+                stats_mod.Report{ .scope = scope };
+            const sheet = try stats_mod.formatCharacterSheet(ctx.allocator, report);
+            defer ctx.allocator.free(sheet);
+            try ctx.app.appendEntry(.literal, sheet);
+            return .handled;
+        },
+        .invalid_stats => |raw| {
+            try appendFormatted(ctx, "Unknown stats scope \"{s}\". Choose: session, project, global", .{raw});
             return .handled;
         },
         .unknown => |name| {
@@ -853,4 +960,42 @@ test "recall slash command searches across workspace sessions and reports hits a
 
     try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/recall nonexistent_token_xyz"));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "? recall \"nonexistent_token_xyz\" (0 matches)") != null);
+}
+
+test "/stats renders read-only character sheets for session, project, and global scopes without exposing raw event content" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var journal = try @import("event_log.zig").SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    _ = try journal.append(.{ .user_request = .{ .text = "TOP_SECRET_USER_PROMPT" } });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+
+    const ctx: Context = .{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "chatgpt",
+        .model_name = "stub",
+    };
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/stats"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Character Sheet · Project") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "TOP_SECRET_USER_PROMPT") == null);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/stats session"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Character Sheet · Session") != null);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/stats global"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Character Sheet · Global") != null);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/stats bogus"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Unknown stats scope") != null);
 }

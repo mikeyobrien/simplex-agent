@@ -124,6 +124,7 @@ pub const FrameGeometry = struct {
     layout: Layout,
     first_visible_row: usize,
     rows_below_viewport: usize,
+    composer_layout: ?composer_mod.FrameLayout = null,
 };
 
 const FixedLine = struct {
@@ -628,7 +629,7 @@ pub const App = struct {
                 self.last_user_start = self.rendered_rows.items.len;
             }
 
-            const base_rows = try self.formatEntry(entry_index, entry, safe_width);
+            const base_rows = try self.formatEntry(entry_index, &self.entries.items[entry_index], safe_width);
             defer codeshape.freeRows(self.allocator, base_rows);
 
             entry_notes.clearRetainingCapacity();
@@ -670,15 +671,15 @@ pub const App = struct {
         self.needs_full_layout = false;
     }
 
-    fn formatEntry(self: *App, entry_index: usize, entry: Entry, width: usize) error{OutOfMemory}![][]u8 {
+    fn formatEntry(self: *App, entry_index: usize, entry: *Entry, width: usize) error{OutOfMemory}![][]u8 {
         return switch (entry.kind) {
             .user_prose => self.formatUserEntry(entry.text, width),
             .assistant_prose => self.formatStreamingProse(entry_index, entry.text, width),
             .assistant_reasoning => self.formatReasoningEntry(entry.text, width),
             .literal => codeshape.formatLiteral(self.allocator, entry.text, width),
-            .tool_card => tool_card_mod.renderCard(
+            .tool_card => tool_card_mod.renderCardMut(
                 self.allocator,
-                entry.tool_card.?,
+                &entry.tool_card.?,
                 width,
                 self.color,
                 self.tools_expanded,
@@ -877,8 +878,19 @@ pub const App = struct {
         return self.firstVisibleRow(layout.history_rows);
     }
 
-    pub fn frameGeometry(self: *const App, window: Window) FrameGeometry {
-        const layout = self.layoutFor(window);
+    pub fn frameGeometry(self: *App, window: Window) FrameGeometry {
+        var composer_layout: ?composer_mod.FrameLayout = null;
+        const prompt_rows: usize = if (window.rows <= 3 or self.hasSelection() or self.composer.isEmpty())
+            1
+        else blk: {
+            const avail = chatPromptAvailableCols(window.cols);
+            const cap = @min(max_prompt_rows, @min(@max(window.rows / 3, 1), window.rows - 3));
+            const fl = self.composer.layoutFrame(avail, cap);
+            composer_layout = fl;
+            break :blk fl.visible_rows;
+        };
+
+        const layout = self.layoutForWithPromptRows(window, prompt_rows);
         const first_visible = self.firstVisibleRow(layout.history_rows);
         const total = self.rendered_rows.items.len;
         const rows_below = total -| (first_visible + layout.history_rows);
@@ -887,6 +899,7 @@ pub const App = struct {
             .layout = layout,
             .first_visible_row = first_visible,
             .rows_below_viewport = rows_below,
+            .composer_layout = composer_layout,
         };
     }
 
@@ -904,7 +917,7 @@ pub const App = struct {
         if (layout.bottom_separator_row) |bottom_row| {
             if (row == bottom_row) return self.bottomSeparatorLine(window.cols);
         }
-        if (row >= layout.prompt_start_row) return self.promptRowLine(window, layout, row - layout.prompt_start_row);
+        if (row >= layout.prompt_start_row) return self.promptRowLineInFrame(geom, row - layout.prompt_start_row);
         if (layout.separator_row) |separator_row| {
             if (row == separator_row) return self.separatorLineWithScroll(window.cols, geom.rows_below_viewport);
         }
@@ -1139,6 +1152,13 @@ pub const App = struct {
         if (capped_width <= prompt_prefix.len) {
             return .{ .row = max_row, .col = capped_width };
         }
+        if (geom.composer_layout) |fl| {
+            const rel_row = fl.cursor_line -| fl.scroll_top;
+            return .{
+                .row = @min(layout.prompt_start_row + rel_row + 1, max_row),
+                .col = @min(prompt_prefix.len + fl.cursor_col + 1, capped_width),
+            };
+        }
         const avail = capped_width - prompt_prefix.len;
         const scroll_top = self.composer.syncScroll(avail, layout.prompt_rows);
         const cur = self.composer.cursorPosition(avail);
@@ -1163,7 +1183,8 @@ pub const App = struct {
         return @min(prefix.len + cur.col + 1, capped_width);
     }
 
-    fn promptRowLine(self: *App, window: Window, layout: Layout, offset: usize) []const u8 {
+    fn promptRowLineInFrame(self: *App, geom: FrameGeometry, offset: usize) []const u8 {
+        const window = geom.window;
         if (self.hasSelection() or self.composer.isEmpty()) {
             return self.pendingLine(window.cols);
         }
@@ -1173,8 +1194,21 @@ pub const App = struct {
             return prefix[0..capped_width];
         }
 
+        if (geom.composer_layout) |fl| {
+            const vis_idx = fl.scroll_top + offset;
+            const prefix = if (vis_idx == 0) prompt_prefix else prompt_cont_prefix;
+            var line = FixedLine{ .buf = &self.scratch };
+            line.append(prefix);
+            if (offset < fl.visible_count) {
+                const vis = fl.visible_lines[offset];
+                line.len += self.composer.writeDisplayRange(vis.start, vis.end, line.buf[line.len..]);
+            }
+            self.scratch_len = line.len;
+            return line.written();
+        }
+
         const avail = capped_width - prompt_prefix.len;
-        const scroll_top = self.composer.syncScroll(avail, layout.prompt_rows);
+        const scroll_top = self.composer.syncScroll(avail, geom.layout.prompt_rows);
         const vis_idx = scroll_top + offset;
         const prefix = if (vis_idx == 0) prompt_prefix else prompt_cont_prefix;
 
@@ -1500,9 +1534,13 @@ pub const App = struct {
     }
 
     fn layoutFor(self: *const App, window: Window) Layout {
+        return self.layoutForWithPromptRows(window, self.promptRowCount(window));
+    }
+
+    fn layoutForWithPromptRows(self: *const App, window: Window, desired_prompt_rows: usize) Layout {
         const bottom_separator_row: ?usize = if (window.rows >= 3) window.rows - 1 else null;
         const prompt_end_row = bottom_separator_row orelse window.rows;
-        const prompt_rows = @min(self.promptRowCount(window), prompt_end_row);
+        const prompt_rows = @min(desired_prompt_rows, prompt_end_row);
         const prompt_start_row = prompt_end_row - prompt_rows;
         if (prompt_start_row == 0) {
             return .{
