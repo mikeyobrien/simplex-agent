@@ -252,6 +252,13 @@ pub const App = struct {
 
         switch (action) {
             .press => {
+                const layout = self.layoutFor(window);
+                if (layout.separator_row) |sep_row| {
+                    if (row == sep_row and self.activity == .idle and self.pendingAnnotationCount() == 0 and self.rowsBelowViewport(window) > 0) {
+                        _ = self.clearSelection();
+                        return self.scrollToBottom(window);
+                    }
+                }
                 const rendered_index = self.renderedIndexAt(window, row) orelse {
                     return self.clearSelection();
                 };
@@ -531,6 +538,18 @@ pub const App = struct {
         return self.smoothScrollBy(window, if (down) step else -step);
     }
 
+    pub fn scrollToBottom(self: *App, window: Window) bool {
+        self.prepareLayout(window.cols) catch {};
+        const layout = self.layoutFor(window);
+        return self.scroll.jumpToBottom(self.rendered_rows.items.len, layout.history_rows, self.last_user_start);
+    }
+
+    pub fn scrollToTop(self: *App, window: Window) bool {
+        self.prepareLayout(window.cols) catch {};
+        const layout = self.layoutFor(window);
+        return self.scroll.jumpToTop(self.rendered_rows.items.len, layout.history_rows, self.last_user_start);
+    }
+
     pub fn isScrolling(self: *const App) bool {
         return self.scroll.isAnimating();
     }
@@ -604,12 +623,22 @@ pub const App = struct {
     }
 
     fn scrollSeparatorLine(self: *App, cols: usize, above: usize, below: usize) []const u8 {
-        var label_buf: [48]u8 = undefined;
-        const label = if (above > 0)
-            std.fmt.bufPrint(&label_buf, "↑ {d} · ↓ {d} more", .{ above, below }) catch "↓ more"
+        var label_buf: [64]u8 = undefined;
+        const full_label = if (above > 0)
+            std.fmt.bufPrint(&label_buf, "↑ {d} · ↓ {d} more · Esc to bottom", .{ above, below }) catch "↓ more · Esc"
         else
-            std.fmt.bufPrint(&label_buf, "↓ {d} more", .{below}) catch "↓ more";
-        return self.labeledSeparatorLine(cols, label);
+            std.fmt.bufPrint(&label_buf, "↓ {d} more · Esc to bottom", .{below}) catch "↓ more · Esc";
+        if (cols >= 1 + 1 + displayWidth(full_label) + 1) {
+            return self.labeledSeparatorLine(cols, full_label);
+        }
+
+        const short_label = std.fmt.bufPrint(&label_buf, "↓ {d} more · Esc", .{below}) catch "↓ more";
+        if (cols >= 1 + 1 + displayWidth(short_label) + 1) {
+            return self.labeledSeparatorLine(cols, short_label);
+        }
+
+        const compact_label = std.fmt.bufPrint(&label_buf, "↓ {d} more", .{below}) catch "↓ more";
+        return self.labeledSeparatorLine(cols, compact_label);
     }
 
     fn labeledSeparatorLine(self: *App, cols: usize, label: []const u8) []const u8 {
@@ -1177,4 +1206,23 @@ test "smooth scrolling eases toward target across ticks and stops once settled" 
     }
     try std.testing.expect(!app.isScrolling());
     try std.testing.expectEqual(start_row + 12, app.rowsAboveViewport(window));
+}
+
+test "separator advertises Esc to bottom when rows lie below and clicking it jumps to bottom" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.setColor(false);
+
+    try sendText(&app, "long block");
+    try app.appendEntry(.assistant_prose, "```text\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12\n```");
+
+    const window = Window{ .rows = 8, .cols = 50 };
+    try app.prepareLayout(window.cols);
+    try std.testing.expect(app.rowsBelowViewport(window) > 0);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Esc to bottom") != null);
+
+    try std.testing.expect(app.handleMouse(window, .press, window.rows - 2, 10));
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Esc to bottom") == null);
+    try std.testing.expect(!app.scrollToBottom(window));
 }

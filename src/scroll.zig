@@ -44,6 +44,31 @@ pub const ScrollState = union(enum) {
         return next != current;
     }
 
+    pub fn jumpToBottom(
+        self: *ScrollState,
+        total_rows: usize,
+        viewport_rows: usize,
+        anchor_row: ?usize,
+    ) bool {
+        const max_scroll = total_rows -| viewport_rows;
+        const current = self.firstVisible(total_rows, viewport_rows, anchor_row);
+        const was_animating = self.isAnimating();
+        self.* = .{ .manual = .{ .top = max_scroll, .target = max_scroll } };
+        return current != max_scroll or was_animating;
+    }
+
+    pub fn jumpToTop(
+        self: *ScrollState,
+        total_rows: usize,
+        viewport_rows: usize,
+        anchor_row: ?usize,
+    ) bool {
+        const current = self.firstVisible(total_rows, viewport_rows, anchor_row);
+        const was_animating = self.isAnimating();
+        self.* = .{ .manual = .{ .top = 0, .target = 0 } };
+        return current != 0 or was_animating;
+    }
+
     pub fn smoothBy(
         self: *ScrollState,
         total_rows: usize,
@@ -131,4 +156,23 @@ test "viewport growth clamps active scroll target and halts animation instead of
     try std.testing.expect(!state.step(30, 28));
     try std.testing.expect(!state.isAnimating());
     try std.testing.expectEqual(@as(usize, 2), state.firstVisible(30, 28, 0));
+}
+
+test "jumpToBottom snaps from pinned anchor or upward animation to bottom and is a no-op once there" {
+    var state: ScrollState = .auto;
+    try std.testing.expectEqual(@as(usize, 6), state.firstVisible(40, 10, 6));
+    try std.testing.expect(state.jumpToBottom(40, 10, 6));
+    try std.testing.expectEqual(@as(usize, 30), state.firstVisible(40, 10, 6));
+    try std.testing.expect(!state.isAnimating());
+    try std.testing.expect(!state.jumpToBottom(40, 10, 6));
+
+    try std.testing.expect(state.smoothBy(40, 10, 6, -15));
+    try std.testing.expect(state.isAnimating());
+    try std.testing.expect(state.jumpToBottom(40, 10, 6));
+    try std.testing.expect(!state.isAnimating());
+    try std.testing.expectEqual(@as(usize, 30), state.firstVisible(40, 10, 6));
+
+    try std.testing.expect(state.jumpToTop(40, 10, 6));
+    try std.testing.expectEqual(@as(usize, 0), state.firstVisible(40, 10, 6));
+    try std.testing.expect(!state.jumpToTop(40, 10, 6));
 }

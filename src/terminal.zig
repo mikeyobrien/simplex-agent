@@ -40,6 +40,8 @@ pub const ScrollDirection = enum {
     down_wheel,
     up_page,
     down_page,
+    top,
+    bottom,
 };
 
 pub const Event = union(enum) {
@@ -288,6 +290,8 @@ fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t) Event {
         return switch (byte) {
             'A' => .{ .scroll = .up_line },
             'B' => .{ .scroll = .down_line },
+            'H' => .{ .scroll = .top },
+            'F' => .{ .scroll = .bottom },
             else => .ignored,
         };
     }
@@ -300,11 +304,15 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         return switch (final_byte) {
             'A' => .{ .scroll = .up_line },
             'B' => .{ .scroll = .down_line },
+            'H' => .{ .scroll = .top },
+            'F' => .{ .scroll = .bottom },
             else => null,
         };
     }
 
     if (final_byte == '~') {
+        if (std.mem.eql(u8, params, "1") or std.mem.eql(u8, params, "7")) return .{ .scroll = .top };
+        if (std.mem.eql(u8, params, "4") or std.mem.eql(u8, params, "8")) return .{ .scroll = .bottom };
         if (std.mem.eql(u8, params, "5")) return .{ .scroll = .up_page };
         if (std.mem.eql(u8, params, "6")) return .{ .scroll = .down_page };
         return null;
@@ -473,6 +481,10 @@ test "parses SGR mouse wheel and keyboard navigation into scroll events" {
     try std.testing.expectEqual(Event{ .scroll = .down_line }, parseCsiEvent("", 'B').?);
     try std.testing.expectEqual(Event{ .scroll = .up_page }, parseCsiEvent("5", '~').?);
     try std.testing.expectEqual(Event{ .scroll = .down_page }, parseCsiEvent("6", '~').?);
+    try std.testing.expectEqual(Event{ .scroll = .top }, parseCsiEvent("", 'H').?);
+    try std.testing.expectEqual(Event{ .scroll = .bottom }, parseCsiEvent("", 'F').?);
+    try std.testing.expectEqual(Event{ .scroll = .top }, parseCsiEvent("1", '~').?);
+    try std.testing.expectEqual(Event{ .scroll = .bottom }, parseCsiEvent("4", '~').?);
 }
 
 test "decodes burst of buffered SGR scroll events without extra reads" {

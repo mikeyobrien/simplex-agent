@@ -81,8 +81,8 @@ const Runtime = struct {
                     outcome.dirty = true;
                 } else if (self.app.clearSelection() or self.app.discardPendingAnnotations()) {
                     outcome.dirty = true;
-                } else {
-                    outcome.quit = true;
+                } else if (self.app.scrollToBottom(self.window)) {
+                    outcome.dirty = true;
                 }
             },
             .mouse => |mouse| {
@@ -100,6 +100,8 @@ const Runtime = struct {
                     .down_wheel => self.app.smoothScrollBy(self.window, wheel_scroll_lines),
                     .up_page => self.app.scrollPage(self.window, false),
                     .down_page => self.app.scrollPage(self.window, true),
+                    .top => self.app.scrollToTop(self.window),
+                    .bottom => self.app.scrollToBottom(self.window),
                 };
                 if (moved) outcome.dirty = true;
             },
@@ -218,12 +220,13 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-test "escape clears selection first, then pending annotations, then quits" {
+test "escape clears selection, discards annotations, jumps back to bottom, and never quits" {
     const allocator = std.testing.allocator;
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
-    try app.appendEntry(.assistant_prose, "Verify fsync before logging.");
+    try app.appendEntry(.user_prose, "show lines");
+    try app.appendEntry(.assistant_prose, "```text\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12\n```");
 
     var session = Session.init(allocator);
     defer session.deinit();
@@ -236,7 +239,9 @@ test "escape clears selection first, then pending annotations, then quits" {
         .base_url = default_base_url,
         .model = default_model,
     });
-    const window = app_mod.Window{ .rows = 10, .cols = 60 };
+    const window = app_mod.Window{ .rows = 8, .cols = 60 };
+    try app.prepareLayout(window.cols);
+    try std.testing.expect(app.rowsBelowViewport(window) > 0);
 
     var runtime = Runtime{
         .io = std.testing.io,
@@ -249,16 +254,16 @@ test "escape clears selection first, then pending annotations, then quits" {
         .last_spinner_ms = 0,
     };
 
-    _ = app.handleMouse(window, .press, 7, 0);
-    _ = app.handleMouse(window, .drag, 7, 11);
-    _ = app.handleMouse(window, .release, 7, 11);
+    _ = app.handleMouse(window, .press, 3, 0);
+    _ = app.handleMouse(window, .drag, 3, 1);
+    _ = app.handleMouse(window, .release, 3, 1);
     for ("note") |b| app.addPendingByte(b);
     try std.testing.expect(try app.pinSelectionNote());
     try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
 
-    _ = app.handleMouse(window, .press, 7, 0);
-    _ = app.handleMouse(window, .drag, 7, 5);
-    _ = app.handleMouse(window, .release, 7, 5);
+    _ = app.handleMouse(window, .press, 3, 0);
+    _ = app.handleMouse(window, .drag, 3, 1);
+    _ = app.handleMouse(window, .release, 3, 1);
     try std.testing.expect(app.hasSelection());
 
     const first_esc = try runtime.handleEvent(.escape);
@@ -269,9 +274,14 @@ test "escape clears selection first, then pending annotations, then quits" {
     const second_esc = try runtime.handleEvent(.escape);
     try std.testing.expect(second_esc.dirty and !second_esc.quit);
     try std.testing.expectEqual(@as(usize, 0), app.pendingAnnotationCount());
+    try std.testing.expect(app.rowsBelowViewport(window) > 0);
 
     const third_esc = try runtime.handleEvent(.escape);
-    try std.testing.expect(third_esc.quit);
+    try std.testing.expect(third_esc.dirty and !third_esc.quit);
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
+
+    const fourth_esc = try runtime.handleEvent(.escape);
+    try std.testing.expect(!fourth_esc.dirty and !fourth_esc.quit);
 }
 
 test {
