@@ -1,0 +1,88 @@
+# MCP Support with Code Mode
+
+Simplex integrates Model Context Protocol (MCP) servers through its QuickJS `codemode` sandbox, modelled after Pi's lazy/on-demand discovery philosophy (`pi-mcp-adapter` + Pi 1.0 Code Mode).
+
+## Design Goals
+
+1. **Zero upfront schema tax.** Simplex keeps `codemode` as the single model-facing tool. Configured MCP servers are summarized in a single line of the system prompt (`MCP servers: postgres (12 tools), linear (18 tools).`) rather than dumping thousands of tokens of JSON schemas into every request.
+2. **Lazy lifecycle and offline discovery.** Servers default to `lifecycle = "lazy"` (dormant at startup, spun up only on first `mcp.call()` or cold `mcp.describe()`, disconnected after `idleTimeoutSec`). A local metadata cache (`~/.simplex/mcp-cache.json`) lets `mcp.servers()`, `mcp.search()`, and `mcp.describe()` run instantly without launching subprocesses.
+3. **Programmatic orchestration and filtering.** Scripts inside QuickJS can search tools, inspect schemas, chain multiple MCP calls with `bash()` and `recall()`, filter large payloads in JS, and return only the condensed answer to the model.
+4. **Crash-safe journaling and lossless blobs.** Every `mcp.call()` writes a durable `mcp_call` event before dispatching JSON-RPC `tools/call` and a linked `mcp_result` event before returning to JS. Payloads larger than 32 KiB spill losslessly to `.simplex/blobs/` while keeping inline previews bounded.
+
+## QuickJS Host API
+
+Inside a `codemode` script, `mcp` is a synchronous host object alongside `bash()` and `recall()`:
+
+- `mcp.servers()` → `[{ name, status, lifecycle, toolCount, transport }]`
+  - Reads configuration and cached metadata only; never starts dormant servers.
+- `mcp.search(query, options?)` → `[{ server, tool, description, score }]`
+  - `options`: `{ server?: string, limit?: number }` (default `limit = 8`).
+  - Lexical search across the cached catalog (and any currently connected server catalogs); never wakes dormant servers.
+- `mcp.describe(server, tool)` → `{ server, tool, description, inputSchema }`
+  - Returns cached schema when available; connects lazily and populates the cache if the server has no warm cache entry.
+- `mcp.call(server, tool, args?)` → `{ ok, isError, text, structuredContent, content, textBytes, textTruncated, textBlob, elapsedMs }`
+  - Lazily connects if dormant, validates `allowTools` / `denyTools`, journals `mcp_call`, sends JSON-RPC `tools/call`, spills >32 KiB or non-UTF-8 text to `.simplex/blobs/`, journals `mcp_result`, and returns the result object.
+
+## Configuration
+
+Simplex loads and merges MCP server definitions in precedence order (later overrides earlier by server name):
+
+1. Global: `$SIMPLEX_HOME/mcp.json` or `~/.simplex/mcp.json`
+2. Workspace compatibility fallback: `<workspace>/.mcp.json`
+3. Workspace local: `<workspace>/.simplex/mcp.json`
+
+```json
+{
+  "mcpServers": {
+    "postgres": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-postgres"],
+      "env": { "DATABASE_URL": "${DATABASE_URL}" },
+      "lifecycle": "lazy",
+      "idleTimeoutSec": 600,
+      "callTimeoutSec": 60,
+      "allowTools": ["query", "describe_table"],
+      "denyTools": []
+    },
+    "linear": {
+      "url": "https://mcp.linear.app/mcp",
+      "headers": { "Authorization": "Bearer ${LINEAR_API_KEY}" },
+      "lifecycle": "lazy",
+      "idleTimeoutSec": 600
+    }
+  }
+}
+```
+
+- `${VAR}` references inside `env` and `headers` are expanded from the process environment at connection time and are never persisted to caches or session logs.
+- Lifecycles:
+  - `lazy` (default): connect on demand, close after `idleTimeoutSec`.
+  - `keep-alive`: connect on demand, keep alive until session exit or `/mcp stop`.
+  - `eager`: connect at startup.
+
+## Metadata Cache
+
+`~/.simplex/mcp-cache.json` (or `$SIMPLEX_HOME/mcp-cache.json`) stores per-server tool catalogs keyed by server name and a SHA-256 fingerprint of the server's structural configuration (`command`, `args`, `url`, `env` keys, `allowTools`, `denyTools`). Changing server configuration invalidates that server's cached metadata automatically.
+
+## Architecture (`src/mcp/`)
+
+```text
+src/mcp/
+├── config.zig            # Layered mcp.json loading, ${ENV} interpolation, config fingerprint
+├── cache.zig             # mcp-cache.json persistence and lexical search
+├── protocol.zig          # JSON-RPC 2.0 framing, initialize, tools/list, tools/call, cancelled
+├── transport_stdio.zig   # pgid=0 subprocess, NDJSON stdio, stderr ring buffer, cancel/timeout
+├── transport_http.zig    # (M2) Streamable HTTP (POST + SSE + Mcp-Session-Id)
+└── manager.zig           # Mutex-protected session pool, lazy connect, idle reaper, blob spill
+```
+
+## Durability, Cancellation, and TUI
+
+- **Journal (`src/journal/event_log.zig`):** `mcp_call` and `mcp_result` mirror `bash_call` and `bash_result`. An interrupted `mcp_call` without a matching `mcp_result` is reported on startup and never automatically retried.
+- **Cancellation:** `Ctrl+C` sends JSON-RPC `notifications/cancelled` for the in-flight request and terminates a non-responsive stdio server's process group (`-pid`, `SIGTERM` → `SIGKILL`) so control returns immediately.
+- **TUI (`src/tui/tool_card.zig`):** Nested `mcp.call` renders live under the parent `λ` card with the `◇` glyph (`◇ server.tool  {...}  42ms`), expandable with `Ctrl+O`.
+- **Slash commands (`src/agent/commands.zig`):**
+  - `/mcp` or `/mcp status` — show configured servers, lifecycle, state, and cached tool counts.
+  - `/mcp tools [server]` — list cached tools without waking dormant servers.
+  - `/mcp refresh [server]` — connect, refresh `tools/list` into cache, disconnect if `lazy`.
+  - `/mcp stop [server]` — stop running server process(es).

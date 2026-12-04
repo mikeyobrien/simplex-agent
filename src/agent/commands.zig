@@ -3,6 +3,7 @@ const app_mod = @import("../tui/app.zig");
 const chat_mod = @import("chat.zig");
 const config_mod = @import("../config.zig");
 const hotspots_mod = @import("../journal/hotspots.zig");
+const mcp_manager = @import("../mcp/manager.zig");
 const recall_mod = @import("../journal/recall.zig");
 const stats_mod = @import("../journal/stats.zig");
 const stats_render_mod = @import("../journal/stats_render.zig");
@@ -40,6 +41,14 @@ pub const ConfigAction = union(enum) {
     usage,
 };
 
+pub const McpAction = union(enum) {
+    status,
+    tools: ?[]const u8,
+    refresh: ?[]const u8,
+    stop: ?[]const u8,
+    usage,
+};
+
 pub const Command = union(enum) {
     help,
     clear,
@@ -60,6 +69,7 @@ pub const Command = union(enum) {
     hotspots: ?[]const u8,
     stats: stats_mod.Scope,
     invalid_stats: []const u8,
+    mcp: McpAction,
     unknown: []const u8,
 };
 
@@ -120,6 +130,7 @@ pub const Context = struct {
     list_models: ?ModelLister = null,
     set_config: ?ConfigSetter = null,
     stats_registry_path: ?[]const u8 = null,
+    mcp: ?*mcp_manager.Manager = null,
 };
 
 pub const help_text =
@@ -136,6 +147,7 @@ pub const help_text =
     \\  /recall [query]                          Search past session events across this workspace
     \\  /hotspots [promote <skill-name>]         Analyze recurring cross-session hotspots or promote a skill
     \\  /stats [session|project|global]          Show read-only RPG-style historical stats (default: project)
+    \\  /mcp [status|tools|refresh|stop] [name]  Inspect or manage lazy MCP servers and cached tools
     \\  /status                                  Show provider, model, layout, and session counts
     \\  /quit, /exit                             Exit simplex
     \\
@@ -213,7 +225,24 @@ pub fn parse(input: []const u8) ?Command {
         return .{ .invalid_stats = arg };
     }
 
+    if (std.ascii.eqlIgnoreCase(name, "mcp")) {
+        return .{ .mcp = parseMcpAction(arg) };
+    }
+
     return .{ .unknown = name };
+}
+
+fn parseMcpAction(arg: []const u8) McpAction {
+    var it = std.mem.tokenizeAny(u8, arg, " \t");
+    const first = it.next() orelse return .status;
+    const second = it.next();
+    if (it.next() != null) return .usage;
+
+    if (std.ascii.eqlIgnoreCase(first, "status")) return if (second == null) .status else .usage;
+    if (std.ascii.eqlIgnoreCase(first, "tools")) return .{ .tools = second };
+    if (std.ascii.eqlIgnoreCase(first, "refresh")) return .{ .refresh = second };
+    if (std.ascii.eqlIgnoreCase(first, "stop")) return .{ .stop = second };
+    return .usage;
 }
 
 const known_keys_hint = "layout, reasoning, tool_reasoning, tool_reasoning_lines, effort, provider, model, base_url";
@@ -617,10 +646,96 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
             try appendFormatted(ctx, "Unknown stats scope \"{s}\". Choose: session, project, global", .{raw});
             return .handled;
         },
+        .mcp => |action| {
+            try executeMcpCommand(ctx, action);
+            return .handled;
+        },
         .unknown => |name| {
             try appendFormatted(ctx, "Unknown command: /{s}. Type /help for available commands.", .{name});
             return .handled;
         },
+    }
+}
+
+fn executeMcpCommand(ctx: Context, action: McpAction) error{OutOfMemory}!void {
+    if (action == .usage) {
+        try ctx.app.appendEntry(.literal, "Usage: /mcp [status | tools [server] | refresh [server] | stop [server]]");
+        return;
+    }
+    const mgr = ctx.mcp orelse {
+        try ctx.app.appendEntry(.literal, "No MCP servers configured. Add servers in .simplex/mcp.json or ~/.simplex/mcp.json.");
+        return;
+    };
+    if (mgr.serverCount() == 0) {
+        try ctx.app.appendEntry(.literal, "No MCP servers configured. Add servers in .simplex/mcp.json or ~/.simplex/mcp.json.");
+        return;
+    }
+
+    switch (action) {
+        .status => {
+            const list = try mgr.serversSummary(ctx.allocator);
+            defer {
+                for (list) |s| s.deinit(ctx.allocator);
+                ctx.allocator.free(list);
+            }
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(ctx.allocator);
+            try out.appendSlice(ctx.allocator, "MCP servers:\n");
+            for (list) |s| {
+                if (s.tool_count) |tc| {
+                    const noun = if (tc == 1) "tool" else "tools";
+                    try out.print(ctx.allocator, "  {s}  [{s} · {s} · {s}]  {d} {s}", .{ s.name, s.status.name(), s.lifecycle.name(), s.transport.name(), tc, noun });
+                } else {
+                    try out.print(ctx.allocator, "  {s}  [{s} · {s} · {s}]  uncached", .{ s.name, s.status.name(), s.lifecycle.name(), s.transport.name() });
+                }
+                if (s.last_error) |err_msg| {
+                    try out.print(ctx.allocator, "  ({s})", .{err_msg});
+                }
+                try out.append(ctx.allocator, '\n');
+            }
+            const trimmed = std.mem.trimEnd(u8, out.items, "\n");
+            try ctx.app.appendEntry(.literal, trimmed);
+        },
+        .tools => |server_filter| {
+            const hits = try mgr.search(ctx.allocator, "", server_filter, 64);
+            defer {
+                for (hits) |h| h.deinit(ctx.allocator);
+                ctx.allocator.free(hits);
+            }
+            if (hits.len == 0) {
+                try ctx.app.appendEntry(.literal, "No cached MCP tools found. Run `/mcp refresh` to populate metadata cache.");
+                return;
+            }
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(ctx.allocator);
+            try out.appendSlice(ctx.allocator, "Cached MCP tools:\n");
+            for (hits) |h| {
+                const desc = if (h.description.len > 64) h.description[0..64] else h.description;
+                if (desc.len > 0) {
+                    try out.print(ctx.allocator, "  {s}.{s} — {s}\n", .{ h.server, h.tool, desc });
+                } else {
+                    try out.print(ctx.allocator, "  {s}.{s}\n", .{ h.server, h.tool });
+                }
+            }
+            try ctx.app.appendEntry(.literal, std.mem.trimEnd(u8, out.items, "\n"));
+        },
+        .refresh => |server_filter| {
+            var never_cancel = std.atomic.Value(bool).init(false);
+            const summary = mgr.refresh(server_filter, &never_cancel) catch |err| {
+                try appendFormatted(ctx, "MCP refresh failed: {s}", .{@errorName(err)});
+                return;
+            };
+            try appendFormatted(
+                ctx,
+                "MCP cache refreshed: {d} server(s) updated, {d} tool(s) cached, {d} failed.",
+                .{ summary.refreshed, summary.total_tools, summary.failed },
+            );
+        },
+        .stop => |server_filter| {
+            const stopped = mgr.stop(server_filter);
+            try appendFormatted(ctx, "Stopped {d} running MCP server(s).", .{stopped});
+        },
+        .usage => unreachable,
     }
 }
 
@@ -723,6 +838,8 @@ fn recallKindLabel(kind: @TypeOf(@as(@import("../journal/event_log.zig").Entry, 
         .execution => "exec",
         .recall_call => "recall",
         .recall_result => "recall result",
+        .mcp_call => "mcp",
+        .mcp_result => "mcp result",
     };
 }
 
@@ -1021,4 +1138,64 @@ test "/stats renders read-only character sheets for session, project, and global
 
     try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/stats bogus"));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Unknown stats scope") != null);
+}
+
+test "/mcp status, refresh, tools, and stop manage lazy servers without model turns" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const mcp_config = @import("../mcp/config.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_mcp.py", .data = mcp_manager.fake_stdio_server_py });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "fake_mcp.py" });
+    defer allocator.free(script_path);
+    const cache_path = try std.fs.path.join(allocator, &.{ dir_path, "mcp-cache.json" });
+    defer allocator.free(cache_path);
+
+    const cfg_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"mcpServers\":{{\"demo\":{{\"command\":\"python3\",\"args\":[\"{s}\"],\"lifecycle\":\"lazy\"}}}}}}",
+        .{script_path},
+    );
+    defer allocator.free(cfg_json);
+    try tmp.dir.createDirPath(io, ".simplex");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".simplex/mcp.json", .data = cfg_json });
+
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+
+    const loaded = try mcp_config.load(allocator, io, null, dir_path);
+    var mgr = try mcp_manager.Manager.init(allocator, io, loaded, cache_path, &host_env, tmp.dir);
+    defer mgr.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    const ctx: Context = .{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "chatgpt",
+        .model_name = "stub",
+        .mcp = &mgr,
+    };
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/mcp"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "demo  [dormant · lazy · stdio]  uncached") != null);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/mcp refresh demo"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "1 server(s) updated") != null);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/mcp tools demo"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "demo.echo") != null);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/mcp stop"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Stopped 0 running MCP server(s).") != null);
 }

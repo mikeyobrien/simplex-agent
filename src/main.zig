@@ -20,6 +20,11 @@ const event_log_mod = @import("journal/event_log.zig");
 const hotspots_mod = @import("journal/hotspots.zig");
 const recall_mod = @import("journal/recall.zig");
 const instructions_mod = @import("instructions.zig");
+const mcp_cache_mod = @import("mcp/cache.zig");
+const mcp_config_mod = @import("mcp/config.zig");
+const mcp_manager_mod = @import("mcp/manager.zig");
+const mcp_protocol_mod = @import("mcp/protocol.zig");
+const mcp_stdio_mod = @import("mcp/transport_stdio.zig");
 const metrics_mod = @import("metrics.zig");
 const openai_compat_mod = @import("providers/openai_compat.zig");
 const provider_mod = @import("providers/provider.zig");
@@ -70,6 +75,7 @@ const Runtime = struct {
     config_paths: []const []const u8 = &.{},
     config_store: ?*ConfigStore = null,
     stats_registry_path: ?[]const u8 = null,
+    mcp_manager: ?*mcp_manager_mod.Manager = null,
     environ_map: ?*const std.process.Environ.Map = null,
     terminal: ?*Terminal = null,
     editor_cmd_override: ?[]const u8 = null,
@@ -141,6 +147,7 @@ const Runtime = struct {
                 }
             },
             .tick => {
+                if (self.mcp_manager) |mgr| _ = mgr.reapIdle();
                 if (self.app.stepScroll(self.window)) {
                     outcome.dirty = true;
                 }
@@ -233,6 +240,7 @@ const Runtime = struct {
                             .list_models = if (self.active_provider) |p| .{ .ctx = p, .list = ActiveProvider.listModelsErased } else null,
                             .set_config = if (self.config_store) |s| .{ .ctx = s, .set = ConfigStore.setErased } else null,
                             .stats_registry_path = self.stats_registry_path,
+                            .mcp = self.mcp_manager,
                         };
                         switch (try commands_mod.tryExecute(cmd_ctx, self.app.pendingText())) {
                             .handled => outcome.dirty = true,
@@ -427,12 +435,34 @@ pub fn main(init: std.process.Init) !void {
     );
     defer loaded_instructions.deinit(allocator);
 
+    const mcp_cfg = mcp_config_mod.loadForWorkspace(allocator, io, init.environ_map) catch mcp_config_mod.LoadedConfig{};
+    const mcp_cache_path = mcp_config_mod.resolveCachePath(allocator, init.environ_map) catch null;
+    defer if (mcp_cache_path) |p| allocator.free(p);
+    var mcp_mgr = try mcp_manager_mod.Manager.init(
+        allocator,
+        io,
+        mcp_cfg,
+        mcp_cache_path,
+        init.environ_map,
+        .cwd(),
+    );
+    defer mcp_mgr.deinit();
+
+    const mcp_inventory = try mcp_mgr.formatPromptInventory(allocator);
+    defer if (mcp_inventory) |inv| allocator.free(inv);
+    const system_prompt_owned: ?[]u8 = if (mcp_inventory) |inv|
+        try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ loaded_instructions.system_prompt, inv })
+    else
+        null;
+    defer if (system_prompt_owned) |p| allocator.free(p);
+
     var session = Session.init(allocator);
     defer session.deinit();
-    session.system_prompt = loaded_instructions.system_prompt;
+    session.system_prompt = system_prompt_owned orelse loaded_instructions.system_prompt;
     session.provider_name = active_provider.providerName();
     session.tools = tools_mod.toolsForMode(opts.tool_reasoning);
     session.reasoning_effort = opts.effort;
+    session.mcp = &mcp_mgr;
 
     var journal = event_log_mod.SessionWriter.openWithMeta(allocator, io, .cwd(), .{
         .provider = active_provider.providerName(),
@@ -473,6 +503,7 @@ pub fn main(init: std.process.Init) !void {
             .config_paths = loaded_config.paths,
             .config_store = &config_store,
             .stats_registry_path = stats_registry_path,
+            .mcp_manager = &mcp_mgr,
             .environ_map = init.environ_map,
             .terminal = &terminal,
             .app = &app,
@@ -633,6 +664,11 @@ test {
     std.testing.refAllDecls(hotspots_mod);
     std.testing.refAllDecls(recall_mod);
     std.testing.refAllDecls(instructions_mod);
+    std.testing.refAllDecls(mcp_cache_mod);
+    std.testing.refAllDecls(mcp_config_mod);
+    std.testing.refAllDecls(mcp_manager_mod);
+    std.testing.refAllDecls(mcp_protocol_mod);
+    std.testing.refAllDecls(mcp_stdio_mod);
     std.testing.refAllDecls(metrics_mod);
     std.testing.refAllDecls(openai_compat_mod);
     std.testing.refAllDecls(provider_mod);

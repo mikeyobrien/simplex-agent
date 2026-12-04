@@ -398,7 +398,7 @@ fn loadCandidates(
 
 fn isIndexableKind(kind: std.meta.Tag(event_log.Event)) bool {
     return switch (kind) {
-        .user_request, .model_reply, .bash_call, .bash_result, .execution_result, .park_event => true,
+        .user_request, .model_reply, .bash_call, .bash_result, .mcp_call, .mcp_result, .execution_result, .park_event => true,
         .session_start, .execution, .recall_call, .recall_result, .turn_end => false,
     };
 }
@@ -406,6 +406,13 @@ fn isIndexableKind(kind: std.meta.Tag(event_log.Event)) bool {
 pub fn extractDisplayText(allocator: Allocator, event: event_log.Event) error{OutOfMemory}![]u8 {
     return switch (event) {
         .bash_call => |c| std.fmt.allocPrint(allocator, "$ {s}", .{std.mem.trim(u8, c.command, " \t\r\n")}),
+        .mcp_call => |c| std.fmt.allocPrint(allocator, "◇ {s}.{s}", .{ c.server, c.tool }),
+        .mcp_result => |r| blk: {
+            const trimmed = std.mem.trim(u8, r.text, " \t\r\n");
+            const prefix = if (r.ok) "ok" else "error";
+            if (trimmed.len > 0) break :blk std.fmt.allocPrint(allocator, "{s} · {s}", .{ prefix, trimmed });
+            break :blk allocator.dupe(u8, prefix);
+        },
         .bash_result => |r| blk: {
             const out_trim = std.mem.trim(u8, r.stdout, " \t\r\n");
             const err_trim = std.mem.trim(u8, r.stderr, " \t\r\n");
@@ -460,6 +467,8 @@ fn extractEventText(allocator: Allocator, event: event_log.Event) error{OutOfMem
             break :blk out.toOwnedSlice(allocator);
         },
         .execution_result => |e| allocator.dupe(u8, std.mem.trim(u8, e.value, " \t\r\n")),
+        .mcp_call => |c| std.fmt.allocPrint(allocator, "◇ {s}.{s} {s}", .{ c.server, c.tool, c.arguments_json }),
+        .mcp_result => |r| allocator.dupe(u8, std.mem.trim(u8, r.text, " \t\r\n")),
         .park_event => |p| if (p.message) |m| allocator.dupe(u8, m) else allocator.dupe(u8, ""),
         .session_start, .execution, .recall_call, .recall_result, .turn_end => allocator.dupe(u8, ""),
     };

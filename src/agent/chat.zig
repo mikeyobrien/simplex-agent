@@ -3,6 +3,7 @@ const app_mod = @import("../tui/app.zig");
 const codemode_mod = @import("codemode.zig");
 const codeshape_mod = @import("../codeshape/codeshape.zig");
 const event_log = @import("../journal/event_log.zig");
+const mcp_manager = @import("../mcp/manager.zig");
 const provider_mod = @import("../providers/provider.zig");
 const screen_mod = @import("../tui/screen.zig");
 const tools_mod = @import("tools.zig");
@@ -201,6 +202,7 @@ pub const Session = struct {
     allocator: std.mem.Allocator,
     history: std.ArrayList(OwnedMessage) = .empty,
     journal: ?*event_log.SessionWriter = null,
+    mcp: ?*mcp_manager.Manager = null,
     tools: []const ToolDefinition = tools_mod.default_tools[0..],
     system_prompt: ?[]const u8 = null,
     provider_name: ?[]const u8 = null,
@@ -226,6 +228,20 @@ pub const Session = struct {
                 &buf,
                 "Bash call in session {s} at event offset {d}: outcome unknown. Not retried.",
                 .{ item.session_id, item.offset },
+            );
+            try app.appendEntry(.literal, notice);
+        }
+        const unresolved_mcp = try journal.unknownMcpCalls(self.allocator);
+        defer {
+            for (unresolved_mcp) |item| item.deinit(self.allocator);
+            self.allocator.free(unresolved_mcp);
+        }
+        for (unresolved_mcp) |item| {
+            var buf: [256]u8 = undefined;
+            const notice = try std.fmt.bufPrint(
+                &buf,
+                "MCP call {s}.{s} in session {s} at event offset {d}: outcome unknown. Not retried.",
+                .{ item.server, item.tool, item.session_id, item.offset },
             );
             try app.appendEntry(.literal, notice);
         }
@@ -404,6 +420,7 @@ pub const Session = struct {
                     .journal = self.journal,
                     .call_id = call.id,
                     .cancelled = &never_cancelled,
+                    .mcp = self.mcp,
                     .observer = .{
                         .ctx = &sync_obs,
                         .onToolStarted = SyncObserver.onStart,

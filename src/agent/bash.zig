@@ -238,9 +238,14 @@ pub fn runBashWithWorkspace(
 ) !BashResult {
     if (cancelled.load(.acquire)) return error.Cancelled;
 
+    const spawn_cwd: std.process.Child.Cwd = if (workspace) |ws|
+        (if (ws.handle != std.Io.Dir.cwd().handle) .{ .dir = ws } else .inherit)
+    else
+        .inherit;
+
     var child = try std.process.spawn(io, .{
         .argv = &.{ "/bin/bash", "-c", command },
-        .cwd = if (workspace) |ws| .{ .dir = ws } else .inherit,
+        .cwd = spawn_cwd,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,

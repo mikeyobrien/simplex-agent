@@ -30,6 +30,14 @@ typedef struct {
     int32_t fatal_error;
 } SimplexQjsRecallOut;
 
+typedef struct {
+    const char *json_ptr;
+    size_t json_len;
+    const char *error_ptr;
+    size_t error_len;
+    int32_t fatal_error;
+} SimplexQjsMcpOut;
+
 typedef bool (*SimplexQjsCancelFn)(void *ctx);
 typedef void (*SimplexQjsBashFn)(
     void *ctx,
@@ -50,6 +58,19 @@ typedef void (*SimplexQjsRecallFn)(
     SimplexQjsRecallOut *out
 );
 typedef void (*SimplexQjsRecallFreeFn)(void *ctx, SimplexQjsRecallOut *out);
+typedef void (*SimplexQjsMcpFn)(
+    void *ctx,
+    int32_t action,
+    const char *arg1_ptr,
+    size_t arg1_len,
+    const char *arg2_ptr,
+    size_t arg2_len,
+    const char *arg3_ptr,
+    size_t arg3_len,
+    size_t limit,
+    SimplexQjsMcpOut *out
+);
+typedef void (*SimplexQjsMcpFreeFn)(void *ctx, SimplexQjsMcpOut *out);
 
 typedef struct {
     void *ctx;
@@ -58,6 +79,8 @@ typedef struct {
     SimplexQjsBashFreeFn on_bash_free;
     SimplexQjsRecallFn on_recall;
     SimplexQjsRecallFreeFn on_recall_free;
+    SimplexQjsMcpFn on_mcp;
+    SimplexQjsMcpFreeFn on_mcp_free;
 } SimplexQjsHost;
 
 typedef struct {

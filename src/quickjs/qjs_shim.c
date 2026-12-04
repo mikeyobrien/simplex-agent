@@ -156,6 +156,159 @@ static JSValue js_host_recall(JSContext *ctx, JSValueConst this_val, int argc, J
     return parsed;
 }
 
+static JSValue invoke_mcp_host(
+    JSContext *ctx,
+    int32_t action,
+    const char *a1,
+    size_t l1,
+    const char *a2,
+    size_t l2,
+    const char *a3,
+    size_t l3,
+    size_t limit,
+    const char *fallback_json
+) {
+    ShimState *st = (ShimState *)JS_GetContextOpaque(ctx);
+    if (!st || !st->host || !st->host->on_mcp) {
+        return JS_ThrowInternalError(ctx, "mcp host is unavailable");
+    }
+
+    SimplexQjsMcpOut res;
+    memset(&res, 0, sizeof(res));
+    st->host->on_mcp(st->host->ctx, action, a1 ? a1 : "", l1, a2 ? a2 : "", l2, a3 ? a3 : "", l3, limit, &res);
+
+    if (res.fatal_error != 0) {
+        st->fatal_error = res.fatal_error;
+        if (st->host->on_mcp_free) st->host->on_mcp_free(st->host->ctx, &res);
+        return JS_ThrowInternalError(ctx, "host execution aborted");
+    }
+
+    if (res.error_ptr && res.error_len > 0) {
+        JSValue err = JS_ThrowInternalError(ctx, "%.*s", (int)res.error_len, res.error_ptr);
+        if (st->host->on_mcp_free) st->host->on_mcp_free(st->host->ctx, &res);
+        return err;
+    }
+
+    const char *json = res.json_ptr ? res.json_ptr : fallback_json;
+    size_t json_len = res.json_ptr ? res.json_len : strlen(fallback_json);
+    JSValue parsed = JS_ParseJSON(ctx, json, json_len, "<mcp>");
+    if (st->host->on_mcp_free) st->host->on_mcp_free(st->host->ctx, &res);
+    return parsed;
+}
+
+static JSValue js_host_mcp_servers(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return invoke_mcp_host(ctx, 0, "", 0, "", 0, "", 0, 0, "[]");
+}
+
+static JSValue js_host_mcp_search(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1 || !JS_IsString(argv[0])) {
+        return JS_ThrowTypeError(ctx, "mcp.search(query, opts?) requires a string query");
+    }
+    size_t query_len = 0;
+    const char *query = JS_ToCStringLen(ctx, &query_len, argv[0]);
+    if (!query) return JS_EXCEPTION;
+
+    const char *server = NULL;
+    size_t server_len = 0;
+    size_t limit = 8;
+
+    if (argc >= 2 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
+        if (JS_IsNumber(argv[1])) {
+            int32_t lim = 8;
+            if (JS_ToInt32(ctx, &lim, argv[1]) == 0) {
+                limit = lim > 0 ? (size_t)lim : 0;
+            }
+        } else if (JS_IsObject(argv[1])) {
+            JSValue srv_val = JS_GetPropertyStr(ctx, argv[1], "server");
+            if (JS_IsString(srv_val)) {
+                server = JS_ToCStringLen(ctx, &server_len, srv_val);
+            }
+            JS_FreeValue(ctx, srv_val);
+
+            JSValue lim_val = JS_GetPropertyStr(ctx, argv[1], "limit");
+            if (JS_IsNumber(lim_val)) {
+                int32_t lim = 8;
+                if (JS_ToInt32(ctx, &lim, lim_val) == 0) {
+                    limit = lim > 0 ? (size_t)lim : 0;
+                }
+            }
+            JS_FreeValue(ctx, lim_val);
+        }
+    }
+
+    JSValue out = invoke_mcp_host(ctx, 1, query, query_len, server ? server : "", server_len, "", 0, limit, "[]");
+    JS_FreeCString(ctx, query);
+    if (server) JS_FreeCString(ctx, server);
+    return out;
+}
+
+static JSValue js_host_mcp_describe(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2 || !JS_IsString(argv[0]) || !JS_IsString(argv[1])) {
+        return JS_ThrowTypeError(ctx, "mcp.describe(server, tool) requires string server and tool names");
+    }
+    size_t srv_len = 0;
+    const char *srv = JS_ToCStringLen(ctx, &srv_len, argv[0]);
+    if (!srv) return JS_EXCEPTION;
+    size_t tool_len = 0;
+    const char *tool = JS_ToCStringLen(ctx, &tool_len, argv[1]);
+    if (!tool) {
+        JS_FreeCString(ctx, srv);
+        return JS_EXCEPTION;
+    }
+
+    JSValue out = invoke_mcp_host(ctx, 2, srv, srv_len, tool, tool_len, "", 0, 0, "null");
+    JS_FreeCString(ctx, srv);
+    JS_FreeCString(ctx, tool);
+    return out;
+}
+
+static JSValue js_host_mcp_call(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2 || !JS_IsString(argv[0]) || !JS_IsString(argv[1])) {
+        return JS_ThrowTypeError(ctx, "mcp.call(server, tool, args?) requires string server and tool names");
+    }
+    size_t srv_len = 0;
+    const char *srv = JS_ToCStringLen(ctx, &srv_len, argv[0]);
+    if (!srv) return JS_EXCEPTION;
+    size_t tool_len = 0;
+    const char *tool = JS_ToCStringLen(ctx, &tool_len, argv[1]);
+    if (!tool) {
+        JS_FreeCString(ctx, srv);
+        return JS_EXCEPTION;
+    }
+
+    const char *args_json = NULL;
+    size_t args_len = 0;
+    JSValue stringified = JS_UNDEFINED;
+    if (argc >= 3 && !JS_IsUndefined(argv[2]) && !JS_IsNull(argv[2])) {
+        if (JS_IsString(argv[2])) {
+            args_json = JS_ToCStringLen(ctx, &args_len, argv[2]);
+        } else {
+            stringified = JS_JSONStringify(ctx, argv[2], JS_UNDEFINED, JS_UNDEFINED);
+            if (JS_IsException(stringified)) {
+                JS_FreeCString(ctx, srv);
+                JS_FreeCString(ctx, tool);
+                return JS_EXCEPTION;
+            }
+            if (JS_IsString(stringified)) {
+                args_json = JS_ToCStringLen(ctx, &args_len, stringified);
+            }
+        }
+    }
+
+    JSValue out = invoke_mcp_host(ctx, 3, srv, srv_len, tool, tool_len, args_json ? args_json : "{}", args_json ? args_len : 2, 0, "{}");
+    if (args_json) JS_FreeCString(ctx, args_json);
+    JS_FreeValue(ctx, stringified);
+    JS_FreeCString(ctx, srv);
+    JS_FreeCString(ctx, tool);
+    return out;
+}
+
 static void capture_exception(JSContext *ctx, SimplexQjsExecResult *out) {
     JSValue exc = JS_GetException(ctx);
     size_t msg_len = 0;
@@ -228,6 +381,12 @@ void simplex_qjs_exec(
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "bash", JS_NewCFunction(ctx, js_host_bash, "bash", 1));
     JS_SetPropertyStr(ctx, global, "recall", JS_NewCFunction(ctx, js_host_recall, "recall", 2));
+    JSValue mcp_obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, mcp_obj, "servers", JS_NewCFunction(ctx, js_host_mcp_servers, "servers", 0));
+    JS_SetPropertyStr(ctx, mcp_obj, "search", JS_NewCFunction(ctx, js_host_mcp_search, "search", 2));
+    JS_SetPropertyStr(ctx, mcp_obj, "describe", JS_NewCFunction(ctx, js_host_mcp_describe, "describe", 2));
+    JS_SetPropertyStr(ctx, mcp_obj, "call", JS_NewCFunction(ctx, js_host_mcp_call, "call", 3));
+    JS_SetPropertyStr(ctx, global, "mcp", mcp_obj);
     JS_FreeValue(ctx, global);
 
     const char *prefix = "(function() {\n";

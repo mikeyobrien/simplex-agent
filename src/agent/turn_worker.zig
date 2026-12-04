@@ -5,6 +5,7 @@ const chat_mod = @import("chat.zig");
 const codemode_mod = @import("codemode.zig");
 const codeshape_mod = @import("../codeshape/codeshape.zig");
 const event_log = @import("../journal/event_log.zig");
+const mcp_manager = @import("../mcp/manager.zig");
 const provider_mod = @import("../providers/provider.zig");
 const screen_mod = @import("../tui/screen.zig");
 const tools_mod = @import("tools.zig");
@@ -74,6 +75,7 @@ const ActiveTurn = struct {
     messages: []OwnedMessage,
     produced_messages: std.ArrayList(OwnedMessage) = .empty,
     journal: ?*event_log.SessionWriter,
+    mcp: ?*mcp_manager.Manager = null,
     request_offset: ?event_log.Offset = null,
     inbox: std.ArrayList([]u8) = .empty,
     notify_write_fd: std.posix.fd_t,
@@ -532,6 +534,7 @@ const ActiveTurn = struct {
                     .execution_offset = exec_off,
                     .call_id = call.id,
                     .cancelled = &self.cancelled,
+                    .mcp = self.mcp,
                     .observer = .{
                         .ctx = self,
                         .onToolStarted = ActiveTurn.onNestedToolStarted,
@@ -690,6 +693,7 @@ pub const TurnWorker = struct {
             .reasoning_effort = session.reasoning_effort,
             .messages = snapshot,
             .journal = session.journal,
+            .mcp = session.mcp,
             .request_offset = req_offset,
             .notify_write_fd = self.wake_pipe.write_fd,
         };

@@ -1,5 +1,6 @@
 const std = @import("std");
 const event_log = @import("../journal/event_log.zig");
+const mcp_manager = @import("../mcp/manager.zig");
 const recall_mod = @import("../journal/recall.zig");
 const tool_card_mod = @import("../tui/tool_card.zig");
 const tools_mod = @import("tools.zig");
@@ -30,6 +31,14 @@ const c = struct {
         fatal_error: i32 = 0,
     };
 
+    pub const SimplexQjsMcpOut = extern struct {
+        json_ptr: ?[*]const u8 = null,
+        json_len: usize = 0,
+        error_ptr: ?[*]const u8 = null,
+        error_len: usize = 0,
+        fatal_error: i32 = 0,
+    };
+
     pub const SimplexQjsHost = extern struct {
         ctx: ?*anyopaque,
         is_cancelled: *const fn (?*anyopaque) callconv(.c) bool,
@@ -37,6 +46,8 @@ const c = struct {
         on_bash_free: *const fn (?*anyopaque, *SimplexQjsBashOut) callconv(.c) void,
         on_recall: *const fn (?*anyopaque, [*]const u8, usize, usize, [*]const u8, usize, *SimplexQjsRecallOut) callconv(.c) void,
         on_recall_free: *const fn (?*anyopaque, *SimplexQjsRecallOut) callconv(.c) void,
+        on_mcp: *const fn (?*anyopaque, i32, [*]const u8, usize, [*]const u8, usize, [*]const u8, usize, usize, *SimplexQjsMcpOut) callconv(.c) void,
+        on_mcp_free: *const fn (?*anyopaque, *SimplexQjsMcpOut) callconv(.c) void,
     };
 
     pub const SimplexQjsExecResult = extern struct {
@@ -92,6 +103,7 @@ pub const HostOptions = struct {
     call_id: []const u8 = "",
     cancelled: *const std.atomic.Value(bool),
     observer: ?HostObserver = null,
+    mcp: ?*mcp_manager.Manager = null,
 };
 
 pub fn extractCodemodeCode(allocator: std.mem.Allocator, arguments_json: []const u8) error{OutOfMemory}!?[]u8 {
@@ -128,6 +140,8 @@ const HostContext = struct {
     active_bash: ?tools_mod.BashResult = null,
     active_recall_json: ?[]u8 = null,
     active_recall_err: ?[]u8 = null,
+    active_mcp_json: ?[]u8 = null,
+    active_mcp_err: ?[]u8 = null,
 
     fn effectiveWorkspace(self: *const HostContext) ?std.Io.Dir {
         if (self.opts.workspace) |ws| return ws;
@@ -459,7 +473,357 @@ const HostContext = struct {
             self.active_recall_err = null;
         }
     }
+
+    fn setMcpError(self: *HostContext, out: *c.SimplexQjsMcpOut, msg: []const u8) void {
+        const copy = self.allocator.dupe(u8, msg) catch {
+            out.*.fatal_error = fatal_oom;
+            return;
+        };
+        if (self.active_mcp_err) |prev| self.allocator.free(prev);
+        self.active_mcp_err = copy;
+        out.*.error_ptr = copy.ptr;
+        out.*.error_len = copy.len;
+        out.*.fatal_error = fatal_none;
+    }
+
+    fn setMcpJson(self: *HostContext, out: *c.SimplexQjsMcpOut, json: []u8) void {
+        if (self.active_mcp_json) |prev| self.allocator.free(prev);
+        self.active_mcp_json = json;
+        out.*.json_ptr = json.ptr;
+        out.*.json_len = json.len;
+        out.*.fatal_error = fatal_none;
+    }
+
+    fn emitNestedMcpStart(self: *HostContext, server: []const u8, tool: []const u8, args_json: []const u8, now_ms: i64) void {
+        const obs = self.opts.observer orelse return;
+        const cmd = formatMcpCommandLabel(self.allocator, server, tool, args_json) catch return;
+        defer self.allocator.free(cmd);
+        const card = self.buildNestedCard(.{
+            .tool_name = "mcp",
+            .command = cmd,
+            .state = .running,
+            .started_at_ms = now_ms,
+        }) catch return;
+        obs.onToolStarted(obs.ctx, card);
+    }
+
+    fn emitNestedMcpFinish(self: *HostContext, server: []const u8, tool: []const u8, args_json: []const u8, outcome: mcp_manager.CallOutcome) void {
+        const obs = self.opts.observer orelse return;
+        const cmd = formatMcpCommandLabel(self.allocator, server, tool, args_json) catch return;
+        defer self.allocator.free(cmd);
+        const out_copy = self.allocator.dupe(u8, std.mem.trimEnd(u8, outcome.text, "\r\n")) catch return;
+        const card = self.buildNestedCard(.{
+            .tool_name = "mcp",
+            .command = cmd,
+            .owned_output = out_copy,
+            .state = if (outcome.ok) .success else .failed,
+            .elapsed_ms = outcome.elapsed_ms,
+        }) catch {
+            self.allocator.free(out_copy);
+            return;
+        };
+        obs.onToolFinished(obs.ctx, card);
+    }
+
+    fn onMcpCb(
+        raw_ctx: ?*anyopaque,
+        action: i32,
+        arg1_ptr: [*]const u8,
+        arg1_len: usize,
+        arg2_ptr: [*]const u8,
+        arg2_len: usize,
+        arg3_ptr: [*]const u8,
+        arg3_len: usize,
+        limit: usize,
+        out: *c.SimplexQjsMcpOut,
+    ) callconv(.c) void {
+        const self: *HostContext = @ptrCast(@alignCast(raw_ctx.?));
+        if (self.opts.cancelled.load(.acquire)) {
+            out.*.fatal_error = fatal_cancelled;
+            return;
+        }
+
+        const arg1 = arg1_ptr[0..arg1_len];
+        const arg2 = arg2_ptr[0..arg2_len];
+        const arg3 = arg3_ptr[0..arg3_len];
+
+        switch (action) {
+            0 => {
+                const mgr = self.opts.mcp orelse {
+                    const empty = self.allocator.dupe(u8, "[]") catch {
+                        out.*.fatal_error = fatal_oom;
+                        return;
+                    };
+                    self.setMcpJson(out, empty);
+                    return;
+                };
+                const list = mgr.serversSummary(self.allocator) catch {
+                    out.*.fatal_error = fatal_oom;
+                    return;
+                };
+                defer {
+                    for (list) |s| s.deinit(self.allocator);
+                    self.allocator.free(list);
+                }
+                const encoded = encodeMcpServersJson(self.allocator, list) catch {
+                    out.*.fatal_error = fatal_oom;
+                    return;
+                };
+                self.setMcpJson(out, encoded);
+            },
+            1 => {
+                const mgr = self.opts.mcp orelse {
+                    const empty = self.allocator.dupe(u8, "[]") catch {
+                        out.*.fatal_error = fatal_oom;
+                        return;
+                    };
+                    self.setMcpJson(out, empty);
+                    return;
+                };
+                const server_filter: ?[]const u8 = if (arg2.len > 0) arg2 else null;
+                const hits = mgr.search(self.allocator, arg1, server_filter, if (limit == 0) 8 else limit) catch {
+                    out.*.fatal_error = fatal_oom;
+                    return;
+                };
+                defer {
+                    for (hits) |h| h.deinit(self.allocator);
+                    self.allocator.free(hits);
+                }
+                const encoded = encodeMcpSearchJson(self.allocator, hits) catch {
+                    out.*.fatal_error = fatal_oom;
+                    return;
+                };
+                self.setMcpJson(out, encoded);
+            },
+            2 => {
+                const mgr = self.opts.mcp orelse {
+                    self.setMcpError(out, "No MCP servers configured");
+                    return;
+                };
+                const desc = mgr.describe(self.allocator, arg1, arg2, self.opts.cancelled) catch |err| switch (err) {
+                    error.Cancelled => {
+                        out.*.fatal_error = fatal_cancelled;
+                        return;
+                    },
+                    error.OutOfMemory => {
+                        out.*.fatal_error = fatal_oom;
+                        return;
+                    },
+                    else => {
+                        var buf: [192]u8 = undefined;
+                        const msg = std.fmt.bufPrint(&buf, "mcp.describe({s}.{s}) failed: {s}", .{ arg1, arg2, @errorName(err) }) catch "mcp.describe failed";
+                        self.setMcpError(out, msg);
+                        return;
+                    },
+                };
+                defer desc.deinit(self.allocator);
+                const encoded = encodeMcpDescribeJson(self.allocator, desc) catch {
+                    out.*.fatal_error = fatal_oom;
+                    return;
+                };
+                self.setMcpJson(out, encoded);
+            },
+            3 => {
+                const mgr = self.opts.mcp orelse {
+                    self.setMcpError(out, "No MCP servers configured");
+                    return;
+                };
+                const started = std.Io.Clock.awake.now(self.io);
+                const call_offset: ?event_log.Offset = if (self.opts.journal) |writer| blk: {
+                    const exec_off = self.opts.execution_offset orelse {
+                        out.*.fatal_error = fatal_log_write;
+                        return;
+                    };
+                    break :blk writer.append(.{ .mcp_call = .{
+                        .execution = exec_off,
+                        .server = arg1,
+                        .tool = arg2,
+                        .arguments_json = arg3,
+                        .call_id = self.opts.call_id,
+                    } }) catch {
+                        out.*.fatal_error = fatal_log_write;
+                        return;
+                    };
+                } else null;
+
+                self.emitNestedMcpStart(arg1, arg2, arg3, started.toMilliseconds());
+
+                const outcome = mgr.call(self.allocator, arg1, arg2, arg3, self.opts.cancelled) catch |err| switch (err) {
+                    error.Cancelled => {
+                        out.*.fatal_error = fatal_cancelled;
+                        return;
+                    },
+                    error.OutOfMemory => {
+                        out.*.fatal_error = fatal_oom;
+                        return;
+                    },
+                    else => {
+                        var buf: [192]u8 = undefined;
+                        const msg = std.fmt.bufPrint(&buf, "mcp.call({s}.{s}) failed: {s}", .{ arg1, arg2, @errorName(err) }) catch "mcp.call failed";
+                        if (self.opts.journal) |writer| {
+                            _ = writer.append(.{ .mcp_result = .{
+                                .call = call_offset.?,
+                                .ok = false,
+                                .is_error = true,
+                                .text = msg,
+                                .text_bytes = msg.len,
+                                .elapsed_ms = elapsedSince(self.io, started),
+                            } }) catch {};
+                        }
+                        self.setMcpError(out, msg);
+                        return;
+                    },
+                };
+                defer outcome.deinit(self.allocator);
+
+                if (self.opts.journal) |writer| {
+                    _ = writer.append(.{ .mcp_result = .{
+                        .call = call_offset.?,
+                        .ok = outcome.ok,
+                        .is_error = outcome.is_error,
+                        .text = outcome.text,
+                        .text_bytes = outcome.text_bytes,
+                        .text_blob = outcome.text_blob,
+                        .text_truncated = outcome.text_truncated,
+                        .elapsed_ms = outcome.elapsed_ms,
+                    } }) catch {
+                        out.*.fatal_error = fatal_log_write;
+                        return;
+                    };
+                }
+
+                self.emitNestedMcpFinish(arg1, arg2, arg3, outcome);
+
+                const encoded = encodeMcpCallJson(self.allocator, outcome) catch {
+                    out.*.fatal_error = fatal_oom;
+                    return;
+                };
+                self.setMcpJson(out, encoded);
+            },
+            else => {
+                self.setMcpError(out, "Unknown MCP host action");
+            },
+        }
+    }
+
+    fn onMcpFreeCb(raw_ctx: ?*anyopaque, _: *c.SimplexQjsMcpOut) callconv(.c) void {
+        const self: *HostContext = @ptrCast(@alignCast(raw_ctx.?));
+        if (self.active_mcp_json) |buf| {
+            self.allocator.free(buf);
+            self.active_mcp_json = null;
+        }
+        if (self.active_mcp_err) |buf| {
+            self.allocator.free(buf);
+            self.active_mcp_err = null;
+        }
+    }
 };
+
+fn formatMcpCommandLabel(allocator: std.mem.Allocator, server: []const u8, tool: []const u8, args_json: []const u8) error{OutOfMemory}![]u8 {
+    const trimmed = std.mem.trim(u8, args_json, " \t\r\n");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "{}")) {
+        return std.fmt.allocPrint(allocator, "{s}.{s}", .{ server, tool });
+    }
+    return std.fmt.allocPrint(allocator, "{s}.{s} {s}", .{ server, tool, trimmed });
+}
+
+fn encodeMcpServersJson(allocator: std.mem.Allocator, list: []const mcp_manager.ServerSummary) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    jw.beginArray() catch return error.OutOfMemory;
+    for (list) |s| {
+        jw.beginObject() catch return error.OutOfMemory;
+        jw.objectField("name") catch return error.OutOfMemory;
+        jw.write(s.name) catch return error.OutOfMemory;
+        jw.objectField("status") catch return error.OutOfMemory;
+        jw.write(s.status.name()) catch return error.OutOfMemory;
+        jw.objectField("lifecycle") catch return error.OutOfMemory;
+        jw.write(s.lifecycle.name()) catch return error.OutOfMemory;
+        jw.objectField("transport") catch return error.OutOfMemory;
+        jw.write(s.transport.name()) catch return error.OutOfMemory;
+        jw.objectField("toolCount") catch return error.OutOfMemory;
+        jw.write(s.tool_count) catch return error.OutOfMemory;
+        jw.endObject() catch return error.OutOfMemory;
+    }
+    jw.endArray() catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn encodeMcpSearchJson(allocator: std.mem.Allocator, hits: []const @import("../mcp/cache.zig").SearchHit) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    jw.beginArray() catch return error.OutOfMemory;
+    for (hits) |h| {
+        jw.beginObject() catch return error.OutOfMemory;
+        jw.objectField("server") catch return error.OutOfMemory;
+        jw.write(h.server) catch return error.OutOfMemory;
+        jw.objectField("tool") catch return error.OutOfMemory;
+        jw.write(h.tool) catch return error.OutOfMemory;
+        jw.objectField("description") catch return error.OutOfMemory;
+        jw.write(h.description) catch return error.OutOfMemory;
+        jw.objectField("score") catch return error.OutOfMemory;
+        jw.write(h.score) catch return error.OutOfMemory;
+        jw.endObject() catch return error.OutOfMemory;
+    }
+    jw.endArray() catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn encodeMcpDescribeJson(allocator: std.mem.Allocator, desc: mcp_manager.DescribeResult) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    jw.beginObject() catch return error.OutOfMemory;
+    jw.objectField("server") catch return error.OutOfMemory;
+    jw.write(desc.server) catch return error.OutOfMemory;
+    jw.objectField("tool") catch return error.OutOfMemory;
+    jw.write(desc.tool) catch return error.OutOfMemory;
+    jw.objectField("description") catch return error.OutOfMemory;
+    jw.write(desc.description) catch return error.OutOfMemory;
+    jw.objectField("inputSchema") catch return error.OutOfMemory;
+    jw.beginWriteRaw() catch return error.OutOfMemory;
+    out.writer.writeAll(desc.input_schema_json) catch return error.OutOfMemory;
+    jw.endWriteRaw();
+    jw.endObject() catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn encodeMcpCallJson(allocator: std.mem.Allocator, outcome: mcp_manager.CallOutcome) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    jw.beginObject() catch return error.OutOfMemory;
+    jw.objectField("ok") catch return error.OutOfMemory;
+    jw.write(outcome.ok) catch return error.OutOfMemory;
+    jw.objectField("isError") catch return error.OutOfMemory;
+    jw.write(outcome.is_error) catch return error.OutOfMemory;
+    jw.objectField("text") catch return error.OutOfMemory;
+    jw.write(outcome.text) catch return error.OutOfMemory;
+    jw.objectField("structuredContent") catch return error.OutOfMemory;
+    if (outcome.structured_json) |sc| {
+        jw.beginWriteRaw() catch return error.OutOfMemory;
+        out.writer.writeAll(sc) catch return error.OutOfMemory;
+        jw.endWriteRaw();
+    } else {
+        jw.write(null) catch return error.OutOfMemory;
+    }
+    jw.objectField("content") catch return error.OutOfMemory;
+    jw.beginWriteRaw() catch return error.OutOfMemory;
+    out.writer.writeAll(outcome.content_json) catch return error.OutOfMemory;
+    jw.endWriteRaw();
+    jw.objectField("textBytes") catch return error.OutOfMemory;
+    jw.write(outcome.text_bytes) catch return error.OutOfMemory;
+    jw.objectField("textTruncated") catch return error.OutOfMemory;
+    jw.write(outcome.text_truncated) catch return error.OutOfMemory;
+    jw.objectField("textBlob") catch return error.OutOfMemory;
+    jw.write(outcome.text_blob) catch return error.OutOfMemory;
+    jw.objectField("elapsedMs") catch return error.OutOfMemory;
+    jw.write(outcome.elapsed_ms) catch return error.OutOfMemory;
+    jw.endObject() catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
 
 fn formatBashPreview(allocator: std.mem.Allocator, stdout: []const u8, stderr: []const u8) error{OutOfMemory}![]u8 {
     const out_trim = std.mem.trimEnd(u8, stdout, "\r\n");
@@ -552,6 +916,8 @@ pub fn execute(
         if (host_ctx.active_bash) |b| b.deinit(allocator);
         if (host_ctx.active_recall_json) |b| allocator.free(b);
         if (host_ctx.active_recall_err) |b| allocator.free(b);
+        if (host_ctx.active_mcp_json) |b| allocator.free(b);
+        if (host_ctx.active_mcp_err) |b| allocator.free(b);
     }
 
     const host: c.SimplexQjsHost = .{
@@ -561,6 +927,8 @@ pub fn execute(
         .on_bash_free = HostContext.onBashFreeCb,
         .on_recall = HostContext.onRecallCb,
         .on_recall_free = HostContext.onRecallFreeCb,
+        .on_mcp = HostContext.onMcpCb,
+        .on_mcp_free = HostContext.onMcpFreeCb,
     };
 
     var raw_res: c.SimplexQjsExecResult = undefined;
@@ -760,4 +1128,86 @@ test "codemode enforces sandbox isolation, supports recall(), validates argument
         .workspace = tmp.dir,
         .cancelled = &cancelled,
     }));
+}
+
+test "codemode script discovers, describes, calls, and filters MCP tools while persisting linked mcp_call and mcp_result records" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const mcp_config = @import("../mcp/config.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_mcp.py", .data = mcp_manager.fake_stdio_server_py });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "fake_mcp.py" });
+    defer allocator.free(script_path);
+    const cache_path = try std.fs.path.join(allocator, &.{ dir_path, "mcp-cache.json" });
+    defer allocator.free(cache_path);
+
+    const cfg_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"mcpServers\":{{\"demo\":{{\"command\":\"python3\",\"args\":[\"{s}\"],\"lifecycle\":\"lazy\"}}}}}}",
+        .{script_path},
+    );
+    defer allocator.free(cfg_json);
+    try tmp.dir.createDirPath(io, ".simplex");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".simplex/mcp.json", .data = cfg_json });
+
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+
+    const loaded = try mcp_config.load(allocator, io, null, dir_path);
+    var mgr = try mcp_manager.Manager.init(allocator, io, loaded, cache_path, &host_env, tmp.dir);
+    defer mgr.deinit();
+
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    const req = try journal.append(.{ .user_request = .{ .text = "call mcp" } });
+    const rep = try journal.append(.{ .model_reply = .{ .model = "stub", .kind = .codemode, .text = "mcp", .request = req } });
+    const exec_off = try journal.append(.{ .execution = .{ .reply = rep } });
+
+    var never_cancel = std.atomic.Value(bool).init(false);
+    const js =
+        \\const srvs = mcp.servers();
+        \\const spec = mcp.describe("demo", "echo");
+        \\const found = mcp.search("echo", { server: "demo" });
+        \\const res = mcp.call("demo", found[0].tool, { msg: "from_js" });
+        \\return {
+        \\  servers: srvs.map(s => s.name),
+        \\  required: spec.inputSchema.required,
+        \\  echoed: res.structuredContent.echoed,
+        \\  ok: res.ok
+        \\};
+    ;
+
+    const result = try execute(allocator, io, js, .{
+        .workspace = tmp.dir,
+        .journal = &journal,
+        .execution_offset = exec_off,
+        .call_id = "call_mcp_1",
+        .cancelled = &never_cancel,
+        .mcp = &mgr,
+    });
+    defer result.deinit(allocator);
+
+    try std.testing.expect(!result.failed);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result.value, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("demo", parsed.value.object.get("servers").?.array.items[0].string);
+    try std.testing.expectEqualStrings("msg", parsed.value.object.get("required").?.array.items[0].string);
+    try std.testing.expectEqualStrings("ok:from_js", parsed.value.object.get("echoed").?.string);
+    try std.testing.expect(parsed.value.object.get("ok").?.bool);
+
+    const entries = try journal.entriesSnapshot(allocator);
+    defer allocator.free(entries);
+    var saw_call = false;
+    var saw_result = false;
+    for (entries) |e| {
+        if (e.kind == .mcp_call) saw_call = true;
+        if (e.kind == .mcp_result) saw_result = true;
+    }
+    try std.testing.expect(saw_call and saw_result);
 }

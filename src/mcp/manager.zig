@@ -1,0 +1,771 @@
+const std = @import("std");
+const bash_mod = @import("../agent/bash.zig");
+const cache_mod = @import("cache.zig");
+const config_mod = @import("config.zig");
+const event_log = @import("../journal/event_log.zig");
+const protocol = @import("protocol.zig");
+const transport_stdio = @import("transport_stdio.zig");
+
+const Allocator = std.mem.Allocator;
+const CachedTool = cache_mod.CachedTool;
+const Io = std.Io;
+const MetadataCache = cache_mod.MetadataCache;
+const SearchHit = cache_mod.SearchHit;
+const ServerConfig = config_mod.ServerConfig;
+const StdioTransport = transport_stdio.StdioTransport;
+
+pub const ServerStatus = enum {
+    dormant,
+    connected,
+    err,
+
+    pub fn name(self: ServerStatus) []const u8 {
+        return switch (self) {
+            .dormant => "dormant",
+            .connected => "connected",
+            .err => "error",
+        };
+    }
+};
+
+pub const ServerSummary = struct {
+    name: []u8,
+    status: ServerStatus,
+    lifecycle: config_mod.Lifecycle,
+    transport: config_mod.TransportKind,
+    tool_count: ?usize,
+    last_error: ?[]u8 = null,
+
+    pub fn deinit(self: ServerSummary, allocator: Allocator) void {
+        allocator.free(self.name);
+        if (self.last_error) |e| allocator.free(e);
+    }
+};
+
+pub const DescribeResult = struct {
+    server: []u8,
+    tool: []u8,
+    description: []u8,
+    input_schema_json: []u8,
+
+    pub fn deinit(self: DescribeResult, allocator: Allocator) void {
+        allocator.free(self.server);
+        allocator.free(self.tool);
+        allocator.free(self.description);
+        allocator.free(self.input_schema_json);
+    }
+};
+
+pub const CallOutcome = struct {
+    ok: bool,
+    is_error: bool,
+    text: []u8,
+    structured_json: ?[]u8 = null,
+    content_json: []u8,
+    text_bytes: u64 = 0,
+    text_truncated: bool = false,
+    text_blob: ?[]u8 = null,
+    elapsed_ms: u64 = 0,
+
+    pub fn deinit(self: CallOutcome, allocator: Allocator) void {
+        allocator.free(self.text);
+        if (self.structured_json) |s| allocator.free(s);
+        allocator.free(self.content_json);
+        if (self.text_blob) |b| allocator.free(b);
+    }
+};
+
+pub const RefreshSummary = struct {
+    refreshed: usize = 0,
+    failed: usize = 0,
+    total_tools: usize = 0,
+};
+
+const LiveSlot = struct {
+    server_name: []u8,
+    transport: ?StdioTransport = null,
+    last_used_ms: i64 = 0,
+    last_error: ?[]u8 = null,
+
+    fn deinit(self: *LiveSlot, allocator: Allocator, io: Io) void {
+        if (self.transport) |*t| {
+            t.close(allocator, io);
+            self.transport = null;
+        }
+        allocator.free(self.server_name);
+        if (self.last_error) |e| allocator.free(e);
+    }
+};
+
+pub const Manager = struct {
+    allocator: Allocator,
+    io: Io,
+    config: config_mod.LoadedConfig,
+    cache: MetadataCache,
+    cache_path: ?[]u8,
+    host_environ: ?*const std.process.Environ.Map,
+    workspace: ?std.Io.Dir,
+    slots: std.ArrayList(LiveSlot) = .empty,
+    mutex: std.Io.Mutex = .init,
+
+    pub fn init(
+        allocator: Allocator,
+        io: Io,
+        cfg: config_mod.LoadedConfig,
+        cache_path: ?[]const u8,
+        host_environ: ?*const std.process.Environ.Map,
+        workspace: ?std.Io.Dir,
+    ) !Manager {
+        const owned_cache_path = if (cache_path) |p| try allocator.dupe(u8, p) else null;
+        errdefer if (owned_cache_path) |p| allocator.free(p);
+
+        var cache = if (owned_cache_path) |p|
+            try MetadataCache.load(allocator, io, p)
+        else
+            MetadataCache{};
+        errdefer cache.deinit(allocator);
+
+        var mgr = Manager{
+            .allocator = allocator,
+            .io = io,
+            .config = cfg,
+            .cache = cache,
+            .cache_path = owned_cache_path,
+            .host_environ = host_environ,
+            .workspace = workspace,
+        };
+        errdefer mgr.deinit();
+
+        var never_cancel = std.atomic.Value(bool).init(false);
+        for (mgr.config.servers) |*srv| {
+            if (srv.lifecycle == .eager and srv.transportKind() == .stdio) {
+                _ = mgr.ensureConnectedLocked(srv, &never_cancel) catch {};
+            }
+        }
+
+        return mgr;
+    }
+
+    pub fn deinit(self: *Manager) void {
+        for (self.slots.items) |*slot| slot.deinit(self.allocator, self.io);
+        self.slots.deinit(self.allocator);
+        self.cache.deinit(self.allocator);
+        if (self.cache_path) |p| self.allocator.free(p);
+        self.config.deinit(self.allocator);
+    }
+
+    pub fn serverCount(self: *const Manager) usize {
+        return self.config.servers.len;
+    }
+
+    pub fn formatPromptInventory(self: *Manager, allocator: Allocator) error{OutOfMemory}!?[]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        if (self.config.servers.len == 0) return null;
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, "MCP servers: ");
+        for (self.config.servers, 0..) |*srv, idx| {
+            if (idx > 0) try out.appendSlice(allocator, ", ");
+            try out.appendSlice(allocator, srv.name);
+            if (self.cache.getTools(srv.name, &srv.fingerprint)) |tools| {
+                var allowed: usize = 0;
+                for (tools) |t| {
+                    if (srv.isToolAllowed(t.name)) allowed += 1;
+                }
+                const noun = if (allowed == 1) "tool" else "tools";
+                try out.print(allocator, " ({d} {s})", .{ allowed, noun });
+            } else {
+                try out.appendSlice(allocator, " (uncached)");
+            }
+        }
+        try out.appendSlice(allocator, ".");
+        return try out.toOwnedSlice(allocator);
+    }
+
+    pub fn serversSummary(self: *Manager, allocator: Allocator) error{OutOfMemory}![]ServerSummary {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var out: std.ArrayList(ServerSummary) = .empty;
+        errdefer {
+            for (out.items) |s| s.deinit(allocator);
+            out.deinit(allocator);
+        }
+
+        for (self.config.servers) |*srv| {
+            const slot = self.findSlotLocked(srv.name);
+            const status: ServerStatus = if (slot) |s|
+                (if (s.transport != null) .connected else if (s.last_error != null) .err else .dormant)
+            else
+                .dormant;
+            const tool_count: ?usize = if (self.cache.getTools(srv.name, &srv.fingerprint)) |tools| blk: {
+                var count: usize = 0;
+                for (tools) |t| {
+                    if (srv.isToolAllowed(t.name)) count += 1;
+                }
+                break :blk count;
+            } else null;
+
+            const name_copy = try allocator.dupe(u8, srv.name);
+            errdefer allocator.free(name_copy);
+            const err_copy: ?[]u8 = if (slot) |s|
+                (if (s.last_error) |e| try allocator.dupe(u8, e) else null)
+            else
+                null;
+
+            try out.append(allocator, .{
+                .name = name_copy,
+                .status = status,
+                .lifecycle = srv.lifecycle,
+                .transport = srv.transportKind(),
+                .tool_count = tool_count,
+                .last_error = err_copy,
+            });
+        }
+
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn search(
+        self: *Manager,
+        allocator: Allocator,
+        query: []const u8,
+        server_filter: ?[]const u8,
+        limit: usize,
+    ) error{OutOfMemory}![]SearchHit {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        return self.cache.search(allocator, self.config.servers, query, server_filter, limit);
+    }
+
+    pub fn describe(
+        self: *Manager,
+        allocator: Allocator,
+        server_name: []const u8,
+        tool_name: []const u8,
+        cancelled: *const std.atomic.Value(bool),
+    ) !DescribeResult {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const srv = self.config.findServer(server_name) orelse return error.UnknownServer;
+        if (!srv.isToolAllowed(tool_name)) return error.ToolNotAllowed;
+
+        const tools = if (self.cache.getTools(srv.name, &srv.fingerprint)) |cached|
+            cached
+        else blk: {
+            const slot = try self.ensureConnectedLocked(srv, cancelled);
+            try self.refreshSlotCatalogLocked(srv, slot, cancelled);
+            break :blk self.cache.getTools(srv.name, &srv.fingerprint) orelse return error.UnknownTool;
+        };
+
+        for (tools) |tool| {
+            if (std.mem.eql(u8, tool.name, tool_name)) {
+                const s_copy = try allocator.dupe(u8, srv.name);
+                errdefer allocator.free(s_copy);
+                const t_copy = try allocator.dupe(u8, tool.name);
+                errdefer allocator.free(t_copy);
+                const d_copy = try allocator.dupe(u8, tool.description);
+                errdefer allocator.free(d_copy);
+                const sc_copy = try allocator.dupe(u8, tool.input_schema_json);
+                return .{
+                    .server = s_copy,
+                    .tool = t_copy,
+                    .description = d_copy,
+                    .input_schema_json = sc_copy,
+                };
+            }
+        }
+        return error.UnknownTool;
+    }
+
+    pub fn call(
+        self: *Manager,
+        allocator: Allocator,
+        server_name: []const u8,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+        cancelled: *const std.atomic.Value(bool),
+    ) !CallOutcome {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const started = std.Io.Clock.awake.now(self.io);
+        const srv = self.config.findServer(server_name) orelse return error.UnknownServer;
+        if (!srv.isToolAllowed(tool_name)) return error.ToolNotAllowed;
+        if (srv.transportKind() != .stdio) return error.UnsupportedTransport;
+
+        const slot = try self.ensureConnectedLocked(srv, cancelled);
+        const timeout_ms: i64 = @intCast(srv.call_timeout_sec * 1000);
+        const parsed = slot.transport.?.callTool(
+            allocator,
+            self.io,
+            tool_name,
+            arguments_json,
+            timeout_ms,
+            cancelled,
+        ) catch |err| {
+            const elapsed_ms = elapsedSince(self.io, started);
+            if (err == error.Cancelled) {
+                if (srv.lifecycle == .lazy) {
+                    slot.transport.?.close(self.allocator, self.io);
+                    slot.transport = null;
+                }
+                return error.Cancelled;
+            }
+            const err_text = try formatTransportError(allocator, srv.name, err, &slot.transport.?);
+            self.setSlotErrorLocked(slot, err_text);
+            if (err == error.ServerExited or err == error.WriteFailed or err == error.Timeout) {
+                slot.transport.?.close(self.allocator, self.io);
+                slot.transport = null;
+            }
+            return .{
+                .ok = false,
+                .is_error = true,
+                .text = err_text,
+                .structured_json = null,
+                .content_json = try allocator.dupe(u8, "[]"),
+                .text_bytes = err_text.len,
+                .text_truncated = false,
+                .text_blob = null,
+                .elapsed_ms = elapsed_ms,
+            };
+        };
+        defer parsed.deinit(allocator);
+
+        slot.last_used_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        const elapsed_ms = elapsedSince(self.io, started);
+
+        const spilled = try applyLosslessSpill(allocator, self.io, self.workspace, parsed.text);
+        errdefer {
+            allocator.free(spilled.text);
+            if (spilled.blob_path) |b| allocator.free(b);
+        }
+
+        const sc_copy = if (parsed.structured_json) |sc| try allocator.dupe(u8, sc) else null;
+        errdefer if (sc_copy) |s| allocator.free(s);
+        const content_copy = try allocator.dupe(u8, parsed.content_json);
+
+        return .{
+            .ok = !parsed.is_error,
+            .is_error = parsed.is_error,
+            .text = spilled.text,
+            .structured_json = sc_copy,
+            .content_json = content_copy,
+            .text_bytes = spilled.total_bytes,
+            .text_truncated = spilled.truncated,
+            .text_blob = spilled.blob_path,
+            .elapsed_ms = elapsed_ms,
+        };
+    }
+
+    pub fn refresh(
+        self: *Manager,
+        server_filter: ?[]const u8,
+        cancelled: *const std.atomic.Value(bool),
+    ) !RefreshSummary {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var summary = RefreshSummary{};
+        for (self.config.servers) |*srv| {
+            if (server_filter) |sf| {
+                if (sf.len > 0 and !std.mem.eql(u8, srv.name, sf)) continue;
+            }
+            if (srv.transportKind() != .stdio) {
+                summary.failed += 1;
+                continue;
+            }
+            const was_connected = if (self.findSlotLocked(srv.name)) |s| s.transport != null else false;
+            const slot = self.ensureConnectedLocked(srv, cancelled) catch {
+                summary.failed += 1;
+                continue;
+            };
+            self.refreshSlotCatalogLocked(srv, slot, cancelled) catch {
+                summary.failed += 1;
+                continue;
+            };
+            if (self.cache.getTools(srv.name, &srv.fingerprint)) |tools| {
+                summary.total_tools += tools.len;
+            }
+            summary.refreshed += 1;
+
+            if (!was_connected and srv.lifecycle == .lazy) {
+                if (slot.transport) |*t| {
+                    t.close(self.allocator, self.io);
+                    slot.transport = null;
+                }
+            }
+        }
+        return summary;
+    }
+
+    pub fn stop(self: *Manager, server_filter: ?[]const u8) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var stopped: usize = 0;
+        for (self.slots.items) |*slot| {
+            if (server_filter) |sf| {
+                if (sf.len > 0 and !std.mem.eql(u8, slot.server_name, sf)) continue;
+            }
+            if (slot.transport) |*t| {
+                t.close(self.allocator, self.io);
+                slot.transport = null;
+                stopped += 1;
+            }
+        }
+        return stopped;
+    }
+
+    pub fn reapIdle(self: *Manager) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        var reaped: usize = 0;
+        for (self.slots.items) |*slot| {
+            if (slot.transport == null) continue;
+            const srv = self.config.findServer(slot.server_name) orelse continue;
+            if (srv.lifecycle != .lazy or srv.idle_timeout_sec == 0) continue;
+            const idle_ms: i64 = @intCast(srv.idle_timeout_sec * 1000);
+            if (now_ms - slot.last_used_ms >= idle_ms) {
+                slot.transport.?.close(self.allocator, self.io);
+                slot.transport = null;
+                reaped += 1;
+            }
+        }
+        return reaped;
+    }
+
+    fn findSlotLocked(self: *Manager, name: []const u8) ?*LiveSlot {
+        for (self.slots.items) |*slot| {
+            if (std.mem.eql(u8, slot.server_name, name)) return slot;
+        }
+        return null;
+    }
+
+    fn getOrCreateSlotLocked(self: *Manager, name: []const u8) error{OutOfMemory}!*LiveSlot {
+        if (self.findSlotLocked(name)) |slot| return slot;
+        try self.slots.append(self.allocator, .{
+            .server_name = try self.allocator.dupe(u8, name),
+        });
+        return &self.slots.items[self.slots.items.len - 1];
+    }
+
+    fn setSlotErrorLocked(self: *Manager, slot: *LiveSlot, msg: []const u8) void {
+        if (slot.last_error) |old| self.allocator.free(old);
+        slot.last_error = self.allocator.dupe(u8, msg) catch null;
+    }
+
+    fn ensureConnectedLocked(
+        self: *Manager,
+        srv: *const ServerConfig,
+        cancelled: *const std.atomic.Value(bool),
+    ) !*LiveSlot {
+        const slot = try self.getOrCreateSlotLocked(srv.name);
+        if (slot.transport != null) return slot;
+
+        const transport = StdioTransport.connect(
+            self.allocator,
+            self.io,
+            srv,
+            self.host_environ,
+            self.workspace,
+            cancelled,
+        ) catch |err| {
+            self.setSlotErrorLocked(slot, @errorName(err));
+            return err;
+        };
+        slot.transport = transport;
+        slot.last_used_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        if (slot.last_error) |old| {
+            self.allocator.free(old);
+            slot.last_error = null;
+        }
+
+        if (self.cache.getTools(srv.name, &srv.fingerprint) == null) {
+            self.refreshSlotCatalogLocked(srv, slot, cancelled) catch {};
+        }
+
+        return slot;
+    }
+
+    fn refreshSlotCatalogLocked(
+        self: *Manager,
+        srv: *const ServerConfig,
+        slot: *LiveSlot,
+        cancelled: *const std.atomic.Value(bool),
+    ) !void {
+        const timeout_ms: i64 = @intCast(srv.call_timeout_sec * 1000);
+        const tools = try slot.transport.?.listTools(self.allocator, self.io, timeout_ms, cancelled);
+        defer {
+            for (tools) |t| t.deinit(self.allocator);
+            if (tools.len > 0) self.allocator.free(tools);
+        }
+
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        try self.cache.putTools(self.allocator, srv.name, &srv.fingerprint, now_ms, tools);
+        if (self.cache_path) |path| {
+            self.cache.save(self.allocator, self.io, path) catch {};
+        }
+    }
+};
+
+const SpilledText = struct {
+    text: []u8,
+    total_bytes: u64,
+    blob_path: ?[]u8,
+    truncated: bool,
+};
+
+fn applyLosslessSpill(
+    allocator: Allocator,
+    io: Io,
+    workspace: ?std.Io.Dir,
+    raw: []const u8,
+) !SpilledText {
+    const needs_spill = raw.len > bash_mod.inline_stream_bytes or !std.unicode.utf8ValidateSlice(raw);
+    if (!needs_spill) {
+        return .{
+            .text = try allocator.dupe(u8, raw),
+            .total_bytes = raw.len,
+            .blob_path = null,
+            .truncated = false,
+        };
+    }
+
+    const blob_path: ?[]u8 = if (workspace) |ws|
+        try event_log.writeBlob(allocator, io, ws, raw)
+    else
+        null;
+    errdefer if (blob_path) |b| allocator.free(b);
+
+    const truncated = raw.len > bash_mod.inline_stream_bytes;
+    const prefix = if (truncated) trimTrailingUtf8(raw[0..bash_mod.inline_stream_bytes]) else raw;
+    const safe = try event_log.sanitizeUtf8Alloc(allocator, prefix);
+    return .{
+        .text = safe,
+        .total_bytes = raw.len,
+        .blob_path = blob_path,
+        .truncated = truncated,
+    };
+}
+
+fn trimTrailingUtf8(slice: []const u8) []const u8 {
+    if (slice.len == 0) return slice;
+    var back: usize = 0;
+    while (back < 3 and back < slice.len) : (back += 1) {
+        const idx = slice.len - 1 - back;
+        const b = slice[idx];
+        if ((b & 0xC0) != 0x80) {
+            const expected = std.unicode.utf8ByteSequenceLength(b) catch return slice;
+            if (idx + expected > slice.len) return slice[0..idx];
+            return slice;
+        }
+    }
+    return slice;
+}
+
+fn formatTransportError(
+    allocator: Allocator,
+    server_name: []const u8,
+    err: anyerror,
+    transport: *const StdioTransport,
+) error{OutOfMemory}![]u8 {
+    if (err == error.RpcError) {
+        if (transport.last_error_msg) |m| {
+            return std.fmt.allocPrint(allocator, "MCP server '{s}' error: {s}", .{ server_name, m });
+        }
+    }
+    const tail = transport.stderrTail();
+    if (tail.len > 0) {
+        return std.fmt.allocPrint(allocator, "MCP server '{s}' failed ({s}): {s}", .{ server_name, @errorName(err), tail });
+    }
+    return std.fmt.allocPrint(allocator, "MCP server '{s}' failed: {s}", .{ server_name, @errorName(err) });
+}
+
+fn elapsedSince(io: Io, started: std.Io.Timestamp) u64 {
+    const ms = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    return if (ms > 0) @intCast(ms) else 0;
+}
+
+pub const fake_stdio_server_py =
+    \\import json, os, sys, time
+    \\marker = os.environ.get("FAKE_MCP_SPAWN_MARKER")
+    \\if marker:
+    \\    with open(marker, "a") as f:
+    \\        f.write("spawned\n")
+    \\for raw in sys.stdin:
+    \\    raw = raw.strip()
+    \\    if not raw:
+    \\        continue
+    \\    msg = json.loads(raw)
+    \\    mid = msg.get("id")
+    \\    method = msg.get("method")
+    \\    if method == "initialize":
+    \\        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "1.0"}}}
+    \\        print(json.dumps(resp), flush=True)
+    \\    elif method == "tools/list":
+    \\        tools = [
+    \\            {"name": "echo", "description": "Echo a message with prefix", "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}, "required": ["msg"]}},
+    \\            {"name": "big", "description": "Return a 40KB payload for blob spill testing", "inputSchema": {"type": "object"}},
+    \\            {"name": "slow", "description": "Sleep for cancellation testing", "inputSchema": {"type": "object"}},
+    \\            {"name": "blocked", "description": "Denied tool", "inputSchema": {"type": "object"}},
+    \\        ]
+    \\        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}), flush=True)
+    \\    elif method == "tools/call":
+    \\        params = msg.get("params", {})
+    \\        name = params.get("name")
+    \\        args = params.get("arguments", {})
+    \\        if name == "echo":
+    \\            prefix = os.environ.get("FAKE_PREFIX", "ok")
+    \\            txt = f"{prefix}:{args.get('msg', '')}"
+    \\            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"isError": False, "content": [{"type": "text", "text": txt}], "structuredContent": {"echoed": txt}}}), flush=True)
+    \\        elif name == "big":
+    \\            txt = "X" * 40000 + "MCP_BLOB_TAIL"
+    \\            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"isError": False, "content": [{"type": "text", "text": txt}]}}), flush=True)
+    \\        elif name == "slow":
+    \\            time.sleep(30)
+    \\            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"isError": False, "content": [{"type": "text", "text": "done"}]}}), flush=True)
+    \\        else:
+    \\            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "unknown tool"}}), flush=True)
+;
+
+test "McpManager connects lazily, caches tools offline, enforces denyTools, spills >32KiB to blobs, and cancels slow calls" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_mcp.py", .data = fake_stdio_server_py });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "fake_mcp.py" });
+    defer allocator.free(script_path);
+    const marker_path = try std.fs.path.join(allocator, &.{ dir_path, "spawn.log" });
+    defer allocator.free(marker_path);
+    const cache_path = try std.fs.path.join(allocator, &.{ dir_path, "mcp-cache.json" });
+    defer allocator.free(cache_path);
+
+    const cfg_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"mcpServers\":{{\"demo\":{{\"command\":\"python3\",\"args\":[\"{s}\"],\"env\":{{\"FAKE_MCP_SPAWN_MARKER\":\"{s}\",\"FAKE_PREFIX\":\"${{TEST_PREFIX}}\"}},\"lifecycle\":\"lazy\",\"denyTools\":[\"blocked\"]}}}}}}",
+        .{ script_path, marker_path },
+    );
+    defer allocator.free(cfg_json);
+
+    try tmp.dir.createDirPath(io, ".simplex");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".simplex/mcp.json", .data = cfg_json });
+
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("TEST_PREFIX", "hi");
+    try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+
+    const loaded = try config_mod.load(allocator, io, null, dir_path);
+    var mgr = try Manager.init(allocator, io, loaded, cache_path, &host_env, tmp.dir);
+    defer mgr.deinit();
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "spawn.log", .{}));
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    const echo_res = try mgr.call(allocator, "demo", "echo", "{\"msg\":\"world\"}", &cancelled);
+    defer echo_res.deinit(allocator);
+    try std.testing.expect(echo_res.ok);
+    try std.testing.expectEqualStrings("hi:world", echo_res.text);
+    try std.testing.expectEqualStrings("{\"echoed\":\"hi:world\"}", echo_res.structured_json.?);
+
+    try std.testing.expectError(error.ToolNotAllowed, mgr.call(allocator, "demo", "blocked", "{}", &cancelled));
+
+    const big_res = try mgr.call(allocator, "demo", "big", "{}", &cancelled);
+    defer big_res.deinit(allocator);
+    try std.testing.expect(big_res.ok);
+    try std.testing.expect(big_res.text_truncated);
+    try std.testing.expectEqual(@as(u64, 40013), big_res.text_bytes);
+    try std.testing.expect(big_res.text_blob != null);
+    const full_blob = try event_log.readBlob(allocator, io, tmp.dir, big_res.text_blob.?, null);
+    defer allocator.free(full_blob);
+    try std.testing.expect(std.mem.endsWith(u8, full_blob, "MCP_BLOB_TAIL"));
+
+    try std.testing.expectEqual(@as(usize, 1), mgr.stop(null));
+
+    const spawn_log = try tmp.dir.readFileAlloc(io, "spawn.log", allocator, .limited(256));
+    defer allocator.free(spawn_log);
+    try std.testing.expectEqualStrings("spawned\n", spawn_log);
+
+    const hits = try mgr.search(allocator, "echo", null, 5);
+    defer {
+        for (hits) |h| h.deinit(allocator);
+        allocator.free(hits);
+    }
+    try std.testing.expectEqual(@as(usize, 1), hits.len);
+    try std.testing.expectEqualStrings("echo", hits[0].tool);
+
+    const desc = try mgr.describe(allocator, "demo", "echo", &cancelled);
+    defer desc.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, desc.input_schema_json, "\"msg\"") != null);
+
+    const spawn_log_after = try tmp.dir.readFileAlloc(io, "spawn.log", allocator, .limited(256));
+    defer allocator.free(spawn_log_after);
+    try std.testing.expectEqualStrings("spawned\n", spawn_log_after);
+
+    const CancelThread = struct {
+        io: Io,
+        flag: *std.atomic.Value(bool),
+        fn run(self: @This()) void {
+            self.io.sleep(.fromMilliseconds(120), .awake) catch {};
+            self.flag.store(true, .release);
+        }
+    };
+    const trigger = try std.Thread.spawn(.{}, CancelThread.run, .{CancelThread{ .io = io, .flag = &cancelled }});
+    defer trigger.join();
+
+    const started = std.Io.Clock.awake.now(io);
+    try std.testing.expectError(error.Cancelled, mgr.call(allocator, "demo", "slow", "{}", &cancelled));
+    const elapsed_ms = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    try std.testing.expect(elapsed_ms < 2500);
+}
+
+test "McpManager spawns stdio server cleanly when workspace is Dir.cwd()" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_mcp.py", .data = fake_stdio_server_py });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "fake_mcp.py" });
+    defer allocator.free(script_path);
+    const cache_path = try std.fs.path.join(allocator, &.{ dir_path, "mcp-cache.json" });
+    defer allocator.free(cache_path);
+
+    const cfg_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"mcpServers\":{{\"demo\":{{\"command\":\"python3\",\"args\":[\"{s}\"],\"lifecycle\":\"lazy\"}}}}}}",
+        .{script_path},
+    );
+    defer allocator.free(cfg_json);
+    try tmp.dir.createDirPath(io, ".simplex");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".simplex/mcp.json", .data = cfg_json });
+
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+
+    const loaded = try config_mod.load(allocator, io, null, dir_path);
+    var mgr = try Manager.init(allocator, io, loaded, cache_path, &host_env, .cwd());
+    defer mgr.deinit();
+
+    var never_cancel = std.atomic.Value(bool).init(false);
+    const summary = try mgr.refresh("demo", &never_cancel);
+    try std.testing.expectEqual(@as(usize, 1), summary.refreshed);
+    try std.testing.expectEqual(@as(usize, 4), summary.total_tools);
+}

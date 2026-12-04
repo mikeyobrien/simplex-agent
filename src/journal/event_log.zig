@@ -124,6 +124,23 @@ pub const Event = union(enum) {
         hit_offsets: []const Offset = &.{},
         elapsed_ms: u64 = 0,
     },
+    mcp_call: struct {
+        execution: Offset,
+        server: []const u8,
+        tool: []const u8,
+        arguments_json: []const u8 = "{}",
+        call_id: []const u8 = "",
+    },
+    mcp_result: struct {
+        call: Offset,
+        ok: bool,
+        is_error: bool = false,
+        text: []const u8,
+        text_bytes: ?u64 = null,
+        text_blob: ?[]const u8 = null,
+        text_truncated: bool = false,
+        elapsed_ms: u64 = 0,
+    },
     park_event: struct {
         execution: Offset,
         action: ParkAction,
@@ -170,6 +187,19 @@ pub const UnknownBashCall = struct {
     pub fn deinit(self: UnknownBashCall, allocator: Allocator) void {
         allocator.free(self.session_id);
         allocator.free(self.command);
+    }
+};
+
+pub const UnknownMcpCall = struct {
+    session_id: []u8,
+    offset: Offset,
+    server: []u8,
+    tool: []u8,
+
+    pub fn deinit(self: UnknownMcpCall, allocator: Allocator) void {
+        allocator.free(self.session_id);
+        allocator.free(self.server);
+        allocator.free(self.tool);
     }
 };
 
@@ -438,6 +468,57 @@ pub fn workspaceUnknownBashCalls(
     return results.toOwnedSlice(allocator);
 }
 
+pub fn workspaceUnknownMcpCalls(
+    allocator: Allocator,
+    io: Io,
+    workspace: Dir,
+    skip_session_id: ?[]const u8,
+) ![]UnknownMcpCall {
+    const ids = try listSessionIds(allocator, io, workspace);
+    defer {
+        for (ids) |id| allocator.free(id);
+        allocator.free(ids);
+    }
+
+    var results: std.ArrayList(UnknownMcpCall) = .empty;
+    errdefer {
+        for (results.items) |item| item.deinit(allocator);
+        results.deinit(allocator);
+    }
+
+    for (ids) |sid| {
+        if (skip_session_id) |skip| {
+            if (std.mem.eql(u8, sid, skip)) continue;
+        }
+        var session_log = Log.openSharedReadOnly(allocator, io, workspace, sid) catch |err| switch (err) {
+            error.WouldBlock, error.FileNotFound => continue,
+            else => return err,
+        };
+        defer session_log.close();
+
+        const unresolved = try session_log.unknownMcpCalls(allocator);
+        defer allocator.free(unresolved);
+        for (unresolved) |off| {
+            const rec = try session_log.read(allocator, off);
+            defer rec.deinit();
+            const srv_copy = try allocator.dupe(u8, rec.value.event.mcp_call.server);
+            errdefer allocator.free(srv_copy);
+            const tool_copy = try allocator.dupe(u8, rec.value.event.mcp_call.tool);
+            errdefer allocator.free(tool_copy);
+            const sid_copy = try allocator.dupe(u8, sid);
+            errdefer allocator.free(sid_copy);
+            try results.append(allocator, .{
+                .session_id = sid_copy,
+                .offset = off,
+                .server = srv_copy,
+                .tool = tool_copy,
+            });
+        }
+    }
+
+    return results.toOwnedSlice(allocator);
+}
+
 pub const Log = struct {
     allocator: Allocator,
     io: Io,
@@ -652,6 +733,15 @@ pub const Log = struct {
         return result.toOwnedSlice(allocator);
     }
 
+    pub fn unknownMcpCalls(self: *const Log, allocator: Allocator) ![]Offset {
+        var result: std.ArrayList(Offset) = .empty;
+        defer result.deinit(allocator);
+        for (self.entries.items) |entry| {
+            if (entry.kind == .mcp_call and entry.result == null) try result.append(allocator, entry.offset);
+        }
+        return result.toOwnedSlice(allocator);
+    }
+
     const RecoveryEvent = union(std.meta.Tag(Event)) {
         session_start: struct {},
         user_request: struct {},
@@ -662,6 +752,8 @@ pub const Log = struct {
         bash_result: struct { call: Offset },
         recall_call: struct { execution: Offset },
         recall_result: struct { call: Offset },
+        mcp_call: struct { execution: Offset },
+        mcp_result: struct { call: Offset },
         park_event: struct { execution: Offset },
         turn_end: struct { request: Offset },
     };
@@ -768,6 +860,8 @@ pub const Log = struct {
             .bash_result => |e| .{ e.call, .bash_call, true },
             .recall_call => |e| .{ e.execution, .execution, false },
             .recall_result => |e| .{ e.call, .recall_call, true },
+            .mcp_call => |e| .{ e.execution, .execution, false },
+            .mcp_result => |e| .{ e.call, .mcp_call, true },
             .park_event => |e| .{ e.execution, .execution, false },
             .turn_end => |e| .{ e.request, .user_request, false },
         };
@@ -804,6 +898,8 @@ pub const Log = struct {
             .bash_result => |e| .{ e.call, .bash_call, true },
             .recall_call => |e| .{ e.execution, .execution, false },
             .recall_result => |e| .{ e.call, .recall_call, true },
+            .mcp_call => |e| .{ e.execution, .execution, false },
+            .mcp_result => |e| .{ e.call, .mcp_call, true },
             .park_event => |e| .{ e.execution, .execution, false },
             .turn_end => |e| .{ e.request, .user_request, false },
         };
@@ -1017,6 +1113,12 @@ pub const SessionWriter = struct {
         self.mutex.lockUncancelable(self.log.io);
         defer self.mutex.unlock(self.log.io);
         return workspaceUnknownBashCalls(allocator, self.log.io, self.workspace, self.log.session_id);
+    }
+
+    pub fn unknownMcpCalls(self: *SessionWriter, allocator: Allocator) ![]UnknownMcpCall {
+        self.mutex.lockUncancelable(self.log.io);
+        defer self.mutex.unlock(self.log.io);
+        return workspaceUnknownMcpCalls(allocator, self.log.io, self.workspace, self.log.session_id);
     }
 
     pub fn entriesSnapshot(self: *SessionWriter, allocator: Allocator) ![]Entry {
@@ -1634,4 +1736,56 @@ test "sweeps journal recovery across every final bash_result cut point before te
         try std.testing.expectEqualSlices(Offset, &.{expected[4]}, unknown);
         try std.testing.expectEqual(pre_result_len, try reopened.file.length(io));
     }
+}
+
+test "unresolved mcp_call surfaces on reopen and resolves once linked mcp_result is appended" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var mcp_call_off: Offset = 0;
+    {
+        var log = try Log.openSession(allocator, io, tmp.dir, "mcp-sess");
+        defer log.close();
+        const sess = try log.append(.{ .session = 0, .event = .{ .session_start = .{} } });
+        const req = try log.append(.{ .session = sess, .event = .{ .user_request = .{ .text = "query db" } } });
+        const rep = try log.append(.{ .session = sess, .event = .{ .model_reply = .{ .model = "stub", .kind = .codemode, .text = "mcp.call('pg','q',{})", .request = req } } });
+        const exec = try log.append(.{ .session = sess, .event = .{ .execution = .{ .reply = rep } } });
+        mcp_call_off = try log.append(.{ .session = sess, .event = .{ .mcp_call = .{
+            .execution = exec,
+            .server = "pg",
+            .tool = "query",
+            .arguments_json = "{\"sql\":\"SELECT 1\"}",
+        } } });
+    }
+
+    const unresolved = try workspaceUnknownMcpCalls(allocator, io, tmp.dir, null);
+    defer {
+        for (unresolved) |u| u.deinit(allocator);
+        allocator.free(unresolved);
+    }
+    try std.testing.expectEqual(@as(usize, 1), unresolved.len);
+    try std.testing.expectEqual(mcp_call_off, unresolved[0].offset);
+    try std.testing.expectEqualStrings("pg", unresolved[0].server);
+    try std.testing.expectEqualStrings("query", unresolved[0].tool);
+
+    {
+        var log = try Log.openSession(allocator, io, tmp.dir, "mcp-sess");
+        defer log.close();
+        _ = try log.append(.{ .session = 0, .event = .{ .mcp_result = .{
+            .call = mcp_call_off,
+            .ok = true,
+            .text = "rows: 1",
+            .text_bytes = 7,
+            .elapsed_ms = 12,
+        } } });
+    }
+
+    const resolved = try workspaceUnknownMcpCalls(allocator, io, tmp.dir, null);
+    defer {
+        for (resolved) |u| u.deinit(allocator);
+        allocator.free(resolved);
+    }
+    try std.testing.expectEqual(@as(usize, 0), resolved.len);
 }
