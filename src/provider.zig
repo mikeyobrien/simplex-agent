@@ -4,19 +4,75 @@ pub const Role = enum {
     system,
     user,
     assistant,
+    tool,
 
     pub fn wireName(self: Role) []const u8 {
         return switch (self) {
             .system => "system",
             .user => "user",
             .assistant => "assistant",
+            .tool => "tool",
         };
     }
+};
+
+pub const ToolCall = struct {
+    id: []u8,
+    name: []u8,
+    arguments: []u8,
+
+    pub fn deinit(self: ToolCall, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.name);
+        allocator.free(self.arguments);
+    }
+
+    pub fn clone(self: ToolCall, allocator: std.mem.Allocator) error{OutOfMemory}!ToolCall {
+        const id = try allocator.dupe(u8, self.id);
+        errdefer allocator.free(id);
+        const name = try allocator.dupe(u8, self.name);
+        errdefer allocator.free(name);
+        const arguments = try allocator.dupe(u8, self.arguments);
+        return .{
+            .id = id,
+            .name = name,
+            .arguments = arguments,
+        };
+    }
+};
+
+pub fn freeToolCalls(allocator: std.mem.Allocator, calls: []const ToolCall) void {
+    for (calls) |call| call.deinit(allocator);
+    if (calls.len > 0) allocator.free(calls);
+}
+
+pub fn cloneToolCalls(allocator: std.mem.Allocator, calls: []const ToolCall) error{OutOfMemory}![]ToolCall {
+    if (calls.len == 0) return &.{};
+    const copies = try allocator.alloc(ToolCall, calls.len);
+    var built: usize = 0;
+    errdefer {
+        for (copies[0..built]) |call| call.deinit(allocator);
+        allocator.free(copies);
+    }
+    for (calls, 0..) |call, index| {
+        copies[index] = try call.clone(allocator);
+        built += 1;
+    }
+    return copies;
+}
+
+pub const ToolDefinition = struct {
+    name: []const u8,
+    description: []const u8,
+    parameters_json: []const u8,
 };
 
 pub const Message = struct {
     role: Role,
     content: []const u8,
+    tool_calls: []const ToolCall = &.{},
+    tool_call_id: ?[]const u8 = null,
+    tool_name: ?[]const u8 = null,
 };
 
 pub const StreamSink = struct {
@@ -30,6 +86,7 @@ pub const StreamSink = struct {
 
 pub const ChatRequest = struct {
     messages: []const Message,
+    tools: []const ToolDefinition = &.{},
     stream_sink: ?StreamSink = null,
 };
 
@@ -43,6 +100,7 @@ pub const ChatResponse = struct {
     model: []u8,
     text: []u8,
     reasoning: ?[]u8 = null,
+    tool_calls: []ToolCall = &.{},
     usage: Usage = .{},
     duration_ms: ?u64 = null,
 
@@ -52,6 +110,7 @@ pub const ChatResponse = struct {
         if (self.reasoning) |reasoning| {
             allocator.free(reasoning);
         }
+        freeToolCalls(allocator, self.tool_calls);
     }
 };
 
@@ -132,9 +191,21 @@ pub const EmbeddingProvider = struct {
 };
 
 pub const ScriptedChatProvider = struct {
+    pub const ScriptedToolCall = struct {
+        id: []const u8,
+        name: []const u8,
+        arguments: []const u8,
+    };
+
+    pub const ToolCallReply = struct {
+        text: []const u8 = "",
+        tool_calls: []const ScriptedToolCall,
+    };
+
     pub const Step = union(enum) {
         reply: []const u8,
         stream: []const []const u8,
+        tool_calls: ToolCallReply,
         detailed: DetailedReply,
         err: ChatProvider.Error,
     };
@@ -230,6 +301,39 @@ pub const ScriptedChatProvider = struct {
                 break :blk .{
                     .model = owned_model,
                     .text = try assembled.toOwnedSlice(allocator),
+                };
+            },
+            .tool_calls => |tc_reply| blk: {
+                if (request.stream_sink) |sink| {
+                    if (tc_reply.text.len > 0 and !sink.emit(tc_reply.text)) return error.Cancelled;
+                }
+                const owned_model = try allocator.dupe(u8, self.model);
+                errdefer allocator.free(owned_model);
+                const owned_text = try allocator.dupe(u8, tc_reply.text);
+                errdefer allocator.free(owned_text);
+                const owned_calls = try allocator.alloc(ToolCall, tc_reply.tool_calls.len);
+                var built: usize = 0;
+                errdefer {
+                    for (owned_calls[0..built]) |call| call.deinit(allocator);
+                    allocator.free(owned_calls);
+                }
+                for (tc_reply.tool_calls, 0..) |tc, idx| {
+                    const id = try allocator.dupe(u8, tc.id);
+                    errdefer allocator.free(id);
+                    const name = try allocator.dupe(u8, tc.name);
+                    errdefer allocator.free(name);
+                    const arguments = try allocator.dupe(u8, tc.arguments);
+                    owned_calls[idx] = .{
+                        .id = id,
+                        .name = name,
+                        .arguments = arguments,
+                    };
+                    built += 1;
+                }
+                break :blk .{
+                    .model = owned_model,
+                    .text = owned_text,
+                    .tool_calls = owned_calls,
                 };
             },
             .detailed => |detail| blk: {

@@ -208,25 +208,6 @@ pub const ChatGptProvider = struct {
     }
 };
 
-const WireInputContent = struct {
-    type: []const u8,
-    text: []const u8,
-};
-
-const WireInputItem = struct {
-    type: []const u8 = "message",
-    role: []const u8,
-    content: []const WireInputContent,
-};
-
-const WireResponsesRequest = struct {
-    model: []const u8,
-    instructions: []const u8,
-    input: []const WireInputItem,
-    store: bool = false,
-    stream: bool = true,
-};
-
 pub fn encodeResponsesRequest(
     allocator: std.mem.Allocator,
     model: []const u8,
@@ -235,33 +216,11 @@ pub fn encodeResponsesRequest(
     var instructions_buf: std.ArrayList(u8) = .empty;
     defer instructions_buf.deinit(allocator);
 
-    var input_count: usize = 0;
     for (request.messages) |message| {
         if (message.role == .system) {
             if (instructions_buf.items.len > 0) try instructions_buf.appendSlice(allocator, "\n\n");
             try instructions_buf.appendSlice(allocator, message.content);
-        } else {
-            input_count += 1;
         }
-    }
-
-    const content_items = try allocator.alloc(WireInputContent, input_count);
-    defer allocator.free(content_items);
-    const input_items = try allocator.alloc(WireInputItem, input_count);
-    defer allocator.free(input_items);
-
-    var idx: usize = 0;
-    for (request.messages) |message| {
-        if (message.role == .system) continue;
-        content_items[idx] = .{
-            .type = if (message.role == .assistant) "output_text" else "input_text",
-            .text = message.content,
-        };
-        input_items[idx] = .{
-            .role = message.role.wireName(),
-            .content = content_items[idx .. idx + 1],
-        };
-        idx += 1;
     }
 
     const instructions = if (instructions_buf.items.len > 0)
@@ -269,11 +228,112 @@ pub fn encodeResponsesRequest(
     else
         default_instructions;
 
-    return std.json.Stringify.valueAlloc(allocator, WireResponsesRequest{
-        .model = model,
-        .instructions = instructions,
-        .input = input_items,
-    }, .{});
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    jw.beginObject() catch return error.OutOfMemory;
+
+    jw.objectField("model") catch return error.OutOfMemory;
+    jw.write(model) catch return error.OutOfMemory;
+
+    jw.objectField("instructions") catch return error.OutOfMemory;
+    jw.write(instructions) catch return error.OutOfMemory;
+
+    jw.objectField("input") catch return error.OutOfMemory;
+    jw.beginArray() catch return error.OutOfMemory;
+    for (request.messages) |message| {
+        switch (message.role) {
+            .system => {},
+            .user => {
+                jw.beginObject() catch return error.OutOfMemory;
+                jw.objectField("type") catch return error.OutOfMemory;
+                jw.write("message") catch return error.OutOfMemory;
+                jw.objectField("role") catch return error.OutOfMemory;
+                jw.write("user") catch return error.OutOfMemory;
+                jw.objectField("content") catch return error.OutOfMemory;
+                jw.beginArray() catch return error.OutOfMemory;
+                jw.beginObject() catch return error.OutOfMemory;
+                jw.objectField("type") catch return error.OutOfMemory;
+                jw.write("input_text") catch return error.OutOfMemory;
+                jw.objectField("text") catch return error.OutOfMemory;
+                jw.write(message.content) catch return error.OutOfMemory;
+                jw.endObject() catch return error.OutOfMemory;
+                jw.endArray() catch return error.OutOfMemory;
+                jw.endObject() catch return error.OutOfMemory;
+            },
+            .assistant => {
+                if (message.content.len > 0 or message.tool_calls.len == 0) {
+                    jw.beginObject() catch return error.OutOfMemory;
+                    jw.objectField("type") catch return error.OutOfMemory;
+                    jw.write("message") catch return error.OutOfMemory;
+                    jw.objectField("role") catch return error.OutOfMemory;
+                    jw.write("assistant") catch return error.OutOfMemory;
+                    jw.objectField("content") catch return error.OutOfMemory;
+                    jw.beginArray() catch return error.OutOfMemory;
+                    jw.beginObject() catch return error.OutOfMemory;
+                    jw.objectField("type") catch return error.OutOfMemory;
+                    jw.write("output_text") catch return error.OutOfMemory;
+                    jw.objectField("text") catch return error.OutOfMemory;
+                    jw.write(message.content) catch return error.OutOfMemory;
+                    jw.endObject() catch return error.OutOfMemory;
+                    jw.endArray() catch return error.OutOfMemory;
+                    jw.endObject() catch return error.OutOfMemory;
+                }
+                for (message.tool_calls) |tc| {
+                    jw.beginObject() catch return error.OutOfMemory;
+                    jw.objectField("type") catch return error.OutOfMemory;
+                    jw.write("function_call") catch return error.OutOfMemory;
+                    jw.objectField("call_id") catch return error.OutOfMemory;
+                    jw.write(tc.id) catch return error.OutOfMemory;
+                    jw.objectField("name") catch return error.OutOfMemory;
+                    jw.write(tc.name) catch return error.OutOfMemory;
+                    jw.objectField("arguments") catch return error.OutOfMemory;
+                    jw.write(tc.arguments) catch return error.OutOfMemory;
+                    jw.endObject() catch return error.OutOfMemory;
+                }
+            },
+            .tool => {
+                jw.beginObject() catch return error.OutOfMemory;
+                jw.objectField("type") catch return error.OutOfMemory;
+                jw.write("function_call_output") catch return error.OutOfMemory;
+                jw.objectField("call_id") catch return error.OutOfMemory;
+                jw.write(message.tool_call_id orelse "") catch return error.OutOfMemory;
+                jw.objectField("output") catch return error.OutOfMemory;
+                jw.write(message.content) catch return error.OutOfMemory;
+                jw.endObject() catch return error.OutOfMemory;
+            },
+        }
+    }
+    jw.endArray() catch return error.OutOfMemory;
+
+    if (request.tools.len > 0) {
+        jw.objectField("tools") catch return error.OutOfMemory;
+        jw.beginArray() catch return error.OutOfMemory;
+        for (request.tools) |tool| {
+            jw.beginObject() catch return error.OutOfMemory;
+            jw.objectField("type") catch return error.OutOfMemory;
+            jw.write("function") catch return error.OutOfMemory;
+            jw.objectField("name") catch return error.OutOfMemory;
+            jw.write(tool.name) catch return error.OutOfMemory;
+            jw.objectField("description") catch return error.OutOfMemory;
+            jw.write(tool.description) catch return error.OutOfMemory;
+            jw.objectField("parameters") catch return error.OutOfMemory;
+            jw.beginWriteRaw() catch return error.OutOfMemory;
+            jw.writer.writeAll(tool.parameters_json) catch return error.OutOfMemory;
+            jw.endWriteRaw();
+            jw.endObject() catch return error.OutOfMemory;
+        }
+        jw.endArray() catch return error.OutOfMemory;
+    }
+
+    jw.objectField("store") catch return error.OutOfMemory;
+    jw.write(false) catch return error.OutOfMemory;
+    jw.objectField("stream") catch return error.OutOfMemory;
+    jw.write(true) catch return error.OutOfMemory;
+    jw.endObject() catch return error.OutOfMemory;
+
+    return out.toOwnedSlice();
 }
 
 const SseStatus = enum {
@@ -281,11 +341,27 @@ const SseStatus = enum {
     done,
 };
 
+const PendingResponseToolCall = struct {
+    output_index: ?usize = null,
+    item_id: std.ArrayList(u8) = .empty,
+    call_id: std.ArrayList(u8) = .empty,
+    name: std.ArrayList(u8) = .empty,
+    arguments: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *PendingResponseToolCall, allocator: std.mem.Allocator) void {
+        self.item_id.deinit(allocator);
+        self.call_id.deinit(allocator);
+        self.name.deinit(allocator);
+        self.arguments.deinit(allocator);
+    }
+};
+
 pub const ResponsesSseAccumulator = struct {
     allocator: std.mem.Allocator,
     model: ?[]u8 = null,
     text: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
+    tool_calls: std.ArrayList(PendingResponseToolCall) = .empty,
     usage: provider_mod.Usage = .{},
     saw_event: bool = false,
 
@@ -297,6 +373,8 @@ pub const ResponsesSseAccumulator = struct {
         if (self.model) |model| self.allocator.free(model);
         self.text.deinit(self.allocator);
         self.reasoning.deinit(self.allocator);
+        for (self.tool_calls.items) |*tc| tc.deinit(self.allocator);
+        self.tool_calls.deinit(self.allocator);
     }
 
     pub fn feedLine(
@@ -344,6 +422,35 @@ pub const ResponsesSseAccumulator = struct {
             return .more;
         }
 
+        if (std.mem.eql(u8, event_type, "response.output_item.added") or std.mem.eql(u8, event_type, "response.output_item.done")) {
+            if (root.get("item")) |item_val| {
+                if (item_val == .object) {
+                    const out_idx = getUsize(root, "output_index");
+                    try self.recordFunctionCallItem(item_val.object, out_idx);
+                }
+            }
+            return .more;
+        }
+
+        if (std.mem.eql(u8, event_type, "response.function_call_arguments.delta")) {
+            if (getString(root, "delta")) |delta| {
+                if (delta.len > 0) {
+                    const slot = try self.findOrCreateToolCallSlot(getUsize(root, "output_index"), getString(root, "item_id"));
+                    try slot.arguments.appendSlice(self.allocator, delta);
+                }
+            }
+            return .more;
+        }
+
+        if (std.mem.eql(u8, event_type, "response.function_call_arguments.done")) {
+            if (getString(root, "arguments")) |args| {
+                const slot = try self.findOrCreateToolCallSlot(getUsize(root, "output_index"), getString(root, "item_id"));
+                slot.arguments.clearRetainingCapacity();
+                try slot.arguments.appendSlice(self.allocator, args);
+            }
+            return .more;
+        }
+
         if (std.mem.eql(u8, event_type, "response.failed") or std.mem.eql(u8, event_type, "error")) {
             return error.Unavailable;
         }
@@ -358,6 +465,67 @@ pub const ResponsesSseAccumulator = struct {
         }
 
         return .more;
+    }
+
+    fn findOrCreateToolCallSlot(
+        self: *ResponsesSseAccumulator,
+        output_index: ?usize,
+        item_id: ?[]const u8,
+    ) error{OutOfMemory}!*PendingResponseToolCall {
+        if (item_id) |wanted_id| {
+            if (wanted_id.len > 0) {
+                for (self.tool_calls.items) |*slot| {
+                    if (std.mem.eql(u8, slot.item_id.items, wanted_id)) return slot;
+                }
+            }
+        }
+        if (output_index) |wanted_idx| {
+            for (self.tool_calls.items) |*slot| {
+                if (slot.output_index == wanted_idx) return slot;
+            }
+        }
+        try self.tool_calls.append(self.allocator, .{ .output_index = output_index });
+        const slot = &self.tool_calls.items[self.tool_calls.items.len - 1];
+        if (item_id) |id| {
+            if (id.len > 0) try slot.item_id.appendSlice(self.allocator, id);
+        }
+        return slot;
+    }
+
+    fn recordFunctionCallItem(
+        self: *ResponsesSseAccumulator,
+        item: std.json.ObjectMap,
+        output_index: ?usize,
+    ) error{OutOfMemory}!void {
+        const item_type = getString(item, "type") orelse return;
+        if (!std.mem.eql(u8, item_type, "function_call")) return;
+
+        const item_id = getString(item, "id");
+        const slot = try self.findOrCreateToolCallSlot(output_index, item_id);
+        if (output_index != null) slot.output_index = output_index;
+        if (item_id) |id| {
+            if (id.len > 0 and slot.item_id.items.len == 0) {
+                try slot.item_id.appendSlice(self.allocator, id);
+            }
+        }
+        if (getString(item, "call_id") orelse item_id) |call_id| {
+            if (call_id.len > 0) {
+                slot.call_id.clearRetainingCapacity();
+                try slot.call_id.appendSlice(self.allocator, call_id);
+            }
+        }
+        if (getString(item, "name")) |name| {
+            if (name.len > 0) {
+                slot.name.clearRetainingCapacity();
+                try slot.name.appendSlice(self.allocator, name);
+            }
+        }
+        if (getString(item, "arguments")) |args| {
+            if (args.len > 0) {
+                slot.arguments.clearRetainingCapacity();
+                try slot.arguments.appendSlice(self.allocator, args);
+            }
+        }
     }
 
     fn extractCompletedResponse(
@@ -384,21 +552,25 @@ pub const ResponsesSseAccumulator = struct {
             }
         }
 
-        if (self.text.items.len == 0) {
-            if (resp.get("output")) |output_val| {
-                if (output_val == .array) {
-                    for (output_val.array.items) |item| {
-                        if (item != .object) continue;
-                        const content_val = item.object.get("content") orelse continue;
-                        if (content_val != .array) continue;
-                        for (content_val.array.items) |part| {
-                            if (part != .object) continue;
-                            const part_text = getString(part.object, "text") orelse continue;
-                            if (part_text.len > 0) {
-                                try self.text.appendSlice(self.allocator, part_text);
-                                if (sink) |active_sink| {
-                                    if (!active_sink.emit(part_text)) return error.Cancelled;
-                                }
+        if (resp.get("output")) |output_val| {
+            if (output_val == .array) {
+                for (output_val.array.items, 0..) |item, idx| {
+                    if (item != .object) continue;
+                    const item_type = getString(item.object, "type") orelse "";
+                    if (std.mem.eql(u8, item_type, "function_call")) {
+                        try self.recordFunctionCallItem(item.object, idx);
+                        continue;
+                    }
+                    if (self.text.items.len > 0) continue;
+                    const content_val = item.object.get("content") orelse continue;
+                    if (content_val != .array) continue;
+                    for (content_val.array.items) |part| {
+                        if (part != .object) continue;
+                        const part_text = getString(part.object, "text") orelse continue;
+                        if (part_text.len > 0) {
+                            try self.text.appendSlice(self.allocator, part_text);
+                            if (sink) |active_sink| {
+                                if (!active_sink.emit(part_text)) return error.Cancelled;
                             }
                         }
                     }
@@ -425,15 +597,47 @@ pub const ResponsesSseAccumulator = struct {
             try allocator.dupe(u8, trimmed_reasoning)
         else
             null;
+        errdefer if (owned_reasoning) |r| allocator.free(r);
+
+        var materialized: std.ArrayList(provider_mod.ToolCall) = .empty;
+        errdefer {
+            for (materialized.items) |tc| tc.deinit(allocator);
+            materialized.deinit(allocator);
+        }
+        for (self.tool_calls.items, 0..) |slot, idx| {
+            if (slot.name.items.len == 0) continue;
+            const id = if (slot.call_id.items.len > 0)
+                try allocator.dupe(u8, slot.call_id.items)
+            else if (slot.item_id.items.len > 0)
+                try allocator.dupe(u8, slot.item_id.items)
+            else
+                try std.fmt.allocPrint(allocator, "call_{d}", .{idx});
+            errdefer allocator.free(id);
+            const name = try allocator.dupe(u8, slot.name.items);
+            errdefer allocator.free(name);
+            const arguments = try allocator.dupe(u8, if (slot.arguments.items.len > 0) slot.arguments.items else "{}");
+            try materialized.append(allocator, .{
+                .id = id,
+                .name = name,
+                .arguments = arguments,
+            });
+        }
 
         return .{
             .model = owned_model,
             .text = owned_text,
             .reasoning = owned_reasoning,
+            .tool_calls = try materialized.toOwnedSlice(allocator),
             .usage = self.usage,
         };
     }
 };
+
+fn getUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
+    const val = obj.get(key) orelse return null;
+    if (val != .integer or val.integer < 0) return null;
+    return @intCast(val.integer);
+}
 
 fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const val = obj.get(key) orelse return null;
@@ -659,4 +863,62 @@ test "refreshes expired OAuth token on 401 and sends ChatGPT-Account-Id header t
     defer persisted.deinit(allocator);
     try std.testing.expectEqualStrings("fresh_tok", persisted.access_token);
     try std.testing.expectEqualStrings("rt_2", persisted.refresh_token);
+}
+
+test "encodes Responses API function tools and call outputs and parses streamed function_call events" {
+    const allocator = std.testing.allocator;
+    const calls = [_]provider_mod.ToolCall{
+        .{
+            .id = @constCast("fc_1"),
+            .name = @constCast("bash"),
+            .arguments = @constCast("{\"command\":\"git status\"}"),
+        },
+    };
+    const messages = [_]Message{
+        .{ .role = .user, .content = "check status" },
+        .{ .role = .assistant, .content = "", .tool_calls = &calls },
+        .{ .role = .tool, .content = "{\"exit_code\":0,\"stdout\":\"clean\"}", .tool_call_id = "fc_1", .tool_name = "bash" },
+    };
+    const tools = [_]provider_mod.ToolDefinition{
+        .{
+            .name = "bash",
+            .description = "Run shell command",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}",
+        },
+    };
+
+    const encoded = try encodeResponsesRequest(allocator, "gpt-5.3-codex", .{
+        .messages = &messages,
+        .tools = &tools,
+    });
+    defer allocator.free(encoded);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, encoded, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("bash", root.get("tools").?.array.items[0].object.get("name").?.string);
+    const input = root.get("input").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), input.len);
+    try std.testing.expectEqualStrings("function_call", input[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("fc_1", input[1].object.get("call_id").?.string);
+    try std.testing.expectEqualStrings("function_call_output", input[2].object.get("type").?.string);
+    try std.testing.expectEqualStrings("fc_1", input[2].object.get("call_id").?.string);
+
+    var sse = ResponsesSseAccumulator.init(allocator);
+    defer sse.deinit();
+    const lines = [_][]const u8{
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"item_1\",\"call_id\":\"call_abc\",\"name\":\"bash\",\"arguments\":\"\"}}",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"item_1\",\"delta\":\"{\\\"command\\\":\\\"echo \"}",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"item_1\",\"delta\":\"hi\\\"}\"}",
+        "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.3-codex\"}}",
+    };
+    for (lines) |line| {
+        if (try sse.feedLine(line, null) == .done) break;
+    }
+    const response = try sse.toResponse(allocator, "fallback");
+    defer response.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), response.tool_calls.len);
+    try std.testing.expectEqualStrings("call_abc", response.tool_calls[0].id);
+    try std.testing.expectEqualStrings("bash", response.tool_calls[0].name);
+    try std.testing.expectEqualStrings("{\"command\":\"echo hi\"}", response.tool_calls[0].arguments);
 }

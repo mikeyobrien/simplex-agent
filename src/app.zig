@@ -820,7 +820,7 @@ pub const App = struct {
         self.version += 1;
     }
 
-    pub fn upsertStreamingAssistant(self: *App, existing_index: ?usize, text: []const u8) error{OutOfMemory}!usize {
+    pub fn upsertStreamingEntry(self: *App, existing_index: ?usize, kind: EntryKind, text: []const u8) error{OutOfMemory}!usize {
         if (existing_index) |index| {
             try self.setEntryText(index, text);
             return index;
@@ -828,11 +828,15 @@ pub const App = struct {
         const owned = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(owned);
         try self.entries.append(self.allocator, .{
-            .kind = .assistant_prose,
+            .kind = kind,
             .text = owned,
         });
         self.version += 1;
         return self.entries.items.len - 1;
+    }
+
+    pub fn upsertStreamingAssistant(self: *App, existing_index: ?usize, text: []const u8) error{OutOfMemory}!usize {
+        return self.upsertStreamingEntry(existing_index, .assistant_prose, text);
     }
 
     pub fn setEntryText(self: *App, index: usize, text: []const u8) error{OutOfMemory}!void {

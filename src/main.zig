@@ -12,6 +12,7 @@ const provider_mod = @import("provider.zig");
 const screen_mod = @import("screen.zig");
 const scroll_mod = @import("scroll.zig");
 const terminal_mod = @import("terminal.zig");
+const tools_mod = @import("tools.zig");
 const wake_pipe_mod = @import("wake_pipe.zig");
 
 const App = app_mod.App;
@@ -407,6 +408,7 @@ pub fn main(init: std.process.Init) !void {
 
     var session = Session.init(allocator);
     defer session.deinit();
+    session.system_prompt = tools_mod.default_system_prompt;
 
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
@@ -456,6 +458,7 @@ test "escape clears selection, discards annotations, jumps back to bottom, and n
 
     var session = Session.init(allocator);
     defer session.deinit();
+    session.system_prompt = tools_mod.default_system_prompt;
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
     var screen = Screen.init(allocator);
@@ -525,5 +528,6 @@ test {
     std.testing.refAllDecls(screen_mod);
     std.testing.refAllDecls(scroll_mod);
     std.testing.refAllDecls(terminal_mod);
+    std.testing.refAllDecls(tools_mod);
     std.testing.refAllDecls(wake_pipe_mod);
 }

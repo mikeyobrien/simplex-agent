@@ -4,6 +4,7 @@ const block_stream = @import("block_stream.zig");
 const codeshape_mod = @import("codeshape.zig");
 const provider_mod = @import("provider.zig");
 const screen_mod = @import("screen.zig");
+const tools_mod = @import("tools.zig");
 const wake_pipe_mod = @import("wake_pipe.zig");
 
 const App = app_mod.App;
@@ -11,35 +12,98 @@ const ChatProvider = provider_mod.ChatProvider;
 const ChatResponse = provider_mod.ChatResponse;
 const Message = provider_mod.Message;
 const Role = provider_mod.Role;
+const ToolCall = provider_mod.ToolCall;
+const ToolDefinition = provider_mod.ToolDefinition;
 const WakePipe = wake_pipe_mod.WakePipe;
+
+const max_tool_steps: usize = 16;
 
 const OwnedMessage = struct {
     role: Role,
     content: []u8,
+    tool_calls: []ToolCall = &.{},
+    tool_call_id: ?[]u8 = null,
+    tool_name: ?[]u8 = null,
+
+    fn deinit(self: OwnedMessage, allocator: std.mem.Allocator) void {
+        allocator.free(self.content);
+        provider_mod.freeToolCalls(allocator, self.tool_calls);
+        if (self.tool_call_id) |id| allocator.free(id);
+        if (self.tool_name) |name| allocator.free(name);
+    }
+
+    fn clone(self: OwnedMessage, allocator: std.mem.Allocator) error{OutOfMemory}!OwnedMessage {
+        const content = try allocator.dupe(u8, self.content);
+        errdefer allocator.free(content);
+        const tool_calls = try provider_mod.cloneToolCalls(allocator, self.tool_calls);
+        errdefer provider_mod.freeToolCalls(allocator, tool_calls);
+        const tool_call_id = if (self.tool_call_id) |id| try allocator.dupe(u8, id) else null;
+        errdefer if (tool_call_id) |id| allocator.free(id);
+        const tool_name = if (self.tool_name) |name| try allocator.dupe(u8, name) else null;
+        return .{
+            .role = self.role,
+            .content = content,
+            .tool_calls = tool_calls,
+            .tool_call_id = tool_call_id,
+            .tool_name = tool_name,
+        };
+    }
 };
 
 fn freeOwnedMessages(allocator: std.mem.Allocator, messages: []OwnedMessage) void {
     for (messages) |message| {
-        allocator.free(message.content);
+        message.deinit(allocator);
     }
-    allocator.free(messages);
+    if (messages.len > 0) allocator.free(messages);
 }
 
-fn toWireMessages(allocator: std.mem.Allocator, owned: []const OwnedMessage) error{OutOfMemory}![]Message {
-    const slice = try allocator.alloc(Message, owned.len);
+fn toWireMessages(
+    allocator: std.mem.Allocator,
+    system_prompt: ?[]const u8,
+    owned: []const OwnedMessage,
+) error{OutOfMemory}![]Message {
+    const extra: usize = if (system_prompt != null) 1 else 0;
+    const slice = try allocator.alloc(Message, owned.len + extra);
+    var offset: usize = 0;
+    if (system_prompt) |prompt| {
+        slice[0] = .{
+            .role = .system,
+            .content = prompt,
+        };
+        offset = 1;
+    }
     for (owned, 0..) |item, index| {
-        slice[index] = .{
+        slice[offset + index] = .{
             .role = item.role,
             .content = item.content,
+            .tool_calls = item.tool_calls,
+            .tool_call_id = item.tool_call_id,
+            .tool_name = item.tool_name,
         };
     }
     return slice;
 }
 
+const UiUpdate = union(enum) {
+    stream_prefix: []u8,
+    finish_stream: []u8,
+    tool_started: []u8,
+    tool_finished: []u8,
+
+    fn deinit(self: UiUpdate, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .stream_prefix, .finish_stream, .tool_started, .tool_finished => |text| allocator.free(text),
+        }
+    }
+};
+
 pub const Session = struct {
     allocator: std.mem.Allocator,
     history: std.ArrayList(OwnedMessage) = .empty,
+    tools: []const ToolDefinition = tools_mod.default_tools[0..],
+    system_prompt: ?[]const u8 = null,
     streaming_entry_index: ?usize = null,
+    active_tool_entry_index: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator) Session {
         return .{ .allocator = allocator };
@@ -47,13 +111,14 @@ pub const Session = struct {
 
     pub fn deinit(self: *Session) void {
         for (self.history.items) |message| {
-            self.allocator.free(message.content);
+            message.deinit(self.allocator);
         }
         self.history.deinit(self.allocator);
     }
 
     pub fn beginTurn(self: *Session, app: *App) error{OutOfMemory}!bool {
         self.streaming_entry_index = null;
+        self.active_tool_entry_index = null;
         const pending_notes = app.pendingAnnotationCount();
         if (pending_notes > 0) {
             const summary = try self.allocator.dupe(u8, std.mem.trim(u8, app.pendingText(), " \t\r\n"));
@@ -85,17 +150,81 @@ pub const Session = struct {
     }
 
     pub fn finishTurn(self: *Session, io: std.Io, app: *App, provider: ChatProvider) error{OutOfMemory}!void {
-        const messages = try toWireMessages(self.allocator, self.history.items);
-        defer self.allocator.free(messages);
+        var never_cancelled = std.atomic.Value(bool).init(false);
+        var step: usize = 0;
+        while (step < max_tool_steps) : (step += 1) {
+            const messages = try toWireMessages(self.allocator, self.system_prompt, self.history.items);
+            defer self.allocator.free(messages);
 
-        const result = provider.complete(self.allocator, io, .{ .messages = messages });
-        try self.applyResult(app, result);
+            const result = provider.complete(self.allocator, io, .{
+                .messages = messages,
+                .tools = self.tools,
+            });
+            const response = result catch |err| {
+                try self.applyResult(app, err);
+                return;
+            };
+
+            if (response.tool_calls.len == 0) {
+                try self.applyResult(app, response);
+                return;
+            }
+            defer response.deinit(self.allocator);
+
+            if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
+                try app.appendEntry(.assistant_prose, response.text);
+            }
+            try self.appendAssistantToolCalls(response.text, response.tool_calls);
+
+            for (response.tool_calls) |call| {
+                const start_label = try tools_mod.formatToolStatusLine(self.allocator, call, null);
+                defer self.allocator.free(start_label);
+                const tool_idx = try app.upsertStreamingEntry(null, .literal, start_label);
+
+                const exec = tools_mod.executeToolCall(self.allocator, io, call, &never_cancelled) catch |err| {
+                    try self.applyResult(app, err);
+                    return;
+                };
+                defer exec.deinit(self.allocator);
+
+                const done_label = try tools_mod.formatToolStatusLine(self.allocator, call, exec);
+                defer self.allocator.free(done_label);
+                _ = try app.upsertStreamingEntry(tool_idx, .literal, done_label);
+
+                try self.appendToolResult(call.id, call.name, exec.output_json);
+            }
+        }
+
+        defer app.setBusy(false);
+        const limit_msg = "Stopped after 16 consecutive tool steps.";
+        try self.appendHistory(.assistant, limit_msg);
+        try app.appendEntry(.assistant_prose, limit_msg);
     }
 
     pub fn applyStreamingPrefix(self: *Session, app: *App, text: []const u8) error{OutOfMemory}!void {
         const trimmed = std.mem.trimEnd(u8, text, "\r\n");
         if (trimmed.len == 0) return;
         self.streaming_entry_index = try app.upsertStreamingAssistant(self.streaming_entry_index, trimmed);
+    }
+
+    fn applyUiUpdate(self: *Session, app: *App, update: UiUpdate) error{OutOfMemory}!void {
+        switch (update) {
+            .stream_prefix => |text| try self.applyStreamingPrefix(app, text),
+            .finish_stream => |text| {
+                if (std.mem.trim(u8, text, " \t\r\n").len > 0) {
+                    try self.applyStreamingPrefix(app, text);
+                }
+                self.streaming_entry_index = null;
+            },
+            .tool_started => |text| {
+                self.streaming_entry_index = null;
+                self.active_tool_entry_index = try app.upsertStreamingEntry(null, .literal, text);
+            },
+            .tool_finished => |text| {
+                self.active_tool_entry_index = try app.upsertStreamingEntry(self.active_tool_entry_index, .literal, text);
+                self.active_tool_entry_index = null;
+            },
+        }
     }
 
     pub fn applyResult(
@@ -106,6 +235,7 @@ pub const Session = struct {
         defer app.setBusy(false);
         const stream_index = self.streaming_entry_index;
         self.streaming_entry_index = null;
+        self.active_tool_entry_index = null;
 
         const response = result catch |err| {
             self.popLastMessage();
@@ -124,24 +254,23 @@ pub const Session = struct {
 
     pub fn cancelPendingTurn(self: *Session, app: *App) error{OutOfMemory}!void {
         self.streaming_entry_index = null;
+        self.active_tool_entry_index = null;
         self.popLastMessage();
         app.setBusy(false);
         try app.appendEntry(.literal, "[cancelled]");
     }
 
     pub fn snapshotHistory(self: *const Session, allocator: std.mem.Allocator) error{OutOfMemory}![]OwnedMessage {
+        if (self.history.items.len == 0) return &.{};
         const copies = try allocator.alloc(OwnedMessage, self.history.items.len);
         var copied: usize = 0;
         errdefer {
-            for (copies[0..copied]) |message| allocator.free(message.content);
+            for (copies[0..copied]) |message| message.deinit(allocator);
             allocator.free(copies);
         }
 
         for (self.history.items, 0..) |item, index| {
-            copies[index] = .{
-                .role = item.role,
-                .content = try allocator.dupe(u8, item.content),
-            };
+            copies[index] = try item.clone(allocator);
             copied += 1;
         }
         return copies;
@@ -156,9 +285,44 @@ pub const Session = struct {
         });
     }
 
+    fn appendAssistantToolCalls(self: *Session, content: []const u8, calls: []const ToolCall) error{OutOfMemory}!void {
+        const owned = try self.allocator.dupe(u8, content);
+        errdefer self.allocator.free(owned);
+        const owned_calls = try provider_mod.cloneToolCalls(self.allocator, calls);
+        errdefer provider_mod.freeToolCalls(self.allocator, owned_calls);
+        try self.history.append(self.allocator, .{
+            .role = .assistant,
+            .content = owned,
+            .tool_calls = owned_calls,
+        });
+    }
+
+    fn appendToolResult(self: *Session, call_id: []const u8, tool_name: []const u8, output: []const u8) error{OutOfMemory}!void {
+        const owned = try self.allocator.dupe(u8, output);
+        errdefer self.allocator.free(owned);
+        const owned_id = try self.allocator.dupe(u8, call_id);
+        errdefer self.allocator.free(owned_id);
+        const owned_name = try self.allocator.dupe(u8, tool_name);
+        errdefer self.allocator.free(owned_name);
+        try self.history.append(self.allocator, .{
+            .role = .tool,
+            .content = owned,
+            .tool_call_id = owned_id,
+            .tool_name = owned_name,
+        });
+    }
+
+    fn appendOwnedMessages(self: *Session, items: []const OwnedMessage) error{OutOfMemory}!void {
+        for (items) |item| {
+            const copy = try item.clone(self.allocator);
+            errdefer copy.deinit(self.allocator);
+            try self.history.append(self.allocator, copy);
+        }
+    }
+
     fn popLastMessage(self: *Session) void {
         if (self.history.pop()) |removed| {
-            self.allocator.free(removed.content);
+            removed.deinit(self.allocator);
         }
     }
 };
@@ -167,16 +331,32 @@ const ActiveTurn = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     provider: ChatProvider,
+    system_prompt: ?[]const u8,
+    tools: []const ToolDefinition,
     messages: []OwnedMessage,
+    produced_messages: std.ArrayList(OwnedMessage) = .empty,
     notify_write_fd: std.posix.fd_t,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     mutex: std.Io.Mutex = .init,
     stream_buffer: std.ArrayList(u8) = .empty,
     committed_len: usize = 0,
-    published_len: usize = 0,
+    ui_updates: std.ArrayList(UiUpdate) = .empty,
     result: ?(ChatProvider.Error!ChatResponse) = null,
     thread: std.Thread = undefined,
+
+    fn pushUiUpdate(self: *ActiveTurn, update: UiUpdate) bool {
+        self.mutex.lockUncancelable(self.io);
+        {
+            defer self.mutex.unlock(self.io);
+            self.ui_updates.append(self.allocator, update) catch {
+                update.deinit(self.allocator);
+                return false;
+            };
+        }
+        WakePipe.notifyFd(self.notify_write_fd);
+        return true;
+    }
 
     fn onStreamDelta(ctx: *anyopaque, chunk: []const u8) bool {
         const self: *ActiveTurn = @ptrCast(@alignCast(ctx));
@@ -189,6 +369,11 @@ const ActiveTurn = struct {
             self.stream_buffer.appendSlice(self.allocator, chunk) catch return false;
             const next_committed = block_stream.completedPrefixLen(self.stream_buffer.items);
             if (next_committed > self.committed_len) {
+                const copy = self.allocator.dupe(u8, self.stream_buffer.items[0..next_committed]) catch return false;
+                self.ui_updates.append(self.allocator, .{ .stream_prefix = copy }) catch {
+                    self.allocator.free(copy);
+                    return false;
+                };
                 self.committed_len = next_committed;
                 should_notify = true;
             }
@@ -199,14 +384,22 @@ const ActiveTurn = struct {
         return !self.cancelled.load(.acquire);
     }
 
-    fn takeNewCommittedPrefix(self: *ActiveTurn, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+    fn takeUiUpdates(self: *ActiveTurn, allocator: std.mem.Allocator) error{OutOfMemory}![]UiUpdate {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        if (self.committed_len <= self.published_len) return null;
-        const copy = try allocator.dupe(u8, self.stream_buffer.items[0..self.committed_len]);
-        self.published_len = self.committed_len;
-        return copy;
+        if (self.ui_updates.items.len == 0) return &.{};
+        const out = try allocator.alloc(UiUpdate, self.ui_updates.items.len);
+        @memcpy(out, self.ui_updates.items);
+        self.ui_updates.clearRetainingCapacity();
+        return out;
+    }
+
+    fn resetStreamBuffer(self: *ActiveTurn) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.stream_buffer.clearRetainingCapacity();
+        self.committed_len = 0;
     }
 
     fn run(self: *ActiveTurn) void {
@@ -215,19 +408,174 @@ const ActiveTurn = struct {
             WakePipe.notifyFd(self.notify_write_fd);
         }
 
-        const wire = toWireMessages(self.allocator, self.messages) catch {
+        var working: std.ArrayList(OwnedMessage) = .empty;
+        defer {
+            for (working.items) |msg| msg.deinit(self.allocator);
+            working.deinit(self.allocator);
+        }
+
+        for (self.messages) |msg| {
+            const copy = msg.clone(self.allocator) catch {
+                self.result = error.OutOfMemory;
+                return;
+            };
+            working.append(self.allocator, copy) catch {
+                copy.deinit(self.allocator);
+                self.result = error.OutOfMemory;
+                return;
+            };
+        }
+
+        var step: usize = 0;
+        while (step < max_tool_steps) : (step += 1) {
+            if (self.cancelled.load(.acquire)) {
+                self.result = error.Cancelled;
+                return;
+            }
+
+            self.resetStreamBuffer();
+
+            const wire = toWireMessages(self.allocator, self.system_prompt, working.items) catch {
+                self.result = error.OutOfMemory;
+                return;
+            };
+            defer self.allocator.free(wire);
+
+            const step_result = self.provider.complete(self.allocator, self.io, .{
+                .messages = wire,
+                .tools = self.tools,
+                .stream_sink = .{
+                    .ctx = self,
+                    .onDelta = ActiveTurn.onStreamDelta,
+                },
+            });
+            const response = step_result catch |err| {
+                self.result = err;
+                return;
+            };
+
+            if (response.tool_calls.len == 0) {
+                self.result = response;
+                return;
+            }
+            defer response.deinit(self.allocator);
+
+            if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
+                const prose = self.allocator.dupe(u8, response.text) catch {
+                    self.result = error.OutOfMemory;
+                    return;
+                };
+                if (!self.pushUiUpdate(.{ .finish_stream = prose })) {
+                    self.result = error.OutOfMemory;
+                    return;
+                }
+            }
+
+            const assistant_msg = OwnedMessage{
+                .role = .assistant,
+                .content = self.allocator.dupe(u8, response.text) catch {
+                    self.result = error.OutOfMemory;
+                    return;
+                },
+                .tool_calls = provider_mod.cloneToolCalls(self.allocator, response.tool_calls) catch {
+                    self.result = error.OutOfMemory;
+                    return;
+                },
+            };
+            const assistant_copy = assistant_msg.clone(self.allocator) catch {
+                assistant_msg.deinit(self.allocator);
+                self.result = error.OutOfMemory;
+                return;
+            };
+            working.append(self.allocator, assistant_msg) catch {
+                assistant_msg.deinit(self.allocator);
+                assistant_copy.deinit(self.allocator);
+                self.result = error.OutOfMemory;
+                return;
+            };
+            self.produced_messages.append(self.allocator, assistant_copy) catch {
+                assistant_copy.deinit(self.allocator);
+                self.result = error.OutOfMemory;
+                return;
+            };
+
+            for (response.tool_calls) |call| {
+                if (self.cancelled.load(.acquire)) {
+                    self.result = error.Cancelled;
+                    return;
+                }
+
+                const start_label = tools_mod.formatToolStatusLine(self.allocator, call, null) catch {
+                    self.result = error.OutOfMemory;
+                    return;
+                };
+                if (!self.pushUiUpdate(.{ .tool_started = start_label })) {
+                    self.result = error.OutOfMemory;
+                    return;
+                }
+
+                const exec = tools_mod.executeToolCall(self.allocator, self.io, call, &self.cancelled) catch |err| {
+                    self.result = err;
+                    return;
+                };
+                defer exec.deinit(self.allocator);
+
+                const done_label = tools_mod.formatToolStatusLine(self.allocator, call, exec) catch {
+                    self.result = error.OutOfMemory;
+                    return;
+                };
+                if (!self.pushUiUpdate(.{ .tool_finished = done_label })) {
+                    self.result = error.OutOfMemory;
+                    return;
+                }
+
+                const tool_msg = OwnedMessage{
+                    .role = .tool,
+                    .content = self.allocator.dupe(u8, exec.output_json) catch {
+                        self.result = error.OutOfMemory;
+                        return;
+                    },
+                    .tool_call_id = self.allocator.dupe(u8, call.id) catch {
+                        self.result = error.OutOfMemory;
+                        return;
+                    },
+                    .tool_name = self.allocator.dupe(u8, call.name) catch {
+                        self.result = error.OutOfMemory;
+                        return;
+                    },
+                };
+                const tool_copy = tool_msg.clone(self.allocator) catch {
+                    tool_msg.deinit(self.allocator);
+                    self.result = error.OutOfMemory;
+                    return;
+                };
+                working.append(self.allocator, tool_msg) catch {
+                    tool_msg.deinit(self.allocator);
+                    tool_copy.deinit(self.allocator);
+                    self.result = error.OutOfMemory;
+                    return;
+                };
+                self.produced_messages.append(self.allocator, tool_copy) catch {
+                    tool_copy.deinit(self.allocator);
+                    self.result = error.OutOfMemory;
+                    return;
+                };
+            }
+        }
+
+        const model_copy = self.allocator.dupe(u8, "simplex") catch {
             self.result = error.OutOfMemory;
             return;
         };
-        defer self.allocator.free(wire);
-
-        self.result = self.provider.complete(self.allocator, self.io, .{
-            .messages = wire,
-            .stream_sink = .{
-                .ctx = self,
-                .onDelta = ActiveTurn.onStreamDelta,
-            },
-        });
+        const text_copy = self.allocator.dupe(u8, "Stopped after 16 consecutive tool steps.") catch {
+            self.allocator.free(model_copy);
+            self.result = error.OutOfMemory;
+            return;
+        };
+        self.result = .{
+            .model = model_copy,
+            .text = text_copy,
+        };
     }
 
     fn deinit(self: *ActiveTurn) void {
@@ -237,6 +585,10 @@ const ActiveTurn = struct {
             } else |_| {}
             self.result = null;
         }
+        for (self.ui_updates.items) |update| update.deinit(self.allocator);
+        self.ui_updates.deinit(self.allocator);
+        for (self.produced_messages.items) |msg| msg.deinit(self.allocator);
+        self.produced_messages.deinit(self.allocator);
         self.stream_buffer.deinit(self.allocator);
         freeOwnedMessages(self.allocator, self.messages);
         self.allocator.destroy(self);
@@ -305,6 +657,8 @@ pub const TurnWorker = struct {
             .allocator = self.allocator,
             .io = io,
             .provider = provider,
+            .system_prompt = session.system_prompt,
+            .tools = session.tools,
             .messages = snapshot,
             .notify_write_fd = self.wake_pipe.write_fd,
         };
@@ -330,9 +684,13 @@ pub const TurnWorker = struct {
         const turn = self.active orelse return false;
         var changed = false;
 
-        if (try turn.takeNewCommittedPrefix(self.allocator)) |prefix| {
-            defer self.allocator.free(prefix);
-            try session.applyStreamingPrefix(app, prefix);
+        const updates = try turn.takeUiUpdates(self.allocator);
+        defer {
+            for (updates) |update| update.deinit(self.allocator);
+            if (updates.len > 0) self.allocator.free(updates);
+        }
+        for (updates) |update| {
+            try session.applyUiUpdate(app, update);
             changed = true;
         }
 
@@ -341,9 +699,22 @@ pub const TurnWorker = struct {
         turn.thread.join();
         self.active = null;
 
+        const final_updates = try turn.takeUiUpdates(self.allocator);
+        defer {
+            for (final_updates) |update| update.deinit(self.allocator);
+            if (final_updates.len > 0) self.allocator.free(final_updates);
+        }
+        for (final_updates) |update| {
+            try session.applyUiUpdate(app, update);
+        }
+
         const result = turn.result orelse error.InvalidResponse;
         turn.result = null;
         defer turn.deinit();
+
+        if (result) |_| {
+            try session.appendOwnedMessages(turn.produced_messages.items);
+        } else |_| {}
 
         try session.applyResult(app, result);
         return true;
@@ -682,4 +1053,63 @@ test "publishes completed markdown blocks while turn is still streaming and keep
         app.copyLatest().?,
     );
     try std.testing.expectEqual(@as(usize, 2), session.history.items.len);
+}
+
+test "executes scripted multi-step bash tool call, feeds output back to model, and displays final answer" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tool_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
+        .{
+            .id = "call_echo",
+            .name = "bash",
+            .arguments = "{\"command\":\"printf simplex_tool_ok\"}",
+        },
+    };
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{
+            .text = "Checking with bash.",
+            .tool_calls = &tool_calls,
+        } },
+        .{ .reply = "Observed simplex_tool_ok from bash." },
+    };
+
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "gpt-5.3-codex", &steps);
+    defer fake.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "run echo");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+
+    var poll_fds = [1]std.posix.pollfd{.{
+        .fd = worker.wakeFd().?,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    while (worker.isBusy()) {
+        _ = try std.posix.poll(&poll_fds, 1000);
+        _ = try worker.pollCompletion(&session, &app);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), fake.recordedCount());
+    const second_call = fake.recordedMessages(1);
+    try std.testing.expectEqual(@as(usize, 3), second_call.len);
+    try std.testing.expectEqual(Role.tool, second_call[2].role);
+    try std.testing.expect(std.mem.indexOf(u8, second_call[2].content, "simplex_tool_ok") != null);
+
+    try std.testing.expectEqualStrings("Observed simplex_tool_ok from bash.", app.copyLatest().?);
+    var saw_tool_badge = false;
+    for (0..app.entryCount()) |idx| {
+        if (std.mem.indexOf(u8, app.entryText(idx), "$ printf simplex_tool_ok  ✓") != null) {
+            saw_tool_badge = true;
+        }
+    }
+    try std.testing.expect(saw_tool_badge);
+    try std.testing.expectEqual(@as(usize, 4), session.history.items.len);
 }

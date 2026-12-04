@@ -195,44 +195,111 @@ pub fn chatCompletionsUrl(allocator: std.mem.Allocator, base_url: []const u8) er
     return std.fmt.allocPrint(allocator, "{s}/chat/completions", .{trimmed});
 }
 
-const WireMessage = struct {
-    role: []const u8,
-    content: []const u8,
-};
-
-const WireChatRequest = struct {
-    model: []const u8,
-    messages: []const WireMessage,
-    stream: bool = false,
-};
-
 pub fn encodeChatRequest(
     allocator: std.mem.Allocator,
     model: []const u8,
     request: ChatRequest,
 ) error{OutOfMemory}![]u8 {
-    const wire_messages = try allocator.alloc(WireMessage, request.messages.len);
-    defer allocator.free(wire_messages);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
 
-    for (request.messages, 0..) |message, index| {
-        wire_messages[index] = .{
-            .role = message.role.wireName(),
-            .content = message.content,
-        };
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    jw.beginObject() catch return error.OutOfMemory;
+
+    jw.objectField("model") catch return error.OutOfMemory;
+    jw.write(model) catch return error.OutOfMemory;
+
+    jw.objectField("messages") catch return error.OutOfMemory;
+    jw.beginArray() catch return error.OutOfMemory;
+    for (request.messages) |message| {
+        jw.beginObject() catch return error.OutOfMemory;
+        jw.objectField("role") catch return error.OutOfMemory;
+        jw.write(message.role.wireName()) catch return error.OutOfMemory;
+
+        if (message.role == .assistant and message.tool_calls.len > 0) {
+            jw.objectField("content") catch return error.OutOfMemory;
+            if (message.content.len > 0) {
+                jw.write(message.content) catch return error.OutOfMemory;
+            } else {
+                jw.write(null) catch return error.OutOfMemory;
+            }
+            jw.objectField("tool_calls") catch return error.OutOfMemory;
+            jw.beginArray() catch return error.OutOfMemory;
+            for (message.tool_calls) |tc| {
+                jw.beginObject() catch return error.OutOfMemory;
+                jw.objectField("id") catch return error.OutOfMemory;
+                jw.write(tc.id) catch return error.OutOfMemory;
+                jw.objectField("type") catch return error.OutOfMemory;
+                jw.write("function") catch return error.OutOfMemory;
+                jw.objectField("function") catch return error.OutOfMemory;
+                jw.beginObject() catch return error.OutOfMemory;
+                jw.objectField("name") catch return error.OutOfMemory;
+                jw.write(tc.name) catch return error.OutOfMemory;
+                jw.objectField("arguments") catch return error.OutOfMemory;
+                jw.write(tc.arguments) catch return error.OutOfMemory;
+                jw.endObject() catch return error.OutOfMemory;
+                jw.endObject() catch return error.OutOfMemory;
+            }
+            jw.endArray() catch return error.OutOfMemory;
+        } else {
+            jw.objectField("content") catch return error.OutOfMemory;
+            jw.write(message.content) catch return error.OutOfMemory;
+            if (message.role == .tool) {
+                if (message.tool_call_id) |call_id| {
+                    jw.objectField("tool_call_id") catch return error.OutOfMemory;
+                    jw.write(call_id) catch return error.OutOfMemory;
+                }
+            }
+        }
+        jw.endObject() catch return error.OutOfMemory;
+    }
+    jw.endArray() catch return error.OutOfMemory;
+
+    if (request.tools.len > 0) {
+        jw.objectField("tools") catch return error.OutOfMemory;
+        jw.beginArray() catch return error.OutOfMemory;
+        for (request.tools) |tool| {
+            jw.beginObject() catch return error.OutOfMemory;
+            jw.objectField("type") catch return error.OutOfMemory;
+            jw.write("function") catch return error.OutOfMemory;
+            jw.objectField("function") catch return error.OutOfMemory;
+            jw.beginObject() catch return error.OutOfMemory;
+            jw.objectField("name") catch return error.OutOfMemory;
+            jw.write(tool.name) catch return error.OutOfMemory;
+            jw.objectField("description") catch return error.OutOfMemory;
+            jw.write(tool.description) catch return error.OutOfMemory;
+            jw.objectField("parameters") catch return error.OutOfMemory;
+            jw.beginWriteRaw() catch return error.OutOfMemory;
+            jw.writer.writeAll(tool.parameters_json) catch return error.OutOfMemory;
+            jw.endWriteRaw();
+            jw.endObject() catch return error.OutOfMemory;
+            jw.endObject() catch return error.OutOfMemory;
+        }
+        jw.endArray() catch return error.OutOfMemory;
     }
 
-    const payload: WireChatRequest = .{
-        .model = model,
-        .messages = wire_messages,
-        .stream = request.stream_sink != null,
-    };
-    return std.json.Stringify.valueAlloc(allocator, payload, .{});
+    jw.objectField("stream") catch return error.OutOfMemory;
+    jw.write(request.stream_sink != null) catch return error.OutOfMemory;
+    jw.endObject() catch return error.OutOfMemory;
+
+    return out.toOwnedSlice();
 }
+
+const WireToolFunction = struct {
+    name: ?[]const u8 = null,
+    arguments: ?[]const u8 = null,
+};
+
+const WireResponseToolCall = struct {
+    id: ?[]const u8 = null,
+    function: ?WireToolFunction = null,
+};
 
 const WireResponseMessage = struct {
     content: ?[]const u8 = null,
     reasoning: ?[]const u8 = null,
     reasoning_content: ?[]const u8 = null,
+    tool_calls: []const WireResponseToolCall = &.{},
 };
 
 const WireChoice = struct {
@@ -270,7 +337,8 @@ pub fn parseChatResponse(
 
     if (parsed.value.choices.len == 0) return error.InvalidResponse;
     const message = parsed.value.choices[0].message orelse return error.InvalidResponse;
-    const content = message.content orelse return error.InvalidResponse;
+    if (message.content == null and message.tool_calls.len == 0) return error.InvalidResponse;
+    const content = message.content orelse "";
 
     const model_name = if (parsed.value.model) |model|
         if (model.len > 0) model else fallback_model
@@ -288,6 +356,33 @@ pub fn parseChatResponse(
         if (trimmed.len == 0) break :blk null;
         break :blk try allocator.dupe(u8, trimmed);
     } else null;
+    errdefer if (owned_reasoning) |r| allocator.free(r);
+
+    var tool_calls_list: std.ArrayList(provider_mod.ToolCall) = .empty;
+    errdefer {
+        for (tool_calls_list.items) |tc| tc.deinit(allocator);
+        tool_calls_list.deinit(allocator);
+    }
+    for (message.tool_calls, 0..) |wire_tc, idx| {
+        const func = wire_tc.function orelse continue;
+        const func_name = func.name orelse continue;
+        if (func_name.len == 0) continue;
+
+        const id = if (wire_tc.id) |raw_id|
+            if (raw_id.len > 0) try allocator.dupe(u8, raw_id) else try std.fmt.allocPrint(allocator, "call_{d}", .{idx})
+        else
+            try std.fmt.allocPrint(allocator, "call_{d}", .{idx});
+        errdefer allocator.free(id);
+
+        const name = try allocator.dupe(u8, func_name);
+        errdefer allocator.free(name);
+        const arguments = try allocator.dupe(u8, func.arguments orelse "{}");
+        try tool_calls_list.append(allocator, .{
+            .id = id,
+            .name = name,
+            .arguments = arguments,
+        });
+    }
 
     const usage: provider_mod.Usage = if (parsed.value.usage) |u| .{
         .prompt_tokens = u.prompt_tokens,
@@ -299,6 +394,7 @@ pub fn parseChatResponse(
         .model = owned_model,
         .text = owned_text,
         .reasoning = owned_reasoning,
+        .tool_calls = try tool_calls_list.toOwnedSlice(allocator),
         .usage = usage,
     };
 }
@@ -318,10 +414,17 @@ fn bearerHeaderValue(allocator: std.mem.Allocator, api_key: ?[]const u8) error{O
     return try std.fmt.allocPrint(allocator, "Bearer {s}", .{key});
 }
 
+const WireStreamToolCall = struct {
+    index: usize = 0,
+    id: ?[]const u8 = null,
+    function: ?WireToolFunction = null,
+};
+
 const WireStreamDelta = struct {
     content: ?[]const u8 = null,
     reasoning: ?[]const u8 = null,
     reasoning_content: ?[]const u8 = null,
+    tool_calls: []const WireStreamToolCall = &.{},
 };
 
 const WireStreamChoice = struct {
@@ -339,11 +442,24 @@ const SseLineStatus = enum {
     done,
 };
 
+const PendingToolCall = struct {
+    id: std.ArrayList(u8) = .empty,
+    name: std.ArrayList(u8) = .empty,
+    arguments: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *PendingToolCall, allocator: std.mem.Allocator) void {
+        self.id.deinit(allocator);
+        self.name.deinit(allocator);
+        self.arguments.deinit(allocator);
+    }
+};
+
 pub const SseAccumulator = struct {
     allocator: std.mem.Allocator,
     model: ?[]u8 = null,
     text: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
+    tool_calls: std.ArrayList(PendingToolCall) = .empty,
     usage: provider_mod.Usage = .{},
     saw_chunk: bool = false,
 
@@ -355,6 +471,8 @@ pub const SseAccumulator = struct {
         if (self.model) |model| self.allocator.free(model);
         self.text.deinit(self.allocator);
         self.reasoning.deinit(self.allocator);
+        for (self.tool_calls.items) |*tc| tc.deinit(self.allocator);
+        self.tool_calls.deinit(self.allocator);
     }
 
     pub fn feedLine(
@@ -409,6 +527,26 @@ pub const SseAccumulator = struct {
                         }
                     }
                 }
+                for (delta.tool_calls) |tc_delta| {
+                    while (self.tool_calls.items.len <= tc_delta.index) {
+                        try self.tool_calls.append(self.allocator, .{});
+                    }
+                    var slot = &self.tool_calls.items[tc_delta.index];
+                    if (tc_delta.id) |id| {
+                        if (id.len > 0) {
+                            slot.id.clearRetainingCapacity();
+                            try slot.id.appendSlice(self.allocator, id);
+                        }
+                    }
+                    if (tc_delta.function) |func| {
+                        if (func.name) |name| {
+                            if (name.len > 0) try slot.name.appendSlice(self.allocator, name);
+                        }
+                        if (func.arguments) |args| {
+                            if (args.len > 0) try slot.arguments.appendSlice(self.allocator, args);
+                        }
+                    }
+                }
             }
         }
 
@@ -433,11 +571,35 @@ pub const SseAccumulator = struct {
             try allocator.dupe(u8, trimmed_reasoning)
         else
             null;
+        errdefer if (owned_reasoning) |r| allocator.free(r);
+
+        var materialized: std.ArrayList(provider_mod.ToolCall) = .empty;
+        errdefer {
+            for (materialized.items) |tc| tc.deinit(allocator);
+            materialized.deinit(allocator);
+        }
+        for (self.tool_calls.items, 0..) |slot, idx| {
+            if (slot.name.items.len == 0) continue;
+            const id = if (slot.id.items.len > 0)
+                try allocator.dupe(u8, slot.id.items)
+            else
+                try std.fmt.allocPrint(allocator, "call_{d}", .{idx});
+            errdefer allocator.free(id);
+            const name = try allocator.dupe(u8, slot.name.items);
+            errdefer allocator.free(name);
+            const arguments = try allocator.dupe(u8, if (slot.arguments.items.len > 0) slot.arguments.items else "{}");
+            try materialized.append(allocator, .{
+                .id = id,
+                .name = name,
+                .arguments = arguments,
+            });
+        }
 
         return .{
             .model = owned_model,
             .text = owned_text,
             .reasoning = owned_reasoning,
+            .tool_calls = try materialized.toOwnedSlice(allocator),
             .usage = self.usage,
         };
     }
@@ -890,4 +1052,57 @@ test "streams SSE responses over HTTP and falls back cleanly when server returns
 
     try std.testing.expectEqualStrings("full json", json_response.text);
     try std.testing.expectEqualStrings("full json", json_collector.received.items);
+}
+
+test "encodes OpenAI tool schemas and tool messages and parses streaming tool_calls deltas" {
+    const allocator = std.testing.allocator;
+    const calls = [_]provider_mod.ToolCall{
+        .{
+            .id = @constCast("call_1"),
+            .name = @constCast("bash"),
+            .arguments = @constCast("{\"command\":\"pwd\"}"),
+        },
+    };
+    const messages = [_]Message{
+        .{ .role = .user, .content = "where am i?" },
+        .{ .role = .assistant, .content = "", .tool_calls = &calls },
+        .{ .role = .tool, .content = "{\"exit_code\":0,\"stdout\":\"/tmp\\n\"}", .tool_call_id = "call_1", .tool_name = "bash" },
+    };
+    const tools = [_]provider_mod.ToolDefinition{
+        .{
+            .name = "bash",
+            .description = "Run shell command",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}",
+        },
+    };
+
+    const encoded = try encodeChatRequest(allocator, "inkling-2-mini", .{
+        .messages = &messages,
+        .tools = &tools,
+    });
+    defer allocator.free(encoded);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, encoded, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("bash", parsed.value.object.get("tools").?.array.items[0].object.get("function").?.object.get("name").?.string);
+    const wire_msgs = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqualStrings("call_1", wire_msgs[1].object.get("tool_calls").?.array.items[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("call_1", wire_msgs[2].object.get("tool_call_id").?.string);
+
+    var sse = SseAccumulator.init(allocator);
+    defer sse.deinit();
+    const lines = [_][]const u8{
+        "data: {\"model\":\"inkling-2-mini\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]}}]}",
+        "data: [DONE]",
+    };
+    for (lines) |line| {
+        if (try sse.feedLine(line, null) == .done) break;
+    }
+    const response = try sse.toResponse(allocator, "fallback");
+    defer response.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), response.tool_calls.len);
+    try std.testing.expectEqualStrings("call_9", response.tool_calls[0].id);
+    try std.testing.expectEqualStrings("bash", response.tool_calls[0].name);
+    try std.testing.expectEqualStrings("{\"command\":\"ls\"}", response.tool_calls[0].arguments);
 }
