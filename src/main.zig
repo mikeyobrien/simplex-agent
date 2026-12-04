@@ -658,11 +658,21 @@ const Runtime = struct {
                     outcome.dirty = true;
                 }
             },
+            .paste_start => {
+                if (!self.worker.isBusy()) {
+                    self.app.beginPaste();
+                }
+            },
+            .paste_end => {
+                if (try self.app.finishPaste()) {
+                    outcome.dirty = true;
+                }
+            },
             .paste_clipboard => {
                 if (!self.worker.isBusy()) {
                     if (readClipboard(self.allocator, self.io)) |text| {
                         defer self.allocator.free(text);
-                        if (self.app.addPendingSlice(text)) {
+                        if (try self.app.addPastedText(text)) {
                             outcome.dirty = true;
                         }
                     }

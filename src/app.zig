@@ -113,6 +113,16 @@ pub const MouseAction = enum {
     release,
 };
 
+const PastedBlock = struct {
+    marker: []u8,
+    content: []u8,
+
+    fn deinit(self: PastedBlock, allocator: std.mem.Allocator) void {
+        allocator.free(self.marker);
+        allocator.free(self.content);
+    }
+};
+
 pub const App = struct {
     pub const header = [2][]const u8{
         "simplex chat",
@@ -142,6 +152,10 @@ pub const App = struct {
     last_tool_tick_sec: ?u64 = null,
     pending: [max_pending]u8 = undefined,
     pending_len: usize = 0,
+    pasted_blocks: std.ArrayList(PastedBlock) = .empty,
+    next_paste_id: usize = 1,
+    paste_active: bool = false,
+    paste_buffer: std.ArrayList(u8) = .empty,
     activity: Activity = .idle,
     scratch: [max_line]u8 = undefined,
     scratch_len: usize = 0,
@@ -163,6 +177,9 @@ pub const App = struct {
         self.annotations.deinit(self.allocator);
         self.clearRenderedRows();
         self.rendered_rows.deinit(self.allocator);
+        for (self.pasted_blocks.items) |block| block.deinit(self.allocator);
+        self.pasted_blocks.deinit(self.allocator);
+        self.paste_buffer.deinit(self.allocator);
         self.highlight_scratch.deinit(self.allocator);
     }
 
@@ -356,7 +373,9 @@ pub const App = struct {
         const sel = self.selection orelse return false;
         if (sel.isCollapsed()) return false;
 
-        const note_text = std.mem.trim(u8, self.pendingText(), " \t\r\n");
+        const expanded_note = try self.expandPendingText(self.allocator);
+        defer self.allocator.free(expanded_note);
+        const note_text = std.mem.trim(u8, expanded_note, " \t\r\n");
         if (note_text.len == 0) return false;
 
         const quote = (try self.extractSelectedExcerpt(self.allocator)) orelse return false;
@@ -387,7 +406,9 @@ pub const App = struct {
     pub fn takePendingReview(self: *App, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
         if (self.pendingAnnotationCount() == 0) return null;
 
-        const prompt = try annotations_mod.formatReviewPrompt(allocator, self.annotations.items, self.pendingText());
+        const expanded = try self.expandPendingText(allocator);
+        defer allocator.free(expanded);
+        const prompt = try annotations_mod.formatReviewPrompt(allocator, self.annotations.items, expanded);
         errdefer allocator.free(prompt);
 
         for (self.annotations.items) |*annotation| {
@@ -876,9 +897,102 @@ pub const App = struct {
     }
 
     pub fn addPendingByte(self: *App, byte: u8) void {
+        if (self.paste_active) {
+            self.paste_buffer.append(self.allocator, byte) catch {};
+            return;
+        }
         if (self.pending_len == max_pending) return;
         self.pending[self.pending_len] = byte;
         self.pending_len += 1;
+    }
+
+    pub fn beginPaste(self: *App) void {
+        self.paste_active = true;
+        self.paste_buffer.clearRetainingCapacity();
+    }
+
+    pub fn finishPaste(self: *App) error{OutOfMemory}!bool {
+        if (!self.paste_active) return false;
+        self.paste_active = false;
+        const captured = try self.paste_buffer.toOwnedSlice(self.allocator);
+        defer self.allocator.free(captured);
+        return self.addPastedText(captured);
+    }
+
+    pub fn addPastedText(self: *App, text: []const u8) error{OutOfMemory}!bool {
+        var normalized: std.ArrayList(u8) = .empty;
+        defer normalized.deinit(self.allocator);
+
+        var newlines: usize = 0;
+        var index: usize = 0;
+        while (index < text.len) : (index += 1) {
+            const byte = text[index];
+            if (byte == '\r') {
+                if (index + 1 < text.len and text[index + 1] == '\n') index += 1;
+                try normalized.append(self.allocator, '\n');
+                newlines += 1;
+            } else if (byte == '\n') {
+                try normalized.append(self.allocator, '\n');
+                newlines += 1;
+            } else if (byte == '\t' or (byte >= 32 and byte <= 126) or byte >= 0x80) {
+                try normalized.append(self.allocator, byte);
+            }
+        }
+
+        if (normalized.items.len == 0) return false;
+        if (newlines == 0) {
+            return self.addPendingSlice(normalized.items);
+        }
+
+        const paste_id = self.next_paste_id;
+        const unit = if (newlines == 1) "line" else "lines";
+        const marker = try std.fmt.allocPrint(self.allocator, "[paste #{d} +{d} {s}]", .{ paste_id, newlines, unit });
+        errdefer self.allocator.free(marker);
+
+        if (self.pending_len + marker.len > max_pending) {
+            self.allocator.free(marker);
+            return false;
+        }
+
+        const content = try normalized.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(content);
+
+        try self.pasted_blocks.append(self.allocator, .{
+            .marker = marker,
+            .content = content,
+        });
+        self.next_paste_id += 1;
+
+        @memcpy(self.pending[self.pending_len .. self.pending_len + marker.len], marker);
+        self.pending_len += marker.len;
+        return true;
+    }
+
+    pub fn expandPendingText(self: *const App, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+        const raw = self.pendingText();
+        if (self.pasted_blocks.items.len == 0) return allocator.dupe(u8, raw);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+
+        var index: usize = 0;
+        while (index < raw.len) {
+            var matched: ?PastedBlock = null;
+            for (self.pasted_blocks.items) |block| {
+                if (std.mem.startsWith(u8, raw[index..], block.marker)) {
+                    matched = block;
+                    break;
+                }
+            }
+            if (matched) |block| {
+                try out.appendSlice(allocator, block.content);
+                index += block.marker.len;
+            } else {
+                try out.append(allocator, raw[index]);
+                index += 1;
+            }
+        }
+        return out.toOwnedSlice(allocator);
     }
 
     pub fn addPendingSlice(self: *App, text: []const u8) bool {
@@ -900,6 +1014,20 @@ pub const App = struct {
 
     pub fn backspace(self: *App) void {
         if (self.pending_len == 0) return;
+
+        const current = self.pending[0..self.pending_len];
+        var idx = self.pasted_blocks.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const block = self.pasted_blocks.items[idx];
+            if (std.mem.endsWith(u8, current, block.marker)) {
+                self.pending_len -= block.marker.len;
+                const removed = self.pasted_blocks.orderedRemove(idx);
+                removed.deinit(self.allocator);
+                return;
+            }
+        }
+
         self.pending_len -= 1;
         while (self.pending_len > 0 and (self.pending[self.pending_len] & 0xC0) == 0x80) {
             self.pending_len -= 1;
@@ -908,6 +1036,11 @@ pub const App = struct {
 
     pub fn clearPending(self: *App) void {
         self.pending_len = 0;
+        self.paste_active = false;
+        self.paste_buffer.clearRetainingCapacity();
+        for (self.pasted_blocks.items) |block| block.deinit(self.allocator);
+        self.pasted_blocks.clearRetainingCapacity();
+        self.next_paste_id = 1;
     }
 
     pub fn clearTranscript(self: *App) void {
@@ -1292,6 +1425,32 @@ test "renders multiline UTF-8 pasted input safely on one prompt row and backspac
     try std.testing.expectEqualStrings("line 1\n“café", app.pendingText());
     app.backspace();
     try std.testing.expectEqualStrings("line 1\n“caf", app.pendingText());
+}
+
+test "collapses multiline pastes into [paste #N +M lines] markers, expands on submit, and backspaces atomically" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    for ("Explain: ") |b| app.addPendingByte(b);
+    app.beginPaste();
+    const snippet = "line 1\r\nline 2\nline 3\nline 4";
+    for (snippet) |b| app.addPendingByte(b);
+    try std.testing.expect(try app.finishPaste());
+
+    try std.testing.expectEqualStrings("Explain: [paste #1 +3 lines]", app.pendingText());
+    try std.testing.expectEqualStrings("> Explain: [paste #1 +3 lines]", app.pendingLine(60));
+
+    const expanded = try app.expandPendingText(allocator);
+    defer allocator.free(expanded);
+    try std.testing.expectEqualStrings("Explain: line 1\nline 2\nline 3\nline 4", expanded);
+
+    app.backspace();
+    try std.testing.expectEqualStrings("Explain: ", app.pendingText());
+    try std.testing.expectEqual(@as(usize, 0), app.pasted_blocks.items.len);
+
+    try std.testing.expect(try app.addPastedText("single line stays inline"));
+    try std.testing.expectEqualStrings("Explain: single line stays inline", app.pendingText());
 }
 
 test "replays stored answer at a narrower width without mutating original text" {

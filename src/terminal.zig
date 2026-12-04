@@ -55,6 +55,8 @@ pub const Event = union(enum) {
     backspace,
     submit,
     toggle_tools,
+    paste_start,
+    paste_end,
     paste_clipboard,
     escape,
     quit,
@@ -224,6 +226,7 @@ pub const Terminal = struct {
                 self.paste_saw_cr = false;
                 if (decodePasteEscape(&self.input, self.stdin_fd)) {
                     self.in_paste = false;
+                    return .paste_end;
                 }
                 return .ignored;
             }
@@ -343,11 +346,11 @@ fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t, in_paste: *b
         if (final_byte == '~') {
             if (std.mem.eql(u8, params[0..param_len], "200")) {
                 in_paste.* = true;
-                return .ignored;
+                return .paste_start;
             }
             if (std.mem.eql(u8, params[0..param_len], "201")) {
                 in_paste.* = false;
-                return .ignored;
+                return .paste_end;
             }
         }
 
@@ -636,11 +639,15 @@ test "decodes bracketed paste with multiline CRLF, UTF-8, and embedded Ctrl-C wi
 
     var collected: std.ArrayList(u8) = .empty;
     defer collected.deinit(std.testing.allocator);
+    var saw_paste_start = false;
+    var saw_paste_end = false;
     var saw_submit = false;
     var saw_quit = false;
 
     while (terminal.tryNextBufferedEvent()) |ev| {
         switch (ev) {
+            .paste_start => saw_paste_start = true,
+            .paste_end => saw_paste_end = true,
             .char => |b| try collected.append(std.testing.allocator, b),
             .submit => saw_submit = true,
             .quit => saw_quit = true,
@@ -648,6 +655,8 @@ test "decodes bracketed paste with multiline CRLF, UTF-8, and embedded Ctrl-C wi
         }
     }
 
+    try std.testing.expect(saw_paste_start);
+    try std.testing.expect(saw_paste_end);
     try std.testing.expect(!saw_quit);
     try std.testing.expect(saw_submit);
     try std.testing.expect(!terminal.in_paste);

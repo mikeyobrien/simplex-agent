@@ -153,7 +153,10 @@ pub const Session = struct {
         const text = app.pendingText();
         if (text.len == 0) return false;
 
-        try self.appendHistory(.user, text);
+        const expanded = try app.expandPendingText(self.allocator);
+        defer self.allocator.free(expanded);
+
+        try self.appendHistory(.user, expanded);
         try app.send();
         app.setBusy(true);
         return true;

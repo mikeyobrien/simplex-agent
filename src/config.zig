@@ -446,6 +446,7 @@ test "setKeyInFile persists valid keys, preserves sibling keys, unsets cleanly, 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
+    try tmp.dir.createDirPath(io, ".git");
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_len = try tmp.dir.realPath(io, &root_buf);
     const cfg_path = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], ".simplex", "config.json" });
