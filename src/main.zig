@@ -301,6 +301,9 @@ const Runtime = struct {
             outcome.dirty = true;
         }
         if (self.worker.isBusy()) {
+            if (self.app.tickBusyClock(now_ms)) {
+                outcome.dirty = true;
+            }
             if (self.app.tickToolCards(now_ms)) {
                 outcome.dirty = true;
             }
@@ -373,7 +376,9 @@ const Runtime = struct {
             try self.worker.start(self.io, self.session, self.app, self.provider);
         if (started) {
             self.persistPromptHistory(raw_expanded);
-            self.last_spinner_ms = self.nowMs();
+            const now_ms = self.nowMs();
+            self.app.startBusyClock(now_ms);
+            self.last_spinner_ms = now_ms;
             outcome.dirty = true;
         }
     }
@@ -399,7 +404,9 @@ const Runtime = struct {
                     expanded.model_text,
                 )) {
                     self.persistPromptHistory(expanded.display_text);
-                    self.last_spinner_ms = self.nowMs();
+                    const now_ms = self.nowMs();
+                    self.app.startBusyClock(now_ms);
+                    self.last_spinner_ms = now_ms;
                     outcome.dirty = true;
                 }
             },
@@ -407,7 +414,9 @@ const Runtime = struct {
                 if (try self.blockIfUnconfigured(outcome)) return;
                 if (try self.worker.start(self.io, self.session, self.app, self.provider)) {
                     self.persistPromptHistory(submitted_snapshot);
-                    self.last_spinner_ms = self.nowMs();
+                    const now_ms = self.nowMs();
+                    self.app.startBusyClock(now_ms);
+                    self.last_spinner_ms = now_ms;
                     outcome.dirty = true;
                 }
             },

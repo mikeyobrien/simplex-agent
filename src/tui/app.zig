@@ -91,6 +91,8 @@ const Activity = union(enum) {
     working: struct {
         frame: usize = 0,
         phase: BusyPhase = .working,
+        started_at_ms: ?i64 = null,
+        elapsed_ms: u64 = 0,
     },
 };
 
@@ -399,6 +401,46 @@ pub const App = struct {
             .idle => {},
             .working => |*state| {
                 state.frame = (state.frame + 1) % spinner_frames.len;
+                self.spinner_revision += 1;
+            },
+        }
+    }
+
+    pub fn startBusyClock(self: *App, now_ms: i64) void {
+        switch (self.activity) {
+            .idle => {},
+            .working => |*state| {
+                state.started_at_ms = now_ms;
+                state.elapsed_ms = 0;
+                self.spinner_revision += 1;
+            },
+        }
+    }
+
+    pub fn tickBusyClock(self: *App, now_ms: i64) bool {
+        switch (self.activity) {
+            .idle => return false,
+            .working => |*state| {
+                const start_ms = state.started_at_ms orelse {
+                    state.started_at_ms = now_ms;
+                    return false;
+                };
+                const next_ms: u64 = if (now_ms > start_ms) @intCast(now_ms - start_ms) else 0;
+                const prev_sec = state.elapsed_ms / 1000;
+                const next_sec = next_ms / 1000;
+                state.elapsed_ms = next_ms;
+                if (next_sec == prev_sec) return false;
+                self.spinner_revision += 1;
+                return true;
+            },
+        }
+    }
+
+    pub fn setBusyElapsedMs(self: *App, elapsed_ms: u64) void {
+        switch (self.activity) {
+            .idle => {},
+            .working => |*state| {
+                state.elapsed_ms = elapsed_ms;
                 self.spinner_revision += 1;
             },
         }
@@ -1164,7 +1206,7 @@ pub const App = struct {
                 }
                 break :blk self.plainSeparatorLine(cols);
             },
-            .working => |state| self.workingSeparatorLine(cols, spinner_frames[state.frame], state.phase, below),
+            .working => |state| self.workingSeparatorLine(cols, spinner_frames[state.frame], state.phase, state.elapsed_ms, below),
         };
     }
 
@@ -1273,16 +1315,41 @@ pub const App = struct {
         return line.written();
     }
 
-    fn workingSeparatorLine(self: *App, cols: usize, spinner: []const u8, phase: BusyPhase, below: usize) []const u8 {
+    fn formatLiveElapsed(buf: []u8, elapsed_ms: u64) []const u8 {
+        const seconds = elapsed_ms / 1000;
+        if (seconds < 60) {
+            return std.fmt.bufPrint(buf, "{d}s", .{seconds}) catch "0s";
+        }
+        const minutes = seconds / 60;
+        const rem_sec = seconds % 60;
+        if (minutes < 60) {
+            return std.fmt.bufPrint(buf, "{d}m {d:0>2}s", .{ minutes, rem_sec }) catch "0s";
+        }
+        const hours = minutes / 60;
+        const rem_min = minutes % 60;
+        return std.fmt.bufPrint(buf, "{d}h {d:0>2}m", .{ hours, rem_min }) catch "0s";
+    }
+
+    fn workingSeparatorLine(self: *App, cols: usize, spinner: []const u8, phase: BusyPhase, elapsed_ms: u64, below: usize) []const u8 {
         const status_word = if (phase == .thinking) thinking_label else working_label;
+        var elapsed_buf: [24]u8 = undefined;
+        const elapsed = formatLiveElapsed(&elapsed_buf, elapsed_ms);
+        var status_buf: [48]u8 = undefined;
+        const status_with_elapsed = std.fmt.bufPrint(&status_buf, "{s} ({s})", .{ status_word, elapsed }) catch status_word;
+
         if (below > 0) {
-            var label_buf: [96]u8 = undefined;
+            var label_buf: [128]u8 = undefined;
             const full_label = if (self.parked_count > 0)
-                std.fmt.bufPrint(&label_buf, "{s} {s} · {d} parked · ↓ {d} more", .{ spinner, status_word, self.parked_count, below }) catch status_word
+                std.fmt.bufPrint(&label_buf, "{s} {s} · {d} parked · ↓ {d} more", .{ spinner, status_with_elapsed, self.parked_count, below }) catch status_with_elapsed
             else
-                std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, status_word, below }) catch status_word;
+                std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, status_with_elapsed, below }) catch status_with_elapsed;
             if (fitsLabeledSeparator(cols, full_label)) {
                 return self.renderLabeledSeparator(cols, full_label, true);
+            }
+
+            const short_elapsed_label = std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, status_with_elapsed, below }) catch status_with_elapsed;
+            if (fitsLabeledSeparator(cols, short_elapsed_label)) {
+                return self.renderLabeledSeparator(cols, short_elapsed_label, true);
             }
 
             const short_label = std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, status_word, below }) catch status_word;
@@ -1292,14 +1359,23 @@ pub const App = struct {
         }
 
         if (self.parked_count > 0) {
-            var parked_buf: [64]u8 = undefined;
+            var parked_buf: [96]u8 = undefined;
+            const parked_elapsed_label = std.fmt.bufPrint(&parked_buf, "{s} {s} · {d} parked", .{ spinner, status_with_elapsed, self.parked_count }) catch status_with_elapsed;
+            if (fitsLabeledSeparator(cols, parked_elapsed_label)) {
+                return self.renderLabeledSeparator(cols, parked_elapsed_label, true);
+            }
             const parked_label = std.fmt.bufPrint(&parked_buf, "{s} {s} · {d} parked", .{ spinner, status_word, self.parked_count }) catch status_word;
             if (fitsLabeledSeparator(cols, parked_label)) {
                 return self.renderLabeledSeparator(cols, parked_label, true);
             }
         }
 
-        var label_buf: [32]u8 = undefined;
+        var label_buf: [64]u8 = undefined;
+        const elapsed_label = std.fmt.bufPrint(&label_buf, "{s} {s}", .{ spinner, status_with_elapsed }) catch status_with_elapsed;
+        if (fitsLabeledSeparator(cols, elapsed_label)) {
+            return self.renderLabeledSeparator(cols, elapsed_label, true);
+        }
+
         const label = std.fmt.bufPrint(&label_buf, "{s} {s}", .{ spinner, status_word }) catch status_word;
         if (!fitsLabeledSeparator(cols, label)) {
             return self.compactWorkingSeparatorLine(cols, spinner, status_word);
@@ -2448,8 +2524,8 @@ test "working separator updates remaining line count live as streamed blocks gro
     defer std.testing.allocator.free(sep_after_block1);
     const below1 = app.rowsBelowViewport(window);
     try std.testing.expect(below1 > 0);
-    var expected1: [32]u8 = undefined;
-    const expected1_str = try std.fmt.bufPrint(&expected1, "Working · ↓ {d} more", .{below1});
+    var expected1: [48]u8 = undefined;
+    const expected1_str = try std.fmt.bufPrint(&expected1, "Working (0s) · ↓ {d} more", .{below1});
     try std.testing.expect(std.mem.indexOf(u8, sep_after_block1, expected1_str) != null);
 
     _ = try app.upsertStreamingAssistant(idx, "```text\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12\n13\n14\n```");
@@ -2458,9 +2534,31 @@ test "working separator updates remaining line count live as streamed blocks gro
     defer std.testing.allocator.free(sep_after_block2);
     const below2 = app.rowsBelowViewport(window);
     try std.testing.expect(below2 > below1);
-    var expected2: [32]u8 = undefined;
-    const expected2_str = try std.fmt.bufPrint(&expected2, "Working · ↓ {d} more", .{below2});
+    var expected2: [48]u8 = undefined;
+    const expected2_str = try std.fmt.bufPrint(&expected2, "Working (0s) · ↓ {d} more", .{below2});
     try std.testing.expect(std.mem.indexOf(u8, sep_after_block2, expected2_str) != null);
+}
+
+test "separator shows live Working and Thinking elapsed time and ticks once per second" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.setColor(false);
+
+    app.setBusy(true);
+    app.startBusyClock(10_000);
+    const rev0 = app.spinner_revision;
+
+    try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(60), "Working (0s)") != null);
+    try std.testing.expect(!app.tickBusyClock(10_500));
+    try std.testing.expectEqual(rev0, app.spinner_revision);
+
+    try std.testing.expect(app.tickBusyClock(14_200));
+    try std.testing.expect(app.spinner_revision > rev0);
+    try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(60), "Working (4s)") != null);
+
+    app.setBusyPhase(.thinking);
+    try std.testing.expect(app.tickBusyClock(75_000));
+    try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(60), "Thinking (1m 05s)") != null);
 }
 
 test "separator displays Thinking during thinking phase and switches back to Working" {
