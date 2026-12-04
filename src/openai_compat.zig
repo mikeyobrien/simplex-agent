@@ -44,6 +44,10 @@ pub const OpenAiCompatProvider = struct {
         const auth_header = try bearerHeaderValue(allocator, self.config.api_key);
         defer if (auth_header) |header| allocator.free(header);
 
+        if (request.stream_sink) |sink| {
+            return self.completeStreaming(allocator, io, url, body, auth_header, sink);
+        }
+
         var client: std.http.Client = .{
             .allocator = allocator,
             .io = io,
@@ -70,6 +74,108 @@ pub const OpenAiCompatProvider = struct {
         try mapHttpStatus(fetch_result.status);
         var response = try parseChatResponse(allocator, self.config.model, response_body.written());
         response.duration_ms = elapsed_ms;
+        return response;
+    }
+
+    fn completeStreaming(
+        self: *const OpenAiCompatProvider,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        url: []const u8,
+        body: []const u8,
+        auth_header: ?[]const u8,
+        sink: provider_mod.StreamSink,
+    ) ChatProvider.Error!ChatResponse {
+        const uri = std.Uri.parse(url) catch return error.InvalidResponse;
+
+        var client: std.http.Client = .{
+            .allocator = allocator,
+            .io = io,
+        };
+        defer client.deinit();
+
+        const started_at = std.Io.Clock.awake.now(io);
+        var req = client.request(.POST, uri, .{
+            .redirect_behavior = .init(3),
+            .headers = .{
+                .content_type = .{ .override = "application/json" },
+                .authorization = if (auth_header) |header| .{ .override = header } else .omit,
+            },
+            .extra_headers = &.{
+                .{ .name = "accept", .value = "text/event-stream, application/json" },
+            },
+        }) catch |err| return mapRequestError(err);
+        defer req.deinit();
+
+        req.transfer_encoding = .{ .content_length = body.len };
+        var body_writer = req.sendBodyUnflushed(&.{}) catch return error.Unavailable;
+        body_writer.writer.writeAll(body) catch return error.Unavailable;
+        body_writer.end() catch return error.Unavailable;
+        if (req.connection) |conn| {
+            conn.flush() catch return error.Unavailable;
+        }
+
+        var redirect_buf: [4096]u8 = undefined;
+        var http_response = req.receiveHead(&redirect_buf) catch |err| return mapReceiveHeadError(err);
+        try mapHttpStatus(http_response.head.status);
+        const is_event_stream = isEventStreamContentType(http_response.head.content_type);
+
+        const decompress_buffer: []u8 = switch (http_response.head.content_encoding) {
+            .identity => &.{},
+            .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
+            .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
+            .compress => return error.InvalidResponse,
+        };
+        defer if (decompress_buffer.len > 0) allocator.free(decompress_buffer);
+
+        var transfer_buffer: [256]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        const reader = http_response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+
+        if (!is_event_stream) {
+            var response_body: std.Io.Writer.Allocating = .init(allocator);
+            defer response_body.deinit();
+            _ = reader.streamRemaining(&response_body.writer) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+                error.ReadFailed => return error.Unavailable,
+            };
+            var response = try parseChatResponse(allocator, self.config.model, response_body.written());
+            errdefer response.deinit(allocator);
+            if (response.text.len > 0 and !sink.emit(response.text)) {
+                return error.Cancelled;
+            }
+            const elapsed_ms_signed = started_at.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+            response.duration_ms = if (elapsed_ms_signed > 0) @intCast(elapsed_ms_signed) else 0;
+            return response;
+        }
+
+        var sse = SseAccumulator.init(allocator);
+        defer sse.deinit();
+
+        var line_buf: std.Io.Writer.Allocating = .init(allocator);
+        defer line_buf.deinit();
+
+        while (true) {
+            line_buf.clearRetainingCapacity();
+            _ = reader.streamDelimiterEnding(&line_buf.writer, '\n') catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+                error.ReadFailed => return error.Unavailable,
+            };
+            const hit_delimiter = reader.seek < reader.end;
+            if (hit_delimiter) reader.toss(1);
+
+            const line = std.mem.trimEnd(u8, line_buf.written(), "\r");
+            if (line.len > 0) {
+                const status = try sse.feedLine(line, sink);
+                if (status == .done) break;
+            }
+
+            if (!hit_delimiter) break;
+        }
+
+        var response = try sse.toResponse(allocator, self.config.model);
+        const elapsed_ms_signed = started_at.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+        response.duration_ms = if (elapsed_ms_signed > 0) @intCast(elapsed_ms_signed) else 0;
         return response;
     }
 
@@ -118,6 +224,7 @@ pub fn encodeChatRequest(
     const payload: WireChatRequest = .{
         .model = model,
         .messages = wire_messages,
+        .stream = request.stream_sink != null,
     };
     return std.json.Stringify.valueAlloc(allocator, payload, .{});
 }
@@ -209,6 +316,158 @@ fn bearerHeaderValue(allocator: std.mem.Allocator, api_key: ?[]const u8) error{O
     const key = api_key orelse return null;
     if (key.len == 0) return null;
     return try std.fmt.allocPrint(allocator, "Bearer {s}", .{key});
+}
+
+const WireStreamDelta = struct {
+    content: ?[]const u8 = null,
+    reasoning: ?[]const u8 = null,
+    reasoning_content: ?[]const u8 = null,
+};
+
+const WireStreamChoice = struct {
+    delta: ?WireStreamDelta = null,
+};
+
+const WireStreamChunk = struct {
+    model: ?[]const u8 = null,
+    choices: []const WireStreamChoice = &.{},
+    usage: ?WireUsage = null,
+};
+
+const SseLineStatus = enum {
+    more,
+    done,
+};
+
+pub const SseAccumulator = struct {
+    allocator: std.mem.Allocator,
+    model: ?[]u8 = null,
+    text: std.ArrayList(u8) = .empty,
+    reasoning: std.ArrayList(u8) = .empty,
+    usage: provider_mod.Usage = .{},
+    saw_chunk: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator) SseAccumulator {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *SseAccumulator) void {
+        if (self.model) |model| self.allocator.free(model);
+        self.text.deinit(self.allocator);
+        self.reasoning.deinit(self.allocator);
+    }
+
+    pub fn feedLine(
+        self: *SseAccumulator,
+        line: []const u8,
+        sink: ?provider_mod.StreamSink,
+    ) ChatProvider.Error!SseLineStatus {
+        const trimmed = std.mem.trimEnd(u8, line, "\r");
+        if (trimmed.len == 0 or trimmed[0] == ':') return .more;
+        if (!std.mem.startsWith(u8, trimmed, "data:")) return .more;
+
+        const payload = std.mem.trim(u8, trimmed["data:".len..], " \t");
+        if (payload.len == 0) return .more;
+        if (std.mem.eql(u8, payload, "[DONE]")) return .done;
+
+        const parsed = std.json.parseFromSlice(WireStreamChunk, self.allocator, payload, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidResponse,
+        };
+        defer parsed.deinit();
+
+        self.saw_chunk = true;
+
+        if (parsed.value.model) |model| {
+            if (model.len > 0 and self.model == null) {
+                self.model = try self.allocator.dupe(u8, model);
+            }
+        }
+
+        if (parsed.value.usage) |u| {
+            self.usage = .{
+                .prompt_tokens = u.prompt_tokens,
+                .completion_tokens = u.completion_tokens,
+                .reasoning_tokens = if (u.completion_tokens_details) |d| d.reasoning_tokens else null,
+            };
+        }
+
+        if (parsed.value.choices.len > 0) {
+            if (parsed.value.choices[0].delta) |delta| {
+                if (delta.reasoning orelse delta.reasoning_content) |reasoning_chunk| {
+                    if (reasoning_chunk.len > 0) {
+                        try self.reasoning.appendSlice(self.allocator, reasoning_chunk);
+                    }
+                }
+                if (delta.content) |content_chunk| {
+                    if (content_chunk.len > 0) {
+                        try self.text.appendSlice(self.allocator, content_chunk);
+                        if (sink) |active_sink| {
+                            if (!active_sink.emit(content_chunk)) return error.Cancelled;
+                        }
+                    }
+                }
+            }
+        }
+
+        return .more;
+    }
+
+    pub fn toResponse(
+        self: *SseAccumulator,
+        allocator: std.mem.Allocator,
+        fallback_model: []const u8,
+    ) ChatProvider.Error!ChatResponse {
+        if (!self.saw_chunk) return error.InvalidResponse;
+
+        const model_name = self.model orelse fallback_model;
+        const owned_model = try allocator.dupe(u8, model_name);
+        errdefer allocator.free(owned_model);
+        const owned_text = try allocator.dupe(u8, self.text.items);
+        errdefer allocator.free(owned_text);
+
+        const trimmed_reasoning = std.mem.trim(u8, self.reasoning.items, " \t\r\n");
+        const owned_reasoning = if (trimmed_reasoning.len > 0)
+            try allocator.dupe(u8, trimmed_reasoning)
+        else
+            null;
+
+        return .{
+            .model = owned_model,
+            .text = owned_text,
+            .reasoning = owned_reasoning,
+            .usage = self.usage,
+        };
+    }
+};
+
+fn isEventStreamContentType(content_type: ?[]const u8) bool {
+    const raw = content_type orelse return false;
+    return std.ascii.startsWithIgnoreCase(std.mem.trimStart(u8, raw, " \t"), "text/event-stream");
+}
+
+fn mapRequestError(err: std.http.Client.RequestError) ChatProvider.Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Cancelled,
+        error.UnsupportedUriScheme,
+        error.UriMissingHost,
+        => error.InvalidResponse,
+        else => error.Unavailable,
+    };
+}
+
+fn mapReceiveHeadError(err: std.http.Client.Request.ReceiveHeadError) ChatProvider.Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Cancelled,
+        error.UnsupportedUriScheme,
+        error.UriMissingHost,
+        => error.InvalidResponse,
+        else => error.Unavailable,
+    };
 }
 
 fn mapFetchError(err: std.http.Client.FetchError) ChatProvider.Error {
@@ -359,6 +618,7 @@ const StubHttpServer = struct {
     io: std.Io,
     status: std.http.Status,
     response_body: []const u8,
+    response_content_type: []const u8 = "application/json",
     received_method: ?std.http.Method = null,
     received_target: [128]u8 = undefined,
     received_target_len: usize = 0,
@@ -424,7 +684,7 @@ const StubHttpServer = struct {
         request.respond(self.response_body, .{
             .status = self.status,
             .extra_headers = &.{
-                .{ .name = "content-type", .value = "application/json" },
+                .{ .name = "content-type", .value = self.response_content_type },
             },
         }) catch {};
     }
@@ -495,4 +755,139 @@ test "returns Unauthorized when HTTP endpoint responds with 401" {
         provider.complete(allocator, io, .{ .messages = &messages }),
     );
     server_thread.join();
+}
+
+test "SSE accumulator streams content deltas, preserves reasoning, and honors sink cancellation" {
+    const allocator = std.testing.allocator;
+    const SinkCollector = struct {
+        out: std.ArrayList(u8) = .empty,
+        allocator: std.mem.Allocator,
+        cancel_after: ?usize = null,
+
+        fn onDelta(ctx: *anyopaque, chunk: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.out.appendSlice(self.allocator, chunk) catch return false;
+            if (self.cancel_after) |limit| {
+                if (self.out.items.len >= limit) return false;
+            }
+            return true;
+        }
+    };
+
+    var collector = SinkCollector{ .allocator = allocator };
+    defer collector.out.deinit(allocator);
+    const sink = provider_mod.StreamSink{
+        .ctx = &collector,
+        .onDelta = SinkCollector.onDelta,
+    };
+
+    const messages = [_]Message{.{ .role = .user, .content = "hi" }};
+    const encoded = try encodeChatRequest(allocator, "inkling-2-mini", .{
+        .messages = &messages,
+        .stream_sink = sink,
+    });
+    defer allocator.free(encoded);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"stream\":true") != null);
+
+    var sse = SseAccumulator.init(allocator);
+    defer sse.deinit();
+
+    const lines = [_][]const u8{
+        ": keepalive",
+        "data: {\"model\":\"inkling-2-mini\",\"choices\":[{\"delta\":{\"reasoning\":\"think \"}}]}",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"First block.\\n\\n\"}}]}",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Second block.\"}}]}",
+        "data: [DONE]",
+    };
+    for (lines) |line| {
+        const status = try sse.feedLine(line, sink);
+        if (status == .done) break;
+    }
+
+    const response = try sse.toResponse(allocator, "fallback");
+    defer response.deinit(allocator);
+
+    try std.testing.expectEqualStrings("inkling-2-mini", response.model);
+    try std.testing.expectEqualStrings("First block.\n\nSecond block.", response.text);
+    try std.testing.expectEqualStrings("First block.\n\nSecond block.", collector.out.items);
+    try std.testing.expectEqualStrings("think", response.reasoning.?);
+
+    var cancel_collector = SinkCollector{ .allocator = allocator, .cancel_after = 3 };
+    defer cancel_collector.out.deinit(allocator);
+    const cancel_sink = provider_mod.StreamSink{
+        .ctx = &cancel_collector,
+        .onDelta = SinkCollector.onDelta,
+    };
+    var cancel_sse = SseAccumulator.init(allocator);
+    defer cancel_sse.deinit();
+    try std.testing.expectError(
+        error.Cancelled,
+        cancel_sse.feedLine("data: {\"choices\":[{\"delta\":{\"content\":\"abort\"}}]}", cancel_sink),
+    );
+}
+
+test "streams SSE responses over HTTP and falls back cleanly when server returns JSON" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Collector = struct {
+        allocator: std.mem.Allocator,
+        received: std.ArrayList(u8) = .empty,
+
+        fn onDelta(ctx: *anyopaque, chunk: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.received.appendSlice(self.allocator, chunk) catch return false;
+            return true;
+        }
+    };
+
+    const sse_body =
+        "data: {\"model\":\"inkling-2-mini\",\"choices\":[{\"delta\":{\"content\":\"Block 1.\\n\\n\"}}]}\n\n" ++
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Block 2.\"}}]}\n\n" ++
+        "data: [DONE]\n\n";
+
+    var sse_stub = try StubHttpServer.start(io, .ok, sse_body);
+    sse_stub.response_content_type = "text/event-stream; charset=utf-8";
+    defer sse_stub.deinit();
+
+    const sse_thread = try std.Thread.spawn(.{}, StubHttpServer.serveOnce, .{&sse_stub});
+    var url_buf: [64]u8 = undefined;
+    const sse_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1", .{sse_stub.port()});
+
+    var sse_provider = OpenAiCompatProvider.init(.{ .base_url = sse_url, .model = "fallback" });
+    var sse_collector = Collector{ .allocator = allocator };
+    defer sse_collector.received.deinit(allocator);
+
+    const messages = [_]Message{.{ .role = .user, .content = "hi" }};
+    const sse_response = try sse_provider.chatProvider().complete(allocator, io, .{
+        .messages = &messages,
+        .stream_sink = .{ .ctx = &sse_collector, .onDelta = Collector.onDelta },
+    });
+    defer sse_response.deinit(allocator);
+    sse_thread.join();
+
+    try std.testing.expectEqualStrings("inkling-2-mini", sse_response.model);
+    try std.testing.expectEqualStrings("Block 1.\n\nBlock 2.", sse_response.text);
+    try std.testing.expectEqualStrings("Block 1.\n\nBlock 2.", sse_collector.received.items);
+
+    const json_body = "{\"model\":\"qwen2.5\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"full json\"}}]}";
+    var json_stub = try StubHttpServer.start(io, .ok, json_body);
+    defer json_stub.deinit();
+
+    const json_thread = try std.Thread.spawn(.{}, StubHttpServer.serveOnce, .{&json_stub});
+    const json_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1", .{json_stub.port()});
+
+    var json_provider = OpenAiCompatProvider.init(.{ .base_url = json_url, .model = "fallback" });
+    var json_collector = Collector{ .allocator = allocator };
+    defer json_collector.received.deinit(allocator);
+
+    const json_response = try json_provider.chatProvider().complete(allocator, io, .{
+        .messages = &messages,
+        .stream_sink = .{ .ctx = &json_collector, .onDelta = Collector.onDelta },
+    });
+    defer json_response.deinit(allocator);
+    json_thread.join();
+
+    try std.testing.expectEqualStrings("full json", json_response.text);
+    try std.testing.expectEqualStrings("full json", json_collector.received.items);
 }

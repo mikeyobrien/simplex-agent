@@ -1,5 +1,6 @@
 const std = @import("std");
 const app_mod = @import("app.zig");
+const block_stream = @import("block_stream.zig");
 const codeshape_mod = @import("codeshape.zig");
 const provider_mod = @import("provider.zig");
 const screen_mod = @import("screen.zig");
@@ -38,6 +39,7 @@ fn toWireMessages(allocator: std.mem.Allocator, owned: []const OwnedMessage) err
 pub const Session = struct {
     allocator: std.mem.Allocator,
     history: std.ArrayList(OwnedMessage) = .empty,
+    streaming_entry_index: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator) Session {
         return .{ .allocator = allocator };
@@ -51,6 +53,7 @@ pub const Session = struct {
     }
 
     pub fn beginTurn(self: *Session, app: *App) error{OutOfMemory}!bool {
+        self.streaming_entry_index = null;
         const pending_notes = app.pendingAnnotationCount();
         if (pending_notes > 0) {
             const summary = try self.allocator.dupe(u8, std.mem.trim(u8, app.pendingText(), " \t\r\n"));
@@ -89,12 +92,20 @@ pub const Session = struct {
         try self.applyResult(app, result);
     }
 
+    pub fn applyStreamingPrefix(self: *Session, app: *App, text: []const u8) error{OutOfMemory}!void {
+        const trimmed = std.mem.trimEnd(u8, text, "\r\n");
+        if (trimmed.len == 0) return;
+        self.streaming_entry_index = try app.upsertStreamingAssistant(self.streaming_entry_index, trimmed);
+    }
+
     pub fn applyResult(
         self: *Session,
         app: *App,
         result: ChatProvider.Error!ChatResponse,
     ) error{OutOfMemory}!void {
         defer app.setBusy(false);
+        const stream_index = self.streaming_entry_index;
+        self.streaming_entry_index = null;
 
         const response = result catch |err| {
             self.popLastMessage();
@@ -104,10 +115,15 @@ pub const Session = struct {
         defer response.deinit(self.allocator);
 
         try self.appendHistory(.assistant, response.text);
-        try app.appendEntry(.assistant_prose, response.text);
+        if (stream_index) |index| {
+            try app.setEntryText(index, response.text);
+        } else {
+            try app.appendEntry(.assistant_prose, response.text);
+        }
     }
 
     pub fn cancelPendingTurn(self: *Session, app: *App) error{OutOfMemory}!void {
+        self.streaming_entry_index = null;
         self.popLastMessage();
         app.setBusy(false);
         try app.appendEntry(.literal, "[cancelled]");
@@ -153,9 +169,45 @@ const ActiveTurn = struct {
     provider: ChatProvider,
     messages: []OwnedMessage,
     notify_write_fd: std.posix.fd_t,
+    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Io.Mutex = .init,
+    stream_buffer: std.ArrayList(u8) = .empty,
+    committed_len: usize = 0,
+    published_len: usize = 0,
     result: ?(ChatProvider.Error!ChatResponse) = null,
     thread: std.Thread = undefined,
+
+    fn onStreamDelta(ctx: *anyopaque, chunk: []const u8) bool {
+        const self: *ActiveTurn = @ptrCast(@alignCast(ctx));
+        if (self.cancelled.load(.acquire)) return false;
+
+        var should_notify = false;
+        self.mutex.lockUncancelable(self.io);
+        {
+            defer self.mutex.unlock(self.io);
+            self.stream_buffer.appendSlice(self.allocator, chunk) catch return false;
+            const next_committed = block_stream.completedPrefixLen(self.stream_buffer.items);
+            if (next_committed > self.committed_len) {
+                self.committed_len = next_committed;
+                should_notify = true;
+            }
+        }
+        if (should_notify) {
+            WakePipe.notifyFd(self.notify_write_fd);
+        }
+        return !self.cancelled.load(.acquire);
+    }
+
+    fn takeNewCommittedPrefix(self: *ActiveTurn, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        if (self.committed_len <= self.published_len) return null;
+        const copy = try allocator.dupe(u8, self.stream_buffer.items[0..self.committed_len]);
+        self.published_len = self.committed_len;
+        return copy;
+    }
 
     fn run(self: *ActiveTurn) void {
         defer {
@@ -169,7 +221,13 @@ const ActiveTurn = struct {
         };
         defer self.allocator.free(wire);
 
-        self.result = self.provider.complete(self.allocator, self.io, .{ .messages = wire });
+        self.result = self.provider.complete(self.allocator, self.io, .{
+            .messages = wire,
+            .stream_sink = .{
+                .ctx = self,
+                .onDelta = ActiveTurn.onStreamDelta,
+            },
+        });
     }
 
     fn deinit(self: *ActiveTurn) void {
@@ -179,6 +237,7 @@ const ActiveTurn = struct {
             } else |_| {}
             self.result = null;
         }
+        self.stream_buffer.deinit(self.allocator);
         freeOwnedMessages(self.allocator, self.messages);
         self.allocator.destroy(self);
     }
@@ -199,11 +258,13 @@ pub const TurnWorker = struct {
 
     pub fn deinit(self: *TurnWorker) void {
         if (self.active) |turn| {
+            turn.cancelled.store(true, .release);
             turn.thread.join();
             turn.deinit();
             self.active = null;
         }
         for (self.retired.items) |turn| {
+            turn.cancelled.store(true, .release);
             turn.thread.join();
             turn.deinit();
         }
@@ -250,6 +311,7 @@ pub const TurnWorker = struct {
 
     pub fn cancel(self: *TurnWorker, session: *Session, app: *App) error{OutOfMemory}!bool {
         const turn = self.active orelse return false;
+        turn.cancelled.store(true, .release);
         try self.retired.append(self.allocator, turn);
         self.active = null;
         try session.cancelPendingTurn(app);
@@ -261,7 +323,15 @@ pub const TurnWorker = struct {
         self.reapRetired();
 
         const turn = self.active orelse return false;
-        if (!turn.completed.load(.acquire)) return false;
+        var changed = false;
+
+        if (try turn.takeNewCommittedPrefix(self.allocator)) |prefix| {
+            defer self.allocator.free(prefix);
+            try session.applyStreamingPrefix(app, prefix);
+            changed = true;
+        }
+
+        if (!turn.completed.load(.acquire)) return changed;
 
         turn.thread.join();
         self.active = null;
@@ -528,4 +598,83 @@ test "sends batched margin annotations as one model review turn and keeps notes 
     try std.testing.expectEqual(@as(usize, 0), app.pendingAnnotationCount());
     try std.testing.expectEqualStrings("Sent 1 note", app.entryText(2));
     try std.testing.expectEqualStrings("Updated to surface fsync errors cleanly.", app.entryText(app.entryCount() - 1));
+}
+
+test "publishes completed markdown blocks while turn is still streaming and keeps single assistant entry" {
+    const GatedStreamProvider = struct {
+        block1_sent: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release_rest: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{
+                .ptr = self,
+                .vtable = &.{ .complete = completeErased },
+            };
+        }
+
+        fn completeErased(
+            ptr: *anyopaque,
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const sink = request.stream_sink orelse return error.InvalidResponse;
+
+            _ = sink.emit("First completed block.\n\nSecond block ");
+            self.block1_sent.store(true, .release);
+
+            while (!self.release_rest.load(.acquire)) {
+                io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+
+            _ = sink.emit("finished cleanly.");
+            return .{
+                .model = try allocator.dupe(u8, "inkling-2-mini"),
+                .text = try allocator.dupe(u8, "First completed block.\n\nSecond block finished cleanly."),
+            };
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake = GatedStreamProvider{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "stream blocks");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+
+    while (!fake.block1_sent.load(.acquire)) {
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+
+    var poll_fds = [1]std.posix.pollfd{.{
+        .fd = worker.wakeFd().?,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    _ = try std.posix.poll(&poll_fds, 1000);
+    try std.testing.expect(try worker.pollCompletion(&session, &app));
+    try std.testing.expect(worker.isBusy());
+    try std.testing.expectEqual(@as(usize, 2), app.entryCount());
+    try std.testing.expectEqualStrings("First completed block.", app.entryText(1));
+
+    fake.release_rest.store(true, .release);
+    while (worker.isBusy()) {
+        _ = try std.posix.poll(&poll_fds, 1000);
+        _ = try worker.pollCompletion(&session, &app);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), app.entryCount());
+    try std.testing.expectEqualStrings(
+        "First completed block.\n\nSecond block finished cleanly.",
+        app.copyLatest().?,
+    );
+    try std.testing.expectEqual(@as(usize, 2), session.history.items.len);
 }

@@ -19,8 +19,18 @@ pub const Message = struct {
     content: []const u8,
 };
 
+pub const StreamSink = struct {
+    ctx: *anyopaque,
+    onDelta: *const fn (ctx: *anyopaque, chunk: []const u8) bool,
+
+    pub fn emit(self: StreamSink, chunk: []const u8) bool {
+        return self.onDelta(self.ctx, chunk);
+    }
+};
+
 pub const ChatRequest = struct {
     messages: []const Message,
+    stream_sink: ?StreamSink = null,
 };
 
 pub const Usage = struct {
@@ -124,6 +134,7 @@ pub const EmbeddingProvider = struct {
 pub const ScriptedChatProvider = struct {
     pub const Step = union(enum) {
         reply: []const u8,
+        stream: []const []const u8,
         detailed: DetailedReply,
         err: ChatProvider.Error,
     };
@@ -196,9 +207,30 @@ pub const ScriptedChatProvider = struct {
         self.next_index += 1;
 
         return switch (step) {
-            .reply => |text| .{
-                .model = try allocator.dupe(u8, self.model),
-                .text = try allocator.dupe(u8, text),
+            .reply => |text| blk: {
+                if (request.stream_sink) |sink| {
+                    if (text.len > 0 and !sink.emit(text)) return error.Cancelled;
+                }
+                break :blk .{
+                    .model = try allocator.dupe(u8, self.model),
+                    .text = try allocator.dupe(u8, text),
+                };
+            },
+            .stream => |chunks| blk: {
+                var assembled: std.ArrayList(u8) = .empty;
+                errdefer assembled.deinit(allocator);
+                for (chunks) |chunk| {
+                    try assembled.appendSlice(allocator, chunk);
+                    if (request.stream_sink) |sink| {
+                        if (chunk.len > 0 and !sink.emit(chunk)) return error.Cancelled;
+                    }
+                }
+                const owned_model = try allocator.dupe(u8, self.model);
+                errdefer allocator.free(owned_model);
+                break :blk .{
+                    .model = owned_model,
+                    .text = try assembled.toOwnedSlice(allocator),
+                };
             },
             .detailed => |detail| blk: {
                 const owned_model = try allocator.dupe(u8, self.model);

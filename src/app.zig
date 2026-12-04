@@ -799,6 +799,58 @@ pub const App = struct {
         self.version += 1;
     }
 
+    pub fn upsertStreamingAssistant(self: *App, existing_index: ?usize, text: []const u8) error{OutOfMemory}!usize {
+        if (existing_index) |index| {
+            try self.setEntryText(index, text);
+            return index;
+        }
+        const owned = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(owned);
+        try self.entries.append(self.allocator, .{
+            .kind = .assistant_prose,
+            .text = owned,
+        });
+        self.version += 1;
+        return self.entries.items.len - 1;
+    }
+
+    pub fn setEntryText(self: *App, index: usize, text: []const u8) error{OutOfMemory}!void {
+        if (index >= self.entries.items.len) return;
+        const owned = try self.allocator.dupe(u8, text);
+        self.allocator.free(self.entries.items[index].text);
+        self.entries.items[index].text = owned;
+        self.version += 1;
+
+        if (index + 1 == self.entries.items.len and
+            self.entries.items[index].kind != .user_prose and
+            self.rendered_entry_count == self.entries.items.len and
+            !self.needs_full_layout)
+        {
+            self.truncateRenderedFromEntry(index);
+        } else {
+            self.needs_full_layout = true;
+        }
+    }
+
+    fn truncateRenderedFromEntry(self: *App, entry_index: usize) void {
+        while (self.rendered_rows.items.len > 0) {
+            const last = self.rendered_rows.items[self.rendered_rows.items.len - 1];
+            if (last.entry_index != entry_index) break;
+            const popped = self.rendered_rows.pop().?;
+            self.allocator.free(popped.text);
+            self.allocator.free(popped.plain);
+        }
+        if (entry_index > 0 and self.rendered_rows.items.len > 0) {
+            const last = self.rendered_rows.items[self.rendered_rows.items.len - 1];
+            if (last.entry_index == null) {
+                const popped = self.rendered_rows.pop().?;
+                self.allocator.free(popped.text);
+                self.allocator.free(popped.plain);
+            }
+        }
+        self.rendered_entry_count = entry_index;
+    }
+
     fn clearRenderedRows(self: *App) void {
         for (self.rendered_rows.items) |row| {
             self.allocator.free(row.text);
