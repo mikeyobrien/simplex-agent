@@ -122,8 +122,12 @@ pub const App = struct {
     rendered_rows: std.ArrayList(RenderedRow) = .empty,
     rendered_width: usize = 0,
     rendered_version: u64 = 0,
+    rendered_entry_count: usize = 0,
+    needs_full_layout: bool = true,
+    last_user_start: ?usize = null,
     version: u64 = 0,
     scroll_top: usize = 0,
+    scroll_target: usize = 0,
     auto_scroll: bool = true,
     color: bool = true,
     layout_mode: LayoutMode = .codeshape,
@@ -177,6 +181,7 @@ pub const App = struct {
     pub fn setColor(self: *App, enabled: bool) void {
         if (self.color != enabled) {
             self.color = enabled;
+            self.needs_full_layout = true;
             self.version += 1;
         }
     }
@@ -184,6 +189,7 @@ pub const App = struct {
     pub fn setLayoutMode(self: *App, mode: LayoutMode) void {
         if (self.layout_mode != mode) {
             self.layout_mode = mode;
+            self.needs_full_layout = true;
             self.version += 1;
         }
     }
@@ -233,7 +239,10 @@ pub const App = struct {
                 removed = true;
             }
         }
-        if (removed) self.version += 1;
+        if (removed) {
+            self.needs_full_layout = true;
+            self.version += 1;
+        }
         return removed;
     }
 
@@ -336,6 +345,7 @@ pub const App = struct {
         self.next_annotation_id += 1;
         self.selection = null;
         self.clearPending();
+        self.needs_full_layout = true;
         self.version += 1;
         return true;
     }
@@ -351,6 +361,7 @@ pub const App = struct {
         }
         self.selection = null;
         self.clearPending();
+        self.needs_full_layout = true;
         self.version += 1;
         return prompt;
     }
@@ -389,23 +400,39 @@ pub const App = struct {
 
     pub fn prepareLayout(self: *App, width: usize) error{OutOfMemory}!void {
         const safe_width = @max(width, 1);
-        if (self.rendered_width == safe_width and self.rendered_version == self.version) return;
-
-        if (self.rendered_width != safe_width) {
-            self.selection = null;
+        if (self.rendered_width == safe_width and self.rendered_version == self.version and !self.needs_full_layout) {
+            return;
         }
 
-        self.clearRenderedRows();
+        const full_rebuild = self.needs_full_layout or
+            self.rendered_width != safe_width or
+            self.rendered_entry_count > self.entries.items.len;
+
+        if (full_rebuild) {
+            if (self.rendered_width != safe_width) {
+                self.selection = null;
+            }
+            self.clearRenderedRows();
+            self.rendered_entry_count = 0;
+            self.last_user_start = null;
+        }
+
         var entry_notes: std.ArrayList(Annotation) = .empty;
         defer entry_notes.deinit(self.allocator);
 
-        for (self.entries.items, 0..) |entry, entry_index| {
+        var entry_index = self.rendered_entry_count;
+        while (entry_index < self.entries.items.len) : (entry_index += 1) {
+            const entry = self.entries.items[entry_index];
             if (entry_index > 0) {
                 try self.rendered_rows.append(self.allocator, .{
                     .text = try self.allocator.dupe(u8, ""),
                     .plain = try self.allocator.dupe(u8, ""),
                     .entry_index = null,
                 });
+            }
+
+            if (entry.kind == .user_prose) {
+                self.last_user_start = self.rendered_rows.items.len;
             }
 
             const base_rows = try self.formatEntry(entry, safe_width);
@@ -444,8 +471,10 @@ pub const App = struct {
             self.allocator.free(composed);
         }
 
+        self.rendered_entry_count = self.entries.items.len;
         self.rendered_width = safe_width;
         self.rendered_version = self.version;
+        self.needs_full_layout = false;
     }
 
     fn formatEntry(self: *App, entry: Entry, width: usize) error{OutOfMemory}![][]u8 {
@@ -488,36 +517,63 @@ pub const App = struct {
         const max_scroll = self.rendered_rows.items.len -| layout.history_rows;
         const current = self.firstVisibleRow(layout.history_rows);
 
-        const next: usize = if (delta < 0)
-            current -| @as(usize, @intCast(-delta))
-        else
-            @min(current + @as(usize, @intCast(delta)), max_scroll);
-
+        const next: usize = clampScroll(current, delta, max_scroll);
         self.auto_scroll = false;
-        if (next == current) return false;
+        self.scroll_target = next;
+        if (next == current) {
+            self.scroll_top = next;
+            return false;
+        }
         self.scroll_top = next;
         return true;
+    }
+
+    pub fn smoothScrollBy(self: *App, window: Window, delta: isize) bool {
+        self.prepareLayout(window.cols) catch {};
+        const layout = self.layoutFor(window);
+        const max_scroll = self.rendered_rows.items.len -| layout.history_rows;
+        const current = self.firstVisibleRow(layout.history_rows);
+        const base_target = if (self.auto_scroll) current else @min(self.scroll_target, max_scroll);
+        const next_target = clampScroll(base_target, delta, max_scroll);
+
+        self.auto_scroll = false;
+        self.scroll_top = current;
+        self.scroll_target = next_target;
+        return self.stepScroll(window);
     }
 
     pub fn scrollPage(self: *App, window: Window, down: bool) bool {
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
         const step: isize = @intCast(@max(layout.history_rows / 2, 1));
-        return self.scrollBy(window, if (down) step else -step);
+        return self.smoothScrollBy(window, if (down) step else -step);
     }
 
-    fn lastUserRenderedStart(self: *const App) ?usize {
-        var entry_index = self.entries.items.len;
-        while (entry_index > 0) {
-            entry_index -= 1;
-            if (self.entries.items[entry_index].kind == .user_prose) {
-                for (self.rendered_rows.items, 0..) |row, row_index| {
-                    if (row.entry_index == entry_index) return row_index;
-                }
-                return null;
-            }
+    pub fn isScrolling(self: *const App) bool {
+        return !self.auto_scroll and self.scroll_top != self.scroll_target;
+    }
+
+    pub fn stepScroll(self: *App, window: Window) bool {
+        if (self.auto_scroll) return false;
+        self.prepareLayout(window.cols) catch {};
+        const layout = self.layoutFor(window);
+        const max_scroll = self.rendered_rows.items.len -| layout.history_rows;
+
+        self.scroll_top = @min(self.scroll_top, max_scroll);
+        self.scroll_target = @min(self.scroll_target, max_scroll);
+        if (self.scroll_top == self.scroll_target) return false;
+
+        if (self.scroll_top < self.scroll_target) {
+            const distance = self.scroll_target - self.scroll_top;
+            const step = @max((distance + 2) / 3, 1);
+            self.scroll_top = @min(self.scroll_top + step, self.scroll_target);
+        } else {
+            const distance = self.scroll_top - self.scroll_target;
+            const step = @max((distance + 2) / 3, 1);
+            self.scroll_top = self.scroll_top -| step;
+            if (self.scroll_top < self.scroll_target) self.scroll_top = self.scroll_target;
         }
-        return null;
+        return true;
     }
 
     fn firstVisibleRow(self: *const App, history_rows: usize) usize {
@@ -526,7 +582,7 @@ pub const App = struct {
         if (max_scroll == 0) return 0;
 
         if (self.auto_scroll) {
-            if (self.lastUserRenderedStart()) |user_start| {
+            if (self.last_user_start) |user_start| {
                 return @min(user_start, max_scroll);
             }
             return max_scroll;
@@ -838,6 +894,11 @@ pub const App = struct {
     }
 };
 
+fn clampScroll(current: usize, delta: isize, max_scroll: usize) usize {
+    if (delta < 0) return current -| @as(usize, @intCast(-delta));
+    return @min(current + @as(usize, @intCast(delta)), max_scroll);
+}
+
 fn styleUserRow(allocator: std.mem.Allocator, plain_row: []const u8, width: usize) error{OutOfMemory}![]u8 {
     const visible_cols = displayWidth(plain_row);
     const pad_cols = width -| visible_cols;
@@ -1140,4 +1201,29 @@ test "pins long assistant response to the user's last message at row 0 and scrol
     defer std.testing.allocator.free(last_row);
     try std.testing.expectEqualStrings("```", last_row);
     try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "more") == null);
+}
+
+test "smooth scrolling eases toward target across ticks and stops once settled" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+
+    try sendText(&app, "long block");
+    try app.appendEntry(.assistant_prose, "```text\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n```");
+
+    const window = Window{ .rows = 8, .cols = 40 };
+    try app.prepareLayout(window.cols);
+    const start_row = app.rowsAboveViewport(window);
+
+    try std.testing.expect(app.smoothScrollBy(window, 12));
+    try std.testing.expect(app.isScrolling());
+    const after_first_step = app.rowsAboveViewport(window);
+    try std.testing.expect(after_first_step > start_row);
+    try std.testing.expect(after_first_step < start_row + 12);
+
+    var steps: usize = 0;
+    while (app.stepScroll(window)) : (steps += 1) {
+        try std.testing.expect(steps < 20);
+    }
+    try std.testing.expect(!app.isScrolling());
+    try std.testing.expectEqual(start_row + 12, app.rowsAboveViewport(window));
 }

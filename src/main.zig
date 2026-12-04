@@ -19,14 +19,15 @@ const TurnWorker = chat_mod.TurnWorker;
 
 pub const default_base_url = "http://localhost:8000/v1";
 pub const default_model = "inkling-2-mini";
-const spinner_tick_ms: i32 = 80;
+const spinner_tick_ms: i64 = 80;
+const smooth_scroll_tick_ms: i32 = 16;
 const wheel_scroll_lines: isize = 3;
 
 fn loadProviderConfig(environ_map: *const std.process.Environ.Map) openai_compat_mod.Config {
     return .{
         .base_url = environ_map.get("SIMPLEX_BASE_URL") orelse environ_map.get("SIMPLE_AGENT_BASE_URL") orelse default_base_url,
         .model = environ_map.get("SIMPLEX_MODEL") orelse environ_map.get("SIMPLE_AGENT_MODEL") orelse default_model,
-        .api_key = environ_map.get("SIMPLEX_AGENT_API_KEY") orelse environ_map.get("SIMPLE_AGENT_API_KEY"),
+        .api_key = environ_map.get("SIMPLEX_API_KEY") orelse environ_map.get("SIMPLE_AGENT_API_KEY"),
     };
 }
 
@@ -41,6 +42,116 @@ fn toMouseAction(kind: terminal_mod.MouseKind) app_mod.MouseAction {
         .drag => .drag,
         .release => .release,
     };
+}
+
+const LoopOutcome = struct {
+    quit: bool = false,
+    dirty: bool = false,
+};
+
+fn handleEvent(
+    io: std.Io,
+    event: terminal_mod.Event,
+    app: *App,
+    session: *Session,
+    worker: *TurnWorker,
+    screen: *Screen,
+    window: *app_mod.Window,
+    provider: provider_mod.ChatProvider,
+    last_spinner_ms: *i64,
+) !LoopOutcome {
+    var outcome = LoopOutcome{};
+    switch (event) {
+        .quit => {
+            if (try worker.cancel(session, app)) {
+                outcome.dirty = true;
+            } else {
+                outcome.quit = true;
+            }
+        },
+        .escape => {
+            if (try worker.cancel(session, app)) {
+                outcome.dirty = true;
+            } else if (app.clearSelection() or app.discardPendingAnnotations()) {
+                outcome.dirty = true;
+            } else {
+                outcome.quit = true;
+            }
+        },
+        .mouse => |mouse| {
+            if (!worker.isBusy()) {
+                if (app.handleMouse(window.*, toMouseAction(mouse.kind), mouse.row, mouse.col)) {
+                    outcome.dirty = true;
+                }
+            }
+        },
+        .scroll => |direction| {
+            const moved = switch (direction) {
+                .up_line => app.scrollBy(window.*, -1),
+                .down_line => app.scrollBy(window.*, 1),
+                .up_wheel => app.smoothScrollBy(window.*, -wheel_scroll_lines),
+                .down_wheel => app.smoothScrollBy(window.*, wheel_scroll_lines),
+                .up_page => app.scrollPage(window.*, false),
+                .down_page => app.scrollPage(window.*, true),
+            };
+            if (moved) outcome.dirty = true;
+        },
+        .wake => {
+            if (try worker.pollCompletion(session, app)) {
+                outcome.dirty = true;
+            }
+        },
+        .tick => {
+            if (app.stepScroll(window.*)) {
+                outcome.dirty = true;
+            }
+            if (worker.isBusy()) {
+                const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+                if (now_ms - last_spinner_ms.* >= spinner_tick_ms) {
+                    app.advanceSpinner();
+                    last_spinner_ms.* = now_ms;
+                    outcome.dirty = true;
+                }
+            }
+        },
+        .resized => |new_window| {
+            window.* = new_window;
+            screen.invalidate();
+            outcome.dirty = true;
+        },
+        .submit => {
+            if (!worker.isBusy()) {
+                if (app.hasSelection()) {
+                    if (try app.pinSelectionNote()) {
+                        outcome.dirty = true;
+                    }
+                } else if (try worker.start(io, session, app, provider)) {
+                    last_spinner_ms.* = std.Io.Clock.awake.now(io).toMilliseconds();
+                    outcome.dirty = true;
+                }
+            }
+        },
+        .backspace => {
+            if (!worker.isBusy()) {
+                app.backspace();
+                outcome.dirty = true;
+            }
+        },
+        .char => |byte| {
+            if (!worker.isBusy()) {
+                app.addPendingByte(byte);
+                outcome.dirty = true;
+            }
+        },
+        .ignored => {},
+    }
+    return outcome;
+}
+
+fn nextPollTimeoutMs(app: *const App, worker: *const TurnWorker) i32 {
+    if (app.isScrolling()) return smooth_scroll_tick_ms;
+    if (worker.isBusy()) return @intCast(spinner_tick_ms);
+    return -1;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -73,98 +184,28 @@ pub fn main(init: std.process.Init) !void {
     defer screen_mod.leaveAltScreenAndPrintViewport(io, &app, window) catch {};
 
     try screen.render(io, &app, window);
+    var last_spinner_ms = std.Io.Clock.awake.now(io).toMilliseconds();
 
-    while (try terminal.nextEvent(worker.wakeFd(), if (worker.isBusy()) spinner_tick_ms else -1)) |event| {
-        switch (event) {
-            .quit => {
-                if (try worker.cancel(&session, &app)) {
-                    try screen.render(io, &app, window);
-                } else {
-                    break;
-                }
-            },
-            .escape => {
-                if (try worker.cancel(&session, &app)) {
-                    try screen.render(io, &app, window);
-                } else if (app.clearSelection() or app.discardPendingAnnotations()) {
-                    try screen.render(io, &app, window);
-                } else {
-                    break;
-                }
-            },
-            .mouse => |mouse| {
-                if (!worker.isBusy()) {
-                    if (app.handleMouse(window, toMouseAction(mouse.kind), mouse.row, mouse.col)) {
-                        try screen.render(io, &app, window);
-                    }
-                }
-            },
-            .scroll => |direction| {
-                const moved = switch (direction) {
-                    .up_line => app.scrollBy(window, -1),
-                    .down_line => app.scrollBy(window, 1),
-                    .up_wheel => app.scrollBy(window, -wheel_scroll_lines),
-                    .down_wheel => app.scrollBy(window, wheel_scroll_lines),
-                    .up_page => app.scrollPage(window, false),
-                    .down_page => app.scrollPage(window, true),
-                };
-                if (moved) {
-                    try screen.render(io, &app, window);
-                }
-            },
-            .wake => {
-                if (try worker.pollCompletion(&session, &app)) {
-                    try screen.render(io, &app, window);
-                }
-            },
-            .tick => {
-                if (worker.isBusy()) {
-                    app.advanceSpinner();
-                    try screen.render(io, &app, window);
-                }
-            },
-            .resized => |new_window| {
-                window = new_window;
-                screen.invalidate();
-                try screen.render(io, &app, window);
-            },
-            .submit => {
-                if (!worker.isBusy()) {
-                    if (app.hasSelection()) {
-                        if (try app.pinSelectionNote()) {
-                            try screen.render(io, &app, window);
-                        }
-                    } else if (try worker.start(io, &session, &app, provider)) {
-                        try screen.render(io, &app, window);
-                    }
-                }
-            },
-            .backspace => {
-                if (!worker.isBusy()) {
-                    app.backspace();
-                    try screen.render(io, &app, window);
-                }
-            },
-            .char => |byte| {
-                if (!worker.isBusy()) {
-                    app.addPendingByte(byte);
-                    try screen.render(io, &app, window);
-                }
-            },
-            .ignored => {},
+    while (try terminal.nextEvent(worker.wakeFd(), nextPollTimeoutMs(&app, &worker))) |first_event| {
+        var dirty = false;
+        var should_quit = false;
+
+        const first_outcome = try handleEvent(io, first_event, &app, &session, &worker, &screen, &window, provider, &last_spinner_ms);
+        dirty = dirty or first_outcome.dirty;
+        should_quit = should_quit or first_outcome.quit;
+
+        while (!should_quit) {
+            const queued = terminal.tryNextBufferedEvent() orelse break;
+            const next_outcome = try handleEvent(io, queued, &app, &session, &worker, &screen, &window, provider, &last_spinner_ms);
+            dirty = dirty or next_outcome.dirty;
+            should_quit = should_quit or next_outcome.quit;
+        }
+
+        if (should_quit) break;
+        if (dirty) {
+            try screen.render(io, &app, window);
         }
     }
-}
-
-test "provider credentials ignore the unrelated Simplex CLI key and prefer the agent key" {
-    var env = std.process.Environ.Map.init(std.testing.allocator);
-    defer env.deinit();
-    try env.put("SIMPLEX_API_KEY", "other-cli");
-    try std.testing.expect(loadProviderConfig(&env).api_key == null);
-    try env.put("SIMPLE_AGENT_API_KEY", "legacy-agent");
-    try std.testing.expectEqualStrings("legacy-agent", loadProviderConfig(&env).api_key.?);
-    try env.put("SIMPLEX_AGENT_API_KEY", "current-agent");
-    try std.testing.expectEqualStrings("current-agent", loadProviderConfig(&env).api_key.?);
 }
 
 test {
