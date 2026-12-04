@@ -78,11 +78,35 @@ pub fn utf8SequenceLen(first_byte: u8) usize {
     return std.unicode.utf8ByteSequenceLength(first_byte) catch 1;
 }
 
+pub const Grapheme = struct {
+    len: usize,
+    width: usize,
+};
+
+fn isCombiningMark(cp: u21) bool {
+    return (cp >= 0x0300 and cp <= 0x036F) or
+        (cp >= 0x1AB0 and cp <= 0x1AFF) or
+        (cp >= 0x1DC0 and cp <= 0x1DFF) or
+        (cp >= 0x20D0 and cp <= 0x20FF) or
+        (cp >= 0xFE20 and cp <= 0xFE2F);
+}
+
+fn isVariationSelector(cp: u21) bool {
+    return cp == 0xFE0E or cp == 0xFE0F or (cp >= 0xE0100 and cp <= 0xE01EF);
+}
+
+fn isSkinToneModifier(cp: u21) bool {
+    return cp >= 0x1F3FB and cp <= 0x1F3FF;
+}
+
+fn isRegionalIndicator(cp: u21) bool {
+    return cp >= 0x1F1E6 and cp <= 0x1F1FF;
+}
+
 pub fn codepointWidth(codepoint: u21) usize {
     if (codepoint == 0) return 0;
     if (codepoint >= 0xE000 and codepoint <= 0xE003) return 0;
-    if (codepoint == 0x200D or codepoint == 0xFE0E or codepoint == 0xFE0F) return 0;
-    if (codepoint >= 0x0300 and codepoint <= 0x036F) return 0;
+    if (codepoint == 0x200D or isVariationSelector(codepoint) or isCombiningMark(codepoint) or isSkinToneModifier(codepoint)) return 0;
     if (codepoint >= 0x1100 and codepoint <= 0x115F) return 2;
     if (codepoint >= 0x2E80 and codepoint <= 0x303E) return 2;
     if (codepoint >= 0x3041 and codepoint <= 0xA4CF) return 2;
@@ -130,6 +154,102 @@ pub const RowScan = struct {
     unclosed_osc8: bool,
 };
 
+fn mayStartGraphemeExtender(text: []const u8, index: usize) bool {
+    const b0 = text[index];
+    if (b0 < 0xCC) return false;
+    return switch (b0) {
+        0xCC, 0xCD, 0xE1, 0xEF, 0xF0, 0xF3 => true,
+        0xE2 => index + 1 < text.len and (text[index + 1] == 0x80 or text[index + 1] == 0x83),
+        else => false,
+    };
+}
+
+pub fn graphemeExtenderTailLen(text: []const u8, start: usize) usize {
+    var end = start;
+    while (end < text.len and mayStartGraphemeExtender(text, end)) {
+        const step = utf8SequenceLen(text[end]);
+        if (end + step > text.len) break;
+        const cp = std.unicode.utf8Decode(text[end .. end + step]) catch break;
+        if (cp == 0x200D) {
+            end += step;
+            if (end < text.len and text[end] >= 0x80) {
+                const jstep = utf8SequenceLen(text[end]);
+                if (end + jstep <= text.len) {
+                    _ = std.unicode.utf8Decode(text[end .. end + jstep]) catch break;
+                    end += jstep;
+                }
+            }
+            continue;
+        }
+        if (isCombiningMark(cp) or isVariationSelector(cp) or isSkinToneModifier(cp)) {
+            end += step;
+            continue;
+        }
+        break;
+    }
+    return end - start;
+}
+
+pub fn nextGrapheme(text: []const u8, start: usize) Grapheme {
+    const b = text[start];
+    if (b < 0x80) {
+        const base_width: usize = if (b == 0) 0 else 1;
+        const next = start + 1;
+        if (next < text.len and text[next] >= 0x80) {
+            const ext = graphemeExtenderTailLen(text, next);
+            return .{ .len = 1 + ext, .width = base_width };
+        }
+        return .{ .len = 1, .width = base_width };
+    }
+
+    const step = utf8SequenceLen(b);
+    if (start + step > text.len) return .{ .len = 1, .width = 1 };
+    const cp0 = std.unicode.utf8Decode(text[start .. start + step]) catch return .{ .len = 1, .width = 1 };
+
+    var end = start + step;
+    var width = codepointWidth(cp0);
+
+    if (isRegionalIndicator(cp0) and end < text.len and text[end] >= 0x80) {
+        const next_step = utf8SequenceLen(text[end]);
+        if (end + next_step <= text.len) {
+            if (std.unicode.utf8Decode(text[end .. end + next_step])) |next_cp| {
+                if (isRegionalIndicator(next_cp)) {
+                    end += next_step;
+                    width = 2;
+                }
+            } else |_| {}
+        }
+    }
+
+    while (end < text.len and mayStartGraphemeExtender(text, end)) {
+        const next_step = utf8SequenceLen(text[end]);
+        if (end + next_step > text.len) break;
+        const next_cp = std.unicode.utf8Decode(text[end .. end + next_step]) catch break;
+        if (next_cp == 0x200D) {
+            end += next_step;
+            if (end < text.len and text[end] >= 0x80) {
+                const jstep = utf8SequenceLen(text[end]);
+                if (end + jstep <= text.len) {
+                    const jcp = std.unicode.utf8Decode(text[end .. end + jstep]) catch break;
+                    if (width == 0) width = codepointWidth(jcp);
+                    end += jstep;
+                }
+            }
+            continue;
+        }
+        if (isCombiningMark(next_cp) or isVariationSelector(next_cp) or isSkinToneModifier(next_cp)) {
+            if (next_cp == 0xFE0F and width == 1 and cp0 >= 0x2300) {
+                width = 2;
+            }
+            end += next_step;
+            continue;
+        }
+        break;
+    }
+
+    return .{ .len = end - start, .width = width };
+}
+
 pub fn displayWidth(text: []const u8) usize {
     var cols: usize = 0;
     var index: usize = 0;
@@ -150,19 +270,9 @@ pub fn displayWidth(text: []const u8) usize {
             index += 1;
             continue;
         }
-        const step = utf8SequenceLen(b);
-        if (index + step <= text.len) {
-            const cp = std.unicode.utf8Decode(text[index .. index + step]) catch {
-                cols += 1;
-                index += 1;
-                continue;
-            };
-            cols += codepointWidth(cp);
-            index += step;
-        } else {
-            cols += 1;
-            index += 1;
-        }
+        const g = nextGrapheme(text, index);
+        cols += g.width;
+        index += g.len;
     }
     return cols;
 }
@@ -202,19 +312,9 @@ pub fn scanDisplayRow(text: []const u8) RowScan {
             index += 1;
             continue;
         }
-        const step = utf8SequenceLen(b);
-        if (index + step <= text.len) {
-            const cp = std.unicode.utf8Decode(text[index .. index + step]) catch {
-                cols += 1;
-                index += 1;
-                continue;
-            };
-            cols += codepointWidth(cp);
-            index += step;
-        } else {
-            cols += 1;
-            index += 1;
-        }
+        const g = nextGrapheme(text, index);
+        cols += g.width;
+        index += g.len;
     }
     return .{ .cols = cols, .unclosed_osc8 = in_hyperlink };
 }
@@ -300,19 +400,11 @@ pub fn nextColumnEnd(text: []const u8, max_cols: usize) usize {
     var index: usize = 0;
     var cols: usize = 0;
     while (index < text.len) {
-        const step = utf8SequenceLen(text[index]);
-        if (index + step > text.len) break;
-        const cp = std.unicode.utf8Decode(text[index .. index + step]) catch {
-            if (cols + 1 > max_cols) break;
-            cols += 1;
-            index += 1;
-            continue;
-        };
-        const width = codepointWidth(cp);
-        if (cols > 0 and cols + width > max_cols) break;
-        if (cols == 0 and width > max_cols) return index + step;
-        cols += width;
-        index += step;
+        const g = nextGrapheme(text, index);
+        if (cols > 0 and cols + g.width > max_cols) break;
+        if (cols == 0 and g.width > max_cols) return index + g.len;
+        cols += g.width;
+        index += g.len;
     }
     if (index == 0 and text.len > 0) return 1;
     return index;
@@ -1429,4 +1521,28 @@ test "renders task list checkboxes and diff block colors" {
     const hunk_row = try highlightRow(allocator, .{ .text = @constCast("@@ -1,2 +1,2 @@"), .kind = .diff });
     defer allocator.free(hunk_row);
     try std.testing.expect(std.mem.indexOf(u8, hunk_row, palette.inline_code ++ "@@ -1,2 +1,2 @@") != null);
+}
+
+test "measures and wraps whole grapheme clusters for ZWJ emoji, skin tones, flags, and combining marks" {
+    const family = "👨‍👩‍👧";
+    try std.testing.expectEqual(@as(usize, 2), displayWidth(family));
+    try std.testing.expectEqual(@as(usize, 2), scanDisplayRow(family).cols);
+    try std.testing.expectEqual(family.len, nextGrapheme(family, 0).len);
+
+    const wave_tone = "👋🏽";
+    try std.testing.expectEqual(@as(usize, 2), displayWidth(wave_tone));
+    try std.testing.expectEqual(wave_tone.len, nextGrapheme(wave_tone, 0).len);
+
+    const flag = "🇺🇸";
+    try std.testing.expectEqual(@as(usize, 2), displayWidth(flag));
+    try std.testing.expectEqual(flag.len, nextGrapheme(flag, 0).len);
+
+    const accented = "abce\u{0301}Z";
+    try std.testing.expectEqual(@as(usize, 5), displayWidth(accented));
+    const cut = nextColumnEnd(accented, 4);
+    try std.testing.expectEqualStrings("abce\u{0301}", accented[0..cut]);
+
+    const family_wrap = "a" ++ family ++ "b";
+    try std.testing.expectEqualStrings("a", family_wrap[0..nextColumnEnd(family_wrap, 2)]);
+    try std.testing.expectEqualStrings("a" ++ family, family_wrap[0..nextColumnEnd(family_wrap, 3)]);
 }

@@ -316,18 +316,22 @@ fn appendClippedAnsi(allocator: std.mem.Allocator, out: *std.ArrayList(u8), line
             }
             if (index > run_start) {
                 try out.appendSlice(allocator, line[run_start..index]);
+                if (index < line.len and line[index] >= 0x80) {
+                    const ext_len = codeshape.graphemeExtenderTailLen(line, index);
+                    if (ext_len > 0) {
+                        try out.appendSlice(allocator, line[index .. index + ext_len]);
+                        index += ext_len;
+                    }
+                }
             }
             if (used_cols >= max_cols and index < line.len and line[index] != 0x1b) break;
             continue;
         }
-        const step = codeshape.utf8SequenceLen(b);
-        const next = @min(index + step, line.len);
-        const glyph = line[index..next];
-        const w = codeshape.displayWidth(glyph);
-        if (used_cols + w > max_cols) break;
-        try out.appendSlice(allocator, glyph);
-        used_cols += w;
-        index = next;
+        const g = codeshape.nextGrapheme(line, index);
+        if (used_cols + g.width > max_cols) break;
+        try out.appendSlice(allocator, line[index .. index + g.len]);
+        used_cols += g.width;
+        index += g.len;
     }
     if (in_hyperlink) {
         try out.appendSlice(allocator, "\x1b]8;;\x1b\\");
@@ -634,4 +638,36 @@ test "CachedRow grows to powers of two and retains buffers across shrink-and-reg
     try screen.syncRowCapacity(10);
     try std.testing.expect(!screen.cached_rows.items[25].valid);
     try std.testing.expectEqual(cap_before, screen.cached_rows.items[25].bytes.capacity);
+}
+
+test "appendClippedAnsi clips on whole grapheme boundaries without splitting ZWJ emoji, skin tones, flags, or combining marks" {
+    const allocator = std.testing.allocator;
+
+    const family = "ab👨‍👩‍👧Z";
+    var out1: std.ArrayList(u8) = .empty;
+    defer out1.deinit(allocator);
+    try appendClippedAnsi(allocator, &out1, family, 3);
+    try std.testing.expectEqualStrings("ab" ++ ansi.clear_to_eol, out1.items);
+
+    var out2: std.ArrayList(u8) = .empty;
+    defer out2.deinit(allocator);
+    try appendClippedAnsi(allocator, &out2, family, 4);
+    try std.testing.expectEqualStrings("ab👨‍👩‍👧", out2.items);
+
+    const accented = "abce\u{0301}Z";
+    var out3: std.ArrayList(u8) = .empty;
+    defer out3.deinit(allocator);
+    try appendClippedAnsi(allocator, &out3, accented, 4);
+    try std.testing.expectEqualStrings("abce\u{0301}", out3.items);
+
+    const tone_and_flag = "a👋🏽🇺🇸Z";
+    var out4: std.ArrayList(u8) = .empty;
+    defer out4.deinit(allocator);
+    try appendClippedAnsi(allocator, &out4, tone_and_flag, 4);
+    try std.testing.expectEqualStrings("a👋🏽" ++ ansi.clear_to_eol, out4.items);
+
+    var out5: std.ArrayList(u8) = .empty;
+    defer out5.deinit(allocator);
+    try appendClippedAnsi(allocator, &out5, tone_and_flag, 5);
+    try std.testing.expectEqualStrings("a👋🏽🇺🇸", out5.items);
 }
