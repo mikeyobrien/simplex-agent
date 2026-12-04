@@ -23,6 +23,9 @@ jobs:
       - name: Lint and format check
         run: zig build lint-check
 
+      - name: Check install script syntax
+        run: sh -n install.sh
+
       - name: Run tests
         run: zig build test
 

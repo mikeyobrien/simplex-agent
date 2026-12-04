@@ -194,7 +194,7 @@ test "normalizeEditedText converts CRLF and strips only a single trailing newlin
 test "editTextWithCommand round-trips initial draft through external editor and deletes temp file" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -213,7 +213,7 @@ test "editTextWithCommand round-trips initial draft through external editor and 
 test "editTextWithCommand returns EditorExitedNonZero and cleans up temp file when editor fails" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;

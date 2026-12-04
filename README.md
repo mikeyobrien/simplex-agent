@@ -2,7 +2,22 @@
 
 simplex is a terminal coding agent written in Zig. Its public repository and executable use the name `simplex-agent`.
 
-## Getting started
+## Install
+
+Install the latest prebuilt binary (macOS arm64/amd64, Linux arm64/amd64) with SHA-256 verification:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mikeyobrien/simplex-agent/main/install.sh | sh
+```
+
+Optional overrides:
+
+```sh
+SIMPLEX_VERSION=v0.1.0 SIMPLEX_INSTALL_DIR=/usr/local/bin \
+  curl -fsSL https://raw.githubusercontent.com/mikeyobrien/simplex-agent/main/install.sh | sh
+```
+
+### Build from source
 
 Install [Zig 0.17.1](https://ziglang.org/download/), then build and run from the repository root:
 
@@ -67,6 +82,17 @@ zig build lint-check
 zig build test
 zig build
 ```
+
+### Cutting a release
+
+Tagging `v*` triggers [.github/workflows/release.yml](.github/workflows/release.yml), which runs lint + tests on Linux and macOS, cross-compiles all four release archives (`darwin-arm64`, `darwin-amd64`, `linux-amd64`, `linux-arm64`) with `SHA256SUMS.txt`, and publishes a GitHub Release:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+You can also trigger a release manually via `gh workflow run release.yml -f tag=v0.1.0`.
 
 ## License
 

@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark as prerelease'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Lint and format check
+        run: zig build lint-check
+
+      - name: Check install script syntax
+        run: sh -n install.sh
+
+      - name: Run unit tests
+        run: zig build test
+
+  build-and-publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) TAG="v${TAG}" ;;
+          esac
+          echo "name=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release archives
+        run: |
+          set -eu
+          mkdir -p dist
+          for spec in \
+            "aarch64-macos:darwin-arm64" \
+            "x86_64-macos:darwin-amd64" \
+            "x86_64-linux-musl:linux-amd64" \
+            "aarch64-linux-musl:linux-arm64"
+          do
+            zig_target="${spec%%:*}"
+            dist_name="${spec##*:}"
+            stage="dist/stage-${dist_name}"
+            rm -rf "$stage" zig-out
+            mkdir -p "$stage"
+            echo "Building ${zig_target} -> simplex-agent-${dist_name}.tar.gz"
+            zig build -Dtarget="${zig_target}" -Dcpu=baseline -Doptimize=ReleaseFast
+            cp zig-out/bin/simplex-agent LICENSE README.md "$stage/"
+            chmod 755 "$stage/simplex-agent"
+            tar -czf "dist/simplex-agent-${dist_name}.tar.gz" -C "$stage" simplex-agent LICENSE README.md
+            rm -rf "$stage"
+          done
+          (cd dist && sha256sum simplex-agent-*.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          set -eu
+          FLAGS="--generate-notes"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            FLAGS="$FLAGS --target $GITHUB_SHA"
+            if [ "${{ inputs.prerelease }}" = "true" ]; then
+              FLAGS="$FLAGS --prerelease"
+            fi
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/simplex-agent-*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/simplex-agent-*.tar.gz dist/SHA256SUMS.txt --title "simplex-agent $TAG" $FLAGS
+          fi
