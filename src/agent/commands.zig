@@ -2,8 +2,10 @@ const std = @import("std");
 const app_mod = @import("../tui/app.zig");
 const chat_mod = @import("chat.zig");
 const config_mod = @import("../config.zig");
+const hotspots_mod = @import("../journal/hotspots.zig");
 const recall_mod = @import("../journal/recall.zig");
 const stats_mod = @import("../journal/stats.zig");
+const stats_render_mod = @import("../journal/stats_render.zig");
 const tools_mod = @import("tools.zig");
 
 const App = app_mod.App;
@@ -533,7 +535,7 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
                 const promote_prefix = "promote ";
                 if (std.mem.startsWith(u8, arg, promote_prefix)) {
                     const skill_name = std.mem.trim(u8, arg[promote_prefix.len..], " \t");
-                    const written = recall_mod.promoteHotspotsToSkill(ctx.allocator, journal.log.io, journal.workspace, skill_name, 2) catch |err| {
+                    const written = hotspots_mod.promoteHotspotsToSkill(ctx.allocator, journal.log.io, journal.workspace, skill_name, 2) catch |err| {
                         try appendFormatted(ctx, "Hotspot skill promotion failed: {s}", .{@errorName(err)});
                         return .handled;
                     };
@@ -546,7 +548,7 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
             }
 
             const started = std.Io.Clock.awake.now(journal.log.io);
-            const report = recall_mod.analyzeHotspots(ctx.allocator, journal.log.io, journal.workspace, 2) catch |err| {
+            const report = hotspots_mod.analyzeHotspots(ctx.allocator, journal.log.io, journal.workspace, 2) catch |err| {
                 try appendFormatted(ctx, "Hotspot analysis failed: {s}", .{@errorName(err)});
                 return .handled;
             };
@@ -606,7 +608,7 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
             else
                 stats_mod.Report{ .scope = scope };
             defer report.deinit(ctx.allocator);
-            const sheet = try stats_mod.formatStats(ctx.allocator, report, ctx.app.color);
+            const sheet = try stats_render_mod.formatStats(ctx.allocator, report, ctx.app.color);
             defer ctx.allocator.free(sheet);
             try ctx.app.appendEntry(.literal, sheet);
             return .handled;

@@ -9,11 +9,12 @@ const recall_mod = @import("journal/recall.zig");
 const screen_mod = @import("tui/screen.zig");
 const tool_card_mod = @import("tui/tool_card.zig");
 const tools_mod = @import("agent/tools.zig");
+const turn_worker_mod = @import("agent/turn_worker.zig");
 
 const App = app_mod.App;
 const Screen = screen_mod.Screen;
 const Session = chat_mod.Session;
-const TurnWorker = chat_mod.TurnWorker;
+const TurnWorker = turn_worker_mod.TurnWorker;
 const Window = app_mod.Window;
 
 const CountingAllocator = struct {
