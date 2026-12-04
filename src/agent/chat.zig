@@ -605,6 +605,15 @@ pub const Session = struct {
         app: *App,
         result: TurnError!ChatResponse,
     ) error{OutOfMemory}!void {
+        return self.applyResultWithDetail(app, result, null);
+    }
+
+    pub fn applyResultWithDetail(
+        self: *Session,
+        app: *App,
+        result: TurnError!ChatResponse,
+        error_detail: ?[]const u8,
+    ) error{OutOfMemory}!void {
         defer app.setBusy(false);
         const reasoning_index = self.reasoning_entry_index;
         const stream_index = self.streaming_entry_index;
@@ -623,6 +632,20 @@ pub const Session = struct {
                             return;
                         }
                     }
+                }
+            }
+            if (error_detail) |detail| {
+                const trimmed = std.mem.trim(u8, detail, " \t\r\n");
+                if (trimmed.len > 0) {
+                    const label = switch (err) {
+                        error.EventLogWriteFailed => "event log",
+                        error.BashOutcomeUnknown => "bash",
+                        else => |provider_err| formatProviderErrorLabel(provider_err),
+                    };
+                    const formatted = try std.fmt.allocPrint(self.allocator, "[error: {s} — {s}]", .{ label, trimmed });
+                    defer self.allocator.free(formatted);
+                    try app.appendNotice(formatted);
+                    return;
                 }
             }
             const message = switch (err) {
@@ -724,6 +747,17 @@ pub const Session = struct {
         }
     }
 };
+
+fn formatProviderErrorLabel(err: ChatProvider.Error) []const u8 {
+    return switch (err) {
+        error.Unavailable => "provider unavailable",
+        error.Unauthorized => "unauthorized",
+        error.RateLimited => "rate limited",
+        error.InvalidResponse => "invalid response",
+        error.Cancelled => "cancelled",
+        error.OutOfMemory => "out of memory",
+    };
+}
 
 fn formatProviderError(err: ChatProvider.Error) []const u8 {
     return switch (err) {

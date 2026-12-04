@@ -428,6 +428,7 @@ const Runtime = struct {
             .list_models = if (has_provider_ctl) .{ .ctx = self, .list = Runtime.listModelsErased } else null,
             .switch_provider = if (has_provider_ctl) .{ .ctx = self, .switchTo = Runtime.switchProviderErased } else null,
             .set_config = if (self.config_store) |s| .{ .ctx = s, .set = ConfigStore.setErased } else null,
+            .run_login = if (self.auth_path != null and self.environ_map != null) .{ .ctx = self, .run = Runtime.runLoginErased } else null,
             .stats_registry_path = self.stats_registry_path,
             .mcp = self.mcp_manager,
             .io = self.io,
@@ -615,6 +616,49 @@ const Runtime = struct {
         if (self.session.reasoning_effort) |eff| self.app.setEffortLabel(eff.wireName());
         return std.fmt.allocPrint(allocator, "Switched provider to {s} · Model: {s}", .{ active.providerName(), active.displayModelLabel() });
     }
+
+    fn runLoginErased(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        const auth_path = self.auth_path orelse return error.Unavailable;
+        const env = self.environ_map orelse return error.Unavailable;
+
+        if (self.terminal) |term| {
+            screen_mod.suspendAltScreen(self.io) catch {};
+            term.suspendRawMode();
+        }
+        defer if (self.terminal) |term| {
+            term.resumeRawMode();
+            screen_mod.resumeAltScreen(self.io) catch {};
+            self.window = term.windowSize();
+            self.screen.invalidate();
+        };
+
+        const creds = try chatgpt_oauth_mod.loginInteractive(
+            allocator,
+            self.io,
+            cli_mod.loadOAuthConfig(env),
+            auth_path,
+            true,
+        );
+        defer creds.deinit(allocator);
+
+        const switched = Runtime.switchProviderErased(self, allocator, "chatgpt") catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        defer if (switched) |s| allocator.free(s);
+
+        if (self.config_store) |store| {
+            if (ConfigStore.setErased(store, allocator, .global, "provider", "chatgpt")) |p| {
+                allocator.free(p);
+            } else |_| {}
+        }
+
+        if (creds.email) |email| {
+            return std.fmt.allocPrint(allocator, "Signed in to ChatGPT as {s}. Run /models and /model <name> to select a model.", .{email});
+        }
+        return allocator.dupe(u8, "Signed in to ChatGPT. Run /models and /model <name> to select a model.");
+    }
 };
 
 fn providerSetupNotice(active: *const ActiveProvider) ?[]const u8 {
@@ -622,13 +666,13 @@ fn providerSetupNotice(active: *const ActiveProvider) ?[]const u8 {
     if (!active.isConfiguredProvider()) {
         return "No provider or model configured.\n" ++
             "Configure a provider before sending prompts:\n" ++
-            "  Bedrock: export AWS_REGION=us-east-1 (with AWS credentials or AWS_BEARER_TOKEN_BEDROCK), then /provider bedrock\n" ++
-            "  OpenAI-compatible: /config set base_url <url>, then /provider openai\n" ++
-            "  ChatGPT: run `simplex-agent login`, then /provider chatgpt\n" ++
+            "  Bedrock: /provider bedrock (uses AWS_REGION or ~/.aws/config, plus `aws login` or AWS_BEARER_TOKEN_BEDROCK)\n" ++
+            "  OpenAI / compatible: export OPENAI_API_KEY=... (or /config set base_url <url> & /config set api_key <key>), then /provider openai\n" ++
+            "  ChatGPT: /login (or `simplex-agent login`)\n" ++
             "  ACP: /provider agy\n" ++
-            "Then run /models and /model <name> (or /config set model <name>).";
+            "Then run /models [filter] and /model <name>.";
     }
-    return "No model selected for the active provider. Run /models to list available models, then /model <name> (or /config set model <name>).";
+    return "No model selected for the active provider. Run /models [filter] to list available models, then /model <name>.";
 }
 
 fn runHeadlessPrompt(
@@ -778,11 +822,24 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     if (command == .config) {
-        try cli_mod.runConfigCommand(allocator, io, init.environ_map, if (args.len > 2) args[2..] else &.{});
+        cli_mod.runConfigCommand(allocator, io, init.environ_map, if (args.len > 2) args[2..] else &.{}) catch |err| switch (err) {
+            error.UnknownKey, error.InvalidValue, error.InvalidArguments, error.MissingHomeDirectory => return 1,
+            else => return err,
+        };
         return 0;
     }
     if (command != .chat) {
-        try cli_mod.runAuthCommand(allocator, io, init.environ_map, command);
+        cli_mod.runAuthCommand(allocator, io, init.environ_map, command) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                const stderr = std.Io.File.stderr();
+                var err_buf: [512]u8 = undefined;
+                var err_writer = stderr.writer(io, &err_buf);
+                err_writer.interface.print("Command failed: {s}\n", .{@errorName(err)}) catch {};
+                err_writer.interface.flush() catch {};
+                return 1;
+            },
+        };
         return 0;
     }
 
@@ -795,7 +852,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const wants_agy = cli_mod.wantsAgyProvider(chat_flags, init.environ_map, &loaded_config);
 
-    var active_provider = try cli_mod.selectProviderWithOptions(
+    var active_provider = cli_mod.selectProviderWithOptions(
         allocator,
         io,
         init.environ_map,
@@ -806,9 +863,24 @@ pub fn main(init: std.process.Init) !u8 {
             .model_override = chat_flags.model,
             .region_override = chat_flags.region,
         },
-    );
+    ) catch |err| switch (err) {
+        error.MissingRegion, error.MissingBaseUrl, error.NotLoggedIn, error.InvalidProvider => return 1,
+        else => return err,
+    };
     defer active_provider.deinit();
     const provider = active_provider.chatProvider();
+
+    if (chat_flags.prompt != null and !wants_agy) {
+        if (providerSetupNotice(&active_provider)) |notice| {
+            const stderr = std.Io.File.stderr();
+            var err_buf: [1024]u8 = undefined;
+            var err_writer = stderr.writer(io, &err_buf);
+            try err_writer.interface.writeAll(notice);
+            try err_writer.interface.writeByte('\n');
+            try err_writer.interface.flush();
+            return 1;
+        }
+    }
 
     const opts = cli_mod.resolveEffectiveOptions(chat_flags, init.environ_map, &loaded_config);
 
@@ -919,17 +991,6 @@ pub fn main(init: std.process.Init) !u8 {
     defer worker.deinit();
 
     if (chat_flags.prompt) |prompt_text| {
-        if (!wants_agy) {
-            if (providerSetupNotice(&active_provider)) |notice| {
-                const stderr = std.Io.File.stderr();
-                var err_buf: [1024]u8 = undefined;
-                var err_writer = stderr.writer(io, &err_buf);
-                try err_writer.interface.writeAll(notice);
-                try err_writer.interface.writeByte('\n');
-                try err_writer.interface.flush();
-                return 1;
-            }
-        }
         return try runHeadlessPrompt(allocator, io, init.environ_map, &session, &app, &worker, provider, prompt_text);
     }
 

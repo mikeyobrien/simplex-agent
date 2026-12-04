@@ -1,6 +1,6 @@
 .{
     .name = .simplex_agent,
-    .version = "0.0.0",
+    .version = "0.1.0",
     .fingerprint = 0x3012cd778c6894a0,
     .dependencies = .{
         .quickjs = .{

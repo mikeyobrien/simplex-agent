@@ -116,17 +116,14 @@ pub const ToolCard = struct {
         const reason = try collapseOneLine(allocator, cleaned_reason orelse self.command);
         defer allocator.free(reason);
 
-        var elapsed_buf: [24]u8 = undefined;
-        const elapsed = formatElapsed(&elapsed_buf, self.elapsed_ms, self.state != .running);
         const glyph = toolGlyph(self.tool_name);
 
         return switch (self.state) {
-            .running => std.fmt.allocPrint(allocator, "{s} {s}  · {s}", .{ glyph, reason, elapsed }),
-            .success => std.fmt.allocPrint(allocator, "{s} {s}  {s}", .{ glyph, reason, elapsed }),
+            .running, .success => std.fmt.allocPrint(allocator, "{s} {s}", .{ glyph, reason }),
             .failed => if (self.exit_code) |code|
-                std.fmt.allocPrint(allocator, "{s} {s}  ✗ exit {d} · {s}", .{ glyph, reason, code, elapsed })
+                std.fmt.allocPrint(allocator, "{s} {s}  ✗ exit {d}", .{ glyph, reason, code })
             else
-                std.fmt.allocPrint(allocator, "{s} {s}  ✗ error · {s}", .{ glyph, reason, elapsed }),
+                std.fmt.allocPrint(allocator, "{s} {s}  ✗ error", .{ glyph, reason }),
         };
     }
 };
@@ -201,9 +198,7 @@ pub fn renderCardMut(
     const reason = try collapseOneLine(allocator, display_reasoning orelse target);
     defer allocator.free(reason);
 
-    var elapsed_buf: [24]u8 = undefined;
-    const elapsed = formatElapsed(&elapsed_buf, card.effectiveElapsedMs(now_ms), card.state != .running);
-
+    _ = now_ms;
     var rows: std.ArrayList([]u8) = .empty;
     errdefer {
         for (rows.items) |row| allocator.free(row);
@@ -216,9 +211,9 @@ pub fn renderCardMut(
     const literal_command_header = card.depth > 0 and std.mem.trim(u8, card.reasoning, " \t\r\n").len == 0;
     const shaped_reasoning = display_reasoning orelse card.reasoning;
     if (card.depth == 0 and reasoning_mode == .codeshape and std.mem.trim(u8, shaped_reasoning, " \t\r\n").len > 0) {
-        try appendCodeShapeHeaderLines(allocator, &rows, card.*, shaped_reasoning, elapsed, width, color, line_cap);
+        try appendCodeShapeHeaderLines(allocator, &rows, card.*, shaped_reasoning, width, color, line_cap);
     } else {
-        try rows.append(allocator, try renderHeaderLine(allocator, card.*, reason, elapsed, width, color, literal_command_header));
+        try rows.append(allocator, try renderHeaderLine(allocator, card.*, reason, width, color, literal_command_header));
     }
 
     if (expanded and card.state != .running) {
@@ -247,13 +242,12 @@ fn appendCodeShapeHeaderLines(
     out: *std.ArrayList([]u8),
     card: ToolCard,
     reasoning_text: []const u8,
-    elapsed: []const u8,
     width: usize,
     color: bool,
     max_lines: ?usize,
 ) error{OutOfMemory}!void {
     const glyph = toolGlyph(card.tool_name);
-    const tail = try buildTail(allocator, card, elapsed, color);
+    const tail = try buildTail(allocator, card, color);
     defer allocator.free(tail);
 
     const glyph_prefix = try buildGlyphPrefix(allocator, card.state, glyph, color);
@@ -262,7 +256,7 @@ fn appendCodeShapeHeaderLines(
     if (width <= prefix_cols) {
         const fallback = try collapseOneLine(allocator, reasoning_text);
         defer allocator.free(fallback);
-        try out.append(allocator, try renderHeaderLine(allocator, card, fallback, elapsed, width, color, false));
+        try out.append(allocator, try renderHeaderLine(allocator, card, fallback, width, color, false));
         return;
     }
     const body_width = width - prefix_cols;
@@ -276,7 +270,7 @@ fn appendCodeShapeHeaderLines(
     if (shaped.len == 0) {
         const fallback = try collapseOneLine(allocator, reasoning_text);
         defer allocator.free(fallback);
-        try out.append(allocator, try renderHeaderLine(allocator, card, fallback, elapsed, width, color, false));
+        try out.append(allocator, try renderHeaderLine(allocator, card, fallback, width, color, false));
         return;
     }
 
@@ -295,6 +289,25 @@ fn appendCodeShapeHeaderLines(
         const combined = try std.mem.concat(allocator, u8, &.{ prefix, toned });
         if (idx + 1 < visible_count) {
             try out.append(allocator, combined);
+            continue;
+        }
+
+        if (tail_width == 0) {
+            if (!truncated) {
+                try out.append(allocator, combined);
+                continue;
+            }
+            defer allocator.free(combined);
+            const head_width = codeshape.displayWidth(combined);
+            if (head_width + 1 <= width) {
+                const with_ellipsis = if (color)
+                    try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ combined, ansi_dim, ellipsis, ansi_reset })
+                else
+                    try std.fmt.allocPrint(allocator, "{s}{s}", .{ combined, ellipsis });
+                try out.append(allocator, with_ellipsis);
+            } else {
+                try out.append(allocator, try truncateAnsi(allocator, combined, width, color));
+            }
             continue;
         }
 
@@ -501,13 +514,12 @@ fn renderHeaderLine(
     allocator: std.mem.Allocator,
     card: ToolCard,
     reason: []const u8,
-    elapsed: []const u8,
     width: usize,
     color: bool,
     literal_text: bool,
 ) error{OutOfMemory}![]u8 {
     const glyph = toolGlyph(card.tool_name);
-    const tail = try buildTail(allocator, card, elapsed, color);
+    const tail = try buildTail(allocator, card, color);
     defer allocator.free(tail);
 
     const head = try buildHead(allocator, card.state, glyph, reason, color, literal_text);
@@ -515,6 +527,16 @@ fn renderHeaderLine(
 
     const tail_width = codeshape.displayWidth(tail);
     const head_width = codeshape.displayWidth(head);
+
+    if (tail_width == 0) {
+        if (head_width <= width) {
+            if (codeshape.hasUnclosedHyperlink(head)) {
+                return std.fmt.allocPrint(allocator, "{s}\x1b]8;;\x1b\\", .{head});
+            }
+            return allocator.dupe(u8, head);
+        }
+        return truncateAnsi(allocator, head, width, color);
+    }
 
     if (head_width + 2 + tail_width <= width) {
         if (codeshape.hasUnclosedHyperlink(head)) {
@@ -576,18 +598,10 @@ fn buildHead(
 fn buildTail(
     allocator: std.mem.Allocator,
     card: ToolCard,
-    elapsed: []const u8,
     color: bool,
 ) error{OutOfMemory}![]u8 {
     switch (card.state) {
-        .running => return if (color)
-            std.fmt.allocPrint(allocator, "{s}· {s}{s}", .{ ansi_dim, elapsed, ansi_reset })
-        else
-            std.fmt.allocPrint(allocator, "· {s}", .{elapsed}),
-        .success => return if (color)
-            std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_dim, elapsed, ansi_reset })
-        else
-            allocator.dupe(u8, elapsed),
+        .running, .success => return allocator.dupe(u8, ""),
         .failed => {
             var status_buf: [24]u8 = undefined;
             const status = if (card.exit_code) |code|
@@ -595,9 +609,9 @@ fn buildTail(
             else
                 "✗ error";
             return if (color)
-                std.fmt.allocPrint(allocator, "{s}{s}{s} {s}· {s}{s}", .{ ansi_red, status, ansi_reset, ansi_dim, elapsed, ansi_reset })
+                std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ ansi_red, status, ansi_reset })
             else
-                std.fmt.allocPrint(allocator, "{s} · {s}", .{ status, elapsed });
+                allocator.dupe(u8, status);
         },
     }
 }
@@ -794,7 +808,7 @@ fn expandTabs(allocator: std.mem.Allocator, line: []const u8) error{OutOfMemory}
     return out.toOwnedSlice(allocator);
 }
 
-test "renders quiet single-line glyph and reason, preserves elapsed tail on narrow width, and expands on Ctrl+O" {
+test "renders quiet single-line glyph and reason without elapsed time and expands on Ctrl+O" {
     const allocator = std.testing.allocator;
     const card = ToolCard{
         .tool_name = @constCast("bash"),
@@ -814,18 +828,18 @@ test "renders quiet single-line glyph and reason, preserves elapsed tail on narr
     const plain = try codeshape.stripAnsi(allocator, collapsed[0]);
     defer allocator.free(plain);
     try std.testing.expect(std.mem.startsWith(u8, plain, "$ run the full"));
-    try std.testing.expect(std.mem.endsWith(u8, plain, "  2s"));
+    try std.testing.expect(std.mem.indexOf(u8, plain, "2s") == null);
 
     const expanded = try renderCard(allocator, card, 60, false, true, 0, .single_line, null);
     defer codeshape.freeRows(allocator, expanded);
     try std.testing.expectEqual(@as(usize, 4), expanded.len);
-    try std.testing.expectEqualStrings("$ run the full test suite to confirm green  2s", expanded[0]);
+    try std.testing.expectEqualStrings("$ run the full test suite to confirm green", expanded[0]);
     try std.testing.expectEqualStrings("  $ zig build test --summary all", expanded[1]);
     try std.testing.expectEqualStrings("  all 87 tests passed", expanded[2]);
     try std.testing.expectEqualStrings("          zero leaks", expanded[3]);
 }
 
-test "auto-reveals failed command on non-zero exit and ticks running elapsed time on one line" {
+test "auto-reveals failed command on non-zero exit and omits elapsed time on running and failed cards" {
     const allocator = std.testing.allocator;
 
     const running = ToolCard{
@@ -839,7 +853,7 @@ test "auto-reveals failed command on non-zero exit and ticks running elapsed tim
     const run_rows = try renderCard(allocator, running, 50, false, true, 14_200, .single_line, null);
     defer codeshape.freeRows(allocator, run_rows);
     try std.testing.expectEqual(@as(usize, 1), run_rows.len);
-    try std.testing.expectEqualStrings("$ build project  · 4s", run_rows[0]);
+    try std.testing.expectEqualStrings("$ build project", run_rows[0]);
 
     const failed = ToolCard{
         .tool_name = @constCast("bash"),
@@ -853,11 +867,11 @@ test "auto-reveals failed command on non-zero exit and ticks running elapsed tim
     const fail_rows = try renderCard(allocator, failed, 60, false, false, 0, .single_line, null);
     defer codeshape.freeRows(allocator, fail_rows);
     try std.testing.expectEqual(@as(usize, 2), fail_rows.len);
-    try std.testing.expectEqualStrings("$ lint changed files  ✗ exit 1 · 1s", fail_rows[0]);
+    try std.testing.expectEqualStrings("$ lint changed files  ✗ exit 1", fail_rows[0]);
     try std.testing.expectEqualStrings("  zig build lint-check", fail_rows[1]);
 }
 
-test "renders multiline CodeShape tool reasoning with clause indentation, semantic color, and elapsed tail" {
+test "renders multiline CodeShape tool reasoning with clause indentation and semantic color without elapsed tail" {
     const allocator = std.testing.allocator;
     try std.testing.expectEqual(ToolReasoningMode.single_line, ToolReasoningMode.parse("single_line").?);
     try std.testing.expectEqual(ToolReasoningMode.single_line, ToolReasoningMode.parse("compact").?);
@@ -892,7 +906,7 @@ test "renders multiline CodeShape tool reasoning with clause indentation, semant
 
     try std.testing.expectEqualStrings("$ Inspect the event log", r0);
     try std.testing.expectEqualStrings("    before retrying the write", r1);
-    try std.testing.expectEqualStrings("      because duplicate appends break replay.  2s", r2);
+    try std.testing.expectEqualStrings("      because duplicate appends break replay.", r2);
     try std.testing.expect(std.mem.indexOf(u8, rows[0], ansi_dim ++ "Inspect") != null);
     try std.testing.expect(std.mem.indexOf(u8, rows[0], ansi_reason_fg) == null);
     try std.testing.expect(std.mem.indexOf(u8, rows[1], codeshape.palette.keyword ++ "before" ++ codeshape.palette.default_fg) != null);
@@ -903,12 +917,12 @@ test "renders multiline CodeShape tool reasoning with clause indentation, semant
     try std.testing.expectEqual(@as(usize, 2), capped.len);
     const c1 = try codeshape.stripAnsi(allocator, capped[1]);
     defer allocator.free(c1);
-    try std.testing.expectEqualStrings("    before retrying the write…  2s", c1);
+    try std.testing.expectEqualStrings("    before retrying the write…", c1);
 
     const expanded_capped = try renderCard(allocator, card, 64, false, true, 0, .codeshape, 2);
     defer codeshape.freeRows(allocator, expanded_capped);
     try std.testing.expectEqual(@as(usize, 5), expanded_capped.len);
-    try std.testing.expectEqualStrings("      because duplicate appends break replay.  2s", expanded_capped[2]);
+    try std.testing.expectEqualStrings("      because duplicate appends break replay.", expanded_capped[2]);
 }
 
 test "formats sub-second completed tool durations in milliseconds while keeping running state under 1s quiet" {
@@ -934,12 +948,12 @@ test "renders recall tool card collapsed by default and expands matches directly
     const collapsed = try renderCard(allocator, card, 60, false, false, 0, .codeshape, null);
     defer codeshape.freeRows(allocator, collapsed);
     try std.testing.expectEqual(@as(usize, 1), collapsed.len);
-    try std.testing.expectEqualStrings("? recall \"LOSSLESS_TAIL_OK\" (2 matches)  3ms", collapsed[0]);
+    try std.testing.expectEqualStrings("? recall \"LOSSLESS_TAIL_OK\" (2 matches)", collapsed[0]);
 
     const expanded = try renderCard(allocator, card, 60, false, true, 0, .codeshape, null);
     defer codeshape.freeRows(allocator, expanded);
     try std.testing.expectEqual(@as(usize, 3), expanded.len);
-    try std.testing.expectEqualStrings("? recall \"LOSSLESS_TAIL_OK\" (2 matches)  3ms", expanded[0]);
+    try std.testing.expectEqualStrings("? recall \"LOSSLESS_TAIL_OK\" (2 matches)", expanded[0]);
     try std.testing.expectEqualStrings("  1. bash result", expanded[1]);
     try std.testing.expectEqualStrings("     exit 0 · LOSSLESS_TAIL_OK", expanded[2]);
 }
@@ -963,7 +977,7 @@ test "renders Markdown inline code and bold inside tool reasoning in both single
     try std.testing.expect(std.mem.indexOf(u8, single[0], codeshape.palette.normal_weight ++ codeshape.palette.bold ++ "clean" ++ codeshape.palette.normal_weight ++ ansi_dim) != null);
     const single_plain = try codeshape.stripAnsi(allocator, single[0]);
     defer allocator.free(single_plain);
-    try std.testing.expectEqualStrings("$ git status to verify clean working tree  12ms", single_plain);
+    try std.testing.expectEqualStrings("$ git status to verify clean working tree", single_plain);
 
     const shaped = try renderCard(allocator, card, 80, true, false, 0, .codeshape, null);
     defer codeshape.freeRows(allocator, shaped);

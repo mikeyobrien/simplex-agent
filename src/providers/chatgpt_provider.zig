@@ -143,7 +143,11 @@ pub const ChatGptProvider = struct {
 
         var redirect_buf: [4096]u8 = undefined;
         var http_response = req.receiveHead(&redirect_buf) catch |err| return provider_mod.mapReceiveHeadError(err);
-        try provider_mod.mapHttpStatus(http_response.head.status);
+        const hint: ?[]const u8 = if (http_response.head.status == .unauthorized or http_response.head.status == .forbidden)
+            "run `/login` or `simplex-agent login`"
+        else
+            null;
+        try provider_mod.checkHttpResponseStatus(allocator, &http_response, request.error_detail, hint);
 
         const decompress_buffer = try provider_mod.allocDecompressBuffer(allocator, http_response.head.content_encoding);
         defer if (decompress_buffer.len > 0) allocator.free(decompress_buffer);

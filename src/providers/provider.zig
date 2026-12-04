@@ -107,6 +107,33 @@ pub const ReasoningEffort = enum {
     }
 };
 
+pub const ErrorDetail = struct {
+    buf: [384]u8 = undefined,
+    len: usize = 0,
+
+    pub fn clear(self: *ErrorDetail) void {
+        self.len = 0;
+    }
+
+    pub fn set(self: *ErrorDetail, msg: []const u8) void {
+        const trimmed = std.mem.trim(u8, msg, " \t\r\n");
+        const take = @min(trimmed.len, self.buf.len);
+        @memcpy(self.buf[0..take], trimmed[0..take]);
+        self.len = take;
+    }
+
+    pub fn setFmt(self: *ErrorDetail, comptime fmt: []const u8, args: anytype) void {
+        const printed = std.fmt.bufPrint(&self.buf, fmt, args) catch |err| switch (err) {
+            error.NoSpaceLeft => self.buf[0..],
+        };
+        self.len = printed.len;
+    }
+
+    pub fn slice(self: *const ErrorDetail) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
 pub const ChatRequest = struct {
     messages: []const Message,
     tools: []const ToolDefinition = &.{},
@@ -114,6 +141,7 @@ pub const ChatRequest = struct {
     include_reasoning_summary: bool = false,
     stream_sink: ?StreamSink = null,
     reasoning_sink: ?StreamSink = null,
+    error_detail: ?*ErrorDetail = null,
 };
 
 pub const Usage = struct {
@@ -422,6 +450,97 @@ pub fn mapHttpStatus(status: std.http.Status) ChatProvider.Error!void {
     return error.InvalidResponse;
 }
 
+pub fn extractHttpErrorMessage(allocator: std.mem.Allocator, body: []const u8) ?[]u8 {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            const obj = parsed.value.object;
+            if (obj.get("error")) |ev| {
+                if (ev == .object) {
+                    if (ev.object.get("message")) |m| {
+                        if (m == .string and m.string.len > 0) return allocator.dupe(u8, m.string) catch null;
+                    }
+                } else if (ev == .string and ev.string.len > 0) {
+                    return allocator.dupe(u8, ev.string) catch null;
+                }
+            }
+            if (obj.get("message")) |m| {
+                if (m == .string and m.string.len > 0) return allocator.dupe(u8, m.string) catch null;
+            }
+            if (obj.get("Message")) |m| {
+                if (m == .string and m.string.len > 0) return allocator.dupe(u8, m.string) catch null;
+            }
+            if (obj.get("detail")) |d| {
+                if (d == .string and d.string.len > 0) return allocator.dupe(u8, d.string) catch null;
+            }
+        }
+    } else |_| {}
+    const first_nl = std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len;
+    const snippet = std.mem.trim(u8, trimmed[0..@min(first_nl, 220)], " \t\r\n");
+    if (snippet.len == 0) return null;
+    return allocator.dupe(u8, snippet) catch null;
+}
+
+pub fn recordHttpStatusError(
+    allocator: std.mem.Allocator,
+    detail: ?*ErrorDetail,
+    status: std.http.Status,
+    body: []const u8,
+    hint: ?[]const u8,
+) void {
+    const out = detail orelse return;
+    const code: u16 = @backingInt(status);
+    const parsed_msg = extractHttpErrorMessage(allocator, body);
+    defer if (parsed_msg) |m| allocator.free(m);
+
+    if (parsed_msg) |msg| {
+        if (hint) |h| {
+            out.setFmt("HTTP {d}: {s} ({s})", .{ code, msg, h });
+        } else {
+            out.setFmt("HTTP {d}: {s}", .{ code, msg });
+        }
+    } else if (hint) |h| {
+        out.setFmt("HTTP {d} ({s})", .{ code, h });
+    } else {
+        out.setFmt("HTTP {d}", .{code});
+    }
+}
+
+pub fn checkHttpResponseStatus(
+    allocator: std.mem.Allocator,
+    http_response: *std.http.Client.Response,
+    detail: ?*ErrorDetail,
+    hint: ?[]const u8,
+) ChatProvider.Error!void {
+    const status = http_response.head.status;
+    const code: u16 = @backingInt(status);
+    if (code >= 200 and code < 300) return;
+
+    if (detail != null) {
+        var empty_decompress: [0]u8 = .{};
+        const decompress_buf: []u8 = allocDecompressBuffer(allocator, http_response.head.content_encoding) catch &empty_decompress;
+        defer if (decompress_buf.len > 0) allocator.free(decompress_buf);
+        var transfer_buf: [256]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        const reader = http_response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
+        var err_body: [4096]u8 = undefined;
+        var filled: usize = 0;
+        while (filled < err_body.len) {
+            const chunk = reader.peekGreedy(1) catch break;
+            if (chunk.len == 0) break;
+            const take = @min(chunk.len, err_body.len - filled);
+            @memcpy(err_body[filled .. filled + take], chunk[0..take]);
+            reader.toss(take);
+            filled += take;
+        }
+        recordHttpStatusError(allocator, detail, status, err_body[0..filled], hint);
+    }
+
+    try mapHttpStatus(status);
+}
+
 pub fn mapRequestError(err: std.http.Client.RequestError) ChatProvider.Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -552,4 +671,33 @@ test "scripted provider replays replies and errors in order and records sent mes
     try std.testing.expectEqual(Role.system, fake.recordedMessages(0)[0].role);
     try std.testing.expectEqualStrings("show echo example", fake.recordedMessages(0)[1].content);
     try std.testing.expectEqualStrings("retry", fake.recordedMessages(1)[0].content);
+}
+
+test "recordHttpStatusError extracts OpenAI and Bedrock error messages with actionable hints" {
+    const allocator = std.testing.allocator;
+    var detail = ErrorDetail{};
+
+    recordHttpStatusError(
+        allocator,
+        &detail,
+        .unauthorized,
+        "{\"error\":{\"message\":\"Incorrect API key provided\"}}",
+        "check SIMPLEX_API_KEY / OPENAI_API_KEY",
+    );
+    try std.testing.expectEqualStrings(
+        "HTTP 401: Incorrect API key provided (check SIMPLEX_API_KEY / OPENAI_API_KEY)",
+        detail.slice(),
+    );
+
+    recordHttpStatusError(
+        allocator,
+        &detail,
+        .bad_request,
+        "{\"message\":\"Invocation of model ID with on-demand throughput isn't supported\"}",
+        null,
+    );
+    try std.testing.expectEqualStrings(
+        "HTTP 400: Invocation of model ID with on-demand throughput isn't supported",
+        detail.slice(),
+    );
 }

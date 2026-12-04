@@ -41,17 +41,22 @@ Simplex ships with **no hardcoded default model or endpoint**. Configure a provi
   simplex-agent --provider bedrock
   # Inside the TUI: /models then /model <id> (or pass -m <model-id>)
   ```
-- **OpenAI-compatible endpoint (`--provider openai`)**
+- **OpenAI & OpenAI-compatible endpoints (`--provider openai`)**
   ```sh
+  # OpenAI API (defaults to https://api.openai.com/v1 when OPENAI_API_KEY is set):
+  export OPENAI_API_KEY=your-api-key
+  simplex-agent   # then /models and /model <id>
+
+  # Or any OpenAI-compatible server (vLLM, Ollama, OpenRouter, etc.):
   export SIMPLEX_BASE_URL=http://localhost:8000/v1
   export SIMPLEX_MODEL=your-model-name
   export SIMPLEX_API_KEY=your-api-key # optional for local servers
   ```
 - **ChatGPT OAuth (`--provider chatgpt`)**
   ```sh
-  simplex-agent login        # or: simplex-agent login --no-browser
+  simplex-agent login        # or run /login directly inside the TUI
   simplex-agent --provider chatgpt
-  # Inside the TUI: /models then /model <id>
+  # Inside the TUI: /models [filter] then /model <id> (persists automatically)
   ```
 - **ACP frontend (`--provider agy`)**
   ```sh

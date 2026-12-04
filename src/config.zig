@@ -23,6 +23,7 @@ pub const Key = enum {
     model,
     base_url,
     region,
+    api_key,
 
     pub fn parse(name: []const u8) ?Key {
         return std.meta.stringToEnum(Key, name);
@@ -235,7 +236,7 @@ pub fn validateKeyValue(key: []const u8, value: []const u8) UpdateError!void {
             std.ascii.eqlIgnoreCase(value, "bedrock") or
             std.ascii.eqlIgnoreCase(value, "agy") or
             std.ascii.eqlIgnoreCase(value, "agy-acp"),
-        .model, .base_url, .region => std.mem.trim(u8, value, " \t\r\n").len > 0,
+        .model, .base_url, .region, .api_key => std.mem.trim(u8, value, " \t\r\n").len > 0,
     };
     if (!valid) return error.InvalidValue;
 }
@@ -282,6 +283,7 @@ pub fn setKeyInFile(
         .model => try replaceOwned(allocator, &current.model, maybe_value),
         .base_url => try replaceOwned(allocator, &current.base_url, maybe_value),
         .region => try replaceOwned(allocator, &current.region, maybe_value),
+        .api_key => try replaceOwned(allocator, &current.api_key, maybe_value),
     }
 
     try writeConfigFile(allocator, io, path, current);

@@ -45,7 +45,7 @@ pub const OpenAiCompatProvider = struct {
         defer if (auth_header) |header| allocator.free(header);
 
         if (request.stream_sink) |sink| {
-            return self.completeStreaming(allocator, io, url, body, auth_header, sink, request.reasoning_sink);
+            return self.completeStreaming(allocator, io, url, body, auth_header, sink, request.reasoning_sink, request.error_detail);
         }
 
         var client: std.http.Client = .{
@@ -67,9 +67,22 @@ pub const OpenAiCompatProvider = struct {
                 .authorization = if (auth_header) |header| .{ .override = header } else .omit,
             },
             .response_writer = &response_body.writer,
-        }) catch |err| return provider_mod.mapFetchError(err);
+        }) catch |err| {
+            if (request.error_detail) |d| {
+                d.setFmt("could not reach {s} ({s})", .{ self.config.base_url, @errorName(err) });
+            }
+            return provider_mod.mapFetchError(err);
+        };
         const elapsed_ms = provider_mod.elapsedMsSince(io, started_at);
 
+        const status_code: u16 = @backingInt(fetch_result.status);
+        if (status_code < 200 or status_code >= 300) {
+            const hint: ?[]const u8 = if (fetch_result.status == .unauthorized or fetch_result.status == .forbidden)
+                "check SIMPLEX_API_KEY / OPENAI_API_KEY"
+            else
+                null;
+            provider_mod.recordHttpStatusError(allocator, request.error_detail, fetch_result.status, response_body.written(), hint);
+        }
         try mapHttpStatus(fetch_result.status);
         var response = try parseChatResponse(allocator, self.config.model, response_body.written());
         response.duration_ms = elapsed_ms;
@@ -85,6 +98,7 @@ pub const OpenAiCompatProvider = struct {
         auth_header: ?[]const u8,
         sink: provider_mod.StreamSink,
         reasoning_sink: ?provider_mod.StreamSink,
+        error_detail: ?*provider_mod.ErrorDetail,
     ) ChatProvider.Error!ChatResponse {
         const uri = std.Uri.parse(url) catch return error.InvalidResponse;
 
@@ -104,14 +118,24 @@ pub const OpenAiCompatProvider = struct {
             .extra_headers = &.{
                 .{ .name = "accept", .value = "text/event-stream, application/json" },
             },
-        }) catch |err| return provider_mod.mapRequestError(err);
+        }) catch |err| {
+            if (error_detail) |d| d.setFmt("could not reach {s} ({s})", .{ self.config.base_url, @errorName(err) });
+            return provider_mod.mapRequestError(err);
+        };
         defer req.deinit();
 
         try provider_mod.sendRequestBody(&req, body);
 
         var redirect_buf: [4096]u8 = undefined;
-        var http_response = req.receiveHead(&redirect_buf) catch |err| return provider_mod.mapReceiveHeadError(err);
-        try mapHttpStatus(http_response.head.status);
+        var http_response = req.receiveHead(&redirect_buf) catch |err| {
+            if (error_detail) |d| d.setFmt("could not read response from {s} ({s})", .{ self.config.base_url, @errorName(err) });
+            return provider_mod.mapReceiveHeadError(err);
+        };
+        const hint: ?[]const u8 = if (http_response.head.status == .unauthorized or http_response.head.status == .forbidden)
+            "check SIMPLEX_API_KEY / OPENAI_API_KEY"
+        else
+            null;
+        try provider_mod.checkHttpResponseStatus(allocator, &http_response, error_detail, hint);
         const is_event_stream = isEventStreamContentType(http_response.head.content_type);
 
         const decompress_buffer = try provider_mod.allocDecompressBuffer(allocator, http_response.head.content_encoding);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const bedrock_provider_mod = @import("providers/bedrock_provider.zig");
 const chatgpt_oauth_mod = @import("providers/chatgpt_oauth.zig");
 const chatgpt_provider_mod = @import("providers/chatgpt_provider.zig");
@@ -30,7 +31,18 @@ fn resolveExplicitBaseUrl(
 ) ?[]const u8 {
     return environ_map.get("SIMPLEX_BASE_URL") orelse
         environ_map.get("SIMPLE_AGENT_BASE_URL") orelse
-        cfg.base_url;
+        cfg.base_url orelse
+        if (environ_map.get("OPENAI_API_KEY") != null) "https://api.openai.com/v1" else null;
+}
+
+fn resolveExplicitApiKey(
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
+) ?[]const u8 {
+    return environ_map.get("SIMPLEX_API_KEY") orelse
+        environ_map.get("SIMPLE_AGENT_API_KEY") orelse
+        environ_map.get("OPENAI_API_KEY") orelse
+        cfg.api_key;
 }
 
 fn resolveExplicitRegion(
@@ -43,6 +55,85 @@ fn resolveExplicitRegion(
         environ_map.get("AWS_REGION") orelse
         environ_map.get("AWS_DEFAULT_REGION") orelse
         cfg.region;
+}
+
+pub fn parseAwsConfigRegion(text: []const u8, profile: ?[]const u8) ?[]const u8 {
+    const target_profile = if (profile) |p|
+        (if (std.mem.trim(u8, p, " \t\r\n").len > 0) std.mem.trim(u8, p, " \t\r\n") else "default")
+    else
+        "default";
+    const want_default = std.mem.eql(u8, target_profile, "default");
+
+    var in_section = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
+        if (line[0] == '[' and line[line.len - 1] == ']') {
+            const header = std.mem.trim(u8, line[1 .. line.len - 1], " \t");
+            if (want_default) {
+                in_section = std.mem.eql(u8, header, "default") or std.mem.eql(u8, header, "profile default");
+            } else if (std.mem.startsWith(u8, header, "profile ")) {
+                const name = std.mem.trim(u8, header["profile ".len..], " \t");
+                in_section = std.mem.eql(u8, name, target_profile);
+            } else {
+                in_section = false;
+            }
+            continue;
+        }
+        if (!in_section) continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = std.mem.trim(u8, line[0..eq], " \t");
+        if (std.mem.eql(u8, key, "region")) {
+            const val = std.mem.trim(u8, line[eq + 1 ..], " \t");
+            if (val.len > 0) return val;
+        }
+    }
+    return null;
+}
+
+pub fn readAwsConfigRegion(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+) error{OutOfMemory}!?[]u8 {
+    const owned_path: ?[]u8 = if (environ_map.get("AWS_CONFIG_FILE")) |p|
+        if (p.len > 0) try allocator.dupe(u8, p) else null
+    else if (environ_map.get("HOME")) |home|
+        if (home.len > 0) try std.fs.path.join(allocator, &.{ home, ".aws", "config" }) else null
+    else
+        null;
+    const path = owned_path orelse return null;
+    defer allocator.free(path);
+
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
+    defer file.close(io);
+    var read_buf: [4096]u8 = undefined;
+    var reader = file.reader(io, &read_buf);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    while (out.items.len < 64 * 1024) {
+        const chunk = reader.interface.peekGreedy(1) catch break;
+        if (chunk.len == 0) break;
+        const take = @min(chunk.len, 64 * 1024 - out.items.len);
+        try out.appendSlice(allocator, chunk[0..take]);
+        reader.interface.toss(take);
+    }
+    const region = parseAwsConfigRegion(out.items, environ_map.get("AWS_PROFILE")) orelse return null;
+    return try allocator.dupe(u8, region);
+}
+
+fn resolveRegionAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
+    region_override: ?[]const u8,
+) error{OutOfMemory}!?[]u8 {
+    if (resolveExplicitRegion(environ_map, cfg, region_override)) |r| {
+        return try allocator.dupe(u8, r);
+    }
+    return try readAwsConfigRegion(allocator, io, environ_map);
 }
 
 fn parseBedrockMaxTokens(environ_map: *const std.process.Environ.Map) u32 {
@@ -71,7 +162,7 @@ fn hasBedrockEnvSignal(environ_map: *const std.process.Environ.Map) bool {
     return false;
 }
 
-fn loadOAuthConfig(environ_map: *const std.process.Environ.Map) chatgpt_oauth_mod.OAuthConfig {
+pub fn loadOAuthConfig(environ_map: *const std.process.Environ.Map) chatgpt_oauth_mod.OAuthConfig {
     const port: u16 = if (environ_map.get("SIMPLEX_OAUTH_CALLBACK_PORT")) |raw|
         std.fmt.parseInt(u16, raw, 10) catch chatgpt_oauth_mod.default_callback_port
     else
@@ -93,6 +184,7 @@ pub const CliCommand = enum {
     login_no_browser,
     logout,
     status,
+    version,
     help,
 };
 
@@ -135,6 +227,9 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
     }
     if (std.mem.eql(u8, first, "logout")) return .logout;
     if (std.mem.eql(u8, first, "status")) return .status;
+    if (std.mem.eql(u8, first, "version") or std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "-V")) {
+        return .version;
+    }
     if (std.mem.eql(u8, first, "help") or std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "-h")) {
         return .help;
     }
@@ -304,6 +399,7 @@ pub const ActiveProvider = struct {
     owned_model: ?[]u8 = null,
     owned_region: ?[]u8 = null,
     owned_base_url: ?[]u8 = null,
+    owned_api_key: ?[]u8 = null,
     inner: union(enum) {
         unconfigured,
         openai: OpenAiCompatProvider,
@@ -399,6 +495,7 @@ pub const ActiveProvider = struct {
         if (self.owned_model) |prev| self.allocator.free(prev);
         if (self.owned_region) |prev| self.allocator.free(prev);
         if (self.owned_base_url) |prev| self.allocator.free(prev);
+        if (self.owned_api_key) |prev| self.allocator.free(prev);
         switch (self.inner) {
             .unconfigured, .openai => {},
             .chatgpt => |*p| p.deinit(),
@@ -477,11 +574,12 @@ pub fn selectProviderWithOptions(
 
     const explicit_model = resolveExplicitModel(environ_map, cfg, options.model_override);
     const explicit_base_url = resolveExplicitBaseUrl(environ_map, cfg);
-    const explicit_region = resolveExplicitRegion(environ_map, cfg, options.region_override);
+    const resolved_region = try resolveRegionAlloc(allocator, io, environ_map, cfg, options.region_override);
+    defer if (resolved_region) |r| allocator.free(r);
 
     if (requested) |name| {
         if (isBedrockProviderName(name)) {
-            const region = explicit_region orelse {
+            const region = resolved_region orelse {
                 try printStderr(io, "Bedrock requires a region. Set AWS_REGION (or --region / `simplex-agent config set region <region>`).\n");
                 return error.MissingRegion;
             };
@@ -505,7 +603,7 @@ pub fn selectProviderWithOptions(
         }
         if (std.ascii.eqlIgnoreCase(name, "openai")) {
             const base_url = explicit_base_url orelse {
-                try printStderr(io, "OpenAI-compatible provider requires SIMPLEX_BASE_URL (or `simplex-agent config set base_url <url>`).\n");
+                try printStderr(io, "OpenAI-compatible provider requires SIMPLEX_BASE_URL (or OPENAI_API_KEY / `simplex-agent config set base_url <url>`).\n");
                 return error.MissingBaseUrl;
             };
             return try initOpenAiProvider(allocator, io, environ_map, cfg, base_url, explicit_model);
@@ -517,7 +615,7 @@ pub fn selectProviderWithOptions(
         return try initOpenAiProvider(allocator, io, environ_map, cfg, base_url, explicit_model);
     }
 
-    if (explicit_region) |region| {
+    if (resolved_region) |region| {
         if (hasBedrockEnvSignal(environ_map)) {
             return try initBedrockProvider(allocator, io, environ_map, cfg, region, explicit_model);
         }
@@ -547,15 +645,19 @@ fn initOpenAiProvider(
     const owned_base = try allocator.dupe(u8, base_url);
     errdefer allocator.free(owned_base);
     const owned_model = if (model.len > 0) try allocator.dupe(u8, model) else null;
+    errdefer if (owned_model) |m| allocator.free(m);
+    const raw_key = resolveExplicitApiKey(environ_map, cfg);
+    const owned_key = if (raw_key) |k| try allocator.dupe(u8, k) else null;
     return .{
         .allocator = allocator,
         .io = io,
         .owned_model = owned_model,
         .owned_base_url = owned_base,
+        .owned_api_key = owned_key,
         .inner = .{ .openai = OpenAiCompatProvider.init(.{
             .base_url = owned_base,
             .model = owned_model orelse "",
-            .api_key = environ_map.get("SIMPLEX_API_KEY") orelse environ_map.get("SIMPLE_AGENT_API_KEY") orelse cfg.api_key,
+            .api_key = owned_key,
         }) },
     };
 }
@@ -651,11 +753,15 @@ pub fn runConfigCommand(
         else
             "unlimited";
 
+        const resolved_region = try resolveRegionAlloc(allocator, io, environ_map, &cfg, null);
+        defer if (resolved_region) |r| allocator.free(r);
+        const has_api_key = resolveExplicitApiKey(environ_map, &cfg) != null;
+
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         const header = try std.fmt.allocPrint(
             allocator,
-            "layout = {s}\nreasoning = {s}\ntool_reasoning = {s}\ntool_reasoning_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\nregion = {s}\n",
+            "layout = {s}\nreasoning = {s}\ntool_reasoning = {s}\ntool_reasoning_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\nregion = {s}\napi_key = {s}\n",
             .{
                 @tagName(opts.layout),
                 if (opts.show_reasoning) "on" else "off",
@@ -664,8 +770,9 @@ pub fn runConfigCommand(
                 opts.effort.wireName(),
                 environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider orelse "(unset)",
                 environ_map.get("SIMPLEX_MODEL") orelse cfg.model orelse "(unset)",
-                environ_map.get("SIMPLEX_BASE_URL") orelse cfg.base_url orelse "(unset)",
-                resolveExplicitRegion(environ_map, &cfg, null) orelse "(unset)",
+                resolveExplicitBaseUrl(environ_map, &cfg) orelse "(unset)",
+                resolved_region orelse "(unset)",
+                if (has_api_key) "(set)" else "(unset)",
             },
         );
         defer allocator.free(header);
@@ -711,9 +818,26 @@ pub fn runConfigCommand(
         };
         defer allocator.free(target_path);
 
-        try config_mod.setKeyInFile(allocator, io, target_path, key, maybe_val);
+        config_mod.setKeyInFile(allocator, io, target_path, key, maybe_val) catch |err| switch (err) {
+            error.UnknownKey => {
+                const msg = try std.fmt.allocPrint(allocator, "Unknown config key \"{s}\". Known keys: layout, reasoning, tool_reasoning, tool_reasoning_lines, effort, provider, model, base_url, region, api_key.\n", .{key});
+                defer allocator.free(msg);
+                try printStderr(io, msg);
+                return err;
+            },
+            error.InvalidValue => {
+                const msg = try std.fmt.allocPrint(allocator, "Invalid value \"{s}\" for key \"{s}\".\n", .{ maybe_val orelse "", key });
+                defer allocator.free(msg);
+                try printStderr(io, msg);
+                return err;
+            },
+            else => return err,
+        };
         const msg = if (maybe_val) |val|
-            try std.fmt.allocPrint(allocator, "Saved {s} = {s} ({s})\n", .{ key, val, target_path })
+            if (std.mem.eql(u8, key, "api_key"))
+                try std.fmt.allocPrint(allocator, "Saved api_key = (redacted) ({s})\n", .{target_path})
+            else
+                try std.fmt.allocPrint(allocator, "Saved {s} = {s} ({s})\n", .{ key, val, target_path })
         else
             try std.fmt.allocPrint(allocator, "Unset {s} ({s})\n", .{ key, target_path });
         defer allocator.free(msg);
@@ -753,12 +877,17 @@ pub fn runAuthCommand(
     environ_map: *const std.process.Environ.Map,
     command: CliCommand,
 ) !void {
+    if (command == .version) {
+        try printStdout(io, "simplex-agent " ++ build_options.version ++ "\n");
+        return;
+    }
     if (command == .help) {
         try printStdout(io,
             \\simplex-agent - terminal AI chat
             \\
             \\Usage:
             \\  simplex-agent                              Start interactive chat
+            \\  simplex-agent --version / -V               Show version and exit
             \\  simplex-agent --help / -h                  Show this help message and exit
             \\  simplex-agent --layout <mode>              Set layout (ordinary, clause_breaks, codeshape, calm)
             \\  simplex-agent --reasoning / --no-reasoning Show or hide model reasoning
@@ -854,7 +983,7 @@ pub fn runAuthCommand(
                 try printStdout(io, "ChatGPT OAuth: not signed in. Run `simplex-agent login`.\n");
             }
         },
-        .chat, .config, .mcp_serve, .help => unreachable,
+        .chat, .config, .mcp_serve, .version, .help => unreachable,
     }
 }
 
@@ -890,6 +1019,11 @@ test "parses --tool-reasoning CLI flags for chat mode and rejects invalid values
     const parsed_prompt = parseChatFlags(prompt_args[1..]).?;
     try std.testing.expectEqualStrings("openai", parsed_prompt.provider.?);
     try std.testing.expectEqualStrings("solve task", parsed_prompt.prompt.?);
+
+    const version_args = [_][:0]const u8{ "simplex-agent", "--version" };
+    try std.testing.expectEqual(CliCommand.version, parseCliCommand(&version_args));
+    const short_version_args = [_][:0]const u8{ "simplex-agent", "-V" };
+    try std.testing.expectEqual(CliCommand.version, parseCliCommand(&short_version_args));
 
     const bedrock_args = [_][:0]const u8{ "simplex-agent", "--provider", "bedrock", "--region", "us-east-1", "-m", "us.anthropic.claude-sonnet-4-6" };
     try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&bedrock_args));
@@ -930,4 +1064,41 @@ test "selectProviderWithOptions returns unconfigured when no provider or model i
     try bedrock_no_model.setModel("us.anthropic.claude-sonnet-4-6");
     try std.testing.expect(bedrock_no_model.isReady());
     try std.testing.expectEqualStrings("us.anthropic.claude-sonnet-4-6", bedrock_no_model.modelName());
+
+    var openai_env = std.process.Environ.Map.init(allocator);
+    defer openai_env.deinit();
+    try openai_env.put("OPENAI_API_KEY", "sk-test-123");
+    var openai_auto = try selectProviderWithOptions(allocator, io, &openai_env, &empty_cfg, null, .{});
+    defer openai_auto.deinit();
+    try std.testing.expectEqualStrings("openai", openai_auto.providerName());
+    try std.testing.expectEqualStrings("https://api.openai.com/v1", openai_auto.inner.openai.config.base_url);
+    try std.testing.expectEqualStrings("sk-test-123", openai_auto.inner.openai.config.api_key.?);
+    try std.testing.expect(!openai_auto.isReady());
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "aws_config",
+        .data = "[default]\nregion = us-west-2\n\n[profile work]\nregion = eu-central-1\n",
+    });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const cfg_file = try std.fs.path.join(allocator, &.{ dir_buf[0..dir_len], "aws_config" });
+    defer allocator.free(cfg_file);
+
+    var aws_cfg_env = std.process.Environ.Map.init(allocator);
+    defer aws_cfg_env.deinit();
+    try aws_cfg_env.put("AWS_CONFIG_FILE", cfg_file);
+    var bedrock_default = try selectProviderWithOptions(allocator, io, &aws_cfg_env, &empty_cfg, null, .{
+        .provider_override = "bedrock",
+    });
+    defer bedrock_default.deinit();
+    try std.testing.expectEqualStrings("us-west-2", bedrock_default.inner.bedrock.config.region);
+
+    try aws_cfg_env.put("AWS_PROFILE", "work");
+    var bedrock_profile = try selectProviderWithOptions(allocator, io, &aws_cfg_env, &empty_cfg, null, .{
+        .provider_override = "bedrock",
+    });
+    defer bedrock_profile.deinit();
+    try std.testing.expectEqualStrings("eu-central-1", bedrock_profile.inner.bedrock.config.region);
 }

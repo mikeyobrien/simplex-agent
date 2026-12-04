@@ -72,6 +72,7 @@ pub const EntryKind = enum {
     assistant_reasoning,
     literal,
     tool_card,
+    turn_summary,
 };
 
 pub const Entry = struct {
@@ -277,8 +278,14 @@ pub const App = struct {
     }
 
     pub fn copyLatest(self: *const App) ?[]const u8 {
-        if (self.entries.items.len == 0) return null;
-        return self.entries.items[self.entries.items.len - 1].text;
+        var idx = self.entries.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (self.entries.items[idx].kind != .turn_summary) {
+                return self.entries.items[idx].text;
+            }
+        }
+        return null;
     }
 
     pub fn pendingText(self: *const App) []const u8 {
@@ -730,6 +737,7 @@ pub const App = struct {
             .assistant_prose => self.formatStreamingProse(entry_index, entry.text, width),
             .assistant_reasoning => self.formatReasoningEntry(entry.text, width),
             .literal => codeshape.formatLiteral(self.allocator, entry.text, width),
+            .turn_summary => self.formatTurnSummaryEntry(entry.text, width),
             .tool_card => tool_card_mod.renderCardMut(
                 self.allocator,
                 &entry.tool_card.?,
@@ -1759,10 +1767,55 @@ pub const App = struct {
         self.scroll.pinAuto();
     }
 
+    fn formatTurnSummaryEntry(self: *App, text: []const u8, width: usize) error{OutOfMemory}![][]u8 {
+        const safe_width = @max(width, 1);
+        var line: std.ArrayList(u8) = .empty;
+        errdefer line.deinit(self.allocator);
+
+        if (self.color) try line.appendSlice(self.allocator, "\x1b[2m");
+
+        const text_cols = displayWidth(text);
+        if (text_cols + 6 <= safe_width) {
+            try line.appendSlice(self.allocator, separator_char);
+            try line.appendSlice(self.allocator, separator_char);
+            try line.append(self.allocator, ' ');
+            try line.appendSlice(self.allocator, text);
+            try line.append(self.allocator, ' ');
+            const trail = safe_width - text_cols - 4;
+            for (0..trail) |_| try line.appendSlice(self.allocator, separator_char);
+        } else {
+            var cols: usize = 0;
+            var i: usize = 0;
+            while (i < text.len) {
+                const step = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+                const end = @min(i + step, text.len);
+                const w = displayWidth(text[i..end]);
+                if (cols + w > safe_width) break;
+                try line.appendSlice(self.allocator, text[i..end]);
+                cols += w;
+                i = end;
+            }
+        }
+
+        if (self.color) try line.appendSlice(self.allocator, ansi_reset);
+
+        const rows = try self.allocator.alloc([]u8, 1);
+        rows[0] = try line.toOwnedSlice(self.allocator);
+        return rows;
+    }
+
     pub fn appendNotice(self: *App, text: []const u8) error{OutOfMemory}!void {
         const entry_index = self.entries.items.len;
         try self.appendEntry(.literal, text);
         self.anchorAutoScrollAt(entry_index);
+    }
+
+    pub fn appendTurnSummary(self: *App, elapsed_ms: u64) error{OutOfMemory}!void {
+        var elapsed_buf: [24]u8 = undefined;
+        const elapsed = tool_card_mod.formatElapsed(&elapsed_buf, elapsed_ms, true);
+        const label = try std.fmt.allocPrint(self.allocator, "Worked for {s}", .{elapsed});
+        defer self.allocator.free(label);
+        try self.appendEntry(.turn_summary, label);
     }
 
     pub fn appendEntry(self: *App, kind: EntryKind, text: []const u8) error{OutOfMemory}!void {
@@ -3110,4 +3163,29 @@ test "setShowReasoning preserves bottom position after full relayout" {
     const bottom = try codeshape.stripAnsi(allocator, app.rowText(window, 4));
     defer allocator.free(bottom);
     try std.testing.expectEqualStrings("FINAL_PROSE", bottom);
+}
+
+test "appendTurnSummary renders full-width worked-for rule, stays within narrow widths, and is skipped by copyLatest" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+
+    try app.appendEntry(.assistant_prose, "All done.");
+    try app.appendTurnSummary(12_400);
+
+    try std.testing.expectEqualStrings("All done.", app.copyLatest().?);
+
+    try app.prepareLayout(40);
+    const last_row = app.rendered_rows.items[app.rendered_rows.items.len - 1].text;
+    try std.testing.expectEqual(@as(usize, 40), displayWidth(last_row));
+    try std.testing.expect(std.mem.startsWith(u8, last_row, "── Worked for 12s ─"));
+
+    for ([_]usize{ 1, 4, 12, 20 }) |narrow| {
+        app.needs_full_layout = true;
+        try app.prepareLayout(narrow);
+        for (app.rendered_rows.items) |row| {
+            try std.testing.expect(displayWidth(row.text) <= narrow);
+        }
+    }
 }

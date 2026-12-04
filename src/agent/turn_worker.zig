@@ -91,6 +91,8 @@ const ActiveTurn = struct {
     call_started_ts: ?std.Io.Timestamp = null,
     first_token_ms: ?u64 = null,
     ui_updates: std.ArrayList(UiUpdate) = .empty,
+    last_error_detail: provider_mod.ErrorDetail = .{},
+    turn_elapsed_ms: u64 = 0,
     result: ?(TurnError!ChatResponse) = null,
     thread: std.Thread = undefined,
 
@@ -292,6 +294,7 @@ const ActiveTurn = struct {
         const res = self.runLoop(&model_calls);
         const signed = turn_started.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds();
         const turn_elapsed_ms: u64 = if (signed > 0) @intCast(signed) else 0;
+        self.turn_elapsed_ms = turn_elapsed_ms;
         if (res) |_| {
             self.recordTurnEnd(.completed, turn_elapsed_ms, model_calls);
         } else |err| {
@@ -542,6 +545,7 @@ const ActiveTurn = struct {
             const wire = try toWireMessages(self.allocator, self.system_prompt, working.items);
             defer self.allocator.free(wire);
 
+            self.last_error_detail.clear();
             const response = try self.provider.complete(self.allocator, self.io, .{
                 .messages = wire,
                 .tools = self.tools,
@@ -555,6 +559,7 @@ const ActiveTurn = struct {
                     .ctx = self,
                     .onDelta = ActiveTurn.onReasoningDelta,
                 },
+                .error_detail = &self.last_error_detail,
             });
             const reply_elapsed_ms = provider_mod.elapsedMsSince(self.io, call_started);
             self.mutex.lockUncancelable(self.io);
@@ -1455,11 +1460,16 @@ pub const TurnWorker = struct {
         turn.result = null;
         defer turn.deinit();
 
-        if (result) |_| {
+        const succeeded = if (result) |_| blk: {
             try session.appendOwnedMessages(turn.produced_messages.items);
-        } else |_| {}
+            break :blk true;
+        } else |_| false;
 
-        try session.applyResult(app, result);
+        const detail_slice = turn.last_error_detail.slice();
+        try session.applyResultWithDetail(app, result, if (detail_slice.len > 0) detail_slice else null);
+        if (succeeded) {
+            try app.appendTurnSummary(turn.turn_elapsed_ms);
+        }
         return true;
     }
 
@@ -1629,7 +1639,8 @@ test "publishes completed markdown blocks while turn is still streaming and keep
         _ = try worker.pollCompletion(&session, &app);
     }
 
-    try std.testing.expectEqual(@as(usize, 2), app.entryCount());
+    try std.testing.expectEqual(@as(usize, 3), app.entryCount());
+    try std.testing.expectEqual(app_mod.EntryKind.turn_summary, app.entries.items[2].kind);
     try std.testing.expectEqualStrings(
         "First completed block.\n\nSecond block finished cleanly.",
         app.copyLatest().?,
@@ -2085,11 +2096,12 @@ test "streaming turn shows Thinking during reasoning deltas and switches back to
         _ = try worker.pollCompletion(&session, &app);
     }
 
-    try std.testing.expectEqual(@as(usize, 3), app.entryCount());
+    try std.testing.expectEqual(@as(usize, 4), app.entryCount());
     try std.testing.expectEqual(app_mod.EntryKind.assistant_reasoning, app.entries.items[1].kind);
     try std.testing.expectEqualStrings("Evaluating edge cases.", app.entries.items[1].text);
     try std.testing.expectEqual(app_mod.EntryKind.assistant_prose, app.entries.items[2].kind);
     try std.testing.expectEqualStrings("Here is the answer.", app.entries.items[2].text);
+    try std.testing.expectEqual(app_mod.EntryKind.turn_summary, app.entries.items[3].kind);
 }
 
 test "parking lot blocker sends an invisible nudge not shown in transcript or stored in history" {
@@ -2557,8 +2569,8 @@ test "streamed Markdown answers match non-streamed render across single-chunk, b
         }
         try app.prepareLayout(viewport_width);
 
-        try std.testing.expectEqual(baseline_app.rendered_rows.items.len, app.rendered_rows.items.len);
-        for (baseline_app.rendered_rows.items, app.rendered_rows.items) |exp, act| {
+        try std.testing.expectEqual(baseline_app.rendered_rows.items.len + 2, app.rendered_rows.items.len);
+        for (baseline_app.rendered_rows.items, app.rendered_rows.items[0..baseline_app.rendered_rows.items.len]) |exp, act| {
             try std.testing.expectEqualStrings(exp.text, act.text);
             try std.testing.expectEqualStrings(exp.plain, act.plain);
         }
@@ -2566,8 +2578,8 @@ test "streamed Markdown answers match non-streamed render across single-chunk, b
         if (case_idx <= 2) {
             try baseline_app.prepareLayout(30);
             try app.prepareLayout(30);
-            try std.testing.expectEqual(baseline_app.rendered_rows.items.len, app.rendered_rows.items.len);
-            for (baseline_app.rendered_rows.items, app.rendered_rows.items) |exp, act| {
+            try std.testing.expectEqual(baseline_app.rendered_rows.items.len + 2, app.rendered_rows.items.len);
+            for (baseline_app.rendered_rows.items, app.rendered_rows.items[0..baseline_app.rendered_rows.items.len]) |exp, act| {
                 try std.testing.expectEqualStrings(exp.text, act.text);
                 try std.testing.expectEqualStrings(exp.plain, act.plain);
             }
@@ -2816,7 +2828,8 @@ test "TurnWorker runs ACP turns with journal mirroring and hands off delta conte
     typeText(&app, "First question on native");
     try std.testing.expect(try worker.start(io, &session, &app, fake_native.chatProvider()));
     try waitForTurn(&worker, &session, &app);
-    try std.testing.expectEqualStrings("Native turn 1 answer", app.entryText(app.entryCount() - 1));
+    try std.testing.expectEqualStrings("Native turn 1 answer", app.copyLatest().?);
+    try std.testing.expectEqual(app_mod.EntryKind.turn_summary, app.entries.items[app.entryCount() - 1].kind);
 
     session.use_acp = true;
     session.provider_name = "agy";
@@ -2825,7 +2838,7 @@ test "TurnWorker runs ACP turns with journal mirroring and hands off delta conte
     try std.testing.expect(try worker.start(io, &session, &app, fake_native.chatProvider()));
     try waitForTurn(&worker, &session, &app);
 
-    const agy_reply = app.entryText(app.entryCount() - 1);
+    const agy_reply = app.copyLatest().?;
     try std.testing.expect(std.mem.indexOf(u8, agy_reply, "First question on native") != null);
     try std.testing.expect(std.mem.indexOf(u8, agy_reply, "Native turn 1 answer") != null);
     try std.testing.expect(std.mem.indexOf(u8, agy_reply, "Second question on agy") != null);

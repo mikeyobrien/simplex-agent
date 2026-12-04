@@ -4,6 +4,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const quickjs = b.dependency("quickjs", .{});
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", "0.1.0");
 
     const root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -11,6 +13,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    root_module.addOptions("build_options", build_options);
     addQuickJs(b, root_module, quickjs);
 
     const executable = b.addExecutable(.{

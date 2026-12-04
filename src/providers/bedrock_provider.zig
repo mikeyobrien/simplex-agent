@@ -149,10 +149,14 @@ pub const BedrockProvider = struct {
         request: ChatRequest,
     ) ChatProvider.Error!ChatResponse {
         if (self.config.region.len == 0 or self.config.model.len == 0) {
+            if (request.error_detail) |d| d.set("Bedrock requires both region and model");
             return error.Unauthorized;
         }
 
-        const auth = try resolveAuth(allocator, io, self.config.auth);
+        const auth = resolveAuth(allocator, io, self.config.auth) catch |err| {
+            if (request.error_detail) |d| d.set("no AWS credentials found; run `aws login` or set AWS_BEARER_TOKEN_BEDROCK");
+            return err;
+        };
         defer auth.deinit(allocator);
 
         if (self.wantsMantleFirst(io)) {
@@ -234,7 +238,11 @@ pub const BedrockProvider = struct {
 
         var redirect_buf: [4096]u8 = undefined;
         var http_response = req.receiveHead(&redirect_buf) catch |err| return provider_mod.mapReceiveHeadError(err);
-        try provider_mod.mapHttpStatus(http_response.head.status);
+        const hint: ?[]const u8 = if (http_response.head.status == .unauthorized or http_response.head.status == .forbidden)
+            "check Bedrock model access or run `aws login`"
+        else
+            null;
+        try provider_mod.checkHttpResponseStatus(allocator, &http_response, request.error_detail, hint);
         const is_event_stream = isEventStreamContentType(http_response.head.content_type);
 
         const decompress_buffer = try provider_mod.allocDecompressBuffer(allocator, http_response.head.content_encoding);
@@ -338,7 +346,11 @@ pub const BedrockProvider = struct {
 
         var redirect_buf: [4096]u8 = undefined;
         var http_response = req.receiveHead(&redirect_buf) catch |err| return provider_mod.mapReceiveHeadError(err);
-        try provider_mod.mapHttpStatus(http_response.head.status);
+        const hint: ?[]const u8 = if (http_response.head.status == .unauthorized or http_response.head.status == .forbidden)
+            "check Bedrock credentials or run `aws login`"
+        else
+            null;
+        try provider_mod.checkHttpResponseStatus(allocator, &http_response, request.error_detail, hint);
         const is_sse = openai_compat_mod.isEventStreamContentType(http_response.head.content_type);
 
         const decompress_buffer = try provider_mod.allocDecompressBuffer(allocator, http_response.head.content_encoding);
