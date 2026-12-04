@@ -1,6 +1,6 @@
-# simple-agent
+# simplex
 
-A starter Zig project for a local agent. The executable currently prints `simple-agent` and exits.
+simplex is a terminal-based agent written in Zig.
 
 ## Getting started
 
@@ -11,4 +11,6 @@ zig build
 zig build run
 ```
 
-The compiled executable is available at `zig-out/bin/simple-agent`.
+The compiled executable is available at `zig-out/bin/simplex`.
+
+Configure the model endpoint with `SIMPLEX_BASE_URL`, `SIMPLEX_MODEL`, and optionally `SIMPLEX_API_KEY`.

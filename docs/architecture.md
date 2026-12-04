@@ -1,4 +1,4 @@
-# simple-agent architecture
+# simplex architecture
 
 The proposed design uses one Zig process to host the terminal chat, the agent loop, an embedded QuickJS runtime, and a purpose-built append-only event log. The terminal is the entry point. The model runs behind a configurable HTTP endpoint. Codemode exposes two tools, `bash` and `recall`. See the [project vision](../VISION.md).
 
@@ -42,7 +42,7 @@ Both tools are synchronous from JavaScript. Zig owns the subprocesses, HTTP requ
 
 ## Event log and recall
 
-Keep one log file per workspace under the Git-ignored `.simple-agent/` directory. Each launch starts a new session. Write length-delimited, checksummed records for user messages, model replies, code executions, tool calls, and results. Store full event text independently of the terminal’s display buffers. On open, scan the records to map event offsets to file positions and group them by session for replay.
+Keep one log file per workspace under the Git-ignored `.simplex/` directory. Each launch starts a new session. Write length-delimited, checksummed records for user messages, model replies, code executions, tool calls, and results. Store full event text independently of the terminal’s display buffers. On open, scan the records to map event offsets to file positions and group them by session for replay.
 
 Index events when `recall` runs. Batch-embed previously unindexed user messages, final answers, and Bash results. Cache their vectors by event offset and embedding model. Embed the query with the same model, rank cached vectors by cosine similarity, and fetch the matching records by offset. Recall results are excluded from indexing so retrieving an event repeatedly does not duplicate its text in later searches.
 

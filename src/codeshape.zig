@@ -29,6 +29,26 @@ const adverbial_words = [_][]const u8{
     "then",    "therefore", "thus",
 };
 
+const negation_words = [_][]const u8{
+    "aren't",   "can't",     "cannot", "couldn't", "didn't",  "doesn't",
+    "don't",    "hadn't",    "hasn't", "haven't",  "isn't",   "never",
+    "no",       "nobody",    "none",   "nor",      "not",     "nothing",
+    "nowhere",  "shouldn't", "wasn't", "weren't",  "without", "won't",
+    "wouldn't",
+};
+
+pub const palette = struct {
+    pub const keyword = "\x1b[38;2;196;114;251m";
+    pub const negation = "\x1b[38;2;255;77;141m";
+    pub const string = "\x1b[38;2;98;192;115m";
+    pub const number = "\x1b[38;2;255;178;36m";
+    pub const entity = "\x1b[38;2;82;168;255m";
+    pub const muted = "\x1b[38;2;111;111;111m";
+    pub const default_fg = "\x1b[39m";
+    pub const bold = "\x1b[1m";
+    pub const normal_weight = "\x1b[22m";
+};
+
 const soft_break_words = [_][]const u8{
     "about", "as", "by", "for",  "from", "in", "into",
     "like",  "of", "on", "than", "that", "to", "with",
@@ -61,6 +81,28 @@ pub fn displayWidth(text: []const u8) usize {
         index += 1;
     }
     return cols;
+}
+
+pub fn stripAnsi(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b and index + 1 < text.len and text[index + 1] == '[') {
+            index += 2;
+            while (index < text.len) : (index += 1) {
+                if (text[index] >= 0x40 and text[index] <= 0x7E) {
+                    index += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        try out.append(allocator, text[index]);
+        index += 1;
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 pub fn utf8SequenceLen(first_byte: u8) usize {
@@ -108,12 +150,33 @@ pub fn formatLiteral(
     return rows.toOwnedSlice(allocator);
 }
 
+pub const FormatOptions = struct {
+    color: bool = false,
+    first_prefix: []const u8 = "",
+    rest_prefix: []const u8 = "",
+};
+
+const RowKind = enum {
+    prose,
+    heading,
+    list,
+    parenthetical,
+    literal,
+    blank,
+};
+
+const ShapedRow = struct {
+    text: []u8,
+    kind: RowKind,
+    sentence_start: bool = false,
+};
+
 pub fn formatProse(
     allocator: std.mem.Allocator,
     text: []const u8,
     viewport_width: usize,
 ) error{OutOfMemory}![][]u8 {
-    return formatProseWithPrefix(allocator, text, viewport_width, "", "");
+    return formatProseStyled(allocator, text, viewport_width, .{});
 }
 
 pub fn formatProseWithPrefix(
@@ -123,50 +186,69 @@ pub fn formatProseWithPrefix(
     first_prefix: []const u8,
     rest_prefix: []const u8,
 ) error{OutOfMemory}![][]u8 {
+    return formatProseStyled(allocator, text, viewport_width, .{
+        .first_prefix = first_prefix,
+        .rest_prefix = rest_prefix,
+    });
+}
+
+pub fn formatProseStyled(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    viewport_width: usize,
+    options: FormatOptions,
+) error{OutOfMemory}![][]u8 {
     const safe_viewport = @max(viewport_width, 1);
-    const prefix_cols = @max(displayWidth(first_prefix), displayWidth(rest_prefix));
+    const prefix_cols = @max(displayWidth(options.first_prefix), displayWidth(options.rest_prefix));
     const inner_viewport = if (safe_viewport > prefix_cols) safe_viewport - prefix_cols else 1;
     const target_width = @min(default_target_width, inner_viewport);
 
-    var inner_rows: std.ArrayList([]u8) = .empty;
+    var shaped_rows: std.ArrayList(ShapedRow) = .empty;
     defer {
-        for (inner_rows.items) |row| allocator.free(row);
-        inner_rows.deinit(allocator);
+        for (shaped_rows.items) |row| allocator.free(row.text);
+        shaped_rows.deinit(allocator);
     }
 
-    try shapeDocument(allocator, &inner_rows, text, inner_viewport, target_width);
+    try shapeDocument(allocator, &shaped_rows, text, inner_viewport, target_width);
 
-    if (inner_rows.items.len == 0) {
-        if (first_prefix.len == 0) return try allocator.alloc([]u8, 0);
+    if (shaped_rows.items.len == 0) {
+        if (options.first_prefix.len == 0) return try allocator.alloc([]u8, 0);
         const single = try allocator.alloc([]u8, 1);
         errdefer allocator.free(single);
-        const prefix_fit = first_prefix[0..nextColumnEnd(first_prefix, safe_viewport)];
+        const prefix_fit = options.first_prefix[0..nextColumnEnd(options.first_prefix, safe_viewport)];
         single[0] = try allocator.dupe(u8, prefix_fit);
         return single;
     }
 
-    if (first_prefix.len == 0 and rest_prefix.len == 0) {
-        return inner_rows.toOwnedSlice(allocator);
-    }
-
-    var prefixed: std.ArrayList([]u8) = .empty;
+    var rendered: std.ArrayList([]u8) = .empty;
     errdefer {
-        for (prefixed.items) |row| allocator.free(row);
-        prefixed.deinit(allocator);
+        for (rendered.items) |row| allocator.free(row);
+        rendered.deinit(allocator);
     }
 
-    for (inner_rows.items, 0..) |row, index| {
-        const prefix = if (index == 0) first_prefix else rest_prefix;
+    const has_prefix = options.first_prefix.len > 0 or options.rest_prefix.len > 0;
+    for (shaped_rows.items, 0..) |row, index| {
+        const body = if (options.color)
+            try highlightRow(allocator, row)
+        else
+            try allocator.dupe(u8, row.text);
+
+        if (!has_prefix) {
+            try rendered.append(allocator, body);
+            continue;
+        }
+        defer allocator.free(body);
+
+        const prefix = if (index == 0) options.first_prefix else options.rest_prefix;
         if (safe_viewport <= displayWidth(prefix)) {
             const clipped = prefix[0..nextColumnEnd(prefix, safe_viewport)];
-            try prefixed.append(allocator, try allocator.dupe(u8, clipped));
+            try rendered.append(allocator, try allocator.dupe(u8, clipped));
         } else {
-            const joined = try std.mem.concat(allocator, u8, &.{ prefix, row });
-            try prefixed.append(allocator, joined);
+            try rendered.append(allocator, try std.mem.concat(allocator, u8, &.{ prefix, body }));
         }
     }
 
-    return prefixed.toOwnedSlice(allocator);
+    return rendered.toOwnedSlice(allocator);
 }
 
 const RawLine = struct {
@@ -175,7 +257,7 @@ const RawLine = struct {
 
 fn shapeDocument(
     allocator: std.mem.Allocator,
-    out: *std.ArrayList([]u8),
+    out: *std.ArrayList(ShapedRow),
     text: []const u8,
     viewport_width: usize,
     target_width: usize,
@@ -200,11 +282,11 @@ fn shapeDocument(
 
         if (parseFenceHeader(trimmed)) |fence| {
             try appendBlankSeparator(allocator, out);
-            try appendHardWrapped(allocator, out, line, viewport_width);
+            try appendShapedLiteral(allocator, out, line, viewport_width);
             index += 1;
             while (index < lines.items.len) {
                 const code_line = lines.items[index].text;
-                try appendHardWrapped(allocator, out, code_line, viewport_width);
+                try appendShapedLiteral(allocator, out, code_line, viewport_width);
                 index += 1;
                 if (isClosingFence(std.mem.trim(u8, code_line, " \t"), fence)) break;
             }
@@ -217,11 +299,11 @@ fn shapeDocument(
                 const raw_line = lines.items[index].text;
                 const raw_trimmed = std.mem.trim(u8, raw_line, " \t");
                 if (raw_trimmed.len > 0 and !isPreformattedLine(raw_line)) break;
-                try appendHardWrapped(allocator, out, raw_line, viewport_width);
+                try appendShapedLiteral(allocator, out, raw_line, viewport_width);
                 index += 1;
             }
-            while (out.items.len > 0 and out.items[out.items.len - 1].len == 0) {
-                allocator.free(out.pop().?);
+            while (out.items.len > 0 and out.items[out.items.len - 1].text.len == 0) {
+                allocator.free(out.pop().?.text);
             }
             continue;
         }
@@ -269,10 +351,13 @@ fn isClosingFence(trimmed: []const u8, fence: Fence) bool {
     return count >= fence.length and count == trimmed.len;
 }
 
-fn appendBlankSeparator(allocator: std.mem.Allocator, out: *std.ArrayList([]u8)) error{OutOfMemory}!void {
+fn appendBlankSeparator(allocator: std.mem.Allocator, out: *std.ArrayList(ShapedRow)) error{OutOfMemory}!void {
     if (out.items.len == 0) return;
-    if (out.items[out.items.len - 1].len == 0) return;
-    try out.append(allocator, try allocator.dupe(u8, ""));
+    if (out.items[out.items.len - 1].text.len == 0) return;
+    try out.append(allocator, .{
+        .text = try allocator.dupe(u8, ""),
+        .kind = .blank,
+    });
 }
 
 const GroupKind = enum {
@@ -296,7 +381,7 @@ const LineGroup = struct {
 
 fn shapeBlock(
     allocator: std.mem.Allocator,
-    out: *std.ArrayList([]u8),
+    out: *std.ArrayList(ShapedRow),
     lines: []const []const u8,
     target_width: usize,
 ) error{OutOfMemory}!void {
@@ -348,7 +433,7 @@ fn shapeBlock(
                 const body = stripHeadingPrefix(group.text.items);
                 const heading = try std.mem.concat(allocator, u8, &.{ "# ", body });
                 defer allocator.free(heading);
-                try appendWrappedLine(allocator, out, heading, 0, target_width);
+                try appendWrappedLine(allocator, out, heading, 0, target_width, .heading, true);
             },
             .list => {
                 for (group.items.items) |raw_item| {
@@ -409,12 +494,12 @@ fn isJoinableProseLine(prev_line: []const u8) bool {
 
 fn shapeListItem(
     allocator: std.mem.Allocator,
-    out: *std.ArrayList([]u8),
+    out: *std.ArrayList(ShapedRow),
     raw_item: []const u8,
     target_width: usize,
 ) error{OutOfMemory}!void {
     const parsed = parseListItem(raw_item) orelse {
-        try appendWrappedLine(allocator, out, raw_item, 0, target_width);
+        try appendWrappedLine(allocator, out, raw_item, 0, target_width, .prose, true);
         return;
     };
 
@@ -430,13 +515,17 @@ fn shapeListItem(
 
     for (wrapped, 0..) |segment, line_index| {
         const prefix = if (line_index == 0) marker_prefix else continuation_indent;
-        try out.append(allocator, try std.mem.concat(allocator, u8, &.{ prefix, segment }));
+        try out.append(allocator, .{
+            .text = try std.mem.concat(allocator, u8, &.{ prefix, segment }),
+            .kind = .list,
+            .sentence_start = line_index == 0,
+        });
     }
 }
 
 fn shapeProseParagraph(
     allocator: std.mem.Allocator,
-    out: *std.ArrayList([]u8),
+    out: *std.ArrayList(ShapedRow),
     paragraph: []const u8,
     target_width: usize,
 ) error{OutOfMemory}!void {
@@ -445,7 +534,11 @@ fn shapeProseParagraph(
 
     for (sentences) |sentence| {
         if (displayWidth(sentence) <= target_width) {
-            try out.append(allocator, try allocator.dupe(u8, sentence));
+            try out.append(allocator, .{
+                .text = try allocator.dupe(u8, sentence),
+                .kind = .prose,
+                .sentence_start = true,
+            });
             continue;
         }
 
@@ -458,7 +551,7 @@ fn shapeProseParagraph(
         for (sentence_chunks) |chunk| {
             if (chunk.is_parenthetical) {
                 const depth = @min(last_depth + 1, max_subordinate_depth);
-                try appendWrappedLine(allocator, out, chunk.text, depth, target_width);
+                try appendWrappedLine(allocator, out, chunk.text, depth, target_width, .parenthetical, false);
                 continue;
             }
 
@@ -467,7 +560,7 @@ fn shapeProseParagraph(
 
             for (segments) |segment| {
                 const depth = if (first_segment) 0 else @max(@as(usize, 1), segment.depth);
-                try appendWrappedClause(allocator, out, segment.text, depth, target_width);
+                try appendWrappedClause(allocator, out, segment.text, depth, target_width, first_segment);
                 last_depth = depth;
                 first_segment = false;
             }
@@ -866,10 +959,11 @@ fn endsWithClausePunctuation(word: []const u8) bool {
 
 fn appendWrappedClause(
     allocator: std.mem.Allocator,
-    out: *std.ArrayList([]u8),
+    out: *std.ArrayList(ShapedRow),
     text: []const u8,
     depth: usize,
     target_width: usize,
+    is_sentence_start: bool,
 ) error{OutOfMemory}!void {
     const first_indent = clampedIndentCols(depth, target_width);
     const cont_depth = @min(depth + 1, max_subordinate_depth + 1);
@@ -882,16 +976,26 @@ fn appendWrappedClause(
 
     for (wrapped, 0..) |segment, line_index| {
         const line_indent = if (line_index == 0) first_indent else cont_indent;
-        try appendIndentedRows(allocator, out, segment, line_indent, target_width);
+        try appendIndentedRows(
+            allocator,
+            out,
+            segment,
+            line_indent,
+            target_width,
+            .prose,
+            is_sentence_start and line_index == 0,
+        );
     }
 }
 
 fn appendWrappedLine(
     allocator: std.mem.Allocator,
-    out: *std.ArrayList([]u8),
+    out: *std.ArrayList(ShapedRow),
     text: []const u8,
     depth: usize,
     target_width: usize,
+    kind: RowKind,
+    is_sentence_start: bool,
 ) error{OutOfMemory}!void {
     const indent_cols = clampedIndentCols(depth, target_width);
     const body_width = @max(target_width - indent_cols, 1);
@@ -899,8 +1003,16 @@ fn appendWrappedLine(
     const wrapped = try wrapText(allocator, text, body_width);
     defer freeRows(allocator, wrapped);
 
-    for (wrapped) |segment| {
-        try appendIndentedRows(allocator, out, segment, indent_cols, target_width);
+    for (wrapped, 0..) |segment, line_index| {
+        try appendIndentedRows(
+            allocator,
+            out,
+            segment,
+            indent_cols,
+            target_width,
+            kind,
+            is_sentence_start and line_index == 0,
+        );
     }
 }
 
@@ -912,22 +1024,34 @@ fn clampedIndentCols(depth: usize, target_width: usize) usize {
 
 fn appendIndentedRows(
     allocator: std.mem.Allocator,
-    out: *std.ArrayList([]u8),
+    out: *std.ArrayList(ShapedRow),
     segment: []const u8,
     indent_cols: usize,
     target_width: usize,
+    kind: RowKind,
+    is_sentence_start: bool,
 ) error{OutOfMemory}!void {
     const body_width = @max(target_width - indent_cols, 1);
     if (displayWidth(segment) <= body_width) {
-        try out.append(allocator, try prependSpaces(allocator, indent_cols, segment));
+        try out.append(allocator, .{
+            .text = try prependSpaces(allocator, indent_cols, segment),
+            .kind = kind,
+            .sentence_start = is_sentence_start,
+        });
         return;
     }
 
     var remaining = segment;
+    var first = true;
     while (remaining.len > 0) {
         const chunk_len = nextColumnEnd(remaining, body_width);
-        try out.append(allocator, try prependSpaces(allocator, indent_cols, remaining[0..chunk_len]));
+        try out.append(allocator, .{
+            .text = try prependSpaces(allocator, indent_cols, remaining[0..chunk_len]),
+            .kind = kind,
+            .sentence_start = is_sentence_start and first,
+        });
         remaining = remaining[chunk_len..];
+        first = false;
     }
 }
 
@@ -1025,6 +1149,31 @@ fn joinTokens(allocator: std.mem.Allocator, tokens: []const Token) error{OutOfMe
         offset += token.text.len;
     }
     return buf;
+}
+
+fn appendShapedLiteral(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(ShapedRow),
+    line: []const u8,
+    width: usize,
+) error{OutOfMemory}!void {
+    if (line.len == 0) {
+        try out.append(allocator, .{
+            .text = try allocator.dupe(u8, ""),
+            .kind = .literal,
+        });
+        return;
+    }
+
+    var remaining = line;
+    while (remaining.len > 0) {
+        const chunk_len = nextColumnEnd(remaining, width);
+        try out.append(allocator, .{
+            .text = try allocator.dupe(u8, remaining[0..chunk_len]),
+            .kind = .literal,
+        });
+        remaining = remaining[chunk_len..];
+    }
 }
 
 fn appendHardWrapped(
@@ -1131,6 +1280,281 @@ test "preserves inline code spans without splitting on internal dots or keywords
 
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     try std.testing.expectEqualStrings("Call `std.Io.Dir.cwd()` when reading files.", rows[0]);
+}
+
+fn highlightRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
+    return switch (row.kind) {
+        .blank, .literal => allocator.dupe(u8, row.text),
+        .parenthetical => wrapColor(allocator, palette.muted, row.text),
+        .heading => highlightHeading(allocator, row.text),
+        .list => highlightListRow(allocator, row.text, row.sentence_start),
+        .prose => highlightProse(allocator, row.text, row.sentence_start),
+    };
+}
+
+fn wrapColor(allocator: std.mem.Allocator, color: []const u8, text: []const u8) error{OutOfMemory}![]u8 {
+    return std.mem.concat(allocator, u8, &.{ color, text, palette.default_fg });
+}
+
+fn highlightHeading(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    if (std.mem.startsWith(u8, text, "# ")) {
+        return std.mem.concat(allocator, u8, &.{
+            palette.muted,
+            "#",
+            palette.default_fg,
+            " ",
+            palette.bold,
+            text[2..],
+            palette.normal_weight,
+        });
+    }
+    return std.mem.concat(allocator, u8, &.{ palette.bold, text, palette.normal_weight });
+}
+
+fn highlightListRow(allocator: std.mem.Allocator, text: []const u8, sentence_start: bool) error{OutOfMemory}![]u8 {
+    if (!sentence_start or !std.mem.startsWith(u8, text, "  ")) {
+        return highlightProse(allocator, text, false);
+    }
+
+    const after_indent = text[2..];
+    const space_idx = std.mem.indexOfScalar(u8, after_indent, ' ') orelse {
+        return highlightProse(allocator, text, sentence_start);
+    };
+
+    const marker = after_indent[0..space_idx];
+    const body = after_indent[space_idx + 1 ..];
+    const colored_body = try highlightProse(allocator, body, true);
+    defer allocator.free(colored_body);
+
+    return std.mem.concat(allocator, u8, &.{
+        "  ",
+        palette.keyword,
+        marker,
+        palette.default_fg,
+        " ",
+        colored_body,
+    });
+}
+
+fn highlightProse(allocator: std.mem.Allocator, text: []const u8, starts_sentence: bool) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var index: usize = 0;
+    var first_word = starts_sentence;
+
+    while (index < text.len) {
+        const byte = text[index];
+
+        if (std.ascii.isWhitespace(byte)) {
+            const start = index;
+            while (index < text.len and std.ascii.isWhitespace(text[index])) : (index += 1) {}
+            try out.appendSlice(allocator, text[start..index]);
+            continue;
+        }
+
+        if (byte == '`') {
+            if (findClosingBacktick(text, index)) |close_end| {
+                try out.appendSlice(allocator, text[index..close_end]);
+                index = close_end;
+                first_word = false;
+                continue;
+            }
+        }
+
+        if (matchUrl(text, index)) |url_end| {
+            try appendColored(allocator, &out, palette.entity, text[index..url_end]);
+            index = url_end;
+            first_word = false;
+            continue;
+        }
+
+        if (byte == '"') {
+            if (matchQuotedString(text, index)) |quote_end| {
+                try appendColored(allocator, &out, palette.string, text[index..quote_end]);
+                index = quote_end;
+                first_word = false;
+                continue;
+            }
+        }
+
+        if (matchNumber(text, index)) |num_end| {
+            try appendColored(allocator, &out, palette.number, text[index..num_end]);
+            index = num_end;
+            first_word = false;
+            continue;
+        }
+
+        if (std.ascii.isAlphabetic(byte)) {
+            const start = index;
+            while (index < text.len and isWordChar(text[index])) : (index += 1) {}
+            const word = text[start..index];
+            if (wordColor(word, first_word)) |color| {
+                try appendColored(allocator, &out, color, word);
+            } else {
+                try out.appendSlice(allocator, word);
+            }
+            first_word = false;
+            continue;
+        }
+
+        const step = utf8SequenceLen(byte);
+        const end = @min(index + step, text.len);
+        const glyph = text[index..end];
+        if (isPunctuationGlyph(glyph)) {
+            try appendColored(allocator, &out, palette.muted, glyph);
+        } else {
+            try out.appendSlice(allocator, glyph);
+        }
+        index = end;
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+fn appendColored(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    color: []const u8,
+    text: []const u8,
+) error{OutOfMemory}!void {
+    try out.appendSlice(allocator, color);
+    try out.appendSlice(allocator, text);
+    try out.appendSlice(allocator, palette.default_fg);
+}
+
+fn matchUrl(text: []const u8, start: usize) ?usize {
+    const rest = text[start..];
+    if (!std.mem.startsWith(u8, rest, "http://") and !std.mem.startsWith(u8, rest, "https://")) {
+        return null;
+    }
+    var end = start;
+    while (end < text.len and !std.ascii.isWhitespace(text[end]) and text[end] != ')') : (end += 1) {}
+    return if (end > start + 8) end else null;
+}
+
+fn matchQuotedString(text: []const u8, start: usize) ?usize {
+    var scan = start + 1;
+    const limit = @min(text.len, start + 242);
+    while (scan < limit) : (scan += 1) {
+        if (text[scan] == '\n') return null;
+        if (text[scan] == '"') return scan + 1;
+    }
+    return null;
+}
+
+fn matchNumber(text: []const u8, start: usize) ?usize {
+    var index = start;
+    if (text[index] == '$') {
+        index += 1;
+    } else if (std.mem.startsWith(u8, text[index..], "€")) {
+        index += "€".len;
+    } else if (std.mem.startsWith(u8, text[index..], "£")) {
+        index += "£".len;
+    }
+
+    if (index >= text.len or !std.ascii.isDigit(text[index])) return null;
+    while (index < text.len and std.ascii.isDigit(text[index])) : (index += 1) {}
+
+    while (index + 1 < text.len and
+        (text[index] == '.' or text[index] == ',' or text[index] == ':') and
+        std.ascii.isDigit(text[index + 1]))
+    {
+        index += 1;
+        while (index < text.len and std.ascii.isDigit(text[index])) : (index += 1) {}
+    }
+
+    const suffixes = [_][]const u8{ "bn", "st", "nd", "rd", "th", "%", "k", "K", "m", "M", "B", "x", "s" };
+    for (suffixes) |suffix| {
+        if (std.mem.startsWith(u8, text[index..], suffix)) {
+            const after = index + suffix.len;
+            if (after >= text.len or !std.ascii.isAlphanumeric(text[after])) {
+                index = after;
+                break;
+            }
+        }
+    }
+
+    return index;
+}
+
+fn isWordChar(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '\'' or byte == '-';
+}
+
+fn wordColor(word: []const u8, is_sentence_start: bool) ?[]const u8 {
+    var buf: [32]u8 = undefined;
+    if (normalizeWord(word, &buf)) |normalized| {
+        if (containsWord(&negation_words, normalized)) return palette.negation;
+        if (containsWord(&subordinating_words, normalized) or
+            containsWord(&coordinating_words, normalized) or
+            containsWord(&adverbial_words, normalized))
+        {
+            return palette.keyword;
+        }
+    }
+
+    if (isAcronym(word)) return palette.entity;
+    if (!is_sentence_start and isProperNoun(word)) return palette.entity;
+    return null;
+}
+
+fn isAcronym(word: []const u8) bool {
+    const stem = if (std.mem.endsWith(u8, word, "'s")) word[0 .. word.len - 2] else word;
+    if (stem.len < 2) return false;
+    for (stem) |byte| {
+        if (!std.ascii.isUpper(byte)) return false;
+    }
+    return true;
+}
+
+fn isProperNoun(word: []const u8) bool {
+    if (word.len < 2) return false;
+    if (std.mem.eql(u8, word, "I")) return false;
+    return std.ascii.isUpper(word[0]) and std.ascii.isLower(word[1]);
+}
+
+fn isPunctuationGlyph(glyph: []const u8) bool {
+    if (glyph.len == 1) {
+        return std.mem.containsAtLeastScalar(u8, ".,;:!?()[]", 1, glyph[0]);
+    }
+    return std.mem.eql(u8, glyph, "—") or std.mem.eql(u8, glyph, "–");
+}
+
+test "highlights connectors, negations, numbers, strings, and keeps code blocks literal" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\The agent never runs 2 commands before it logs "ok" because replay needs 100% fidelity.
+        \\
+        \\```bash
+        \\echo "not and 42"
+        \\```
+    ;
+
+    const plain = try formatProse(allocator, input, 80);
+    defer freeRows(allocator, plain);
+
+    const colored = try formatProseStyled(allocator, input, 80, .{ .color = true });
+    defer freeRows(allocator, colored);
+
+    try std.testing.expectEqual(plain.len, colored.len);
+    for (plain, colored) |plain_row, colored_row| {
+        const stripped = try stripAnsi(allocator, colored_row);
+        defer allocator.free(stripped);
+        try std.testing.expectEqualStrings(plain_row, stripped);
+        try std.testing.expectEqual(displayWidth(plain_row), displayWidth(colored_row));
+    }
+
+    const joined = try std.mem.join(allocator, "\n", colored);
+    defer allocator.free(joined);
+
+    try std.testing.expect(std.mem.indexOf(u8, joined, palette.negation ++ "never" ++ palette.default_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, palette.number ++ "2" ++ palette.default_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, palette.keyword ++ "before" ++ palette.default_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, palette.string ++ "\"ok\"" ++ palette.default_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, palette.keyword ++ "because" ++ palette.default_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, palette.number ++ "100%" ++ palette.default_fg) != null);
+    try std.testing.expectEqualStrings("echo \"not and 42\"", colored[colored.len - 2]);
 }
 
 test "displays literal payloads verbatim even when containing English sentences" {

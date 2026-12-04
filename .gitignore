@@ -1,5 +1,6 @@
 /.zig-cache/
 /zig-out/
+.simplex/
 .simple-agent/
 
 *.o

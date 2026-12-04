@@ -1,4 +1,4 @@
-# simple-agent
+# simplex
 
 Build a bare-minimum agent that can act on a request and use past events as context.
 

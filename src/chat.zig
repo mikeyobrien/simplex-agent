@@ -1,5 +1,6 @@
 const std = @import("std");
 const app_mod = @import("app.zig");
+const codeshape_mod = @import("codeshape.zig");
 const provider_mod = @import("provider.zig");
 const screen_mod = @import("screen.zig");
 const wake_pipe_mod = @import("wake_pipe.zig");
@@ -311,9 +312,14 @@ test "shapes explanatory prose and keeps fenced bash answer verbatim in the term
     try session.finishTurn(io, &app, fake.chatProvider());
 
     const frame = try screen.renderFrame(&app, .{ .rows = 14, .cols = 80 });
-    try std.testing.expect(std.mem.indexOf(u8, frame, "The agent records the command") != null);
-    try std.testing.expect(std.mem.indexOf(u8, frame, "  before it starts the shell") != null);
-    try std.testing.expect(std.mem.indexOf(u8, frame, "    because replay needs the original decision.") != null);
+    const plain_frame = try codeshape_mod.stripAnsi(allocator, frame);
+    defer allocator.free(plain_frame);
+
+    try std.testing.expect(std.mem.indexOf(u8, plain_frame, "The agent records the command") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_frame, "  before it starts the shell") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_frame, "    because replay needs the original decision.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, codeshape_mod.palette.keyword ++ "before") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, codeshape_mod.palette.keyword ++ "because") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "```bash") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "    echo hello") != null);
     try std.testing.expectEqualStrings(reply, app.entryText(1));

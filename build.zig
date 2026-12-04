@@ -11,13 +11,13 @@ pub fn build(b: *std.Build) void {
     });
 
     const executable = b.addExecutable(.{
-        .name = "simple-agent",
+        .name = "simplex",
         .root_module = root_module,
     });
     b.installArtifact(executable);
 
     const run = b.addRunArtifact(executable);
-    b.step("run", "Run simple-agent").dependOn(&run.step);
+    b.step("run", "Run simplex").dependOn(&run.step);
 
     const strip_comments_module = b.createModule(.{
         .root_source_file = b.path("tools/strip_comments.zig"),
@@ -30,7 +30,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const app_tests = b.addTest(.{
-        .name = "simple-agent-tests",
+        .name = "simplex-tests",
         .root_module = root_module,
     });
     const lint_tests = b.addTest(.{

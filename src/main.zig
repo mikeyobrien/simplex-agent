@@ -21,9 +21,9 @@ const spinner_tick_ms: i32 = 80;
 
 fn loadProviderConfig(environ_map: *const std.process.Environ.Map) openai_compat_mod.Config {
     return .{
-        .base_url = environ_map.get("SIMPLE_AGENT_BASE_URL") orelse default_base_url,
-        .model = environ_map.get("SIMPLE_AGENT_MODEL") orelse default_model,
-        .api_key = environ_map.get("SIMPLE_AGENT_API_KEY"),
+        .base_url = environ_map.get("SIMPLEX_BASE_URL") orelse environ_map.get("SIMPLE_AGENT_BASE_URL") orelse default_base_url,
+        .model = environ_map.get("SIMPLEX_MODEL") orelse environ_map.get("SIMPLE_AGENT_MODEL") orelse default_model,
+        .api_key = environ_map.get("SIMPLEX_API_KEY") orelse environ_map.get("SIMPLE_AGENT_API_KEY"),
     };
 }
 
@@ -39,6 +39,7 @@ pub fn main(init: std.process.Init) !void {
 
     var app = App.init(allocator);
     defer app.deinit();
+    app.setColor(init.environ_map.get("NO_COLOR") == null);
 
     var session = Session.init(allocator);
     defer session.deinit();

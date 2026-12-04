@@ -91,7 +91,7 @@ const FixedLine = struct {
 
 pub const App = struct {
     pub const header = [2][]const u8{
-        "simple-agent chat",
+        "simplex chat",
         "Type a message and press Enter. Ctrl-C quits.",
     };
 
@@ -102,6 +102,7 @@ pub const App = struct {
     rendered_width: usize = 0,
     rendered_version: u64 = 0,
     version: u64 = 0,
+    color: bool = true,
     pending: [max_pending]u8 = undefined,
     pending_len: usize = 0,
     activity: Activity = .idle,
@@ -131,6 +132,13 @@ pub const App = struct {
 
     pub fn pendingText(self: *const App) []const u8 {
         return self.pending[0..self.pending_len];
+    }
+
+    pub fn setColor(self: *App, enabled: bool) void {
+        if (self.color != enabled) {
+            self.color = enabled;
+            self.version += 1;
+        }
     }
 
     pub fn setBusy(self: *App, is_busy: bool) void {
@@ -175,19 +183,19 @@ pub const App = struct {
     fn formatEntry(self: *App, entry: Entry, width: usize) error{OutOfMemory}![][]u8 {
         return switch (entry.kind) {
             .user_prose => self.formatUserEntry(entry.text, width),
-            .assistant_prose => codeshape.formatProse(self.allocator, entry.text, width),
+            .assistant_prose => codeshape.formatProseStyled(self.allocator, entry.text, width, .{
+                .color = self.color,
+            }),
             .literal => codeshape.formatLiteral(self.allocator, entry.text, width),
         };
     }
 
     fn formatUserEntry(self: *App, text: []const u8, width: usize) error{OutOfMemory}![][]u8 {
-        const plain_rows = try codeshape.formatProseWithPrefix(
-            self.allocator,
-            text,
-            width,
-            user_gutter,
-            user_gutter,
-        );
+        const plain_rows = try codeshape.formatProseStyled(self.allocator, text, width, .{
+            .color = self.color,
+            .first_prefix = user_gutter,
+            .rest_prefix = user_gutter,
+        });
         defer codeshape.freeRows(self.allocator, plain_rows);
 
         const styled_rows = try self.allocator.alloc([]u8, plain_rows.len);
@@ -493,9 +501,18 @@ test "replays stored answer at a narrower width without mutating original text" 
 
     const wide = Window{ .rows = 12, .cols = 80 };
     try app.prepareLayout(wide.cols);
-    try std.testing.expectEqualStrings("The agent records the command", app.rowText(wide, 3));
-    try std.testing.expectEqualStrings("  before it starts the shell", app.rowText(wide, 4));
-    try std.testing.expectEqualStrings("    because replay needs the original decision.", app.rowText(wide, 5));
+    const r3 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(wide, 3));
+    defer std.testing.allocator.free(r3);
+    const r4 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(wide, 4));
+    defer std.testing.allocator.free(r4);
+    const r5 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(wide, 5));
+    defer std.testing.allocator.free(r5);
+
+    try std.testing.expectEqualStrings("The agent records the command", r3);
+    try std.testing.expectEqualStrings("  before it starts the shell", r4);
+    try std.testing.expectEqualStrings("    because replay needs the original decision.", r5);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 4), codeshape.palette.keyword ++ "before") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(wide, 5), codeshape.palette.keyword ++ "because") != null);
     try std.testing.expectEqualStrings("  echo \"keep\"", app.rowText(wide, 8));
 
     const narrow = Window{ .rows = 14, .cols = 32 };
