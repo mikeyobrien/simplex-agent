@@ -8,6 +8,7 @@ const chatgpt_provider_mod = @import("chatgpt_provider.zig");
 const codeshape_mod = @import("codeshape.zig");
 const codeshape_highlight_mod = @import("codeshape_highlight.zig");
 const commands_mod = @import("commands.zig");
+const config_mod = @import("config.zig");
 const instructions_mod = @import("instructions.zig");
 const openai_compat_mod = @import("openai_compat.zig");
 const provider_mod = @import("provider.zig");
@@ -32,11 +33,14 @@ const spinner_tick_ms: i64 = 80;
 const smooth_scroll_tick_ms: i32 = 16;
 const wheel_scroll_lines: isize = 3;
 
-fn loadProviderConfig(environ_map: *const std.process.Environ.Map) openai_compat_mod.Config {
+fn loadProviderConfig(
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
+) openai_compat_mod.Config {
     return .{
-        .base_url = environ_map.get("SIMPLEX_BASE_URL") orelse environ_map.get("SIMPLE_AGENT_BASE_URL") orelse default_base_url,
-        .model = environ_map.get("SIMPLEX_MODEL") orelse environ_map.get("SIMPLE_AGENT_MODEL") orelse default_model,
-        .api_key = environ_map.get("SIMPLEX_API_KEY") orelse environ_map.get("SIMPLE_AGENT_API_KEY"),
+        .base_url = environ_map.get("SIMPLEX_BASE_URL") orelse environ_map.get("SIMPLE_AGENT_BASE_URL") orelse cfg.base_url orelse default_base_url,
+        .model = environ_map.get("SIMPLEX_MODEL") orelse environ_map.get("SIMPLE_AGENT_MODEL") orelse cfg.model orelse default_model,
+        .api_key = environ_map.get("SIMPLEX_API_KEY") orelse environ_map.get("SIMPLE_AGENT_API_KEY") orelse cfg.api_key,
     };
 }
 
@@ -56,6 +60,7 @@ fn loadOAuthConfig(environ_map: *const std.process.Environ.Map) chatgpt_oauth_mo
 
 const CliCommand = enum {
     chat,
+    config,
     login,
     login_no_browser,
     logout,
@@ -67,6 +72,7 @@ fn parseCliCommand(args: []const [:0]const u8) CliCommand {
     if (args.len <= 1) return .chat;
     const first = args[1];
 
+    if (std.mem.eql(u8, first, "config")) return .config;
     if (std.mem.eql(u8, first, "login")) {
         return if (hasFlag(args[2..], "--no-browser")) .login_no_browser else .login;
     }
@@ -101,9 +107,33 @@ fn isChatFlagArgs(args: []const [:0]const u8) bool {
             i += 1;
             continue;
         }
+        if (std.mem.startsWith(u8, arg, "--layout=")) {
+            if (app_mod.LayoutMode.parse(arg["--layout=".len..]) == null) return false;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--layout")) {
+            if (i + 1 >= args.len) return false;
+            if (app_mod.LayoutMode.parse(args[i + 1]) == null) return false;
+            i += 1;
+            continue;
+        }
         return false;
     }
     return true;
+}
+
+fn parseLayoutArg(args: []const [:0]const u8) ?app_mod.LayoutMode {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.startsWith(u8, arg, "--layout=")) {
+            return app_mod.LayoutMode.parse(arg["--layout=".len..]);
+        }
+        if (std.mem.eql(u8, arg, "--layout") and i + 1 < args.len) {
+            return app_mod.LayoutMode.parse(args[i + 1]);
+        }
+    }
+    return null;
 }
 
 fn parseToolReasoningArg(args: []const [:0]const u8) ?tool_card_mod.ToolReasoningMode {
@@ -120,15 +150,32 @@ fn parseToolReasoningArg(args: []const [:0]const u8) ?tool_card_mod.ToolReasonin
     return null;
 }
 
+fn resolveLayoutMode(
+    args: []const [:0]const u8,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
+) app_mod.LayoutMode {
+    if (args.len > 1) {
+        if (parseLayoutArg(args[1..])) |mode| return mode;
+    }
+    if (environ_map.get("SIMPLEX_LAYOUT")) |raw| {
+        if (app_mod.LayoutMode.parse(raw)) |mode| return mode;
+    }
+    return cfg.layout orelse .codeshape;
+}
+
 fn resolveToolReasoningMode(
     args: []const [:0]const u8,
     environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
 ) tool_card_mod.ToolReasoningMode {
     if (args.len > 1) {
         if (parseToolReasoningArg(args[1..])) |mode| return mode;
     }
-    const raw = environ_map.get("SIMPLEX_TOOL_REASONING") orelse return .single_line;
-    return tool_card_mod.ToolReasoningMode.parse(raw) orelse .single_line;
+    if (environ_map.get("SIMPLEX_TOOL_REASONING")) |raw| {
+        if (tool_card_mod.ToolReasoningMode.parse(raw)) |mode| return mode;
+    }
+    return cfg.tool_reasoning orelse .single_line;
 }
 
 fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
@@ -207,10 +254,13 @@ fn selectProvider(
     allocator: std.mem.Allocator,
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
     auth_path: ?[]const u8,
 ) !ActiveProvider {
-    const requested = environ_map.get("SIMPLEX_PROVIDER");
-    const has_explicit_base_url = environ_map.get("SIMPLEX_BASE_URL") != null or environ_map.get("SIMPLE_AGENT_BASE_URL") != null;
+    const requested = environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider;
+    const has_explicit_base_url = environ_map.get("SIMPLEX_BASE_URL") != null or
+        environ_map.get("SIMPLE_AGENT_BASE_URL") != null or
+        cfg.base_url != null;
 
     const want_chatgpt = if (requested) |name|
         std.ascii.eqlIgnoreCase(name, "chatgpt")
@@ -220,7 +270,7 @@ fn selectProvider(
     if (want_chatgpt) {
         if (auth_path) |path| {
             if (try chatgpt_oauth_mod.loadCredentials(allocator, io, path)) |creds| {
-                const model = environ_map.get("SIMPLEX_MODEL") orelse environ_map.get("SIMPLE_AGENT_MODEL") orelse chatgpt_provider_mod.default_model;
+                const model = environ_map.get("SIMPLEX_MODEL") orelse environ_map.get("SIMPLE_AGENT_MODEL") orelse cfg.model orelse chatgpt_provider_mod.default_model;
                 const endpoint = environ_map.get("SIMPLEX_CHATGPT_ENDPOINT") orelse chatgpt_provider_mod.default_endpoint;
                 return .{
                     .allocator = allocator,
@@ -243,7 +293,7 @@ fn selectProvider(
     return .{
         .allocator = allocator,
         .io = io,
-        .inner = .{ .openai = OpenAiCompatProvider.init(loadProviderConfig(environ_map)) },
+        .inner = .{ .openai = OpenAiCompatProvider.init(loadProviderConfig(environ_map, cfg)) },
     };
 }
 
@@ -263,6 +313,110 @@ fn printStderr(io: std.Io, text: []const u8) !void {
     try writer.interface.flush();
 }
 
+fn runConfigCommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    sub_args: []const [:0]const u8,
+) !void {
+    if (sub_args.len == 0 or (sub_args.len == 1 and std.mem.eql(u8, sub_args[0], "show"))) {
+        const cfg = try config_mod.loadForWorkspace(allocator, io, environ_map);
+        defer cfg.deinit(allocator);
+        const layout = resolveLayoutMode(&.{}, environ_map, &cfg);
+        const tool_reasoning = resolveToolReasoningMode(&.{}, environ_map, &cfg);
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        const header = try std.fmt.allocPrint(
+            allocator,
+            "layout = {s}\ntool_reasoning = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\n",
+            .{
+                @tagName(layout),
+                tool_reasoning.name(),
+                environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider orelse "auto",
+                environ_map.get("SIMPLEX_MODEL") orelse cfg.model orelse "default",
+                environ_map.get("SIMPLEX_BASE_URL") orelse cfg.base_url orelse default_base_url,
+            },
+        );
+        defer allocator.free(header);
+        try out.appendSlice(allocator, header);
+        if (cfg.paths.len > 0) {
+            try out.appendSlice(allocator, "\nLoaded files:\n");
+            for (cfg.paths) |path| {
+                try out.appendSlice(allocator, "  ");
+                try out.appendSlice(allocator, path);
+                try out.append(allocator, '\n');
+            }
+        } else {
+            try out.appendSlice(allocator, "\nLoaded files: (none)\n");
+        }
+        try printStdout(io, out.items);
+        return;
+    }
+
+    const action = sub_args[0];
+    if (std.mem.eql(u8, action, "set") or std.mem.eql(u8, action, "unset")) {
+        var idx: usize = 1;
+        var scope: config_mod.Scope = .global;
+        if (idx < sub_args.len and (std.mem.eql(u8, sub_args[idx], "--local") or std.mem.eql(u8, sub_args[idx], "--project"))) {
+            scope = .local;
+            idx += 1;
+        } else if (idx < sub_args.len and std.mem.eql(u8, sub_args[idx], "--global")) {
+            scope = .global;
+            idx += 1;
+        }
+
+        const is_set = std.mem.eql(u8, action, "set");
+        const needed: usize = if (is_set) 2 else 1;
+        if (sub_args.len - idx != needed) {
+            try printStderr(io, "Usage: simplex-agent config set [--local] <key> <value> | unset [--local] <key>\n");
+            return error.InvalidArguments;
+        }
+
+        const key = sub_args[idx];
+        const maybe_val: ?[]const u8 = if (is_set) sub_args[idx + 1] else null;
+        const target_path = switch (scope) {
+            .global => try config_mod.resolveGlobalConfigPath(allocator, environ_map) orelse return error.MissingHomeDirectory,
+            .local => try config_mod.resolveLocalConfigPath(allocator, io),
+        };
+        defer allocator.free(target_path);
+
+        try config_mod.setKeyInFile(allocator, io, target_path, key, maybe_val);
+        const msg = if (maybe_val) |val|
+            try std.fmt.allocPrint(allocator, "Saved {s} = {s} ({s})\n", .{ key, val, target_path })
+        else
+            try std.fmt.allocPrint(allocator, "Unset {s} ({s})\n", .{ key, target_path });
+        defer allocator.free(msg);
+        try printStdout(io, msg);
+        return;
+    }
+
+    try printStderr(io, "Usage: simplex-agent config [show | set [--local] <key> <value> | unset [--local] <key>]\n");
+    return error.InvalidArguments;
+}
+
+const ConfigStore = struct {
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+
+    fn setErased(
+        ctx: *anyopaque,
+        allocator: std.mem.Allocator,
+        scope: config_mod.Scope,
+        key: []const u8,
+        maybe_value: ?[]const u8,
+    ) anyerror![]u8 {
+        const self: *ConfigStore = @ptrCast(@alignCast(ctx));
+        const path = switch (scope) {
+            .global => try config_mod.resolveGlobalConfigPath(allocator, self.environ_map) orelse return error.MissingHomeDirectory,
+            .local => try config_mod.resolveLocalConfigPath(allocator, self.io),
+        };
+        errdefer allocator.free(path);
+        try config_mod.setKeyInFile(allocator, self.io, path, key, maybe_value);
+        return path;
+    }
+};
+
 fn runAuthCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -275,7 +429,9 @@ fn runAuthCommand(
             \\
             \\Usage:
             \\  simplex-agent                              Start interactive chat
+            \\  simplex-agent --layout <mode>              Set layout (ordinary, clause_breaks, codeshape)
             \\  simplex-agent --tool-reasoning <mode>      Set tool reasoning (single_line, codeshape)
+            \\  simplex-agent config [set|unset] [...]     Show or edit .simplex/config.json
             \\  simplex-agent login                        Sign in with ChatGPT OAuth
             \\  simplex-agent login --no-browser           Print OAuth URL without opening browser
             \\  simplex-agent status                       Show ChatGPT OAuth status
@@ -347,13 +503,8 @@ fn runAuthCommand(
                 try printStdout(io, "ChatGPT OAuth: not signed in. Run `simplex-agent login`.\n");
             }
         },
-        .chat, .help => unreachable,
+        .chat, .config, .help => unreachable,
     }
-}
-
-fn loadLayoutMode(environ_map: *const std.process.Environ.Map) app_mod.LayoutMode {
-    const raw = environ_map.get("SIMPLEX_LAYOUT") orelse return .codeshape;
-    return app_mod.LayoutMode.parse(raw) orelse .codeshape;
 }
 
 fn toMouseAction(kind: terminal_mod.MouseKind) app_mod.MouseAction {
@@ -375,6 +526,8 @@ const Runtime = struct {
     provider: provider_mod.ChatProvider,
     active_provider: ?*ActiveProvider = null,
     instruction_paths: []const []const u8 = &.{},
+    config_paths: []const []const u8 = &.{},
+    config_store: ?*ConfigStore = null,
     app: *App,
     session: *Session,
     worker: *TurnWorker,
@@ -472,8 +625,10 @@ const Runtime = struct {
                             .provider_name = if (self.active_provider) |p| p.providerName() else "custom",
                             .model_name = if (self.active_provider) |p| p.modelName() else default_model,
                             .instruction_paths = self.instruction_paths,
+                            .config_paths = self.config_paths,
                             .set_model = if (self.active_provider) |p| .{ .ctx = p, .set = ActiveProvider.setModelErased } else null,
                             .list_models = if (self.active_provider) |p| .{ .ctx = p, .list = ActiveProvider.listModelsErased } else null,
+                            .set_config = if (self.config_store) |s| .{ .ctx = s, .set = ConfigStore.setErased } else null,
                         };
                         switch (try commands_mod.tryExecute(cmd_ctx, self.app.pendingText())) {
                             .handled => outcome.dirty = true,
@@ -527,24 +682,32 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const command = parseCliCommand(args);
+    if (command == .config) {
+        try runConfigCommand(allocator, io, init.environ_map, if (args.len > 2) args[2..] else &.{});
+        return;
+    }
     if (command != .chat) {
         try runAuthCommand(allocator, io, init.environ_map, command);
         return;
     }
 
+    const loaded_config = try config_mod.loadForWorkspace(allocator, io, init.environ_map);
+    defer loaded_config.deinit(allocator);
+
     const auth_path = chatgpt_oauth_mod.resolveAuthPath(allocator, init.environ_map) catch null;
     defer if (auth_path) |path| allocator.free(path);
 
-    var active_provider = try selectProvider(allocator, io, init.environ_map, auth_path);
+    var active_provider = try selectProvider(allocator, io, init.environ_map, &loaded_config, auth_path);
     defer active_provider.deinit();
     const provider = active_provider.chatProvider();
 
-    const tool_reasoning_mode = resolveToolReasoningMode(args, init.environ_map);
+    const layout_mode = resolveLayoutMode(args, init.environ_map, &loaded_config);
+    const tool_reasoning_mode = resolveToolReasoningMode(args, init.environ_map, &loaded_config);
 
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(init.environ_map.get("NO_COLOR") == null);
-    app.setLayoutMode(loadLayoutMode(init.environ_map));
+    app.setLayoutMode(layout_mode);
     app.setToolReasoningMode(tool_reasoning_mode);
 
     const loaded_instructions = try instructions_mod.loadForWorkspace(
@@ -566,6 +729,11 @@ pub fn main(init: std.process.Init) !void {
     var screen = Screen.init(allocator);
     defer screen.deinit();
 
+    var config_store = ConfigStore{
+        .io = io,
+        .environ_map = init.environ_map,
+    };
+
     {
         var terminal = try Terminal.init();
         defer terminal.deinit();
@@ -576,6 +744,8 @@ pub fn main(init: std.process.Init) !void {
             .provider = provider,
             .active_provider = &active_provider,
             .instruction_paths = loaded_instructions.paths,
+            .config_paths = loaded_config.paths,
+            .config_store = &config_store,
             .app = &app,
             .session = &session,
             .worker = &worker,
@@ -691,6 +861,7 @@ test {
     std.testing.refAllDecls(codeshape_mod);
     std.testing.refAllDecls(codeshape_highlight_mod);
     std.testing.refAllDecls(commands_mod);
+    std.testing.refAllDecls(config_mod);
     std.testing.refAllDecls(instructions_mod);
     std.testing.refAllDecls(openai_compat_mod);
     std.testing.refAllDecls(provider_mod);

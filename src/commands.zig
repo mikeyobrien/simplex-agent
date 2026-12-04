@@ -1,12 +1,27 @@
 const std = @import("std");
 const app_mod = @import("app.zig");
 const chat_mod = @import("chat.zig");
+const config_mod = @import("config.zig");
 const tools_mod = @import("tools.zig");
 
 const App = app_mod.App;
 const LayoutMode = app_mod.LayoutMode;
 const Session = chat_mod.Session;
 const ToolReasoningMode = app_mod.ToolReasoningMode;
+
+pub const ConfigAction = union(enum) {
+    show,
+    set: struct {
+        scope: config_mod.Scope,
+        key: []const u8,
+        value: []const u8,
+    },
+    unset: struct {
+        scope: config_mod.Scope,
+        key: []const u8,
+    },
+    usage,
+};
 
 pub const Command = union(enum) {
     help,
@@ -18,6 +33,7 @@ pub const Command = union(enum) {
     invalid_layout: []const u8,
     tool_reasoning: ?ToolReasoningMode,
     invalid_tool_reasoning: []const u8,
+    config: ConfigAction,
     model: ?[]const u8,
     unknown: []const u8,
 };
@@ -46,6 +62,27 @@ pub const ModelLister = struct {
     }
 };
 
+pub const ConfigSetter = struct {
+    ctx: *anyopaque,
+    set: *const fn (
+        ctx: *anyopaque,
+        allocator: std.mem.Allocator,
+        scope: config_mod.Scope,
+        key: []const u8,
+        maybe_value: ?[]const u8,
+    ) anyerror![]u8,
+
+    pub fn call(
+        self: ConfigSetter,
+        allocator: std.mem.Allocator,
+        scope: config_mod.Scope,
+        key: []const u8,
+        maybe_value: ?[]const u8,
+    ) anyerror![]u8 {
+        return self.set(self.ctx, allocator, scope, key, maybe_value);
+    }
+};
+
 pub const Context = struct {
     allocator: std.mem.Allocator,
     app: *App,
@@ -53,20 +90,23 @@ pub const Context = struct {
     provider_name: []const u8,
     model_name: []const u8,
     instruction_paths: []const []const u8 = &.{},
+    config_paths: []const []const u8 = &.{},
     set_model: ?ModelSetter = null,
     list_models: ?ModelLister = null,
+    set_config: ?ConfigSetter = null,
 };
 
 pub const help_text =
     \\Slash commands:
-    \\  /help, /?               Show available commands
-    \\  /clear, /new            Clear transcript and start a fresh conversation
-    \\  /layout [mode]          Show or switch layout (ordinary, clause_breaks, codeshape)
-    \\  /tool-reasoning [mode]  Show or switch tool reasoning (single_line, codeshape)
-    \\  /model [name]           Show or switch the active model
-    \\  /models                 List available models from the active provider
-    \\  /status                 Show provider, model, layout, and session counts
-    \\  /quit, /exit            Exit simplex
+    \\  /help, /?                                Show available commands
+    \\  /clear, /new                             Clear transcript and start a fresh conversation
+    \\  /layout [mode]                           Show or switch layout (ordinary, clause_breaks, codeshape)
+    \\  /tool-reasoning [mode]                   Show or switch tool reasoning (single_line, codeshape)
+    \\  /config [set|unset] [--local] <k> [v]    Show or edit .simplex/config.json
+    \\  /model [name]                            Show or switch the active model
+    \\  /models                                  List available models from the active provider
+    \\  /status                                  Show provider, model, layout, and session counts
+    \\  /quit, /exit                             Exit simplex
 ;
 
 pub fn parse(input: []const u8) ?Command {
@@ -99,11 +139,60 @@ pub fn parse(input: []const u8) ?Command {
         return .{ .invalid_tool_reasoning = arg };
     }
 
+    if (std.ascii.eqlIgnoreCase(name, "config")) {
+        return .{ .config = parseConfigAction(arg) };
+    }
+
     if (std.ascii.eqlIgnoreCase(name, "model")) {
         return .{ .model = if (arg.len > 0) arg else null };
     }
 
     return .{ .unknown = name };
+}
+
+fn parseConfigAction(arg: []const u8) ConfigAction {
+    var tokens: [5][]const u8 = undefined;
+    var count: usize = 0;
+    var it = std.mem.tokenizeAny(u8, arg, " \t");
+    while (it.next()) |tok| {
+        if (count >= tokens.len) return .usage;
+        tokens[count] = tok;
+        count += 1;
+    }
+
+    if (count == 0 or (count == 1 and std.ascii.eqlIgnoreCase(tokens[0], "show"))) {
+        return .show;
+    }
+
+    if (std.ascii.eqlIgnoreCase(tokens[0], "set")) {
+        var idx: usize = 1;
+        var scope: config_mod.Scope = .global;
+        if (idx < count and (std.mem.eql(u8, tokens[idx], "--local") or std.mem.eql(u8, tokens[idx], "--project"))) {
+            scope = .local;
+            idx += 1;
+        } else if (idx < count and std.mem.eql(u8, tokens[idx], "--global")) {
+            scope = .global;
+            idx += 1;
+        }
+        if (count - idx != 2) return .usage;
+        return .{ .set = .{ .scope = scope, .key = tokens[idx], .value = tokens[idx + 1] } };
+    }
+
+    if (std.ascii.eqlIgnoreCase(tokens[0], "unset")) {
+        var idx: usize = 1;
+        var scope: config_mod.Scope = .global;
+        if (idx < count and (std.mem.eql(u8, tokens[idx], "--local") or std.mem.eql(u8, tokens[idx], "--project"))) {
+            scope = .local;
+            idx += 1;
+        } else if (idx < count and std.mem.eql(u8, tokens[idx], "--global")) {
+            scope = .global;
+            idx += 1;
+        }
+        if (count - idx != 1) return .usage;
+        return .{ .unset = .{ .scope = scope, .key = tokens[idx] } };
+    }
+
+    return .usage;
 }
 
 pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
@@ -231,6 +320,10 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
             try ctx.app.appendEntry(.literal, msg);
             return .handled;
         },
+        .config => |action| {
+            try handleConfigCommand(ctx, action);
+            return .handled;
+        },
         .model => |maybe_model| {
             if (maybe_model) |new_model| {
                 if (ctx.set_model) |setter| {
@@ -265,6 +358,113 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
     }
 }
 
+fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!void {
+    switch (action) {
+        .usage => {
+            try ctx.app.appendEntry(
+                .literal,
+                "Usage: /config [show] | /config set [--local] <key> <value> | /config unset [--local] <key>\nKeys: layout, tool_reasoning, provider, model, base_url",
+            );
+        },
+        .show => {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(ctx.allocator);
+
+            const body = try std.fmt.allocPrint(
+                ctx.allocator,
+                "Config:\n  layout = {s}\n  tool_reasoning = {s}\n  provider = {s}\n  model = {s}",
+                .{
+                    layoutName(ctx.app.layout_mode),
+                    ctx.app.tool_reasoning_mode.name(),
+                    ctx.provider_name,
+                    ctx.model_name,
+                },
+            );
+            defer ctx.allocator.free(body);
+            try out.appendSlice(ctx.allocator, body);
+
+            if (ctx.config_paths.len > 0) {
+                try out.appendSlice(ctx.allocator, "\nFiles:");
+                for (ctx.config_paths) |path| {
+                    try out.appendSlice(ctx.allocator, "\n  ");
+                    try out.appendSlice(ctx.allocator, path);
+                }
+            } else {
+                try out.appendSlice(ctx.allocator, "\nFiles: (none; using defaults/env)");
+            }
+            try ctx.app.appendEntry(.literal, out.items);
+        },
+        .set => |req| {
+            config_mod.validateKeyValue(req.key, req.value) catch |err| {
+                const msg = switch (err) {
+                    error.UnknownKey => try std.fmt.allocPrint(ctx.allocator, "Unknown config key \"{s}\". Keys: layout, tool_reasoning, provider, model, base_url", .{req.key}),
+                    error.InvalidValue => try std.fmt.allocPrint(ctx.allocator, "Invalid value \"{s}\" for {s}.", .{ req.value, req.key }),
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+                defer ctx.allocator.free(msg);
+                try ctx.app.appendEntry(.literal, msg);
+                return;
+            };
+
+            const setter = ctx.set_config orelse {
+                try ctx.app.appendEntry(.literal, "Config persistence is unavailable.");
+                return;
+            };
+            const path = setter.call(ctx.allocator, req.scope, req.key, req.value) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    const msg = try std.fmt.allocPrint(ctx.allocator, "Failed to save config: {s}", .{@errorName(err)});
+                    defer ctx.allocator.free(msg);
+                    try ctx.app.appendEntry(.literal, msg);
+                    return;
+                },
+            };
+            defer ctx.allocator.free(path);
+
+            if (std.mem.eql(u8, req.key, "layout")) {
+                if (LayoutMode.parse(req.value)) |mode| ctx.app.setLayoutMode(mode);
+            } else if (std.mem.eql(u8, req.key, "tool_reasoning")) {
+                if (ToolReasoningMode.parse(req.value)) |mode| {
+                    ctx.app.setToolReasoningMode(mode);
+                    ctx.session.tools = tools_mod.toolsForMode(mode);
+                }
+            } else if (std.mem.eql(u8, req.key, "model")) {
+                if (ctx.set_model) |model_setter| try model_setter.call(req.value);
+            }
+
+            const msg = try std.fmt.allocPrint(ctx.allocator, "Saved {s} = {s} ({s})", .{ req.key, req.value, path });
+            defer ctx.allocator.free(msg);
+            try ctx.app.appendEntry(.literal, msg);
+        },
+        .unset => |req| {
+            if (!config_mod.isKnownKey(req.key)) {
+                const msg = try std.fmt.allocPrint(ctx.allocator, "Unknown config key \"{s}\". Keys: layout, tool_reasoning, provider, model, base_url", .{req.key});
+                defer ctx.allocator.free(msg);
+                try ctx.app.appendEntry(.literal, msg);
+                return;
+            }
+            const setter = ctx.set_config orelse {
+                try ctx.app.appendEntry(.literal, "Config persistence is unavailable.");
+                return;
+            };
+            const path = setter.call(ctx.allocator, req.scope, req.key, null) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    const msg = try std.fmt.allocPrint(ctx.allocator, "Failed to update config: {s}", .{@errorName(err)});
+                    defer ctx.allocator.free(msg);
+                    try ctx.app.appendEntry(.literal, msg);
+                    return;
+                },
+            };
+            defer ctx.allocator.free(path);
+
+            const msg = try std.fmt.allocPrint(ctx.allocator, "Unset {s} ({s})", .{ req.key, path });
+            defer ctx.allocator.free(msg);
+            try ctx.app.appendEntry(.literal, msg);
+        },
+    }
+}
+
 fn layoutName(mode: LayoutMode) []const u8 {
     return switch (mode) {
         .ordinary => "ordinary",
@@ -293,6 +493,15 @@ test "parses slash commands case-insensitively and leaves regular prompts untouc
     try std.testing.expectEqualStrings("bogus", invalid.invalid_layout);
     const invalid_reasoning = parse("/tool-reasoning bogus").?;
     try std.testing.expectEqualStrings("bogus", invalid_reasoning.invalid_tool_reasoning);
+
+    try std.testing.expectEqual(ConfigAction.show, parse("/config").?.config);
+    const cfg_set = parse("/config set --local tool_reasoning codeshape").?.config.set;
+    try std.testing.expectEqual(config_mod.Scope.local, cfg_set.scope);
+    try std.testing.expectEqualStrings("tool_reasoning", cfg_set.key);
+    try std.testing.expectEqualStrings("codeshape", cfg_set.value);
+    const cfg_unset = parse("/config unset model").?.config.unset;
+    try std.testing.expectEqual(config_mod.Scope.global, cfg_unset.scope);
+    try std.testing.expectEqualStrings("model", cfg_unset.key);
 
     const model_cmd = parse("/model gpt-5.3-codex").?;
     try std.testing.expectEqualStrings("gpt-5.3-codex", model_cmd.model.?);

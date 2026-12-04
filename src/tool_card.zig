@@ -5,6 +5,8 @@ const ansi_reset = "\x1b[0m";
 const ansi_dim = "\x1b[2m";
 const ansi_cyan = "\x1b[36m";
 const ansi_red = "\x1b[38;2;255;77;141m";
+const ansi_reason_fg = "\x1b[38;2;136;136;136m";
+const ansi_failed_reason_fg = "\x1b[38;2;168;168;168m";
 
 const indent = "  ";
 const ellipsis = "…";
@@ -201,7 +203,13 @@ fn appendCodeShapeHeaderLines(
     const tail_width = codeshape.displayWidth(tail);
     for (shaped, 0..) |line, idx| {
         const prefix = if (idx == 0) glyph_prefix else indent;
-        const combined = try std.mem.concat(allocator, u8, &.{ prefix, line });
+        const toned = if (color)
+            try applyMutedTone(allocator, line, card.state)
+        else
+            try allocator.dupe(u8, line);
+        defer allocator.free(toned);
+
+        const combined = try std.mem.concat(allocator, u8, &.{ prefix, toned });
         if (idx + 1 < shaped.len) {
             try out.append(allocator, combined);
             continue;
@@ -217,6 +225,35 @@ fn appendCodeShapeHeaderLines(
             try out.append(allocator, try truncateAnsi(allocator, tail_line, width, color));
         }
     }
+}
+
+fn applyMutedTone(
+    allocator: std.mem.Allocator,
+    line: []const u8,
+    state: ToolState,
+) error{OutOfMemory}![]u8 {
+    const base_fg = if (state == .failed) ansi_failed_reason_fg else ansi_reason_fg;
+    const default_fg = codeshape.palette.default_fg;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    if (state != .failed) try out.appendSlice(allocator, ansi_dim);
+    try out.appendSlice(allocator, base_fg);
+
+    var index: usize = 0;
+    while (index < line.len) {
+        if (std.mem.startsWith(u8, line[index..], default_fg)) {
+            try out.appendSlice(allocator, base_fg);
+            index += default_fg.len;
+            continue;
+        }
+        try out.append(allocator, line[index]);
+        index += 1;
+    }
+
+    try out.appendSlice(allocator, ansi_reset);
+    return out.toOwnedSlice(allocator);
 }
 
 fn buildGlyphPrefix(
@@ -583,6 +620,7 @@ test "renders multiline CodeShape tool reasoning with clause indentation, semant
     try std.testing.expectEqualStrings("$ Inspect the event log", r0);
     try std.testing.expectEqualStrings("    before retrying the write", r1);
     try std.testing.expectEqualStrings("      because duplicate appends break replay.  2s", r2);
-    try std.testing.expect(std.mem.indexOf(u8, rows[1], codeshape.palette.keyword ++ "before") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rows[2], codeshape.palette.keyword ++ "because") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rows[0], ansi_dim ++ ansi_reason_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, rows[1], codeshape.palette.keyword ++ "before" ++ ansi_reason_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, rows[2], codeshape.palette.keyword ++ "because" ++ ansi_reason_fg) != null);
 }

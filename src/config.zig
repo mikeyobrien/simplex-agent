@@ -1,0 +1,444 @@
+const std = @import("std");
+const codeshape = @import("codeshape.zig");
+const instructions_mod = @import("instructions.zig");
+const tool_card_mod = @import("tool_card.zig");
+
+pub const LayoutMode = codeshape.LayoutMode;
+pub const ToolReasoningMode = tool_card_mod.ToolReasoningMode;
+
+pub const Scope = enum {
+    global,
+    local,
+};
+
+pub const RawConfig = struct {
+    layout: ?[]const u8 = null,
+    tool_reasoning: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    base_url: ?[]const u8 = null,
+    api_key: ?[]const u8 = null,
+};
+
+pub const LoadedConfig = struct {
+    layout: ?LayoutMode = null,
+    tool_reasoning: ?ToolReasoningMode = null,
+    provider: ?[]u8 = null,
+    model: ?[]u8 = null,
+    base_url: ?[]u8 = null,
+    api_key: ?[]u8 = null,
+    paths: [][]u8 = &.{},
+
+    pub fn deinit(self: LoadedConfig, allocator: std.mem.Allocator) void {
+        if (self.provider) |v| allocator.free(v);
+        if (self.model) |v| allocator.free(v);
+        if (self.base_url) |v| allocator.free(v);
+        if (self.api_key) |v| allocator.free(v);
+        for (self.paths) |p| allocator.free(p);
+        if (self.paths.len > 0) allocator.free(self.paths);
+    }
+};
+
+pub const LoadOptions = struct {
+    cwd: []const u8,
+    global_dir: ?[]const u8 = null,
+};
+
+pub fn resolveGlobalConfigPath(
+    allocator: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+) error{OutOfMemory}!?[]u8 {
+    const dir = try instructions_mod.resolveGlobalDir(allocator, environ_map) orelse return null;
+    defer allocator.free(dir);
+    return try std.fs.path.join(allocator, &.{ dir, "config.json" });
+}
+
+pub fn resolveLocalConfigPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+) ![]u8 {
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = try std.Io.Dir.cwd().realPath(io, &cwd_buf);
+    return try std.fs.path.join(allocator, &.{ cwd_buf[0..cwd_len], ".simplex", "config.json" });
+}
+
+pub fn loadForWorkspace(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+) !LoadedConfig {
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = try std.Io.Dir.cwd().realPath(io, &cwd_buf);
+    const cwd = cwd_buf[0..cwd_len];
+
+    const global_dir = try instructions_mod.resolveGlobalDir(allocator, environ_map);
+    defer if (global_dir) |dir| allocator.free(dir);
+
+    return load(allocator, io, .{
+        .cwd = cwd,
+        .global_dir = global_dir,
+    });
+}
+
+pub fn load(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    options: LoadOptions,
+) !LoadedConfig {
+    var candidates: std.ArrayList([]u8) = .empty;
+    defer {
+        for (candidates.items) |p| allocator.free(p);
+        candidates.deinit(allocator);
+    }
+
+    if (options.global_dir) |global_dir| {
+        const global_cfg = try std.fs.path.join(allocator, &.{ global_dir, "config.json" });
+        defer allocator.free(global_cfg);
+        try appendUniqueExisting(allocator, io, &candidates, global_cfg);
+    }
+
+    if (findGitRoot(allocator, io, options.cwd)) |git_root| {
+        defer allocator.free(git_root);
+        if (!std.mem.eql(u8, git_root, options.cwd)) {
+            const root_cfg = try std.fs.path.join(allocator, &.{ git_root, ".simplex", "config.json" });
+            defer allocator.free(root_cfg);
+            try appendUniqueExisting(allocator, io, &candidates, root_cfg);
+        }
+    }
+
+    const cwd_cfg = try std.fs.path.join(allocator, &.{ options.cwd, ".simplex", "config.json" });
+    defer allocator.free(cwd_cfg);
+    try appendUniqueExisting(allocator, io, &candidates, cwd_cfg);
+
+    const cwd_local = try std.fs.path.join(allocator, &.{ options.cwd, ".simplex", "config.local.json" });
+    defer allocator.free(cwd_local);
+    try appendUniqueExisting(allocator, io, &candidates, cwd_local);
+
+    var result = LoadedConfig{};
+    errdefer result.deinit(allocator);
+
+    var loaded_paths: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (loaded_paths.items) |p| allocator.free(p);
+        loaded_paths.deinit(allocator);
+    }
+
+    for (candidates.items) |path| {
+        const content = readFileAll(allocator, io, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        } orelse continue;
+        defer allocator.free(content);
+
+        const parsed = std.json.parseFromSlice(RawConfig, allocator, content, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        defer parsed.deinit();
+
+        try mergeLayer(allocator, &result, parsed.value);
+        try loaded_paths.append(allocator, try allocator.dupe(u8, path));
+    }
+
+    result.paths = try loaded_paths.toOwnedSlice(allocator);
+    return result;
+}
+
+pub const UpdateError = error{
+    UnknownKey,
+    InvalidValue,
+    OutOfMemory,
+};
+
+pub fn validateKeyValue(key: []const u8, value: []const u8) UpdateError!void {
+    if (std.mem.eql(u8, key, "layout")) {
+        if (LayoutMode.parse(value) == null) return error.InvalidValue;
+        return;
+    }
+    if (std.mem.eql(u8, key, "tool_reasoning")) {
+        if (ToolReasoningMode.parse(value) == null) return error.InvalidValue;
+        return;
+    }
+    if (std.mem.eql(u8, key, "provider")) {
+        if (!std.ascii.eqlIgnoreCase(value, "chatgpt") and !std.ascii.eqlIgnoreCase(value, "openai")) {
+            return error.InvalidValue;
+        }
+        return;
+    }
+    if (std.mem.eql(u8, key, "model") or std.mem.eql(u8, key, "base_url")) {
+        if (std.mem.trim(u8, value, " \t\r\n").len == 0) return error.InvalidValue;
+        return;
+    }
+    return error.UnknownKey;
+}
+
+pub fn isKnownKey(key: []const u8) bool {
+    return std.mem.eql(u8, key, "layout") or
+        std.mem.eql(u8, key, "tool_reasoning") or
+        std.mem.eql(u8, key, "provider") or
+        std.mem.eql(u8, key, "model") or
+        std.mem.eql(u8, key, "base_url");
+}
+
+pub fn setKeyInFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    key: []const u8,
+    maybe_value: ?[]const u8,
+) !void {
+    if (maybe_value) |val| {
+        try validateKeyValue(key, val);
+    } else if (!isKnownKey(key)) {
+        return error.UnknownKey;
+    }
+
+    var current = LoadedConfig{};
+    defer current.deinit(allocator);
+
+    if (try readFileAll(allocator, io, path)) |existing| {
+        defer allocator.free(existing);
+        if (std.json.parseFromSlice(RawConfig, allocator, existing, .{
+            .ignore_unknown_fields = true,
+        })) |parsed| {
+            defer parsed.deinit();
+            try mergeLayer(allocator, &current, parsed.value);
+        } else |_| {}
+    }
+
+    if (std.mem.eql(u8, key, "layout")) {
+        current.layout = if (maybe_value) |v| LayoutMode.parse(v) else null;
+    } else if (std.mem.eql(u8, key, "tool_reasoning")) {
+        current.tool_reasoning = if (maybe_value) |v| ToolReasoningMode.parse(v) else null;
+    } else if (std.mem.eql(u8, key, "provider")) {
+        try replaceOwned(allocator, &current.provider, maybe_value);
+    } else if (std.mem.eql(u8, key, "model")) {
+        try replaceOwned(allocator, &current.model, maybe_value);
+    } else if (std.mem.eql(u8, key, "base_url")) {
+        try replaceOwned(allocator, &current.base_url, maybe_value);
+    }
+
+    try writeConfigFile(allocator, io, path, current);
+}
+
+fn writeConfigFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    cfg: LoadedConfig,
+) !void {
+    if (std.fs.path.dirname(path)) |parent| {
+        if (parent.len > 0) {
+            try std.Io.Dir.cwd().createDirPath(io, parent);
+        }
+    }
+
+    const raw = RawConfig{
+        .layout = if (cfg.layout) |m| layoutName(m) else null,
+        .tool_reasoning = if (cfg.tool_reasoning) |m| m.name() else null,
+        .provider = cfg.provider,
+        .model = cfg.model,
+        .base_url = cfg.base_url,
+        .api_key = cfg.api_key,
+    };
+
+    var json_out: std.Io.Writer.Allocating = .init(allocator);
+    defer json_out.deinit();
+    try std.json.Stringify.value(raw, .{
+        .whitespace = .indent_2,
+        .emit_null_optional_fields = false,
+    }, &json_out.writer);
+    try json_out.writer.writeAll("\n");
+
+    const file = try std.Io.Dir.createFileAbsolute(io, path, .{
+        .truncate = true,
+        .permissions = std.Io.File.Permissions.fromMode(0o600),
+    });
+    defer file.close(io);
+
+    var write_buf: [1024]u8 = undefined;
+    var writer = file.writer(io, &write_buf);
+    try writer.interface.writeAll(json_out.written());
+    try writer.interface.flush();
+}
+
+fn mergeLayer(
+    allocator: std.mem.Allocator,
+    dst: *LoadedConfig,
+    src: RawConfig,
+) error{OutOfMemory}!void {
+    if (src.layout) |raw| {
+        if (LayoutMode.parse(raw)) |mode| dst.layout = mode;
+    }
+    if (src.tool_reasoning) |raw| {
+        if (ToolReasoningMode.parse(raw)) |mode| dst.tool_reasoning = mode;
+    }
+    if (src.provider) |val| {
+        if (val.len > 0) try replaceOwned(allocator, &dst.provider, val);
+    }
+    if (src.model) |val| {
+        if (val.len > 0) try replaceOwned(allocator, &dst.model, val);
+    }
+    if (src.base_url) |val| {
+        if (val.len > 0) try replaceOwned(allocator, &dst.base_url, val);
+    }
+    if (src.api_key) |val| {
+        if (val.len > 0) try replaceOwned(allocator, &dst.api_key, val);
+    }
+}
+
+fn replaceOwned(
+    allocator: std.mem.Allocator,
+    slot: *?[]u8,
+    maybe_val: ?[]const u8,
+) error{OutOfMemory}!void {
+    const next = if (maybe_val) |val| try allocator.dupe(u8, val) else null;
+    if (slot.*) |old| allocator.free(old);
+    slot.* = next;
+}
+
+fn layoutName(mode: LayoutMode) []const u8 {
+    return switch (mode) {
+        .ordinary => "ordinary",
+        .clause_breaks => "clause_breaks",
+        .codeshape => "codeshape",
+    };
+}
+
+fn findGitRoot(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8) ?[]u8 {
+    var current: []const u8 = cwd;
+    while (true) {
+        const marker = std.fs.path.join(allocator, &.{ current, ".git" }) catch return null;
+        defer allocator.free(marker);
+        if (std.Io.Dir.cwd().access(io, marker, .{})) |_| {
+            return allocator.dupe(u8, current) catch null;
+        } else |_| {}
+        const parent = std.fs.path.dirname(current) orelse return null;
+        if (std.mem.eql(u8, parent, current)) return null;
+        current = parent;
+    }
+}
+
+fn appendUniqueExisting(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    out: *std.ArrayList([]u8),
+    raw_path: []const u8,
+) error{OutOfMemory}!void {
+    const file = std.Io.Dir.openFileAbsolute(io, raw_path, .{}) catch return;
+    defer file.close(io);
+    const stat = file.stat(io) catch return;
+    if (stat.kind != .file or stat.size == 0) return;
+
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const canonical = if (std.Io.Dir.cwd().realPathFile(io, raw_path, &real_buf)) |len|
+        real_buf[0..len]
+    else |_|
+        raw_path;
+
+    for (out.items) |existing| {
+        if (std.mem.eql(u8, existing, canonical)) return;
+    }
+    try out.append(allocator, try allocator.dupe(u8, canonical));
+}
+
+fn readFileAll(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) !?[]u8 {
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.AccessDenied => return null,
+        else => return err,
+    };
+    defer file.close(io);
+
+    var read_buf: [4096]u8 = undefined;
+    var reader = file.reader(io, &read_buf);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    _ = try reader.interface.streamRemaining(&out.writer);
+    return try out.toOwnedSlice();
+}
+
+test "merges global, repo-root, workspace, and local .simplex/config.json layers in precedence order" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.simplex");
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/.simplex");
+    try tmp.dir.createDirPath(io, "repo/sub/.simplex");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.simplex/config.json",
+        .data = "{\"layout\":\"ordinary\",\"tool_reasoning\":\"single_line\",\"model\":\"global-model\",\"provider\":\"openai\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.simplex/config.json",
+        .data = "{\"layout\":\"codeshape\",\"tool_reasoning\":\"codeshape\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/sub/.simplex/config.json",
+        .data = "{\"model\":\"sub-model\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/sub/.simplex/config.local.json",
+        .data = "{\"provider\":\"chatgpt\"}\n",
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const global_dir = try std.fs.path.join(allocator, &.{ root, "home", ".simplex" });
+    defer allocator.free(global_dir);
+    const sub_cwd = try std.fs.path.join(allocator, &.{ root, "repo", "sub" });
+    defer allocator.free(sub_cwd);
+
+    const loaded = try load(allocator, io, .{
+        .cwd = sub_cwd,
+        .global_dir = global_dir,
+    });
+    defer loaded.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 4), loaded.paths.len);
+    try std.testing.expectEqual(LayoutMode.codeshape, loaded.layout.?);
+    try std.testing.expectEqual(ToolReasoningMode.codeshape, loaded.tool_reasoning.?);
+    try std.testing.expectEqualStrings("sub-model", loaded.model.?);
+    try std.testing.expectEqualStrings("chatgpt", loaded.provider.?);
+}
+
+test "setKeyInFile persists valid keys, preserves sibling keys, unsets cleanly, and rejects invalid values" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const cfg_path = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], ".simplex", "config.json" });
+    defer allocator.free(cfg_path);
+
+    try setKeyInFile(allocator, io, cfg_path, "tool_reasoning", "codeshape");
+    try setKeyInFile(allocator, io, cfg_path, "model", "gpt-6.2-sol");
+    try std.testing.expectError(error.InvalidValue, setKeyInFile(allocator, io, cfg_path, "tool_reasoning", "bogus"));
+    try std.testing.expectError(error.UnknownKey, setKeyInFile(allocator, io, cfg_path, "unknown_key", "x"));
+
+    const after_set = try load(allocator, io, .{ .cwd = root_buf[0..root_len] });
+    defer after_set.deinit(allocator);
+    try std.testing.expectEqual(ToolReasoningMode.codeshape, after_set.tool_reasoning.?);
+    try std.testing.expectEqualStrings("gpt-6.2-sol", after_set.model.?);
+
+    try setKeyInFile(allocator, io, cfg_path, "model", null);
+    const after_unset = try load(allocator, io, .{ .cwd = root_buf[0..root_len] });
+    defer after_unset.deinit(allocator);
+    try std.testing.expectEqual(ToolReasoningMode.codeshape, after_unset.tool_reasoning.?);
+    try std.testing.expect(after_unset.model == null);
+}
