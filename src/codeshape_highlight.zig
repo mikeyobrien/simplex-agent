@@ -383,6 +383,189 @@ pub fn containsWord(list: []const []const u8, candidate: []const u8) bool {
     return false;
 }
 
+pub fn balanceInlineSpans(allocator: std.mem.Allocator, rows: []ShapedRow) error{OutOfMemory}!void {
+    var index: usize = 0;
+    while (index < rows.len) {
+        if (!isProseSpanRow(rows[index])) {
+            index += 1;
+            continue;
+        }
+        const block_start = index;
+        const depth = rows[index].quote_depth;
+        index += 1;
+        while (index < rows.len and isProseContinuationRow(rows[index], depth)) : (index += 1) {}
+
+        if (index - block_start > 1) {
+            try balanceBlockSpans(allocator, rows[block_start..index]);
+        }
+    }
+}
+
+fn isProseSpanRow(row: ShapedRow) bool {
+    return switch (row.kind) {
+        .prose, .parenthetical, .list, .heading => true,
+        else => false,
+    };
+}
+
+fn isProseContinuationRow(row: ShapedRow, quote_depth: usize) bool {
+    if (row.quote_depth != quote_depth) return false;
+    return switch (row.kind) {
+        .prose, .parenthetical => true,
+        .list => !row.sentence_start,
+        else => false,
+    };
+}
+
+fn rowBodyStart(row: ShapedRow) usize {
+    const text = row.text;
+    var pos: usize = 0;
+    while (pos < text.len and text[pos] == ' ') : (pos += 1) {}
+
+    if (row.kind == .heading) {
+        var hashes: usize = 0;
+        while (pos + hashes < text.len and hashes < 6 and text[pos + hashes] == '#') : (hashes += 1) {}
+        if (hashes >= 1 and pos + hashes < text.len and text[pos + hashes] == ' ') {
+            return pos + hashes + 1;
+        }
+        return pos;
+    }
+
+    if (row.kind == .list and row.sentence_start) {
+        const rest = text[pos..];
+        const space_idx = std.mem.indexOfScalar(u8, rest, ' ') orelse return pos;
+        var after = pos + space_idx + 1;
+        if (after + 4 <= text.len and
+            (std.mem.startsWith(u8, text[after..], "[ ] ") or
+                std.mem.startsWith(u8, text[after..], "[x] ") or
+                std.mem.startsWith(u8, text[after..], "[X] ")))
+        {
+            after += 4;
+        }
+        return after;
+    }
+
+    return pos;
+}
+
+const inline_delims = [_][]const u8{ "***", "___", "**", "__", "~~", "*", "_" };
+
+fn isUnderscoreDelim(delim: []const u8) bool {
+    return delim.len > 0 and delim[0] == '_';
+}
+
+fn isOpeningDelimAt(body: []const u8, idx: usize, delim: []const u8) bool {
+    if (!std.mem.startsWith(u8, body[idx..], delim)) return false;
+    const after = idx + delim.len;
+    if (after >= body.len or std.ascii.isWhitespace(body[after])) return false;
+    if (delim.len == 1 and body[after] == delim[0]) return false;
+    if (isUnderscoreDelim(delim) and idx > 0 and isCodeIdentChar(body[idx - 1])) return false;
+    return true;
+}
+
+fn isClosingDelimAt(body: []const u8, idx: usize, delim: []const u8) bool {
+    if (idx == 0 or !std.mem.startsWith(u8, body[idx..], delim)) return false;
+    if (std.ascii.isWhitespace(body[idx - 1])) return false;
+    const after = idx + delim.len;
+    if (isUnderscoreDelim(delim) and after < body.len and isCodeIdentChar(body[after])) return false;
+    return true;
+}
+
+fn skipNonEmphasisToken(body: []const u8, idx: usize) ?usize {
+    const byte = body[idx];
+    if (byte == '\\' and idx + 1 < body.len) return idx + 2;
+    if (byte == '`') {
+        if (findClosingBacktick(body, idx)) |close_end| return close_end;
+    }
+    if (byte == '!' and idx + 1 < body.len and body[idx + 1] == '[') {
+        if (matchMarkdownImage(body, idx)) |img| return img.end;
+    }
+    if (byte == '[') {
+        if (matchMarkdownLink(body, idx)) |link| return link.end;
+    }
+    if (byte == '<') {
+        if (matchAutolink(body, idx)) |auto| return auto.end;
+    }
+    return null;
+}
+
+fn matchSameLineSpan(body: []const u8, idx: usize) ?usize {
+    if (matchDelimitedSpan(body, idx, "~~")) |span| return span.next_index;
+    if (matchDelimitedSpan(body, idx, "***")) |span| return span.next_index;
+    if (matchUnderscoreSpan(body, idx, "___")) |span| return span.next_index;
+    if (matchDelimitedSpan(body, idx, "**")) |span| return span.next_index;
+    if (matchUnderscoreSpan(body, idx, "__")) |span| return span.next_index;
+    if (matchDelimitedSpan(body, idx, "*")) |span| return span.next_index;
+    if (matchUnderscoreSpan(body, idx, "_")) |span| return span.next_index;
+    return null;
+}
+
+fn hasClosingDelimInLaterRows(later_rows: []const ShapedRow, delim: []const u8) bool {
+    for (later_rows) |row| {
+        const body = row.text[rowBodyStart(row)..];
+        var idx: usize = 0;
+        while (idx < body.len) {
+            if (skipNonEmphasisToken(body, idx)) |next| {
+                idx = next;
+                continue;
+            }
+            if (isClosingDelimAt(body, idx, delim)) return true;
+            idx += 1;
+        }
+    }
+    return false;
+}
+
+fn balanceBlockSpans(allocator: std.mem.Allocator, block: []ShapedRow) error{OutOfMemory}!void {
+    var open_delim: ?[]const u8 = null;
+
+    for (block, 0..) |*row, r| {
+        const body_start = rowBodyStart(row.*);
+        const body = row.text[body_start..];
+        const had_open = open_delim;
+
+        var idx: usize = 0;
+        while (idx < body.len) {
+            if (skipNonEmphasisToken(body, idx)) |next| {
+                idx = next;
+                continue;
+            }
+            if (open_delim) |delim| {
+                if (isClosingDelimAt(body, idx, delim)) {
+                    open_delim = null;
+                    idx += delim.len;
+                    continue;
+                }
+                idx += 1;
+                continue;
+            }
+            if (matchSameLineSpan(body, idx)) |next| {
+                idx = next;
+                continue;
+            }
+            var opened = false;
+            for (inline_delims) |delim| {
+                if (isOpeningDelimAt(body, idx, delim) and hasClosingDelimInLaterRows(block[r + 1 ..], delim)) {
+                    open_delim = delim;
+                    idx += delim.len;
+                    opened = true;
+                    break;
+                }
+            }
+            if (!opened) idx += 1;
+        }
+
+        if (had_open != null or open_delim != null) {
+            const prefix = row.text[0..body_start];
+            const open_insert = had_open orelse "";
+            const close_insert = open_delim orelse "";
+            const updated = try std.mem.concat(allocator, u8, &.{ prefix, open_insert, body, close_insert });
+            allocator.free(row.text);
+            row.text = updated;
+        }
+    }
+}
+
 pub fn highlightRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMemory}![]u8 {
     if (row.quote_depth > 0) {
         return highlightQuotedRow(allocator, row);

@@ -143,6 +143,10 @@ pub fn formatProseStyled(
         rendered.deinit(allocator);
     }
 
+    if (options.color) {
+        try highlight.balanceInlineSpans(allocator, shaped_rows.items);
+    }
+
     const has_prefix = options.first_prefix.len > 0 or options.rest_prefix.len > 0;
     for (shaped_rows.items, 0..) |row, index| {
         const body = if (options.color)
@@ -1927,6 +1931,47 @@ test "highlights diff fenced blocks with added, removed, and hunk colors" {
     try std.testing.expect(std.mem.indexOf(u8, colored[3], palette.inline_code ++ "@@ -1,2 +1,2 @@") != null);
     try std.testing.expect(std.mem.indexOf(u8, colored[4], palette.negation ++ "-const old = 1;") != null);
     try std.testing.expect(std.mem.indexOf(u8, colored[5], palette.string ++ "+const new = 2;") != null);
+}
+
+test "preserves bold and italic styling when CodeShape wraps or splits a span across multiple lines" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\- The block can inspect one Bash result and decide what to run next *without another model round trip*.
+        \\
+        \\The distinctive bit is **sending a program rather than a shell command**.
+    ;
+
+    const colored = try formatProseStyled(allocator, input, 56, .{ .color = true });
+    defer freeRows(allocator, colored);
+
+    var saw_italic_without = false;
+    var saw_italic_round = false;
+    var saw_bold_sending = false;
+    var saw_bold_command = false;
+
+    for (colored) |row| {
+        const plain = try stripAnsi(allocator, row);
+        defer allocator.free(plain);
+        try std.testing.expect(std.mem.indexOf(u8, plain, "**") == null);
+        try std.testing.expect(std.mem.indexOf(u8, plain, "*") == null);
+        if (std.mem.indexOf(u8, row, palette.italic) != null and std.mem.indexOf(u8, plain, "without") != null) {
+            saw_italic_without = true;
+        }
+        if (std.mem.indexOf(u8, row, palette.italic) != null and std.mem.indexOf(u8, plain, "round trip") != null) {
+            saw_italic_round = true;
+        }
+        if (std.mem.indexOf(u8, row, palette.bold) != null and std.mem.indexOf(u8, plain, "sending a program") != null) {
+            saw_bold_sending = true;
+        }
+        if (std.mem.indexOf(u8, row, palette.bold) != null and std.mem.indexOf(u8, plain, "shell command") != null) {
+            saw_bold_command = true;
+        }
+    }
+
+    try std.testing.expect(saw_italic_without);
+    try std.testing.expect(saw_italic_round);
+    try std.testing.expect(saw_bold_sending);
+    try std.testing.expect(saw_bold_command);
 }
 
 test "displays literal payloads verbatim even when containing English sentences" {
