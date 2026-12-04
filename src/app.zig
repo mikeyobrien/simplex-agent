@@ -618,7 +618,7 @@ pub const App = struct {
                 }
                 break :blk self.plainSeparatorLine(cols);
             },
-            .working => |frame| self.workingSeparatorLine(cols, spinner_frames[frame]),
+            .working => |frame| self.workingSeparatorLine(cols, spinner_frames[frame], above, below),
         };
     }
 
@@ -674,20 +674,41 @@ pub const App = struct {
         return line.written();
     }
 
-    fn workingSeparatorLine(self: *App, cols: usize, spinner: []const u8) []const u8 {
+    fn workingSeparatorLine(self: *App, cols: usize, spinner: []const u8, above: usize, below: usize) []const u8 {
+        if (below > 0) {
+            var label_buf: [64]u8 = undefined;
+            const full_label = if (above > 0)
+                std.fmt.bufPrint(&label_buf, "{s} {s} · ↑ {d} · ↓ {d} more", .{ spinner, working_label, above, below }) catch working_label
+            else
+                std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, working_label, below }) catch working_label;
+            if (cols >= 1 + 1 + displayWidth(full_label) + 1) {
+                return self.styledWorkingLabelLine(cols, full_label);
+            }
+
+            const short_label = std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, working_label, below }) catch working_label;
+            if (cols >= 1 + 1 + displayWidth(short_label) + 1) {
+                return self.styledWorkingLabelLine(cols, short_label);
+            }
+        }
+
         const min_full_cols = 1 + 1 + 1 + 1 + working_label.len + 1;
         if (cols < min_full_cols) {
             return self.compactWorkingSeparatorLine(cols, spinner);
         }
 
+        var label_buf: [32]u8 = undefined;
+        const label = std.fmt.bufPrint(&label_buf, "{s} {s}", .{ spinner, working_label }) catch working_label;
+        return self.styledWorkingLabelLine(cols, label);
+    }
+
+    fn styledWorkingLabelLine(self: *App, cols: usize, label: []const u8) []const u8 {
+        const min_full_cols = 1 + 1 + displayWidth(label) + 1;
         var line = FixedLine{ .buf = &self.separator };
         line.append(working_border_style);
         line.append(separator_char);
         line.append(" ");
         line.append(working_label_style);
-        line.append(spinner);
-        line.append(" ");
-        line.append(working_label);
+        line.append(label);
         line.append(working_border_style);
         line.append(" ");
         line.appendRepeat(separator_char, cols - min_full_cols);
@@ -1277,4 +1298,33 @@ test "separator advertises Esc to bottom when rows lie below and clicking it jum
     try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
     try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 2), "Esc to bottom") == null);
     try std.testing.expect(!app.scrollToBottom(window));
+}
+
+test "working separator updates remaining line count live as streamed blocks grow below viewport" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+
+    try sendText(&app, "stream long reply");
+    app.setBusy(true);
+
+    const window = Window{ .rows = 8, .cols = 60 };
+    const idx = try app.upsertStreamingAssistant(null, "```text\n01\n02\n03\n04\n05\n06\n07\n08\n```");
+
+    const sep_after_block1 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, window.rows - 2));
+    defer std.testing.allocator.free(sep_after_block1);
+    const below1 = app.rowsBelowViewport(window);
+    try std.testing.expect(below1 > 0);
+    var expected1: [32]u8 = undefined;
+    const expected1_str = try std.fmt.bufPrint(&expected1, "Working · ↓ {d} more", .{below1});
+    try std.testing.expect(std.mem.indexOf(u8, sep_after_block1, expected1_str) != null);
+
+    _ = try app.upsertStreamingAssistant(idx, "```text\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n12\n13\n14\n```");
+
+    const sep_after_block2 = try codeshape.stripAnsi(std.testing.allocator, app.rowText(window, window.rows - 2));
+    defer std.testing.allocator.free(sep_after_block2);
+    const below2 = app.rowsBelowViewport(window);
+    try std.testing.expect(below2 > below1);
+    var expected2: [32]u8 = undefined;
+    const expected2_str = try std.fmt.bufPrint(&expected2, "Working · ↓ {d} more", .{below2});
+    try std.testing.expect(std.mem.indexOf(u8, sep_after_block2, expected2_str) != null);
 }
