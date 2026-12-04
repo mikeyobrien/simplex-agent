@@ -20,13 +20,27 @@ const escape_followup_timeout_ms: i32 = 25;
 const csi_byte_timeout_ms: i32 = 10;
 const max_csi_bytes: usize = 32;
 
+pub const MouseKind = enum {
+    press,
+    drag,
+    release,
+};
+
+pub const MouseEvent = struct {
+    kind: MouseKind,
+    row: usize,
+    col: usize,
+};
+
 pub const Event = union(enum) {
     resized: Window,
     wake,
     tick,
+    mouse: MouseEvent,
     char: u8,
     backspace,
     submit,
+    escape,
     quit,
     ignored,
 };
@@ -125,7 +139,7 @@ pub const Terminal = struct {
 
         return switch (byte[0]) {
             key.ctrl_c => .quit,
-            key.escape => if (consumeEscapeSequence(self.stdin_fd)) .ignored else .quit,
+            key.escape => decodeEscapeEvent(self.stdin_fd),
             '\r', '\n' => .submit,
             key.backspace_del, key.backspace_bs => .backspace,
             key.first_printable...key.last_printable => .{ .char = byte[0] },
@@ -172,19 +186,69 @@ fn enterRawModeIfTty(fd: std.posix.fd_t) !?std.posix.termios {
     return original;
 }
 
-fn consumeEscapeSequence(stdin_fd: std.posix.fd_t) bool {
-    const lead = readByteWithTimeout(stdin_fd, escape_followup_timeout_ms) orelse return false;
+fn decodeEscapeEvent(stdin_fd: std.posix.fd_t) Event {
+    const lead = readByteWithTimeout(stdin_fd, escape_followup_timeout_ms) orelse return .escape;
 
     if (lead == '[') {
+        var params: [max_csi_bytes]u8 = undefined;
+        var param_len: usize = 0;
+        var final_byte: u8 = 0;
+
         for (0..max_csi_bytes) |_| {
             const byte = readByteWithTimeout(stdin_fd, csi_byte_timeout_ms) orelse break;
-            if (byte >= key.csi_final_min and byte <= key.csi_final_max) break;
+            if (byte >= key.csi_final_min and byte <= key.csi_final_max) {
+                final_byte = byte;
+                break;
+            }
+            if (param_len < params.len) {
+                params[param_len] = byte;
+                param_len += 1;
+            }
+        }
+
+        if (parseSgrMouse(params[0..param_len], final_byte)) |mouse| {
+            return .{ .mouse = mouse };
         }
     } else if (lead == 'O') {
         _ = readByteWithTimeout(stdin_fd, csi_byte_timeout_ms);
     }
 
-    return true;
+    return .ignored;
+}
+
+pub fn parseSgrMouse(params: []const u8, final_byte: u8) ?MouseEvent {
+    if (final_byte != 'M' and final_byte != 'm') return null;
+    if (params.len < 6 or params[0] != '<') return null;
+
+    var parts = std.mem.splitScalar(u8, params[1..], ';');
+    const cb_text = parts.next() orelse return null;
+    const cx_text = parts.next() orelse return null;
+    const cy_text = parts.next() orelse return null;
+    if (parts.next() != null) return null;
+
+    const cb = std.fmt.parseInt(u16, cb_text, 10) catch return null;
+    const cx = std.fmt.parseInt(usize, cx_text, 10) catch return null;
+    const cy = std.fmt.parseInt(usize, cy_text, 10) catch return null;
+
+    const is_wheel = (cb & 64) != 0;
+    if (is_wheel) return null;
+
+    const button = cb & 0x03;
+    if (button != 0) return null;
+
+    const is_motion = (cb & 32) != 0;
+    const kind: MouseKind = if (final_byte == 'm')
+        .release
+    else if (is_motion)
+        .drag
+    else
+        .press;
+
+    return .{
+        .kind = kind,
+        .row = cy -| 1,
+        .col = cx -| 1,
+    };
 }
 
 fn readByteWithTimeout(fd: std.posix.fd_t, timeout_ms: i32) ?u8 {
@@ -250,3 +314,25 @@ const ResizeWatcher = struct {
         self.pipe.drain();
     }
 };
+
+test "parses SGR mouse press, drag, and release coordinates and ignores wheel or right-click" {
+    const press = parseSgrMouse("<0;12;5", 'M') orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(MouseKind.press, press.kind);
+    try std.testing.expectEqual(@as(usize, 4), press.row);
+    try std.testing.expectEqual(@as(usize, 11), press.col);
+
+    const drag = parseSgrMouse("<32;240;18", 'M') orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(MouseKind.drag, drag.kind);
+    try std.testing.expectEqual(@as(usize, 17), drag.row);
+    try std.testing.expectEqual(@as(usize, 239), drag.col);
+
+    const release = parseSgrMouse("<0;25;6", 'm') orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(MouseKind.release, release.kind);
+    try std.testing.expectEqual(@as(usize, 5), release.row);
+    try std.testing.expectEqual(@as(usize, 24), release.col);
+
+    try std.testing.expect(parseSgrMouse("<64;10;5", 'M') == null);
+    try std.testing.expect(parseSgrMouse("<2;10;5", 'M') == null);
+    try std.testing.expect(parseSgrMouse("<0;10", 'M') == null);
+    try std.testing.expect(parseSgrMouse("0;10;5", 'M') == null);
+}

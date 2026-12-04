@@ -66,13 +66,14 @@ pub fn main(init: std.process.Init) !void {
 
     while (try terminal.nextEvent(worker.wakeFd(), if (worker.isBusy()) spinner_tick_ms else -1)) |event| {
         switch (event) {
-            .quit => {
+            .quit, .escape => {
                 if (try worker.cancel(&session, &app)) {
                     try screen.render(io, &app, window);
                 } else {
                     break;
                 }
             },
+            .mouse => {},
             .wake => {
                 if (try worker.pollCompletion(&session, &app)) {
                     try screen.render(io, &app, window);
