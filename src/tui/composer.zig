@@ -1,5 +1,5 @@
 const std = @import("std");
-const codeshape = @import("codeshape.zig");
+const codeshape = @import("../codeshape/codeshape.zig");
 
 pub const max_pending: usize = 16384;
 

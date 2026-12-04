@@ -1,6 +1,7 @@
 const std = @import("std");
-const event_log = @import("event_log.zig");
-const recall_mod = @import("recall.zig");
+const event_log = @import("../journal/event_log.zig");
+const recall_mod = @import("../journal/recall.zig");
+const tool_card_mod = @import("../tui/tool_card.zig");
 const tools_mod = @import("tools.zig");
 
 const c = struct {
@@ -139,33 +140,49 @@ const HostContext = struct {
         return self.opts.cancelled.load(.acquire);
     }
 
+    const NestedCardSpec = struct {
+        tool_name: []const u8,
+        reasoning: []const u8 = "",
+        command: []const u8 = "",
+        output: []const u8 = "",
+        owned_reasoning: ?[]u8 = null,
+        owned_output: ?[]u8 = null,
+        state: tool_card_mod.ToolState,
+        exit_code: ?i32 = null,
+        started_at_ms: i64 = 0,
+        elapsed_ms: u64 = 0,
+    };
+
+    fn buildNestedCard(self: *HostContext, spec: NestedCardSpec) error{OutOfMemory}!tools_mod.ToolCard {
+        const tool_name = try self.allocator.dupe(u8, spec.tool_name);
+        errdefer self.allocator.free(tool_name);
+        const reasoning = spec.owned_reasoning orelse try self.allocator.dupe(u8, spec.reasoning);
+        errdefer if (spec.owned_reasoning == null) self.allocator.free(reasoning);
+        const command = try self.allocator.dupe(u8, spec.command);
+        errdefer self.allocator.free(command);
+        const output = spec.owned_output orelse try self.allocator.dupe(u8, spec.output);
+        return .{
+            .tool_name = tool_name,
+            .reasoning = reasoning,
+            .command = command,
+            .output = output,
+            .state = spec.state,
+            .exit_code = spec.exit_code,
+            .started_at_ms = spec.started_at_ms,
+            .elapsed_ms = spec.elapsed_ms,
+            .depth = 1,
+        };
+    }
+
     fn emitNestedBashStart(self: *HostContext, command: []const u8, now_ms: i64) void {
         const obs = self.opts.observer orelse return;
-        const tool_name = self.allocator.dupe(u8, "bash") catch return;
-        const reason_copy = self.allocator.dupe(u8, "") catch {
-            self.allocator.free(tool_name);
-            return;
-        };
-        const cmd_copy = self.allocator.dupe(u8, command) catch {
-            self.allocator.free(tool_name);
-            self.allocator.free(reason_copy);
-            return;
-        };
-        const out_copy = self.allocator.dupe(u8, "") catch {
-            self.allocator.free(tool_name);
-            self.allocator.free(reason_copy);
-            self.allocator.free(cmd_copy);
-            return;
-        };
-        obs.onToolStarted(obs.ctx, .{
-            .tool_name = tool_name,
-            .reasoning = reason_copy,
-            .command = cmd_copy,
-            .output = out_copy,
+        const card = self.buildNestedCard(.{
+            .tool_name = "bash",
+            .command = command,
             .state = .running,
             .started_at_ms = now_ms,
-            .depth = 1,
-        });
+        }) catch return;
+        obs.onToolStarted(obs.ctx, card);
     }
 
     fn emitNestedBashFinish(
@@ -175,32 +192,19 @@ const HostContext = struct {
         elapsed_ms: u64,
     ) void {
         const obs = self.opts.observer orelse return;
-        const tool_name = self.allocator.dupe(u8, "bash") catch return;
-        const reason_copy = self.allocator.dupe(u8, "") catch {
-            self.allocator.free(tool_name);
-            return;
-        };
-        const cmd_copy = self.allocator.dupe(u8, command) catch {
-            self.allocator.free(tool_name);
-            self.allocator.free(reason_copy);
-            return;
-        };
-        const out_copy = formatBashPreview(self.allocator, bash_result.stdout, bash_result.stderr) catch {
-            self.allocator.free(tool_name);
-            self.allocator.free(reason_copy);
-            self.allocator.free(cmd_copy);
-            return;
-        };
-        obs.onToolFinished(obs.ctx, .{
-            .tool_name = tool_name,
-            .reasoning = reason_copy,
-            .command = cmd_copy,
-            .output = out_copy,
+        const out_copy = formatBashPreview(self.allocator, bash_result.stdout, bash_result.stderr) catch return;
+        const card = self.buildNestedCard(.{
+            .tool_name = "bash",
+            .command = command,
+            .owned_output = out_copy,
             .state = if (bash_result.exit_code == 0) .success else .failed,
             .exit_code = bash_result.exit_code,
             .elapsed_ms = elapsed_ms,
-            .depth = 1,
-        });
+        }) catch {
+            self.allocator.free(out_copy);
+            return;
+        };
+        obs.onToolFinished(obs.ctx, card);
     }
 
     fn emitNestedRecallFinish(
@@ -210,32 +214,24 @@ const HostContext = struct {
         elapsed_ms: u64,
     ) void {
         const obs = self.opts.observer orelse return;
-        const tool_name = self.allocator.dupe(u8, "recall") catch return;
         const noun = if (hits.len == 1) "match" else "matches";
-        const reason_copy = std.fmt.allocPrint(self.allocator, "\"{s}\" ({d} {s})", .{ query, hits.len, noun }) catch {
-            self.allocator.free(tool_name);
-            return;
-        };
-        const cmd_copy = self.allocator.dupe(u8, "") catch {
-            self.allocator.free(tool_name);
-            self.allocator.free(reason_copy);
-            return;
-        };
+        const reason_copy = std.fmt.allocPrint(self.allocator, "\"{s}\" ({d} {s})", .{ query, hits.len, noun }) catch return;
         const out_copy = formatRecallPreview(self.allocator, query, hits) catch {
-            self.allocator.free(tool_name);
             self.allocator.free(reason_copy);
-            self.allocator.free(cmd_copy);
             return;
         };
-        obs.onToolFinished(obs.ctx, .{
-            .tool_name = tool_name,
-            .reasoning = reason_copy,
-            .command = cmd_copy,
-            .output = out_copy,
+        const card = self.buildNestedCard(.{
+            .tool_name = "recall",
+            .owned_reasoning = reason_copy,
+            .owned_output = out_copy,
             .state = .success,
             .elapsed_ms = elapsed_ms,
-            .depth = 1,
-        });
+        }) catch {
+            self.allocator.free(reason_copy);
+            self.allocator.free(out_copy);
+            return;
+        };
+        obs.onToolFinished(obs.ctx, card);
     }
 
     fn onBashCb(
@@ -291,7 +287,7 @@ const HostContext = struct {
                 return;
             },
             else => {
-                out.*.fatal_error = if (self.opts.journal != null) fatal_bash_unknown else fatal_bash_unknown;
+                out.*.fatal_error = fatal_bash_unknown;
                 return;
             },
         };

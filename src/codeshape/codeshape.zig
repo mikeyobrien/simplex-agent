@@ -1,5 +1,5 @@
 const std = @import("std");
-const highlight = @import("codeshape_highlight.zig");
+const highlight = @import("highlight.zig");
 
 pub const palette = highlight.palette;
 pub const displayWidth = highlight.displayWidth;

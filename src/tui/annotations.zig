@@ -1,5 +1,5 @@
 const std = @import("std");
-const codeshape = @import("codeshape.zig");
+const codeshape = @import("../codeshape/codeshape.zig");
 
 pub const margin_gap: usize = 4;
 pub const margin_start_col: usize = codeshape.default_target_width + margin_gap;

@@ -1,6 +1,6 @@
 const std = @import("std");
-const codeshape = @import("codeshape.zig");
-const metrics = @import("metrics.zig");
+const codeshape = @import("../codeshape/codeshape.zig");
+const metrics = @import("../metrics.zig");
 
 const ansi_reset = "\x1b[0m";
 const ansi_dim = "\x1b[2m";

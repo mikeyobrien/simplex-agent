@@ -1,8 +1,8 @@
 const std = @import("std");
-const codeshape = @import("codeshape.zig");
+const codeshape = @import("codeshape/codeshape.zig");
 const instructions_mod = @import("instructions.zig");
-const provider_mod = @import("provider.zig");
-const tool_card_mod = @import("tool_card.zig");
+const provider_mod = @import("providers/provider.zig");
+const tool_card_mod = @import("tui/tool_card.zig");
 
 pub const LayoutMode = codeshape.LayoutMode;
 pub const ReasoningEffort = provider_mod.ReasoningEffort;

@@ -1,6 +1,6 @@
 const std = @import("std");
 const annotations_mod = @import("annotations.zig");
-const codeshape = @import("codeshape.zig");
+const codeshape = @import("../codeshape/codeshape.zig");
 const composer_mod = @import("composer.zig");
 const scroll_mod = @import("scroll.zig");
 const tool_card_mod = @import("tool_card.zig");

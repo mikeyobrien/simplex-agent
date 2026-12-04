@@ -1,31 +1,31 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const annotations_mod = @import("annotations.zig");
-const app_mod = @import("app.zig");
-const block_stream_mod = @import("block_stream.zig");
-const chat_mod = @import("chat.zig");
-const chatgpt_oauth_mod = @import("chatgpt_oauth.zig");
-const chatgpt_provider_mod = @import("chatgpt_provider.zig");
-const codeshape_mod = @import("codeshape.zig");
-const codeshape_highlight_mod = @import("codeshape_highlight.zig");
-const codemode_mod = @import("codemode.zig");
-const commands_mod = @import("commands.zig");
-const composer_mod = @import("composer.zig");
+const annotations_mod = @import("tui/annotations.zig");
+const app_mod = @import("tui/app.zig");
+const block_stream_mod = @import("codeshape/block_stream.zig");
+const chat_mod = @import("agent/chat.zig");
+const chatgpt_oauth_mod = @import("providers/chatgpt_oauth.zig");
+const chatgpt_provider_mod = @import("providers/chatgpt_provider.zig");
+const codeshape_mod = @import("codeshape/codeshape.zig");
+const codeshape_highlight_mod = @import("codeshape/highlight.zig");
+const codemode_mod = @import("agent/codemode.zig");
+const commands_mod = @import("agent/commands.zig");
+const composer_mod = @import("tui/composer.zig");
 const config_mod = @import("config.zig");
-const editor_mod = @import("editor.zig");
-const event_log_mod = @import("event_log.zig");
-const recall_mod = @import("recall.zig");
+const editor_mod = @import("tui/editor.zig");
+const event_log_mod = @import("journal/event_log.zig");
+const recall_mod = @import("journal/recall.zig");
 const instructions_mod = @import("instructions.zig");
 const metrics_mod = @import("metrics.zig");
-const openai_compat_mod = @import("openai_compat.zig");
-const provider_mod = @import("provider.zig");
-const screen_mod = @import("screen.zig");
-const scroll_mod = @import("scroll.zig");
-const stats_mod = @import("stats.zig");
-const terminal_mod = @import("terminal.zig");
-const tool_card_mod = @import("tool_card.zig");
-const tools_mod = @import("tools.zig");
-const wake_pipe_mod = @import("wake_pipe.zig");
+const openai_compat_mod = @import("providers/openai_compat.zig");
+const provider_mod = @import("providers/provider.zig");
+const screen_mod = @import("tui/screen.zig");
+const scroll_mod = @import("tui/scroll.zig");
+const stats_mod = @import("journal/stats.zig");
+const terminal_mod = @import("tui/terminal.zig");
+const tool_card_mod = @import("tui/tool_card.zig");
+const tools_mod = @import("agent/tools.zig");
+const wake_pipe_mod = @import("tui/wake_pipe.zig");
 
 const App = app_mod.App;
 const ChatGptProvider = chatgpt_provider_mod.ChatGptProvider;
@@ -692,43 +692,7 @@ const Runtime = struct {
                 }
             },
             .open_editor => {
-                if (!self.app.hasSelection()) {
-                    const initial = try self.app.expandPendingText(self.allocator);
-                    defer self.allocator.free(initial);
-
-                    if (self.terminal) |term| {
-                        screen_mod.suspendAltScreen(self.io) catch {};
-                        term.suspendRawMode();
-                    }
-                    defer if (self.terminal) |term| {
-                        term.resumeRawMode();
-                        screen_mod.resumeAltScreen(self.io) catch {};
-                        self.window = term.windowSize();
-                        self.screen.invalidate();
-                    };
-
-                    const edited = if (self.editor_cmd_override) |cmd|
-                        editor_mod.editTextWithCommand(
-                            self.allocator,
-                            self.io,
-                            cmd,
-                            editor_mod.resolveTempDir(self.environ_map),
-                            initial,
-                        )
-                    else
-                        editor_mod.editText(self.allocator, self.io, self.environ_map, initial);
-
-                    if (edited) |text| {
-                        defer self.allocator.free(text);
-                        self.app.replacePendingText(text);
-                    } else |err| {
-                        const notice = switch (err) {
-                            error.EditorExitedNonZero => "External editor exited with non-zero status; prompt unchanged.",
-                            error.SpawnFailed => "Could not launch external editor; prompt unchanged.",
-                            else => "External editor failed; prompt unchanged.",
-                        };
-                        try self.app.appendEntry(.literal, notice);
-                    }
+                if (try self.openExternalEditor()) {
                     outcome.dirty = true;
                 }
             },
@@ -845,6 +809,48 @@ const Runtime = struct {
             .ignored => {},
         }
         return outcome;
+    }
+
+    fn openExternalEditor(self: *Runtime) !bool {
+        if (self.app.hasSelection()) return false;
+
+        const initial = try self.app.expandPendingText(self.allocator);
+        defer self.allocator.free(initial);
+
+        if (self.terminal) |term| {
+            screen_mod.suspendAltScreen(self.io) catch {};
+            term.suspendRawMode();
+        }
+        defer if (self.terminal) |term| {
+            term.resumeRawMode();
+            screen_mod.resumeAltScreen(self.io) catch {};
+            self.window = term.windowSize();
+            self.screen.invalidate();
+        };
+
+        const edited = if (self.editor_cmd_override) |cmd|
+            editor_mod.editTextWithCommand(
+                self.allocator,
+                self.io,
+                cmd,
+                editor_mod.resolveTempDir(self.environ_map),
+                initial,
+            )
+        else
+            editor_mod.editText(self.allocator, self.io, self.environ_map, initial);
+
+        if (edited) |text| {
+            defer self.allocator.free(text);
+            self.app.replacePendingText(text);
+        } else |err| {
+            const notice = switch (err) {
+                error.EditorExitedNonZero => "External editor exited with non-zero status; prompt unchanged.",
+                error.SpawnFailed => "Could not launch external editor; prompt unchanged.",
+                else => "External editor failed; prompt unchanged.",
+            };
+            try self.app.appendEntry(.literal, notice);
+        }
+        return true;
     }
 
     fn processBatch(self: *Runtime, terminal: *Terminal, first_event: terminal_mod.Event) !LoopOutcome {

@@ -1,7 +1,7 @@
 const std = @import("std");
-const codeshape = @import("codeshape.zig");
+const codeshape = @import("../codeshape/codeshape.zig");
 const event_log = @import("event_log.zig");
-const instructions_mod = @import("instructions.zig");
+const instructions_mod = @import("../instructions.zig");
 
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
@@ -423,6 +423,49 @@ fn accumulateWorkspace(
     }
 }
 
+fn replaceOptionalOwned(allocator: Allocator, slot: *?[]u8, raw: ?[]const u8) error{OutOfMemory}!void {
+    const val = raw orelse return;
+    if (val.len == 0) return;
+    const copy = try allocator.dupe(u8, val);
+    if (slot.*) |old| allocator.free(old);
+    slot.* = copy;
+}
+
+fn modelReplyDelta(
+    ttft_ms: ?u64,
+    elapsed_ms: u64,
+    usage: ?event_log.Usage,
+) WindowCounts {
+    var delta: WindowCounts = .{};
+    if (ttft_ms) |ttft| {
+        delta.ttft_samples = 1;
+        delta.ttft_sum_ms = ttft;
+        delta.ttft_min_ms = ttft;
+        delta.ttft_peak_ms = ttft;
+    }
+    if (usage) |u| {
+        const in_tok = u.prompt_tokens orelse 0;
+        const out_tok = u.completion_tokens orelse 0;
+        delta.tokens_in = in_tok;
+        delta.tokens_out = out_tok;
+        if (out_tok > 0) {
+            const decode_ms: u64 = if (ttft_ms) |ttft|
+                (if (elapsed_ms >= ttft + 50) elapsed_ms - ttft else elapsed_ms)
+            else
+                elapsed_ms;
+            if (decode_ms > 0) {
+                const tps = @as(f64, @floatFromInt(out_tok)) * 1000.0 / @as(f64, @floatFromInt(decode_ms));
+                delta.decode_tokens_total = out_tok;
+                delta.decode_ms_total = decode_ms;
+                delta.tps_samples = 1;
+                delta.tps_min = tps;
+                delta.tps_peak = tps;
+            }
+        }
+    }
+    return delta;
+}
+
 fn accumulateSession(
     allocator: Allocator,
     io: Io,
@@ -477,60 +520,22 @@ fn accumulateSession(
                 const rec = log.read(allocator, entry.offset) catch continue;
                 defer rec.deinit();
                 const meta = rec.value.event.session_start;
-                if (meta.provider.len > 0) {
-                    if (session_provider) |old| allocator.free(old);
-                    session_provider = try allocator.dupe(u8, meta.provider);
-                }
-                if (meta.model.len > 0) {
-                    if (session_model) |old| allocator.free(old);
-                    session_model = try allocator.dupe(u8, meta.model);
-                }
-                if (meta.effort) |ef| {
-                    if (ef.len > 0) {
-                        if (session_effort) |old| allocator.free(old);
-                        session_effort = try allocator.dupe(u8, ef);
-                    }
-                }
+                try replaceOptionalOwned(allocator, &session_provider, meta.provider);
+                try replaceOptionalOwned(allocator, &session_model, meta.model);
+                try replaceOptionalOwned(allocator, &session_effort, meta.effort);
             },
             .user_request => delta.turns = 1,
             .model_reply => {
                 const rec = log.read(allocator, entry.offset) catch continue;
                 defer rec.deinit();
                 const mr = rec.value.event.model_reply;
-                if (mr.ttft_ms) |ttft| {
-                    delta.ttft_samples = 1;
-                    delta.ttft_sum_ms = ttft;
-                    delta.ttft_min_ms = ttft;
-                    delta.ttft_peak_ms = ttft;
-                }
-                var in_tok: u64 = 0;
-                var out_tok: u64 = 0;
-                if (mr.usage) |u| {
-                    in_tok = u.prompt_tokens orelse 0;
-                    out_tok = u.completion_tokens orelse 0;
-                    delta.tokens_in = in_tok;
-                    delta.tokens_out = out_tok;
-                    if (out_tok > 0) {
-                        const decode_ms: u64 = if (mr.ttft_ms) |ttft|
-                            (if (mr.elapsed_ms >= ttft + 50) mr.elapsed_ms - ttft else mr.elapsed_ms)
-                        else
-                            mr.elapsed_ms;
-                        if (decode_ms > 0) {
-                            const tps = @as(f64, @floatFromInt(out_tok)) * 1000.0 / @as(f64, @floatFromInt(decode_ms));
-                            delta.decode_tokens_total = out_tok;
-                            delta.decode_ms_total = decode_ms;
-                            delta.tps_samples = 1;
-                            delta.tps_min = tps;
-                            delta.tps_peak = tps;
-                        }
-                    }
-                }
+                delta = modelReplyDelta(mr.ttft_ms, mr.elapsed_ms, mr.usage);
                 const eff_provider = mr.provider orelse (session_provider orelse "");
                 const eff_model = if (mr.model.len > 0) mr.model else (session_model orelse "");
                 const eff_effort = mr.reasoning_effort orelse (session_effort orelse "");
-                try BreakdownMaps.add(&maps.providers, allocator, eff_provider, in_tok, out_tok);
-                try BreakdownMaps.add(&maps.models, allocator, eff_model, in_tok, out_tok);
-                try BreakdownMaps.add(&maps.efforts, allocator, eff_effort, in_tok, out_tok);
+                try BreakdownMaps.add(&maps.providers, allocator, eff_provider, delta.tokens_in, delta.tokens_out);
+                try BreakdownMaps.add(&maps.models, allocator, eff_model, delta.tokens_in, delta.tokens_out);
+                try BreakdownMaps.add(&maps.efforts, allocator, eff_effort, delta.tokens_in, delta.tokens_out);
             },
             .bash_call => {
                 if (entry.result == null) delta.bash_unknown = 1;
@@ -795,212 +800,215 @@ pub fn formatStats(allocator: Allocator, report: Report, color: bool) error{OutO
     errdefer card.deinit();
 
     try card.topBorder(report.scope.title());
+    try appendCoverageSection(allocator, &card, report);
+    try card.divider();
+    try appendMetricsSection(allocator, &card, report);
+    try card.divider();
+    try appendReliabilitySection(allocator, &card, report);
+    try card.divider();
+    try appendThroughputSection(allocator, &card, report);
 
-    {
-        var cov_buf: [64]u8 = undefined;
-        const coverage = formatCoverage(&cov_buf, report.earliest_timestamp_ms, report.latest_timestamp_ms);
-        var size_buf: [32]u8 = undefined;
-        const size_str = formatBytes(&size_buf, report.journal_bytes);
-        var right_buf: [64]u8 = undefined;
-        const right_str = if (report.scope == .global) blk: {
-            const proj_noun = if (report.workspaces_counted == 1) "project" else "projects";
-            break :blk std.fmt.bufPrint(&right_buf, "{s} · {d} {s}", .{ size_str, report.workspaces_counted, proj_noun }) catch size_str;
-        } else size_str;
-
-        const combined_cols = 2 + codeshape.displayWidth(coverage) + 3 + codeshape.displayWidth(right_str) + 2;
-        if (combined_cols <= card_inner_cols) {
-            var line: std.ArrayList(u8) = .empty;
-            defer line.deinit(allocator);
-            try line.appendSlice(allocator, "  ");
-            if (color) try line.appendSlice(allocator, pal.muted);
-            try line.appendSlice(allocator, coverage);
-            try line.appendSlice(allocator, " · ");
-            if (color) try line.appendSlice(allocator, pal.number);
-            try line.appendSlice(allocator, size_str);
-            if (report.scope == .global) {
-                const proj_noun = if (report.workspaces_counted == 1) "project" else "projects";
-                if (color) try line.appendSlice(allocator, pal.muted);
-                try line.print(allocator, " · {d} {s}", .{ report.workspaces_counted, proj_noun });
-            }
-            if (color) try line.appendSlice(allocator, pal.default_fg);
-            try card.row(line.items);
-        } else {
-            var l1: std.ArrayList(u8) = .empty;
-            defer l1.deinit(allocator);
-            try l1.appendSlice(allocator, "  ");
-            if (color) try l1.appendSlice(allocator, pal.muted);
-            try l1.appendSlice(allocator, coverage);
-            if (color) try l1.appendSlice(allocator, pal.default_fg);
-            try card.row(l1.items);
-
-            var l2: std.ArrayList(u8) = .empty;
-            defer l2.deinit(allocator);
-            try l2.appendSlice(allocator, "  ");
-            if (color) try l2.appendSlice(allocator, pal.number);
-            try l2.appendSlice(allocator, size_str);
-            if (report.scope == .global) {
-                const proj_noun = if (report.workspaces_counted == 1) "project" else "projects";
-                if (color) try l2.appendSlice(allocator, pal.muted);
-                try l2.print(allocator, " · {d} {s}", .{ report.workspaces_counted, proj_noun });
-            }
-            if (color) try l2.appendSlice(allocator, pal.default_fg);
-            try card.row(l2.items);
-        }
+    if (report.models.len > 0 or report.providers.len > 0 or report.efforts.len > 0) {
+        try card.divider();
+        try appendBreakdownSection(allocator, &card, "Models", report.models, pal.inline_code, true);
+        try appendBreakdownSection(allocator, &card, "Providers", report.providers, pal.entity, report.models.len == 0);
+        try appendBreakdownSection(allocator, &card, "Efforts", report.efforts, pal.keyword, report.models.len == 0 and report.providers.len == 0);
     }
 
-    try card.divider();
+    try card.bottomBorder();
+    return card.out.toOwnedSlice(allocator);
+}
 
+fn appendSizeAndScope(
+    allocator: Allocator,
+    line: *std.ArrayList(u8),
+    size_str: []const u8,
+    scope: Scope,
+    workspaces_counted: u64,
+    color: bool,
+) !void {
+    if (color) try line.appendSlice(allocator, pal.number);
+    try line.appendSlice(allocator, size_str);
+    if (scope == .global) {
+        const proj_noun = if (workspaces_counted == 1) "project" else "projects";
+        if (color) try line.appendSlice(allocator, pal.muted);
+        try line.print(allocator, " · {d} {s}", .{ workspaces_counted, proj_noun });
+    }
+    if (color) try line.appendSlice(allocator, pal.default_fg);
+}
+
+fn appendCoverageSection(allocator: Allocator, card: *CardBuilder, report: Report) !void {
+    var cov_buf: [64]u8 = undefined;
+    const coverage = formatCoverage(&cov_buf, report.earliest_timestamp_ms, report.latest_timestamp_ms);
+    var size_buf: [32]u8 = undefined;
+    const size_str = formatBytes(&size_buf, report.journal_bytes);
+    var right_buf: [64]u8 = undefined;
+    const right_str = if (report.scope == .global) blk: {
+        const proj_noun = if (report.workspaces_counted == 1) "project" else "projects";
+        break :blk std.fmt.bufPrint(&right_buf, "{s} · {d} {s}", .{ size_str, report.workspaces_counted, proj_noun }) catch size_str;
+    } else size_str;
+
+    const combined_cols = 2 + codeshape.displayWidth(coverage) + 3 + codeshape.displayWidth(right_str) + 2;
+    if (combined_cols <= card_inner_cols) {
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(allocator);
+        try line.appendSlice(allocator, "  ");
+        if (card.color) try line.appendSlice(allocator, pal.muted);
+        try line.appendSlice(allocator, coverage);
+        try line.appendSlice(allocator, " · ");
+        try appendSizeAndScope(allocator, &line, size_str, report.scope, report.workspaces_counted, card.color);
+        try card.row(line.items);
+        return;
+    }
+
+    var l1: std.ArrayList(u8) = .empty;
+    defer l1.deinit(allocator);
+    try l1.appendSlice(allocator, "  ");
+    if (card.color) try l1.appendSlice(allocator, pal.muted);
+    try l1.appendSlice(allocator, coverage);
+    if (card.color) try l1.appendSlice(allocator, pal.default_fg);
+    try card.row(l1.items);
+
+    var l2: std.ArrayList(u8) = .empty;
+    defer l2.deinit(allocator);
+    try l2.appendSlice(allocator, "  ");
+    try appendSizeAndScope(allocator, &l2, size_str, report.scope, report.workspaces_counted, card.color);
+    try card.row(l2.items);
+}
+
+const metric_col_widths = [3]usize{ 10, 9, 9 };
+
+fn appendMetricLabel(allocator: Allocator, line: *std.ArrayList(u8), label: []const u8, color: bool) !void {
+    try line.appendSlice(allocator, "  ");
+    if (color) try line.appendSlice(allocator, pal.muted);
+    try line.appendSlice(allocator, label);
+    if (color) try line.appendSlice(allocator, pal.default_fg);
+}
+
+fn appendMetricTripleRow(
+    allocator: Allocator,
+    card: *CardBuilder,
+    label: []const u8,
+    values: [3][]const u8,
+    colors: [3]?[]const u8,
+) !void {
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(allocator);
+    try appendMetricLabel(allocator, &line, label, card.color);
+    for (0..3) |i| {
+        try appendColoredRight(allocator, &line, metric_col_widths[i], values[i], colors[i], i == 0, card.color);
+    }
+    try card.row(line.items);
+}
+
+const OutcomeTriple = struct {
+    ok: u64,
+    err: u64,
+    unk: u64 = 0,
+};
+
+fn appendOutcomeRow(
+    allocator: Allocator,
+    card: *CardBuilder,
+    label: []const u8,
+    cells: [3]OutcomeTriple,
+) !void {
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(allocator);
+    try appendMetricLabel(allocator, &line, label, card.color);
+    for (0..3) |i| {
+        try appendOutcomeCell(allocator, &line, metric_col_widths[i], cells[i].ok, cells[i].err, cells[i].unk, card.color);
+    }
+    try card.row(line.items);
+}
+
+fn appendMetricsSection(allocator: Allocator, card: *CardBuilder, report: Report) !void {
     {
         var hdr: std.ArrayList(u8) = .empty;
         defer hdr.deinit(allocator);
-        try hdr.appendSlice(allocator, "  ");
-        if (color) try hdr.appendSlice(allocator, pal.muted);
-        try hdr.appendSlice(allocator, "Metric            Total      30d       7d");
-        if (color) try hdr.appendSlice(allocator, pal.default_fg);
+        try appendMetricLabel(allocator, &hdr, "Metric            Total      30d       7d", card.color);
         try card.row(hdr.items);
     }
 
-    const col_w_total: usize = 10;
-    const col_w_30: usize = 9;
-    const col_w_7: usize = 9;
+    var b1: [24]u8 = undefined;
+    var b2: [24]u8 = undefined;
+    var b3: [24]u8 = undefined;
 
-    {
-        var line: std.ArrayList(u8) = .empty;
-        defer line.deinit(allocator);
-        var b1: [24]u8 = undefined;
-        var b2: [24]u8 = undefined;
-        var b3: [24]u8 = undefined;
-        try line.appendSlice(allocator, "  ");
-        if (color) try line.appendSlice(allocator, pal.muted);
-        try line.appendSlice(allocator, "Sessions     ");
-        if (color) try line.appendSlice(allocator, pal.default_fg);
-        try appendColoredRight(allocator, &line, col_w_total, std.fmt.bufPrint(&b1, "{d}", .{report.lifetime.sessions}) catch "0", null, true, color);
-        try appendColoredRight(allocator, &line, col_w_30, std.fmt.bufPrint(&b2, "{d}", .{report.last_30d.sessions}) catch "0", null, false, color);
-        try appendColoredRight(allocator, &line, col_w_7, std.fmt.bufPrint(&b3, "{d}", .{report.last_7d.sessions}) catch "0", null, false, color);
-        try card.row(line.items);
-    }
+    try appendMetricTripleRow(allocator, card, "Sessions     ", .{
+        std.fmt.bufPrint(&b1, "{d}", .{report.lifetime.sessions}) catch "0",
+        std.fmt.bufPrint(&b2, "{d}", .{report.last_30d.sessions}) catch "0",
+        std.fmt.bufPrint(&b3, "{d}", .{report.last_7d.sessions}) catch "0",
+    }, .{ null, null, null });
 
-    {
-        var line: std.ArrayList(u8) = .empty;
-        defer line.deinit(allocator);
-        var b1: [24]u8 = undefined;
-        var b2: [24]u8 = undefined;
-        var b3: [24]u8 = undefined;
-        try line.appendSlice(allocator, "  ");
-        if (color) try line.appendSlice(allocator, pal.muted);
-        try line.appendSlice(allocator, "Turns        ");
-        if (color) try line.appendSlice(allocator, pal.default_fg);
-        try appendColoredRight(allocator, &line, col_w_total, std.fmt.bufPrint(&b1, "{d}", .{report.lifetime.turns}) catch "0", null, true, color);
-        try appendColoredRight(allocator, &line, col_w_30, std.fmt.bufPrint(&b2, "{d}", .{report.last_30d.turns}) catch "0", null, false, color);
-        try appendColoredRight(allocator, &line, col_w_7, std.fmt.bufPrint(&b3, "{d}", .{report.last_7d.turns}) catch "0", null, false, color);
-        try card.row(line.items);
-    }
+    try appendMetricTripleRow(allocator, card, "Turns        ", .{
+        std.fmt.bufPrint(&b1, "{d}", .{report.lifetime.turns}) catch "0",
+        std.fmt.bufPrint(&b2, "{d}", .{report.last_30d.turns}) catch "0",
+        std.fmt.bufPrint(&b3, "{d}", .{report.last_7d.turns}) catch "0",
+    }, .{ null, null, null });
 
-    {
-        var line: std.ArrayList(u8) = .empty;
-        defer line.deinit(allocator);
-        try line.appendSlice(allocator, "  ");
-        if (color) try line.appendSlice(allocator, pal.muted);
-        try line.appendSlice(allocator, "Bash         ");
-        if (color) try line.appendSlice(allocator, pal.default_fg);
-        try appendOutcomeCell(allocator, &line, col_w_total, report.lifetime.bash_succeeded, report.lifetime.bash_failed, report.lifetime.bash_unknown, color);
-        try appendOutcomeCell(allocator, &line, col_w_30, report.last_30d.bash_succeeded, report.last_30d.bash_failed, report.last_30d.bash_unknown, color);
-        try appendOutcomeCell(allocator, &line, col_w_7, report.last_7d.bash_succeeded, report.last_7d.bash_failed, report.last_7d.bash_unknown, color);
-        try card.row(line.items);
-    }
+    try appendOutcomeRow(allocator, card, "Bash         ", .{
+        .{ .ok = report.lifetime.bash_succeeded, .err = report.lifetime.bash_failed, .unk = report.lifetime.bash_unknown },
+        .{ .ok = report.last_30d.bash_succeeded, .err = report.last_30d.bash_failed, .unk = report.last_30d.bash_unknown },
+        .{ .ok = report.last_7d.bash_succeeded, .err = report.last_7d.bash_failed, .unk = report.last_7d.bash_unknown },
+    });
 
-    {
-        var line: std.ArrayList(u8) = .empty;
-        defer line.deinit(allocator);
-        try line.appendSlice(allocator, "  ");
-        if (color) try line.appendSlice(allocator, pal.muted);
-        try line.appendSlice(allocator, "Codemode     ");
-        if (color) try line.appendSlice(allocator, pal.default_fg);
-        try appendOutcomeCell(allocator, &line, col_w_total, report.lifetime.exec_succeeded, report.lifetime.exec_failed, 0, color);
-        try appendOutcomeCell(allocator, &line, col_w_30, report.last_30d.exec_succeeded, report.last_30d.exec_failed, 0, color);
-        try appendOutcomeCell(allocator, &line, col_w_7, report.last_7d.exec_succeeded, report.last_7d.exec_failed, 0, color);
-        try card.row(line.items);
-    }
+    try appendOutcomeRow(allocator, card, "Codemode     ", .{
+        .{ .ok = report.lifetime.exec_succeeded, .err = report.lifetime.exec_failed },
+        .{ .ok = report.last_30d.exec_succeeded, .err = report.last_30d.exec_failed },
+        .{ .ok = report.last_7d.exec_succeeded, .err = report.last_7d.exec_failed },
+    });
 
-    {
-        var line: std.ArrayList(u8) = .empty;
-        defer line.deinit(allocator);
-        var b1: [16]u8 = undefined;
-        var b2: [16]u8 = undefined;
-        var b3: [16]u8 = undefined;
-        try line.appendSlice(allocator, "  ");
-        if (color) try line.appendSlice(allocator, pal.muted);
-        try line.appendSlice(allocator, "Recall       ");
-        if (color) try line.appendSlice(allocator, pal.default_fg);
-        try appendColoredRight(allocator, &line, col_w_total, formatRecallPct(&b1, report.lifetime), recallColor(report.lifetime), true, color);
-        try appendColoredRight(allocator, &line, col_w_30, formatRecallPct(&b2, report.last_30d), recallColor(report.last_30d), false, color);
-        try appendColoredRight(allocator, &line, col_w_7, formatRecallPct(&b3, report.last_7d), recallColor(report.last_7d), false, color);
-        try card.row(line.items);
-    }
+    try appendMetricTripleRow(allocator, card, "Recall       ", .{
+        formatRecallPct(&b1, report.lifetime),
+        formatRecallPct(&b2, report.last_30d),
+        formatRecallPct(&b3, report.last_7d),
+    }, .{
+        recallColor(report.lifetime),
+        recallColor(report.last_30d),
+        recallColor(report.last_7d),
+    });
 
-    {
-        var line: std.ArrayList(u8) = .empty;
-        defer line.deinit(allocator);
-        var b1: [24]u8 = undefined;
-        var b2: [24]u8 = undefined;
-        var b3: [24]u8 = undefined;
-        try line.appendSlice(allocator, "  ");
-        if (color) try line.appendSlice(allocator, pal.muted);
-        try line.appendSlice(allocator, "Tokens In    ");
-        if (color) try line.appendSlice(allocator, pal.default_fg);
-        try appendColoredRight(allocator, &line, col_w_total, formatTokenCount(&b1, report.lifetime.tokens_in), pal.entity, true, color);
-        try appendColoredRight(allocator, &line, col_w_30, formatTokenCount(&b2, report.last_30d.tokens_in), pal.entity, false, color);
-        try appendColoredRight(allocator, &line, col_w_7, formatTokenCount(&b3, report.last_7d.tokens_in), pal.entity, false, color);
-        try card.row(line.items);
-    }
+    try appendMetricTripleRow(allocator, card, "Tokens In    ", .{
+        formatTokenCount(&b1, report.lifetime.tokens_in),
+        formatTokenCount(&b2, report.last_30d.tokens_in),
+        formatTokenCount(&b3, report.last_7d.tokens_in),
+    }, .{ pal.entity, pal.entity, pal.entity });
 
-    {
-        var line: std.ArrayList(u8) = .empty;
-        defer line.deinit(allocator);
-        var b1: [24]u8 = undefined;
-        var b2: [24]u8 = undefined;
-        var b3: [24]u8 = undefined;
-        try line.appendSlice(allocator, "  ");
-        if (color) try line.appendSlice(allocator, pal.muted);
-        try line.appendSlice(allocator, "Tokens Out   ");
-        if (color) try line.appendSlice(allocator, pal.default_fg);
-        try appendColoredRight(allocator, &line, col_w_total, formatTokenCount(&b1, report.lifetime.tokens_out), pal.keyword, true, color);
-        try appendColoredRight(allocator, &line, col_w_30, formatTokenCount(&b2, report.last_30d.tokens_out), pal.keyword, false, color);
-        try appendColoredRight(allocator, &line, col_w_7, formatTokenCount(&b3, report.last_7d.tokens_out), pal.keyword, false, color);
-        try card.row(line.items);
-    }
+    try appendMetricTripleRow(allocator, card, "Tokens Out   ", .{
+        formatTokenCount(&b1, report.lifetime.tokens_out),
+        formatTokenCount(&b2, report.last_30d.tokens_out),
+        formatTokenCount(&b3, report.last_7d.tokens_out),
+    }, .{ pal.keyword, pal.keyword, pal.keyword });
+}
 
-    try card.divider();
+fn appendReliabilitySection(allocator: Allocator, card: *CardBuilder, report: Report) !void {
+    var det1: [32]u8 = undefined;
+    var det2: [32]u8 = undefined;
+    var det3: [32]u8 = undefined;
+    const bash_total = report.lifetime.bash_succeeded + report.lifetime.bash_failed + report.lifetime.bash_unknown;
+    const exec_total = report.lifetime.exec_succeeded + report.lifetime.exec_failed;
+    const bash_det = if (report.lifetime.bash_unknown > 0)
+        std.fmt.bufPrint(&det1, "({d}✓ · {d}✗ · {d}?)", .{ report.lifetime.bash_succeeded, report.lifetime.bash_failed, report.lifetime.bash_unknown }) catch ""
+    else
+        std.fmt.bufPrint(&det1, "({d}✓ · {d}✗)", .{ report.lifetime.bash_succeeded, report.lifetime.bash_failed }) catch "";
+    const exec_det = std.fmt.bufPrint(&det2, "({d}✓ · {d}✗)", .{ report.lifetime.exec_succeeded, report.lifetime.exec_failed }) catch "";
+    const rec_det = std.fmt.bufPrint(&det3, "({d}/{d} hits)", .{ report.lifetime.recall_hits, report.lifetime.recall_queries }) catch "";
 
-    {
-        var det1: [32]u8 = undefined;
-        var det2: [32]u8 = undefined;
-        var det3: [32]u8 = undefined;
-        const bash_total = report.lifetime.bash_succeeded + report.lifetime.bash_failed + report.lifetime.bash_unknown;
-        const exec_total = report.lifetime.exec_succeeded + report.lifetime.exec_failed;
-        const bash_det = if (report.lifetime.bash_unknown > 0)
-            std.fmt.bufPrint(&det1, "({d}✓ · {d}✗ · {d}?)", .{ report.lifetime.bash_succeeded, report.lifetime.bash_failed, report.lifetime.bash_unknown }) catch ""
-        else
-            std.fmt.bufPrint(&det1, "({d}✓ · {d}✗)", .{ report.lifetime.bash_succeeded, report.lifetime.bash_failed }) catch "";
-        const exec_det = std.fmt.bufPrint(&det2, "({d}✓ · {d}✗)", .{ report.lifetime.exec_succeeded, report.lifetime.exec_failed }) catch "";
-        const rec_det = std.fmt.bufPrint(&det3, "({d}/{d} hits)", .{ report.lifetime.recall_hits, report.lifetime.recall_queries }) catch "";
+    try appendStatBarRow(allocator, card, "Bash", report.lifetime.bash_succeeded, bash_total, bash_det);
+    try appendStatBarRow(allocator, card, "Codemode", report.lifetime.exec_succeeded, exec_total, exec_det);
+    try appendStatBarRow(allocator, card, "Recall", report.lifetime.recall_hits, report.lifetime.recall_queries, rec_det);
+}
 
-        try appendStatBarRow(allocator, &card, "Bash", report.lifetime.bash_succeeded, bash_total, bash_det);
-        try appendStatBarRow(allocator, &card, "Codemode", report.lifetime.exec_succeeded, exec_total, exec_det);
-        try appendStatBarRow(allocator, &card, "Recall", report.lifetime.recall_hits, report.lifetime.recall_queries, rec_det);
-    }
-
-    try card.divider();
-
+fn appendThroughputSection(allocator: Allocator, card: *CardBuilder, report: Report) !void {
     {
         var th: std.ArrayList(u8) = .empty;
         defer th.deinit(allocator);
         try th.appendSlice(allocator, "  ");
-        if (color) try th.appendSlice(allocator, pal.inline_code);
+        if (card.color) try th.appendSlice(allocator, pal.inline_code);
         try th.appendSlice(allocator, "Throughput");
-        if (color) try th.appendSlice(allocator, pal.muted);
+        if (card.color) try th.appendSlice(allocator, pal.muted);
         try th.appendSlice(allocator, "      min / avg / peak");
-        if (color) try th.appendSlice(allocator, pal.default_fg);
+        if (card.color) try th.appendSlice(allocator, pal.default_fg);
         try card.row(th.items);
     }
 
@@ -1016,7 +1024,7 @@ pub fn formatStats(allocator: Allocator, report: Report, color: bool) error{OutO
         const min_s = if (w.tps_min) |v| std.fmt.bufPrint(&b1, "{d:.1}", .{v}) catch null else null;
         const avg_s = if (w.avgDecodeTps()) |v| std.fmt.bufPrint(&b2, "{d:.1}", .{v}) catch null else null;
         const peak_s = if (w.tps_peak) |v| std.fmt.bufPrint(&b3, "{d:.1}", .{v}) catch null else null;
-        try appendTripletRow(allocator, &card, entry[0], entry[1], min_s, avg_s, peak_s, "tok/s");
+        try appendTripletRow(allocator, card, entry[0], entry[1], min_s, avg_s, peak_s, "tok/s");
     }
 
     inline for (.{
@@ -1031,18 +1039,8 @@ pub fn formatStats(allocator: Allocator, report: Report, color: bool) error{OutO
         const min_s = if (w.ttft_min_ms) |v| formatDurationMs(&b1, v) else null;
         const avg_s = if (w.avgTtftMs()) |v| formatDurationMs(&b2, v) else null;
         const peak_s = if (w.ttft_peak_ms) |v| formatDurationMs(&b3, v) else null;
-        try appendTripletRow(allocator, &card, entry[0], entry[1], min_s, avg_s, peak_s, "");
+        try appendTripletRow(allocator, card, entry[0], entry[1], min_s, avg_s, peak_s, "");
     }
-
-    if (report.models.len > 0 or report.providers.len > 0 or report.efforts.len > 0) {
-        try card.divider();
-        try appendBreakdownSection(allocator, &card, "Models", report.models, pal.inline_code, true);
-        try appendBreakdownSection(allocator, &card, "Providers", report.providers, pal.entity, report.models.len == 0);
-        try appendBreakdownSection(allocator, &card, "Efforts", report.efforts, pal.keyword, report.models.len == 0 and report.providers.len == 0);
-    }
-
-    try card.bottomBorder();
-    return card.out.toOwnedSlice(allocator);
 }
 
 fn appendBreakdownSection(
@@ -1457,4 +1455,17 @@ test "stats isolates session, project, and global scopes without double-counting
     try std.testing.expect(std.mem.indexOf(u8, sheet, "SECRET_QUERY_BETA") == null);
     try std.testing.expect(std.mem.indexOf(u8, sheet, "SECRET_CMD_GAMMA") == null);
     try std.testing.expect(std.mem.indexOf(u8, sheet, "SECRET_OUT_DELTA") == null);
+}
+
+test "modelReplyDelta subtracts ttft only when elapsed exceeds ttft by at least 50ms" {
+    const at_boundary = modelReplyDelta(200, 250, .{ .prompt_tokens = 10, .completion_tokens = 25 });
+    try std.testing.expectEqual(@as(u64, 50), at_boundary.decode_ms_total);
+    try std.testing.expectApproxEqAbs(@as(f64, 500.0), at_boundary.tps_min.?, 0.01);
+
+    const below_boundary = modelReplyDelta(200, 249, .{ .prompt_tokens = 10, .completion_tokens = 25 });
+    try std.testing.expectEqual(@as(u64, 249), below_boundary.decode_ms_total);
+
+    const no_usage = modelReplyDelta(150, 300, null);
+    try std.testing.expectEqual(@as(u64, 1), no_usage.ttft_samples);
+    try std.testing.expectEqual(@as(u64, 0), no_usage.tps_samples);
 }

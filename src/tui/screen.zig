@@ -1,7 +1,7 @@
 const std = @import("std");
 const app_mod = @import("app.zig");
-const codeshape = @import("codeshape.zig");
-const metrics = @import("metrics.zig");
+const codeshape = @import("../codeshape/codeshape.zig");
+const metrics = @import("../metrics.zig");
 
 const App = app_mod.App;
 const Window = app_mod.Window;

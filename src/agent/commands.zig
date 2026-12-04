@@ -1,9 +1,9 @@
 const std = @import("std");
-const app_mod = @import("app.zig");
+const app_mod = @import("../tui/app.zig");
 const chat_mod = @import("chat.zig");
-const config_mod = @import("config.zig");
-const recall_mod = @import("recall.zig");
-const stats_mod = @import("stats.zig");
+const config_mod = @import("../config.zig");
+const recall_mod = @import("../journal/recall.zig");
+const stats_mod = @import("../journal/stats.zig");
 const tools_mod = @import("tools.zig");
 
 const App = app_mod.App;
@@ -708,7 +708,7 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
     }
 }
 
-fn recallKindLabel(kind: @TypeOf(@as(@import("event_log.zig").Entry, undefined).kind)) []const u8 {
+fn recallKindLabel(kind: @TypeOf(@as(@import("../journal/event_log.zig").Entry, undefined).kind)) []const u8 {
     return switch (kind) {
         .user_request => "prompt",
         .model_reply => "reply",
@@ -928,7 +928,7 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
 test "recall slash command searches across workspace sessions and reports hits and misses" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    const event_log_mod = @import("event_log.zig");
+    const event_log_mod = @import("../journal/event_log.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -981,7 +981,7 @@ test "/stats renders read-only character sheets for session, project, and global
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var journal = try @import("event_log.zig").SessionWriter.open(allocator, io, tmp.dir);
+    var journal = try @import("../journal/event_log.zig").SessionWriter.open(allocator, io, tmp.dir);
     defer journal.close();
     _ = try journal.append(.{ .user_request = .{ .text = "TOP_SECRET_USER_PROMPT" } });
 
@@ -999,7 +999,7 @@ test "/stats renders read-only character sheets for session, project, and global
         .model_name = "stub",
     };
 
-    const codeshape = @import("codeshape.zig");
+    const codeshape = @import("../codeshape/codeshape.zig");
 
     try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/stats"));
     const proj_plain = try codeshape.stripAnsi(allocator, app.copyLatest().?);
