@@ -71,7 +71,6 @@ pub const ShapedRow = struct {
     text: []u8,
     kind: RowKind,
     sentence_start: bool = false,
-    indent_guides: usize = 0,
     quote_depth: usize = 0,
 };
 
@@ -420,10 +419,10 @@ fn highlightInnerRow(allocator: std.mem.Allocator, row: ShapedRow) error{OutOfMe
         .diff => highlightDiffRow(allocator, row.text),
         .table_header => highlightTableRow(allocator, row.text, true),
         .table_row => highlightTableRow(allocator, row.text, false),
-        .parenthetical => highlightWithGuides(allocator, row.text, row.indent_guides, .parenthetical, false),
+        .parenthetical => highlightIndentedRow(allocator, row.text, .parenthetical, false),
         .heading => highlightHeading(allocator, row.text),
-        .list => highlightListRow(allocator, row.text, row.sentence_start, row.indent_guides),
-        .prose => highlightWithGuides(allocator, row.text, row.indent_guides, .prose, row.sentence_start),
+        .list => highlightListRow(allocator, row.text, row.sentence_start),
+        .prose => highlightIndentedRow(allocator, row.text, .prose, row.sentence_start),
     };
 }
 
@@ -555,19 +554,14 @@ fn isCodeIdentChar(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
-fn highlightWithGuides(
+fn highlightIndentedRow(
     allocator: std.mem.Allocator,
     text: []const u8,
-    guide_levels: usize,
     kind: RowKind,
     sentence_start: bool,
 ) error{OutOfMemory}![]u8 {
     var prefix_spaces: usize = 0;
     while (prefix_spaces < text.len and text[prefix_spaces] == ' ') : (prefix_spaces += 1) {}
-
-    const active_guides = @min(guide_levels, prefix_spaces / 2);
-    const guide_bytes = active_guides * 2;
-    const base_spaces = prefix_spaces - guide_bytes;
     const body = text[prefix_spaces..];
 
     const colored_body = if (kind == .parenthetical)
@@ -576,22 +570,8 @@ fn highlightWithGuides(
         try highlightProse(allocator, body, sentence_start);
     defer allocator.free(colored_body);
 
-    if (active_guides == 0) {
-        if (base_spaces == 0) return try allocator.dupe(u8, colored_body);
-        return try std.mem.concat(allocator, u8, &.{ text[0..base_spaces], colored_body });
-    }
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    try out.appendSlice(allocator, text[0..base_spaces]);
-    for (0..active_guides) |_| {
-        try out.appendSlice(allocator, palette.guide);
-        try out.appendSlice(allocator, "│ ");
-        try out.appendSlice(allocator, palette.default_fg);
-    }
-    try out.appendSlice(allocator, colored_body);
-    return out.toOwnedSlice(allocator);
+    if (prefix_spaces == 0) return try allocator.dupe(u8, colored_body);
+    return try std.mem.concat(allocator, u8, &.{ text[0..prefix_spaces], colored_body });
 }
 
 fn wrapColor(allocator: std.mem.Allocator, color: []const u8, text: []const u8) error{OutOfMemory}![]u8 {
@@ -623,10 +603,9 @@ fn highlightListRow(
     allocator: std.mem.Allocator,
     text: []const u8,
     sentence_start: bool,
-    guide_levels: usize,
 ) error{OutOfMemory}![]u8 {
     if (!sentence_start) {
-        return highlightWithGuides(allocator, text, guide_levels, .prose, false);
+        return highlightIndentedRow(allocator, text, .prose, false);
     }
 
     var indent_end: usize = 0;

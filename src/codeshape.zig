@@ -922,7 +922,6 @@ fn shapeListItem(
             .text = try std.mem.concat(allocator, u8, &.{ prefix, inner.text }),
             .kind = if (line_index == 0) .list else inner.kind,
             .sentence_start = if (line_index == 0) true else inner.sentence_start,
-            .indent_guides = inner.indent_guides,
             .quote_depth = quote_depth,
         });
     }
@@ -1464,13 +1463,11 @@ fn appendIndentedRows(
     quote_depth: usize,
 ) error{OutOfMemory}!void {
     const body_width = @max(target_width - indent_cols, 1);
-    const guides = indent_cols / spaces_per_indent;
     if (renderedProseWidth(segment) <= body_width) {
         try out.append(allocator, .{
             .text = try prependSpaces(allocator, indent_cols, segment),
             .kind = kind,
             .sentence_start = is_sentence_start,
-            .indent_guides = guides,
             .quote_depth = quote_depth,
         });
         return;
@@ -1484,7 +1481,6 @@ fn appendIndentedRows(
             .text = try prependSpaces(allocator, indent_cols, remaining[0..chunk_len]),
             .kind = kind,
             .sentence_start = is_sentence_start and first,
-            .indent_guides = guides,
             .quote_depth = quote_depth,
         });
         remaining = remaining[chunk_len..];
@@ -1822,7 +1818,7 @@ test "preserves inline code spans without splitting on internal dots or keywords
     try std.testing.expectEqualStrings("Call `std.Io.Dir.cwd()` when reading files.", rows[0]);
 }
 
-test "highlights connectors, negations, numbers, strings, guides, and dims fences while keeping code literal" {
+test "highlights connectors, negations, numbers, strings, and dims fences without prose indent guides" {
     const allocator = std.testing.allocator;
     const input =
         \\The agent never runs 2 commands before it logs "ok" because replay needs 100% fidelity.
@@ -1848,7 +1844,7 @@ test "highlights connectors, negations, numbers, strings, guides, and dims fence
 
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.negation ++ "never" ++ palette.default_fg) != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.number ++ "2" ++ palette.default_fg) != null);
-    try std.testing.expect(std.mem.indexOf(u8, joined, palette.guide ++ "│ " ++ palette.default_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, colored[1], "│") == null);
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.keyword ++ "before" ++ palette.default_fg) != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.string ++ "\"ok\"" ++ palette.default_fg) != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, palette.keyword ++ "because" ++ palette.default_fg) != null);
