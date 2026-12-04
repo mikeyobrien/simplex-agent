@@ -500,3 +500,27 @@ test "closes unclosed OSC 8 hyperlinks on the fast path of appendRow and renderF
     try std.testing.expect(std.mem.startsWith(u8, between, "\x1b]8;;\x1b\\" ++ ansi.clear_to_eol));
     try std.testing.expect(!codeshape.hasUnclosedHyperlink(frame));
 }
+
+test "Screen re-renders separator when exit-armed state toggles on and off" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    const window = Window{ .rows = 8, .cols = 60 };
+
+    _ = try screen.renderFrame(&app, window);
+
+    try std.testing.expect(app.setExitArmed(true));
+    const armed_frame = try screen.renderFrame(&app, window);
+    try std.testing.expect(std.mem.indexOf(u8, armed_frame, "Press Ctrl+C again to exit") != null);
+
+    const unchanged = try screen.renderFrame(&app, window);
+    try std.testing.expectEqual(@as(usize, 0), unchanged.len);
+
+    try std.testing.expect(app.setExitArmed(false));
+    const cleared_frame = try screen.renderFrame(&app, window);
+    try std.testing.expect(cleared_frame.len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, cleared_frame, "Press Ctrl+C again to exit") == null);
+}

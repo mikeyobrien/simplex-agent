@@ -10,7 +10,9 @@ const key = struct {
     const ctrl_c: u8 = 3;
     const ctrl_e: u8 = 5;
     const ctrl_g: u8 = 7;
+    const ctrl_n: u8 = 14;
     const ctrl_o: u8 = 15;
+    const ctrl_p: u8 = 16;
     const ctrl_u: u8 = 21;
     const ctrl_w: u8 = 23;
     const backspace_bs: u8 = 8;
@@ -61,6 +63,8 @@ pub const Event = union(enum) {
     delete_forward,
     delete_word,
     kill_line,
+    cursor_up,
+    cursor_down,
     cursor_left,
     cursor_right,
     cursor_home,
@@ -72,7 +76,7 @@ pub const Event = union(enum) {
     paste_end,
     paste_clipboard,
     escape,
-    quit,
+    ctrl_c,
     ignored,
 };
 
@@ -240,13 +244,14 @@ pub const Terminal = struct {
             return .{ .resized = self.last_window };
         }
 
+        if (poll_set.hasActivity(stdin_slot)) {
+            const filled = try self.input.fillFromFd(self.stdin_fd);
+            if (filled == 0) return null;
+            return self.decodeBufferedEvent();
+        }
+
         if (poll_set.isReadable(wake_slot)) return .wake;
-        if (!poll_set.hasActivity(stdin_slot)) return .ignored;
-
-        const filled = try self.input.fillFromFd(self.stdin_fd);
-        if (filled == 0) return null;
-
-        return self.decodeBufferedEvent();
+        return .ignored;
     }
 
     fn decodeBufferedEvent(self: *Terminal) Event {
@@ -281,10 +286,12 @@ pub const Terminal = struct {
 
         return switch (byte) {
             key.ctrl_a => .cursor_home,
-            key.ctrl_c => .quit,
+            key.ctrl_c => .ctrl_c,
             key.ctrl_e => .cursor_end,
             key.ctrl_g => .open_editor,
+            key.ctrl_n => .cursor_down,
             key.ctrl_o => .toggle_tools,
+            key.ctrl_p => .cursor_up,
             key.ctrl_u => .kill_line,
             key.ctrl_w => .delete_word,
             key.escape => decodeEscapeEvent(&self.input, self.stdin_fd, &self.in_paste),
@@ -367,6 +374,8 @@ fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t, in_paste: *b
     const lead = input.nextByteWithTimeout(stdin_fd, escape_followup_timeout_ms) orelse return .escape;
 
     if (lead == '\r' or lead == '\n') return .{ .char = '\n' };
+    if (lead == '<') return .{ .scroll = .top };
+    if (lead == '>') return .{ .scroll = .bottom };
 
     if (lead == '[') {
         var params: [max_csi_bytes]u8 = undefined;
@@ -402,8 +411,8 @@ fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t, in_paste: *b
     } else if (lead == 'O') {
         const byte = input.nextByteWithTimeout(stdin_fd, csi_byte_timeout_ms) orelse return .ignored;
         return switch (byte) {
-            'A' => .{ .scroll = .up_line },
-            'B' => .{ .scroll = .down_line },
+            'A' => .cursor_up,
+            'B' => .cursor_down,
             'C' => .cursor_right,
             'D' => .cursor_left,
             'H' => .{ .scroll = .top },
@@ -418,14 +427,18 @@ fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t, in_paste: *b
 pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
     if (params.len == 0) {
         return switch (final_byte) {
-            'A' => .{ .scroll = .up_line },
-            'B' => .{ .scroll = .down_line },
+            'A' => .cursor_up,
+            'B' => .cursor_down,
             'C' => .cursor_right,
             'D' => .cursor_left,
             'H' => .{ .scroll = .top },
             'F' => .{ .scroll = .bottom },
             else => null,
         };
+    }
+
+    if (final_byte == 'A' or final_byte == 'B' or final_byte == 'C' or final_byte == 'D' or final_byte == 'H' or final_byte == 'F') {
+        if (parseModifiedNavEvent(params, final_byte)) |event| return event;
     }
 
     if (final_byte == '~') {
@@ -435,7 +448,7 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         if (std.mem.eql(u8, params, "5")) return .{ .scroll = .up_page };
         if (std.mem.eql(u8, params, "6")) return .{ .scroll = .down_page };
         if (std.mem.eql(u8, params, "27;2;13") or std.mem.eql(u8, params, "27;3;13")) return .{ .char = '\n' };
-        if (std.mem.eql(u8, params, "27;5;99") or std.mem.eql(u8, params, "27;5;67")) return .quit;
+        if (std.mem.eql(u8, params, "27;5;99") or std.mem.eql(u8, params, "27;5;67")) return .ctrl_c;
         if (std.mem.eql(u8, params, "27;5;103") or std.mem.eql(u8, params, "27;5;71")) return .open_editor;
         if (std.mem.eql(u8, params, "27;5;111") or std.mem.eql(u8, params, "27;5;79")) return .toggle_tools;
         return null;
@@ -453,6 +466,49 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
     return null;
 }
 
+fn parseModifiedNavEvent(params: []const u8, final_byte: u8) ?Event {
+    var parts = std.mem.splitScalar(u8, params, ';');
+    const first = parts.next() orelse return null;
+    if (first.len > 0 and !std.mem.eql(u8, first, "1")) return null;
+    const mod_field = parts.next() orelse return null;
+    if (parts.next() != null) return null;
+
+    var modifier: u32 = 1;
+    if (std.mem.indexOfScalar(u8, mod_field, ':')) |colon| {
+        modifier = std.fmt.parseInt(u32, mod_field[0..colon], 10) catch return null;
+        const event_type = std.fmt.parseInt(u32, mod_field[colon + 1 ..], 10) catch return null;
+        if (event_type == 3) return null;
+    } else {
+        modifier = std.fmt.parseInt(u32, mod_field, 10) catch return null;
+    }
+
+    const mods = modifier -| 1;
+    if (mods == 0) {
+        return switch (final_byte) {
+            'A' => .cursor_up,
+            'B' => .cursor_down,
+            'C' => .cursor_right,
+            'D' => .cursor_left,
+            'H' => .{ .scroll = .top },
+            'F' => .{ .scroll = .bottom },
+            else => null,
+        };
+    }
+    const has_alt_ctrl_or_super = (mods & 14) != 0;
+    if (has_alt_ctrl_or_super) {
+        return switch (final_byte) {
+            'A' => .{ .scroll = .top },
+            'B' => .{ .scroll = .bottom },
+            else => null,
+        };
+    }
+    return switch (final_byte) {
+        'A' => .{ .scroll = .up_line },
+        'B' => .{ .scroll = .down_line },
+        else => null,
+    };
+}
+
 fn parseCsiUEvent(params: []const u8) ?Event {
     var parts = std.mem.splitScalar(u8, params, ';');
     const code_field = parts.next() orelse return null;
@@ -463,19 +519,26 @@ fn parseCsiUEvent(params: []const u8) ?Event {
 
     var modifier: u32 = 1;
     if (mod_field) |raw_mod| {
-        const mod_end = std.mem.indexOfScalar(u8, raw_mod, ':') orelse raw_mod.len;
-        modifier = std.fmt.parseInt(u32, raw_mod[0..mod_end], 10) catch return null;
+        if (std.mem.indexOfScalar(u8, raw_mod, ':')) |colon| {
+            modifier = std.fmt.parseInt(u32, raw_mod[0..colon], 10) catch return null;
+            const event_type = std.fmt.parseInt(u32, raw_mod[colon + 1 ..], 10) catch return null;
+            if (event_type == 3) return null;
+        } else {
+            modifier = std.fmt.parseInt(u32, raw_mod, 10) catch return null;
+        }
     }
     const mods = modifier -| 1;
     const has_ctrl = (mods & 4) != 0;
     const has_super = (mods & 8) != 0;
 
     if (has_ctrl and (codepoint == 'a' or codepoint == 'A')) return .cursor_home;
-    if (has_ctrl and (codepoint == 'c' or codepoint == 'C')) return .quit;
+    if (has_ctrl and (codepoint == 'c' or codepoint == 'C')) return .ctrl_c;
     if (has_ctrl and (codepoint == 'e' or codepoint == 'E')) return .cursor_end;
     if (has_ctrl and (codepoint == 'g' or codepoint == 'G')) return .open_editor;
     if (has_ctrl and (codepoint == 'j' or codepoint == 'J')) return .{ .char = '\n' };
+    if (has_ctrl and (codepoint == 'n' or codepoint == 'N')) return .cursor_down;
     if (has_ctrl and (codepoint == 'o' or codepoint == 'O')) return .toggle_tools;
+    if (has_ctrl and (codepoint == 'p' or codepoint == 'P')) return .cursor_up;
     if (has_ctrl and (codepoint == 'u' or codepoint == 'U')) return .kill_line;
     if (has_ctrl and (codepoint == 'w' or codepoint == 'W')) return .delete_word;
     if (has_super and (codepoint == 'v' or codepoint == 'V')) return .paste_clipboard;
@@ -646,17 +709,29 @@ test "parses SGR mouse press, drag, and release coordinates and ignores wheel or
 test "parses SGR mouse wheel and keyboard navigation into scroll events" {
     try std.testing.expectEqual(Event{ .scroll = .up_wheel }, parseCsiEvent("<64;10;5", 'M').?);
     try std.testing.expectEqual(Event{ .scroll = .down_wheel }, parseCsiEvent("<65;10;5", 'M').?);
-    try std.testing.expectEqual(Event{ .scroll = .up_line }, parseCsiEvent("", 'A').?);
-    try std.testing.expectEqual(Event{ .scroll = .down_line }, parseCsiEvent("", 'B').?);
+    try std.testing.expectEqual(Event.cursor_up, parseCsiEvent("", 'A').?);
+    try std.testing.expectEqual(Event.cursor_down, parseCsiEvent("", 'B').?);
+    try std.testing.expectEqual(Event.cursor_up, parseCsiEvent("1;1:1", 'A').?);
+    try std.testing.expectEqual(@as(?Event, null), parseCsiEvent("1;1:3", 'A'));
+    try std.testing.expectEqual(Event{ .scroll = .up_line }, parseCsiEvent("1;2", 'A').?);
+    try std.testing.expectEqual(Event{ .scroll = .down_line }, parseCsiEvent("1;2", 'B').?);
+    try std.testing.expectEqual(Event{ .scroll = .top }, parseCsiEvent("1;5", 'A').?);
+    try std.testing.expectEqual(Event{ .scroll = .top }, parseCsiEvent("1;3", 'A').?);
+    try std.testing.expectEqual(Event{ .scroll = .bottom }, parseCsiEvent("1;3", 'B').?);
+    try std.testing.expectEqual(Event{ .scroll = .bottom }, parseCsiEvent("1;5", 'B').?);
+    try std.testing.expectEqual(Event.cursor_up, parseCsiEvent("112;5", 'u').?);
+    try std.testing.expectEqual(Event.cursor_down, parseCsiEvent("110;5", 'u').?);
     try std.testing.expectEqual(Event{ .scroll = .up_page }, parseCsiEvent("5", '~').?);
     try std.testing.expectEqual(Event{ .scroll = .down_page }, parseCsiEvent("6", '~').?);
     try std.testing.expectEqual(Event{ .scroll = .top }, parseCsiEvent("", 'H').?);
     try std.testing.expectEqual(Event{ .scroll = .bottom }, parseCsiEvent("", 'F').?);
     try std.testing.expectEqual(Event{ .scroll = .top }, parseCsiEvent("1", '~').?);
     try std.testing.expectEqual(Event{ .scroll = .bottom }, parseCsiEvent("4", '~').?);
-    try std.testing.expectEqual(Event.quit, parseCsiEvent("99;5", 'u').?);
-    try std.testing.expectEqual(Event.quit, parseCsiEvent("67;5:1", 'u').?);
-    try std.testing.expectEqual(Event.quit, parseCsiEvent("27;5;99", '~').?);
+    try std.testing.expectEqual(Event.ctrl_c, parseCsiEvent("99;5", 'u').?);
+    try std.testing.expectEqual(Event.ctrl_c, parseCsiEvent("67;5:1", 'u').?);
+    try std.testing.expectEqual(@as(?Event, null), parseCsiEvent("99;5:3", 'u'));
+    try std.testing.expectEqual(@as(?Event, null), parseCsiEvent("67;5:3", 'u'));
+    try std.testing.expectEqual(Event.ctrl_c, parseCsiEvent("27;5;99", '~').?);
     try std.testing.expectEqual(Event.toggle_tools, parseCsiEvent("111;5", 'u').?);
     try std.testing.expectEqual(Event.toggle_tools, parseCsiEvent("27;5;111", '~').?);
     try std.testing.expectEqual(Event.escape, parseCsiEvent("27", 'u').?);
@@ -705,7 +780,7 @@ test "decodes bracketed paste with multiline CRLF, UTF-8, and embedded Ctrl-C wi
             .paste_end => saw_paste_end = true,
             .char => |b| try collected.append(std.testing.allocator, b),
             .submit => saw_submit = true,
-            .quit => saw_quit = true,
+            .ctrl_c => saw_quit = true,
             else => {},
         }
     }

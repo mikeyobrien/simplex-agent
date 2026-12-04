@@ -1,4 +1,5 @@
 const std = @import("std");
+const acp_client = @import("../acp/client.zig");
 const app_mod = @import("../tui/app.zig");
 const codemode_mod = @import("codemode.zig");
 const codeshape_mod = @import("../codeshape/codeshape.zig");
@@ -17,14 +18,15 @@ const ToolCall = provider_mod.ToolCall;
 const ToolDefinition = provider_mod.ToolDefinition;
 
 pub const max_parking_nudges: usize = 8;
-pub const max_codemode_executions: usize = 16;
 pub const parking_limit_message = "Stopped because the parking lot still has unfinished items.";
-pub const codemode_limit_message = "Stopped after 16 consecutive codemode executions in one turn.";
 pub const log_write_message = "[error: could not write the workspace event log; restart to check unresolved Bash calls]";
 pub const TurnError = ChatProvider.Error || event_log.WriteError || tools_mod.BashError;
 
 pub fn isCodemodeTools(tools: []const ToolDefinition) bool {
-    return tools.len == 1 and std.mem.eql(u8, tools[0].name, "codemode");
+    for (tools) |tool| {
+        if (std.mem.eql(u8, tool.name, "codemode")) return true;
+    }
+    return false;
 }
 
 pub fn validateAndRecordCallIds(
@@ -61,13 +63,16 @@ pub fn codemodeValidationError(
 ) error{OutOfMemory}!?[]u8 {
     if (calls.len > 1) {
         return try std.json.Stringify.valueAlloc(allocator, .{
-            .@"error" = "batched tool calls are not allowed; call codemode at most once per reply",
+            .@"error" = "batched tool calls are not allowed; call codemode or park at most once per reply",
         }, .{});
     }
     const call = calls[0];
+    if (std.mem.eql(u8, call.name, "park")) {
+        return null;
+    }
     if (!std.mem.eql(u8, call.name, "codemode")) {
         return try std.json.Stringify.valueAlloc(allocator, .{
-            .@"error" = "unknown tool; only codemode is available",
+            .@"error" = "unknown tool; only codemode and park are available",
             .tool = call.name,
         }, .{});
     }
@@ -203,6 +208,8 @@ pub const Session = struct {
     history: std.ArrayList(OwnedMessage) = .empty,
     journal: ?*event_log.SessionWriter = null,
     mcp: ?*mcp_manager.Manager = null,
+    acp: ?*acp_client.AcpClient = null,
+    use_acp: bool = false,
     tools: []const ToolDefinition = tools_mod.default_tools[0..],
     system_prompt: ?[]const u8 = null,
     provider_name: ?[]const u8 = null,
@@ -260,6 +267,7 @@ pub const Session = struct {
             message.deinit(self.allocator);
         }
         self.history.clearRetainingCapacity();
+        if (self.acp) |acp| acp.resetSession();
         self.resetTurnEntries();
     }
 
@@ -315,7 +323,6 @@ pub const Session = struct {
         }
 
         var parking_nudges: usize = 0;
-        var codemode_executions: usize = 0;
         var used_call_ids: std.StringHashMapUnmanaged(void) = .empty;
         defer freeUsedCallIds(self.allocator, &used_call_ids);
         while (true) {
@@ -376,75 +383,70 @@ pub const Session = struct {
                     }
                     continue;
                 }
-                if (codemode_executions >= max_codemode_executions) {
-                    defer app.setBusy(false);
-                    try self.appendHistory(.assistant, codemode_limit_message);
-                    try app.appendEntry(.assistant_prose, codemode_limit_message);
-                    return;
-                }
-                codemode_executions += 1;
 
                 const call = response.tool_calls[0];
-                const code = (try codemode_mod.extractCodemodeCode(self.allocator, call.arguments)).?;
-                defer self.allocator.free(code);
+                if (std.mem.eql(u8, call.name, "codemode")) {
+                    const code = (try codemode_mod.extractCodemodeCode(self.allocator, call.arguments)).?;
+                    defer self.allocator.free(code);
 
-                try self.appendAssistantToolCalls(response.text, response.tool_calls);
-                try working.append(self.allocator, try self.history.items[self.history.items.len - 1].clone(self.allocator));
+                    try self.appendAssistantToolCalls(response.text, response.tool_calls);
+                    try working.append(self.allocator, try self.history.items[self.history.items.len - 1].clone(self.allocator));
 
-                const start_card = try tools_mod.makeRunningCard(self.allocator, io, call);
-                const tool_idx = try app.upsertToolCard(null, start_card);
+                    const start_card = try tools_mod.makeRunningCard(self.allocator, io, call);
+                    const tool_idx = try app.upsertToolCard(null, start_card);
 
-                const SyncObserver = struct {
-                    app: *App,
-                    nested_idx: ?usize = null,
+                    const SyncObserver = struct {
+                        app: *App,
+                        nested_idx: ?usize = null,
 
-                    fn onStart(ctx: *anyopaque, card: tools_mod.ToolCard) void {
-                        const obs: *@This() = @ptrCast(@alignCast(ctx));
-                        obs.nested_idx = obs.app.upsertToolCard(null, card) catch blk: {
-                            card.deinit(obs.app.allocator);
-                            break :blk null;
-                        };
-                    }
+                        fn onStart(ctx: *anyopaque, card: tools_mod.ToolCard) void {
+                            const obs: *@This() = @ptrCast(@alignCast(ctx));
+                            obs.nested_idx = obs.app.upsertToolCard(null, card) catch blk: {
+                                card.deinit(obs.app.allocator);
+                                break :blk null;
+                            };
+                        }
 
-                    fn onFinish(ctx: *anyopaque, card: tools_mod.ToolCard) void {
-                        const obs: *@This() = @ptrCast(@alignCast(ctx));
-                        _ = obs.app.upsertToolCard(obs.nested_idx, card) catch {
-                            card.deinit(obs.app.allocator);
-                        };
-                        obs.nested_idx = null;
-                    }
-                };
-                var sync_obs = SyncObserver{ .app = app };
-                const exec_res = codemode_mod.execute(self.allocator, io, code, .{
-                    .workspace = if (self.journal) |w| w.workspace else null,
-                    .journal = self.journal,
-                    .call_id = call.id,
-                    .cancelled = &never_cancelled,
-                    .mcp = self.mcp,
-                    .observer = .{
-                        .ctx = &sync_obs,
-                        .onToolStarted = SyncObserver.onStart,
-                        .onToolFinished = SyncObserver.onFinish,
-                    },
-                }) catch |err| {
-                    try self.applyResult(app, err);
-                    return;
-                };
-                defer exec_res.deinit(self.allocator);
+                        fn onFinish(ctx: *anyopaque, card: tools_mod.ToolCard) void {
+                            const obs: *@This() = @ptrCast(@alignCast(ctx));
+                            _ = obs.app.upsertToolCard(obs.nested_idx, card) catch {
+                                card.deinit(obs.app.allocator);
+                            };
+                            obs.nested_idx = null;
+                        }
+                    };
+                    var sync_obs = SyncObserver{ .app = app };
+                    const exec_res = codemode_mod.execute(self.allocator, io, code, .{
+                        .workspace = if (self.journal) |w| w.workspace else null,
+                        .journal = self.journal,
+                        .call_id = call.id,
+                        .cancelled = &never_cancelled,
+                        .mcp = self.mcp,
+                        .observer = .{
+                            .ctx = &sync_obs,
+                            .onToolStarted = SyncObserver.onStart,
+                            .onToolFinished = SyncObserver.onFinish,
+                        },
+                    }) catch |err| {
+                        try self.applyResult(app, err);
+                        return;
+                    };
+                    defer exec_res.deinit(self.allocator);
 
-                const output_json = try formatCodemodeToolOutput(self.allocator, exec_res);
-                defer self.allocator.free(output_json);
-                const done_card = try tools_mod.makeFinishedCard(self.allocator, call, .{
-                    .output_json = output_json,
-                    .output_preview = exec_res.value,
-                    .ok = !exec_res.failed,
-                    .elapsed_ms = exec_res.elapsed_ms,
-                });
-                _ = try app.upsertToolCard(tool_idx, done_card);
+                    const output_json = try formatCodemodeToolOutput(self.allocator, exec_res);
+                    defer self.allocator.free(output_json);
+                    const done_card = try tools_mod.makeFinishedCard(self.allocator, call, .{
+                        .output_json = output_json,
+                        .output_preview = exec_res.value,
+                        .ok = !exec_res.failed,
+                        .elapsed_ms = exec_res.elapsed_ms,
+                    });
+                    _ = try app.upsertToolCard(tool_idx, done_card);
 
-                try self.appendToolResult(call.id, call.name, output_json);
-                try working.append(self.allocator, try self.history.items[self.history.items.len - 1].clone(self.allocator));
-                continue;
+                    try self.appendToolResult(call.id, call.name, output_json);
+                    try working.append(self.allocator, try self.history.items[self.history.items.len - 1].clone(self.allocator));
+                    continue;
+                }
             }
 
             try self.appendAssistantToolCalls(response.text, response.tool_calls);
@@ -538,7 +540,8 @@ pub const Session = struct {
                 self.active_tool_entry_index = try app.upsertToolCard(null, try card.clone(app.allocator));
             },
             .tool_finished => |card| {
-                self.active_tool_entry_index = try app.upsertToolCard(self.active_tool_entry_index, try card.clone(app.allocator));
+                const target_idx = self.active_tool_entry_index orelse app.findRunningToolCard(card.tool_name, card.depth);
+                self.active_tool_entry_index = try app.upsertToolCard(target_idx, try card.clone(app.allocator));
                 self.active_tool_entry_index = null;
                 self.active_nested_tool_entry_index = null;
             },
@@ -565,16 +568,30 @@ pub const Session = struct {
         self.resetTurnEntries();
 
         const response = result catch |err| {
+            app.finalizeRunningToolCards(true);
             self.popLastMessage();
+            if (self.use_acp) {
+                if (self.acp) |acp| {
+                    if (acp.lastErrorMessage()) |detail| {
+                        if (detail.len > 0) {
+                            const formatted = try std.fmt.allocPrint(self.allocator, "[error: agy: {s}]", .{detail});
+                            defer self.allocator.free(formatted);
+                            try app.appendNotice(formatted);
+                            return;
+                        }
+                    }
+                }
+            }
             const message = switch (err) {
                 error.EventLogWriteFailed => log_write_message,
                 error.BashOutcomeUnknown => "[error: Bash outcome unknown; not retried. Restart to see the event offset.]",
                 else => |provider_err| formatProviderError(provider_err),
             };
-            try app.appendEntry(.literal, message);
+            try app.appendNotice(message);
             return;
         };
         defer response.deinit(self.allocator);
+        app.finalizeRunningToolCards(false);
 
         if (response.reasoning) |reasoning| {
             const trimmed = std.mem.trim(u8, reasoning, " \t\r\n");
@@ -598,8 +615,9 @@ pub const Session = struct {
     pub fn cancelPendingTurn(self: *Session, app: *App) error{OutOfMemory}!void {
         self.resetTurnEntries();
         self.popLastMessage();
+        app.finalizeRunningToolCards(true);
         app.setBusy(false);
-        try app.appendEntry(.literal, "[cancelled]");
+        try app.appendNotice("[cancelled]");
     }
 
     pub fn snapshotHistory(self: *const Session, allocator: std.mem.Allocator) error{OutOfMemory}![]OwnedMessage {

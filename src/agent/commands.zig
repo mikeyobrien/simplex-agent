@@ -64,6 +64,9 @@ pub const Command = union(enum) {
     effort: EffortArg,
     invalid_effort: []const u8,
     config: ConfigAction,
+    provider: ?[]const u8,
+    acp_reset,
+    acp_usage,
     model: ?[]const u8,
     recall: []const u8,
     hotspots: ?[]const u8,
@@ -81,9 +84,9 @@ pub const Result = enum {
 
 pub const ModelSetter = struct {
     ctx: *anyopaque,
-    set: *const fn (ctx: *anyopaque, new_model: []const u8) error{OutOfMemory}!void,
+    set: *const fn (ctx: *anyopaque, new_model: []const u8) anyerror!void,
 
-    pub fn call(self: ModelSetter, new_model: []const u8) error{OutOfMemory}!void {
+    pub fn call(self: ModelSetter, new_model: []const u8) anyerror!void {
         try self.set(self.ctx, new_model);
     }
 };
@@ -118,6 +121,15 @@ pub const ConfigSetter = struct {
     }
 };
 
+pub const ProviderSwitcher = struct {
+    ctx: *anyopaque,
+    switchTo: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, target: []const u8) anyerror![]u8,
+
+    pub fn call(self: ProviderSwitcher, allocator: std.mem.Allocator, target: []const u8) anyerror![]u8 {
+        return self.switchTo(self.ctx, allocator, target);
+    }
+};
+
 pub const Context = struct {
     allocator: std.mem.Allocator,
     app: *App,
@@ -128,6 +140,7 @@ pub const Context = struct {
     config_paths: []const []const u8 = &.{},
     set_model: ?ModelSetter = null,
     list_models: ?ModelLister = null,
+    switch_provider: ?ProviderSwitcher = null,
     set_config: ?ConfigSetter = null,
     stats_registry_path: ?[]const u8 = null,
     mcp: ?*mcp_manager.Manager = null,
@@ -142,6 +155,8 @@ pub const help_text =
     \\  /tool-reasoning [mode]                   Show or switch tool reasoning (single_line, codeshape)
     \\  /effort [level]                          Show or switch reasoning effort (none, minimal, low, medium, high, xhigh)
     \\  /config [set|unset] [--local] <k> [v]    Show or edit .simplex/config.json
+    \\  /provider [agy|chatgpt|openai]           Show or switch active provider mid-session
+    \\  /acp reset                               Restart the agy ACP subprocess and start a fresh ACP session
     \\  /model [name]                            Show or switch the active model
     \\  /models                                  List available models from the active provider
     \\  /recall [query]                          Search past session events across this workspace
@@ -152,9 +167,12 @@ pub const help_text =
     \\  /quit, /exit                             Exit simplex
     \\
     \\Shortcuts:
+    \\  Up / Down, Ctrl+P / Ctrl+N               Browse prompt history (or move across prompt lines)
+    \\  End / Option+Down / click separator      Jump to bottom and follow live output
     \\  Ctrl+G                                   Edit current prompt in $VISUAL / $EDITOR
     \\  Ctrl+O                                   Expand or collapse tool outputs
-    \\  Esc / Ctrl+C                             Cancel active turn or quit
+    \\  Esc                                      Cancel active turn or dismiss selection/notes
+    \\  Ctrl+C                                   Cancel turn, clear input, or press twice to exit
 ;
 
 pub fn parse(input: []const u8) ?Command {
@@ -205,6 +223,15 @@ pub fn parse(input: []const u8) ?Command {
 
     if (std.ascii.eqlIgnoreCase(name, "config")) {
         return .{ .config = parseConfigAction(arg) };
+    }
+
+    if (std.ascii.eqlIgnoreCase(name, "provider")) {
+        return .{ .provider = if (arg.len > 0) arg else null };
+    }
+
+    if (std.ascii.eqlIgnoreCase(name, "acp")) {
+        if (std.ascii.eqlIgnoreCase(arg, "reset")) return .acp_reset;
+        return .acp_usage;
     }
 
     if (std.ascii.eqlIgnoreCase(name, "model")) {
@@ -301,8 +328,21 @@ fn appendFormatted(ctx: Context, comptime fmt: []const u8, args: anytype) error{
 
 pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
     const command = parse(input) orelse return .not_a_command;
-    ctx.app.clearPending();
+    const raw_input = try ctx.allocator.dupe(u8, std.mem.trim(u8, input, " \t\r\n"));
+    defer ctx.allocator.free(raw_input);
 
+    const before_entries = ctx.app.entryCount();
+    ctx.app.clearPending();
+    _ = try ctx.app.recordPromptHistory(raw_input);
+
+    const result = try executeCommand(ctx, command);
+    if (result == .handled and ctx.app.entryCount() > before_entries) {
+        ctx.app.anchorAutoScrollAt(before_entries);
+    }
+    return result;
+}
+
+fn executeCommand(ctx: Context, command: Command) error{OutOfMemory}!Result {
     switch (command) {
         .help => {
             try ctx.app.appendEntry(.literal, help_text);
@@ -367,6 +407,8 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
             return .handled;
         },
         .models => {
+            const fallback_model = try ctx.allocator.dupe(u8, ctx.model_name);
+            defer ctx.allocator.free(fallback_model);
             if (ctx.list_models) |lister| {
                 if (try lister.call(ctx.allocator)) |slugs| {
                     defer {
@@ -374,10 +416,11 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
                         ctx.allocator.free(slugs);
                     }
                     if (slugs.len > 0) {
+                        const active_model = ctx.app.model_label orelse fallback_model;
                         var out: std.ArrayList(u8) = .empty;
                         defer out.deinit(ctx.allocator);
                         try out.appendSlice(ctx.allocator, "Available models (active: ");
-                        try out.appendSlice(ctx.allocator, ctx.model_name);
+                        try out.appendSlice(ctx.allocator, active_model);
                         try out.appendSlice(ctx.allocator, "):");
                         for (slugs) |slug| {
                             try out.appendSlice(ctx.allocator, "\n  ");
@@ -388,7 +431,8 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
                     }
                 }
             }
-            try appendFormatted(ctx, "Active model: {s} (use /model <name> to switch)", .{ctx.model_name});
+            const active_model = ctx.app.model_label orelse fallback_model;
+            try appendFormatted(ctx, "Active model: {s} (use /model <name> to switch)", .{active_model});
             return .handled;
         },
         .layout => |maybe_mode| {
@@ -433,6 +477,22 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
                 .level => |effort| ctx.session.reasoning_effort = effort,
             }
             const label = (ctx.session.reasoning_effort orelse config_mod.default_effort).wireName();
+            if (ctx.session.use_acp) {
+                if (ctx.session.acp) |acp| {
+                    if (arg != .show) acp.setEffort(label) catch {};
+                    const active = acp.effortName() orelse label;
+                    ctx.app.setEffortLabel(active);
+                    if (arg != .show and !std.mem.eql(u8, active, label)) {
+                        try appendFormatted(ctx, "Effort: {s} (agy ACP does not advertise \"{s}\")", .{ active, label });
+                    } else {
+                        try appendFormatted(ctx, "Effort: {s}", .{active});
+                    }
+                    return .handled;
+                }
+            }
+            if (ctx.session.acp) |acp| {
+                acp.setEffort(label) catch {};
+            }
             ctx.app.setEffortLabel(label);
             try appendFormatted(ctx, "Effort: {s}", .{label});
             return .handled;
@@ -445,10 +505,65 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
             try handleConfigCommand(ctx, action);
             return .handled;
         },
+        .provider => |maybe_target| {
+            if (maybe_target) |target| {
+                if (ctx.switch_provider) |switcher| {
+                    const msg = switcher.call(ctx.allocator, target) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => {
+                            if (ctx.session.acp) |acp| {
+                                if (std.ascii.eqlIgnoreCase(target, "agy") or std.ascii.eqlIgnoreCase(target, "agy-acp")) {
+                                    if (acp.lastErrorMessage()) |detail| {
+                                        try appendFormatted(ctx, "Could not switch provider to \"{s}\": {s} ({s})", .{ target, @errorName(err), detail });
+                                        return .handled;
+                                    }
+                                }
+                            }
+                            try appendFormatted(ctx, "Could not switch provider to \"{s}\": {s}", .{ target, @errorName(err) });
+                            return .handled;
+                        },
+                    };
+                    defer ctx.allocator.free(msg);
+                    try ctx.app.appendEntry(.literal, msg);
+                } else {
+                    try ctx.app.appendEntry(.literal, "Provider switching is unavailable.");
+                }
+            } else {
+                try appendFormatted(ctx, "Provider: {s} · Model: {s} (use /provider agy|chatgpt|openai)", .{ ctx.provider_name, ctx.model_name });
+            }
+            return .handled;
+        },
+        .acp_reset => {
+            if (ctx.session.acp) |acp| {
+                acp.resetSession();
+                try ctx.app.appendEntry(.literal, "Reset agy ACP session. Next turn will start a fresh session.");
+            } else {
+                try ctx.app.appendEntry(.literal, "ACP client is unavailable.");
+            }
+            return .handled;
+        },
+        .acp_usage => {
+            try ctx.app.appendEntry(.literal, "Usage: /acp reset");
+            return .handled;
+        },
         .model => |maybe_model| {
             if (maybe_model) |new_model| {
                 if (ctx.set_model) |setter| {
-                    try setter.call(new_model);
+                    setter.call(new_model) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => {
+                            if (ctx.session.use_acp) {
+                                if (ctx.session.acp) |acp| {
+                                    if (acp.lastErrorMessage()) |detail| {
+                                        try appendFormatted(ctx, "Could not set model to \"{s}\": {s} ({s})", .{ new_model, @errorName(err), detail });
+                                        return .handled;
+                                    }
+                                }
+                            }
+                            try appendFormatted(ctx, "Could not set model to \"{s}\": {s}", .{ new_model, @errorName(err) });
+                            return .handled;
+                        },
+                    };
                     try ctx.app.setModelLabel(new_model);
                     try appendFormatted(ctx, "Model set to {s}", .{new_model});
                 } else {
@@ -902,7 +1017,13 @@ fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) e
         .model => {
             if (maybe_value) |val| {
                 if (ctx.set_model) |model_setter| {
-                    try model_setter.call(val);
+                    model_setter.call(val) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => {
+                            try appendFormatted(ctx, "Saved config, but could not activate model \"{s}\": {s}", .{ val, @errorName(err) });
+                            return;
+                        },
+                    };
                     try ctx.app.setModelLabel(val);
                 }
             }
@@ -966,7 +1087,7 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
     const ModelBox = struct {
         current: []const u8 = "inkling-2-mini",
 
-        fn set(ctx: *anyopaque, next: []const u8) error{OutOfMemory}!void {
+        fn set(ctx: *anyopaque, next: []const u8) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.current = next;
         }
@@ -1198,4 +1319,44 @@ test "/mcp status, refresh, tools, and stop manage lazy servers without model tu
 
     try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/mcp stop"));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Stopped 0 running MCP server(s).") != null);
+}
+
+test "slash /provider and /acp reset commands parse and dispatch cleanly" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    const FakeSwitcher = struct {
+        switched_to: ?[]const u8 = null,
+        fn switchTo(ctx: *anyopaque, alloc: std.mem.Allocator, target: []const u8) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.switched_to = target;
+            return std.fmt.allocPrint(alloc, "Switched provider to {s}", .{target});
+        }
+    };
+    var switcher = FakeSwitcher{};
+
+    const ctx: Context = .{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "chatgpt",
+        .model_name = "gpt-5",
+        .switch_provider = .{ .ctx = &switcher, .switchTo = FakeSwitcher.switchTo },
+    };
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/provider"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Provider: chatgpt") != null);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/provider agy"));
+    try std.testing.expectEqualStrings("agy", switcher.switched_to.?);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Switched provider to agy") != null);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/acp"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Usage: /acp reset") != null);
+
+    try std.testing.expectEqual(Result.handled, try tryExecute(ctx, "/acp reset"));
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "ACP client is unavailable.") != null);
 }

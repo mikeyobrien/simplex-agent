@@ -693,6 +693,133 @@ pub const Composer = struct {
     }
 };
 
+pub const PromptHistory = struct {
+    pub const max_entries: usize = 500;
+    const max_file_bytes: usize = 2 * 1024 * 1024;
+
+    entries: std.ArrayList([]u8) = .empty,
+    cursor: ?usize = null,
+    draft: ?[]u8 = null,
+    browsing: bool = false,
+
+    pub fn deinit(self: *PromptHistory, allocator: std.mem.Allocator) void {
+        for (self.entries.items) |entry| allocator.free(entry);
+        self.entries.deinit(allocator);
+        if (self.draft) |saved| allocator.free(saved);
+        self.draft = null;
+        self.cursor = null;
+        self.browsing = false;
+    }
+
+    pub fn len(self: *const PromptHistory) usize {
+        return self.entries.items.len;
+    }
+
+    pub fn resetNavigation(self: *PromptHistory, allocator: std.mem.Allocator) void {
+        if (self.draft) |saved| allocator.free(saved);
+        self.draft = null;
+        self.cursor = null;
+        self.browsing = false;
+    }
+
+    pub fn onEdit(self: *PromptHistory) void {
+        self.browsing = false;
+    }
+
+    pub fn record(self: *PromptHistory, allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
+        self.resetNavigation(allocator);
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) return false;
+        if (self.entries.items.len > 0 and std.mem.eql(u8, self.entries.items[self.entries.items.len - 1], text)) {
+            return false;
+        }
+        const owned = try allocator.dupe(u8, text);
+        errdefer allocator.free(owned);
+        try self.entries.append(allocator, owned);
+        if (self.entries.items.len > max_entries) {
+            const oldest = self.entries.orderedRemove(0);
+            allocator.free(oldest);
+        }
+        return true;
+    }
+
+    pub fn prev(self: *PromptHistory, allocator: std.mem.Allocator, current_draft: []const u8) error{OutOfMemory}!?[]const u8 {
+        if (self.entries.items.len == 0) return null;
+        if (self.cursor) |idx| {
+            if (idx == 0) return null;
+            self.cursor = idx - 1;
+        } else {
+            const saved = try allocator.dupe(u8, current_draft);
+            if (self.draft) |old| allocator.free(old);
+            self.draft = saved;
+            self.cursor = self.entries.items.len - 1;
+        }
+        self.browsing = true;
+        return self.entries.items[self.cursor.?];
+    }
+
+    pub fn next(self: *PromptHistory) ?[]const u8 {
+        const idx = self.cursor orelse return null;
+        if (idx + 1 < self.entries.items.len) {
+            self.cursor = idx + 1;
+            self.browsing = true;
+            return self.entries.items[self.cursor.?];
+        }
+        self.cursor = null;
+        self.browsing = false;
+        return self.draft orelse "";
+    }
+
+    pub fn resolvePath(allocator: std.mem.Allocator, environ_map: *const std.process.Environ.Map) error{OutOfMemory}!?[]u8 {
+        const home = environ_map.get("HOME") orelse return null;
+        if (home.len == 0) return null;
+        return try std.fs.path.join(allocator, &.{ home, ".simplex", "prompt_history.jsonl" });
+    }
+
+    pub fn loadFromFile(self: *PromptHistory, allocator: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+        const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return,
+            else => return err,
+        };
+        defer file.close(io);
+
+        var read_buf: [4096]u8 = undefined;
+        var reader = file.reader(io, &read_buf);
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        _ = reader.interface.streamRemaining(&out.writer) catch return;
+        const data = out.written();
+        const slice = if (data.len > max_file_bytes) data[data.len - max_file_bytes ..] else data;
+
+        var lines = std.mem.splitScalar(u8, slice, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            const parsed = std.json.parseFromSlice([]const u8, allocator, line, .{}) catch continue;
+            defer parsed.deinit();
+            _ = try self.record(allocator, parsed.value);
+        }
+    }
+
+    pub fn appendToFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, text: []const u8) !void {
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) return;
+        if (std.fs.path.dirname(path)) |parent| {
+            try std.Io.Dir.cwd().createDirPath(io, parent);
+        }
+        const encoded = try std.json.Stringify.valueAlloc(allocator, text, .{});
+        defer allocator.free(encoded);
+        const line = try std.fmt.allocPrint(allocator, "{s}\n", .{encoded});
+        defer allocator.free(line);
+
+        var file = try std.Io.Dir.createFileAbsolute(io, path, .{
+            .truncate = false,
+            .permissions = .fromMode(0o600),
+        });
+        defer file.close(io);
+        const offset = try file.length(io);
+        try file.writePositionalAll(io, line, offset);
+    }
+};
+
 fn glyphWidth(glyph: []const u8) usize {
     if (glyph.len == 1 and (glyph[0] == '\n' or glyph[0] == '\t')) return 1;
     return codeshape.displayWidth(glyph);
@@ -899,4 +1026,63 @@ test "seeded random composer edits match reference Unicode code-point editor" {
             }
         }
     }
+}
+
+test "PromptHistory cycles backward and forward, restores unsent draft, and deduplicates consecutive entries" {
+    const allocator = std.testing.allocator;
+    var history: PromptHistory = .{};
+    defer history.deinit(allocator);
+
+    try std.testing.expectEqual(@as(?[]const u8, null), try history.prev(allocator, "draft"));
+    try std.testing.expectEqual(@as(?[]const u8, null), history.next());
+
+    try std.testing.expect(!try history.record(allocator, "   \n\t  "));
+    try std.testing.expect(try history.record(allocator, "first prompt"));
+    try std.testing.expect(try history.record(allocator, "line 1\nline 2"));
+    try std.testing.expect(!try history.record(allocator, "line 1\nline 2"));
+    try std.testing.expect(try history.record(allocator, "/mcp status"));
+    try std.testing.expectEqual(@as(usize, 3), history.len());
+
+    try std.testing.expectEqualStrings("/mcp status", (try history.prev(allocator, "in-progress draft")).?);
+    try std.testing.expect(history.browsing);
+    try std.testing.expectEqualStrings("line 1\nline 2", (try history.prev(allocator, "ignored")).?);
+    try std.testing.expectEqualStrings("first prompt", (try history.prev(allocator, "ignored")).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try history.prev(allocator, "ignored"));
+
+    try std.testing.expectEqualStrings("line 1\nline 2", history.next().?);
+    try std.testing.expectEqualStrings("/mcp status", history.next().?);
+    try std.testing.expectEqualStrings("in-progress draft", history.next().?);
+    try std.testing.expect(!history.browsing);
+    try std.testing.expectEqual(@as(?[]const u8, null), history.next());
+}
+
+test "PromptHistory persists multiline and UTF-8 prompts across reloads while ignoring malformed lines" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const path = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], ".simplex", "prompt_history.jsonl" });
+    defer allocator.free(path);
+
+    try PromptHistory.appendToFile(allocator, io, path, "first \"quoted\" prompt");
+    try PromptHistory.appendToFile(allocator, io, path, "multi\nline café");
+    {
+        var f = try std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = false });
+        defer f.close(io);
+        const len = try f.length(io);
+        try f.writePositionalAll(io, "{not-valid-json\n", len);
+    }
+    try PromptHistory.appendToFile(allocator, io, path, "/stats");
+
+    var reloaded: PromptHistory = .{};
+    defer reloaded.deinit(allocator);
+    try reloaded.loadFromFile(allocator, io, path);
+
+    try std.testing.expectEqual(@as(usize, 3), reloaded.len());
+    try std.testing.expectEqualStrings("/stats", (try reloaded.prev(allocator, "")).?);
+    try std.testing.expectEqualStrings("multi\nline café", (try reloaded.prev(allocator, "")).?);
+    try std.testing.expectEqualStrings("first \"quoted\" prompt", (try reloaded.prev(allocator, "")).?);
 }

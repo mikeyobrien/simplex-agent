@@ -6,6 +6,7 @@ const scroll_mod = @import("scroll.zig");
 const tool_card_mod = @import("tool_card.zig");
 
 const Composer = composer_mod.Composer;
+const PromptHistory = composer_mod.PromptHistory;
 const ScrollState = scroll_mod.ScrollState;
 pub const ToolCard = tool_card_mod.ToolCard;
 pub const ToolReasoningMode = tool_card_mod.ToolReasoningMode;
@@ -35,6 +36,8 @@ const working_label = "Working";
 const thinking_label = "Thinking";
 const working_border_style = "\x1b[2;36m";
 const working_label_style = "\x1b[0;36m";
+const exit_armed_border_style = "\x1b[2;33m";
+const exit_armed_label_style = "\x1b[0;33m";
 const user_band_bg = "\x1b[48;2;24;38;54m";
 const placeholder_fg = "\x1b[38;2;111;111;111m";
 const default_fg = "\x1b[39m";
@@ -113,6 +116,7 @@ pub const FrameStateKey = struct {
     is_working: bool,
     busy_phase: ?BusyPhase,
     parked_count: usize,
+    exit_armed: bool,
     scroll: ScrollState,
     composer_revision: u64,
     selection: ?DragSelection,
@@ -207,7 +211,10 @@ pub const App = struct {
     rendered_version: u64 = 0,
     rendered_entry_count: usize = 0,
     needs_full_layout: bool = true,
-    last_user_start: ?usize = null,
+    auto_anchor_entry: ?usize = null,
+    auto_anchor_row: ?usize = null,
+    auto_anchor_end: ?usize = null,
+    last_window: ?Window = null,
     version: u64 = 0,
     scroll: ScrollState = .auto,
     color: bool = true,
@@ -219,11 +226,13 @@ pub const App = struct {
     tool_clock_ms: i64 = 0,
     last_tool_tick_sec: ?u64 = null,
     parked_count: usize = 0,
+    exit_armed: bool = false,
     model_label: ?[]u8 = null,
     effort_label: ?[]const u8 = null,
     meta_revision: u64 = 0,
     spinner_revision: u64 = 0,
     composer: Composer = .{},
+    prompt_history: PromptHistory = .{},
     stream_cache: StreamBlockCache = .{},
     activity: Activity = .idle,
     scratch: [max_line]u8 = undefined,
@@ -248,6 +257,7 @@ pub const App = struct {
         self.rendered_rows.deinit(self.allocator);
         if (self.model_label) |label| self.allocator.free(label);
         self.composer.deinit(self.allocator);
+        self.prompt_history.deinit(self.allocator);
         self.stream_cache.deinit(self.allocator);
         self.highlight_scratch.deinit(self.allocator);
     }
@@ -284,34 +294,42 @@ pub const App = struct {
 
     pub fn setLayoutMode(self: *App, mode: LayoutMode) void {
         if (self.layout_mode != mode) {
+            const anchor = self.captureLastViewportAnchor();
             self.layout_mode = mode;
             self.needs_full_layout = true;
             self.version += 1;
+            self.restoreLastViewportAnchor(anchor);
         }
     }
 
     pub fn setToolReasoningMode(self: *App, mode: ToolReasoningMode) void {
         if (self.tool_reasoning_mode != mode) {
+            const anchor = self.captureLastViewportAnchor();
             self.tool_reasoning_mode = mode;
             self.needs_full_layout = true;
             self.version += 1;
+            self.restoreLastViewportAnchor(anchor);
         }
     }
 
     pub fn setToolReasoningLines(self: *App, limit: ?usize) void {
         const normalized: ?usize = if (limit) |n| (if (n > 0) n else null) else null;
         if (self.tool_reasoning_lines != normalized) {
+            const anchor = self.captureLastViewportAnchor();
             self.tool_reasoning_lines = normalized;
             self.needs_full_layout = true;
             self.version += 1;
+            self.restoreLastViewportAnchor(anchor);
         }
     }
 
     pub fn setShowReasoning(self: *App, show: bool) void {
         if (self.show_reasoning != show) {
+            const anchor = self.captureLastViewportAnchor();
             self.show_reasoning = show;
             self.needs_full_layout = true;
             self.version += 1;
+            self.restoreLastViewportAnchor(anchor);
         }
     }
 
@@ -321,7 +339,19 @@ pub const App = struct {
             self.parked_count = 0;
         } else if (self.activity == .idle) {
             self.activity = .{ .working = .{} };
+            self.exit_armed = false;
         }
+    }
+
+    pub fn setExitArmed(self: *App, armed: bool) bool {
+        const next = armed and self.activity == .idle;
+        if (self.exit_armed == next) return false;
+        self.exit_armed = next;
+        return true;
+    }
+
+    pub fn isExitArmed(self: *const App) bool {
+        return self.exit_armed;
     }
 
     pub fn setBusyPhase(self: *App, phase: BusyPhase) void {
@@ -336,17 +366,23 @@ pub const App = struct {
     }
 
     pub fn setModelLabel(self: *App, model: ?[]const u8) error{OutOfMemory}!void {
-        const next = if (model) |m| (if (m.len > 0) try self.allocator.dupe(u8, m) else null) else null;
+        const normalized: ?[]const u8 = if (model) |m| (if (m.len > 0) m else null) else null;
+        if (self.model_label == null and normalized == null) return;
+        if (self.model_label != null and normalized != null and std.mem.eql(u8, self.model_label.?, normalized.?)) return;
+        const next = if (normalized) |m| try self.allocator.dupe(u8, m) else null;
         if (self.model_label) |old| self.allocator.free(old);
         self.model_label = next;
         self.meta_revision += 1;
     }
 
     pub fn setEffortLabel(self: *App, effort: ?[]const u8) void {
-        self.effort_label = if (effort) |e|
+        const next: ?[]const u8 = if (effort) |e|
             (if (e.len > 0 and !std.ascii.eqlIgnoreCase(e, "default")) e else null)
         else
             null;
+        if (self.effort_label == null and next == null) return;
+        if (self.effort_label != null and next != null and std.mem.eql(u8, self.effort_label.?, next.?)) return;
+        self.effort_label = next;
         self.meta_revision += 1;
     }
 
@@ -373,6 +409,7 @@ pub const App = struct {
                 .working => |s| s.phase,
             },
             .parked_count = self.parked_count,
+            .exit_armed = self.exit_armed,
             .scroll = self.scroll,
             .composer_revision = self.composer.revision,
             .selection = self.selection,
@@ -404,6 +441,7 @@ pub const App = struct {
     }
 
     pub fn discardPendingAnnotations(self: *App) bool {
+        const anchor = self.captureLastViewportAnchor();
         var removed = false;
         var index = self.annotations.items.len;
         while (index > 0) {
@@ -417,22 +455,26 @@ pub const App = struct {
         if (removed) {
             self.needs_full_layout = true;
             self.version += 1;
+            self.restoreLastViewportAnchor(anchor);
         }
         return removed;
     }
 
     pub fn handleMouse(self: *App, window: Window, action: MouseAction, row: usize, col: usize) bool {
+        self.last_window = window;
         self.prepareLayout(window.cols) catch {};
 
         switch (action) {
             .press => {
                 const layout = self.layoutFor(window);
                 if (layout.separator_row) |sep_row| {
-                    if (row == sep_row and self.activity == .idle and self.pendingAnnotationCount() == 0 and self.rowsBelowViewport(window) > 0) {
+                    const allow_sep_jump = (self.activity != .idle or self.pendingAnnotationCount() == 0) and self.rowsBelowViewport(window) > 0;
+                    if (row == sep_row and allow_sep_jump) {
                         _ = self.clearSelection();
                         return self.scrollToBottom(window);
                     }
                 }
+                if (self.activity != .idle) return false;
                 const rendered_index = self.renderedIndexAt(window, row) orelse {
                     return self.clearSelection();
                 };
@@ -529,8 +571,10 @@ pub const App = struct {
         self.next_annotation_id += 1;
         self.selection = null;
         self.clearPending();
+        const anchor = self.captureLastViewportAnchor();
         self.needs_full_layout = true;
         self.version += 1;
+        self.restoreLastViewportAnchor(anchor);
         return true;
     }
 
@@ -600,7 +644,8 @@ pub const App = struct {
             }
             self.clearRenderedRows();
             self.rendered_entry_count = 0;
-            self.last_user_start = null;
+            self.auto_anchor_row = null;
+            self.auto_anchor_end = null;
         }
 
         var entry_notes: std.ArrayList(Annotation) = .empty;
@@ -625,8 +670,10 @@ pub const App = struct {
                 });
             }
 
-            if (entry.kind == .user_prose) {
-                self.last_user_start = self.rendered_rows.items.len;
+            if (self.auto_anchor_entry) |anchor_entry| {
+                if (entry_index == anchor_entry) {
+                    self.auto_anchor_row = self.rendered_rows.items.len;
+                }
             }
 
             const base_rows = try self.formatEntry(entry_index, &self.entries.items[entry_index], safe_width);
@@ -661,6 +708,11 @@ pub const App = struct {
                     .plain = row.plain,
                     .entry_index = entry_index,
                 });
+            }
+            if (self.auto_anchor_entry) |anchor_entry| {
+                if (entry_index == anchor_entry) {
+                    self.auto_anchor_end = self.rendered_rows.items.len;
+                }
             }
             self.allocator.free(composed);
         }
@@ -820,19 +872,131 @@ pub const App = struct {
         return styled_rows;
     }
 
-    pub fn scrollBy(self: *App, window: Window, delta: isize) bool {
+    const ViewportAnchor = struct {
+        was_at_bottom: bool,
+        was_auto: bool,
+        entry_index: ?usize,
+        row_offset: usize,
+    };
+
+    fn captureViewportAnchor(self: *App, window: Window) ViewportAnchor {
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
-        return self.scroll.jumpBy(self.rendered_rows.items.len, layout.history_rows, self.last_user_start, delta);
+        const total = self.rendered_rows.items.len;
+        const first = self.firstVisibleRow(layout.history_rows);
+        const was_at_bottom = total <= first + layout.history_rows;
+        const was_auto = self.scroll == .auto;
+
+        var anchor_entry: ?usize = null;
+        var anchor_offset: usize = 0;
+        if (!was_at_bottom and !was_auto and self.scroll != .follow_bottom and first < total) {
+            var row_idx = first;
+            while (row_idx < total) : (row_idx += 1) {
+                if (self.rendered_rows.items[row_idx].entry_index) |entry_idx| {
+                    anchor_entry = entry_idx;
+                    var start_idx = row_idx;
+                    while (start_idx > 0 and self.rendered_rows.items[start_idx - 1].entry_index == entry_idx) {
+                        start_idx -= 1;
+                    }
+                    anchor_offset = if (row_idx == first) first - start_idx else 0;
+                    break;
+                }
+            }
+        }
+        return .{
+            .was_at_bottom = was_at_bottom,
+            .was_auto = was_auto,
+            .entry_index = anchor_entry,
+            .row_offset = anchor_offset,
+        };
+    }
+
+    fn restoreViewportAnchor(self: *App, window: Window, anchor: ViewportAnchor) void {
+        self.last_window = window;
+        self.prepareLayout(window.cols) catch {};
+        const layout = self.layoutFor(window);
+        const total = self.rendered_rows.items.len;
+        const max_scroll = total -| layout.history_rows;
+
+        if (self.scroll == .follow_bottom) {
+            return;
+        }
+        if (anchor.was_at_bottom) {
+            const eff_anchor = self.effectiveAutoAnchorRow(layout.history_rows);
+            if (max_scroll == 0 or (anchor.was_auto and (eff_anchor == null or max_scroll <= eff_anchor.?))) {
+                self.scroll.pinAuto();
+            } else {
+                self.scroll.pinBottom();
+            }
+        } else if (anchor.entry_index) |entry_idx| {
+            var entry_start: ?usize = null;
+            for (self.rendered_rows.items, 0..) |row, row_idx| {
+                if (row.entry_index == entry_idx) {
+                    entry_start = row_idx;
+                    break;
+                }
+            }
+            if (entry_start) |start| {
+                var entry_len: usize = 1;
+                while (start + entry_len < total and
+                    self.rendered_rows.items[start + entry_len].entry_index == entry_idx)
+                {
+                    entry_len += 1;
+                }
+                const clamped_offset = @min(anchor.row_offset, entry_len - 1);
+                const target = @min(start + clamped_offset, max_scroll);
+                self.scroll = .{ .manual = .{ .top = target, .target = target } };
+            }
+        }
+    }
+
+    fn captureLastViewportAnchor(self: *App) ?ViewportAnchor {
+        const window = self.last_window orelse return null;
+        return self.captureViewportAnchor(window);
+    }
+
+    fn restoreLastViewportAnchor(self: *App, maybe_anchor: ?ViewportAnchor) void {
+        const anchor = maybe_anchor orelse return;
+        const window = self.last_window orelse return;
+        self.restoreViewportAnchor(window, anchor);
+    }
+
+    pub fn resize(self: *App, old_window: Window, new_window: Window) void {
+        const anchor = self.captureViewportAnchor(old_window);
+        self.restoreViewportAnchor(new_window, anchor);
+    }
+
+    fn effectiveAutoAnchorRow(self: *const App, history_rows: usize) ?usize {
+        const start = self.auto_anchor_row orelse return null;
+        const anchor_entry = self.auto_anchor_entry orelse return start;
+        if (anchor_entry >= self.entries.items.len) return start;
+        if (self.entries.items[anchor_entry].kind != .user_prose) return start;
+        const end = self.auto_anchor_end orelse return start;
+        if (end <= start or self.rendered_rows.items.len <= end) return start;
+
+        const prompt_rows = end - start;
+        const min_reply_rows = @min(history_rows / 2, 4);
+        const max_visible_prompt_rows = @max(history_rows -| min_reply_rows, 1);
+        if (prompt_rows <= max_visible_prompt_rows) return start;
+        return end - max_visible_prompt_rows;
+    }
+
+    pub fn scrollBy(self: *App, window: Window, delta: isize) bool {
+        self.last_window = window;
+        self.prepareLayout(window.cols) catch {};
+        const layout = self.layoutFor(window);
+        return self.scroll.jumpBy(self.rendered_rows.items.len, layout.history_rows, self.effectiveAutoAnchorRow(layout.history_rows), delta);
     }
 
     pub fn smoothScrollBy(self: *App, window: Window, delta: isize) bool {
+        self.last_window = window;
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
-        return self.scroll.smoothBy(self.rendered_rows.items.len, layout.history_rows, self.last_user_start, delta);
+        return self.scroll.smoothBy(self.rendered_rows.items.len, layout.history_rows, self.effectiveAutoAnchorRow(layout.history_rows), delta);
     }
 
     pub fn scrollPage(self: *App, window: Window, down: bool) bool {
+        self.last_window = window;
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
         const step: isize = @intCast(@max(layout.history_rows / 2, 1));
@@ -840,15 +1004,17 @@ pub const App = struct {
     }
 
     pub fn scrollToBottom(self: *App, window: Window) bool {
+        self.last_window = window;
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
-        return self.scroll.jumpToBottom(self.rendered_rows.items.len, layout.history_rows, self.last_user_start);
+        return self.scroll.jumpToBottom(self.rendered_rows.items.len, layout.history_rows, self.effectiveAutoAnchorRow(layout.history_rows));
     }
 
     pub fn scrollToTop(self: *App, window: Window) bool {
+        self.last_window = window;
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
-        return self.scroll.jumpToTop(self.rendered_rows.items.len, layout.history_rows, self.last_user_start);
+        return self.scroll.jumpToTop(self.rendered_rows.items.len, layout.history_rows, self.effectiveAutoAnchorRow(layout.history_rows));
     }
 
     pub fn isScrolling(self: *const App) bool {
@@ -857,13 +1023,14 @@ pub const App = struct {
 
     pub fn stepScroll(self: *App, window: Window) bool {
         if (!self.scroll.isAnimating()) return false;
+        self.last_window = window;
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
-        return self.scroll.step(self.rendered_rows.items.len, layout.history_rows);
+        return self.scroll.step(self.rendered_rows.items.len, layout.history_rows, self.effectiveAutoAnchorRow(layout.history_rows));
     }
 
     fn firstVisibleRow(self: *const App, history_rows: usize) usize {
-        return self.scroll.firstVisible(self.rendered_rows.items.len, history_rows, self.last_user_start);
+        return self.scroll.firstVisible(self.rendered_rows.items.len, history_rows, self.effectiveAutoAnchorRow(history_rows));
     }
 
     pub fn rowsBelowViewport(self: *const App, window: Window) usize {
@@ -879,6 +1046,7 @@ pub const App = struct {
     }
 
     pub fn frameGeometry(self: *App, window: Window) FrameGeometry {
+        self.last_window = window;
         var composer_layout: ?composer_mod.FrameLayout = null;
         const prompt_rows: usize = if (window.rows <= 3 or self.hasSelection() or self.composer.isEmpty())
             1
@@ -938,22 +1106,29 @@ pub const App = struct {
         const right = if (cols >= 2) self.selectRightBadge(&right_buf, cols - 2) else null;
 
         var line = FixedLine{ .buf = &self.separator };
-        const use_border_style = self.color and (self.activity == .working or self.pendingAnnotationCount() > 0);
-        if (use_border_style) line.append(working_border_style);
+        const border_style: ?[]const u8 = if (!self.color)
+            null
+        else if (self.activity == .working or self.pendingAnnotationCount() > 0)
+            working_border_style
+        else if (self.exit_armed)
+            exit_armed_border_style
+        else
+            null;
+        if (border_style) |style| line.append(style);
         if (right) |badge| {
             const badge_cols = displayWidth(badge);
             const lead = cols - (badge_cols + 3);
             line.appendRepeat(separator_char, lead);
             line.append(" ");
-            if (self.color and !use_border_style) line.append(placeholder_fg);
+            if (self.color and border_style == null) line.append(placeholder_fg);
             line.append(badge);
-            if (self.color and !use_border_style) line.append(default_fg);
+            if (self.color and border_style == null) line.append(default_fg);
             line.append(" ");
             line.append(separator_char);
         } else {
             line.appendRepeat(separator_char, cols);
         }
-        if (use_border_style) line.append(ansi_reset);
+        if (border_style != null) line.append(ansi_reset);
         return line.written();
     }
 
@@ -968,6 +1143,9 @@ pub const App = struct {
         const cols = @min(width, max_line);
         return switch (self.activity) {
             .idle => blk: {
+                if (self.exit_armed) {
+                    break :blk self.exitArmedSeparatorLine(cols);
+                }
                 const pending_notes = self.pendingAnnotationCount();
                 if (pending_notes > 0) {
                     break :blk self.notesSeparatorLine(cols, pending_notes);
@@ -987,12 +1165,12 @@ pub const App = struct {
 
     fn scrollSeparatorLine(self: *App, cols: usize, below: usize) []const u8 {
         var label_buf: [64]u8 = undefined;
-        const full_label = std.fmt.bufPrint(&label_buf, "↓ {d} more · Esc to bottom", .{below}) catch "↓ more · Esc";
+        const full_label = std.fmt.bufPrint(&label_buf, "↓ {d} more · click or End", .{below}) catch "↓ more · End";
         if (fitsLabeledSeparator(cols, full_label)) {
             return self.labeledSeparatorLine(cols, full_label);
         }
 
-        const short_label = std.fmt.bufPrint(&label_buf, "↓ {d} more · Esc", .{below}) catch "↓ more";
+        const short_label = std.fmt.bufPrint(&label_buf, "↓ {d} more · End", .{below}) catch "↓ more";
         if (fitsLabeledSeparator(cols, short_label)) {
             return self.labeledSeparatorLine(cols, short_label);
         }
@@ -1024,17 +1202,49 @@ pub const App = struct {
         return null;
     }
 
+    fn exitArmedSeparatorLine(self: *App, cols: usize) []const u8 {
+        const candidates = [_][]const u8{
+            "Press Ctrl+C again to exit",
+            "Ctrl+C again to exit",
+            "Ctrl+C to exit",
+        };
+        for (candidates) |label| {
+            if (fitsLabeledSeparator(cols, label)) {
+                return self.renderStyledLabeledSeparator(cols, label, self.color, exit_armed_border_style, exit_armed_label_style);
+            }
+        }
+        if (self.color) {
+            var line = FixedLine{ .buf = &self.separator };
+            line.append(exit_armed_border_style);
+            line.appendRepeat(separator_char, cols);
+            line.append(ansi_reset);
+            return line.written();
+        }
+        return self.plainSeparatorLine(cols);
+    }
+
     fn renderLabeledSeparator(self: *App, cols: usize, label: []const u8, use_color: bool) []const u8 {
+        return self.renderStyledLabeledSeparator(cols, label, use_color, working_border_style, working_label_style);
+    }
+
+    fn renderStyledLabeledSeparator(
+        self: *App,
+        cols: usize,
+        label: []const u8,
+        use_color: bool,
+        border_style: []const u8,
+        label_style: []const u8,
+    ) []const u8 {
         const left_total = 1 + 1 + displayWidth(label) + 1;
         const remaining = cols - left_total;
 
         var line = FixedLine{ .buf = &self.separator };
-        if (use_color) line.append(working_border_style);
+        if (use_color) line.append(border_style);
         line.append(separator_char);
         line.append(" ");
-        if (use_color) line.append(working_label_style);
+        if (use_color) line.append(label_style);
         line.append(label);
-        if (use_color) line.append(working_border_style);
+        if (use_color) line.append(border_style);
         line.append(" ");
         line.appendRepeat(separator_char, remaining);
         if (use_color) line.append(ansi_reset);
@@ -1260,22 +1470,27 @@ pub const App = struct {
 
     pub fn addPendingByte(self: *App, byte: u8) void {
         if (self.hasSelection() and byte == '\n') return;
+        if (!self.hasSelection()) self.prompt_history.onEdit();
         self.composer.addByte(self.allocator, byte);
     }
 
     pub fn moveCursorLeft(self: *App) bool {
+        if (!self.hasSelection()) self.prompt_history.onEdit();
         return self.composer.moveLeft();
     }
 
     pub fn moveCursorRight(self: *App) bool {
+        if (!self.hasSelection()) self.prompt_history.onEdit();
         return self.composer.moveRight();
     }
 
     pub fn moveCursorLineStart(self: *App) bool {
+        if (!self.hasSelection()) self.prompt_history.onEdit();
         return self.composer.moveLineStart();
     }
 
     pub fn moveCursorLineEnd(self: *App) bool {
+        if (!self.hasSelection()) self.prompt_history.onEdit();
         return self.composer.moveLineEnd();
     }
 
@@ -1284,20 +1499,46 @@ pub const App = struct {
         return self.composer.moveVertical(chatPromptAvailableCols(window.cols), delta);
     }
 
+    pub fn recordPromptHistory(self: *App, text: []const u8) error{OutOfMemory}!bool {
+        return self.prompt_history.record(self.allocator, text);
+    }
+
+    pub fn cursorUp(self: *App, window: Window) error{OutOfMemory}!bool {
+        if (self.hasSelection()) return false;
+        if (!self.prompt_history.browsing and self.moveCursorVertical(window, -1)) return true;
+        const draft = try self.expandPendingText(self.allocator);
+        defer self.allocator.free(draft);
+        const entry = (try self.prompt_history.prev(self.allocator, draft)) orelse return false;
+        self.composer.setText(self.allocator, entry);
+        return true;
+    }
+
+    pub fn cursorDown(self: *App, window: Window) bool {
+        if (self.hasSelection()) return false;
+        if (!self.prompt_history.browsing and self.moveCursorVertical(window, 1)) return true;
+        const entry = self.prompt_history.next() orelse return false;
+        self.composer.setText(self.allocator, entry);
+        return true;
+    }
+
     pub fn deleteForward(self: *App) bool {
+        if (!self.hasSelection()) self.prompt_history.onEdit();
         return self.composer.deleteForward(self.allocator);
     }
 
     pub fn deleteWordBackward(self: *App) bool {
+        if (!self.hasSelection()) self.prompt_history.onEdit();
         return self.composer.deleteWordBackward(self.allocator);
     }
 
     pub fn killToLineStart(self: *App) bool {
+        if (!self.hasSelection()) self.prompt_history.onEdit();
         return self.composer.killToLineStart(self.allocator);
     }
 
     pub fn replaceTrailingBackslashWithNewline(self: *App) bool {
         if (self.hasSelection()) return false;
+        self.prompt_history.onEdit();
         return self.composer.replaceTrailingBackslashWithNewline();
     }
 
@@ -1306,10 +1547,12 @@ pub const App = struct {
     }
 
     pub fn finishPaste(self: *App) error{OutOfMemory}!bool {
+        if (!self.hasSelection()) self.prompt_history.onEdit();
         return self.composer.finishPaste(self.allocator);
     }
 
     pub fn addPastedText(self: *App, text: []const u8) error{OutOfMemory}!bool {
+        if (!self.hasSelection()) self.prompt_history.onEdit();
         return self.composer.addPastedText(self.allocator, text);
     }
 
@@ -1318,18 +1561,22 @@ pub const App = struct {
     }
 
     pub fn addPendingSlice(self: *App, text: []const u8) bool {
+        if (!self.hasSelection()) self.prompt_history.onEdit();
         return self.composer.addSlice(self.allocator, text);
     }
 
     pub fn backspace(self: *App) void {
+        if (!self.hasSelection()) self.prompt_history.onEdit();
         self.composer.backspace(self.allocator);
     }
 
     pub fn clearPending(self: *App) void {
+        if (!self.hasSelection()) self.prompt_history.resetNavigation(self.allocator);
         self.composer.clear(self.allocator);
     }
 
     pub fn replacePendingText(self: *App, text: []const u8) void {
+        if (!self.hasSelection()) self.prompt_history.onEdit();
         self.composer.setText(self.allocator, text);
     }
 
@@ -1348,7 +1595,9 @@ pub const App = struct {
         self.last_tool_tick_sec = null;
         self.clearRenderedRows();
         self.rendered_entry_count = 0;
-        self.last_user_start = null;
+        self.auto_anchor_entry = null;
+        self.auto_anchor_row = null;
+        self.auto_anchor_end = null;
         self.scroll.pinAuto();
         self.stream_cache.reset(self.allocator);
         self.needs_full_layout = true;
@@ -1367,6 +1616,13 @@ pub const App = struct {
         if (!has_tool_card) return false;
         self.needs_full_layout = true;
         self.version += 1;
+        return true;
+    }
+
+    pub fn toggleToolsExpandedInWindow(self: *App, window: Window) bool {
+        const anchor = self.captureViewportAnchor(window);
+        if (!self.toggleToolsExpanded()) return false;
+        self.restoreViewportAnchor(window, anchor);
         return true;
     }
 
@@ -1408,7 +1664,42 @@ pub const App = struct {
         return self.entries.items.len - 1;
     }
 
+    pub fn findRunningToolCard(self: *const App, tool_name: []const u8, depth: u8) ?usize {
+        var idx = self.entries.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const entry = self.entries.items[idx];
+            if (entry.kind == .tool_card) {
+                if (entry.tool_card) |card| {
+                    if (card.state == .running and card.depth == depth and std.mem.eql(u8, card.tool_name, tool_name)) {
+                        return idx;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    pub fn finalizeRunningToolCards(self: *App, failed: bool) void {
+        var first_changed: ?usize = null;
+        for (self.entries.items, 0..) |*entry, idx| {
+            if (entry.kind != .tool_card) continue;
+            if (entry.tool_card) |*card| {
+                if (card.state != .running) continue;
+                card.state = if (failed) .failed else .success;
+                card.elapsed_ms = card.effectiveElapsedMs(self.tool_clock_ms);
+                if (first_changed == null) first_changed = idx;
+            }
+        }
+        self.last_tool_tick_sec = null;
+        if (first_changed) |idx| {
+            self.version += 1;
+            self.invalidateEntryLayout(idx);
+        }
+    }
+
     pub fn tickToolCards(self: *App, now_ms: i64) bool {
+        if (self.activity == .idle) return false;
         var running_index: ?usize = null;
         var idx = self.entries.items.len;
         while (idx > 0) {
@@ -1439,18 +1730,54 @@ pub const App = struct {
         if (self.composer.isEmpty()) return;
         const expanded = try self.expandPendingText(self.allocator);
         defer self.allocator.free(expanded);
+        _ = try self.recordPromptHistory(expanded);
         try self.appendEntry(.user_prose, expanded);
         self.clearPending();
+    }
+
+    pub fn anchorAutoScrollAt(self: *App, entry_index: usize) void {
+        if (entry_index >= self.entries.items.len) return;
+        self.auto_anchor_entry = entry_index;
+        self.auto_anchor_row = null;
+        self.auto_anchor_end = null;
+        if (!self.needs_full_layout and entry_index < self.rendered_entry_count) {
+            for (self.rendered_rows.items, 0..) |row, row_idx| {
+                if (row.entry_index == entry_index) {
+                    self.auto_anchor_row = row_idx;
+                    var end_idx = row_idx + 1;
+                    while (end_idx < self.rendered_rows.items.len and
+                        self.rendered_rows.items[end_idx].entry_index == entry_index)
+                    {
+                        end_idx += 1;
+                    }
+                    self.auto_anchor_end = end_idx;
+                    break;
+                }
+            }
+        }
+        self.scroll.pinAuto();
+    }
+
+    pub fn appendNotice(self: *App, text: []const u8) error{OutOfMemory}!void {
+        const entry_index = self.entries.items.len;
+        try self.appendEntry(.literal, text);
+        self.anchorAutoScrollAt(entry_index);
     }
 
     pub fn appendEntry(self: *App, kind: EntryKind, text: []const u8) error{OutOfMemory}!void {
         const owned = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(owned);
+        const entry_index = self.entries.items.len;
         try self.entries.append(self.allocator, .{
             .kind = kind,
             .text = owned,
         });
-        self.scroll.pinAuto();
+        if (kind == .user_prose) {
+            self.auto_anchor_entry = entry_index;
+            self.auto_anchor_row = null;
+            self.auto_anchor_end = null;
+            self.scroll.pinAuto();
+        }
         self.version += 1;
     }
 
@@ -1465,6 +1792,12 @@ pub const App = struct {
             .kind = kind,
             .text = owned,
         });
+        if (kind == .assistant_reasoning and !self.show_reasoning) {
+            if (!self.needs_full_layout and self.rendered_entry_count + 1 == self.entries.items.len) {
+                self.rendered_entry_count = self.entries.items.len;
+            }
+            return self.entries.items.len - 1;
+        }
         self.version += 1;
         return self.entries.items.len - 1;
     }
@@ -1482,39 +1815,34 @@ pub const App = struct {
         const owned = try self.allocator.dupe(u8, text);
         self.allocator.free(self.entries.items[index].text);
         self.entries.items[index].text = owned;
+        if (self.entries.items[index].kind == .assistant_reasoning and !self.show_reasoning) return;
         self.version += 1;
         self.invalidateEntryLayout(index);
     }
 
     fn invalidateEntryLayout(self: *App, index: usize) void {
-        if (index + 1 == self.entries.items.len and
-            self.entries.items[index].kind != .user_prose and
-            self.rendered_entry_count == self.entries.items.len and
-            !self.needs_full_layout)
-        {
-            self.truncateRenderedFromEntry(index);
-        } else {
-            self.needs_full_layout = true;
-        }
+        if (self.needs_full_layout) return;
+        if (index >= self.rendered_entry_count) return;
+        self.truncateRenderedFromEntry(index);
     }
 
     fn truncateRenderedFromEntry(self: *App, entry_index: usize) void {
         while (self.rendered_rows.items.len > 0) {
             const last = self.rendered_rows.items[self.rendered_rows.items.len - 1];
-            if (last.entry_index != entry_index) break;
+            if (last.entry_index) |row_entry| {
+                if (row_entry < entry_index) break;
+            }
             const popped = self.rendered_rows.pop().?;
             self.allocator.free(popped.text);
             self.allocator.free(popped.plain);
         }
-        if (entry_index > 0 and self.rendered_rows.items.len > 0) {
-            const last = self.rendered_rows.items[self.rendered_rows.items.len - 1];
-            if (last.entry_index == null) {
-                const popped = self.rendered_rows.pop().?;
-                self.allocator.free(popped.text);
-                self.allocator.free(popped.plain);
+        if (self.auto_anchor_entry) |anchor_entry| {
+            if (anchor_entry >= entry_index) {
+                self.auto_anchor_row = null;
+                self.auto_anchor_end = null;
             }
         }
-        self.rendered_entry_count = entry_index;
+        self.rendered_entry_count = @min(self.rendered_entry_count, entry_index);
     }
 
     fn clearRenderedRows(self: *App) void {
@@ -2008,7 +2336,7 @@ test "smooth scrolling eases toward target across ticks and stops once settled" 
     try std.testing.expectEqual(start_row + 12, app.rowsAboveViewport(window));
 }
 
-test "separator advertises Esc to bottom when rows lie below and clicking it jumps to bottom" {
+test "separator advertises click or End when rows lie below and clicking it jumps to bottom" {
     var app = App.init(std.testing.allocator);
     defer app.deinit();
     app.setColor(false);
@@ -2019,11 +2347,11 @@ test "separator advertises Esc to bottom when rows lie below and clicking it jum
     const window = Window{ .rows = 8, .cols = 50 };
     try app.prepareLayout(window.cols);
     try std.testing.expect(app.rowsBelowViewport(window) > 0);
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "Esc to bottom") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "click or End") != null);
 
     try std.testing.expect(app.handleMouse(window, .press, window.rows - 3, 10));
     try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
-    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "Esc to bottom") == null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rowText(window, window.rows - 3), "click or End") == null);
     try std.testing.expect(!app.scrollToBottom(window));
 }
 
@@ -2375,4 +2703,410 @@ test "consecutive tool cards render without blank linebreaks between them in cod
             }
         }
     }
+}
+
+test "exit-armed separator shows double Ctrl+C hint with graceful narrow-width fallbacks" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+
+    try std.testing.expect(app.setExitArmed(true));
+    try std.testing.expect(!app.setExitArmed(true));
+
+    try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(60), "Press Ctrl+C again to exit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(26), "Ctrl+C again to exit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(18), "Ctrl+C to exit") != null);
+    try std.testing.expectEqual(@as(usize, 10), displayWidth(app.separatorLine(10)));
+
+    app.setBusy(true);
+    try std.testing.expect(!app.isExitArmed());
+    try std.testing.expect(!app.setExitArmed(true));
+}
+
+test "updating a non-last tool card truncates layout from that entry instead of triggering a full rebuild" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setToolReasoningMode(.codeshape);
+
+    try app.appendEntry(.user_prose, "first question");
+    try app.appendEntry(.assistant_prose, "first answer");
+    const parent_idx = try app.upsertToolCard(null, .{
+        .tool_name = try allocator.dupe(u8, "codemode"),
+        .reasoning = try allocator.dupe(u8, "Run workspace checks"),
+        .command = try allocator.dupe(u8, "return bash('echo ok');"),
+        .output = try allocator.dupe(u8, ""),
+        .state = .running,
+        .started_at_ms = 1000,
+        .depth = 0,
+    });
+    _ = try app.upsertToolCard(null, .{
+        .tool_name = try allocator.dupe(u8, "bash"),
+        .reasoning = try allocator.dupe(u8, "echo ok"),
+        .command = try allocator.dupe(u8, "echo ok"),
+        .output = try allocator.dupe(u8, "ok"),
+        .state = .success,
+        .exit_code = 0,
+        .elapsed_ms = 5,
+        .depth = 1,
+    });
+
+    try app.prepareLayout(60);
+    const preserved_first_ptr = app.rendered_rows.items[0].text.ptr;
+
+    app.setBusy(true);
+    try std.testing.expect(app.tickToolCards(3000));
+    try std.testing.expect(!app.needs_full_layout);
+    try std.testing.expectEqual(parent_idx, app.rendered_entry_count);
+    try std.testing.expectEqual(preserved_first_ptr, app.rendered_rows.items[0].text.ptr);
+
+    try app.prepareLayout(60);
+    try std.testing.expectEqual(preserved_first_ptr, app.rendered_rows.items[0].text.ptr);
+
+    _ = try app.upsertToolCard(parent_idx, .{
+        .tool_name = try allocator.dupe(u8, "codemode"),
+        .reasoning = try allocator.dupe(u8, "Run workspace checks"),
+        .command = try allocator.dupe(u8, "return bash('echo ok');"),
+        .output = try allocator.dupe(u8, "ok"),
+        .state = .success,
+        .elapsed_ms = 2100,
+        .depth = 0,
+    });
+    try std.testing.expect(!app.needs_full_layout);
+    try std.testing.expectEqual(parent_idx, app.rendered_entry_count);
+    try app.prepareLayout(60);
+    try std.testing.expectEqual(preserved_first_ptr, app.rendered_rows.items[0].text.ptr);
+}
+
+test "hidden reasoning updates and unchanged model/effort labels do not invalidate layout or meta_revision" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    try app.appendEntry(.user_prose, "hello");
+    try app.prepareLayout(60);
+
+    try app.setModelLabel("gemini-4-neon");
+    app.setEffortLabel("high");
+    const rev_after_set = app.meta_revision;
+    try app.setModelLabel("gemini-4-neon");
+    app.setEffortLabel("high");
+    try std.testing.expectEqual(rev_after_set, app.meta_revision);
+
+    const version_before_reasoning = app.version;
+    const r_idx = try app.upsertStreamingReasoning(null, "thinking step 1");
+    _ = try app.upsertStreamingReasoning(r_idx, "thinking step 1\nthinking step 2");
+    try std.testing.expectEqual(version_before_reasoning, app.version);
+    try std.testing.expect(!app.needs_full_layout);
+
+    app.setShowReasoning(true);
+    try std.testing.expect(app.needs_full_layout);
+    try app.prepareLayout(60);
+    var saw_thought = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.indexOf(u8, row.plain, "thinking step 2") != null) saw_thought = true;
+    }
+    try std.testing.expect(saw_thought);
+}
+
+test "finalizeRunningToolCards closes orphaned running cards and stops tickToolCards" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setBusy(true);
+
+    _ = try app.upsertToolCard(null, .{
+        .tool_name = try allocator.dupe(u8, "codemode"),
+        .reasoning = try allocator.dupe(u8, "first running tool"),
+        .command = try allocator.dupe(u8, "return 1;"),
+        .output = try allocator.dupe(u8, ""),
+        .state = .running,
+        .started_at_ms = 1000,
+        .depth = 0,
+    });
+    _ = try app.upsertToolCard(null, .{
+        .tool_name = try allocator.dupe(u8, "codemode"),
+        .reasoning = try allocator.dupe(u8, "second tool"),
+        .command = try allocator.dupe(u8, "return 2;"),
+        .output = try allocator.dupe(u8, "2"),
+        .state = .success,
+        .elapsed_ms = 10,
+        .depth = 0,
+    });
+
+    app.finalizeRunningToolCards(false);
+    try std.testing.expectEqual(@FieldType(ToolCard, "state").success, app.entries.items[0].tool_card.?.state);
+    try std.testing.expect(!app.tickToolCards(5000));
+}
+
+test "auto-scroll advances while response streams until user prompt reaches row 0 even after no-op or round-trip scroll" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    try sendText(&app, "turn 1");
+    try app.appendEntry(.assistant_prose, "```text\nold 01\nold 02\nold 03\nold 04\nold 05\nold 06\nold 07\nold 08\n```");
+
+    const window = Window{ .rows = 8, .cols = 60 };
+    try app.prepareLayout(window.cols);
+    _ = app.scrollToBottom(window);
+
+    try sendText(&app, "turn 2 prompt");
+    try app.prepareLayout(window.cols);
+    const bottom_row = try codeshape.stripAnsi(allocator, app.rowText(window, 4));
+    defer allocator.free(bottom_row);
+    try std.testing.expect(std.mem.indexOf(u8, bottom_row, "turn 2 prompt") != null);
+
+    try std.testing.expect(!app.smoothScrollBy(window, 3));
+
+    const stream_idx = try app.upsertStreamingAssistant(null, "```text\nnew 01\n```");
+    try app.prepareLayout(window.cols);
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
+
+    try std.testing.expect(app.scrollBy(window, -2));
+    try std.testing.expect(app.scrollBy(window, 5));
+
+    _ = try app.upsertStreamingAssistant(stream_idx, "```text\nnew 01\nnew 02\nnew 03\nnew 04\nnew 05\nnew 06\nnew 07\nnew 08\n```");
+    try app.prepareLayout(window.cols);
+    const top_row = try codeshape.stripAnsi(allocator, app.rowText(window, 0));
+    defer allocator.free(top_row);
+    try std.testing.expect(std.mem.indexOf(u8, top_row, "turn 2 prompt") != null);
+    try std.testing.expect(app.rowsBelowViewport(window) > 0);
+}
+
+test "anchorAutoScrollAt keeps slash command output visible after scrolling down a long turn" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    try sendText(&app, "old prompt");
+    try app.appendEntry(.assistant_prose, "```text\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n```");
+    const window = Window{ .rows = 8, .cols = 60 };
+    try app.prepareLayout(window.cols);
+    _ = app.scrollToBottom(window);
+
+    const before = app.entryCount();
+    try app.appendEntry(.literal, "COMMAND OUTPUT LINE");
+    app.anchorAutoScrollAt(before);
+    try app.prepareLayout(window.cols);
+
+    var found = false;
+    for (0..5) |r| {
+        const plain = try codeshape.stripAnsi(allocator, app.rowText(window, r));
+        defer allocator.free(plain);
+        if (std.mem.indexOf(u8, plain, "COMMAND OUTPUT LINE") != null) found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "cursorUp and cursorDown browse prompt history across multiline entries and switch to line motion on edit" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    const window = Window{ .rows = 12, .cols = 60 };
+
+    try sendText(&app, "first");
+    try sendText(&app, "multi line 1\nmulti line 2\nmulti line 3");
+    try sendText(&app, "third");
+
+    _ = app.addPendingSlice("live draft");
+
+    try std.testing.expect(try app.cursorUp(window));
+    try std.testing.expectEqualStrings("third", app.pendingText());
+    try std.testing.expect(try app.cursorUp(window));
+    try std.testing.expectEqualStrings("multi line 1\nmulti line 2\nmulti line 3", app.pendingText());
+    try std.testing.expect(try app.cursorUp(window));
+    try std.testing.expectEqualStrings("first", app.pendingText());
+    try std.testing.expect(!try app.cursorUp(window));
+
+    try std.testing.expect(app.cursorDown(window));
+    try std.testing.expectEqualStrings("multi line 1\nmulti line 2\nmulti line 3", app.pendingText());
+    try std.testing.expect(app.moveCursorLeft());
+    try std.testing.expect(try app.cursorUp(window));
+    try std.testing.expectEqualStrings("multi line 1\nmulti line 2\nmulti line 3", app.pendingText());
+    try std.testing.expect(try app.cursorUp(window));
+    try std.testing.expectEqualStrings("multi line 1\nmulti line 2\nmulti line 3", app.pendingText());
+    try std.testing.expect(try app.cursorUp(window));
+    try std.testing.expectEqualStrings("first", app.pendingText());
+
+    try std.testing.expect(app.cursorDown(window));
+    try std.testing.expect(app.cursorDown(window));
+    try std.testing.expectEqualStrings("third", app.pendingText());
+    try std.testing.expect(app.cursorDown(window));
+    try std.testing.expectEqualStrings("live draft", app.pendingText());
+    try std.testing.expect(!app.cursorDown(window));
+}
+
+test "toggleToolsExpandedInWindow keeps viewport at bottom instead of jumping to top when expanding and collapsing" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    try sendText(&app, "first turn");
+    _ = try app.upsertToolCard(null, .{
+        .tool_name = try allocator.dupe(u8, "codemode"),
+        .reasoning = try allocator.dupe(u8, "early tool"),
+        .command = try allocator.dupe(u8, "bash('cmd1')"),
+        .output = try allocator.dupe(u8, "out1\nout2\nout3\nout4\nout5\nout6\nout7\nout8\nout9\nout10"),
+        .state = .success,
+        .elapsed_ms = 10,
+        .depth = 0,
+    });
+    try app.appendEntry(.assistant_prose, "first answer");
+
+    try sendText(&app, "latest turn");
+    _ = try app.upsertToolCard(null, .{
+        .tool_name = try allocator.dupe(u8, "codemode"),
+        .reasoning = try allocator.dupe(u8, "latest tool"),
+        .command = try allocator.dupe(u8, "bash('cmd2')"),
+        .output = try allocator.dupe(u8, "latest-a\nlatest-b\nlatest-c\nlatest-d\nlatest-e"),
+        .state = .success,
+        .elapsed_ms = 10,
+        .depth = 0,
+    });
+    try app.appendEntry(.assistant_prose, "FINAL ANSWER LINE");
+
+    const window = Window{ .rows = 8, .cols = 60 };
+    try app.prepareLayout(window.cols);
+    _ = app.scrollToBottom(window);
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
+
+    try std.testing.expect(app.toggleToolsExpandedInWindow(window));
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
+    const last_visible = try codeshape.stripAnsi(allocator, app.rowText(window, 4));
+    defer allocator.free(last_visible);
+    try std.testing.expectEqualStrings("FINAL ANSWER LINE", last_visible);
+
+    try std.testing.expect(app.toggleToolsExpandedInWindow(window));
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
+}
+
+test "clicking the separator while busy jumps to bottom without starting a text selection" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    try sendText(&app, "busy prompt");
+    try app.appendEntry(.assistant_prose, "```text\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n```");
+    app.setBusy(true);
+
+    const window = Window{ .rows = 8, .cols = 60 };
+    try app.prepareLayout(window.cols);
+    try std.testing.expect(app.rowsBelowViewport(window) > 0);
+    try std.testing.expect(!app.handleMouse(window, .press, 2, 0));
+    try std.testing.expect(!app.hasSelection());
+    try std.testing.expect(app.handleMouse(window, .press, window.rows - 3, 5));
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
+}
+
+test "resize preserves bottom follow and mid-transcript entry anchor when pane narrows" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    try sendText(&app, "turn 1");
+    try app.appendEntry(.assistant_prose, "first reply with several words that wrap when the terminal narrows significantly");
+    try sendText(&app, "turn 2");
+    try app.appendEntry(.assistant_prose, "ANCHOR_ENTRY_TEXT with extra words");
+    try sendText(&app, "turn 3");
+    try app.appendEntry(.assistant_prose, "FINAL_TAIL_LINE");
+
+    const wide = Window{ .rows = 7, .cols = 80 };
+    const narrow = Window{ .rows = 7, .cols = 24 };
+    try app.prepareLayout(wide.cols);
+    _ = app.scrollToBottom(wide);
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(wide));
+
+    app.resize(wide, narrow);
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(narrow));
+
+    _ = app.scrollToTop(wide);
+    app.resize(narrow, wide);
+    try std.testing.expect(app.scrollBy(wide, 2));
+    const before_top = try codeshape.stripAnsi(allocator, app.rowText(wide, 0));
+    defer allocator.free(before_top);
+    app.resize(wide, narrow);
+    const after_top = try codeshape.stripAnsi(allocator, app.rowText(narrow, 0));
+    defer allocator.free(after_top);
+    try std.testing.expect(std.mem.startsWith(u8, before_top, after_top[0..@min(after_top.len, 6)]));
+}
+
+test "multiline composer growth keeps bottom visible when following bottom" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    try sendText(&app, "long prompt");
+    try app.appendEntry(.assistant_prose, "```text\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n```");
+
+    const window = Window{ .rows = 12, .cols = 60 };
+    try app.prepareLayout(window.cols);
+    try std.testing.expect(app.scrollToBottom(window));
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
+
+    _ = app.addPendingSlice("line 1\nline 2\nline 3\nline 4");
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
+}
+
+test "oversized user prompt taller than viewport still reveals initial assistant response lines" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    try sendText(&app, "p1\np2\np3\np4\np5\np6\np7\np8\np9\np10");
+    try app.appendEntry(.assistant_prose, "ASSISTANT_REPLY_VISIBLE");
+
+    const window = Window{ .rows = 10, .cols = 60 };
+    try app.prepareLayout(window.cols);
+
+    var saw_reply = false;
+    for (0..7) |r| {
+        const plain = try codeshape.stripAnsi(allocator, app.rowText(window, r));
+        defer allocator.free(plain);
+        if (std.mem.indexOf(u8, plain, "ASSISTANT_REPLY_VISIBLE") != null) saw_reply = true;
+    }
+    try std.testing.expect(saw_reply);
+}
+
+test "appendNotice scrolls into view when user was scrolled up mid-transcript" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    try sendText(&app, "turn 1");
+    try app.appendEntry(.assistant_prose, "```text\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n```");
+    const window = Window{ .rows = 8, .cols = 60 };
+    try app.prepareLayout(window.cols);
+    _ = app.scrollToTop(window);
+    try std.testing.expect(app.rowsBelowViewport(window) > 0);
+
+    try app.appendNotice("[cancelled]");
+    try app.prepareLayout(window.cols);
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
+    const last_row = try codeshape.stripAnsi(allocator, app.rowText(window, 4));
+    defer allocator.free(last_row);
+    try std.testing.expectEqualStrings("[cancelled]", last_row);
+}
+
+test "setShowReasoning preserves bottom position after full relayout" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    try sendText(&app, "turn 1");
+    try app.appendEntry(.assistant_reasoning, "thought 1\nthought 2\nthought 3\nthought 4\nthought 5\nthought 6");
+    try app.appendEntry(.assistant_prose, "FINAL_PROSE");
+
+    const window = Window{ .rows = 8, .cols = 60 };
+    _ = app.frameGeometry(window);
+    try app.prepareLayout(window.cols);
+    _ = app.scrollToBottom(window);
+
+    app.setShowReasoning(true);
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
+    const bottom = try codeshape.stripAnsi(allocator, app.rowText(window, 4));
+    defer allocator.free(bottom);
+    try std.testing.expectEqualStrings("FINAL_PROSE", bottom);
 }

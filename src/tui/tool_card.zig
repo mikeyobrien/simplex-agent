@@ -287,7 +287,7 @@ fn appendCodeShapeHeaderLines(
     for (shaped[0..visible_count], 0..) |line, idx| {
         const prefix = if (idx == 0) glyph_prefix else indent;
         const toned = if (color)
-            try applyMutedTone(allocator, line, card.state)
+            try applyToolReasoningTone(allocator, line, card.state)
         else
             try allocator.dupe(u8, line);
         defer allocator.free(toned);
@@ -405,6 +405,41 @@ pub fn applyReasoningTone(
     return applyMutedTone(allocator, line, .success);
 }
 
+fn applyToolReasoningTone(
+    allocator: std.mem.Allocator,
+    line: []const u8,
+    state: ToolState,
+) error{OutOfMemory}![]u8 {
+    const bold = codeshape.palette.bold;
+    const normal_weight = codeshape.palette.normal_weight;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    if (state != .failed) try out.appendSlice(allocator, ansi_dim);
+
+    var index: usize = 0;
+    while (index < line.len) {
+        if (state != .failed and std.mem.startsWith(u8, line[index..], bold)) {
+            try out.appendSlice(allocator, normal_weight);
+            try out.appendSlice(allocator, bold);
+            index += bold.len;
+            continue;
+        }
+        if (state != .failed and std.mem.startsWith(u8, line[index..], normal_weight)) {
+            try out.appendSlice(allocator, normal_weight);
+            try out.appendSlice(allocator, ansi_dim);
+            index += normal_weight.len;
+            continue;
+        }
+        try out.append(allocator, line[index]);
+        index += 1;
+    }
+
+    try out.appendSlice(allocator, ansi_reset);
+    return out.toOwnedSlice(allocator);
+}
+
 fn applyMutedTone(
     allocator: std.mem.Allocator,
     line: []const u8,
@@ -518,7 +553,7 @@ fn buildHead(
         if (!color) return std.fmt.allocPrint(allocator, "{s} {s}", .{ glyph, reason });
         const glyph_prefix = try buildGlyphPrefix(allocator, state, glyph, true);
         defer allocator.free(glyph_prefix);
-        const body_fg = if (state == .failed) ansi_failed_reason_fg else ansi_dim;
+        const body_fg = if (state == .failed) ansi_failed_reason_fg else ansi_dim ++ ansi_reason_fg;
         return std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ glyph_prefix, body_fg, reason, ansi_reset });
     }
 
@@ -533,7 +568,7 @@ fn buildHead(
 
     const glyph_prefix = try buildGlyphPrefix(allocator, state, glyph, true);
     defer allocator.free(glyph_prefix);
-    const toned = try applyMutedTone(allocator, highlighted, state);
+    const toned = try applyToolReasoningTone(allocator, highlighted, state);
     defer allocator.free(toned);
     return std.fmt.allocPrint(allocator, "{s}{s}", .{ glyph_prefix, toned });
 }
@@ -858,9 +893,10 @@ test "renders multiline CodeShape tool reasoning with clause indentation, semant
     try std.testing.expectEqualStrings("$ Inspect the event log", r0);
     try std.testing.expectEqualStrings("    before retrying the write", r1);
     try std.testing.expectEqualStrings("      because duplicate appends break replay.  2s", r2);
-    try std.testing.expect(std.mem.indexOf(u8, rows[0], ansi_dim ++ ansi_reason_fg) != null);
-    try std.testing.expect(std.mem.indexOf(u8, rows[1], codeshape.palette.keyword ++ "before" ++ ansi_reason_fg) != null);
-    try std.testing.expect(std.mem.indexOf(u8, rows[2], codeshape.palette.keyword ++ "because" ++ ansi_reason_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, rows[0], ansi_dim ++ "Inspect") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rows[0], ansi_reason_fg) == null);
+    try std.testing.expect(std.mem.indexOf(u8, rows[1], codeshape.palette.keyword ++ "before" ++ codeshape.palette.default_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, rows[2], codeshape.palette.keyword ++ "because" ++ codeshape.palette.default_fg) != null);
 
     const capped = try renderCard(allocator, card, 64, true, false, 0, .codeshape, 2);
     defer codeshape.freeRows(allocator, capped);
@@ -1097,4 +1133,37 @@ test "truncating a tool card mid-URL closes the OSC 8 hyperlink before the ellip
         try std.testing.expect(codeshape.displayWidth(row) <= 40);
         try std.testing.expect(!codeshape.hasUnclosedHyperlink(row));
     }
+}
+
+test "renders codemode reasoning brighter (dim default fg) and nested literal tool calls darker (dim muted grey)" {
+    const allocator = std.testing.allocator;
+    const codemode_card = ToolCard{
+        .tool_name = @constCast("codemode"),
+        .reasoning = @constCast("Inspect repository status"),
+        .command = @constCast("bash('git status')"),
+        .output = @constCast(""),
+        .state = .success,
+        .elapsed_ms = 12,
+        .depth = 0,
+    };
+    const nested_bash = ToolCard{
+        .tool_name = @constCast("bash"),
+        .reasoning = @constCast(""),
+        .command = @constCast("git status -sb"),
+        .output = @constCast(""),
+        .state = .success,
+        .elapsed_ms = 4,
+        .depth = 1,
+    };
+
+    const cm_rows = try renderCard(allocator, codemode_card, 80, true, false, 0, .codeshape, null);
+    defer codeshape.freeRows(allocator, cm_rows);
+    try std.testing.expectEqual(@as(usize, 1), cm_rows.len);
+    try std.testing.expect(std.mem.indexOf(u8, cm_rows[0], ansi_dim ++ "Inspect") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cm_rows[0], ansi_reason_fg) == null);
+
+    const bash_rows = try renderCard(allocator, nested_bash, 80, true, false, 0, .codeshape, null);
+    defer codeshape.freeRows(allocator, bash_rows);
+    try std.testing.expectEqual(@as(usize, 1), bash_rows.len);
+    try std.testing.expect(std.mem.indexOf(u8, bash_rows[0], ansi_dim ++ ansi_reason_fg ++ "git status -sb") != null);
 }

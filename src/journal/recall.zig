@@ -68,32 +68,22 @@ pub const Embedder = struct {
 };
 
 const Candidate = struct {
-    session_id: []u8,
+    session_id: []const u8,
     offset: event_log.Offset,
     seq: u64,
     turn_id: ?event_log.Offset,
     timestamp_ms: i64,
     kind: std.meta.Tag(event_log.Event),
-    git_branch: ?[]u8 = null,
-    text: []u8,
-    display_text: []u8,
-    stdout_blob: ?[]u8 = null,
-    stderr_blob: ?[]u8 = null,
-    tokens: std.ArrayList([]u8) = .empty,
+    git_branch: ?[]const u8 = null,
+    text: []const u8 = "",
+    snippet: []const u8 = "",
+    stdout_blob: ?[]const u8 = null,
+    stderr_blob: ?[]const u8 = null,
+    doc_len: usize = 0,
+    tf: []usize = &.{},
     bm25_score: f64 = 0,
     dense_score: f64 = 0,
     combined_score: f64 = 0,
-
-    fn deinit(self: *Candidate, allocator: Allocator) void {
-        allocator.free(self.session_id);
-        if (self.git_branch) |b| allocator.free(b);
-        allocator.free(self.text);
-        allocator.free(self.display_text);
-        if (self.stdout_blob) |p| allocator.free(p);
-        if (self.stderr_blob) |p| allocator.free(p);
-        for (self.tokens.items) |tok| allocator.free(tok);
-        self.tokens.deinit(allocator);
-    }
 };
 
 const min_dense_cosine: f64 = 0.35;
@@ -120,35 +110,229 @@ pub fn searchHybrid(
 ) ![]Hit {
     if (opts.limit == 0) return allocator.alloc(Hit, 0);
 
-    var candidates = try loadCandidates(allocator, io, workspace, opts);
+    const session_ids = try event_log.listSessionIds(allocator, io, workspace);
     defer {
-        for (candidates.items) |*c| c.deinit(allocator);
-        candidates.deinit(allocator);
+        for (session_ids) |id| allocator.free(id);
+        allocator.free(session_ids);
     }
-    if (candidates.items.len == 0) return allocator.alloc(Hit, 0);
+    if (session_ids.len == 0) return allocator.alloc(Hit, 0);
+
+    const sessions_dir = event_log.Log.openSessionsDirReadOnly(io, workspace) catch return allocator.alloc(Hit, 0);
+    defer sessions_dir.close(io);
+
+    var cand_arena = std.heap.ArenaAllocator.init(allocator);
+    defer cand_arena.deinit();
+    const ca = cand_arena.allocator();
+
+    var line_arena = std.heap.ArenaAllocator.init(allocator);
+    defer line_arena.deinit();
+
+    var read_buf: std.ArrayList(u8) = .empty;
+    defer read_buf.deinit(allocator);
 
     const trimmed_query = std.mem.trim(u8, opts.query, " \t\r\n");
-    if (trimmed_query.len == 0) {
-        std.mem.sort(Candidate, candidates.items, {}, struct {
-            fn newer(_: void, a: Candidate, b: Candidate) bool {
-                if (a.timestamp_ms != b.timestamp_ms) return a.timestamp_ms > b.timestamp_ms;
-                const ord = std.mem.order(u8, a.session_id, b.session_id);
-                if (ord != .eq) return ord == .gt;
-                return a.seq > b.seq;
+    const is_recent_only = trimmed_query.len == 0;
+    const need_all_for_dense = !is_recent_only and maybe_embedder != null;
+
+    var query_tokens: std.ArrayList([]u8) = .empty;
+    if (!is_recent_only) {
+        query_tokens = try tokenizeUnique(ca, trimmed_query);
+    }
+
+    const df = try ca.alloc(usize, query_tokens.items.len);
+    @memset(df, 0);
+    const sess_df = try ca.alloc(usize, query_tokens.items.len);
+    const tf_scratch = try ca.alloc(usize, query_tokens.items.len);
+
+    var candidates: std.ArrayList(Candidate) = .empty;
+    var total_docs: usize = 0;
+    var total_len: usize = 0;
+
+    const ScanCtx = struct {
+        ca: Allocator,
+        opts: QueryOptions,
+        sid: []const u8,
+        is_recent_only: bool,
+        need_all_for_dense: bool,
+        query_tokens: []const []u8,
+        tf_scratch: []usize,
+        sess_df: []usize,
+        sess_docs: usize = 0,
+        sess_total_len: usize = 0,
+        session_branch: ?[]const u8 = null,
+        candidates: *std.ArrayList(Candidate),
+        global_cutoff: ?Candidate = null,
+
+        fn onRecord(self: *@This(), offset: event_log.Offset, rec: event_log.Record) !void {
+            const kind = std.meta.activeTag(rec.event);
+            if (kind == .session_start) {
+                if (rec.event.session_start.git_branch) |b| {
+                    self.session_branch = try self.ca.dupe(u8, b);
+                }
+                return;
             }
-        }.newer);
+            if (!isIndexableKind(kind)) return;
+            if (self.opts.kind) |want_kind| {
+                if (kind != want_kind) return;
+            }
+            if (self.opts.after_ms) |after| {
+                if (rec.timestamp_ms < after) return;
+            }
+            if (self.opts.before_ms) |before| {
+                if (rec.timestamp_ms > before) return;
+            }
+            if (self.opts.git_branch) |want_branch| {
+                const cur_branch = self.session_branch orelse return;
+                if (!std.mem.eql(u8, cur_branch, want_branch)) return;
+            }
+            if (!hasIndexableText(rec.event)) return;
+
+            const turn_id = rec.turn_id orelse (if (kind == .user_request) offset else null);
+
+            if (self.is_recent_only) {
+                if (self.global_cutoff) |cut| {
+                    if (!isNewerKey(rec.timestamp_ms, self.sid, rec.seq, cut.timestamp_ms, cut.session_id, cut.seq)) {
+                        return;
+                    }
+                }
+                const snippet = try makeEventSnippet(self.ca, rec.event, max_snippet_bytes);
+                var stdout_blob: ?[]const u8 = null;
+                var stderr_blob: ?[]const u8 = null;
+                if (rec.event == .bash_result) {
+                    if (rec.event.bash_result.stdout_blob) |p| stdout_blob = try self.ca.dupe(u8, p);
+                    if (rec.event.bash_result.stderr_blob) |p| stderr_blob = try self.ca.dupe(u8, p);
+                }
+                try self.candidates.append(self.ca, .{
+                    .session_id = self.sid,
+                    .offset = offset,
+                    .seq = rec.seq,
+                    .turn_id = turn_id,
+                    .timestamp_ms = rec.timestamp_ms,
+                    .kind = kind,
+                    .git_branch = self.session_branch,
+                    .snippet = snippet,
+                    .stdout_blob = stdout_blob,
+                    .stderr_blob = stderr_blob,
+                });
+                return;
+            }
+
+            @memset(self.tf_scratch, 0);
+            const doc_len = scanEventTokens(rec.event, self.query_tokens, self.tf_scratch);
+            self.sess_docs += 1;
+            self.sess_total_len += doc_len;
+
+            var any_match = false;
+            for (self.tf_scratch, 0..) |count, qi| {
+                if (count > 0) {
+                    self.sess_df[qi] += 1;
+                    any_match = true;
+                }
+            }
+            if (!any_match and !self.need_all_for_dense) return;
+
+            const snippet = try makeEventSnippet(self.ca, rec.event, max_snippet_bytes);
+            const text: []const u8 = if (self.need_all_for_dense)
+                try extractEventText(self.ca, rec.event)
+            else
+                "";
+
+            var stdout_blob: ?[]const u8 = null;
+            var stderr_blob: ?[]const u8 = null;
+            if (rec.event == .bash_result) {
+                if (rec.event.bash_result.stdout_blob) |p| stdout_blob = try self.ca.dupe(u8, p);
+                if (rec.event.bash_result.stderr_blob) |p| stderr_blob = try self.ca.dupe(u8, p);
+            }
+
+            const tf_copy: []usize = if (any_match) blk: {
+                const buf = try self.ca.alloc(usize, self.tf_scratch.len);
+                @memcpy(buf, self.tf_scratch);
+                break :blk buf;
+            } else &.{};
+
+            try self.candidates.append(self.ca, .{
+                .session_id = self.sid,
+                .offset = offset,
+                .seq = rec.seq,
+                .turn_id = turn_id,
+                .timestamp_ms = rec.timestamp_ms,
+                .kind = kind,
+                .git_branch = self.session_branch,
+                .text = text,
+                .snippet = snippet,
+                .stdout_blob = stdout_blob,
+                .stderr_blob = stderr_blob,
+                .doc_len = doc_len,
+                .tf = tf_copy,
+            });
+        }
+    };
+
+    for (session_ids) |sid| {
+        if (opts.session_id) |only_sid| {
+            if (!std.mem.eql(u8, sid, only_sid)) continue;
+        }
+        if (opts.exclude_session_id) |skip_sid| {
+            if (std.mem.eql(u8, sid, skip_sid)) continue;
+        }
+
+        const sid_in_arena = try ca.dupe(u8, sid);
+        @memset(sess_df, 0);
+        const start_len = candidates.items.len;
+        const cutoff: ?Candidate = if (is_recent_only and candidates.items.len >= opts.limit)
+            candidates.items[opts.limit - 1]
+        else
+            null;
+
+        var scan_ctx = ScanCtx{
+            .ca = ca,
+            .opts = opts,
+            .sid = sid_in_arena,
+            .is_recent_only = is_recent_only,
+            .need_all_for_dense = need_all_for_dense,
+            .query_tokens = query_tokens.items,
+            .tf_scratch = tf_scratch,
+            .sess_df = sess_df,
+            .candidates = &candidates,
+            .global_cutoff = cutoff,
+        };
+
+        event_log.Log.scanSessionFile(
+            allocator,
+            io,
+            sessions_dir,
+            sid,
+            &read_buf,
+            &line_arena,
+            &scan_ctx,
+            ScanCtx.onRecord,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                candidates.shrinkRetainingCapacity(start_len);
+                _ = line_arena.reset(.retain_capacity);
+                continue;
+            },
+        };
+
+        total_docs += scan_ctx.sess_docs;
+        total_len += scan_ctx.sess_total_len;
+        for (sess_df, 0..) |c, qi| df[qi] += c;
+
+        if (is_recent_only and candidates.items.len >= opts.limit) {
+            std.mem.sort(Candidate, candidates.items, {}, compareNewerCandidate);
+            candidates.shrinkRetainingCapacity(opts.limit);
+        }
+    }
+
+    if (candidates.items.len == 0) return allocator.alloc(Hit, 0);
+
+    if (is_recent_only) {
+        std.mem.sort(Candidate, candidates.items, {}, compareNewerCandidate);
         return materializeHits(allocator, candidates.items, opts.limit, false);
     }
 
-    var query_tokens = try tokenizeUnique(allocator, trimmed_query);
-    defer {
-        for (query_tokens.items) |tok| allocator.free(tok);
-        query_tokens.deinit(allocator);
-    }
-
-    scoreBm25(allocator, candidates.items, query_tokens.items) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-    };
+    scoreBm25(candidates.items, total_docs, total_len, df);
 
     var has_dense = false;
     if (maybe_embedder) |embedder| {
@@ -158,7 +342,7 @@ pub fn searchHybrid(
     }
 
     if (has_dense) {
-        try fuseRrf(allocator, candidates.items);
+        try fuseRrf(ca, candidates.items);
     } else {
         for (candidates.items) |*c| c.combined_score = c.bm25_score;
     }
@@ -172,6 +356,24 @@ pub fn searchHybrid(
     }.better);
 
     return materializeHits(allocator, candidates.items, opts.limit, true);
+}
+
+fn isNewerKey(
+    a_ts: i64,
+    a_sid: []const u8,
+    a_seq: u64,
+    b_ts: i64,
+    b_sid: []const u8,
+    b_seq: u64,
+) bool {
+    if (a_ts != b_ts) return a_ts > b_ts;
+    const ord = std.mem.order(u8, a_sid, b_sid);
+    if (ord != .eq) return ord == .gt;
+    return a_seq > b_seq;
+}
+
+fn compareNewerCandidate(_: void, a: Candidate, b: Candidate) bool {
+    return isNewerKey(a.timestamp_ms, a.session_id, a.seq, b.timestamp_ms, b.session_id, b.seq);
 }
 
 pub fn readEvent(
@@ -287,113 +489,107 @@ pub fn readBashOutput(
     };
 }
 
-fn loadCandidates(
-    allocator: Allocator,
-    io: Io,
-    workspace: Dir,
-    opts: QueryOptions,
-) !std.ArrayList(Candidate) {
-    var out: std.ArrayList(Candidate) = .empty;
-    errdefer {
-        for (out.items) |*c| c.deinit(allocator);
-        out.deinit(allocator);
-    }
+fn hasIndexableText(event: event_log.Event) bool {
+    return switch (event) {
+        .user_request => |r| std.mem.trim(u8, r.text, " \t\r\n").len > 0,
+        .model_reply => |r| std.mem.trim(u8, r.text, " \t\r\n").len > 0 or
+            (if (r.reasoning) |rs| std.mem.trim(u8, rs, " \t\r\n").len > 0 else false),
+        .bash_call, .bash_result, .mcp_call => true,
+        .execution_result => |e| std.mem.trim(u8, e.value, " \t\r\n").len > 0,
+        .mcp_result => |r| std.mem.trim(u8, r.text, " \t\r\n").len > 0,
+        .park_event => |p| if (p.message) |m| m.len > 0 else false,
+        .session_start, .execution, .recall_call, .recall_result, .turn_end => false,
+    };
+}
 
-    const session_ids = try event_log.listSessionIds(allocator, io, workspace);
-    defer {
-        for (session_ids) |id| allocator.free(id);
-        allocator.free(session_ids);
-    }
+fn makeEventSnippet(allocator: Allocator, event: event_log.Event, max_bytes: usize) error{OutOfMemory}![]u8 {
+    const display = try extractDisplayText(allocator, event);
+    defer allocator.free(display);
+    return makeSnippet(allocator, display, max_bytes);
+}
 
-    for (session_ids) |sid| {
-        if (opts.session_id) |only_sid| {
-            if (!std.mem.eql(u8, sid, only_sid)) continue;
+fn scanEventTokens(
+    event: event_log.Event,
+    query_tokens: []const []u8,
+    tf_out: []usize,
+) usize {
+    return switch (event) {
+        .user_request => |r| scanTextTokens(r.text, query_tokens, tf_out),
+        .model_reply => |r| blk: {
+            var total = scanTextTokens(r.text, query_tokens, tf_out);
+            if (r.reasoning) |rs| total += scanTextTokens(rs, query_tokens, tf_out);
+            break :blk total;
+        },
+        .bash_call => |c| blk: {
+            var total = scanTextTokens(c.command, query_tokens, tf_out);
+            if (c.reasoning) |rs| total += scanTextTokens(rs, query_tokens, tf_out);
+            break :blk total;
+        },
+        .bash_result => |r| blk: {
+            var code_buf: [24]u8 = undefined;
+            const code_str = std.fmt.bufPrint(&code_buf, "exit {d}", .{r.exit_code}) catch "exit 0";
+            var total = scanTextTokens(code_str, query_tokens, tf_out);
+            if (r.stdout.len > 0) total += scanTextTokens(r.stdout, query_tokens, tf_out);
+            if (r.stderr.len > 0) total += scanTextTokens(r.stderr, query_tokens, tf_out);
+            break :blk total;
+        },
+        .execution_result => |e| scanTextTokens(e.value, query_tokens, tf_out),
+        .mcp_call => |c| blk: {
+            var total = scanTextTokens(c.server, query_tokens, tf_out);
+            total += scanTextTokens(c.tool, query_tokens, tf_out);
+            total += scanTextTokens(c.arguments_json, query_tokens, tf_out);
+            break :blk total;
+        },
+        .mcp_result => |r| scanTextTokens(r.text, query_tokens, tf_out),
+        .park_event => |p| if (p.message) |m| scanTextTokens(m, query_tokens, tf_out) else 0,
+        .session_start, .execution, .recall_call, .recall_result, .turn_end => 0,
+    };
+}
+
+fn recordTokenSlice(tok: []const u8, query_tokens: []const []u8, tf_out: []usize) usize {
+    if (tok.len == 0) return 0;
+    for (query_tokens, 0..) |qtok, qi| {
+        if (tok.len == qtok.len and std.ascii.eqlIgnoreCase(tok, qtok)) {
+            tf_out[qi] += 1;
         }
-        if (opts.exclude_session_id) |skip_sid| {
-            if (std.mem.eql(u8, sid, skip_sid)) continue;
-        }
+    }
+    return 1;
+}
 
-        var log = event_log.Log.openReadOnly(allocator, io, workspace, sid) catch continue;
-        defer log.close();
+fn scanTextTokens(text: []const u8, query_tokens: []const []u8, tf_out: []usize) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        while (i < text.len and !isIdentChar(text[i])) i += 1;
+        const start = i;
+        while (i < text.len and isIdentChar(text[i])) i += 1;
+        if (i == start) break;
+        const raw = text[start..i];
+        count += recordTokenSlice(raw, query_tokens, tf_out);
 
-        var session_branch: ?[]u8 = null;
-        defer if (session_branch) |b| allocator.free(b);
-
-        for (log.entries.items) |entry| {
-            if (entry.kind == .session_start) {
-                const start_rec = log.read(allocator, entry.offset) catch continue;
-                defer start_rec.deinit();
-                if (start_rec.value.event.session_start.git_branch) |b| {
-                    if (session_branch) |old| allocator.free(old);
-                    session_branch = try allocator.dupe(u8, b);
+        var seg_start: usize = 0;
+        var has_subparts = false;
+        var pos: usize = 0;
+        while (pos < raw.len) : (pos += 1) {
+            if (raw[pos] == '_') {
+                if (pos > seg_start) {
+                    count += recordTokenSlice(raw[seg_start..pos], query_tokens, tf_out);
+                    has_subparts = true;
                 }
+                seg_start = pos + 1;
                 continue;
             }
-            if (!isIndexableKind(entry.kind)) continue;
-            if (opts.kind) |want_kind| {
-                if (entry.kind != want_kind) continue;
+            if (pos > seg_start and std.ascii.isUpper(raw[pos]) and std.ascii.isLower(raw[pos - 1])) {
+                count += recordTokenSlice(raw[seg_start..pos], query_tokens, tf_out);
+                has_subparts = true;
+                seg_start = pos;
             }
-            if (opts.after_ms) |after| {
-                if (entry.timestamp_ms < after) continue;
-            }
-            if (opts.before_ms) |before| {
-                if (entry.timestamp_ms > before) continue;
-            }
-            if (opts.git_branch) |want_branch| {
-                const cur_branch = session_branch orelse continue;
-                if (!std.mem.eql(u8, cur_branch, want_branch)) continue;
-            }
-
-            const parsed = log.read(allocator, entry.offset) catch continue;
-            defer parsed.deinit();
-
-            const text = try extractEventText(allocator, parsed.value.event);
-            if (text.len == 0) {
-                allocator.free(text);
-                continue;
-            }
-            errdefer allocator.free(text);
-            const display_text = try extractDisplayText(allocator, parsed.value.event);
-            errdefer allocator.free(display_text);
-
-            const sid_copy = try allocator.dupe(u8, sid);
-            errdefer allocator.free(sid_copy);
-            const branch_copy: ?[]u8 = if (session_branch) |b| try allocator.dupe(u8, b) else null;
-            errdefer if (branch_copy) |b| allocator.free(b);
-
-            var stdout_blob: ?[]u8 = null;
-            errdefer if (stdout_blob) |p| allocator.free(p);
-            var stderr_blob: ?[]u8 = null;
-            errdefer if (stderr_blob) |p| allocator.free(p);
-            if (parsed.value.event == .bash_result) {
-                if (parsed.value.event.bash_result.stdout_blob) |p| stdout_blob = try allocator.dupe(u8, p);
-                if (parsed.value.event.bash_result.stderr_blob) |p| stderr_blob = try allocator.dupe(u8, p);
-            }
-
-            var tokens = try tokenizeAll(allocator, text);
-            errdefer {
-                for (tokens.items) |tok| allocator.free(tok);
-                tokens.deinit(allocator);
-            }
-
-            try out.append(allocator, .{
-                .session_id = sid_copy,
-                .offset = entry.offset,
-                .seq = entry.seq,
-                .turn_id = entry.turn_id,
-                .timestamp_ms = entry.timestamp_ms,
-                .kind = entry.kind,
-                .git_branch = branch_copy,
-                .text = text,
-                .display_text = display_text,
-                .stdout_blob = stdout_blob,
-                .stderr_blob = stderr_blob,
-                .tokens = tokens,
-            });
+        }
+        if (has_subparts and seg_start < raw.len) {
+            count += recordTokenSlice(raw[seg_start..], query_tokens, tf_out);
         }
     }
-
-    return out;
+    return count;
 }
 
 fn isIndexableKind(kind: std.meta.Tag(event_log.Event)) bool {
@@ -406,7 +602,10 @@ fn isIndexableKind(kind: std.meta.Tag(event_log.Event)) bool {
 pub fn extractDisplayText(allocator: Allocator, event: event_log.Event) error{OutOfMemory}![]u8 {
     return switch (event) {
         .bash_call => |c| std.fmt.allocPrint(allocator, "$ {s}", .{std.mem.trim(u8, c.command, " \t\r\n")}),
-        .mcp_call => |c| std.fmt.allocPrint(allocator, "◇ {s}.{s}", .{ c.server, c.tool }),
+        .mcp_call => |c| if (std.ascii.eqlIgnoreCase(c.server, "simplex"))
+            std.fmt.allocPrint(allocator, "◇ {s}", .{c.tool})
+        else
+            std.fmt.allocPrint(allocator, "◇ {s}.{s}", .{ c.server, c.tool }),
         .mcp_result => |r| blk: {
             const trimmed = std.mem.trim(u8, r.text, " \t\r\n");
             const prefix = if (r.ok) "ok" else "error";
@@ -474,40 +673,26 @@ fn extractEventText(allocator: Allocator, event: event_log.Event) error{OutOfMem
     };
 }
 
-fn scoreBm25(allocator: Allocator, candidates: []Candidate, query_tokens: []const []u8) error{OutOfMemory}!void {
-    if (candidates.len == 0 or query_tokens.len == 0) return;
+fn scoreBm25(
+    candidates: []Candidate,
+    total_docs: usize,
+    total_len: usize,
+    df: []const usize,
+) void {
+    if (candidates.len == 0 or total_docs == 0 or df.len == 0) return;
 
-    var total_len: usize = 0;
-    for (candidates) |c| total_len += c.tokens.items.len;
-    const avg_dl: f64 = if (total_len > 0) @as(f64, @floatFromInt(total_len)) / @as(f64, @floatFromInt(candidates.len)) else 1.0;
-    const n_docs: f64 = @floatFromInt(candidates.len);
-
-    var df = try allocator.alloc(usize, query_tokens.len);
-    defer allocator.free(df);
-    @memset(df, 0);
-
-    for (candidates) |c| {
-        for (query_tokens, 0..) |qtok, qi| {
-            for (c.tokens.items) |dtok| {
-                if (std.mem.eql(u8, dtok, qtok)) {
-                    df[qi] += 1;
-                    break;
-                }
-            }
-        }
-    }
+    const avg_dl: f64 = if (total_len > 0)
+        @as(f64, @floatFromInt(total_len)) / @as(f64, @floatFromInt(total_docs))
+    else
+        1.0;
+    const n_docs: f64 = @floatFromInt(total_docs);
 
     for (candidates) |*c| {
-        const dl: f64 = @floatFromInt(c.tokens.items.len);
-        if (dl == 0) continue;
+        if (c.doc_len == 0 or c.tf.len == 0) continue;
+        const dl: f64 = @floatFromInt(c.doc_len);
         var score: f64 = 0;
-        for (query_tokens, 0..) |qtok, qi| {
-            if (df[qi] == 0) continue;
-            var tf: usize = 0;
-            for (c.tokens.items) |dtok| {
-                if (std.mem.eql(u8, dtok, qtok)) tf += 1;
-            }
-            if (tf == 0) continue;
+        for (c.tf, 0..) |tf, qi| {
+            if (tf == 0 or df[qi] == 0) continue;
             const df_f: f64 = @floatFromInt(df[qi]);
             const tf_f: f64 = @floatFromInt(tf);
             const idf = @log(1.0 + (n_docs - df_f + 0.5) / (df_f + 0.5));
@@ -631,7 +816,7 @@ fn materializeHits(
         errdefer allocator.free(sid);
         const branch: ?[]u8 = if (c.git_branch) |b| try allocator.dupe(u8, b) else null;
         errdefer if (branch) |b| allocator.free(b);
-        const snippet = try makeSnippet(allocator, c.display_text, max_snippet_bytes);
+        const snippet = try allocator.dupe(u8, c.snippet);
         errdefer allocator.free(snippet);
         const stdout_blob: ?[]u8 = if (c.stdout_blob) |p| try allocator.dupe(u8, p) else null;
         errdefer if (stdout_blob) |p| allocator.free(p);
@@ -940,4 +1125,62 @@ test "hybrid recall combines optional dense embeddings with strict cosine floor 
         allocator.free(abstain_hits);
     }
     try std.testing.expectEqual(@as(usize, 0), abstain_hits.len);
+}
+
+test "streaming tokenizer matches tokenizeAll and empty-query recency handles exact-limit sessions and corrupt logs" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const sample = "Fix SessionWriter lock_timeout and httpClient_retryCount!";
+    var all_tokens = try tokenizeAll(allocator, sample);
+    defer {
+        for (all_tokens.items) |t| allocator.free(t);
+        all_tokens.deinit(allocator);
+    }
+
+    var qtoks = try tokenizeUnique(allocator, "session writer timeout retry");
+    defer {
+        for (qtoks.items) |t| allocator.free(t);
+        qtoks.deinit(allocator);
+    }
+    const tf = try allocator.alloc(usize, qtoks.items.len);
+    defer allocator.free(tf);
+    @memset(tf, 0);
+
+    const streamed_count = scanTextTokens(sample, qtoks.items, tf);
+    try std.testing.expectEqual(all_tokens.items.len, streamed_count);
+    for (qtoks.items, 0..) |qt, qi| {
+        var expected_tf: usize = 0;
+        for (all_tokens.items) |dt| {
+            if (std.mem.eql(u8, dt, qt)) expected_tf += 1;
+        }
+        try std.testing.expectEqual(expected_tf, tf[qi]);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer_a = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "m1" });
+    defer writer_a.close();
+    _ = try writer_a.append(.{ .user_request = .{ .text = "first older msg" } });
+    _ = try writer_a.append(.{ .user_request = .{ .text = "second older msg" } });
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".simplex/sessions/corrupt-session.jsonl",
+        .data = "not valid crc or json\n",
+    });
+
+    io.sleep(.fromMilliseconds(5), .awake) catch {};
+    var writer_b = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "m2" });
+    defer writer_b.close();
+    const newest_off = try writer_b.append(.{ .user_request = .{ .text = "newest healthy msg" } });
+
+    const recent = try search(allocator, io, tmp.dir, .{ .query = "", .limit = 2 });
+    defer {
+        for (recent) |h| h.deinit(allocator);
+        allocator.free(recent);
+    }
+    try std.testing.expectEqual(@as(usize, 2), recent.len);
+    try std.testing.expectEqual(newest_off, recent[0].offset);
+    try std.testing.expectEqualStrings("newest healthy msg", recent[0].snippet);
 }

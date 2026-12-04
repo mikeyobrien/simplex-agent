@@ -226,7 +226,10 @@ pub fn validateKeyValue(key: []const u8, value: []const u8) UpdateError!void {
         .tool_reasoning_lines => parseToolReasoningLines(value) != null,
         .reasoning => parseBoolSetting(value) != null,
         .effort => parseEffortSetting(value) != .invalid,
-        .provider => std.ascii.eqlIgnoreCase(value, "chatgpt") or std.ascii.eqlIgnoreCase(value, "openai"),
+        .provider => std.ascii.eqlIgnoreCase(value, "chatgpt") or
+            std.ascii.eqlIgnoreCase(value, "openai") or
+            std.ascii.eqlIgnoreCase(value, "agy") or
+            std.ascii.eqlIgnoreCase(value, "agy-acp"),
         .model, .base_url => std.mem.trim(u8, value, " \t\r\n").len > 0,
     };
     if (!valid) return error.InvalidValue;

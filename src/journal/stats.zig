@@ -473,8 +473,8 @@ fn accumulateSession(
     report: *Report,
     maps: *BreakdownMaps,
 ) !void {
-    var log = event_log.Log.openSharedReadOnly(allocator, io, workspace, sid) catch |err| switch (err) {
-        error.FileNotFound, error.WouldBlock, error.CorruptLog => return,
+    var log = event_log.Log.openReadOnly(allocator, io, workspace, sid) catch |err| switch (err) {
+        error.FileNotFound, error.CorruptLog => return,
         else => return err,
     };
     defer log.close();
@@ -826,4 +826,43 @@ test "modelReplyDelta subtracts ttft only when elapsed exceeds ttft by at least 
     const no_usage = modelReplyDelta(150, 300, null);
     try std.testing.expectEqual(@as(u64, 1), no_usage.ttft_samples);
     try std.testing.expectEqual(@as(u64, 0), no_usage.tps_samples);
+}
+
+test "collect(.session) reads an actively locked SessionWriter journal" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+        .provider = "agy",
+        .model = "gemini-4-neon",
+    });
+    defer writer.close();
+
+    const req = try writer.append(.{ .user_request = .{ .text = "hi" } });
+    _ = try writer.append(.{ .model_reply = .{
+        .model = "gemini-4-neon",
+        .provider = "agy",
+        .kind = .answer,
+        .text = "hello",
+        .request = req,
+        .usage = .{ .prompt_tokens = 120, .completion_tokens = 30 },
+        .elapsed_ms = 600,
+        .ttft_ms = 100,
+        .final = true,
+    } });
+
+    const rep = try collect(allocator, io, tmp.dir, .{
+        .scope = .session,
+        .active_session_id = writer.currentSessionId(),
+    });
+    defer rep.deinit(allocator);
+
+    try std.testing.expectEqual(@as(u64, 1), rep.lifetime.sessions);
+    try std.testing.expectEqual(@as(u64, 1), rep.lifetime.turns);
+    try std.testing.expectEqual(@as(u64, 120), rep.lifetime.tokens_in);
+    try std.testing.expectEqual(@as(u64, 30), rep.lifetime.tokens_out);
+    try std.testing.expectEqual(@as(usize, 1), rep.providers.len);
+    try std.testing.expectEqualStrings("agy", rep.providers[0].name);
 }

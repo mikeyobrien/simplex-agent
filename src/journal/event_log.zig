@@ -557,6 +557,81 @@ pub const Log = struct {
         return openSessionFile(allocator, io, workspace, session_id, .read_only_shared);
     }
 
+    pub fn openSessionsDirReadOnly(io: Io, workspace: Dir) !Dir {
+        const simplex = try workspace.openDir(io, simplex_dir_name, .{ .follow_symlinks = false });
+        defer simplex.close(io);
+        return simplex.openDir(io, sessions_dir_name, .{ .follow_symlinks = false });
+    }
+
+    pub fn scanSessionFile(
+        allocator: Allocator,
+        io: Io,
+        sessions_dir: Dir,
+        session_id: []const u8,
+        read_buf: *std.ArrayList(u8),
+        line_arena: *std.heap.ArenaAllocator,
+        ctx: anytype,
+        comptime onRecord: fn (@TypeOf(ctx), Offset, Record) anyerror!void,
+    ) !void {
+        if (!isValidSessionId(session_id)) return error.InvalidSessionId;
+        var fname_buf: [160]u8 = undefined;
+        const filename = try std.fmt.bufPrint(&fname_buf, "{s}{s}", .{ session_id, session_file_ext });
+        const file = try sessions_dir.openFile(io, filename, .{
+            .mode = .read_only,
+            .lock = .none,
+            .follow_symlinks = false,
+        });
+        defer file.close(io);
+
+        const len = try file.length(io);
+        if (len == 0) return;
+
+        const max_line_bytes = max_payload + crc_header_len + 1;
+        const read_chunk_size: usize = 128 * 1024;
+        read_buf.clearRetainingCapacity();
+
+        var file_pos: Offset = 0;
+        var record_offset: Offset = 0;
+        while (file_pos < len) {
+            const avail_cap = if (read_buf.capacity > read_buf.items.len) read_buf.capacity - read_buf.items.len else 0;
+            const desired = if (avail_cap >= 4096) avail_cap else read_chunk_size;
+            const to_read: usize = @intCast(@min(len - file_pos, desired));
+            try read_buf.ensureUnusedCapacity(allocator, to_read);
+            const dest = read_buf.unusedCapacitySlice()[0..to_read];
+            const got = try file.readPositionalAll(io, dest, file_pos);
+            if (got == 0) break;
+            read_buf.items.len += got;
+            file_pos += got;
+
+            var consumed: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, read_buf.items, consumed, '\n')) |nl_idx| {
+                const raw_line = read_buf.items[consumed..nl_idx];
+                const line_len = (nl_idx - consumed) + 1;
+                if (raw_line.len == 0 or line_len > max_line_bytes) return error.CorruptLog;
+                _ = try verifyLine(raw_line);
+                const rec = std.json.parseFromSliceLeaky(Record, line_arena.allocator(), raw_line, .{
+                    .allocate = .alloc_if_needed,
+                    .ignore_unknown_fields = true,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.CorruptLog,
+                };
+                try onRecord(ctx, record_offset, rec);
+                _ = line_arena.reset(.retain_capacity);
+                record_offset += line_len;
+                consumed = nl_idx + 1;
+            }
+            if (consumed > 0) {
+                const remaining = read_buf.items.len - consumed;
+                if (remaining > 0) {
+                    std.mem.copyForwards(u8, read_buf.items[0..remaining], read_buf.items[consumed..]);
+                }
+                read_buf.shrinkRetainingCapacity(remaining);
+            }
+            if (read_buf.items.len > max_line_bytes) return error.CorruptLog;
+        }
+    }
+
     const OpenMode = enum {
         create_new,
         open_or_create,

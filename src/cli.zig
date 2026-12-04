@@ -41,6 +41,7 @@ fn loadOAuthConfig(environ_map: *const std.process.Environ.Map) chatgpt_oauth_mo
 pub const CliCommand = enum {
     chat,
     config,
+    mcp_serve,
     login,
     login_no_browser,
     logout,
@@ -59,6 +60,8 @@ pub const ChatFlags = struct {
     tool_reasoning_lines: ?usize = null,
     show_reasoning: ?bool = null,
     effort: ?EffortFlag = null,
+    provider: ?[]const u8 = null,
+    prompt: ?[]const u8 = null,
 };
 
 pub const EffectiveOptions = struct {
@@ -74,6 +77,10 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
     const first = args[1];
 
     if (std.mem.eql(u8, first, "config")) return .config;
+    if (std.mem.eql(u8, first, "mcp")) {
+        if (args.len == 3 and std.mem.eql(u8, args[2], "serve")) return .mcp_serve;
+        return .help;
+    }
     if (std.mem.eql(u8, first, "login")) {
         return if (hasFlag(args[2..], "--no-browser")) .login_no_browser else .login;
     }
@@ -130,6 +137,16 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
                 .level => |effort| .{ .level = effort },
                 .invalid => return null,
             };
+            continue;
+        }
+        if (consumeFlagValue(args, &i, "--provider")) |raw| {
+            if (!isValidProviderName(raw)) return null;
+            flags.provider = raw;
+            continue;
+        }
+        if (consumeFlagValue(args, &i, "--prompt") orelse consumeFlagValue(args, &i, "-p")) |raw| {
+            if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return null;
+            flags.prompt = raw;
             continue;
         }
         if (std.mem.eql(u8, args[i], "--reasoning")) {
@@ -278,6 +295,26 @@ pub const ActiveProvider = struct {
     }
 };
 
+pub fn isAgyProviderName(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "agy") or std.ascii.eqlIgnoreCase(name, "agy-acp");
+}
+
+pub fn isValidProviderName(name: []const u8) bool {
+    return isAgyProviderName(name) or
+        std.ascii.eqlIgnoreCase(name, "chatgpt") or
+        std.ascii.eqlIgnoreCase(name, "openai") or
+        std.ascii.eqlIgnoreCase(name, "auto");
+}
+
+pub fn wantsAgyProvider(
+    flags: ChatFlags,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
+) bool {
+    const raw = flags.provider orelse environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider orelse return false;
+    return isAgyProviderName(raw);
+}
+
 pub fn selectProvider(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -285,7 +322,22 @@ pub fn selectProvider(
     cfg: *const config_mod.LoadedConfig,
     auth_path: ?[]const u8,
 ) !ActiveProvider {
-    const requested = environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider;
+    return selectProviderWithOverride(allocator, io, environ_map, cfg, auth_path, null);
+}
+
+pub fn selectProviderWithOverride(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
+    auth_path: ?[]const u8,
+    provider_override: ?[]const u8,
+) !ActiveProvider {
+    const raw_requested = provider_override orelse environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider;
+    const requested: ?[]const u8 = if (raw_requested) |name|
+        if (isAgyProviderName(name) or std.ascii.eqlIgnoreCase(name, "auto")) null else name
+    else
+        null;
     const has_explicit_base_url = environ_map.get("SIMPLEX_BASE_URL") != null or
         environ_map.get("SIMPLE_AGENT_BASE_URL") != null or
         cfg.base_url != null;
@@ -471,6 +523,9 @@ pub fn runAuthCommand(
             \\  simplex-agent --tool-reasoning <mode>      Set tool reasoning (single_line, codeshape)
             \\  simplex-agent --tool-reasoning-lines <n>   Max collapsed reasoning lines (0 = unlimited)
             \\  simplex-agent --effort <level>             Set reasoning effort (none, minimal, low, medium, high, xhigh)
+            \\  simplex-agent --provider <name>            Set provider (agy, chatgpt, openai, auto)
+            \\  simplex-agent -p, --prompt <text>          Run a single prompt headlessly and exit
+            \\  simplex-agent mcp serve                    Run Simplex stdio MCP server (codemode, recall, proxied MCPs)
             \\  simplex-agent config [set|unset] [...]     Show or edit .simplex/config.json
             \\  simplex-agent login                        Sign in with ChatGPT OAuth
             \\  simplex-agent login --no-browser           Print OAuth URL without opening browser
@@ -478,6 +533,8 @@ pub fn runAuthCommand(
             \\  simplex-agent logout                       Remove stored ChatGPT credentials
             \\
             \\Environment:
+            \\  SIMPLEX_PROVIDER=agy|chatgpt|openai|auto
+            \\  SIMPLEX_AGY_BIN=/path/to/agy
             \\  SIMPLEX_LAYOUT=ordinary|clause_breaks|codeshape|calm
             \\  SIMPLEX_REASONING=on|off
             \\  SIMPLEX_TOOL_REASONING=single_line|codeshape
@@ -546,7 +603,7 @@ pub fn runAuthCommand(
                 try printStdout(io, "ChatGPT OAuth: not signed in. Run `simplex-agent login`.\n");
             }
         },
-        .chat, .config, .help => unreachable,
+        .chat, .config, .mcp_serve, .help => unreachable,
     }
 }
 
@@ -569,4 +626,17 @@ test "parses --tool-reasoning CLI flags for chat mode and rejects invalid values
     const effort_args = [_][:0]const u8{ "simplex-agent", "--effort", "high" };
     try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&effort_args));
     try std.testing.expectEqual(provider_mod.ReasoningEffort.high, parseChatFlags(effort_args[1..]).?.effort.?.level);
+
+    const provider_args = [_][:0]const u8{ "simplex-agent", "--provider", "agy" };
+    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&provider_args));
+    try std.testing.expectEqualStrings("agy", parseChatFlags(provider_args[1..]).?.provider.?);
+
+    const mcp_serve_args = [_][:0]const u8{ "simplex-agent", "mcp", "serve" };
+    try std.testing.expectEqual(CliCommand.mcp_serve, parseCliCommand(&mcp_serve_args));
+
+    const prompt_args = [_][:0]const u8{ "simplex-agent", "--provider", "openai", "-p", "solve task" };
+    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&prompt_args));
+    const parsed_prompt = parseChatFlags(prompt_args[1..]).?;
+    try std.testing.expectEqualStrings("openai", parsed_prompt.provider.?);
+    try std.testing.expectEqualStrings("solve task", parsed_prompt.prompt.?);
 }

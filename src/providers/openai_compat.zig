@@ -284,8 +284,16 @@ pub fn encodeChatRequest(
         jw.write(effort.wireName()) catch return error.OutOfMemory;
     }
 
+    const streaming = request.stream_sink != null;
     jw.objectField("stream") catch return error.OutOfMemory;
-    jw.write(request.stream_sink != null) catch return error.OutOfMemory;
+    jw.write(streaming) catch return error.OutOfMemory;
+    if (streaming) {
+        jw.objectField("stream_options") catch return error.OutOfMemory;
+        jw.beginObject() catch return error.OutOfMemory;
+        jw.objectField("include_usage") catch return error.OutOfMemory;
+        jw.write(true) catch return error.OutOfMemory;
+        jw.endObject() catch return error.OutOfMemory;
+    }
     jw.endObject() catch return error.OutOfMemory;
 
     return out.toOwnedSlice();

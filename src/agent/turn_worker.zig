@@ -1,4 +1,6 @@
 const std = @import("std");
+const acp_client = @import("../acp/client.zig");
+const acp_protocol = @import("../acp/protocol.zig");
 const app_mod = @import("../tui/app.zig");
 const block_stream = @import("../codeshape/block_stream.zig");
 const chat_mod = @import("chat.zig");
@@ -25,9 +27,7 @@ const UiUpdate = chat_mod.UiUpdate;
 const WakePipe = wake_pipe_mod.WakePipe;
 
 const max_parking_nudges = chat_mod.max_parking_nudges;
-const max_codemode_executions = chat_mod.max_codemode_executions;
 const parking_limit_message = chat_mod.parking_limit_message;
-const codemode_limit_message = chat_mod.codemode_limit_message;
 const log_write_message = chat_mod.log_write_message;
 const isCodemodeTools = chat_mod.isCodemodeTools;
 const validateAndRecordCallIds = chat_mod.validateAndRecordCallIds;
@@ -76,11 +76,14 @@ const ActiveTurn = struct {
     produced_messages: std.ArrayList(OwnedMessage) = .empty,
     journal: ?*event_log.SessionWriter,
     mcp: ?*mcp_manager.Manager = null,
+    acp: ?*acp_client.AcpClient = null,
     request_offset: ?event_log.Offset = null,
     inbox: std.ArrayList([]u8) = .empty,
+    model_parked_count: usize = 0,
     notify_write_fd: std.posix.fd_t,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    closing: bool = false,
     mutex: std.Io.Mutex = .init,
     reasoning_stream: BlockStreamBuffer = .{},
     notified_thinking: bool = false,
@@ -211,6 +214,7 @@ const ActiveTurn = struct {
     fn drainInboxInto(
         self: *ActiveTurn,
         working: *std.ArrayList(OwnedMessage),
+        remaining_parked: usize,
     ) error{OutOfMemory}!bool {
         self.mutex.lockUncancelable(self.io);
         const drained = self.inbox.toOwnedSlice(self.allocator) catch |err| {
@@ -234,6 +238,30 @@ const ActiveTurn = struct {
             working.appendAssumeCapacity(msg);
             self.produced_messages.appendAssumeCapacity(copy);
         }
+        _ = self.pushUiUpdate(.{ .parked_count = remaining_parked });
+        return true;
+    }
+
+    fn setModelParkedCount(self: *ActiveTurn, count: usize) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.model_parked_count = count;
+        return self.model_parked_count + self.inbox.items.len;
+    }
+
+    fn popNextInboxMessage(self: *ActiveTurn) struct { text: ?[]u8, remaining: usize } {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.inbox.items.len == 0) return .{ .text = null, .remaining = self.model_parked_count };
+        const text = self.inbox.orderedRemove(0);
+        return .{ .text = text, .remaining = self.model_parked_count + self.inbox.items.len };
+    }
+
+    fn tryBeginCloseIfInboxEmpty(self: *ActiveTurn) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.inbox.items.len > 0) return false;
+        self.closing = true;
         return true;
     }
 
@@ -331,7 +359,8 @@ const ActiveTurn = struct {
             defer exec.deinit(self.allocator);
 
             if (std.mem.eql(u8, call.name, "park")) {
-                if (!self.pushUiUpdate(.{ .parked_count = parking_lot.count() })) return error.OutOfMemory;
+                const total_parked = self.setModelParkedCount(parking_lot.count());
+                if (!self.pushUiUpdate(.{ .parked_count = total_parked })) return error.OutOfMemory;
             }
 
             const done_card = try tools_mod.makeFinishedCard(self.allocator, call, exec);
@@ -390,6 +419,9 @@ const ActiveTurn = struct {
     }
 
     fn runLoop(self: *ActiveTurn, model_calls: *usize) TurnError!ChatResponse {
+        if (self.acp) |acp| {
+            return self.runAcpTurn(acp, model_calls);
+        }
         var parking_lot = tools_mod.ParkingLot{};
         defer parking_lot.deinit(self.allocator);
 
@@ -404,13 +436,12 @@ const ActiveTurn = struct {
         }
 
         var parking_nudges: usize = 0;
-        var codemode_executions: usize = 0;
         var used_call_ids: std.StringHashMapUnmanaged(void) = .empty;
         defer freeUsedCallIds(self.allocator, &used_call_ids);
         while (true) {
             if (self.cancelled.load(.acquire)) return error.Cancelled;
 
-            _ = try self.drainInboxInto(&working);
+            _ = try self.drainInboxInto(&working, parking_lot.count());
             self.resetStreamBuffer();
 
             const wire = try toWireMessages(self.allocator, self.system_prompt, working.items);
@@ -449,8 +480,11 @@ const ActiveTurn = struct {
                 try validateAndRecordCallIds(self.allocator, &used_call_ids, response.tool_calls);
             }
             const lot_non_empty = parking_lot.count() > 0;
-            const inbox_waiting = self.hasPendingInbox();
-            const is_final = response.tool_calls.len == 0 and !inbox_waiting and !lot_non_empty;
+            const is_final = if (response.tool_calls.len == 0 and !lot_non_empty)
+                self.tryBeginCloseIfInboxEmpty()
+            else
+                false;
+            const inbox_waiting = !is_final and self.hasPendingInbox();
             const reply = try self.recordReply(response, reply_elapsed_ms, reply_ttft_ms, is_final);
 
             if (response.tool_calls.len == 0) {
@@ -465,7 +499,7 @@ const ActiveTurn = struct {
                     const content = try self.allocator.dupe(u8, response.text);
                     try self.appendTurnMessage(&working, try OwnedMessage.create(self.allocator, .assistant, content, &.{}, null, null));
                 }
-                if (inbox_waiting) _ = try self.drainInboxInto(&working);
+                if (inbox_waiting) _ = try self.drainInboxInto(&working, parking_lot.count());
                 if (lot_non_empty) {
                     parking_nudges += 1;
                     if (parking_nudges > max_parking_nudges) break;
@@ -505,76 +539,68 @@ const ActiveTurn = struct {
                     }
                     continue;
                 }
-                if (codemode_executions >= max_codemode_executions) {
-                    const model_copy = try self.allocator.dupe(u8, response.model);
-                    errdefer self.allocator.free(model_copy);
-                    const text_copy = try self.allocator.dupe(u8, codemode_limit_message);
-                    return .{
-                        .model = model_copy,
-                        .text = text_copy,
-                    };
-                }
-                codemode_executions += 1;
 
                 const call = response.tool_calls[0];
-                const code = (try codemode_mod.extractCodemodeCode(self.allocator, call.arguments)).?;
-                defer self.allocator.free(code);
+                if (std.mem.eql(u8, call.name, "codemode")) {
+                    const code = (try codemode_mod.extractCodemodeCode(self.allocator, call.arguments)).?;
+                    defer self.allocator.free(code);
 
-                const exec_off: ?event_log.Offset = if (self.journal) |writer|
-                    try writer.append(.{ .execution = .{ .reply = reply.? } })
-                else
-                    null;
+                    const exec_off: ?event_log.Offset = if (self.journal) |writer|
+                        try writer.append(.{ .execution = .{ .reply = reply.? } })
+                    else
+                        null;
 
-                const start_card = try tools_mod.makeRunningCard(self.allocator, self.io, call);
-                if (!self.pushUiUpdate(.{ .tool_started = start_card })) return error.OutOfMemory;
+                    const start_card = try tools_mod.makeRunningCard(self.allocator, self.io, call);
+                    if (!self.pushUiUpdate(.{ .tool_started = start_card })) return error.OutOfMemory;
 
-                const exec_res = try codemode_mod.execute(self.allocator, self.io, code, .{
-                    .workspace = if (self.journal) |writer| writer.workspace else null,
-                    .journal = self.journal,
-                    .execution_offset = exec_off,
-                    .call_id = call.id,
-                    .cancelled = &self.cancelled,
-                    .mcp = self.mcp,
-                    .observer = .{
-                        .ctx = self,
-                        .onToolStarted = ActiveTurn.onNestedToolStarted,
-                        .onToolFinished = ActiveTurn.onNestedToolFinished,
-                    },
-                });
-                defer exec_res.deinit(self.allocator);
+                    const exec_res = try codemode_mod.execute(self.allocator, self.io, code, .{
+                        .workspace = if (self.journal) |writer| writer.workspace else null,
+                        .journal = self.journal,
+                        .execution_offset = exec_off,
+                        .call_id = call.id,
+                        .cancelled = &self.cancelled,
+                        .mcp = self.mcp,
+                        .observer = .{
+                            .ctx = self,
+                            .onToolStarted = ActiveTurn.onNestedToolStarted,
+                            .onToolFinished = ActiveTurn.onNestedToolFinished,
+                        },
+                    });
+                    defer exec_res.deinit(self.allocator);
 
-                if (self.journal) |writer| {
-                    _ = try writer.append(.{ .execution_result = .{
-                        .execution = exec_off.?,
-                        .value = exec_res.value,
-                        .failed = exec_res.failed,
-                        .invoked_recall = exec_res.invoked_recall,
+                    if (self.journal) |writer| {
+                        _ = try writer.append(.{ .execution_result = .{
+                            .execution = exec_off.?,
+                            .value = exec_res.value,
+                            .failed = exec_res.failed,
+                            .invoked_recall = exec_res.invoked_recall,
+                            .elapsed_ms = exec_res.elapsed_ms,
+                            .bash_calls = exec_res.bash_calls,
+                        } });
+                    }
+
+                    const output_json = try formatCodemodeToolOutput(self.allocator, exec_res);
+                    defer self.allocator.free(output_json);
+
+                    const done_card = try tools_mod.makeFinishedCard(self.allocator, call, .{
+                        .output_json = output_json,
+                        .output_preview = exec_res.value,
+                        .ok = !exec_res.failed,
                         .elapsed_ms = exec_res.elapsed_ms,
-                        .bash_calls = exec_res.bash_calls,
-                    } });
+                    });
+                    if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
+
+                    const message: OwnedMessage = blk: {
+                        const content = try self.allocator.dupe(u8, output_json);
+                        errdefer self.allocator.free(content);
+                        const tool_call_id = try self.allocator.dupe(u8, call.id);
+                        errdefer self.allocator.free(tool_call_id);
+                        const tool_name = try self.allocator.dupe(u8, call.name);
+                        break :blk try OwnedMessage.create(self.allocator, .tool, content, &.{}, tool_call_id, tool_name);
+                    };
+                    try self.appendTurnMessage(&working, message);
+                    continue;
                 }
-
-                const output_json = try formatCodemodeToolOutput(self.allocator, exec_res);
-                defer self.allocator.free(output_json);
-
-                const done_card = try tools_mod.makeFinishedCard(self.allocator, call, .{
-                    .output_json = output_json,
-                    .output_preview = exec_res.value,
-                    .ok = !exec_res.failed,
-                    .elapsed_ms = exec_res.elapsed_ms,
-                });
-                if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
-
-                const message: OwnedMessage = blk: {
-                    const content = try self.allocator.dupe(u8, output_json);
-                    errdefer self.allocator.free(content);
-                    const tool_call_id = try self.allocator.dupe(u8, call.id);
-                    errdefer self.allocator.free(tool_call_id);
-                    const tool_name = try self.allocator.dupe(u8, call.name);
-                    break :blk try OwnedMessage.create(self.allocator, .tool, content, &.{}, tool_call_id, tool_name);
-                };
-                try self.appendTurnMessage(&working, message);
-                continue;
             }
 
             const bash_journal: ?tools_mod.BashJournal = if (self.journal) |writer| .{
@@ -591,6 +617,180 @@ const ActiveTurn = struct {
             .model = model_copy,
             .text = text_copy,
         };
+    }
+
+    fn runAcpTurn(self: *ActiveTurn, acp: *acp_client.AcpClient, model_calls: *usize) TurnError!ChatResponse {
+        if (self.cancelled.load(.acquire)) return error.Cancelled;
+        if (self.messages.len == 0) return error.InvalidResponse;
+
+        var parking_lot = tools_mod.ParkingLot{};
+        defer parking_lot.deinit(self.allocator);
+        var parking_nudges: usize = 0;
+
+        var current_prompt = try buildAcpPromptText(self.allocator, self.messages, acp.last_synced_history_len);
+        defer self.allocator.free(current_prompt);
+        var synced_history_count: usize = self.messages.len;
+
+        while (true) {
+            if (self.cancelled.load(.acquire)) return error.Cancelled;
+
+            var tracker = AcpTurnTracker{
+                .turn = self,
+                .parking_lot = &parking_lot,
+                .synced_history_count = &synced_history_count,
+            };
+            defer tracker.deinit();
+
+            self.resetStreamBuffer();
+            const call_started = std.Io.Clock.awake.now(self.io);
+            model_calls.* += 1;
+            self.mutex.lockUncancelable(self.io);
+            self.call_started_ts = call_started;
+            self.first_token_ms = null;
+            self.mutex.unlock(self.io);
+
+            const outcome = acp.prompt(self.allocator, current_prompt, &self.cancelled, .{
+                .ctx = &tracker,
+                .onReasoningDelta = AcpTurnTracker.onReasoningDelta,
+                .onMessageDelta = AcpTurnTracker.onMessageDelta,
+                .onToolUpdate = AcpTurnTracker.onToolUpdate,
+                .onNestedToolStarted = AcpTurnTracker.onNestedToolStarted,
+                .onNestedToolFinished = AcpTurnTracker.onNestedToolFinished,
+                .pollSteerMessage = AcpTurnTracker.pollSteerMessage,
+            }) catch |err| {
+                return switch (err) {
+                    error.Cancelled => error.Cancelled,
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.InvalidResponse => error.InvalidResponse,
+                    error.SpawnFailed, error.WriteFailed, error.ServerExited, error.Timeout, error.InvalidModel, error.RpcError => error.Unavailable,
+                };
+            };
+            defer outcome.deinit(self.allocator);
+
+            if (self.cancelled.load(.acquire)) return error.Cancelled;
+
+            const lot_non_empty = parking_lot.count() > 0;
+            const is_final = if (!lot_non_empty) self.tryBeginCloseIfInboxEmpty() else false;
+            const journal_response = ChatResponse{
+                .model = outcome.model,
+                .text = outcome.text,
+                .reasoning = outcome.reasoning,
+                .usage = outcome.usage orelse .{},
+            };
+            const reply_off = try self.recordReply(journal_response, outcome.elapsed_ms, outcome.ttft_ms, is_final);
+            if (tracker.tools.items.len > 0) {
+                if (self.journal) |writer| {
+                    if (reply_off) |r_off| {
+                        try mirrorAcpToolsToJournal(self.allocator, self.io, writer, r_off, tracker.tools.items, outcome.elapsed_ms);
+                    }
+                }
+            }
+
+            const display_text = if (tracker.flushed_any_prose)
+                tracker.segment_text.items
+            else
+                outcome.text;
+
+            if (is_final) {
+                acp.last_synced_history_len = synced_history_count + 1;
+                const model_copy = try self.allocator.dupe(u8, outcome.model);
+                errdefer self.allocator.free(model_copy);
+                const text_copy = try self.allocator.dupe(u8, display_text);
+                errdefer self.allocator.free(text_copy);
+                const reasoning_copy: ?[]u8 = if (tracker.had_tool_calls)
+                    null
+                else if (outcome.reasoning) |r|
+                    try self.allocator.dupe(u8, r)
+                else
+                    null;
+                return .{
+                    .model = model_copy,
+                    .text = text_copy,
+                    .reasoning = reasoning_copy,
+                    .usage = outcome.usage orelse .{},
+                };
+            }
+
+            try self.flushInterimReasoning(if (tracker.had_tool_calls) null else outcome.reasoning);
+            try self.flushInterimProse(display_text);
+
+            if (std.mem.trim(u8, outcome.text, " \t\r\n").len > 0) {
+                const assistant_content = try self.allocator.dupe(u8, outcome.text);
+                const assistant_msg = try OwnedMessage.create(self.allocator, .assistant, assistant_content, &.{}, null, null);
+                errdefer assistant_msg.deinit(self.allocator);
+                try self.produced_messages.append(self.allocator, assistant_msg);
+                synced_history_count += 1;
+            }
+
+            const popped = self.popNextInboxMessage();
+            if (popped.text) |next_text| {
+                parking_nudges = 0;
+                errdefer self.allocator.free(next_text);
+                const next_prompt = try self.allocator.dupe(u8, next_text);
+                errdefer self.allocator.free(next_prompt);
+                const user_msg = try OwnedMessage.create(self.allocator, .user, next_text, &.{}, null, null);
+                errdefer user_msg.deinit(self.allocator);
+                try self.produced_messages.append(self.allocator, user_msg);
+                synced_history_count += 1;
+                acp.last_synced_history_len = synced_history_count;
+                _ = self.pushUiUpdate(.{ .parked_count = popped.remaining });
+
+                self.allocator.free(current_prompt);
+                current_prompt = next_prompt;
+                continue;
+            }
+
+            if (parking_lot.count() > 0) {
+                parking_nudges += 1;
+                if (parking_nudges > max_parking_nudges) break;
+                const reminder = try parking_lot.formatUnfinishedPrompt(self.allocator);
+                acp.last_synced_history_len = synced_history_count;
+                self.allocator.free(current_prompt);
+                current_prompt = reminder;
+                continue;
+            }
+        }
+
+        acp.last_synced_history_len = synced_history_count + 1;
+        const model_copy = try self.allocator.dupe(u8, acp.modelName());
+        errdefer self.allocator.free(model_copy);
+        const text_copy = try self.allocator.dupe(u8, parking_limit_message);
+        return .{
+            .model = model_copy,
+            .text = text_copy,
+        };
+    }
+
+    fn onAcpMessageDelta(self: *ActiveTurn, chunk: []const u8) void {
+        if (self.cancelled.load(.acquire) or chunk.len == 0) return;
+
+        var should_notify = false;
+        self.mutex.lockUncancelable(self.io);
+        {
+            defer self.mutex.unlock(self.io);
+            self.noteFirstTokenLocked(chunk.len);
+            if (self.notified_thinking or self.reasoning_stream.bytes.items.len > 0) {
+                const reasoning_copy = self.allocator.dupe(u8, self.reasoning_stream.bytes.items) catch return;
+                self.ui_updates.append(self.allocator, .{ .finish_reasoning = reasoning_copy }) catch {
+                    self.allocator.free(reasoning_copy);
+                    return;
+                };
+                self.reasoning_stream.reset();
+                self.notified_thinking = false;
+                should_notify = true;
+            }
+            const maybe_prefix = self.text_stream.appendAndTakePrefix(self.allocator, chunk) catch return;
+            if (maybe_prefix) |copy| {
+                self.ui_updates.append(self.allocator, .{ .stream_prefix = copy }) catch {
+                    self.allocator.free(copy);
+                    return;
+                };
+                should_notify = true;
+            }
+        }
+        if (should_notify) {
+            WakePipe.notifyFd(self.notify_write_fd);
+        }
     }
 
     fn deinit(self: *ActiveTurn) void {
@@ -612,6 +812,452 @@ const ActiveTurn = struct {
         self.allocator.destroy(self);
     }
 };
+
+const max_inline_mirrored_bytes: usize = 32 * 1024;
+const max_handoff_turns: usize = 10;
+const max_handoff_entry_bytes: usize = 2000;
+
+const TrackedAcpTool = struct {
+    id: []u8,
+    name: []u8,
+    kind: []u8,
+    title: []u8,
+    command: []u8,
+    output: []u8,
+    is_bash: bool,
+    failed: bool = false,
+    started_at_ms: i64,
+    elapsed_ms: u64 = 0,
+    finished: bool = false,
+
+    fn deinit(self: TrackedAcpTool, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.name);
+        allocator.free(self.kind);
+        allocator.free(self.title);
+        allocator.free(self.command);
+        allocator.free(self.output);
+    }
+};
+
+const AcpTurnTracker = struct {
+    turn: *ActiveTurn,
+    parking_lot: *tools_mod.ParkingLot,
+    synced_history_count: *usize,
+    segment_text: std.ArrayList(u8) = .empty,
+    had_tool_calls: bool = false,
+    flushed_any_prose: bool = false,
+    tools: std.ArrayList(TrackedAcpTool) = .empty,
+
+    fn deinit(self: *AcpTurnTracker) void {
+        self.segment_text.deinit(self.turn.allocator);
+        for (self.tools.items) |t| t.deinit(self.turn.allocator);
+        self.tools.deinit(self.turn.allocator);
+    }
+
+    fn pollSteerMessage(ctx: *anyopaque, out_allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+        const self: *AcpTurnTracker = @ptrCast(@alignCast(ctx));
+        const popped = self.turn.popNextInboxMessage();
+        const text = popped.text orelse return null;
+        errdefer self.turn.allocator.free(text);
+
+        const out_copy = try out_allocator.dupe(u8, text);
+        errdefer out_allocator.free(out_copy);
+
+        const user_msg = try OwnedMessage.create(self.turn.allocator, .user, text, &.{}, null, null);
+        errdefer user_msg.deinit(self.turn.allocator);
+        try self.turn.produced_messages.append(self.turn.allocator, user_msg);
+        self.synced_history_count.* += 1;
+        _ = self.turn.pushUiUpdate(.{ .parked_count = popped.remaining });
+        return out_copy;
+    }
+
+    fn onReasoningDelta(ctx: *anyopaque, chunk: []const u8) void {
+        const self: *AcpTurnTracker = @ptrCast(@alignCast(ctx));
+        _ = ActiveTurn.onReasoningDelta(self.turn, chunk);
+    }
+
+    fn onMessageDelta(ctx: *anyopaque, chunk: []const u8) void {
+        const self: *AcpTurnTracker = @ptrCast(@alignCast(ctx));
+        self.segment_text.appendSlice(self.turn.allocator, chunk) catch {};
+        self.turn.onAcpMessageDelta(chunk);
+    }
+
+    fn onNestedToolStarted(ctx: *anyopaque, card: tools_mod.ToolCard) void {
+        const self: *AcpTurnTracker = @ptrCast(@alignCast(ctx));
+        ActiveTurn.onNestedToolStarted(self.turn, card);
+    }
+
+    fn onNestedToolFinished(ctx: *anyopaque, card: tools_mod.ToolCard) void {
+        const self: *AcpTurnTracker = @ptrCast(@alignCast(ctx));
+        ActiveTurn.onNestedToolFinished(self.turn, card);
+    }
+
+    fn onToolUpdate(ctx: *anyopaque, _: bool, ev: acp_protocol.ToolEvent) void {
+        const self: *AcpTurnTracker = @ptrCast(@alignCast(ctx));
+        const allocator = self.turn.allocator;
+        const now_ms = std.Io.Clock.awake.now(self.turn.io).toMilliseconds();
+
+        var existing_idx: ?usize = null;
+        for (self.tools.items, 0..) |item, i| {
+            if (std.mem.eql(u8, item.id, ev.tool_call_id)) {
+                existing_idx = i;
+                break;
+            }
+        }
+
+        if (existing_idx == null) {
+            self.had_tool_calls = true;
+            self.turn.flushInterimReasoning(null) catch {};
+            if (std.mem.trim(u8, self.segment_text.items, " \t\r\n").len > 0) {
+                self.turn.flushInterimProse(self.segment_text.items) catch {};
+                self.flushed_any_prose = true;
+            }
+            self.segment_text.clearRetainingCapacity();
+            self.turn.resetStreamBuffer();
+
+            const id_copy = allocator.dupe(u8, ev.tool_call_id) catch return;
+            errdefer allocator.free(id_copy);
+            const name_copy = allocator.dupe(u8, ev.name) catch return;
+            errdefer allocator.free(name_copy);
+            const kind_copy = allocator.dupe(u8, ev.kind) catch return;
+            errdefer allocator.free(kind_copy);
+            const title_copy = allocator.dupe(u8, ev.title) catch return;
+            errdefer allocator.free(title_copy);
+            const cmd_copy = allocator.dupe(u8, ev.command) catch return;
+            errdefer allocator.free(cmd_copy);
+            const out_copy = allocator.dupe(u8, ev.output) catch return;
+            errdefer allocator.free(out_copy);
+
+            const is_bash = isAcpBashTool(ev.kind, ev.name);
+            self.tools.append(allocator, .{
+                .id = id_copy,
+                .name = name_copy,
+                .kind = kind_copy,
+                .title = title_copy,
+                .command = cmd_copy,
+                .output = out_copy,
+                .is_bash = is_bash,
+                .started_at_ms = now_ms,
+            }) catch return;
+            existing_idx = self.tools.items.len - 1;
+
+            const t = &self.tools.items[existing_idx.?];
+            if (buildAcpToolCard(allocator, t.*, .running)) |card| {
+                _ = self.turn.pushUiUpdate(.{ .tool_started = card });
+            } else |_| {}
+        }
+
+        const tool = &self.tools.items[existing_idx.?];
+        if (ev.name.len > 0 and (tool.name.len == 0 or std.mem.eql(u8, tool.name, "call_mcp_tool"))) {
+            if (allocator.dupe(u8, ev.name)) |s| {
+                allocator.free(tool.name);
+                tool.name = s;
+            } else |_| {}
+        }
+        if (ev.kind.len > 0 and (tool.kind.len == 0 or std.mem.eql(u8, ev.kind, "mcp"))) {
+            if (allocator.dupe(u8, ev.kind)) |s| {
+                allocator.free(tool.kind);
+                tool.kind = s;
+            } else |_| {}
+        }
+        tool.is_bash = isAcpBashTool(tool.kind, tool.name);
+        if (ev.title.len > 0) {
+            if (allocator.dupe(u8, ev.title)) |s| {
+                allocator.free(tool.title);
+                tool.title = s;
+            } else |_| {}
+        }
+        if (ev.command.len > 0) {
+            if (allocator.dupe(u8, ev.command)) |s| {
+                allocator.free(tool.command);
+                tool.command = s;
+            } else |_| {}
+        }
+        if (ev.output.len > 0) {
+            if (allocator.dupe(u8, ev.output)) |s| {
+                allocator.free(tool.output);
+                tool.output = s;
+            } else |_| {}
+        }
+
+        if (ev.status.isTerminal() and !tool.finished) {
+            tool.finished = true;
+            tool.failed = ev.status == .failed;
+            tool.elapsed_ms = if (now_ms > tool.started_at_ms) @intCast(now_ms - tool.started_at_ms) else 0;
+            if (!tool.failed and (std.mem.eql(u8, tool.name, "simplex.park") or std.mem.eql(u8, tool.name, "park"))) {
+                if (syncParkingLotFromParkOutput(allocator, self.parking_lot, tool.output)) {
+                    const total_parked = self.turn.setModelParkedCount(self.parking_lot.count());
+                    _ = self.turn.pushUiUpdate(.{ .parked_count = total_parked });
+                }
+            }
+            const state: @FieldType(tools_mod.ToolCard, "state") = if (tool.failed) .failed else .success;
+            if (buildAcpToolCard(allocator, tool.*, state)) |card| {
+                _ = self.turn.pushUiUpdate(.{ .tool_finished = card });
+            } else |_| {}
+        }
+    }
+};
+
+fn syncParkingLotFromParkOutput(
+    allocator: std.mem.Allocator,
+    lot: *tools_mod.ParkingLot,
+    raw_output: []const u8,
+) bool {
+    const trimmed = std.mem.trim(u8, raw_output, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return false;
+    defer parsed.deinit();
+    return applyParkJsonValue(allocator, lot, parsed.value, 0);
+}
+
+fn applyParkJsonValue(
+    allocator: std.mem.Allocator,
+    lot: *tools_mod.ParkingLot,
+    val: std.json.Value,
+    depth: u8,
+) bool {
+    if (depth > 3) return false;
+    switch (val) {
+        .string => |s| {
+            const inner = std.json.parseFromSlice(std.json.Value, allocator, s, .{}) catch return false;
+            defer inner.deinit();
+            return applyParkJsonValue(allocator, lot, inner.value, depth + 1);
+        },
+        .object => |obj| {
+            if (obj.get("items")) |items_val| {
+                if (items_val == .array) {
+                    _ = lot.clearAll(allocator);
+                    var max_id: usize = 0;
+                    for (items_val.array.items) |item| {
+                        if (item != .object) continue;
+                        const msg_v = item.object.get("message") orelse continue;
+                        if (msg_v != .string) continue;
+                        const id_usize: usize = if (item.object.get("id")) |id_v|
+                            if (id_v == .integer and id_v.integer > 0) @intCast(id_v.integer) else lot.next_id
+                        else
+                            lot.next_id;
+                        const duped = allocator.dupe(u8, msg_v.string) catch return false;
+                        lot.items.append(allocator, .{ .id = id_usize, .message = duped }) catch {
+                            allocator.free(duped);
+                            return false;
+                        };
+                        if (id_usize > max_id) max_id = id_usize;
+                    }
+                    if (max_id >= lot.next_id) lot.next_id = max_id + 1;
+                    return true;
+                }
+            }
+            inline for (.{ "text", "result", "output" }) |key| {
+                if (obj.get(key)) |nested| {
+                    if (applyParkJsonValue(allocator, lot, nested, depth + 1)) return true;
+                }
+            }
+            if (obj.get("content")) |content_val| {
+                if (content_val == .array) {
+                    for (content_val.array.items) |entry| {
+                        if (applyParkJsonValue(allocator, lot, entry, depth + 1)) return true;
+                    }
+                }
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+fn isAcpBashTool(kind: []const u8, name: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(kind, "mcp") or
+        std.ascii.eqlIgnoreCase(name, "call_mcp_tool") or
+        std.mem.indexOfAny(u8, name, ".:") != null)
+    {
+        return false;
+    }
+    return std.ascii.eqlIgnoreCase(kind, "execute") or
+        std.ascii.eqlIgnoreCase(name, "run_command") or
+        std.ascii.eqlIgnoreCase(name, "bash") or
+        std.ascii.eqlIgnoreCase(name, "terminal");
+}
+
+fn acpCardToolName(tool: TrackedAcpTool) []const u8 {
+    if (tool.is_bash) return "bash";
+    if (std.mem.eql(u8, tool.name, "simplex.codemode") or std.mem.eql(u8, tool.name, "codemode")) {
+        return "codemode";
+    }
+    if (std.mem.eql(u8, tool.name, "simplex.park") or std.mem.eql(u8, tool.name, "park")) {
+        return "park";
+    }
+    if (std.mem.startsWith(u8, tool.name, "simplex.recall_") or std.mem.eql(u8, tool.name, "recall")) {
+        return "recall";
+    }
+    return "mcp";
+}
+
+fn stripSimplexDisplayPrefix(raw: []const u8) []const u8 {
+    if (raw.len > "simplex.".len and std.ascii.startsWithIgnoreCase(raw, "simplex.")) {
+        return raw["simplex.".len..];
+    }
+    if (raw.len > "simplex:".len and std.ascii.startsWithIgnoreCase(raw, "simplex:")) {
+        return raw["simplex:".len..];
+    }
+    return raw;
+}
+
+fn buildAcpToolCard(allocator: std.mem.Allocator, tool: TrackedAcpTool, state: @FieldType(tools_mod.ToolCard, "state")) error{OutOfMemory}!tools_mod.ToolCard {
+    const tname = try allocator.dupe(u8, acpCardToolName(tool));
+    errdefer allocator.free(tname);
+    const reason_raw = if (tool.title.len > 0)
+        tool.title
+    else if (tool.name.len > 0)
+        tool.name
+    else
+        tool.command;
+    const reasoning = try allocator.dupe(u8, stripSimplexDisplayPrefix(reason_raw));
+    errdefer allocator.free(reasoning);
+    const cmd_raw = if (tool.command.len > 0)
+        tool.command
+    else if (tool.title.len > 0)
+        tool.title
+    else
+        tool.name;
+    const command = try allocator.dupe(u8, stripSimplexDisplayPrefix(cmd_raw));
+    errdefer allocator.free(command);
+    const output = try allocator.dupe(u8, if (state == .running) "" else tool.output);
+    return .{
+        .tool_name = tname,
+        .reasoning = reasoning,
+        .command = command,
+        .output = output,
+        .state = state,
+        .exit_code = if (tool.is_bash and state != .running) (if (tool.failed) @as(i32, 1) else @as(i32, 0)) else null,
+        .started_at_ms = tool.started_at_ms,
+        .elapsed_ms = tool.elapsed_ms,
+    };
+}
+
+fn buildAcpPromptText(
+    allocator: std.mem.Allocator,
+    messages: []const OwnedMessage,
+    last_synced_len: usize,
+) error{OutOfMemory}![]u8 {
+    const latest = messages[messages.len - 1].contentSlice();
+    const prior_end = messages.len - 1;
+    if (last_synced_len >= prior_end) return allocator.dupe(u8, latest);
+
+    var unsynced: std.ArrayList(usize) = .empty;
+    defer unsynced.deinit(allocator);
+    for (last_synced_len..prior_end) |idx| {
+        const msg = messages[idx];
+        if (msg.role != .user and msg.role != .assistant) continue;
+        if (std.mem.trim(u8, msg.contentSlice(), " \t\r\n").len == 0) continue;
+        try unsynced.append(allocator, idx);
+    }
+    if (unsynced.items.len == 0) return allocator.dupe(u8, latest);
+
+    const start_pos = if (unsynced.items.len > max_handoff_turns) unsynced.items.len - max_handoff_turns else 0;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    try out.appendSlice(allocator, "[Context from earlier turns in this Simplex session:]\n");
+    for (unsynced.items[start_pos..]) |idx| {
+        const msg = messages[idx];
+        const role_label = if (msg.role == .user) "User" else "Assistant";
+        const body = msg.contentSlice();
+        const capped = body[0..@min(body.len, max_handoff_entry_bytes)];
+        try out.print(allocator, "{s}: {s}\n", .{ role_label, capped });
+    }
+    try out.appendSlice(allocator, "\n[Current user message:]\n");
+    try out.appendSlice(allocator, latest);
+    return out.toOwnedSlice(allocator);
+}
+
+fn splitAcpToolName(raw: []const u8) struct { server: []const u8, tool: []const u8 } {
+    if (std.mem.indexOfAny(u8, raw, ".:")) |sep| {
+        const left = raw[0..sep];
+        const right = raw[sep + 1 ..];
+        if (left.len > 0 and right.len > 0) return .{ .server = left, .tool = right };
+    }
+    return .{ .server = "agy", .tool = if (raw.len > 0) raw else "tool" };
+}
+
+fn mirrorAcpToolsToJournal(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    writer: *event_log.SessionWriter,
+    reply_off: event_log.Offset,
+    tools: []const TrackedAcpTool,
+    total_elapsed_ms: u64,
+) TurnError!void {
+    const exec_off = try writer.append(.{ .execution = .{ .reply = reply_off } });
+    var bash_count: usize = 0;
+    var any_failed = false;
+
+    for (tools) |tool| {
+        if (tool.failed) any_failed = true;
+        var blob_path: ?[]u8 = null;
+        defer if (blob_path) |p| allocator.free(p);
+        var inline_out: []const u8 = tool.output;
+        if (tool.output.len > max_inline_mirrored_bytes) {
+            blob_path = event_log.writeBlob(allocator, io, writer.workspace, tool.output) catch null;
+            if (blob_path != null) {
+                inline_out = tool.output[0..max_inline_mirrored_bytes];
+            }
+        }
+
+        if (tool.is_bash) {
+            bash_count += 1;
+            const cmd_text = if (tool.command.len > 0) tool.command else tool.title;
+            const call_off = try writer.append(.{ .bash_call = .{
+                .execution = exec_off,
+                .command = cmd_text,
+                .call_id = tool.id,
+                .reasoning = if (tool.title.len > 0) tool.title else null,
+            } });
+            _ = try writer.append(.{ .bash_result = .{
+                .call = call_off,
+                .exit_code = if (tool.failed) 1 else 0,
+                .stdout = inline_out,
+                .stderr = "",
+                .stdout_bytes = tool.output.len,
+                .stdout_blob = blob_path,
+                .stdout_truncated = blob_path != null,
+                .elapsed_ms = tool.elapsed_ms,
+            } });
+        } else {
+            const parts = splitAcpToolName(tool.name);
+            const args_json = if (tool.command.len > 0)
+                try std.json.Stringify.valueAlloc(allocator, .{ .input = tool.command }, .{})
+            else
+                try allocator.dupe(u8, "{}");
+            defer allocator.free(args_json);
+            const call_off = try writer.append(.{ .mcp_call = .{
+                .execution = exec_off,
+                .server = parts.server,
+                .tool = parts.tool,
+                .arguments_json = args_json,
+                .call_id = tool.id,
+            } });
+            _ = try writer.append(.{ .mcp_result = .{
+                .call = call_off,
+                .ok = !tool.failed,
+                .is_error = tool.failed,
+                .text = inline_out,
+                .text_bytes = tool.output.len,
+                .text_blob = blob_path,
+                .text_truncated = blob_path != null,
+                .elapsed_ms = tool.elapsed_ms,
+            } });
+        }
+    }
+
+    _ = try writer.append(.{ .execution_result = .{
+        .execution = exec_off,
+        .value = "acp",
+        .failed = any_failed,
+        .elapsed_ms = total_elapsed_ms,
+        .bash_calls = bash_count,
+    } });
+}
 
 pub const TurnWorker = struct {
     allocator: std.mem.Allocator,
@@ -694,6 +1340,7 @@ pub const TurnWorker = struct {
             .messages = snapshot,
             .journal = session.journal,
             .mcp = session.mcp,
+            .acp = if (session.use_acp) session.acp else null,
             .request_offset = req_offset,
             .notify_write_fd = self.wake_pipe.write_fd,
         };
@@ -703,13 +1350,20 @@ pub const TurnWorker = struct {
         return true;
     }
 
+    pub fn pendingInboxCount(self: *TurnWorker) usize {
+        const turn = self.active orelse return 0;
+        turn.mutex.lockUncancelable(turn.io);
+        defer turn.mutex.unlock(turn.io);
+        return turn.model_parked_count + turn.inbox.items.len;
+    }
+
     pub fn enqueueUserMessage(self: *TurnWorker, text: []const u8) (error{OutOfMemory} || event_log.WriteError)!bool {
         const turn = self.active orelse return false;
         if (turn.completed.load(.acquire)) return false;
 
         turn.mutex.lockUncancelable(turn.io);
         defer turn.mutex.unlock(turn.io);
-        if (turn.completed.load(.acquire)) return false;
+        if (turn.completed.load(.acquire) or turn.closing) return false;
         try turn.inbox.ensureUnusedCapacity(self.allocator, 1);
         const duped = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(duped);
@@ -718,6 +1372,9 @@ pub const TurnWorker = struct {
             .source = .mid_turn,
         } });
         turn.inbox.appendAssumeCapacity(duped);
+        const parked_len = turn.model_parked_count + turn.inbox.items.len;
+        turn.ui_updates.append(self.allocator, .{ .parked_count = parked_len }) catch {};
+        WakePipe.notifyFd(turn.notify_write_fd);
         return true;
     }
 
@@ -1538,8 +2195,9 @@ test "codemode loop correlates failing diagnostic by call ID, applies correction
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
 
-    try std.testing.expectEqual(@as(usize, 1), session.tools.len);
+    try std.testing.expectEqual(@as(usize, 2), session.tools.len);
     try std.testing.expectEqualStrings("codemode", session.tools[0].name);
+    try std.testing.expectEqualStrings("park", session.tools[1].name);
     try std.testing.expect(std.mem.indexOf(u8, tools_mod.default_system_prompt, "AGENTS.md") != null);
 
     const sid = blk: {
@@ -1684,22 +2342,23 @@ test "malformed, unknown, batched, and reused codemode calls never start a scrip
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched", .{}));
 }
 
-test "codemode enforces 16 consecutive execution limit and returns control to the user" {
+test "codemode allows more than 16 consecutive executions in one turn until the model answers" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const Scripted = provider_mod.ScriptedChatProvider;
 
-    const total = max_codemode_executions + 1;
-    var calls: [total][1]Scripted.ScriptedToolCall = undefined;
-    var steps: [total]Scripted.Step = undefined;
-    inline for (0..total) |i| {
+    const tool_steps = 20;
+    var calls: [tool_steps][1]Scripted.ScriptedToolCall = undefined;
+    var steps: [tool_steps + 1]Scripted.Step = undefined;
+    inline for (0..tool_steps) |i| {
         calls[i] = .{.{
-            .id = std.fmt.comptimePrint("cm_lim_{d}", .{i}),
+            .id = std.fmt.comptimePrint("cm_step_{d}", .{i}),
             .name = "codemode",
             .arguments = "{\"code\":\"return 'step';\"}",
         }};
         steps[i] = .{ .tool_calls = .{ .text = "", .tool_calls = &calls[i] } };
     }
+    steps[tool_steps] = .{ .reply = "completed 20 steps" };
 
     var fake = Scripted.init(allocator, "scripted", &steps);
     defer fake.deinit();
@@ -1710,12 +2369,12 @@ test "codemode enforces 16 consecutive execution limit and returns control to th
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
 
-    typeText(&app, "loop forever");
+    typeText(&app, "run 20 steps");
     try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
     try waitForTurn(&worker, &session, &app);
 
-    try std.testing.expectEqual(@as(usize, total), fake.recordedCount());
-    try std.testing.expectEqualStrings(codemode_limit_message, app.copyLatest().?);
+    try std.testing.expectEqual(@as(usize, tool_steps + 1), fake.recordedCount());
+    try std.testing.expectEqualStrings("completed 20 steps", app.copyLatest().?);
 }
 
 test "cancelling a codemode turn stops running shell children and returns control to the terminal" {
@@ -2069,4 +2728,566 @@ test "codemode displays script reasoning and live nested bash and recall cards w
     try std.testing.expect(saw_turn_end);
     try std.testing.expect(saw_exec_bash_calls);
     try std.testing.expect(saw_tz);
+}
+
+test "TurnWorker runs ACP turns with journal mirroring and hands off delta context across mid-session provider switches" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_acp.py", .data = acp_client.fake_acp_server_py });
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "fake_acp.py" });
+    defer allocator.free(script_path);
+
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+
+    const args = [_][]const u8{script_path};
+    var acp = try acp_client.AcpClient.init(allocator, io, .{
+        .binary = "python3",
+        .extra_args = &args,
+        .cwd = dir_path,
+        .host_environ = &host_env,
+    });
+    defer acp.deinit();
+
+    const native_steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Native turn 1 answer" },
+        .{ .reply = "Native turn 3 answer" },
+    };
+    var fake_native = provider_mod.ScriptedChatProvider.init(allocator, "gpt-5", &native_steps);
+    defer fake_native.deinit();
+
+    var journal = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+        .provider = "chatgpt",
+        .model = "gpt-5",
+    });
+    defer journal.close();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.provider_name = "chatgpt";
+    session.acp = &acp;
+    try session.attachJournal(&app, &journal);
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "First question on native");
+    try std.testing.expect(try worker.start(io, &session, &app, fake_native.chatProvider()));
+    try waitForTurn(&worker, &session, &app);
+    try std.testing.expectEqualStrings("Native turn 1 answer", app.entryText(app.entryCount() - 1));
+
+    session.use_acp = true;
+    session.provider_name = "agy";
+
+    typeText(&app, "Second question on agy");
+    try std.testing.expect(try worker.start(io, &session, &app, fake_native.chatProvider()));
+    try waitForTurn(&worker, &session, &app);
+
+    const agy_reply = app.entryText(app.entryCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, agy_reply, "First question on native") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agy_reply, "Native turn 1 answer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agy_reply, "Second question on agy") != null);
+
+    session.use_acp = false;
+    session.provider_name = "chatgpt";
+
+    typeText(&app, "Third question back on native");
+    try std.testing.expect(try worker.start(io, &session, &app, fake_native.chatProvider()));
+    try waitForTurn(&worker, &session, &app);
+
+    const native_second_call = fake_native.recordedMessages(1);
+    try std.testing.expectEqual(@as(usize, 5), native_second_call.len);
+    try std.testing.expectEqualStrings("Second question on agy", native_second_call[2].content);
+    try std.testing.expect(std.mem.indexOf(u8, native_second_call[3].content, "Second question on agy") != null);
+
+    const offsets = try journal.log.offsets(allocator, journal.session);
+    defer allocator.free(offsets);
+    var saw_agy_reply = false;
+    var saw_mirrored_bash = false;
+    for (offsets) |off| {
+        const rec = try journal.log.read(allocator, off);
+        defer rec.deinit();
+        switch (rec.value.event) {
+            .model_reply => |mr| {
+                if (mr.provider) |p| {
+                    if (std.mem.eql(u8, p, "agy") and mr.usage != null and mr.usage.?.prompt_tokens.? == 100) {
+                        saw_agy_reply = true;
+                    }
+                }
+            },
+            .bash_call => |bc| {
+                if (std.mem.eql(u8, bc.command, "echo ok")) saw_mirrored_bash = true;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_agy_reply);
+    try std.testing.expect(saw_mirrored_bash);
+}
+
+test "ACP call_mcp_tool maps simplex codemode and recall to native tool cards and journal mcp_call records" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expect(!isAcpBashTool("execute", "call_mcp_tool"));
+    try std.testing.expect(!isAcpBashTool("mcp", "simplex.codemode"));
+    try std.testing.expect(isAcpBashTool("execute", "run_command"));
+
+    const cm_card = try buildAcpToolCard(allocator, .{
+        .id = @constCast("tc1"),
+        .name = @constCast("simplex.codemode"),
+        .kind = @constCast("mcp"),
+        .title = @constCast("Inspect git head"),
+        .command = @constCast("return bash('git rev-parse HEAD').stdout;"),
+        .output = @constCast("abc123"),
+        .is_bash = false,
+        .started_at_ms = 0,
+        .elapsed_ms = 42,
+    }, .success);
+    defer cm_card.deinit(allocator);
+    try std.testing.expectEqualStrings("codemode", cm_card.tool_name);
+    const cm_summary = try cm_card.plainSummary(allocator);
+    defer allocator.free(cm_summary);
+    try std.testing.expect(std.mem.startsWith(u8, cm_summary, "λ Inspect git head"));
+
+    const rc_card = try buildAcpToolCard(allocator, .{
+        .id = @constCast("tc2"),
+        .name = @constCast("simplex.recall_search"),
+        .kind = @constCast("mcp"),
+        .title = @constCast("recall \"ECONNRESET\""),
+        .command = @constCast("{\"query\":\"ECONNRESET\"}"),
+        .output = @constCast("[]"),
+        .is_bash = false,
+        .started_at_ms = 0,
+        .elapsed_ms = 12,
+    }, .success);
+    defer rc_card.deinit(allocator);
+    try std.testing.expectEqualStrings("recall", rc_card.tool_name);
+    const rc_summary = try rc_card.plainSummary(allocator);
+    defer allocator.free(rc_summary);
+    try std.testing.expect(std.mem.startsWith(u8, rc_summary, "? recall \"ECONNRESET\""));
+
+    const rt_card = try buildAcpToolCard(allocator, .{
+        .id = @constCast("tc3"),
+        .name = @constCast("simplex.recall_read_turn"),
+        .kind = @constCast("mcp"),
+        .title = @constCast("simplex.recall_read_turn"),
+        .command = @constCast("simplex.recall_read_turn"),
+        .output = @constCast("[]"),
+        .is_bash = false,
+        .started_at_ms = 0,
+        .elapsed_ms = 35,
+    }, .success);
+    defer rt_card.deinit(allocator);
+    try std.testing.expectEqualStrings("recall", rt_card.tool_name);
+    try std.testing.expectEqualStrings("recall_read_turn", rt_card.reasoning);
+    try std.testing.expectEqualStrings("recall_read_turn", rt_card.command);
+    const rt_summary = try rt_card.plainSummary(allocator);
+    defer allocator.free(rt_summary);
+    try std.testing.expect(std.mem.startsWith(u8, rt_summary, "? recall_read_turn"));
+    try std.testing.expect(std.mem.indexOf(u8, rt_summary, "simplex.") == null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+        .provider = "agy",
+        .model = "gemini-4-neon",
+    });
+    defer writer.close();
+    const req_off = try writer.append(.{ .user_request = .{ .text = "check status" } });
+    const rep_off = try writer.append(.{ .model_reply = .{
+        .model = "gemini-4-neon",
+        .provider = "agy",
+        .kind = .answer,
+        .text = "done",
+        .request = req_off,
+        .final = true,
+    } });
+
+    const tracked = [_]TrackedAcpTool{.{
+        .id = @constCast("tc1"),
+        .name = @constCast("simplex.codemode"),
+        .kind = @constCast("mcp"),
+        .title = @constCast("Inspect git head"),
+        .command = @constCast("return bash('git rev-parse HEAD').stdout;"),
+        .output = @constCast("abc123"),
+        .is_bash = false,
+        .started_at_ms = 0,
+        .elapsed_ms = 42,
+    }};
+    try mirrorAcpToolsToJournal(allocator, io, &writer, rep_off, &tracked, 42);
+
+    const offsets = try writer.log.offsets(allocator, writer.session);
+    defer allocator.free(offsets);
+    var saw_simplex_codemode = false;
+    for (offsets) |off| {
+        var rec = try writer.log.read(allocator, off);
+        defer rec.deinit();
+        switch (rec.value.event) {
+            .mcp_call => |mc| {
+                if (std.mem.eql(u8, mc.server, "simplex") and std.mem.eql(u8, mc.tool, "codemode")) {
+                    saw_simplex_codemode = true;
+                }
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_simplex_codemode);
+}
+
+test "ACP mid-turn message steers concurrently, supports simplex.park with live badge, and blocks turn end until cleared" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    const steer_park_acp_py =
+        \\import json, os, queue, sys, threading
+        \\sid = "steer-park-1"
+        \\entered = sys.argv[1]
+        \\q = queue.Queue()
+        \\def reader():
+        \\    for raw in sys.stdin:
+        \\        raw = raw.strip()
+        \\        if raw:
+        \\            q.put(json.loads(raw))
+        \\    q.put(None)
+        \\threading.Thread(target=reader, daemon=True).start()
+        \\def emit(obj):
+        \\    print(json.dumps(obj), flush=True)
+        \\while True:
+        \\    msg = q.get()
+        \\    if msg is None:
+        \\        break
+        \\    mid = msg.get("id")
+        \\    method = msg.get("method")
+        \\    if method == "initialize":
+        \\        emit({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}})
+        \\    elif method == "session/new":
+        \\        emit({"jsonrpc":"2.0","id":mid,"result":{"sessionId":sid,"configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon"}]}]}})
+        \\    elif method == "session/prompt":
+        \\        txt = msg["params"]["prompt"][0]["text"]
+        \\        if txt == "initial prompt":
+        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call","toolCallId":"t1","name":"run_command","kind":"execute","status":"in_progress","title":"echo step1","rawInput":{"CommandLine":"echo step1"}}}})
+        \\            with open(entered, "w") as f:
+        \\                f.write("1")
+        \\            steer_msg = q.get(timeout=5)
+        \\            steer_id = steer_msg["id"]
+        \\            steer_txt = steer_msg["params"]["prompt"][0]["text"]
+        \\            emit({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","name":"run_command","kind":"execute","status":"completed","title":"echo step1","rawOutput":{"stdout":"step1\n"}}}})
+        \\            park_out = json.dumps({"ok":True,"action":"add","id":1,"parked_count":1,"items":[{"id":1,"message":steer_txt}]})
+        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call","toolCallId":"t2","name":"call_mcp_tool","kind":"execute","status":"in_progress","title":"MCP Tool park","rawInput":{"ServerName":"simplex","ToolName":"park","Arguments":{"action":"add","message":steer_txt,"reasoning":"Park follow-up"}}}}})
+        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call_update","toolCallId":"t2","name":"call_mcp_tool","kind":"execute","status":"completed","title":"MCP Tool park","rawInput":{"ServerName":"simplex","ToolName":"park","Arguments":{"action":"add","message":steer_txt,"reasoning":"Park follow-up"}},"rawOutput":park_out}}})
+        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Step 1 finished."}}}})
+        \\            emit({"jsonrpc":"2.0","id":steer_id,"result":{"stopReason":"end_turn"}})
+        \\        elif "The parking lot still has" in txt:
+        \\            clear_out = json.dumps({"ok":True,"action":"clear","id":1,"cleared":1,"parked_count":0,"items":[]})
+        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call","toolCallId":"t3","name":"call_mcp_tool","kind":"execute","status":"in_progress","title":"MCP Tool park","rawInput":{"ServerName":"simplex","ToolName":"park","Arguments":{"action":"clear","id":1,"reasoning":"Clear parked follow-up"}}}}})
+        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call_update","toolCallId":"t3","name":"call_mcp_tool","kind":"execute","status":"completed","title":"MCP Tool park","rawInput":{"ServerName":"simplex","ToolName":"park","Arguments":{"action":"clear","id":1,"reasoning":"Clear parked follow-up"}},"rawOutput":clear_out}}})
+        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Handled parked follow-up."}}}})
+        \\            emit({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "steer_park_acp.py", .data = steer_park_acp_py });
+
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "steer_park_acp.py" });
+    defer allocator.free(script_path);
+    const entered_path = try std.fs.path.join(allocator, &.{ dir_path, "entered" });
+    defer allocator.free(entered_path);
+
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+
+    const args = [_][]const u8{ script_path, entered_path };
+    var acp = try acp_client.AcpClient.init(allocator, io, .{
+        .binary = "python3",
+        .extra_args = &args,
+        .cwd = dir_path,
+        .host_environ = &host_env,
+    });
+    defer acp.deinit();
+    try acp.connect();
+
+    var journal = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+        .provider = "agy",
+        .model = "gemini-4-neon",
+    });
+    defer journal.close();
+
+    var fake_native = provider_mod.ScriptedChatProvider.init(allocator, "gpt-5", &.{});
+    defer fake_native.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.use_acp = true;
+    session.provider_name = "agy";
+    session.acp = &acp;
+    try session.attachJournal(&app, &journal);
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "initial prompt");
+    try std.testing.expect(try worker.start(io, &session, &app, fake_native.chatProvider()));
+
+    while (true) {
+        if (tmp.dir.access(io, "entered", .{})) |_| break else |_| {}
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+
+    try std.testing.expect(try worker.enqueueUserMessage("also check logs"));
+
+    var saw_parked = false;
+    var poll_fds = [1]std.posix.pollfd{.{
+        .fd = worker.wakeFd().?,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    while (worker.isBusy()) {
+        _ = try std.posix.poll(&poll_fds, 1000);
+        _ = try worker.pollCompletion(&session, &app);
+        if (app.parked_count > 0) saw_parked = true;
+    }
+
+    try std.testing.expect(saw_parked);
+    try std.testing.expectEqual(@as(usize, 0), app.parked_count);
+    try std.testing.expectEqualStrings("Handled parked follow-up.", app.copyLatest().?);
+
+    var saw_park_card = false;
+    for (0..app.entryCount()) |i| {
+        const txt = app.entryText(i);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "The parking lot still has") == null);
+        if (app.entries.items[i].tool_card) |card| {
+            if (std.mem.eql(u8, card.tool_name, "park")) saw_park_card = true;
+        }
+    }
+    try std.testing.expect(saw_park_card);
+
+    for (session.history.items) |msg| {
+        try std.testing.expect(std.mem.indexOf(u8, msg.contentSlice(), "The parking lot still has") == null);
+    }
+}
+
+test "Native codemode turn supports park alongside codemode, updates parked badge, and blocks turn end until cleared" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Scripted = provider_mod.ScriptedChatProvider;
+    const park_add = [_]Scripted.ScriptedToolCall{.{
+        .id = "park_1",
+        .name = "park",
+        .arguments = "{\"reasoning\":\"Defer follow-up check\",\"action\":\"add\",\"message\":\"verify version\"}",
+    }};
+    const run_cm = [_]Scripted.ScriptedToolCall{.{
+        .id = "cm_1",
+        .name = "codemode",
+        .arguments = "{\"reasoning\":\"Check echo\",\"code\":\"return bash('printf native-cm').stdout;\"}",
+    }};
+    const park_clear = [_]Scripted.ScriptedToolCall{.{
+        .id = "park_2",
+        .name = "park",
+        .arguments = "{\"reasoning\":\"Clear addressed item\",\"action\":\"clear\",\"id\":1}",
+    }};
+
+    const steps = [_]Scripted.Step{
+        .{ .tool_calls = .{ .text = "", .tool_calls = &park_add } },
+        .{ .reply = "Finished first task." },
+        .{ .tool_calls = .{ .text = "", .tool_calls = &run_cm } },
+        .{ .tool_calls = .{ .text = "", .tool_calls = &park_clear } },
+        .{ .reply = "Addressed parked item: native-cm." },
+    };
+
+    var fake = Scripted.init(allocator, "scripted", &steps);
+    defer fake.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    try std.testing.expect(isCodemodeTools(session.tools));
+
+    typeText(&app, "do main task");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+
+    var saw_parked = false;
+    var poll_fds = [1]std.posix.pollfd{.{
+        .fd = worker.wakeFd().?,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    while (worker.isBusy()) {
+        _ = try std.posix.poll(&poll_fds, 1000);
+        _ = try worker.pollCompletion(&session, &app);
+        if (app.parked_count > 0) saw_parked = true;
+    }
+
+    try std.testing.expect(saw_parked);
+    try std.testing.expectEqual(@as(usize, 0), app.parked_count);
+    try std.testing.expectEqual(@as(usize, 5), fake.recordedCount());
+    try std.testing.expectEqualStrings("Addressed parked item: native-cm.", app.copyLatest().?);
+
+    var saw_park_card = false;
+    var saw_cm_card = false;
+    var saw_nested_bash = false;
+    for (app.entries.items) |entry| {
+        if (entry.tool_card) |card| {
+            if (std.mem.eql(u8, card.tool_name, "park")) saw_park_card = true;
+            if (std.mem.eql(u8, card.tool_name, "codemode")) saw_cm_card = true;
+            if (std.mem.eql(u8, card.tool_name, "bash") and card.depth == 1) saw_nested_bash = true;
+        }
+    }
+    try std.testing.expect(saw_park_card);
+    try std.testing.expect(saw_cm_card);
+    try std.testing.expect(saw_nested_bash);
+}
+
+test "ACP codemode streams live nested bash and mcp sub-tool cards under the parent lambda card" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    const nested_acp_py =
+        \\import json, os, socket, sys, time
+        \\sid = "nested-acp-1"
+        \\def emit(obj):
+        \\    print(json.dumps(obj), flush=True)
+        \\for raw in sys.stdin:
+        \\    raw = raw.strip()
+        \\    if not raw:
+        \\        continue
+        \\    msg = json.loads(raw)
+        \\    mid = msg.get("id")
+        \\    method = msg.get("method")
+        \\    if method == "initialize":
+        \\        emit({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}})
+        \\    elif method == "session/new":
+        \\        emit({"jsonrpc":"2.0","id":mid,"result":{"sessionId":sid,"configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon"}]}]}})
+        \\    elif method == "session/prompt":
+        \\        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
+        \\            "sessionUpdate":"tool_call","toolCallId":"cm1","name":"call_mcp_tool","kind":"execute","status":"in_progress",
+        \\            "title":"MCP Tool codemode",
+        \\            "rawInput":{"ServerName":"simplex","ToolName":"codemode","Arguments":{"reasoning":"Run git check and MCP lookup","code":"return bash('echo hi').stdout;"}}
+        \\        }}})
+        \\        sock_path = os.environ.get("SIMPLEX_EVENT_SOCKET", "")
+        \\        assert sock_path, "missing SIMPLEX_EVENT_SOCKET"
+        \\        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        \\        s.connect(sock_path)
+        \\        def send_ev(ev):
+        \\            s.sendall((json.dumps(ev) + "\n").encode())
+        \\        send_ev({"event":"nested_tool_started","tool_name":"bash","reasoning":"echo hi","command":"echo hi","output":"","state":"running","started_at_ms":100,"elapsed_ms":0,"depth":1})
+        \\        time.sleep(0.05)
+        \\        send_ev({"event":"nested_tool_finished","tool_name":"bash","reasoning":"echo hi","command":"echo hi","output":"hi","state":"success","exit_code":0,"started_at_ms":100,"elapsed_ms":12,"depth":1})
+        \\        send_ev({"event":"nested_tool_started","tool_name":"mcp","reasoning":"demo.ping","command":"demo.ping {}","output":"","state":"running","started_at_ms":120,"elapsed_ms":0,"depth":1})
+        \\        send_ev({"event":"nested_tool_finished","tool_name":"mcp","reasoning":"demo.ping","command":"demo.ping {}","output":"pong","state":"success","started_at_ms":120,"elapsed_ms":7,"depth":1})
+        \\        s.close()
+        \\        time.sleep(0.05)
+        \\        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
+        \\            "sessionUpdate":"tool_call_update","toolCallId":"cm1","name":"call_mcp_tool","kind":"execute","status":"completed",
+        \\            "title":"MCP Tool codemode",
+        \\            "rawInput":{"ServerName":"simplex","ToolName":"codemode","Arguments":{"reasoning":"Run git check and MCP lookup","code":"return bash('echo hi').stdout;"}},
+        \\            "rawOutput":{"text":"hi"}
+        \\        }}})
+        \\        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done."}}}})
+        \\        emit({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "nested_acp.py", .data = nested_acp_py });
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "nested_acp.py" });
+    defer allocator.free(script_path);
+
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+
+    const args = [_][]const u8{script_path};
+    var acp = try acp_client.AcpClient.init(allocator, io, .{
+        .binary = "python3",
+        .extra_args = &args,
+        .cwd = dir_path,
+        .host_environ = &host_env,
+    });
+    defer acp.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.acp = &acp;
+    session.use_acp = true;
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var dummy_provider = provider_mod.ScriptedChatProvider.init(allocator, "unused", &.{});
+    defer dummy_provider.deinit();
+
+    typeText(&app, "run nested check");
+    try std.testing.expect(try worker.start(io, &session, &app, dummy_provider.chatProvider()));
+
+    var saw_running_nested_live = false;
+    var poll_fds = [1]std.posix.pollfd{.{
+        .fd = worker.wakeFd().?,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    while (worker.isBusy()) {
+        _ = try std.posix.poll(&poll_fds, 1000);
+        _ = try worker.pollCompletion(&session, &app);
+        for (app.entries.items) |entry| {
+            if (entry.tool_card) |card| {
+                if (card.depth == 1 and card.state == .running) saw_running_nested_live = true;
+            }
+        }
+    }
+
+    try std.testing.expect(saw_running_nested_live);
+    try std.testing.expectEqualStrings("All done.", app.copyLatest().?);
+
+    var cm_idx: ?usize = null;
+    var bash_idx: ?usize = null;
+    var mcp_idx: ?usize = null;
+    for (app.entries.items, 0..) |entry, idx| {
+        if (entry.tool_card) |card| {
+            if (std.mem.eql(u8, card.tool_name, "codemode") and card.depth == 0) {
+                cm_idx = idx;
+                try std.testing.expectEqual(@FieldType(tools_mod.ToolCard, "state").success, card.state);
+            }
+            if (std.mem.eql(u8, card.tool_name, "bash") and card.depth == 1) {
+                bash_idx = idx;
+                try std.testing.expectEqualStrings("hi", card.output);
+                try std.testing.expectEqual(@as(?i32, 0), card.exit_code);
+            }
+            if (std.mem.eql(u8, card.tool_name, "mcp") and card.depth == 1) {
+                mcp_idx = idx;
+                try std.testing.expectEqualStrings("pong", card.output);
+            }
+        }
+    }
+    try std.testing.expect(cm_idx != null);
+    try std.testing.expect(bash_idx != null);
+    try std.testing.expect(mcp_idx != null);
+    try std.testing.expect(cm_idx.? < bash_idx.? and bash_idx.? < mcp_idx.?);
 }

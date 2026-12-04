@@ -1,5 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const acp_client_mod = @import("acp/client.zig");
+const acp_event_bus_mod = @import("acp/event_bus.zig");
+const acp_protocol_mod = @import("acp/protocol.zig");
 const annotations_mod = @import("tui/annotations.zig");
 const app_mod = @import("tui/app.zig");
 const bash_mod = @import("agent/bash.zig");
@@ -24,6 +27,7 @@ const mcp_cache_mod = @import("mcp/cache.zig");
 const mcp_config_mod = @import("mcp/config.zig");
 const mcp_manager_mod = @import("mcp/manager.zig");
 const mcp_protocol_mod = @import("mcp/protocol.zig");
+const mcp_recall_server_mod = @import("mcp/recall_server.zig");
 const mcp_stdio_mod = @import("mcp/transport_stdio.zig");
 const metrics_mod = @import("metrics.zig");
 const openai_compat_mod = @import("providers/openai_compat.zig");
@@ -52,6 +56,7 @@ pub const default_model = cli_mod.default_model;
 const spinner_tick_ms: i64 = 80;
 const smooth_scroll_tick_ms: i32 = 16;
 const wheel_scroll_lines: isize = 3;
+const exit_confirm_window_ms: i64 = 2000;
 
 fn toMouseAction(kind: terminal_mod.MouseKind) app_mod.MouseAction {
     return switch (kind) {
@@ -71,10 +76,14 @@ const Runtime = struct {
     io: std.Io,
     provider: provider_mod.ChatProvider,
     active_provider: ?*ActiveProvider = null,
+    acp_client: ?*acp_client_mod.AcpClient = null,
+    loaded_config: ?*const config_mod.LoadedConfig = null,
+    auth_path: ?[]const u8 = null,
     instruction_paths: []const []const u8 = &.{},
     config_paths: []const []const u8 = &.{},
     config_store: ?*ConfigStore = null,
     stats_registry_path: ?[]const u8 = null,
+    prompt_history_path: ?[]const u8 = null,
     mcp_manager: ?*mcp_manager_mod.Manager = null,
     environ_map: ?*const std.process.Environ.Map = null,
     terminal: ?*Terminal = null,
@@ -85,74 +94,138 @@ const Runtime = struct {
     screen: *Screen,
     window: app_mod.Window,
     last_spinner_ms: i64,
+    exit_armed_until_ms: ?i64 = null,
+    now_ms_override: ?i64 = null,
+
+    fn persistPromptHistory(self: *const Runtime, text: []const u8) void {
+        const path = self.prompt_history_path orelse return;
+        composer_mod.PromptHistory.appendToFile(self.allocator, self.io, path, text) catch {};
+    }
+
+    fn nowMs(self: *const Runtime) i64 {
+        return self.now_ms_override orelse std.Io.Clock.awake.now(self.io).toMilliseconds();
+    }
+
+    fn armExit(self: *Runtime, now_ms: i64) void {
+        self.exit_armed_until_ms = now_ms + exit_confirm_window_ms;
+        _ = self.app.setExitArmed(true);
+    }
+
+    fn disarmExit(self: *Runtime) bool {
+        const had_deadline = self.exit_armed_until_ms != null;
+        self.exit_armed_until_ms = null;
+        const app_changed = self.app.setExitArmed(false);
+        return had_deadline or app_changed;
+    }
+
+    fn isExitArmedAt(self: *const Runtime, now_ms: i64) bool {
+        const deadline_ms = self.exit_armed_until_ms orelse return false;
+        return now_ms < deadline_ms;
+    }
+
+    fn expireArmedExitIfDue(self: *Runtime, now_ms: i64) bool {
+        const deadline_ms = self.exit_armed_until_ms orelse return false;
+        if (now_ms < deadline_ms) return false;
+        return self.disarmExit();
+    }
 
     fn nextPollTimeoutMs(self: *const Runtime) i32 {
-        if (self.app.isScrolling()) return smooth_scroll_tick_ms;
-        if (self.worker.isBusy()) return @intCast(spinner_tick_ms);
-        return -1;
+        var timeout_ms: ?i32 = null;
+        if (self.app.isScrolling()) {
+            timeout_ms = smooth_scroll_tick_ms;
+        } else if (self.worker.isBusy()) {
+            timeout_ms = @intCast(spinner_tick_ms);
+        }
+        if (self.exit_armed_until_ms) |deadline_ms| {
+            const remaining = deadline_ms - self.nowMs();
+            const wait_ms: i32 = if (remaining <= 0)
+                0
+            else
+                @intCast(@min(remaining, std.math.maxInt(i32)));
+            timeout_ms = if (timeout_ms) |cur| @min(cur, wait_ms) else wait_ms;
+        }
+        return timeout_ms orelse -1;
     }
 
     fn handleEvent(self: *Runtime, event: terminal_mod.Event) !LoopOutcome {
         var outcome = LoopOutcome{};
+        const disarms_exit = switch (event) {
+            .ctrl_c, .escape, .tick, .resized, .wake, .ignored => false,
+            else => true,
+        };
+        if (disarms_exit and self.disarmExit()) {
+            outcome.dirty = true;
+        }
+
         switch (event) {
-            .quit => {
+            .ctrl_c => {
                 if (try self.worker.cancel(self.session, self.app)) {
+                    _ = self.disarmExit();
                     outcome.dirty = true;
                 } else {
-                    outcome.quit = true;
+                    const now_ms = self.nowMs();
+                    if (self.isExitArmedAt(now_ms)) {
+                        _ = self.disarmExit();
+                        outcome.quit = true;
+                    } else {
+                        if (self.app.pendingText().len > 0) {
+                            self.app.clearPending();
+                        }
+                        _ = self.app.clearSelection();
+                        self.armExit(now_ms);
+                        outcome.dirty = true;
+                    }
                 }
             },
             .escape => {
                 if (try self.worker.cancel(self.session, self.app)) {
+                    _ = self.disarmExit();
+                    outcome.dirty = true;
+                } else if (self.disarmExit()) {
                     outcome.dirty = true;
                 } else if (self.app.clearSelection() or self.app.discardPendingAnnotations()) {
-                    outcome.dirty = true;
-                } else if (self.app.scrollToBottom(self.window)) {
                     outcome.dirty = true;
                 }
             },
             .mouse => |mouse| {
-                if (!self.worker.isBusy()) {
-                    if (self.app.handleMouse(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col)) {
-                        outcome.dirty = true;
-                    }
+                if (self.app.handleMouse(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col)) {
+                    outcome.dirty = true;
                 }
             },
             .scroll => |direction| {
-                if ((direction == .up_line or direction == .down_line) and
-                    !self.app.hasSelection() and
-                    self.app.isChatMultiline(self.window))
-                {
-                    const delta: isize = if (direction == .up_line) -1 else 1;
-                    if (self.app.moveCursorVertical(self.window, delta)) {
-                        outcome.dirty = true;
-                    }
-                } else {
-                    const moved = switch (direction) {
-                        .up_line => self.app.scrollBy(self.window, -1),
-                        .down_line => self.app.scrollBy(self.window, 1),
-                        .up_wheel => self.app.smoothScrollBy(self.window, -wheel_scroll_lines),
-                        .down_wheel => self.app.smoothScrollBy(self.window, wheel_scroll_lines),
-                        .up_page => self.app.scrollPage(self.window, false),
-                        .down_page => self.app.scrollPage(self.window, true),
-                        .top => self.app.scrollToTop(self.window),
-                        .bottom => self.app.scrollToBottom(self.window),
-                    };
-                    if (moved) outcome.dirty = true;
-                }
+                const moved = switch (direction) {
+                    .up_line => self.app.scrollBy(self.window, -1),
+                    .down_line => self.app.scrollBy(self.window, 1),
+                    .up_wheel => self.app.smoothScrollBy(self.window, -wheel_scroll_lines),
+                    .down_wheel => self.app.smoothScrollBy(self.window, wheel_scroll_lines),
+                    .up_page => self.app.scrollPage(self.window, false),
+                    .down_page => self.app.scrollPage(self.window, true),
+                    .top => self.app.scrollToTop(self.window),
+                    .bottom => self.app.scrollToBottom(self.window),
+                };
+                if (moved) outcome.dirty = true;
             },
             .wake => {
                 if (try self.worker.pollCompletion(self.session, self.app)) {
+                    try self.app.setModelLabel(self.currentModelName());
+                    if (self.session.use_acp) {
+                        if (self.acp_client) |acp| {
+                            if (acp.effortName()) |eff| self.app.setEffortLabel(eff);
+                        }
+                    }
                     outcome.dirty = true;
                 }
             },
             .tick => {
+                const now_ms = self.nowMs();
                 if (self.mcp_manager) |mgr| _ = mgr.reapIdle();
+                if (self.expireArmedExitIfDue(now_ms)) {
+                    outcome.dirty = true;
+                }
                 if (self.app.stepScroll(self.window)) {
                     outcome.dirty = true;
                 }
                 if (self.worker.isBusy()) {
-                    const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
                     if (self.app.tickToolCards(now_ms)) {
                         outcome.dirty = true;
                     }
@@ -164,7 +237,7 @@ const Runtime = struct {
                 }
             },
             .toggle_tools => {
-                if (self.app.toggleToolsExpanded()) {
+                if (self.app.toggleToolsExpandedInWindow(self.window)) {
                     outcome.dirty = true;
                 }
             },
@@ -190,7 +263,9 @@ const Runtime = struct {
                 }
             },
             .resized => |new_window| {
+                const old_window = self.window;
                 self.window = new_window;
+                self.app.resize(old_window, new_window);
                 self.screen.invalidate();
                 outcome.dirty = true;
             },
@@ -204,7 +279,7 @@ const Runtime = struct {
                         defer self.allocator.free(expanded);
                         const enqueued = self.worker.enqueueUserMessage(expanded) catch |err| switch (err) {
                             error.EventLogWriteFailed => {
-                                try self.app.appendEntry(.literal, chat_mod.log_write_message);
+                                try self.app.appendNotice(chat_mod.log_write_message);
                                 return .{ .dirty = true };
                             },
                             else => |other| return other,
@@ -213,11 +288,14 @@ const Runtime = struct {
                             self.session.reasoning_entry_index = null;
                             self.session.streaming_entry_index = null;
                             try self.app.send();
+                            self.persistPromptHistory(expanded);
+                            self.app.setParkedCount(self.worker.pendingInboxCount());
                             outcome.dirty = true;
                         } else {
                             _ = try self.worker.pollCompletion(self.session, self.app);
                             if (try self.worker.start(self.io, self.session, self.app, self.provider)) {
-                                self.last_spinner_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+                                self.persistPromptHistory(expanded);
+                                self.last_spinner_ms = self.nowMs();
                                 outcome.dirty = true;
                             }
                         }
@@ -232,22 +310,29 @@ const Runtime = struct {
                             .allocator = self.allocator,
                             .app = self.app,
                             .session = self.session,
-                            .provider_name = if (self.active_provider) |p| p.providerName() else "custom",
-                            .model_name = if (self.active_provider) |p| p.modelName() else default_model,
+                            .provider_name = self.currentProviderName(),
+                            .model_name = self.currentModelName(),
                             .instruction_paths = self.instruction_paths,
                             .config_paths = self.config_paths,
-                            .set_model = if (self.active_provider) |p| .{ .ctx = p, .set = ActiveProvider.setModelErased } else null,
-                            .list_models = if (self.active_provider) |p| .{ .ctx = p, .list = ActiveProvider.listModelsErased } else null,
+                            .set_model = if (self.active_provider != null or self.acp_client != null) .{ .ctx = self, .set = Runtime.setModelErased } else null,
+                            .list_models = if (self.active_provider != null or self.acp_client != null) .{ .ctx = self, .list = Runtime.listModelsErased } else null,
+                            .switch_provider = if (self.active_provider != null or self.acp_client != null) .{ .ctx = self, .switchTo = Runtime.switchProviderErased } else null,
                             .set_config = if (self.config_store) |s| .{ .ctx = s, .set = ConfigStore.setErased } else null,
                             .stats_registry_path = self.stats_registry_path,
                             .mcp = self.mcp_manager,
                         };
-                        switch (try commands_mod.tryExecute(cmd_ctx, self.app.pendingText())) {
-                            .handled => outcome.dirty = true,
+                        const submitted_snapshot = try self.app.expandPendingText(self.allocator);
+                        defer self.allocator.free(submitted_snapshot);
+                        switch (try commands_mod.tryExecute(cmd_ctx, submitted_snapshot)) {
+                            .handled => {
+                                self.persistPromptHistory(std.mem.trim(u8, submitted_snapshot, " \t\r\n"));
+                                outcome.dirty = true;
+                            },
                             .quit => outcome.quit = true,
                             .not_a_command => {
                                 if (try self.worker.start(self.io, self.session, self.app, self.provider)) {
-                                    self.last_spinner_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+                                    self.persistPromptHistory(submitted_snapshot);
+                                    self.last_spinner_ms = self.nowMs();
                                     outcome.dirty = true;
                                 }
                             },
@@ -267,6 +352,12 @@ const Runtime = struct {
             },
             .kill_line => {
                 if (self.app.killToLineStart()) outcome.dirty = true;
+            },
+            .cursor_up => {
+                if (try self.app.cursorUp(self.window)) outcome.dirty = true;
+            },
+            .cursor_down => {
+                if (self.app.cursorDown(self.window)) outcome.dirty = true;
             },
             .cursor_left => {
                 if (self.app.moveCursorLeft()) outcome.dirty = true;
@@ -345,7 +436,129 @@ const Runtime = struct {
     fn render(self: *Runtime) !void {
         try self.screen.render(self.io, self.app, self.window);
     }
+
+    fn currentProviderName(self: *const Runtime) []const u8 {
+        if (self.session.use_acp) return "agy";
+        if (self.active_provider) |p| return p.providerName();
+        return "custom";
+    }
+
+    fn currentModelName(self: *const Runtime) []const u8 {
+        if (self.session.use_acp) {
+            if (self.acp_client) |acp| return acp.modelName();
+            return "agy";
+        }
+        if (self.active_provider) |p| return p.modelName();
+        return default_model;
+    }
+
+    fn setModelErased(ctx: *anyopaque, new_model: []const u8) anyerror!void {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        if (self.session.use_acp) {
+            if (self.acp_client) |acp| {
+                try acp.setModel(new_model);
+                return;
+            }
+        }
+        if (self.active_provider) |p| try p.setModel(new_model);
+    }
+
+    fn listModelsErased(ctx: *anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        if (self.session.use_acp) {
+            if (self.acp_client) |acp| {
+                const models = try acp.listModels(allocator);
+                self.app.setModelLabel(acp.modelName()) catch {};
+                return models;
+            }
+            return null;
+        }
+        if (self.active_provider) |p| return ActiveProvider.listModelsErased(p, allocator);
+        return null;
+    }
+
+    fn switchProviderErased(ctx: *anyopaque, allocator: std.mem.Allocator, raw_target: []const u8) anyerror![]u8 {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        const target = std.mem.trim(u8, raw_target, " \t\r\n");
+        if (cli_mod.isAgyProviderName(target)) {
+            const acp = self.acp_client orelse return error.Unavailable;
+            try acp.connect();
+            self.session.use_acp = true;
+            self.session.provider_name = "agy";
+            try self.app.setModelLabel(acp.modelName());
+            if (acp.effortName()) |eff| self.app.setEffortLabel(eff);
+            return std.fmt.allocPrint(allocator, "Switched provider to agy · Model: {s}", .{acp.modelName()});
+        }
+        if (!std.ascii.eqlIgnoreCase(target, "chatgpt") and !std.ascii.eqlIgnoreCase(target, "openai")) {
+            return error.InvalidProvider;
+        }
+        const active = self.active_provider orelse return error.Unavailable;
+        if (!std.ascii.eqlIgnoreCase(active.providerName(), target)) {
+            const env = self.environ_map orelse return error.Unavailable;
+            const cfg = self.loaded_config orelse return error.Unavailable;
+            const replacement = try cli_mod.selectProviderWithOverride(self.allocator, self.io, env, cfg, self.auth_path, target);
+            active.deinit();
+            active.* = replacement;
+            self.provider = active.chatProvider();
+        }
+        self.session.use_acp = false;
+        self.session.provider_name = active.providerName();
+        try self.app.setModelLabel(active.modelName());
+        if (self.session.reasoning_effort) |eff| self.app.setEffortLabel(eff.wireName());
+        return std.fmt.allocPrint(allocator, "Switched provider to {s} · Model: {s}", .{ active.providerName(), active.modelName() });
+    }
 };
+
+fn runHeadlessPrompt(
+    io: std.Io,
+    session: *Session,
+    app: *App,
+    worker: *TurnWorker,
+    provider: provider_mod.ChatProvider,
+    prompt_text: []const u8,
+) !u8 {
+    _ = try app.addPastedText(prompt_text);
+    const started = try worker.start(io, session, app, provider);
+    if (!started) return 1;
+
+    while (worker.isBusy()) {
+        if (worker.wakeFd()) |fd| {
+            var pfds = [1]std.posix.pollfd{.{
+                .fd = fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            _ = std.posix.poll(&pfds, 50) catch {};
+        } else {
+            io.sleep(.fromMilliseconds(20), .awake) catch {};
+        }
+        _ = try worker.pollCompletion(session, app);
+    }
+
+    if (session.history.items.len > 0) {
+        const last = session.history.items[session.history.items.len - 1];
+        if (last.role == .assistant) {
+            const stdout = std.Io.File.stdout();
+            var buf: [4096]u8 = undefined;
+            var writer = stdout.writer(io, &buf);
+            try writer.interface.writeAll(last.contentSlice());
+            if (last.contentSlice().len == 0 or last.contentSlice()[last.contentSlice().len - 1] != '\n') {
+                try writer.interface.writeByte('\n');
+            }
+            try writer.interface.flush();
+            return 0;
+        }
+    }
+
+    const stderr = std.Io.File.stderr();
+    var err_buf: [1024]u8 = undefined;
+    var err_writer = stderr.writer(io, &err_buf);
+    const err_msg = app.copyLatest() orelse "[error: turn failed]";
+    try err_writer.interface.writeAll(err_msg);
+    try err_writer.interface.writeByte('\n');
+    try err_writer.interface.flush();
+    return 1;
+}
 
 fn readClipboard(allocator: std.mem.Allocator, io: std.Io) ?[]u8 {
     const argv: []const []const u8 = switch (builtin.os.tag) {
@@ -389,51 +602,52 @@ fn readClipboard(allocator: std.mem.Allocator, io: std.Io) ?[]u8 {
     };
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
-    const allocator = init.gpa;
+    const allocator = std.heap.c_allocator;
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const command = cli_mod.parseCliCommand(args);
+    if (command == .mcp_serve) {
+        try mcp_recall_server_mod.runStdio(allocator, io, .cwd(), init.environ_map);
+        return 0;
+    }
     if (command == .config) {
         try cli_mod.runConfigCommand(allocator, io, init.environ_map, if (args.len > 2) args[2..] else &.{});
-        return;
+        return 0;
     }
     if (command != .chat) {
         try cli_mod.runAuthCommand(allocator, io, init.environ_map, command);
-        return;
+        return 0;
     }
 
+    const chat_flags = if (args.len > 1) cli_mod.parseChatFlags(args[1..]) orelse cli_mod.ChatFlags{} else cli_mod.ChatFlags{};
     const loaded_config = try config_mod.loadForWorkspace(allocator, io, init.environ_map);
     defer loaded_config.deinit(allocator);
 
     const auth_path = chatgpt_oauth_mod.resolveAuthPath(allocator, init.environ_map) catch null;
     defer if (auth_path) |path| allocator.free(path);
 
-    var active_provider = try cli_mod.selectProvider(allocator, io, init.environ_map, &loaded_config, auth_path);
+    const wants_agy = cli_mod.wantsAgyProvider(chat_flags, init.environ_map, &loaded_config);
+
+    var active_provider = try cli_mod.selectProviderWithOverride(
+        allocator,
+        io,
+        init.environ_map,
+        &loaded_config,
+        auth_path,
+        chat_flags.provider,
+    );
     defer active_provider.deinit();
     const provider = active_provider.chatProvider();
 
-    const chat_flags = if (args.len > 1) cli_mod.parseChatFlags(args[1..]) orelse cli_mod.ChatFlags{} else cli_mod.ChatFlags{};
     const opts = cli_mod.resolveEffectiveOptions(chat_flags, init.environ_map, &loaded_config);
 
-    var app = App.init(allocator);
-    defer app.deinit();
-    app.setColor(init.environ_map.get("NO_COLOR") == null);
-    app.setLayoutMode(opts.layout);
-    app.setToolReasoningMode(opts.tool_reasoning);
-    app.setToolReasoningLines(opts.tool_reasoning_lines);
-    app.setShowReasoning(opts.show_reasoning);
-    try app.setModelLabel(active_provider.modelName());
-    app.setEffortLabel(opts.effort.wireName());
-
-    const loaded_instructions = try instructions_mod.loadForWorkspace(
-        allocator,
-        io,
-        tools_mod.default_system_prompt,
-        init.environ_map,
-    );
-    defer loaded_instructions.deinit(allocator);
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = std.Io.Dir.cwd().realPath(io, &cwd_buf) catch 0;
+    const cwd_path: []const u8 = if (cwd_len > 0) cwd_buf[0..cwd_len] else ".";
+    const self_exe = std.process.executablePathAlloc(io, allocator) catch null;
+    defer if (self_exe) |p| allocator.free(p);
 
     const mcp_cfg = mcp_config_mod.loadForWorkspace(allocator, io, init.environ_map) catch mcp_config_mod.LoadedConfig{};
     const mcp_cache_path = mcp_config_mod.resolveCachePath(allocator, init.environ_map) catch null;
@@ -450,6 +664,53 @@ pub fn main(init: std.process.Init) !void {
 
     const mcp_inventory = try mcp_mgr.formatPromptInventory(allocator);
     defer if (mcp_inventory) |inv| allocator.free(inv);
+
+    var acp_client = try acp_client_mod.AcpClient.init(allocator, io, .{
+        .binary = init.environ_map.get("SIMPLEX_AGY_BIN") orelse "agy",
+        .cwd = cwd_path,
+        .host_environ = init.environ_map,
+        .mcp_recall_exe = self_exe,
+        .system_prompt_append = mcp_inventory,
+        .ensure_agent_profile = true,
+    });
+    defer acp_client.deinit();
+    acp_client.setEffort(opts.effort.wireName()) catch {};
+    if (wants_agy) {
+        if (init.environ_map.get("SIMPLEX_MODEL") orelse init.environ_map.get("SIMPLE_AGENT_MODEL") orelse loaded_config.model) |explicit_model| {
+            acp_client.setModel(explicit_model) catch {};
+        }
+        acp_client.connect() catch |err| {
+            if (acp_client.lastErrorMessage()) |detail| {
+                std.log.err("failed to connect to agy ACP ({s}): {s}", .{ @errorName(err), detail });
+            } else {
+                std.log.err("failed to connect to agy ACP: {s}", .{@errorName(err)});
+            }
+            return 1;
+        };
+    }
+
+    const initial_provider_name: []const u8 = if (wants_agy) "agy" else active_provider.providerName();
+    const initial_model_name: []const u8 = if (wants_agy) acp_client.modelName() else active_provider.modelName();
+    const initial_effort_name: []const u8 = if (wants_agy) (acp_client.effortName() orelse opts.effort.wireName()) else opts.effort.wireName();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(init.environ_map.get("NO_COLOR") == null);
+    app.setLayoutMode(opts.layout);
+    app.setToolReasoningMode(opts.tool_reasoning);
+    app.setToolReasoningLines(opts.tool_reasoning_lines);
+    app.setShowReasoning(opts.show_reasoning);
+    try app.setModelLabel(initial_model_name);
+    app.setEffortLabel(initial_effort_name);
+
+    const loaded_instructions = try instructions_mod.loadForWorkspace(
+        allocator,
+        io,
+        tools_mod.default_system_prompt,
+        init.environ_map,
+    );
+    defer loaded_instructions.deinit(allocator);
+
     const system_prompt_owned: ?[]u8 = if (mcp_inventory) |inv|
         try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ loaded_instructions.system_prompt, inv })
     else
@@ -459,15 +720,17 @@ pub fn main(init: std.process.Init) !void {
     var session = Session.init(allocator);
     defer session.deinit();
     session.system_prompt = system_prompt_owned orelse loaded_instructions.system_prompt;
-    session.provider_name = active_provider.providerName();
+    session.provider_name = initial_provider_name;
     session.tools = tools_mod.toolsForMode(opts.tool_reasoning);
     session.reasoning_effort = opts.effort;
     session.mcp = &mcp_mgr;
+    session.acp = &acp_client;
+    session.use_acp = wants_agy;
 
     var journal = event_log_mod.SessionWriter.openWithMeta(allocator, io, .cwd(), .{
-        .provider = active_provider.providerName(),
-        .model = active_provider.modelName(),
-        .effort = opts.effort.wireName(),
+        .provider = initial_provider_name,
+        .model = initial_model_name,
+        .effort = initial_effort_name,
         .layout = @tagName(opts.layout),
     }) catch |err| {
         std.log.err("cannot open .simplex/sessions/: {s}", .{@errorName(err)});
@@ -478,6 +741,10 @@ pub fn main(init: std.process.Init) !void {
 
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
+
+    if (chat_flags.prompt) |prompt_text| {
+        return try runHeadlessPrompt(io, &session, &app, &worker, provider, prompt_text);
+    }
 
     var screen = Screen.init(allocator);
     defer screen.deinit();
@@ -493,16 +760,25 @@ pub fn main(init: std.process.Init) !void {
 
         const stats_registry_path = try stats_mod.resolveRegistryPath(allocator, init.environ_map);
         defer if (stats_registry_path) |p| allocator.free(p);
+        const prompt_history_path = try composer_mod.PromptHistory.resolvePath(allocator, init.environ_map);
+        defer if (prompt_history_path) |p| allocator.free(p);
+        if (prompt_history_path) |history_path| {
+            app.prompt_history.loadFromFile(allocator, io, history_path) catch {};
+        }
 
         var runtime = Runtime{
             .allocator = allocator,
             .io = io,
             .provider = provider,
             .active_provider = &active_provider,
+            .acp_client = &acp_client,
+            .loaded_config = &loaded_config,
+            .auth_path = auth_path,
             .instruction_paths = loaded_instructions.paths,
             .config_paths = loaded_config.paths,
             .config_store = &config_store,
             .stats_registry_path = stats_registry_path,
+            .prompt_history_path = prompt_history_path,
             .mcp_manager = &mcp_mgr,
             .environ_map = init.environ_map,
             .terminal = &terminal,
@@ -529,6 +805,7 @@ pub fn main(init: std.process.Init) !void {
     if (worker.hasInFlightThreads()) {
         std.process.exit(0);
     }
+    return 0;
 }
 
 test "escape clears selection, discards annotations, jumps back to bottom, and never quits" {
@@ -590,11 +867,12 @@ test "escape clears selection, discards annotations, jumps back to bottom, and n
     try std.testing.expect(app.rowsBelowViewport(window) > 0);
 
     const third_esc = try runtime.handleEvent(.escape);
-    try std.testing.expect(third_esc.dirty and !third_esc.quit);
-    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
+    try std.testing.expect(!third_esc.dirty and !third_esc.quit);
+    try std.testing.expect(app.rowsBelowViewport(window) > 0);
 
-    const fourth_esc = try runtime.handleEvent(.escape);
-    try std.testing.expect(!fourth_esc.dirty and !fourth_esc.quit);
+    const jump_bottom = try runtime.handleEvent(.{ .scroll = .bottom });
+    try std.testing.expect(jump_bottom.dirty and !jump_bottom.quit);
+    try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
 }
 
 test "Ctrl-G expands pasted prompt into external editor, pipes edits back, and preserves draft on failure" {
@@ -642,8 +920,354 @@ test "Ctrl-G expands pasted prompt into external editor, pipes edits back, and p
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "prompt unchanged") != null);
 }
 
+test "switching to agy provider connects eagerly, exposes real model, and preserves previous provider on failure" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_acp.py", .data = acp_client_mod.fake_acp_server_py });
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "fake_acp.py" });
+    defer allocator.free(script_path);
+
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+
+    var failing_acp = try acp_client_mod.AcpClient.init(allocator, io, .{
+        .binary = "/nonexistent/simplex-missing-agy",
+        .extra_args = &.{},
+        .cwd = dir_path,
+        .host_environ = &host_env,
+    });
+    defer failing_acp.deinit();
+
+    const args = [_][]const u8{script_path};
+    var working_acp = try acp_client_mod.AcpClient.init(allocator, io, .{
+        .binary = "python3",
+        .extra_args = &args,
+        .cwd = dir_path,
+        .host_environ = &host_env,
+    });
+    defer working_acp.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    try app.setModelLabel("gpt-5");
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.provider_name = "openai";
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var concrete = OpenAiCompatProvider.init(.{
+        .base_url = default_base_url,
+        .model = "gpt-5",
+    });
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = concrete.chatProvider(),
+        .acp_client = &failing_acp,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 24, .cols = 80 },
+        .last_spinner_ms = 0,
+    };
+
+    try std.testing.expectError(error.SpawnFailed, Runtime.switchProviderErased(&runtime, allocator, "agy"));
+    try std.testing.expect(!session.use_acp);
+    try std.testing.expectEqualStrings("openai", session.provider_name.?);
+    try std.testing.expectEqualStrings("gpt-5", app.model_label.?);
+
+    runtime.acp_client = &working_acp;
+    const msg = try Runtime.switchProviderErased(&runtime, allocator, "agy");
+    defer allocator.free(msg);
+    try std.testing.expect(session.use_acp);
+    try std.testing.expectEqualStrings("agy", session.provider_name.?);
+    try std.testing.expectEqualStrings("gemini-4-neon", app.model_label.?);
+    try std.testing.expectEqualStrings("Switched provider to agy · Model: gemini-4-neon", msg);
+}
+
+test "double Ctrl-C when idle arms exit with timeout, clears draft, disarms on other keys, and exits on second press" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    try app.appendEntry(.user_prose, "hello");
+    try app.appendEntry(.assistant_prose, "world");
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var concrete = OpenAiCompatProvider.init(.{
+        .base_url = default_base_url,
+        .model = default_model,
+    });
+    const window = app_mod.Window{ .rows = 10, .cols = 60 };
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .provider = concrete.chatProvider(),
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = window,
+        .last_spinner_ms = 0,
+        .now_ms_override = 1000,
+    };
+
+    try std.testing.expectEqual(@as(i32, -1), runtime.nextPollTimeoutMs());
+
+    _ = app.addPendingSlice("unfinished draft");
+    const clear_arm = try runtime.handleEvent(.ctrl_c);
+    try std.testing.expect(clear_arm.dirty and !clear_arm.quit);
+    try std.testing.expectEqualStrings("", app.pendingText());
+    try std.testing.expect(app.isExitArmed());
+    try std.testing.expectEqual(@as(i32, exit_confirm_window_ms), runtime.nextPollTimeoutMs());
+    try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(window.cols), "Press Ctrl+C again to exit") != null);
+
+    const typed = try runtime.handleEvent(.{ .char = 'x' });
+    try std.testing.expect(typed.dirty and !typed.quit);
+    try std.testing.expect(!app.isExitArmed());
+    try std.testing.expectEqualStrings("x", app.pendingText());
+    try std.testing.expectEqual(@as(i32, -1), runtime.nextPollTimeoutMs());
+
+    runtime.now_ms_override = 2000;
+    const arm_again = try runtime.handleEvent(.ctrl_c);
+    try std.testing.expect(arm_again.dirty and !arm_again.quit);
+    try std.testing.expectEqualStrings("", app.pendingText());
+    try std.testing.expect(app.isExitArmed());
+
+    const ignored = try runtime.handleEvent(.ignored);
+    try std.testing.expect(!ignored.dirty and !ignored.quit);
+    try std.testing.expect(app.isExitArmed());
+    const resized = try runtime.handleEvent(.{ .resized = window });
+    try std.testing.expect(resized.dirty and !resized.quit);
+    try std.testing.expect(app.isExitArmed());
+
+    runtime.now_ms_override = 3000;
+    const mid_tick = try runtime.handleEvent(.tick);
+    try std.testing.expect(!mid_tick.dirty and !mid_tick.quit);
+    try std.testing.expect(app.isExitArmed());
+    try std.testing.expectEqual(@as(i32, 1000), runtime.nextPollTimeoutMs());
+
+    runtime.now_ms_override = 4000;
+    const expire_tick = try runtime.handleEvent(.tick);
+    try std.testing.expect(expire_tick.dirty and !expire_tick.quit);
+    try std.testing.expect(!app.isExitArmed());
+    try std.testing.expectEqual(@as(i32, -1), runtime.nextPollTimeoutMs());
+
+    runtime.now_ms_override = 5000;
+    _ = try runtime.handleEvent(.ctrl_c);
+    try std.testing.expect(app.isExitArmed());
+
+    runtime.now_ms_override = 5000 + exit_confirm_window_ms;
+    const late_ctrl_c = try runtime.handleEvent(.ctrl_c);
+    try std.testing.expect(late_ctrl_c.dirty and !late_ctrl_c.quit);
+    try std.testing.expect(app.isExitArmed());
+
+    const esc = try runtime.handleEvent(.escape);
+    try std.testing.expect(esc.dirty and !esc.quit);
+    try std.testing.expect(!app.isExitArmed());
+
+    runtime.now_ms_override = 9000;
+    const first_exit = try runtime.handleEvent(.ctrl_c);
+    try std.testing.expect(first_exit.dirty and !first_exit.quit);
+    try std.testing.expect(app.isExitArmed());
+
+    runtime.now_ms_override = 9500;
+    const second_exit = try runtime.handleEvent(.ctrl_c);
+    try std.testing.expect(second_exit.quit);
+    try std.testing.expect(!app.isExitArmed());
+}
+
+test "Ctrl-C during an active turn cancels work without clearing composer draft or arming exit" {
+    const GatedProvider = struct {
+        started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        const vtable = provider_mod.ChatProvider.VTable{
+            .complete = complete,
+        };
+
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{
+                .ptr = self,
+                .vtable = &vtable,
+            };
+        }
+
+        fn complete(
+            ptr: *anyopaque,
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            _ = io;
+            _ = request;
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.started.store(true, .release);
+            while (!self.release.load(.acquire)) {
+                std.Thread.yield() catch {};
+            }
+            return .{
+                .model = try allocator.dupe(u8, "fake-model"),
+                .text = try allocator.dupe(u8, "late reply"),
+            };
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    var gated = GatedProvider{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer {
+        gated.release.store(true, .release);
+        worker.deinit();
+    }
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .provider = gated.chatProvider(),
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 12, .cols = 60 },
+        .last_spinner_ms = 0,
+        .now_ms_override = 1000,
+    };
+
+    _ = app.addPendingSlice("run slow task");
+    try std.testing.expect(try worker.start(std.testing.io, &session, &app, gated.chatProvider()));
+    while (!gated.started.load(.acquire)) {
+        std.Thread.yield() catch {};
+    }
+
+    _ = app.addPendingSlice("follow-up draft");
+
+    const cancel_out = try runtime.handleEvent(.ctrl_c);
+    try std.testing.expect(cancel_out.dirty and !cancel_out.quit);
+    try std.testing.expect(!worker.isBusy());
+    try std.testing.expect(!app.isExitArmed());
+    try std.testing.expectEqualStrings("follow-up draft", app.pendingText());
+    try std.testing.expectEqualStrings("[cancelled]", app.copyLatest().?);
+
+    runtime.now_ms_override = 1100;
+    const arm_out = try runtime.handleEvent(.ctrl_c);
+    try std.testing.expect(arm_out.dirty and !arm_out.quit);
+    try std.testing.expect(app.isExitArmed());
+    try std.testing.expectEqualStrings("", app.pendingText());
+
+    runtime.now_ms_override = 1200;
+    const quit_out = try runtime.handleEvent(.ctrl_c);
+    try std.testing.expect(quit_out.quit);
+    try std.testing.expect(!app.isExitArmed());
+}
+
+test "Runtime Up and Down arrows recall submitted prompts and slash commands without hijacking scroll and persist to disk" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const history_path = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], ".simplex", "prompt_history.jsonl" });
+    defer allocator.free(history_path);
+
+    const EchoProvider = struct {
+        const vtable = provider_mod.ChatProvider.VTable{
+            .complete = complete,
+        };
+        fn complete(_: *anyopaque, alloc: std.mem.Allocator, _: std.Io, _: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, "ok"),
+            };
+        }
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var provider_impl = EchoProvider{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider_impl.chatProvider(),
+        .prompt_history_path = history_path,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 12, .cols = 60 },
+        .last_spinner_ms = 0,
+    };
+
+    _ = app.addPendingSlice("first question");
+    _ = try runtime.handleEvent(.submit);
+    while (worker.isBusy()) {
+        _ = try worker.pollCompletion(&session, &app);
+        std.Thread.yield() catch {};
+    }
+
+    _ = app.addPendingSlice("/help");
+    _ = try runtime.handleEvent(.submit);
+
+    _ = app.addPendingSlice("unfinished");
+    try std.testing.expect((try runtime.handleEvent(.cursor_up)).dirty);
+    try std.testing.expectEqualStrings("/help", app.pendingText());
+    try std.testing.expect((try runtime.handleEvent(.cursor_up)).dirty);
+    try std.testing.expectEqualStrings("first question", app.pendingText());
+    try std.testing.expect((try runtime.handleEvent(.cursor_down)).dirty);
+    try std.testing.expectEqualStrings("/help", app.pendingText());
+    try std.testing.expect((try runtime.handleEvent(.cursor_down)).dirty);
+    try std.testing.expectEqualStrings("unfinished", app.pendingText());
+
+    var reloaded: composer_mod.PromptHistory = .{};
+    defer reloaded.deinit(allocator);
+    try reloaded.loadFromFile(allocator, io, history_path);
+    try std.testing.expectEqual(@as(usize, 2), reloaded.len());
+    try std.testing.expectEqualStrings("/help", (try reloaded.prev(allocator, "")).?);
+    try std.testing.expectEqualStrings("first question", (try reloaded.prev(allocator, "")).?);
+}
+
 test {
     std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(acp_client_mod);
+    std.testing.refAllDecls(acp_event_bus_mod);
+    std.testing.refAllDecls(acp_protocol_mod);
     std.testing.refAllDecls(annotations_mod);
     std.testing.refAllDecls(app_mod);
     std.testing.refAllDecls(bash_mod);
@@ -668,6 +1292,7 @@ test {
     std.testing.refAllDecls(mcp_config_mod);
     std.testing.refAllDecls(mcp_manager_mod);
     std.testing.refAllDecls(mcp_protocol_mod);
+    std.testing.refAllDecls(mcp_recall_server_mod);
     std.testing.refAllDecls(mcp_stdio_mod);
     std.testing.refAllDecls(metrics_mod);
     std.testing.refAllDecls(openai_compat_mod);

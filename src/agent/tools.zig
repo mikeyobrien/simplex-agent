@@ -58,11 +58,19 @@ fn codemodeParametersJson(comptime reasoning_description: []const u8) []const u8
 const codemode_description =
     "Run a JavaScript function body in a fresh QuickJS sandbox. Provide clear Markdown `reasoning` on the `codemode` call stating the action and, when useful, its purpose or the decision it informs. Available synchronous host functions: bash(command) -> {exitCode, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob}, recall(query, limit = 5) -> [{sessionId, offset, seq, turnId, timestampMs, kind, score, text, stdoutBlob, stderrBlob}], and mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}. Nested commands display automatically as compact single-line rows under the script reasoning. Return a value to pass back as the tool result. Prefer short, focused calls with simple commands. Call codemode at most once per reply. When a later step depends on an earlier result, run the first step in a focused call and inspect its result before making the next call. Group closely related commands when simple; avoid deeply nested shell and language quoting.";
 
+const park_description =
+    "Manage the turn's parking lot for follow-up user messages. When a new user message arrives mid-turn (or a secondary request should wait), either address it right away or park it with action=\"add\". Clear each parked item with action=\"clear\" once addressed.";
+
 pub const codemode_tools = [_]provider_mod.ToolDefinition{
     .{
         .name = "codemode",
         .description = codemode_description,
         .parameters_json = codemode_parameters_json,
+    },
+    .{
+        .name = "park",
+        .description = park_description,
+        .parameters_json = park_parameters_json,
     },
 };
 
@@ -71,6 +79,11 @@ pub const codemode_codeshape_tools = [_]provider_mod.ToolDefinition{
         .name = "codemode",
         .description = codemode_description,
         .parameters_json = codemode_codeshape_parameters_json,
+    },
+    .{
+        .name = "park",
+        .description = park_description,
+        .parameters_json = park_codeshape_parameters_json,
     },
 };
 
@@ -99,13 +112,14 @@ pub fn toolsForMode(mode: tool_card_mod.ToolReasoningMode) []const provider_mod.
 }
 
 pub const default_system_prompt =
-    "You are simplex, a terminal coding agent. You have one tool: `codemode`, which runs a JavaScript function body `{ \"reasoning\": \"...\", \"code\": \"...\" }` in a fresh QuickJS sandbox with two synchronous host functions:\n" ++
+    "You are simplex, a terminal coding agent. Your primary execution tool is `codemode`, which runs a JavaScript function body `{ \"reasoning\": \"...\", \"code\": \"...\" }` in a fresh QuickJS sandbox with synchronous host functions:\n" ++
     "- `bash(command)` runs a shell command in the workspace and returns `{ exitCode, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob }`. Large or binary outputs are saved losslessly to `stdoutBlob`/`stderrBlob` under `.simplex/blobs/`.\n" ++
     "- `recall(query, limit = 5)` searches earlier workspace session logs under `.simplex/sessions/*.jsonl` and returns matching events.\n" ++
     "- `mcp` exposes configured MCP servers lazily with `mcp.servers()`, `mcp.search(query, { server?, limit? })`, `mcp.describe(server, tool)`, and `mcp.call(server, tool, args?)`.\n\n" ++
     "Always include concise, imperative Markdown `reasoning` on every `codemode` call—start directly with an action verb (never `I'll`, `I will`, `Let me`, or `We'll`), wrap key commands/files in backticks like `git diff` or `src/config.zig`, and use **bold** sparingly. State the action; for routine calls that is enough. When the purpose is not obvious, explain it or name the decision the result will inform. Do not merely repeat the nested command rows. Use 'and' for independent steps, 'then' for ordered steps, and 'in parallel' only for concurrent work. Nested `bash()` and `recall()` calls render automatically as compact single-line rows under the script reasoning.\n" ++
     "When working in a repository, read `AGENTS.md` via `bash(\"cat AGENTS.md\")` inside a `codemode` script before making changes, inspect relevant files, run build/test/lint checks, and inspect `git diff`.\n" ++
-    "Only structured `codemode` tool calls execute; assistant prose, tags, and fenced code blocks are never executed. Call `codemode` at most once per reply and return a concise result from the script. Keep final answers clear and grounded in observed tool output.";
+    "You also have `park` (`action`: `add` | `clear` | `list`) to defer mid-turn follow-up user messages until you finish the current task; address and clear every parked item before ending your turn.\n" ++
+    "Only structured `codemode` and `park` tool calls execute; assistant prose, tags, and fenced code blocks are never executed. Call at most one tool per reply and return a concise result from the script. Keep final answers clear and grounded in observed tool output.";
 
 pub const ParkedItem = struct {
     id: usize,
