@@ -525,7 +525,7 @@ pub const App = struct {
                 const last_entry_idx = self.rendered_rows.items[self.rendered_rows.items.len - 1].entry_index orelse break :blk false;
                 break :blk self.entries.items[last_entry_idx].kind == .tool_card;
             };
-            const tight_tools = prev_is_tool and entry.kind == .tool_card and !self.tools_expanded and self.tool_reasoning_mode == .single_line;
+            const tight_tools = prev_is_tool and entry.kind == .tool_card;
             const needs_gap = self.rendered_rows.items.len > 0 and !tight_tools;
             if (needs_gap) {
                 try self.rendered_rows.append(self.allocator, .{
@@ -2019,4 +2019,42 @@ test "separator right-justifies model and effort and drops effort before model a
     try std.testing.expectEqual(@as(usize, 20), displayWidth(busy_narrow));
     try std.testing.expect(std.mem.startsWith(u8, busy_narrow, "─ ⠋ Working "));
     try std.testing.expect(std.mem.indexOf(u8, busy_narrow, "gpt-6.2-sol") == null);
+}
+
+test "consecutive tool cards render without blank linebreaks between them in codeshape and single-line modes" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+
+    _ = try app.upsertToolCard(null, .{
+        .tool_name = try allocator.dupe(u8, "bash"),
+        .reasoning = try allocator.dupe(u8, "rg to inspect the layout spacing rules across consecutive tool cards"),
+        .command = try allocator.dupe(u8, "rg tight_tools src/app.zig"),
+        .output = try allocator.dupe(u8, "528:const tight_tools"),
+        .state = .success,
+        .exit_code = 0,
+        .elapsed_ms = 12,
+    });
+    _ = try app.upsertToolCard(null, .{
+        .tool_name = try allocator.dupe(u8, "bash"),
+        .reasoning = try allocator.dupe(u8, "zig test to confirm the layout check passes"),
+        .command = try allocator.dupe(u8, "zig test src/main.zig"),
+        .output = try allocator.dupe(u8, "ok"),
+        .state = .success,
+        .exit_code = 0,
+        .elapsed_ms = 45,
+    });
+
+    for ([_]ToolReasoningMode{ .single_line, .codeshape }) |mode| {
+        app.setToolReasoningMode(mode);
+        for ([_]bool{ false, true }) |expanded| {
+            app.tools_expanded = expanded;
+            app.needs_full_layout = true;
+            try app.prepareLayout(60);
+            for (app.rendered_rows.items) |row| {
+                try std.testing.expect(row.entry_index != null);
+            }
+        }
+    }
 }
