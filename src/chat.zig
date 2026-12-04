@@ -1,6 +1,7 @@
 const std = @import("std");
 const app_mod = @import("app.zig");
 const block_stream = @import("block_stream.zig");
+const codemode_mod = @import("codemode.zig");
 const codeshape_mod = @import("codeshape.zig");
 const event_log = @import("event_log.zig");
 const provider_mod = @import("provider.zig");
@@ -17,11 +18,75 @@ const ToolCall = provider_mod.ToolCall;
 const ToolDefinition = provider_mod.ToolDefinition;
 const WakePipe = wake_pipe_mod.WakePipe;
 
-const max_tool_steps: usize = 16;
 const max_parking_nudges: usize = 8;
-const step_limit_message = "Stopped after 16 consecutive tool steps.";
+pub const max_codemode_executions: usize = 16;
+const parking_limit_message = "Stopped because the parking lot still has unfinished items.";
+pub const codemode_limit_message = "Stopped after 16 consecutive codemode executions in one turn.";
 pub const log_write_message = "[error: could not write the workspace event log; restart to check unresolved Bash calls]";
 const TurnError = ChatProvider.Error || event_log.WriteError || tools_mod.BashError;
+
+fn isCodemodeTools(tools: []const ToolDefinition) bool {
+    return tools.len == 1 and std.mem.eql(u8, tools[0].name, "codemode");
+}
+
+fn validateAndRecordCallIds(
+    allocator: std.mem.Allocator,
+    used_ids: *std.StringHashMapUnmanaged(void),
+    calls: []const ToolCall,
+) error{ OutOfMemory, InvalidResponse }!void {
+    var batch: std.StringHashMapUnmanaged(void) = .empty;
+    defer batch.deinit(allocator);
+
+    for (calls) |call| {
+        if (std.mem.trim(u8, call.id, " \t\r\n").len == 0) return error.InvalidResponse;
+        if (used_ids.contains(call.id)) return error.InvalidResponse;
+        const entry = try batch.getOrPut(allocator, call.id);
+        if (entry.found_existing) return error.InvalidResponse;
+    }
+
+    for (calls) |call| {
+        const key = try allocator.dupe(u8, call.id);
+        errdefer allocator.free(key);
+        try used_ids.put(allocator, key, {});
+    }
+}
+
+fn freeUsedCallIds(allocator: std.mem.Allocator, used_ids: *std.StringHashMapUnmanaged(void)) void {
+    var it = used_ids.keyIterator();
+    while (it.next()) |key| allocator.free(key.*);
+    used_ids.deinit(allocator);
+}
+
+fn codemodeValidationError(
+    allocator: std.mem.Allocator,
+    calls: []const ToolCall,
+) error{OutOfMemory}!?[]u8 {
+    if (calls.len > 1) {
+        return try std.json.Stringify.valueAlloc(allocator, .{
+            .@"error" = "batched tool calls are not allowed; call codemode at most once per reply",
+        }, .{});
+    }
+    const call = calls[0];
+    if (!std.mem.eql(u8, call.name, "codemode")) {
+        return try std.json.Stringify.valueAlloc(allocator, .{
+            .@"error" = "unknown tool; only codemode is available",
+            .tool = call.name,
+        }, .{});
+    }
+    const maybe_code = try codemode_mod.extractCodemodeCode(allocator, call.arguments);
+    if (maybe_code) |code| {
+        allocator.free(code);
+        return null;
+    }
+    return try std.json.Stringify.valueAlloc(allocator, .{
+        .@"error" = "invalid codemode arguments; expected {\"code\":\"<non-blank string>\"}",
+    }, .{});
+}
+
+fn formatCodemodeToolOutput(allocator: std.mem.Allocator, exec_res: codemode_mod.ExecutionResult) error{OutOfMemory}![]u8 {
+    if (!exec_res.failed) return allocator.dupe(u8, exec_res.value);
+    return std.json.Stringify.valueAlloc(allocator, .{ .@"error" = exec_res.value }, .{});
+}
 
 const OwnedMessage = struct {
     role: Role,
@@ -207,9 +272,11 @@ pub const Session = struct {
             try working.append(self.allocator, try msg.clone(self.allocator));
         }
 
-        var tool_steps: usize = 0;
         var parking_nudges: usize = 0;
-        while (tool_steps < max_tool_steps) {
+        var codemode_executions: usize = 0;
+        var used_call_ids: std.StringHashMapUnmanaged(void) = .empty;
+        defer freeUsedCallIds(self.allocator, &used_call_ids);
+        while (true) {
             const messages = try toWireMessages(self.allocator, self.system_prompt, working.items);
             defer self.allocator.free(messages);
 
@@ -249,13 +316,90 @@ pub const Session = struct {
                 return;
             }
             defer response.deinit(self.allocator);
+            validateAndRecordCallIds(self.allocator, &used_call_ids, response.tool_calls) catch |err| {
+                try self.applyResult(app, err);
+                return;
+            };
             parking_nudges = 0;
-            tool_steps += 1;
 
             try appendTrimmedReasoning(app, response.reasoning);
             if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
                 try app.appendEntry(.assistant_prose, response.text);
             }
+
+            if (isCodemodeTools(self.tools)) {
+                if (try codemodeValidationError(self.allocator, response.tool_calls)) |err_json| {
+                    defer self.allocator.free(err_json);
+                    try self.appendAssistantToolCalls(response.text, response.tool_calls);
+                    try working.append(self.allocator, .{
+                        .role = .assistant,
+                        .content = try self.allocator.dupe(u8, response.text),
+                        .tool_calls = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls),
+                    });
+                    for (response.tool_calls) |call| {
+                        try self.appendToolResult(call.id, call.name, err_json);
+                        try working.append(self.allocator, .{
+                            .role = .tool,
+                            .content = try self.allocator.dupe(u8, err_json),
+                            .tool_call_id = try self.allocator.dupe(u8, call.id),
+                            .tool_name = try self.allocator.dupe(u8, call.name),
+                        });
+                    }
+                    continue;
+                }
+                if (codemode_executions >= max_codemode_executions) {
+                    defer app.setBusy(false);
+                    try self.appendHistory(.assistant, codemode_limit_message);
+                    try app.appendEntry(.assistant_prose, codemode_limit_message);
+                    return;
+                }
+                codemode_executions += 1;
+
+                const call = response.tool_calls[0];
+                const code = (try codemode_mod.extractCodemodeCode(self.allocator, call.arguments)).?;
+                defer self.allocator.free(code);
+
+                try self.appendAssistantToolCalls(response.text, response.tool_calls);
+                try working.append(self.allocator, .{
+                    .role = .assistant,
+                    .content = try self.allocator.dupe(u8, response.text),
+                    .tool_calls = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls),
+                });
+
+                const start_card = try tools_mod.makeRunningCard(self.allocator, io, call);
+                const tool_idx = try app.upsertToolCard(null, start_card);
+
+                const exec_res = codemode_mod.execute(self.allocator, io, code, .{
+                    .workspace = if (self.journal) |w| w.workspace else null,
+                    .journal = self.journal,
+                    .call_id = call.id,
+                    .cancelled = &never_cancelled,
+                }) catch |err| {
+                    try self.applyResult(app, err);
+                    return;
+                };
+                defer exec_res.deinit(self.allocator);
+
+                const output_json = try formatCodemodeToolOutput(self.allocator, exec_res);
+                defer self.allocator.free(output_json);
+                const done_card = try tools_mod.makeFinishedCard(self.allocator, call, .{
+                    .output_json = output_json,
+                    .output_preview = exec_res.value,
+                    .ok = !exec_res.failed,
+                    .elapsed_ms = exec_res.elapsed_ms,
+                });
+                _ = try app.upsertToolCard(tool_idx, done_card);
+
+                try self.appendToolResult(call.id, call.name, output_json);
+                try working.append(self.allocator, .{
+                    .role = .tool,
+                    .content = try self.allocator.dupe(u8, output_json),
+                    .tool_call_id = try self.allocator.dupe(u8, call.id),
+                    .tool_name = try self.allocator.dupe(u8, call.name),
+                });
+                continue;
+            }
+
             try self.appendAssistantToolCalls(response.text, response.tool_calls);
             try working.append(self.allocator, .{
                 .role = .assistant,
@@ -294,8 +438,8 @@ pub const Session = struct {
         }
 
         defer app.setBusy(false);
-        try self.appendHistory(.assistant, step_limit_message);
-        try app.appendEntry(.assistant_prose, step_limit_message);
+        try self.appendHistory(.assistant, parking_limit_message);
+        try app.appendEntry(.assistant_prose, parking_limit_message);
     }
 
     fn resetTurnEntries(self: *Session) void {
@@ -765,7 +909,12 @@ const ActiveTurn = struct {
             null;
         return try journal.append(.{ .model_reply = .{
             .model = response.model,
-            .kind = if (calls.len == 0) .answer else .tool_calls,
+            .kind = if (calls.len == 0)
+                .answer
+            else if (calls.len == 1 and std.mem.eql(u8, calls[0].name, "codemode"))
+                .codemode
+            else
+                .tool_calls,
             .text = response.text,
             .tool_calls = calls,
             .request = self.request_offset,
@@ -791,9 +940,11 @@ const ActiveTurn = struct {
             try working.append(self.allocator, try msg.clone(self.allocator));
         }
 
-        var tool_steps: usize = 0;
         var parking_nudges: usize = 0;
-        while (tool_steps < max_tool_steps) {
+        var codemode_executions: usize = 0;
+        var used_call_ids: std.StringHashMapUnmanaged(void) = .empty;
+        defer freeUsedCallIds(self.allocator, &used_call_ids);
+        while (true) {
             if (self.cancelled.load(.acquire)) return error.Cancelled;
 
             _ = try self.drainInboxInto(&working);
@@ -823,13 +974,8 @@ const ActiveTurn = struct {
             var keep_response = false;
             defer if (!keep_response) response.deinit(self.allocator);
             if (self.cancelled.load(.acquire)) return error.Cancelled;
-            if (self.journal != null) {
-                var seen: std.StringHashMapUnmanaged(void) = .empty;
-                defer seen.deinit(self.allocator);
-                for (response.tool_calls) |call| {
-                    const entry = try seen.getOrPut(self.allocator, call.id);
-                    if (entry.found_existing) return error.InvalidResponse;
-                }
+            if (response.tool_calls.len > 0) {
+                try validateAndRecordCallIds(self.allocator, &used_call_ids, response.tool_calls);
             }
             const lot_non_empty = parking_lot.count() > 0;
             const inbox_waiting = self.hasPendingInbox();
@@ -861,7 +1007,6 @@ const ActiveTurn = struct {
                 continue;
             }
             parking_nudges = 0;
-            tool_steps += 1;
 
             try self.flushInterimReasoning(response.reasoning);
             try self.flushInterimProse(response.text);
@@ -877,6 +1022,94 @@ const ActiveTurn = struct {
             };
             try self.appendTurnMessage(&working, assistant);
 
+            if (isCodemodeTools(self.tools)) {
+                if (try codemodeValidationError(self.allocator, response.tool_calls)) |err_json| {
+                    defer self.allocator.free(err_json);
+                    for (response.tool_calls) |call| {
+                        const message: OwnedMessage = blk: {
+                            const content = try self.allocator.dupe(u8, err_json);
+                            errdefer self.allocator.free(content);
+                            const tool_call_id = try self.allocator.dupe(u8, call.id);
+                            errdefer self.allocator.free(tool_call_id);
+                            break :blk .{
+                                .role = .tool,
+                                .content = content,
+                                .tool_call_id = tool_call_id,
+                                .tool_name = try self.allocator.dupe(u8, call.name),
+                            };
+                        };
+                        try self.appendTurnMessage(&working, message);
+                    }
+                    continue;
+                }
+                if (codemode_executions >= max_codemode_executions) {
+                    const model_copy = try self.allocator.dupe(u8, response.model);
+                    errdefer self.allocator.free(model_copy);
+                    const text_copy = try self.allocator.dupe(u8, codemode_limit_message);
+                    return .{
+                        .model = model_copy,
+                        .text = text_copy,
+                    };
+                }
+                codemode_executions += 1;
+
+                const call = response.tool_calls[0];
+                const code = (try codemode_mod.extractCodemodeCode(self.allocator, call.arguments)).?;
+                defer self.allocator.free(code);
+
+                const exec_off: ?event_log.Offset = if (self.journal) |writer|
+                    try writer.append(.{ .execution = .{ .reply = reply.? } })
+                else
+                    null;
+
+                const start_card = try tools_mod.makeRunningCard(self.allocator, self.io, call);
+                if (!self.pushUiUpdate(.{ .tool_started = start_card })) return error.OutOfMemory;
+
+                const exec_res = try codemode_mod.execute(self.allocator, self.io, code, .{
+                    .workspace = if (self.journal) |writer| writer.workspace else null,
+                    .journal = self.journal,
+                    .execution_offset = exec_off,
+                    .call_id = call.id,
+                    .cancelled = &self.cancelled,
+                });
+                defer exec_res.deinit(self.allocator);
+
+                if (self.journal) |writer| {
+                    _ = try writer.append(.{ .execution_result = .{
+                        .execution = exec_off.?,
+                        .value = exec_res.value,
+                        .failed = exec_res.failed,
+                        .invoked_recall = exec_res.invoked_recall,
+                    } });
+                }
+
+                const output_json = try formatCodemodeToolOutput(self.allocator, exec_res);
+                defer self.allocator.free(output_json);
+
+                const done_card = try tools_mod.makeFinishedCard(self.allocator, call, .{
+                    .output_json = output_json,
+                    .output_preview = exec_res.value,
+                    .ok = !exec_res.failed,
+                    .elapsed_ms = exec_res.elapsed_ms,
+                });
+                if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
+
+                const message: OwnedMessage = blk: {
+                    const content = try self.allocator.dupe(u8, output_json);
+                    errdefer self.allocator.free(content);
+                    const tool_call_id = try self.allocator.dupe(u8, call.id);
+                    errdefer self.allocator.free(tool_call_id);
+                    break :blk .{
+                        .role = .tool,
+                        .content = content,
+                        .tool_call_id = tool_call_id,
+                        .tool_name = try self.allocator.dupe(u8, call.name),
+                    };
+                };
+                try self.appendTurnMessage(&working, message);
+                continue;
+            }
+
             const bash_journal: ?tools_mod.BashJournal = if (self.journal) |writer| .{
                 .writer = writer,
                 .execution = try writer.append(.{ .execution = .{ .reply = reply.? } }),
@@ -886,7 +1119,7 @@ const ActiveTurn = struct {
 
         const model_copy = try self.allocator.dupe(u8, "simplex");
         errdefer self.allocator.free(model_copy);
-        const text_copy = try self.allocator.dupe(u8, step_limit_message);
+        const text_copy = try self.allocator.dupe(u8, parking_limit_message);
         return .{
             .model = model_copy,
             .text = text_copy,
@@ -1436,6 +1669,7 @@ test "a Bash turn feeds output back to the model and reopens with durable linked
     defer app.deinit();
     var session = Session.init(allocator);
     defer session.deinit();
+    session.tools = tools_mod.legacy_tools[0..];
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
 
@@ -1554,6 +1788,7 @@ fn checkBashLogFailure(comptime event_name: []const u8, comptime bash_runs: bool
         defer app.deinit();
         var session = Session.init(allocator);
         defer session.deinit();
+        session.tools = tools_mod.legacy_tools[0..];
         try session.attachJournal(&app, &journal);
         var worker = TurnWorker.init(allocator);
         defer worker.deinit();
@@ -1644,6 +1879,52 @@ test "a duplicate tool ID in a model reply is rejected before any command runs" 
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "fixture", .{}));
 }
 
+test "both turn paths return the final answer after more than sixteen consecutive tool replies" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const tool_count = 17;
+    const Scripted = provider_mod.ScriptedChatProvider;
+    var calls: [tool_count][1]Scripted.ScriptedToolCall = undefined;
+    var steps: [tool_count + 1]Scripted.Step = undefined;
+    inline for (0..tool_count) |i| {
+        calls[i] = .{.{
+            .id = std.fmt.comptimePrint("park_{d}", .{i}),
+            .name = "park",
+            .arguments = "{\"reasoning\":\"check the parking lot\",\"action\":\"list\"}",
+        }};
+        steps[i] = .{ .tool_calls = .{ .text = "", .tool_calls = &calls[i] } };
+    }
+    steps[tool_count] = .{ .reply = "Completed all tool checks." };
+
+    for ([_]bool{ false, true }) |background| {
+        var fake = Scripted.init(allocator, "scripted", &steps);
+        defer fake.deinit();
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        session.tools = tools_mod.legacy_tools[0..];
+
+        typeText(&app, "Check the parking lot repeatedly");
+        if (background) {
+            var worker = TurnWorker.init(allocator);
+            defer worker.deinit();
+            try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+            try waitForTurn(&worker, &session, &app);
+        } else {
+            try std.testing.expect(try session.beginTurn(&app));
+            try session.finishTurn(io, &app, fake.chatProvider());
+        }
+
+        try std.testing.expectEqual(@as(usize, tool_count + 1), fake.recordedCount());
+        const final_request = fake.recordedMessages(tool_count);
+        const last_result = final_request[final_request.len - 1];
+        try std.testing.expectEqual(Role.tool, last_result.role);
+        try std.testing.expect(std.mem.indexOf(u8, last_result.content, "\"items\":[]") != null);
+        try std.testing.expectEqualStrings("Completed all tool checks.", app.copyLatest().?);
+    }
+}
+
 test "turn cannot end until parked items in the parking lot are cleared" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -1676,6 +1957,7 @@ test "turn cannot end until parked items in the parking lot are cleared" {
     defer app.deinit();
     var session = Session.init(allocator);
     defer session.deinit();
+    session.tools = tools_mod.legacy_tools[0..];
 
     typeText(&app, "do primary task and check zig version");
     try std.testing.expect(try session.beginTurn(&app));
@@ -1925,6 +2207,7 @@ test "parking lot blocker sends an invisible nudge not shown in transcript or st
     defer app.deinit();
     var session = Session.init(allocator);
     defer session.deinit();
+    session.tools = tools_mod.legacy_tools[0..];
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
 
@@ -1951,4 +2234,262 @@ test "parking lot blocker sends an invisible nudge not shown in transcript or st
     for (session.history.items) |msg| {
         try std.testing.expect(std.mem.indexOf(u8, msg.content, "The parking lot still has") == null);
     }
+}
+
+test "codemode loop correlates failing diagnostic by call ID, applies correction, and persists full execution chain" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "target.txt", .data = "broken\n" });
+
+    const step1_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
+        .{
+            .id = "cm_diag_1",
+            .name = "codemode",
+            .arguments = "{\"code\":\"const r = bash('grep -q fixed target.txt || { echo missing_fixed >&2; exit 2; }'); return { exitCode: r.exitCode, err: r.stderr.trim() };\"}",
+        },
+    };
+    const step2_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
+        .{
+            .id = "cm_fix_2",
+            .name = "codemode",
+            .arguments = "{\"code\":\"bash('echo fixed > target.txt'); const r = bash('grep -q fixed target.txt'); return { exitCode: r.exitCode };\"}",
+        },
+    };
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .text = "", .tool_calls = &step1_calls } },
+        .{ .tool_calls = .{ .text = "", .tool_calls = &step2_calls } },
+        .{ .reply = "Fixed target.txt and verified passing check." },
+    };
+
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "scripted", &steps);
+    defer fake.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), session.tools.len);
+    try std.testing.expectEqualStrings("codemode", session.tools[0].name);
+    try std.testing.expect(std.mem.indexOf(u8, tools_mod.default_system_prompt, "AGENTS.md") != null);
+
+    const sid = blk: {
+        var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+        defer journal.close();
+        try session.attachJournal(&app, &journal);
+        typeText(&app, "fix target.txt");
+        try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+        try waitForTurn(&worker, &session, &app);
+        break :blk try allocator.dupe(u8, journal.currentSessionId());
+    };
+    defer allocator.free(sid);
+    session.journal = null;
+
+    try std.testing.expectEqual(@as(usize, 3), fake.recordedCount());
+    const after_first = fake.recordedMessages(1);
+    const first_tool = after_first[after_first.len - 1];
+    try std.testing.expectEqual(Role.tool, first_tool.role);
+    try std.testing.expectEqualStrings("cm_diag_1", first_tool.tool_call_id.?);
+    try std.testing.expect(std.mem.indexOf(u8, first_tool.content, "missing_fixed") != null);
+
+    const after_second = fake.recordedMessages(2);
+    const second_tool = after_second[after_second.len - 1];
+    try std.testing.expectEqualStrings("cm_fix_2", second_tool.tool_call_id.?);
+    try std.testing.expect(std.mem.indexOf(u8, second_tool.content, "\"exitCode\":0") != null);
+
+    try std.testing.expectEqualStrings("Fixed target.txt and verified passing check.", app.copyLatest().?);
+    const content = try tmp.dir.readFileAlloc(io, "target.txt", allocator, .limited(32));
+    defer allocator.free(content);
+    try std.testing.expectEqualStrings("fixed\n", content);
+
+    var ro = try event_log.Log.openReadOnly(allocator, io, tmp.dir, sid);
+    defer ro.close();
+    const snap = try ro.entriesSnapshot(allocator);
+    defer allocator.free(snap);
+    var saw_exec_result: usize = 0;
+    for (snap) |e| {
+        if (e.kind == .execution_result) saw_exec_result += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), saw_exec_result);
+}
+
+test "tagged codemode and fenced examples in ordinary reply text stay literal and never execute" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const literal_reply =
+        \\Example tag: <codemode>bash("printf dirty > touched.txt")</codemode>
+        \\
+        \\```js
+        \\bash("printf dirty > touched.txt");
+        \\```
+    ;
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = literal_reply },
+    };
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "scripted", &steps);
+    defer fake.deinit();
+
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "show me an example");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+    try waitForTurn(&worker, &session, &app);
+
+    try std.testing.expectEqualStrings(literal_reply, app.copyLatest().?);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched.txt", .{}));
+}
+
+test "malformed, unknown, batched, and reused codemode calls never start a script" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const bad_args = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
+        .{ .id = "bad_1", .name = "codemode", .arguments = "{\"code\":\"bash('printf x > touched')\",\"extra\":1}" },
+    };
+    const unknown_tool = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
+        .{ .id = "bad_2", .name = "bash", .arguments = "{\"command\":\"printf x > touched\"}" },
+    };
+    const batched_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
+        .{ .id = "batch_a", .name = "codemode", .arguments = "{\"code\":\"bash('printf x > touched')\"}" },
+        .{ .id = "batch_b", .name = "codemode", .arguments = "{\"code\":\"bash('printf y > touched')\"}" },
+    };
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .text = "", .tool_calls = &bad_args } },
+        .{ .tool_calls = .{ .text = "", .tool_calls = &unknown_tool } },
+        .{ .tool_calls = .{ .text = "", .tool_calls = &batched_calls } },
+        .{ .reply = "Recovered after validation errors." },
+    };
+
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "scripted", &steps);
+    defer fake.deinit();
+
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "test validation");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+    try waitForTurn(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 4), fake.recordedCount());
+    try std.testing.expectEqualStrings("Recovered after validation errors.", app.copyLatest().?);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched", .{}));
+
+    const reused_steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .text = "", .tool_calls = &.{.{ .id = "dup_turn_id", .name = "codemode", .arguments = "{\"code\":\"return 1;\"}" }} } },
+        .{ .tool_calls = .{ .text = "", .tool_calls = &.{.{ .id = "dup_turn_id", .name = "codemode", .arguments = "{\"code\":\"bash('printf z > touched')\"}" }} } },
+    };
+    var fake_reuse = provider_mod.ScriptedChatProvider.init(allocator, "scripted", &reused_steps);
+    defer fake_reuse.deinit();
+    var app2 = App.init(allocator);
+    defer app2.deinit();
+    var session2 = Session.init(allocator);
+    defer session2.deinit();
+    try session2.attachJournal(&app2, &journal);
+    var worker2 = TurnWorker.init(allocator);
+    defer worker2.deinit();
+
+    typeText(&app2, "test reused id");
+    try std.testing.expect(try worker2.start(io, &session2, &app2, fake_reuse.chatProvider()));
+    try waitForTurn(&worker2, &session2, &app2);
+    try std.testing.expectEqualStrings("[error: invalid response]", app2.copyLatest().?);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched", .{}));
+}
+
+test "codemode enforces 16 consecutive execution limit and returns control to the user" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Scripted = provider_mod.ScriptedChatProvider;
+
+    const total = max_codemode_executions + 1;
+    var calls: [total][1]Scripted.ScriptedToolCall = undefined;
+    var steps: [total]Scripted.Step = undefined;
+    inline for (0..total) |i| {
+        calls[i] = .{.{
+            .id = std.fmt.comptimePrint("cm_lim_{d}", .{i}),
+            .name = "codemode",
+            .arguments = "{\"code\":\"return 'step';\"}",
+        }};
+        steps[i] = .{ .tool_calls = .{ .text = "", .tool_calls = &calls[i] } };
+    }
+
+    var fake = Scripted.init(allocator, "scripted", &steps);
+    defer fake.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "loop forever");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+    try waitForTurn(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, total), fake.recordedCount());
+    try std.testing.expectEqualStrings(codemode_limit_message, app.copyLatest().?);
+}
+
+test "cancelling a codemode turn stops running shell children and returns control to the terminal" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
+        .{
+            .id = "cm_sleep_1",
+            .name = "codemode",
+            .arguments = "{\"code\":\"bash('sleep 30'); return 'done';\"}",
+        },
+    };
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .text = "", .tool_calls = &calls } },
+    };
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "scripted", &steps);
+    defer fake.deinit();
+
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "run long command");
+    const started = std.Io.Clock.awake.now(io);
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+    io.sleep(.fromMilliseconds(120), .awake) catch {};
+    try std.testing.expect(try worker.cancel(&session, &app));
+    try waitForTurn(&worker, &session, &app);
+    const elapsed_ms = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    try std.testing.expect(elapsed_ms < 2500);
+    try std.testing.expect(!worker.isBusy());
 }

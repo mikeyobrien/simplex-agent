@@ -8,6 +8,7 @@ const chatgpt_oauth_mod = @import("chatgpt_oauth.zig");
 const chatgpt_provider_mod = @import("chatgpt_provider.zig");
 const codeshape_mod = @import("codeshape.zig");
 const codeshape_highlight_mod = @import("codeshape_highlight.zig");
+const codemode_mod = @import("codemode.zig");
 const commands_mod = @import("commands.zig");
 const composer_mod = @import("composer.zig");
 const config_mod = @import("config.zig");
@@ -1062,6 +1063,7 @@ test {
     std.testing.refAllDecls(chatgpt_provider_mod);
     std.testing.refAllDecls(codeshape_mod);
     std.testing.refAllDecls(codeshape_highlight_mod);
+    std.testing.refAllDecls(codemode_mod);
     std.testing.refAllDecls(commands_mod);
     std.testing.refAllDecls(composer_mod);
     std.testing.refAllDecls(config_mod);

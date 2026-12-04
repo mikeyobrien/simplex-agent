@@ -759,7 +759,7 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
 
     try std.testing.expectEqual(Result.handled, try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/tool-reasoning codeshape"));
     try std.testing.expectEqual(ToolReasoningMode.codeshape, app.tool_reasoning_mode);
-    try std.testing.expectEqualStrings(tools_mod.bash_codeshape_parameters_json, session.tools[0].parameters_json);
+    try std.testing.expectEqualStrings(tools_mod.codemode_parameters_json, session.tools[0].parameters_json);
     try std.testing.expectEqualStrings("Tool reasoning: codeshape", app.copyLatest().?);
 
     try std.testing.expect(!app.show_reasoning);

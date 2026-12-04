@@ -246,6 +246,7 @@ pub const ScriptedChatProvider = struct {
     pub const RecordedMessage = struct {
         role: Role,
         content: []u8,
+        tool_call_id: ?[]u8 = null,
     };
 
     allocator: std.mem.Allocator,
@@ -266,6 +267,7 @@ pub const ScriptedChatProvider = struct {
         for (self.recorded_requests.items) |messages| {
             for (messages) |message| {
                 self.allocator.free(message.content);
+                if (message.tool_call_id) |id| self.allocator.free(id);
             }
             self.allocator.free(messages);
         }
@@ -389,14 +391,19 @@ pub const ScriptedChatProvider = struct {
         errdefer {
             for (copies[0..copied]) |message| {
                 self.allocator.free(message.content);
+                if (message.tool_call_id) |id| self.allocator.free(id);
             }
             self.allocator.free(copies);
         }
 
         for (request.messages, 0..) |message, index| {
+            const content = try self.allocator.dupe(u8, message.content);
+            errdefer self.allocator.free(content);
+            const tool_call_id = if (message.tool_call_id) |id| try self.allocator.dupe(u8, id) else null;
             copies[index] = .{
                 .role = message.role,
-                .content = try self.allocator.dupe(u8, message.content),
+                .content = content,
+                .tool_call_id = tool_call_id,
             };
             copied += 1;
         }

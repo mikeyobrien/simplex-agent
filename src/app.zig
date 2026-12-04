@@ -135,13 +135,6 @@ pub const MouseAction = enum {
 };
 
 pub const App = struct {
-    const solid_header = [_][]const u8{
-        "███████ ██ ███    ███ ██████  ██     ███████ ██   ██",
-        "██      ██ ████  ████ ██   ██ ██     ██       ██ ██",
-        "███████ ██ ██ ████ ██ ██████  ██     █████     ███",
-        "     ██ ██ ██  ██  ██ ██      ██     ██       ██ ██",
-        "███████ ██ ██      ██ ██      ██████ ███████ ██   ██",
-    };
     const header = [_][]const u8{
         " ____  _                 _",
         "/ ___|(_)_ __ ___  _ __ | | _____  __",
@@ -150,15 +143,11 @@ pub const App = struct {
         "|____/|_|_| |_| |_| .__/|_|\\___/_/\\_\\",
         "                  |_|",
     };
-    fn bannerWidth(lines: []const []const u8) usize {
-        @setEvalBranchQuota(10_000);
-        var widest: usize = 0;
-        for (lines) |line| widest = @max(widest, displayWidth(line));
-        return widest;
-    }
-
-    const solid_header_width = bannerWidth(&solid_header);
-    const header_width = bannerWidth(&header);
+    const header_width = width: {
+        var widest = 0;
+        for (header) |line| widest = @max(widest, line.len);
+        break :width widest;
+    };
     const compact_header = "Simplex";
 
     allocator: std.mem.Allocator,
@@ -735,13 +724,7 @@ pub const App = struct {
         if (layout.separator_row) |separator_row| {
             if (row == separator_row) return self.separatorLineFor(window);
         }
-        if (row < layout.header_rows) {
-            return switch (layout.header_rows) {
-                solid_header.len => solid_header[row],
-                header.len => header[row],
-                else => compact_header,
-            };
-        }
+        if (row < layout.header_rows) return if (layout.header_rows == 1) compact_header else header[row];
         if (row < layout.first_message_row) return "";
 
         const visual_offset = row - layout.first_message_row;
@@ -1346,9 +1329,7 @@ pub const App = struct {
         const content_rows = separator_row;
         const total_visual_rows = self.rendered_rows.items.len;
         const spare_rows = content_rows -| total_visual_rows;
-        const header_rows: usize = if (window.cols >= solid_header_width and spare_rows >= solid_header.len)
-            solid_header.len
-        else if (window.cols >= header_width and spare_rows >= header.len)
+        const header_rows: usize = if (window.cols >= header_width and spare_rows >= header.len)
             header.len
         else if (window.cols >= compact_header.len and spare_rows > 0)
             1
@@ -1473,20 +1454,13 @@ test "keeps submitted messages in order" {
     try std.testing.expectEqualStrings("second", app.entryText(1));
 }
 
-test "shows the solid UTF-8 banner by terminal columns and falls back to ASCII below that width" {
-    var app = App.init(std.testing.allocator);
-    defer app.deinit();
-
-    try std.testing.expectEqualStrings("███████ ██ ███    ███ ██████  ██     ███████ ██   ██", app.rowText(.{ .rows = 8, .cols = 52 }, 0));
-    try std.testing.expectEqualStrings(" ____  _                 _", app.rowText(.{ .rows = 9, .cols = 51 }, 0));
-}
-
 test "renders the ASCII startup art when it fits and a readable title otherwise" {
     var app = App.init(std.testing.allocator);
     defer app.deinit();
 
     try std.testing.expectEqualStrings(" ____  _                 _", app.rowText(.{ .rows = 9, .cols = 37 }, 0));
     try std.testing.expectEqualStrings("                  |_|", app.rowText(.{ .rows = 9, .cols = 37 }, 5));
+    try std.testing.expectEqualStrings(" ____  _                 _", app.rowText(.{ .rows = 9, .cols = 80 }, 0));
     try std.testing.expectEqualStrings("Simplex", app.rowText(.{ .rows = 9, .cols = 36 }, 0));
     try std.testing.expectEqualStrings("Simplex", app.rowText(.{ .rows = 7, .cols = 80 }, 0));
     try std.testing.expectEqualStrings("", app.rowText(.{ .rows = 9, .cols = 6 }, 0));

@@ -8,6 +8,27 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
+    });
+    root_module.addIncludePath(b.path("vendor/quickjs"));
+    root_module.addCSourceFiles(.{
+        .root = b.path("vendor/quickjs"),
+        .files = &.{
+            "cutils.c",
+            "libregexp.c",
+            "libunicode.c",
+            "quickjs.c",
+            "xsum.c",
+            "qjs_shim.c",
+        },
+        .flags = &.{
+            "-std=c11",
+            "-D_GNU_SOURCE",
+            "-Wno-implicit-const-int-float-conversion",
+            "-Wno-unused-parameter",
+            "-Wno-sign-compare",
+            "-Wno-array-bounds",
+        },
     });
 
     const executable = b.addExecutable(.{
