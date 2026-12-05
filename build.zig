@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const quickjs = b.dependency("quickjs", .{});
     const build_options = b.addOptions();
-    build_options.addOption([]const u8, "version", "0.1.0");
+    build_options.addOption([]const u8, "version", "0.1.1");
 
     const root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -34,6 +34,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    bench_module.addOptions("build_options", build_options);
     addQuickJs(b, bench_module, quickjs);
     const bench_exe = b.addExecutable(.{
         .name = "simplex-bench",
@@ -108,6 +109,15 @@ fn addQuickJs(b: *std.Build, module: *std.Build.Module, quickjs: *std.Build.Depe
         "-Wno-sign-compare",
         "-Wno-array-bounds",
     };
+    const upstream_flags: []const []const u8 = &.{
+        "-std=c11",
+        "-D_GNU_SOURCE",
+        "-fno-sanitize=undefined",
+        "-Wno-implicit-const-int-float-conversion",
+        "-Wno-unused-parameter",
+        "-Wno-sign-compare",
+        "-Wno-array-bounds",
+    };
     const upstream = quickjs.path("");
     module.addIncludePath(upstream);
     module.addIncludePath(b.path("src/quickjs"));
@@ -120,7 +130,7 @@ fn addQuickJs(b: *std.Build, module: *std.Build.Module, quickjs: *std.Build.Depe
             "quickjs.c",
             "xsum.c",
         },
-        .flags = flags,
+        .flags = upstream_flags,
     });
     module.addCSourceFile(.{
         .file = b.path("src/quickjs/qjs_shim.c"),

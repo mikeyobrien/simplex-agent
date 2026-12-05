@@ -413,10 +413,11 @@ fn handleRequestValue(
 
     const method = if (obj.get("method")) |m| (if (m == .string) m.string else "") else "";
     if (std.mem.eql(u8, method, "initialize")) {
+        const build_options = @import("build_options");
         return try std.fmt.allocPrint(
             allocator,
-            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"simplex\",\"version\":\"0.1.0\"}}}}}}",
-            .{id_json},
+            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"simplex\",\"version\":\"{s}\"}}}}}}",
+            .{ id_json, build_options.version },
         );
     }
     if (std.mem.eql(u8, method, "ping")) {

@@ -60,10 +60,11 @@ pub const RpcEnvelope = union(enum) {
 };
 
 pub fn buildInitializeRequest(allocator: Allocator, id: u64) error{OutOfMemory}![]u8 {
+    const build_options = @import("build_options");
     return std.fmt.allocPrint(
         allocator,
-        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"{s}\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"simplex-agent\",\"version\":\"0.1.0\"}}}}}}\n",
-        .{ id, protocol_version },
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"{s}\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"simplex-agent\",\"version\":\"{s}\"}}}}}}\n",
+        .{ id, protocol_version, build_options.version },
     );
 }
 
