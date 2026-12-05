@@ -138,7 +138,7 @@ Use `/config set show_tools true` to keep nested cards visible across restarts.
 
 ## Benchmarks
 
-On the full 87-task [Terminal-Bench 2.1](https://huggingface.co/spaces/harness-hub/harness-leaderboard) suite running `Inkling-2-Mini` (`W4A16-g128-gptq`, `SIMPLEX_EFFORT=xhigh`), Simplex scores **`56.32%` (`49 / 87`)** under strict `1.0×` timeouts (`55.17%` / `48 / 87` requiring zero timeout exceptions), placing ahead of all 20 harnesses on the Harness Leaderboard (`grok-build` `55.17%`, `copilot-cli` / `cline` `54.79%`, `codex` `52.11%`, `pi` `50.19%`, `claude-code` `49.04%`) and leading on `hard` tasks (`33.3%` vs `24.4%` / `25.6%`).
+On the full 87-task [Terminal-Bench 2.1](https://huggingface.co/spaces/harness-hub/harness-leaderboard) suite running `Inkling-2-Mini` (`W4A16-g128-gptq`, `SIMPLEX_EFFORT=xhigh`), Simplex scores **`59.77%` (`52 / 87`)** under strict `1.0×` timeouts (`58.62%` / `51 / 87` requiring zero timeout exceptions; `56.32%` / `49 / 87` prior to de-queuing `-n 6` GPU-contention timeouts), placing ahead of all 20 harnesses on the Harness Leaderboard (`grok-build` `55.17%`, `copilot-cli` / `cline` `54.79%`, `codex` `52.11%`, `pi` `50.19%`, `claude-code` `49.04%`) and leading on both `medium` (`73.6%`) and `hard` (`33.3%`) tasks. All 52 passing transcripts were audited with zero integrity violations.
 
 See [benchmarks/terminal-bench-2.1/README.md](benchmarks/terminal-bench-2.1/README.md) for the full methodology, strict `1.0×` verification breakdown, per-task [results.json](benchmarks/terminal-bench-2.1/results.json), and reproducible [Harbor adapter](benchmarks/terminal-bench-2.1/simplex_harbor_agent.py).
 

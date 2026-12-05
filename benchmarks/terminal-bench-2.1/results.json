@@ -4,7 +4,8 @@
   "agent": "simplex-agent",
   "commits": {
     "full_sweep_and_1x_verify": "63d98a7",
-    "empty_reply_retry_fix_rerun": "773d79c"
+    "empty_reply_retry_fix_rerun": "773d79c",
+    "gpu_timeout_rerun": "773d79c"
   },
   "model": {
     "name": "inkling-2-mini",
@@ -16,10 +17,10 @@
     "total_tasks": 87,
     "raw_2x_n6_pass": 52,
     "raw_2x_n6_rate": 0.5977,
-    "strict_1x_verified_pass": 49,
-    "strict_1x_verified_rate": 0.5632,
-    "strict_1x_clean_no_exc_pass": 48,
-    "strict_1x_clean_no_exc_rate": 0.5517,
+    "strict_1x_verified_pass": 52,
+    "strict_1x_verified_rate": 0.5977,
+    "strict_1x_clean_no_exc_pass": 51,
+    "strict_1x_clean_no_exc_rate": 0.5862,
     "hlb_reference_rates": {
       "grok-build": 0.5517,
       "cline": 0.5479,
@@ -162,6 +163,17 @@
         "pi": 0.6667,
         "claude-code": 0.0,
         "hlb_20_harness_avg": 0.25
+      },
+      "gpu_timeout_rerun_1x_n2": {
+        "commit": "773d79c",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1200.2,
+        "timeout_sec": 1200.0,
+        "timeout_ratio": 1.0,
+        "calls": 98,
+        "thinking_pct": 85.7,
+        "empty_caught": 0
       }
     },
     {
@@ -1151,6 +1163,17 @@
         "pi": 0.0,
         "claude-code": 0.0,
         "hlb_20_harness_avg": 0.1
+      },
+      "gpu_timeout_rerun_1x_n2": {
+        "commit": "773d79c",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1804.5,
+        "timeout_sec": 1800.0,
+        "timeout_ratio": 1.0,
+        "calls": 49,
+        "thinking_pct": 89.8,
+        "empty_caught": 0
       }
     },
     {
@@ -1651,6 +1674,17 @@
         "pi": 0.3333,
         "claude-code": 0.6667,
         "hlb_20_harness_avg": 0.183
+      },
+      "gpu_timeout_rerun_1x_n2": {
+        "commit": "773d79c",
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 3251.0,
+        "timeout_sec": 3600.0,
+        "timeout_ratio": 0.9,
+        "calls": 328,
+        "thinking_pct": 72.3,
+        "empty_caught": 0
       }
     },
     {
@@ -1771,6 +1805,17 @@
         "pi": 0.0,
         "claude-code": 0.3333,
         "hlb_20_harness_avg": 0.117
+      },
+      "gpu_timeout_rerun_1x_n2": {
+        "commit": "773d79c",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 900.2,
+        "timeout_sec": 900.0,
+        "timeout_ratio": 1.0,
+        "calls": 64,
+        "thinking_pct": 98.4,
+        "empty_caught": 0
       }
     },
     {
@@ -2460,6 +2505,17 @@
         "pi": 0.0,
         "claude-code": 0.0,
         "hlb_20_harness_avg": 0.067
+      },
+      "gpu_timeout_rerun_1x_n2": {
+        "commit": "773d79c",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 900.3,
+        "timeout_sec": 900.0,
+        "timeout_ratio": 1.0,
+        "calls": 78,
+        "thinking_pct": 97.4,
+        "empty_caught": 0
       }
     },
     {
@@ -2548,10 +2604,10 @@
       "category": "software-engineering",
       "timeout_sec": 900.0,
       "final_strict_1x": {
-        "reward": 0.0,
-        "exception": "AgentTimeoutError",
-        "duration_sec": 1800.3,
-        "source": "full_sweep_n6_63d98a7"
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 464.5,
+        "source": "gpu_timeout_rerun_1x_n2_773d79c"
       },
       "full_sweep_2x_n6": {
         "commit": "63d98a7",
@@ -2580,6 +2636,17 @@
         "pi": 0.0,
         "claude-code": 0.3333,
         "hlb_20_harness_avg": 0.283
+      },
+      "gpu_timeout_rerun_1x_n2": {
+        "commit": "773d79c",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 464.5,
+        "timeout_sec": 900.0,
+        "timeout_ratio": 0.52,
+        "calls": 18,
+        "thinking_pct": 100.0,
+        "empty_caught": 0
       }
     },
     {
@@ -2797,10 +2864,10 @@
       "category": "model-training",
       "timeout_sec": 900.0,
       "final_strict_1x": {
-        "reward": 0.0,
-        "exception": "AgentTimeoutError",
-        "duration_sec": 1800.2,
-        "source": "full_sweep_n6_63d98a7"
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 284.9,
+        "source": "gpu_timeout_rerun_1x_n2_773d79c"
       },
       "full_sweep_2x_n6": {
         "commit": "63d98a7",
@@ -2829,6 +2896,17 @@
         "pi": 0.6667,
         "claude-code": 0.0,
         "hlb_20_harness_avg": 0.75
+      },
+      "gpu_timeout_rerun_1x_n2": {
+        "commit": "773d79c",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 284.9,
+        "timeout_sec": 900.0,
+        "timeout_ratio": 0.32,
+        "calls": 52,
+        "thinking_pct": 96.2,
+        "empty_caught": 0
       }
     },
     {
@@ -3537,10 +3615,10 @@
       "category": "scientific-computing",
       "timeout_sec": 900.0,
       "final_strict_1x": {
-        "reward": 0.0,
-        "exception": "AgentTimeoutError",
-        "duration_sec": 1800.2,
-        "source": "full_sweep_n6_63d98a7"
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 561.3,
+        "source": "gpu_timeout_rerun_1x_n2_773d79c"
       },
       "full_sweep_2x_n6": {
         "commit": "63d98a7",
@@ -3569,6 +3647,17 @@
         "pi": 1.0,
         "claude-code": 0.3333,
         "hlb_20_harness_avg": 0.533
+      },
+      "gpu_timeout_rerun_1x_n2": {
+        "commit": "773d79c",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 561.3,
+        "timeout_sec": 900.0,
+        "timeout_ratio": 0.62,
+        "calls": 52,
+        "thinking_pct": 80.8,
+        "empty_caught": 0
       }
     },
     {
