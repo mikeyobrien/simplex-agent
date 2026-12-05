@@ -146,48 +146,59 @@ static void capture_exception(JSContext *ctx, SimplexQjsExecResult *out) {
     capture_error_value(ctx, JS_GetException(ctx), out);
 }
 
+typedef struct {
+    const char *name;
+    size_t name_len;
+    const char *json;
+    size_t json_len;
+    JSValue json_value;
+} HostCallArgs;
+
+static void free_host_call_args(JSContext *ctx, const HostCallArgs *args) {
+    if (args->json) JS_FreeCString(ctx, args->json);
+    JS_FreeValue(ctx, args->json_value);
+    JS_FreeCString(ctx, args->name);
+}
+
+static bool read_host_call_args(JSContext *ctx, int argc, JSValueConst *argv, HostCallArgs *args) {
+    if (argc < 1 || !JS_IsString(argv[0])) {
+        JS_ThrowTypeError(ctx, "host call requires a string name");
+        return false;
+    }
+
+    *args = (HostCallArgs){ .json_len = 2, .json_value = JS_UNDEFINED };
+    args->name = JS_ToCStringLen(ctx, &args->name_len, argv[0]);
+    if (!args->name) return false;
+
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+        args->json_value = JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED);
+        if (JS_IsException(args->json_value)) {
+            free_host_call_args(ctx, args);
+            return false;
+        }
+        if (JS_IsString(args->json_value)) {
+            args->json = JS_ToCStringLen(ctx, &args->json_len, args->json_value);
+            if (!args->json) {
+                free_host_call_args(ctx, args);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static JSValue js_host_call(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     ShimState *st = (ShimState *)JS_GetContextOpaque(ctx);
     if (!st || !st->host || !st->host->on_call) {
         return JS_ThrowInternalError(ctx, "host bridge is unavailable");
     }
-    if (argc < 1 || !JS_IsString(argv[0])) {
-        return JS_ThrowTypeError(ctx, "host call requires a string name");
-    }
+    HostCallArgs args;
+    if (!read_host_call_args(ctx, argc, argv, &args)) return JS_EXCEPTION;
 
-    size_t name_len = 0;
-    const char *name = JS_ToCStringLen(ctx, &name_len, argv[0]);
-    if (!name) return JS_EXCEPTION;
-
-    const char *args_json = "[]";
-    size_t args_len = 2;
-    JSValue args_str = JS_UNDEFINED;
-    const char *args_cstr = NULL;
-    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
-        args_str = JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED);
-        if (JS_IsException(args_str)) {
-            JS_FreeCString(ctx, name);
-            return JS_EXCEPTION;
-        }
-        if (JS_IsString(args_str)) {
-            args_cstr = JS_ToCStringLen(ctx, &args_len, args_str);
-            if (!args_cstr) {
-                JS_FreeValue(ctx, args_str);
-                JS_FreeCString(ctx, name);
-                return JS_EXCEPTION;
-            }
-            args_json = args_cstr;
-        }
-    }
-
-    SimplexQjsCallOut res;
-    memset(&res, 0, sizeof(res));
-    st->host->on_call(st->host->ctx, name, name_len, args_json, args_len, &res);
-
-    if (args_cstr) JS_FreeCString(ctx, args_cstr);
-    JS_FreeValue(ctx, args_str);
-    JS_FreeCString(ctx, name);
+    SimplexQjsCallOut res = {0};
+    st->host->on_call(st->host->ctx, args.name, args.name_len, args.json ? args.json : "[]", args.json_len, &res);
+    free_host_call_args(ctx, &args);
 
     if (res.fatal_error != 0) {
         st->fatal_error = res.fatal_error;
@@ -217,51 +228,21 @@ static JSValue js_host_call_async(JSContext *ctx, JSValueConst this_val, int arg
     if (!st || !st->host || !st->host->on_call_start || !st->host->on_call_poll) {
         return JS_ThrowInternalError(ctx, "async host bridge is unavailable");
     }
-    if (argc < 1 || !JS_IsString(argv[0])) {
-        return JS_ThrowTypeError(ctx, "host call requires a string name");
-    }
-
-    size_t name_len = 0;
-    const char *name = JS_ToCStringLen(ctx, &name_len, argv[0]);
-    if (!name) return JS_EXCEPTION;
-
-    const char *args_json = "[]";
-    size_t args_len = 2;
-    JSValue args_str = JS_UNDEFINED;
-    const char *args_cstr = NULL;
-    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
-        args_str = JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED);
-        if (JS_IsException(args_str)) {
-            JS_FreeCString(ctx, name);
-            return JS_EXCEPTION;
-        }
-        if (JS_IsString(args_str)) {
-            args_cstr = JS_ToCStringLen(ctx, &args_len, args_str);
-            if (!args_cstr) {
-                JS_FreeValue(ctx, args_str);
-                JS_FreeCString(ctx, name);
-                return JS_EXCEPTION;
-            }
-            args_json = args_cstr;
-        }
-    }
+    HostCallArgs args;
+    if (!read_host_call_args(ctx, argc, argv, &args)) return JS_EXCEPTION;
 
     uint64_t call_id = 0;
-    SimplexQjsCallOut sync_err;
-    memset(&sync_err, 0, sizeof(sync_err));
+    SimplexQjsCallOut sync_err = {0};
     bool started = st->host->on_call_start(
         st->host->ctx,
-        name,
-        name_len,
-        args_json,
-        args_len,
+        args.name,
+        args.name_len,
+        args.json ? args.json : "[]",
+        args.json_len,
         &call_id,
         &sync_err
     );
-
-    if (args_cstr) JS_FreeCString(ctx, args_cstr);
-    JS_FreeValue(ctx, args_str);
-    JS_FreeCString(ctx, name);
+    free_host_call_args(ctx, &args);
 
     if (!started) {
         if (sync_err.fatal_error != 0) {
@@ -442,12 +423,9 @@ void simplex_qjs_exec(
 
     char *raw_code = dup_bytes(code_ptr ? code_ptr : "", code_len);
     if (!raw_code) {
-        JS_FreeValue(ctx, state.last_host_result);
-        JS_FreeContext(ctx);
-        JS_FreeRuntime(rt);
         out->failed = true;
         out->fatal_error = 4;
-        return;
+        goto cleanup;
     }
 
     JSValue val = JS_UNDEFINED;
@@ -467,12 +445,9 @@ void simplex_qjs_exec(
         size_t wrapped_len = prefix_len + code_len + suffix_len;
         char *wrapped = (char *)malloc(wrapped_len + 1);
         if (!wrapped) {
-            JS_FreeValue(ctx, state.last_host_result);
-            JS_FreeContext(ctx);
-            JS_FreeRuntime(rt);
             out->failed = true;
             out->fatal_error = 4;
-            return;
+            goto cleanup;
         }
         memcpy(wrapped, prefix, prefix_len);
         if (code_len > 0) memcpy(wrapped + prefix_len, code_ptr, code_len);
@@ -520,11 +495,7 @@ void simplex_qjs_exec(
         }
         out->failed = true;
         out->fatal_error = state.fatal_error;
-        free_all_pending(ctx, &state);
-        JS_FreeValue(ctx, state.last_host_result);
-        JS_FreeContext(ctx);
-        JS_FreeRuntime(rt);
-        return;
+        goto cleanup;
     }
 
     if (stalled_promise) {
@@ -533,20 +504,12 @@ void simplex_qjs_exec(
         out->value_ptr = dup_bytes(msg, strlen(msg));
         out->value_len = out->value_ptr ? strlen(msg) : 0;
         out->failed = true;
-        free_all_pending(ctx, &state);
-        JS_FreeValue(ctx, state.last_host_result);
-        JS_FreeContext(ctx);
-        JS_FreeRuntime(rt);
-        return;
+        goto cleanup;
     }
 
     if (JS_IsException(val)) {
         capture_exception(ctx, out);
-        free_all_pending(ctx, &state);
-        JS_FreeValue(ctx, state.last_host_result);
-        JS_FreeContext(ctx);
-        JS_FreeRuntime(rt);
-        return;
+        goto cleanup;
     }
 
     if (JS_IsPromise(val)) {
@@ -555,11 +518,7 @@ void simplex_qjs_exec(
         JS_FreeValue(ctx, val);
         if (pstate == JS_PROMISE_REJECTED) {
             capture_error_value(ctx, pres, out);
-            free_all_pending(ctx, &state);
-            JS_FreeValue(ctx, state.last_host_result);
-            JS_FreeContext(ctx);
-            JS_FreeRuntime(rt);
-            return;
+            goto cleanup;
         }
         val = pres;
     }
@@ -627,6 +586,8 @@ void simplex_qjs_exec(
     if (logs_cstr) JS_FreeCString(ctx, logs_cstr);
     JS_FreeValue(ctx, logs_val);
     JS_FreeValue(ctx, val);
+
+cleanup:
     free_all_pending(ctx, &state);
     JS_FreeValue(ctx, state.last_host_result);
     JS_FreeContext(ctx);
