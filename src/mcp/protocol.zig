@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdio_rpc = @import("../stdio_rpc.zig");
 const cache_mod = @import("cache.zig");
 
 const Allocator = std.mem.Allocator;
@@ -61,38 +62,37 @@ pub const RpcEnvelope = union(enum) {
 
 pub fn buildInitializeRequest(allocator: Allocator, id: u64) error{OutOfMemory}![]u8 {
     const build_options = @import("build_options");
-    return std.fmt.allocPrint(
-        allocator,
-        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"{s}\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"simplex-agent\",\"version\":\"{s}\"}}}}}}\n",
-        .{ id, protocol_version, build_options.version },
-    );
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "initialize",
+        .params = .{
+            .protocolVersion = protocol_version,
+            .capabilities = .{},
+            .clientInfo = .{
+                .name = "simplex-agent",
+                .version = build_options.version,
+            },
+        },
+    });
 }
 
 pub fn buildInitializedNotification(allocator: Allocator) error{OutOfMemory}![]u8 {
-    return allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .method = "notifications/initialized",
+    });
 }
 
 pub fn buildToolsListRequest(allocator: Allocator, id: u64, cursor: ?[]const u8) error{OutOfMemory}![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    var jw = std.json.Stringify{ .writer = &out.writer };
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("jsonrpc") catch return error.OutOfMemory;
-    jw.write("2.0") catch return error.OutOfMemory;
-    jw.objectField("id") catch return error.OutOfMemory;
-    jw.write(id) catch return error.OutOfMemory;
-    jw.objectField("method") catch return error.OutOfMemory;
-    jw.write("tools/list") catch return error.OutOfMemory;
-    jw.objectField("params") catch return error.OutOfMemory;
-    jw.beginObject() catch return error.OutOfMemory;
-    if (cursor) |c| {
-        jw.objectField("cursor") catch return error.OutOfMemory;
-        jw.write(c) catch return error.OutOfMemory;
-    }
-    jw.endObject() catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    out.writer.writeByte('\n') catch return error.OutOfMemory;
-    return out.toOwnedSlice();
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "tools/list",
+        .params = .{
+            .cursor = cursor,
+        },
+    });
 }
 
 pub fn buildToolsCallRequest(
@@ -103,50 +103,26 @@ pub fn buildToolsCallRequest(
 ) error{OutOfMemory}![]u8 {
     const trimmed_args = std.mem.trim(u8, arguments_json, " \t\r\n");
     const safe_args = if (trimmed_args.len > 0 and trimmed_args[0] == '{') trimmed_args else "{}";
-
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    var jw = std.json.Stringify{ .writer = &out.writer };
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("jsonrpc") catch return error.OutOfMemory;
-    jw.write("2.0") catch return error.OutOfMemory;
-    jw.objectField("id") catch return error.OutOfMemory;
-    jw.write(id) catch return error.OutOfMemory;
-    jw.objectField("method") catch return error.OutOfMemory;
-    jw.write("tools/call") catch return error.OutOfMemory;
-    jw.objectField("params") catch return error.OutOfMemory;
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("name") catch return error.OutOfMemory;
-    jw.write(tool_name) catch return error.OutOfMemory;
-    jw.objectField("arguments") catch return error.OutOfMemory;
-    jw.beginWriteRaw() catch return error.OutOfMemory;
-    out.writer.writeAll(safe_args) catch return error.OutOfMemory;
-    jw.endWriteRaw();
-    jw.endObject() catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    out.writer.writeByte('\n') catch return error.OutOfMemory;
-    return out.toOwnedSlice();
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "tools/call",
+        .params = .{
+            .name = tool_name,
+            .arguments = stdio_rpc.RawJson{ .raw = safe_args },
+        },
+    });
 }
 
 pub fn buildCancelledNotification(allocator: Allocator, request_id: u64, reason: []const u8) error{OutOfMemory}![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    var jw = std.json.Stringify{ .writer = &out.writer };
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("jsonrpc") catch return error.OutOfMemory;
-    jw.write("2.0") catch return error.OutOfMemory;
-    jw.objectField("method") catch return error.OutOfMemory;
-    jw.write("notifications/cancelled") catch return error.OutOfMemory;
-    jw.objectField("params") catch return error.OutOfMemory;
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("requestId") catch return error.OutOfMemory;
-    jw.write(request_id) catch return error.OutOfMemory;
-    jw.objectField("reason") catch return error.OutOfMemory;
-    jw.write(reason) catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    out.writer.writeByte('\n') catch return error.OutOfMemory;
-    return out.toOwnedSlice();
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .method = "notifications/cancelled",
+        .params = .{
+            .requestId = request_id,
+            .reason = reason,
+        },
+    });
 }
 
 pub fn parseRpcLine(allocator: Allocator, line: []const u8) !RpcEnvelope {

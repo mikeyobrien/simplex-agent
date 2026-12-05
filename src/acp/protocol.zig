@@ -1,5 +1,6 @@
 const std = @import("std");
 const provider_mod = @import("../providers/provider.zig");
+const stdio_rpc = @import("../stdio_rpc.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -145,11 +146,19 @@ pub const PromptResponse = struct {
 
 pub fn buildInitializeRequest(allocator: Allocator, id: u64) error{OutOfMemory}![]u8 {
     const build_options = @import("build_options");
-    return std.fmt.allocPrint(
-        allocator,
-        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"initialize\",\"params\":{{\"protocolVersion\":{d},\"clientCapabilities\":{{}},\"clientInfo\":{{\"name\":\"simplex-agent\",\"version\":\"{s}\"}}}}}}\n",
-        .{ id, acp_protocol_version, build_options.version },
-    );
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "initialize",
+        .params = .{
+            .protocolVersion = acp_protocol_version,
+            .clientCapabilities = .{},
+            .clientInfo = .{
+                .name = "simplex-agent",
+                .version = build_options.version,
+            },
+        },
+    });
 }
 
 pub fn buildSessionNewRequest(
@@ -159,42 +168,37 @@ pub fn buildSessionNewRequest(
     mcp_servers: []const McpServerSpec,
     system_prompt_append: ?[]const u8,
 ) error{OutOfMemory}![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    var jw = std.json.Stringify{ .writer = &out.writer };
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("jsonrpc") catch return error.OutOfMemory;
-    jw.write("2.0") catch return error.OutOfMemory;
-    jw.objectField("id") catch return error.OutOfMemory;
-    jw.write(id) catch return error.OutOfMemory;
-    jw.objectField("method") catch return error.OutOfMemory;
-    jw.write("session/new") catch return error.OutOfMemory;
-    jw.objectField("params") catch return error.OutOfMemory;
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("cwd") catch return error.OutOfMemory;
-    jw.write(cwd) catch return error.OutOfMemory;
-    jw.objectField("mcpServers") catch return error.OutOfMemory;
-    try writeMcpServersArray(&jw, mcp_servers);
-    if (system_prompt_append) |append_text| {
+    const trimmed_append = if (system_prompt_append) |append_text| blk: {
         const trimmed = std.mem.trim(u8, append_text, " \t\r\n");
-        if (trimmed.len > 0) {
-            jw.objectField("_meta") catch return error.OutOfMemory;
-            jw.beginObject() catch return error.OutOfMemory;
-            jw.objectField("antigravity") catch return error.OutOfMemory;
-            jw.beginObject() catch return error.OutOfMemory;
-            jw.objectField("systemPrompt") catch return error.OutOfMemory;
-            jw.beginObject() catch return error.OutOfMemory;
-            jw.objectField("append") catch return error.OutOfMemory;
-            jw.write(trimmed) catch return error.OutOfMemory;
-            jw.endObject() catch return error.OutOfMemory;
-            jw.endObject() catch return error.OutOfMemory;
-            jw.endObject() catch return error.OutOfMemory;
-        }
+        break :blk if (trimmed.len > 0) trimmed else null;
+    } else null;
+    if (trimmed_append) |append| {
+        return stdio_rpc.encodeJsonLine(allocator, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .method = "session/new",
+            .params = .{
+                .cwd = cwd,
+                .mcpServers = mcp_servers,
+                ._meta = .{
+                    .antigravity = .{
+                        .systemPrompt = .{
+                            .append = append,
+                        },
+                    },
+                },
+            },
+        });
     }
-    jw.endObject() catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    out.writer.writeByte('\n') catch return error.OutOfMemory;
-    return out.toOwnedSlice();
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "session/new",
+        .params = .{
+            .cwd = cwd,
+            .mcpServers = mcp_servers,
+        },
+    });
 }
 
 pub fn buildSessionLoadRequest(
@@ -204,58 +208,16 @@ pub fn buildSessionLoadRequest(
     cwd: []const u8,
     mcp_servers: []const McpServerSpec,
 ) error{OutOfMemory}![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    var jw = std.json.Stringify{ .writer = &out.writer };
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("jsonrpc") catch return error.OutOfMemory;
-    jw.write("2.0") catch return error.OutOfMemory;
-    jw.objectField("id") catch return error.OutOfMemory;
-    jw.write(id) catch return error.OutOfMemory;
-    jw.objectField("method") catch return error.OutOfMemory;
-    jw.write("session/load") catch return error.OutOfMemory;
-    jw.objectField("params") catch return error.OutOfMemory;
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("sessionId") catch return error.OutOfMemory;
-    jw.write(session_id) catch return error.OutOfMemory;
-    jw.objectField("cwd") catch return error.OutOfMemory;
-    jw.write(cwd) catch return error.OutOfMemory;
-    jw.objectField("mcpServers") catch return error.OutOfMemory;
-    try writeMcpServersArray(&jw, mcp_servers);
-    jw.endObject() catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    out.writer.writeByte('\n') catch return error.OutOfMemory;
-    return out.toOwnedSlice();
-}
-
-fn writeMcpServersArray(jw: *std.json.Stringify, servers: []const McpServerSpec) error{OutOfMemory}!void {
-    jw.beginArray() catch return error.OutOfMemory;
-    for (servers) |srv| {
-        jw.beginObject() catch return error.OutOfMemory;
-        jw.objectField("name") catch return error.OutOfMemory;
-        jw.write(srv.name) catch return error.OutOfMemory;
-        jw.objectField("command") catch return error.OutOfMemory;
-        jw.write(srv.command) catch return error.OutOfMemory;
-        jw.objectField("args") catch return error.OutOfMemory;
-        jw.beginArray() catch return error.OutOfMemory;
-        for (srv.args) |a| {
-            jw.write(a) catch return error.OutOfMemory;
-        }
-        jw.endArray() catch return error.OutOfMemory;
-        jw.objectField("env") catch return error.OutOfMemory;
-        jw.beginArray() catch return error.OutOfMemory;
-        for (srv.env) |item| {
-            jw.beginObject() catch return error.OutOfMemory;
-            jw.objectField("name") catch return error.OutOfMemory;
-            jw.write(item.name) catch return error.OutOfMemory;
-            jw.objectField("value") catch return error.OutOfMemory;
-            jw.write(item.value) catch return error.OutOfMemory;
-            jw.endObject() catch return error.OutOfMemory;
-        }
-        jw.endArray() catch return error.OutOfMemory;
-        jw.endObject() catch return error.OutOfMemory;
-    }
-    jw.endArray() catch return error.OutOfMemory;
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "session/load",
+        .params = .{
+            .sessionId = session_id,
+            .cwd = cwd,
+            .mcpServers = mcp_servers,
+        },
+    });
 }
 
 pub fn buildSetConfigOptionRequest(
@@ -265,28 +227,16 @@ pub fn buildSetConfigOptionRequest(
     config_id: []const u8,
     value: []const u8,
 ) error{OutOfMemory}![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    var jw = std.json.Stringify{ .writer = &out.writer };
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("jsonrpc") catch return error.OutOfMemory;
-    jw.write("2.0") catch return error.OutOfMemory;
-    jw.objectField("id") catch return error.OutOfMemory;
-    jw.write(id) catch return error.OutOfMemory;
-    jw.objectField("method") catch return error.OutOfMemory;
-    jw.write("session/set_config_option") catch return error.OutOfMemory;
-    jw.objectField("params") catch return error.OutOfMemory;
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("sessionId") catch return error.OutOfMemory;
-    jw.write(session_id) catch return error.OutOfMemory;
-    jw.objectField("configId") catch return error.OutOfMemory;
-    jw.write(config_id) catch return error.OutOfMemory;
-    jw.objectField("value") catch return error.OutOfMemory;
-    jw.write(value) catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    out.writer.writeByte('\n') catch return error.OutOfMemory;
-    return out.toOwnedSlice();
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "session/set_config_option",
+        .params = .{
+            .sessionId = session_id,
+            .configId = config_id,
+            .value = value,
+        },
+    });
 }
 
 pub fn buildSessionPromptRequest(
@@ -295,52 +245,30 @@ pub fn buildSessionPromptRequest(
     session_id: []const u8,
     prompt_text: []const u8,
 ) error{OutOfMemory}![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    var jw = std.json.Stringify{ .writer = &out.writer };
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("jsonrpc") catch return error.OutOfMemory;
-    jw.write("2.0") catch return error.OutOfMemory;
-    jw.objectField("id") catch return error.OutOfMemory;
-    jw.write(id) catch return error.OutOfMemory;
-    jw.objectField("method") catch return error.OutOfMemory;
-    jw.write("session/prompt") catch return error.OutOfMemory;
-    jw.objectField("params") catch return error.OutOfMemory;
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("sessionId") catch return error.OutOfMemory;
-    jw.write(session_id) catch return error.OutOfMemory;
-    jw.objectField("prompt") catch return error.OutOfMemory;
-    jw.beginArray() catch return error.OutOfMemory;
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("type") catch return error.OutOfMemory;
-    jw.write("text") catch return error.OutOfMemory;
-    jw.objectField("text") catch return error.OutOfMemory;
-    jw.write(prompt_text) catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    jw.endArray() catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    out.writer.writeByte('\n') catch return error.OutOfMemory;
-    return out.toOwnedSlice();
+    const PromptPart = struct {
+        type: []const u8 = "text",
+        text: []const u8,
+    };
+    const prompt_parts = [_]PromptPart{.{ .text = prompt_text }};
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "session/prompt",
+        .params = .{
+            .sessionId = session_id,
+            .prompt = &prompt_parts,
+        },
+    });
 }
 
 pub fn buildSessionCancelNotification(allocator: Allocator, session_id: []const u8) error{OutOfMemory}![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    var jw = std.json.Stringify{ .writer = &out.writer };
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("jsonrpc") catch return error.OutOfMemory;
-    jw.write("2.0") catch return error.OutOfMemory;
-    jw.objectField("method") catch return error.OutOfMemory;
-    jw.write("session/cancel") catch return error.OutOfMemory;
-    jw.objectField("params") catch return error.OutOfMemory;
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("sessionId") catch return error.OutOfMemory;
-    jw.write(session_id) catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    out.writer.writeByte('\n') catch return error.OutOfMemory;
-    return out.toOwnedSlice();
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .method = "session/cancel",
+        .params = .{
+            .sessionId = session_id,
+        },
+    });
 }
 
 pub fn buildPermissionSelectedResponse(
@@ -348,34 +276,27 @@ pub fn buildPermissionSelectedResponse(
     id_json: []const u8,
     option_id: ?[]const u8,
 ) error{OutOfMemory}![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    var jw = std.json.Stringify{ .writer = &out.writer };
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("jsonrpc") catch return error.OutOfMemory;
-    jw.write("2.0") catch return error.OutOfMemory;
-    jw.objectField("id") catch return error.OutOfMemory;
-    jw.beginWriteRaw() catch return error.OutOfMemory;
-    out.writer.writeAll(id_json) catch return error.OutOfMemory;
-    jw.endWriteRaw();
-    jw.objectField("result") catch return error.OutOfMemory;
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("outcome") catch return error.OutOfMemory;
-    jw.beginObject() catch return error.OutOfMemory;
     if (option_id) |opt| {
-        jw.objectField("outcome") catch return error.OutOfMemory;
-        jw.write("selected") catch return error.OutOfMemory;
-        jw.objectField("optionId") catch return error.OutOfMemory;
-        jw.write(opt) catch return error.OutOfMemory;
-    } else {
-        jw.objectField("outcome") catch return error.OutOfMemory;
-        jw.write("cancelled") catch return error.OutOfMemory;
+        return stdio_rpc.encodeJsonLine(allocator, .{
+            .jsonrpc = "2.0",
+            .id = stdio_rpc.RawJson{ .raw = id_json },
+            .result = .{
+                .outcome = .{
+                    .outcome = "selected",
+                    .optionId = opt,
+                },
+            },
+        });
     }
-    jw.endObject() catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    out.writer.writeByte('\n') catch return error.OutOfMemory;
-    return out.toOwnedSlice();
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .id = stdio_rpc.RawJson{ .raw = id_json },
+        .result = .{
+            .outcome = .{
+                .outcome = "cancelled",
+            },
+        },
+    });
 }
 
 pub fn selectPermissionOptionId(allocator: Allocator, params_json: []const u8) error{OutOfMemory}!?[]u8 {

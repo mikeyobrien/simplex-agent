@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdio_rpc = @import("../stdio_rpc.zig");
 const codemode_mod = @import("../agent/codemode.zig");
 const event_bus = @import("../acp/event_bus.zig");
 const event_log = @import("../journal/event_log.zig");
@@ -414,14 +415,25 @@ fn handleRequestValue(
     const method = if (obj.get("method")) |m| (if (m == .string) m.string else "") else "";
     if (std.mem.eql(u8, method, "initialize")) {
         const build_options = @import("build_options");
-        return try std.fmt.allocPrint(
-            allocator,
-            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"simplex\",\"version\":\"{s}\"}}}}}}",
-            .{ id_json, build_options.version },
-        );
+        return try stdio_rpc.encodeJson(allocator, .{
+            .jsonrpc = "2.0",
+            .id = stdio_rpc.RawJson{ .raw = id_json },
+            .result = .{
+                .protocolVersion = "2025-03-26",
+                .capabilities = .{ .tools = .{} },
+                .serverInfo = .{
+                    .name = "simplex",
+                    .version = build_options.version,
+                },
+            },
+        });
     }
     if (std.mem.eql(u8, method, "ping")) {
-        return try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}", .{id_json});
+        return try stdio_rpc.encodeJson(allocator, .{
+            .jsonrpc = "2.0",
+            .id = stdio_rpc.RawJson{ .raw = id_json },
+            .result = .{},
+        });
     }
     if (std.mem.eql(u8, method, "tools/list")) {
         return try buildToolsListResponse(allocator, id_json, ctx.mcp_manager);
@@ -689,23 +701,30 @@ fn parseEventKind(name: []const u8) ?std.meta.Tag(event_log.Event) {
 }
 
 fn buildToolTextResponse(allocator: Allocator, id_json: []const u8, text: []const u8, is_error: bool) error{OutOfMemory}![]u8 {
-    const text_json = try std.json.Stringify.valueAlloc(allocator, text, .{});
-    defer allocator.free(text_json);
-    return try std.fmt.allocPrint(
-        allocator,
-        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{s}}}],\"isError\":{s}}}}}",
-        .{ id_json, text_json, if (is_error) "true" else "false" },
-    );
+    const TextPart = struct {
+        type: []const u8 = "text",
+        text: []const u8,
+    };
+    const parts = [_]TextPart{.{ .text = text }};
+    return stdio_rpc.encodeJson(allocator, .{
+        .jsonrpc = "2.0",
+        .id = stdio_rpc.RawJson{ .raw = id_json },
+        .result = .{
+            .content = &parts,
+            .isError = is_error,
+        },
+    });
 }
 
 fn buildErrorResponse(allocator: Allocator, id_json: []const u8, code: i64, message: []const u8) error{OutOfMemory}![]u8 {
-    const msg_json = try std.json.Stringify.valueAlloc(allocator, message, .{});
-    defer allocator.free(msg_json);
-    return try std.fmt.allocPrint(
-        allocator,
-        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":{s}}}}}",
-        .{ id_json, code, msg_json },
-    );
+    return stdio_rpc.encodeJson(allocator, .{
+        .jsonrpc = "2.0",
+        .id = stdio_rpc.RawJson{ .raw = id_json },
+        .@"error" = .{
+            .code = code,
+            .message = message,
+        },
+    });
 }
 
 fn buildToolsListResponse(
@@ -722,14 +741,27 @@ fn buildToolsListResponse(
         try allocator.dupe(u8, codemode_tool_description);
     defer allocator.free(codemode_desc);
 
-    const codemode_desc_json = try std.json.Stringify.valueAlloc(allocator, codemode_desc, .{});
-    defer allocator.free(codemode_desc_json);
+    const codemode_tool = try stdio_rpc.encodeJson(allocator, .{
+        .name = "codemode",
+        .description = codemode_desc,
+        .inputSchema = stdio_rpc.RawJson{ .raw = codemode_input_schema_json },
+    });
+    defer allocator.free(codemode_tool);
 
-    return try std.fmt.allocPrint(
+    const tools_array = try std.fmt.allocPrint(
         allocator,
-        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":[{{\"name\":\"codemode\",\"description\":{s},\"inputSchema\":{s}}},{s},{s}]}}}}",
-        .{ id_json, codemode_desc_json, codemode_input_schema_json, park_tool_schema_json, recall_tools_schema_json },
+        "[{s},{s},{s}]",
+        .{ codemode_tool, park_tool_schema_json, recall_tools_schema_json },
     );
+    defer allocator.free(tools_array);
+
+    return stdio_rpc.encodeJson(allocator, .{
+        .jsonrpc = "2.0",
+        .id = stdio_rpc.RawJson{ .raw = id_json },
+        .result = .{
+            .tools = stdio_rpc.RawJson{ .raw = tools_array },
+        },
+    });
 }
 
 const park_tool_schema_json =

@@ -10,6 +10,32 @@ pub const max_wake_fds = 6;
 
 pub const Error = error{ SpawnFailed, WriteFailed, ServerExited, InvalidResponse, OutOfMemory };
 
+pub const RawJson = struct {
+    raw: []const u8,
+
+    pub fn jsonStringify(self: RawJson, jw: *std.json.Stringify) !void {
+        try jw.beginWriteRaw();
+        try jw.writer.writeAll(self.raw);
+        jw.endWriteRaw();
+    }
+};
+
+pub fn encodeJson(allocator: Allocator, value: anytype) error{OutOfMemory}![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, value, .{
+        .emit_null_optional_fields = false,
+    });
+}
+
+pub fn encodeJsonLine(allocator: Allocator, value: anytype) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    std.json.Stringify.value(value, .{
+        .emit_null_optional_fields = false,
+    }, &out.writer) catch return error.OutOfMemory;
+    out.writer.writeByte('\n') catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
 pub const SpawnOptions = struct {
     argv: []const []const u8,
     cwd: std.process.Child.Cwd = .inherit,
