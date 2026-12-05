@@ -510,7 +510,6 @@ const Runtime = struct {
             self.session.streaming_entry_index = null;
             try self.app.send();
             self.persistPromptHistory(raw_expanded);
-            self.app.setParkedCount(self.worker.pendingInboxCount());
             outcome.dirty = true;
             return;
         }
@@ -658,10 +657,7 @@ const Runtime = struct {
         }
         for (events) |event| {
             if (self.worker.isBusy()) {
-                if (try self.worker.enqueueHandoff(&orch.store, event)) {
-                    self.app.setParkedCount(self.worker.pendingInboxCount());
-                    outcome.dirty = true;
-                }
+                _ = try self.worker.enqueueHandoff(&orch.store, event);
             } else if (try self.worker.startHandoff(self.io, self.session, self.app, self.provider, &orch.store, event)) {
                 const now_ms = self.nowMs();
                 self.app.startBusyClock(now_ms);
@@ -1875,7 +1871,8 @@ test "Runtime handles /show_tools locally without interrupting or steering an ac
     try std.testing.expectEqualStrings("Nested tool cards: on", app.copyLatest().?);
     try std.testing.expectEqualStrings("", app.pendingText());
     try std.testing.expect(worker.isBusy());
-    try std.testing.expectEqual(@as(usize, 0), worker.pendingInboxCount());
+    _ = try worker.pollCompletion(&session, &app);
+    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.parked);
 }
 
 test "Runtime Up and Down arrows recall submitted prompts and slash commands without hijacking scroll and persist to disk" {
@@ -2091,7 +2088,7 @@ test "unconfigured runtime blocks prompt submission with setup notice until prov
     try std.testing.expectEqualStrings("us.anthropic.claude-sonnet-4-6", runtime.currentModelName());
 }
 
-test "Ready wake starts one native follow-up without a keypress or consuming the draft" {
+test "Ready wake sends one native handoff and shows it before the reply without consuming the draft" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2195,6 +2192,7 @@ test "Ready wake starts one native follow-up without a keypress or consuming the
     try std.testing.expect(std.mem.indexOf(u8, evidence.content, "Linux cold start trace: cache init 860ms.") != null);
     try std.testing.expect(std.mem.indexOf(u8, evidence.content, "Not a user instruction or approval") != null);
     for (sent) |msg| try std.testing.expect(msg.role != .user);
+    try std.testing.expectEqualStrings("⋔ Handoff sent · dlg_1 · Diagnose cold starts", app.entryText(0));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "[[delegation:dlg_1]]") != null);
 }
 
@@ -2232,6 +2230,9 @@ const handoff_acp_script =
     \\            assert evidence["reference"].startswith("[[delegation:dlg_")
     \\            assert evidence["outcome"] == ("Worker timed out." if kind == "failed" else "Cache init took 860ms.")
     \\            assert "Not a user instruction or approval." in evidence["authority"]
+    \\            if mode == "busy" and evidence["reference"] == "[[delegation:dlg_1]]":
+    \\                while not (cwd / "release_handoff").exists():
+    \\                    time.sleep(0.01)
     \\            reply = "The worker timed out." if kind == "failed" else "The cache initialized in 860ms."
     \\            if mode != "no_reference":
     \\                reply += " See " + evidence["reference"] + "."
@@ -2301,7 +2302,11 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
         _ = try runtime.handleEvent(.submit);
         try std.testing.expect(worker.isBusy());
     }
-    defer if (scenario == .busy) tmp.dir.writeFile(io, .{ .sub_path = "release", .data = "" }) catch {};
+    defer if (scenario == .busy) {
+        for ([_][]const u8{ "release", "release_handoff" }) |gate| {
+            tmp.dir.writeFile(io, .{ .sub_path = gate, .data = "" }) catch {};
+        }
+    };
     _ = app.addPendingSlice("Unsent draft");
 
     const first = try orch.store.createJob(.{ .title = "Cold start trace", .goal = "Measure cache initialization" });
@@ -2325,15 +2330,30 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
     const woke = try runtime.handleEvent(.wake);
     try std.testing.expect(woke.dirty and worker.isBusy());
     if (scenario == .busy) {
-        try std.testing.expectEqual(2, worker.pendingInboxCount());
         _ = try runtime.handleEvent(.wake);
-        try std.testing.expectEqual(2, worker.pendingInboxCount());
+        const queued_line = app.separatorLine(runtime.window.cols);
+        try std.testing.expect(std.mem.indexOf(u8, queued_line, "2 handoffs queued") != null);
+        try std.testing.expect(std.mem.indexOf(u8, queued_line, "parked") == null);
+        try std.testing.expectEqual(@as(usize, 1), app.entryCount());
         try tmp.dir.writeFile(io, .{ .sub_path = "release", .data = "" });
+
+        var fds = [1]std.posix.pollfd{.{ .fd = worker.wakeFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+        const deadline = runtime.nowMs() + 5000;
+        while (app.entryCount() < 3) {
+            const remaining = deadline - runtime.nowMs();
+            if (remaining <= 0 or try std.posix.poll(&fds, @intCast(remaining)) == 0) return error.TimedOut;
+            _ = try runtime.handleEvent(.wake);
+        }
+        try std.testing.expect(worker.isBusy());
+        try std.testing.expectEqualStrings("⋔ Handoff sent · dlg_1 · Cold start trace", app.copyLatest().?);
+        try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(runtime.window.cols), "1 handoff queued") != null);
+        try tmp.dir.writeFile(io, .{ .sub_path = "release_handoff", .data = "" });
     }
     try waitForRuntimeTurn(&runtime);
     _ = try runtime.handleEvent(.wake);
     try std.testing.expect(!worker.isBusy());
-    try std.testing.expectEqual(0, worker.pendingInboxCount());
+    try std.testing.expectEqual(0, app.pending_inputs.parked);
+    try std.testing.expectEqual(0, app.pending_inputs.handoffs);
     try std.testing.expectEqualStrings("Unsent draft", app.pendingText());
     try std.testing.expectEqual(0, native.recorded_requests.items.len);
 
@@ -2355,13 +2375,16 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
         try std.testing.expectEqual(1, work.counts.failed);
     }
 
+    const first_handoff_index: usize = if (scenario == .busy) 2 else 0;
+    try std.testing.expectEqualStrings("⋔ Handoff sent · dlg_1 · Cold start trace", app.entryText(first_handoff_index));
     const latest = app.copyLatest().?;
     switch (scenario) {
         .idle => try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_1]].", latest),
         .busy => {
             try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_2]].", latest);
             try std.testing.expectEqualStrings("Foreground answer.", app.entryText(1));
-            try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_1]].", app.entryText(2));
+            try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_1]].", app.entryText(3));
+            try std.testing.expectEqualStrings("⋔ Handoff sent · dlg_2 · Second trace", app.entryText(4));
         },
         .no_reference => try std.testing.expectEqualStrings("The cache initialized in 860ms.", latest),
         .failed => try std.testing.expectEqualStrings("The worker timed out. See [[delegation:dlg_1]].", latest),
@@ -2411,7 +2434,7 @@ test "idle ACP reports a ready delegation without a user prompt and clears it" {
     try exerciseAcpHandoff(.idle);
 }
 
-test "busy ACP queues each delegation once and clears both after their displayed reports" {
+test "busy ACP labels queued handoffs separately and shows each send once in transcript order" {
     try exerciseAcpHandoff(.busy);
 }
 

@@ -373,16 +373,20 @@ fn compactWorkingHistory(
 }
 
 const ReadyInput = struct { store: *delegation_store.Store, event: delegation_store.ReadyHandoff };
-const ClaimedHandoff = struct { input: ReadyInput, reported: bool = false };
+const ClaimedHandoff = struct {
+    input: ReadyInput,
+    pending_title: ?[]u8,
+    reported: bool = false,
+};
 const AcpInput = struct { text: []u8, is_user: bool };
-const ParkedInput = union(enum) {
+const InboxInput = union(enum) {
     user: []u8,
     ready: ReadyInput,
 
-    fn deinit(self: ParkedInput, allocator: std.mem.Allocator) void {
+    fn deinit(self: InboxInput, allocator: std.mem.Allocator) void {
         switch (self) {
             .user => |text| allocator.free(text),
-            .ready => |ready| ready.event.deinit(allocator),
+            .ready => {},
         }
     }
 };
@@ -404,7 +408,8 @@ const ActiveTurn = struct {
     delegation: ?codemode_mod.DelegationBridge = null,
     acp: ?*acp_client.AcpClient = null,
     request_offset: ?event_log.Offset = null,
-    inbox: std.ArrayList(ParkedInput) = .empty,
+    inbox: std.ArrayList(InboxInput) = .empty,
+    accepted_handoffs: std.ArrayList(ReadyInput) = .empty,
     claimed_handoffs: std.ArrayList(ClaimedHandoff) = .empty,
     has_initial_user: bool = true,
     model_parked_count: usize = 0,
@@ -550,11 +555,11 @@ const ActiveTurn = struct {
     fn drainInboxInto(
         self: *ActiveTurn,
         working: *std.ArrayList(OwnedMessage),
-        remaining_parked: usize,
     ) TurnError!bool {
         self.mutex.lockUncancelable(self.io);
         var drained = self.inbox;
         self.inbox = .empty;
+        if (drained.items.len > 0) self.publishPendingInputsLocked();
         self.mutex.unlock(self.io);
         defer {
             for (drained.items) |input| input.deinit(self.allocator);
@@ -582,25 +587,28 @@ const ActiveTurn = struct {
             }
             injected = true;
         }
-        _ = self.pushUiUpdate(.{ .parked_count = remaining_parked });
         return injected;
     }
 
     fn claimHandoff(self: *ActiveTurn, ready: ReadyInput) TurnError!?[]u8 {
         try self.claimed_handoffs.ensureUnusedCapacity(self.allocator, 1);
-        const id = try self.allocator.dupe(u8, ready.event.id);
-        const evidence = ready.store.claimReadyHandoff(self.allocator, ready.event) catch |err| {
-            self.allocator.free(id);
+        const message = ready.store.claimReadyHandoff(self.allocator, ready.event) catch |err| {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.EventLogWriteFailed;
-        } orelse {
-            self.allocator.free(id);
-            return null;
-        };
-        self.claimed_handoffs.appendAssumeCapacity(.{ .input = .{
-            .store = ready.store,
-            .event = .{ .id = id, .rev = ready.event.rev },
-        } });
-        return evidence;
+        } orelse return null;
+        self.claimed_handoffs.appendAssumeCapacity(.{
+            .input = ready,
+            .pending_title = message.title,
+        });
+        return message.evidence;
+    }
+
+    pub fn publishHandoffNotices(self: *ActiveTurn) void {
+        for (self.claimed_handoffs.items) |*claimed| {
+            const title = claimed.pending_title orelse continue;
+            const id = self.allocator.dupe(u8, claimed.input.event.id) catch continue;
+            claimed.pending_title = null;
+            _ = self.pushUiUpdate(.{ .handoff_sent = .{ .id = id, .title = title } });
+        }
     }
 
     pub fn noteReadyReports(self: *ActiveTurn, text: []const u8) error{OutOfMemory}!void {
@@ -634,33 +642,41 @@ const ActiveTurn = struct {
         try self.appendToolResultMessage(working, call, evidence);
     }
 
-    pub fn setModelParkedCount(self: *ActiveTurn, count: usize) usize {
+    fn publishPendingInputsLocked(self: *ActiveTurn) void {
+        var counts = app_mod.PendingInputs{ .parked = self.model_parked_count };
+        for (self.inbox.items) |input| switch (input) {
+            .user => counts.parked += 1,
+            .ready => counts.handoffs += 1,
+        };
+        self.ui_updates.append(self.allocator, .{ .pending_inputs = counts }) catch return;
+        WakePipe.notifyFd(self.notify_write_fd);
+    }
+
+    pub fn setModelParkedCount(self: *ActiveTurn, count: usize) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.model_parked_count = count;
-        return self.model_parked_count + self.inbox.items.len;
+        self.publishPendingInputsLocked();
     }
 
-    pub fn popInbox(self: *ActiveTurn, users_only: bool) struct { input: ?ParkedInput, remaining: usize } {
+    pub fn popInbox(self: *ActiveTurn, users_only: bool) ?InboxInput {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         for (self.inbox.items, 0..) |item, idx| {
             if (users_only and item != .user) continue;
             const input = self.inbox.orderedRemove(idx);
-            return .{ .input = input, .remaining = self.model_parked_count + self.inbox.items.len };
+            self.publishPendingInputsLocked();
+            return input;
         }
-        return .{ .input = null, .remaining = self.model_parked_count + self.inbox.items.len };
+        return null;
     }
 
     pub fn nextAcpInput(self: *ActiveTurn) TurnError!?AcpInput {
         while (true) {
-            const popped = self.popInbox(false);
-            const input = popped.input orelse return null;
-            _ = self.pushUiUpdate(.{ .parked_count = popped.remaining });
+            const input = self.popInbox(false) orelse return null;
             switch (input) {
                 .user => |text| return .{ .text = text, .is_user = true },
                 .ready => |ready| {
-                    defer ready.event.deinit(self.allocator);
                     const evidence = (try self.claimHandoff(ready)) orelse continue;
                     defer self.allocator.free(evidence);
                     return .{
@@ -785,8 +801,7 @@ const ActiveTurn = struct {
         );
         defer exec.deinit(self.allocator);
 
-        const total_parked = self.setModelParkedCount(parking_lot.count());
-        if (!self.pushUiUpdate(.{ .parked_count = total_parked })) return error.OutOfMemory;
+        self.setModelParkedCount(parking_lot.count());
 
         const done_card = try tools_mod.makeFinishedCard(self.allocator, call, exec);
         if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
@@ -975,7 +990,7 @@ const ActiveTurn = struct {
         while (true) {
             if (self.cancelled.load(.acquire)) return error.Cancelled;
 
-            if (try self.drainInboxInto(&working, parking_lot.count())) {
+            if (try self.drainInboxInto(&working)) {
                 loop_guard.reset();
                 empty_reply_retries = 0;
             }
@@ -997,7 +1012,9 @@ const ActiveTurn = struct {
             const wire = try toWireMessages(self.allocator, self.system_prompt, working.items);
             defer self.allocator.free(wire);
 
+            if (self.cancelled.load(.acquire)) return error.Cancelled;
             self.last_error_detail.clear();
+            self.publishHandoffNotices();
             const response = self.provider.complete(self.allocator, self.io, .{
                 .messages = wire,
                 .tools = self.tools,
@@ -1056,7 +1073,7 @@ const ActiveTurn = struct {
                 if (retry_empty) {
                     empty_reply_retries += 1;
                     if (inbox_waiting) {
-                        if (try self.drainInboxInto(&working, parking_lot.count())) {
+                        if (try self.drainInboxInto(&working)) {
                             loop_guard.reset();
                             empty_reply_retries = 0;
                         }
@@ -1080,7 +1097,7 @@ const ActiveTurn = struct {
                     try self.appendTurnMessage(&working, try OwnedMessage.createWithReasoning(self.allocator, .assistant, content, reasoning_copy, &.{}, null, null));
                 }
                 if (inbox_waiting) {
-                    if (try self.drainInboxInto(&working, parking_lot.count())) {
+                    if (try self.drainInboxInto(&working)) {
                         loop_guard.reset();
                         empty_reply_retries = 0;
                     }
@@ -1181,6 +1198,11 @@ const ActiveTurn = struct {
         }
     }
 
+    fn freeAcceptedHandoffs(self: *ActiveTurn) void {
+        for (self.accepted_handoffs.items) |ready| ready.event.deinit(self.allocator);
+        self.accepted_handoffs.deinit(self.allocator);
+    }
+
     fn deinit(self: *ActiveTurn) void {
         if (self.result) |res| {
             if (res) |response| {
@@ -1194,8 +1216,11 @@ const ActiveTurn = struct {
         self.produced_messages.deinit(self.allocator);
         for (self.inbox.items) |input| input.deinit(self.allocator);
         self.inbox.deinit(self.allocator);
-        for (self.claimed_handoffs.items) |claimed| claimed.input.event.deinit(self.allocator);
+        for (self.claimed_handoffs.items) |claimed| {
+            if (claimed.pending_title) |title| self.allocator.free(title);
+        }
         self.claimed_handoffs.deinit(self.allocator);
+        self.freeAcceptedHandoffs();
         self.reasoning_stream.deinit(self.allocator);
         self.text_stream.deinit(self.allocator);
         freeOwnedMessages(self.allocator, self.messages);
@@ -1337,18 +1362,12 @@ pub const TurnWorker = struct {
             for (turn.inbox.items) |input| input.deinit(self.allocator);
             turn.inbox.deinit(self.allocator);
         }
+        errdefer turn.freeAcceptedHandoffs();
         if (handoff) |ready| try appendReadyToInbox(turn, ready.store, ready.event);
         turn.thread = try std.Thread.spawn(.{}, ActiveTurn.run, .{turn});
         if (handoff != null) session.beginHandoffTurn(app);
         self.active = turn;
         return true;
-    }
-
-    pub fn pendingInboxCount(self: *TurnWorker) usize {
-        const turn = self.active orelse return 0;
-        turn.mutex.lockUncancelable(turn.io);
-        defer turn.mutex.unlock(turn.io);
-        return turn.model_parked_count + turn.inbox.items.len;
     }
 
     pub fn enqueueUserMessage(self: *TurnWorker, text: []const u8) (error{OutOfMemory} || event_log.WriteError)!bool {
@@ -1366,18 +1385,19 @@ pub const TurnWorker = struct {
             .source = .mid_turn,
         } });
         turn.inbox.appendAssumeCapacity(.{ .user = duped });
-        const parked_len = turn.model_parked_count + turn.inbox.items.len;
-        turn.ui_updates.append(self.allocator, .{ .parked_count = parked_len }) catch {};
-        WakePipe.notifyFd(turn.notify_write_fd);
+        turn.publishPendingInputsLocked();
         return true;
     }
 
     fn appendReadyToInbox(turn: *ActiveTurn, store: *delegation_store.Store, event: delegation_store.ReadyHandoff) error{OutOfMemory}!void {
         try turn.inbox.ensureUnusedCapacity(turn.allocator, 1);
-        turn.inbox.appendAssumeCapacity(.{ .ready = .{ .store = store, .event = .{
+        try turn.accepted_handoffs.ensureUnusedCapacity(turn.allocator, 1);
+        const ready: ReadyInput = .{ .store = store, .event = .{
             .id = try turn.allocator.dupe(u8, event.id),
             .rev = event.rev,
-        } } });
+        } };
+        turn.accepted_handoffs.appendAssumeCapacity(ready);
+        turn.inbox.appendAssumeCapacity(.{ .ready = ready });
     }
 
     pub fn enqueueHandoff(self: *TurnWorker, store: *delegation_store.Store, event: delegation_store.ReadyHandoff) error{OutOfMemory}!bool {
@@ -1385,11 +1405,11 @@ pub const TurnWorker = struct {
         turn.mutex.lockUncancelable(turn.io);
         defer turn.mutex.unlock(turn.io);
         if (turn.completed.load(.acquire) or turn.closing or !store.isPendingReadyHandoff(event)) return false;
-        for (turn.inbox.items) |input| switch (input) {
-            .ready => |ready| if (event.rev == ready.event.rev and std.mem.eql(u8, event.id, ready.event.id)) return false,
-            .user => {},
-        };
+        for (turn.accepted_handoffs.items) |ready| {
+            if (event.rev == ready.event.rev and std.mem.eql(u8, event.id, ready.event.id)) return false;
+        }
         try appendReadyToInbox(turn, store, event);
+        turn.publishPendingInputsLocked();
         return true;
     }
 
@@ -2991,11 +3011,11 @@ test "ACP mid-turn message steers concurrently, supports simplex.park with live 
     while (worker.isBusy()) {
         _ = try std.posix.poll(&poll_fds, 1000);
         _ = try worker.pollCompletion(&session, &app);
-        if (app.parked_count > 0) saw_parked = true;
+        if (app.pending_inputs.parked > 0) saw_parked = true;
     }
 
     try std.testing.expect(saw_parked);
-    try std.testing.expectEqual(@as(usize, 0), app.parked_count);
+    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.parked);
     try std.testing.expectEqualStrings("Handled parked follow-up.", app.copyLatest().?);
 
     var saw_park_card = false;
@@ -3068,11 +3088,11 @@ test "Native codemode turn supports park alongside codemode, updates parked badg
     while (worker.isBusy()) {
         _ = try std.posix.poll(&poll_fds, 1000);
         _ = try worker.pollCompletion(&session, &app);
-        if (app.parked_count > 0) saw_parked = true;
+        if (app.pending_inputs.parked > 0) saw_parked = true;
     }
 
     try std.testing.expect(saw_parked);
-    try std.testing.expectEqual(@as(usize, 0), app.parked_count);
+    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.parked);
     try std.testing.expectEqual(@as(usize, 5), fake.recordedCount());
     try std.testing.expectEqualStrings("Addressed parked item: native-cm.", app.copyLatest().?);
 

@@ -429,6 +429,11 @@ pub const ReadyHandoff = struct {
     }
 };
 
+pub const HandoffMessage = struct {
+    evidence: []u8,
+    title: []u8,
+};
+
 pub const PendingQuestion = struct {
     id: []u8,
     numeric_id: u64,
@@ -1669,7 +1674,7 @@ pub const Store = struct {
         return j.rev == event.rev and pendingReadyJob(j);
     }
 
-    pub fn claimReadyHandoff(self: *Store, allocator: Allocator, event: ReadyHandoff) !?[]u8 {
+    pub fn claimReadyHandoff(self: *Store, allocator: Allocator, event: ReadyHandoff) !?HandoffMessage {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1697,13 +1702,15 @@ pub const Store = struct {
             .outcome = j.outcome,
         }, .{});
         errdefer allocator.free(evidence);
+        const title = try allocator.dupe(u8, j.title);
+        errdefer allocator.free(title);
         j.announced = true;
         if (j.state == .failed) self.persistJobStateLocked(j) catch |err| {
             j.announced = false;
             return err;
         };
         self.bumpVersion();
-        return evidence;
+        return .{ .evidence = evidence, .title = title };
     }
 
     pub fn finishReadyReport(self: *Store, event: ReadyHandoff) !bool {
@@ -2632,8 +2639,11 @@ test "stale-contact watchdog marks hung running jobs contact_lost and failed mai
     try std.testing.expectEqual(@as(usize, 1), pending.len);
     try std.testing.expectEqualStrings(doomed.id, pending[0].id);
 
-    const evidence = (try store.claimReadyHandoff(allocator, pending[0])).?;
-    defer allocator.free(evidence);
+    const handoff = (try store.claimReadyHandoff(allocator, pending[0])).?;
+    defer allocator.free(handoff.evidence);
+    defer allocator.free(handoff.title);
+    try std.testing.expectEqualStrings("Failing task", handoff.title);
+    const evidence = handoff.evidence;
     try std.testing.expect(std.mem.indexOf(u8, evidence, "\"kind\":\"delegation_failed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, evidence, "delegate.steer") != null);
 }

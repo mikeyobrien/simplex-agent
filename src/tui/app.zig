@@ -47,6 +47,7 @@ const exit_armed_label_style = "\x1b[0;33m";
 const done_border_style = "\x1b[2m" ++ codeshape.palette.string;
 const done_label_style = "\x1b[0m" ++ codeshape.palette.string;
 const user_band_bg = "\x1b[48;2;24;38;54m";
+const handoff_band_bg = "\x1b[48;2;24;44;30m";
 const placeholder_fg = "\x1b[38;2;111;111;111m";
 const default_fg = "\x1b[39m";
 const ansi_reset = "\x1b[0m";
@@ -80,6 +81,7 @@ pub const EntryKind = enum {
     literal,
     tool_card,
     delegation_queued,
+    handoff_sent,
     turn_summary,
 };
 
@@ -131,6 +133,11 @@ pub const Layout = struct {
     bottom_separator_row: ?usize,
 };
 
+pub const PendingInputs = struct {
+    parked: usize = 0,
+    handoffs: usize = 0,
+};
+
 pub const FrameStateKey = struct {
     version: u64,
     meta_revision: u64,
@@ -139,7 +146,7 @@ pub const FrameStateKey = struct {
     needs_full_layout: bool,
     is_working: bool,
     busy_phase: ?BusyPhase,
-    parked_count: usize,
+    pending_inputs: PendingInputs,
     exit_armed: bool,
     scroll: ScrollState,
     composer_revision: u64,
@@ -272,7 +279,7 @@ pub const App = struct {
     tools_expanded: bool = false,
     tool_clock_ms: i64 = 0,
     last_tool_tick_sec: ?u64 = null,
-    parked_count: usize = 0,
+    pending_inputs: PendingInputs = .{},
     exit_armed: bool = false,
     model_label: ?[]u8 = null,
     effort_label: ?[]const u8 = null,
@@ -416,7 +423,7 @@ pub const App = struct {
     pub fn setBusy(self: *App, is_busy: bool) void {
         if (!is_busy) {
             self.activity = .idle;
-            self.parked_count = 0;
+            self.pending_inputs = .{};
         } else if (self.activity == .idle) {
             self.activity = .{ .working = .{} };
             self.exit_armed = false;
@@ -439,10 +446,6 @@ pub const App = struct {
             .idle => {},
             .working => |*state| state.phase = phase,
         }
-    }
-
-    pub fn setParkedCount(self: *App, count: usize) void {
-        self.parked_count = count;
     }
 
     pub fn setModelLabel(self: *App, model: ?[]const u8) error{OutOfMemory}!void {
@@ -528,7 +531,7 @@ pub const App = struct {
                 .idle => null,
                 .working => |s| s.phase,
             },
-            .parked_count = self.parked_count,
+            .pending_inputs = self.pending_inputs,
             .exit_armed = self.exit_armed,
             .scroll = self.scroll,
             .composer_revision = self.composer.revision,
@@ -950,6 +953,7 @@ pub const App = struct {
             .assistant_reasoning => self.formatReasoningEntry(entry.text, width),
             .literal => codeshape.formatLiteral(self.allocator, entry.text, width),
             .delegation_queued => unreachable,
+            .handoff_sent => self.formatHandoffEntry(entry.text, width),
             .turn_summary => self.formatTurnSummaryEntry(entry.text, width),
             .tool_card => tool_card_mod.renderCardMut(
                 self.allocator,
@@ -1110,10 +1114,23 @@ pub const App = struct {
         }
 
         for (plain_rows, 0..) |plain, index| {
-            styled_rows[index] = try styleUserRow(self.allocator, plain, width);
+            styled_rows[index] = try styleBandRow(self.allocator, plain, width, user_band_bg);
             built += 1;
         }
         return styled_rows;
+    }
+
+    fn formatHandoffEntry(self: *App, text: []const u8, width: usize) error{OutOfMemory}![][]u8 {
+        const rows = try codeshape.formatLiteral(self.allocator, text, width);
+        errdefer codeshape.freeRows(self.allocator, rows);
+        if (self.color) {
+            for (rows) |*row| {
+                const styled = try styleBandRow(self.allocator, row.*, width, handoff_band_bg);
+                self.allocator.free(row.*);
+                row.* = styled;
+            }
+        }
+        return rows;
     }
 
     const ViewportAnchor = struct {
@@ -1585,40 +1602,54 @@ pub const App = struct {
         var status_buf: [48]u8 = undefined;
         const status_with_elapsed = std.fmt.bufPrint(&status_buf, "{s} ({s})", .{ status_word, elapsed }) catch status_word;
 
+        var parked_buf: [40]u8 = undefined;
+        const parked = if (self.pending_inputs.parked > 0)
+            std.fmt.bufPrint(&parked_buf, " · {d} parked", .{self.pending_inputs.parked}) catch unreachable
+        else
+            "";
+        var handoff_buf: [48]u8 = undefined;
+        const handoffs = if (self.pending_inputs.handoffs > 0)
+            std.fmt.bufPrint(&handoff_buf, " · {d} handoff{s} queued", .{
+                self.pending_inputs.handoffs,
+                if (self.pending_inputs.handoffs == 1) "" else "s",
+            }) catch unreachable
+        else
+            "";
+        var label_buf: [192]u8 = undefined;
+
         if (below > 0) {
-            var label_buf: [128]u8 = undefined;
-            const full_label = if (self.parked_count > 0)
-                std.fmt.bufPrint(&label_buf, "{s} {s} · {d} parked · ↓ {d} more", .{ spinner, status_with_elapsed, self.parked_count, below }) catch status_with_elapsed
-            else
-                std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, status_with_elapsed, below }) catch status_with_elapsed;
+            const full_label = std.fmt.bufPrint(&label_buf, "{s} {s}{s}{s} · ↓ {d} more", .{
+                spinner, status_with_elapsed, parked, handoffs, below,
+            }) catch unreachable;
             if (fitsLabeledSeparator(cols, full_label)) {
                 return self.renderLabeledSeparator(cols, full_label, true);
             }
 
-            const short_elapsed_label = std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, status_with_elapsed, below }) catch status_with_elapsed;
-            if (fitsLabeledSeparator(cols, short_elapsed_label)) {
-                return self.renderLabeledSeparator(cols, short_elapsed_label, true);
-            }
-
-            const short_label = std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, status_word, below }) catch status_word;
-            if (fitsLabeledSeparator(cols, short_label)) {
-                return self.renderLabeledSeparator(cols, short_label, true);
+            for ([_][]const u8{ status_with_elapsed, status_word }) |status| {
+                const label = std.fmt.bufPrint(&label_buf, "{s} {s} · ↓ {d} more", .{ spinner, status, below }) catch unreachable;
+                if (fitsLabeledSeparator(cols, label)) {
+                    return self.renderLabeledSeparator(cols, label, true);
+                }
             }
         }
 
-        if (self.parked_count > 0) {
-            var parked_buf: [96]u8 = undefined;
-            const parked_elapsed_label = std.fmt.bufPrint(&parked_buf, "{s} {s} · {d} parked", .{ spinner, status_with_elapsed, self.parked_count }) catch status_with_elapsed;
-            if (fitsLabeledSeparator(cols, parked_elapsed_label)) {
-                return self.renderLabeledSeparator(cols, parked_elapsed_label, true);
+        if (parked.len > 0 or handoffs.len > 0) {
+            for ([_][]const u8{ status_with_elapsed, status_word }) |status| {
+                const label = std.fmt.bufPrint(&label_buf, "{s} {s}{s}{s}", .{ spinner, status, parked, handoffs }) catch unreachable;
+                if (fitsLabeledSeparator(cols, label)) {
+                    return self.renderLabeledSeparator(cols, label, true);
+                }
             }
-            const parked_label = std.fmt.bufPrint(&parked_buf, "{s} {s} · {d} parked", .{ spinner, status_word, self.parked_count }) catch status_word;
-            if (fitsLabeledSeparator(cols, parked_label)) {
-                return self.renderLabeledSeparator(cols, parked_label, true);
+        }
+        if (parked.len > 0 and handoffs.len > 0) {
+            for ([_][]const u8{ parked, handoffs }) |suffix| {
+                const label = std.fmt.bufPrint(&label_buf, "{s} {s}{s}", .{ spinner, status_word, suffix }) catch unreachable;
+                if (fitsLabeledSeparator(cols, label)) {
+                    return self.renderLabeledSeparator(cols, label, true);
+                }
             }
         }
 
-        var label_buf: [64]u8 = undefined;
         const elapsed_label = std.fmt.bufPrint(&label_buf, "{s} {s}", .{ spinner, status_with_elapsed }) catch status_with_elapsed;
         if (fitsLabeledSeparator(cols, elapsed_label)) {
             return self.renderLabeledSeparator(cols, elapsed_label, true);
@@ -2145,6 +2176,15 @@ pub const App = struct {
         const entry_index = self.entries.items.len;
         try self.appendEntry(.literal, text);
         self.anchorAutoScrollAt(entry_index);
+    }
+
+    pub fn appendHandoffSent(self: *App, id: []const u8, title: []const u8) error{OutOfMemory}!void {
+        const text = try std.fmt.allocPrint(self.allocator, orchestrator_prompt_prefix ++ "Handoff sent · {s} · {s}", .{ id, title });
+        errdefer self.allocator.free(text);
+        const entry_index = self.entries.items.len;
+        try self.entries.append(self.allocator, .{ .kind = .handoff_sent, .text = text });
+        if (self.scroll == .auto) self.anchorAutoScrollAt(entry_index);
+        self.version += 1;
     }
 
     pub fn appendTurnSummary(self: *App, elapsed_ms: u64) error{OutOfMemory}!void {
@@ -3050,14 +3090,14 @@ pub const App = struct {
     }
 };
 
-fn styleUserRow(allocator: std.mem.Allocator, plain_row: []const u8, width: usize) error{OutOfMemory}![]u8 {
+fn styleBandRow(allocator: std.mem.Allocator, plain_row: []const u8, width: usize, background: []const u8) error{OutOfMemory}![]u8 {
     const visible_cols = displayWidth(plain_row);
     const pad_cols = width -| visible_cols;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
-    try out.appendSlice(allocator, user_band_bg);
+    try out.appendSlice(allocator, background);
     try out.appendSlice(allocator, plain_row);
     try out.appendNTimes(allocator, ' ', pad_cols);
     try out.appendSlice(allocator, ansi_reset);
@@ -3082,6 +3122,46 @@ test "renders submitted user messages in a full-width shaded band without a vert
     try std.testing.expect(std.mem.startsWith(u8, row, user_band_bg ++ " hi"));
     try std.testing.expect(std.mem.indexOf(u8, row, "▎") == null);
     try std.testing.expect(std.mem.endsWith(u8, row, ansi_reset));
+}
+
+test "sent handoff renders a green transcript band with the orchestrator glyph and worker identity" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+
+    try app.appendHandoffSent("dlg_12", "Verify cache warmup");
+
+    const window = Window{ .rows = 8, .cols = 60 };
+    const label = "⋔ Handoff sent · dlg_12 · Verify cache warmup";
+    try app.prepareLayout(window.cols);
+    const row = app.rowText(window, app.frameGeometry(window).layout.first_message_row);
+    try std.testing.expect(std.mem.startsWith(u8, row, "\x1b[48;2;24;44;30m" ++ label));
+    try std.testing.expect(std.mem.endsWith(u8, row, "\x1b[0m"));
+    try std.testing.expectEqual(window.cols, displayWidth(row));
+
+    const narrow = Window{ .rows = 8, .cols = 26 };
+    try app.prepareLayout(narrow.cols);
+    const continuation = app.rowText(narrow, app.frameGeometry(narrow).layout.first_message_row + 1);
+    try std.testing.expect(std.mem.startsWith(u8, continuation, handoff_band_bg ++ "Verify cache warmup"));
+    try std.testing.expectEqual(narrow.cols, displayWidth(continuation));
+
+    app.setColor(false);
+    try app.prepareLayout(window.cols);
+    try std.testing.expectEqualStrings(label, app.rowText(window, app.frameGeometry(window).layout.first_message_row));
+}
+
+test "busy separator keeps queued handoffs distinct from parked follow-ups" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.setBusy(true);
+
+    app.pending_inputs = .{ .handoffs = 1 };
+    const handoff_only = app.separatorLine(80);
+    try std.testing.expect(std.mem.indexOf(u8, handoff_only, "1 handoff queued") != null);
+    try std.testing.expect(std.mem.indexOf(u8, handoff_only, "parked") == null);
+
+    app.pending_inputs = .{ .parked = 1, .handoffs = 2 };
+    const mixed = app.separatorLine(80);
+    try std.testing.expect(std.mem.indexOf(u8, mixed, "1 parked · 2 handoffs queued") != null);
 }
 
 test "inserts a blank row between user message and assistant response" {

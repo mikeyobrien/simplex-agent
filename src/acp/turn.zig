@@ -78,6 +78,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
 
         const outcome = acp.prompt(turn.allocator, current_prompt, &turn.cancelled, .{
             .ctx = &tracker,
+            .onPromptSent = Tracker.onPromptSent,
             .onReasoningDelta = Tracker.onReasoningDelta,
             .onMessageDelta = Tracker.onMessageDelta,
             .onToolUpdate = Tracker.onToolUpdate,
@@ -205,16 +206,19 @@ fn AcpTurnTracker(comptime Turn: type) type {
 
         fn pollSteerMessage(ctx: *anyopaque, out_allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            const popped = self.turn.popInbox(true);
-            const text = (popped.input orelse return null).user;
+            const text = (self.turn.popInbox(true) orelse return null).user;
             defer self.turn.allocator.free(text);
 
             const out_copy = try out_allocator.dupe(u8, text);
             errdefer out_allocator.free(out_copy);
             try self.turn.recordAcpUserMessage(text);
             self.synced_history_count.* += 1;
-            _ = self.turn.pushUiUpdate(.{ .parked_count = popped.remaining });
             return out_copy;
+        }
+
+        fn onPromptSent(ctx: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.turn.publishHandoffNotices();
         }
 
         fn onReasoningDelta(ctx: *anyopaque, chunk: []const u8) void {
@@ -326,8 +330,7 @@ fn AcpTurnTracker(comptime Turn: type) type {
             tool.elapsed_ms = if (now_ms > tool.started_at_ms) @intCast(now_ms - tool.started_at_ms) else 0;
             if (!tool.failed and (std.mem.eql(u8, tool.name, "simplex.park") or std.mem.eql(u8, tool.name, "park"))) {
                 if (syncParkingLotFromParkOutput(allocator, self.parking_lot, tool.output)) {
-                    const total_parked = self.turn.setModelParkedCount(self.parking_lot.count());
-                    _ = self.turn.pushUiUpdate(.{ .parked_count = total_parked });
+                    self.turn.setModelParkedCount(self.parking_lot.count());
                 }
             }
             const state: @FieldType(tools_mod.ToolCard, "state") = if (tool.failed) .failed else .success;

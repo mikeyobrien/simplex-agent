@@ -22,6 +22,7 @@ pub const ClientError = stdio_rpc.Error || error{
 
 pub const PromptObserver = struct {
     ctx: *anyopaque,
+    onPromptSent: ?*const fn (ctx: *anyopaque) void = null,
     onReasoningDelta: ?*const fn (ctx: *anyopaque, chunk: []const u8) void = null,
     onMessageDelta: ?*const fn (ctx: *anyopaque, chunk: []const u8) void = null,
     onToolUpdate: ?*const fn (ctx: *anyopaque, is_update: bool, ev: protocol.ToolEvent) void = null,
@@ -689,6 +690,9 @@ pub const AcpClient = struct {
     ) ClientError![]u8 {
         if (cancelled.load(.acquire)) return error.Cancelled;
         try self.stdio.writeAll(self.io, payload);
+        if (observer) |obs| {
+            if (obs.onPromptSent) |on_sent| on_sent(obs.ctx);
+        }
 
         var cancel_sent_ms: ?i64 = null;
         var active_id: u64 = expected_id;

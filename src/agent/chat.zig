@@ -203,14 +203,19 @@ pub const UiUpdate = union(enum) {
     nested_tool_started: tools_mod.ToolCard,
     nested_tool_finished: tools_mod.ToolCard,
     delegation_queued: codemode_mod.DelegationQueued,
-    parked_count: usize,
+    handoff_sent: struct { id: []u8, title: []u8 },
+    pending_inputs: app_mod.PendingInputs,
 
     pub fn deinit(self: UiUpdate, allocator: std.mem.Allocator) void {
         switch (self) {
             .reasoning_prefix, .finish_reasoning, .stream_prefix, .finish_stream => |text| allocator.free(text),
             .tool_started, .tool_finished, .nested_tool_started, .nested_tool_finished => |card| card.deinit(allocator),
             .delegation_queued => |queued| queued.deinit(allocator),
-            .thinking_started, .parked_count => {},
+            .handoff_sent => |handoff| {
+                allocator.free(handoff.id);
+                allocator.free(handoff.title);
+            },
+            .thinking_started, .pending_inputs => {},
         }
     }
 };
@@ -427,7 +432,8 @@ pub const Session = struct {
                 self.active_nested_tool_entry_index = null;
             },
             .delegation_queued => |queued| try app.appendDelegationQueued(queued),
-            .parked_count => |count| app.setParkedCount(count),
+            .handoff_sent => |handoff| try app.appendHandoffSent(handoff.id, handoff.title),
+            .pending_inputs => |counts| app.pending_inputs = counts,
         }
     }
 
@@ -775,5 +781,5 @@ test "turn cannot end until parked items in the parking lot are cleared" {
     const third_call = fake.recordedMessages(2);
     try std.testing.expect(std.mem.indexOf(u8, third_call[third_call.len - 1].content, "#1: check zig version") != null);
     try std.testing.expectEqualStrings("Zig version is 0.17.1.", app.copyLatest().?);
-    try std.testing.expectEqual(@as(usize, 0), app.parked_count);
+    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.parked);
 }
