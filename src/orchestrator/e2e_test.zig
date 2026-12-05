@@ -655,7 +655,7 @@ test "foreground starts are clickable before codemode returns and replay once wi
             "try { delegate.start({title: 'Rejected', goal: '  '}); } catch (_) {}" ++
             "const b = delegate.start({title: '文書 audit', goal: 'Review documentation'});" ++
             "if (a.reference !== '[[delegation:dlg_1]]' || a.handle !== '#1' || b.reference !== '[[delegation:dlg_2]]' || b.handle !== '#2') throw Error('Unexpected receipt');" ++
-            "while (bash('test -e continue').exitCode !== 0) bash('sleep 0.05');" ++
+            "while ((await bash('test -e continue')).exitCode !== 0) await bash('sleep 0.05');" ++
             "return b;",
     }, .{});
     defer allocator.free(args);

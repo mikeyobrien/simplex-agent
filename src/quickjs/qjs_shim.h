@@ -23,12 +23,31 @@ typedef void (*SimplexQjsCallFn)(
     size_t args_json_len,
     SimplexQjsCallOut *out
 );
+typedef bool (*SimplexQjsCallStartFn)(
+    void *ctx,
+    const char *name_ptr,
+    size_t name_len,
+    const char *args_json_ptr,
+    size_t args_json_len,
+    uint64_t *call_id_out,
+    SimplexQjsCallOut *sync_err_out
+);
+typedef bool (*SimplexQjsCallPollFn)(
+    void *ctx,
+    uint32_t timeout_ms,
+    uint64_t *call_id_out,
+    SimplexQjsCallOut *out
+);
+typedef void (*SimplexQjsAbortFn)(void *ctx);
 typedef void (*SimplexQjsCallFreeFn)(void *ctx, SimplexQjsCallOut *out);
 
 typedef struct {
     void *ctx;
     SimplexQjsCancelFn is_cancelled;
     SimplexQjsCallFn on_call;
+    SimplexQjsCallStartFn on_call_start;
+    SimplexQjsCallPollFn on_call_poll;
+    SimplexQjsAbortFn on_abort_pending;
     SimplexQjsCallFreeFn on_call_free;
 } SimplexQjsHost;
 

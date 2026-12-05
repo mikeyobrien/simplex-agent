@@ -187,7 +187,7 @@ const repeat_nudge_text =
 const oscillation_nudge_text =
     "[loop-guard] You are alternating between the same two calls with identical results. Break the cycle by trying a different strategy or reporting what is blocking you.";
 const js_error_nudge_text =
-    "[loop-guard] Consecutive JavaScript errors in codemode. Remember codemode is synchronous (do not use await), and avoid nested shell quotes by using writeFile(path, content), bash(cmd, { stdin }), or JS template literals (`...`).";
+    "[loop-guard] Consecutive JavaScript errors in codemode. Remember bash(), recall(), and mcp.*() return Promises (use await or Promise.all), readFile/writeFile are synchronous, and avoid nested shell quotes by using writeFile(path, content), await bash(cmd, { stdin }), or JS template literals (`...`).";
 const repeat_abort_message =
     "Stopped after repeating the exact same tool call 6 times in a row with identical results.";
 const oscillation_abort_message =
@@ -2199,14 +2199,14 @@ test "codemode loop correlates failing diagnostic by call ID, applies correction
         .{
             .id = "cm_diag_1",
             .name = "codemode",
-            .arguments = "{\"code\":\"const r = bash('grep -q fixed target.txt || { echo missing_fixed >&2; exit 2; }'); return { exitCode: r.exitCode, err: r.stderr.trim() };\"}",
+            .arguments = "{\"code\":\"const r = await bash('grep -q fixed target.txt || { echo missing_fixed >&2; exit 2; }'); return { exitCode: r.exitCode, err: r.stderr.trim() };\"}",
         },
     };
     const step2_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
         .{
             .id = "cm_fix_2",
             .name = "codemode",
-            .arguments = "{\"code\":\"bash('echo fixed > target.txt'); const r = bash('grep -q fixed target.txt'); return { exitCode: r.exitCode };\"}",
+            .arguments = "{\"code\":\"await bash('echo fixed > target.txt'); const r = await bash('grep -q fixed target.txt'); return { exitCode: r.exitCode };\"}",
         },
     };
     const steps = [_]provider_mod.ScriptedChatProvider.Step{
@@ -2418,7 +2418,7 @@ test "cancelling a codemode turn stops running shell children and returns contro
         .{
             .id = "cm_sleep_1",
             .name = "codemode",
-            .arguments = "{\"code\":\"bash('sleep 30'); return 'done';\"}",
+            .arguments = "{\"code\":\"await bash('sleep 30'); return 'done';\"}",
         },
     };
     const steps = [_]provider_mod.ScriptedChatProvider.Step{
@@ -2673,7 +2673,7 @@ test "codemode displays script reasoning and live nested bash and recall cards w
         .{
             .id = "cm_nested_1",
             .name = "codemode",
-            .arguments = "{\"reasoning\":\"Check workspace and recall **nested** context\",\"code\":\"const b = bash('echo nested_ok --long-arg-for-truncation **keep_stars**'); const h = recall('xyzzymarker', 3); return b.stdout.trim() + ':' + h.length;\"}",
+            .arguments = "{\"reasoning\":\"Check workspace and recall **nested** context\",\"code\":\"const b = await bash('echo nested_ok --long-arg-for-truncation **keep_stars**'); const h = await recall('xyzzymarker', 3); return b.stdout.trim() + ':' + h.length;\"}",
         },
     };
     const steps = [_]provider_mod.ScriptedChatProvider.Step{
@@ -3032,7 +3032,7 @@ test "Native codemode turn supports park alongside codemode, updates parked badg
     const run_cm = [_]Scripted.ScriptedToolCall{.{
         .id = "cm_1",
         .name = "codemode",
-        .arguments = "{\"reasoning\":\"Check echo\",\"code\":\"return bash('printf native-cm').stdout;\"}",
+        .arguments = "{\"reasoning\":\"Check echo\",\"code\":\"return (await bash('printf native-cm')).stdout;\"}",
     }};
     const park_clear = [_]Scripted.ScriptedToolCall{.{
         .id = "park_2",
@@ -3432,7 +3432,7 @@ test "loop guard has zero false positives when polling output changes and stops 
                 calls[0] = .{
                     .id = try std.fmt.allocPrint(alloc, "poll_{d}", .{self.step}),
                     .name = try alloc.dupe(u8, "codemode"),
-                    .arguments = try alloc.dupe(u8, "{\"reasoning\":\"Poll counter\",\"code\":\"const n = bash('echo x >> c.txt && wc -l < c.txt').stdout.trim(); return n;\"}"),
+                    .arguments = try alloc.dupe(u8, "{\"reasoning\":\"Poll counter\",\"code\":\"const n = (await bash('echo x >> c.txt && wc -l < c.txt')).stdout.trim(); return n;\"}"),
                 };
                 return .{
                     .model = try alloc.dupe(u8, "fake"),

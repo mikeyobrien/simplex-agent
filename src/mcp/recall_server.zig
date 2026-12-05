@@ -420,7 +420,7 @@ fn handleRequestValue(
             .id = stdio_rpc.RawJson{ .raw = id_json },
             .result = .{
                 .protocolVersion = "2025-03-26",
-                .capabilities = .{ .tools = .{} },
+                .capabilities = .{ .tools = stdio_rpc.EmptyObject{} },
                 .serverInfo = .{
                     .name = "simplex",
                     .version = build_options.version,
@@ -432,7 +432,7 @@ fn handleRequestValue(
         return try stdio_rpc.encodeJson(allocator, .{
             .jsonrpc = "2.0",
             .id = stdio_rpc.RawJson{ .raw = id_json },
-            .result = .{},
+            .result = stdio_rpc.EmptyObject{},
         });
     }
     if (std.mem.eql(u8, method, "tools/list")) {
@@ -769,14 +769,14 @@ const park_tool_schema_json =
 ;
 
 const codemode_tool_description =
-    "Run a JavaScript function body in Simplex's QuickJS sandbox with synchronous host functions: " ++
-    "bash(command) -> {exitCode, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob}, " ++
-    "recall(query, limit = 5) -> [{sessionId, offset, seq, turnId, timestampMs, kind, score, text, stdoutBlob, stderrBlob}], " ++
-    "and mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)} for Simplex's proxied MCP servers. " ++
+    "Run an async JavaScript function body in Simplex's QuickJS sandbox (supports top-level await, Promise.all, and Promise.allSettled) with async host functions: " ++
+    "await bash(command, opts?) -> {exitCode, timedOut, timeoutReason, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob}, " ++
+    "await recall(query, limit = 5) -> [{sessionId, offset, seq, turnId, timestampMs, kind, score, text, stdoutBlob, stderrBlob}], " ++
+    "and await mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)} for Simplex's proxied MCP servers, plus synchronous readFile(path) and writeFile(path, content). " ++
     "Return a value to pass back as the tool result.";
 
 const codemode_input_schema_json =
-    \\{"type":"object","properties":{"code":{"type":"string","description":"JavaScript function body executed in a fresh QuickJS sandbox. Return a value to send back as the tool result."},"reasoning":{"type":"string","description":"Optional short imperative description of what the script does."}},"required":["code"]}
+    \\{"type":"object","properties":{"code":{"type":"string","description":"Async JavaScript function body (supports top-level await and Promise.all) executed in a fresh QuickJS sandbox. Return a value to send back as the tool result."},"reasoning":{"type":"string","description":"Optional short imperative description of what the script does."}},"required":["code"]}
 ;
 
 const recall_tools_schema_json =
@@ -812,6 +812,11 @@ test "mcp serve handles initialize, tools/list, recall_search, recall_read_event
     const init_reply = (try handleRequestLine(allocator, io, tmp.dir, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")).?;
     defer allocator.free(init_reply);
     try std.testing.expect(std.mem.indexOf(u8, init_reply, "\"protocolVersion\":\"2025-03-26\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, init_reply, "\"capabilities\":{\"tools\":{}}") != null);
+
+    const ping_reply = (try handleRequestLine(allocator, io, tmp.dir, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}")).?;
+    defer allocator.free(ping_reply);
+    try std.testing.expect(std.mem.indexOf(u8, ping_reply, "\"result\":{}") != null);
 
     try std.testing.expect((try handleRequestLine(allocator, io, tmp.dir, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")) == null);
 
@@ -916,12 +921,12 @@ test "mcp serve exposes codemode with bash, recall, and proxied stdio MCP calls"
     try std.testing.expect(std.mem.indexOf(u8, list_reply, "\"name\":\"greet\"") == null);
 
     const js_code =
-        \\const b = bash("printf 'hi-from-bash'");
-        \\const r = recall("canary-recall-needle", 5);
-        \\const servers = mcp.servers().map(s => s.name);
-        \\const desc = mcp.describe("fake_echo", "greet");
-        \\const hits = mcp.search("greet", { server: "fake_echo" });
-        \\const call = mcp.call("fake_echo", "greet", { name: "Simplex" });
+        \\const b = await bash("printf 'hi-from-bash'");
+        \\const r = await recall("canary-recall-needle", 5);
+        \\const servers = (await mcp.servers()).map(s => s.name);
+        \\const desc = await mcp.describe("fake_echo", "greet");
+        \\const hits = await mcp.search("greet", { server: "fake_echo" });
+        \\const call = await mcp.call("fake_echo", "greet", { name: "Simplex" });
         \\return {
         \\  bash: b.stdout,
         \\  recallCount: r.length,
@@ -1052,7 +1057,7 @@ test "mcp serve codemode streams nested bash and recall cards over SIMPLEX_EVENT
     };
 
     const req =
-        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"codemode\",\"arguments\":{\"reasoning\":\"Run echo and recall\",\"code\":\"const b = bash('printf nested-ok'); const r = recall('missing', 2); return { out: b.stdout, hits: r.length };\"}}}";
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"codemode\",\"arguments\":{\"reasoning\":\"Run echo and recall\",\"code\":\"const b = await bash('printf nested-ok'); const r = await recall('missing', 2); return { out: b.stdout, hits: r.length };\"}}}";
     const reply = (try handleRequestLineWithContext(allocator, io, ctx, req)).?;
     defer allocator.free(reply);
     try std.testing.expect(std.mem.indexOf(u8, reply, "nested-ok") != null);

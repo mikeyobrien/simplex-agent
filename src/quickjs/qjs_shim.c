@@ -5,10 +5,19 @@
 #include <string.h>
 
 typedef struct {
+    uint64_t id;
+    JSValue resolve;
+    JSValue reject;
+} PendingCall;
+
+typedef struct {
     const SimplexQjsHost *host;
     int32_t fatal_error;
     JSValue last_host_result;
     bool has_last_host_result;
+    PendingCall *pending;
+    size_t pending_count;
+    size_t pending_cap;
 } ShimState;
 
 static char *dup_bytes(const char *src, size_t len) {
@@ -24,6 +33,47 @@ static void record_host_result(JSContext *ctx, ShimState *st, JSValueConst val) 
     JS_FreeValue(ctx, st->last_host_result);
     st->last_host_result = JS_DupValue(ctx, val);
     st->has_last_host_result = true;
+}
+
+static void free_all_pending(JSContext *ctx, ShimState *st) {
+    if (!st) return;
+    for (size_t i = 0; i < st->pending_count; i++) {
+        JS_FreeValue(ctx, st->pending[i].resolve);
+        JS_FreeValue(ctx, st->pending[i].reject);
+    }
+    free(st->pending);
+    st->pending = NULL;
+    st->pending_count = 0;
+    st->pending_cap = 0;
+}
+
+static bool push_pending(ShimState *st, uint64_t id, JSValue resolve, JSValue reject) {
+    if (st->pending_count == st->pending_cap) {
+        size_t next_cap = st->pending_cap == 0 ? 8 : st->pending_cap * 2;
+        PendingCall *next = (PendingCall *)realloc(st->pending, next_cap * sizeof(PendingCall));
+        if (!next) return false;
+        st->pending = next;
+        st->pending_cap = next_cap;
+    }
+    st->pending[st->pending_count].id = id;
+    st->pending[st->pending_count].resolve = resolve;
+    st->pending[st->pending_count].reject = reject;
+    st->pending_count++;
+    return true;
+}
+
+static bool pop_pending(ShimState *st, uint64_t id, PendingCall *out) {
+    for (size_t i = 0; i < st->pending_count; i++) {
+        if (st->pending[i].id == id) {
+            *out = st->pending[i];
+            st->pending_count--;
+            if (i < st->pending_count) {
+                st->pending[i] = st->pending[st->pending_count];
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 static int interrupt_handler(JSRuntime *rt, void *opaque) {
@@ -45,6 +95,55 @@ static JSValue parse_json_slice(JSContext *ctx, const char *buf, size_t len, con
     JSValue parsed = JS_ParseJSON(ctx, copy, len, filename);
     free(copy);
     return parsed;
+}
+
+static JSValue make_error_value(JSContext *ctx, const char *msg, size_t len, bool is_type_error) {
+    JSValue thrown = is_type_error
+        ? JS_ThrowTypeError(ctx, "%.*s", (int)len, msg)
+        : JS_ThrowInternalError(ctx, "%.*s", (int)len, msg);
+    (void)thrown;
+    return JS_GetException(ctx);
+}
+
+static void capture_error_value(JSContext *ctx, JSValue exc, SimplexQjsExecResult *out) {
+    size_t msg_len = 0;
+    const char *msg = JS_ToCStringLen(ctx, &msg_len, exc);
+    JSValue stack_val = JS_GetPropertyStr(ctx, exc, "stack");
+    const char *stack = NULL;
+    size_t stack_len = 0;
+    if (!JS_IsUndefined(stack_val) && !JS_IsNull(stack_val) && !JS_IsException(stack_val)) {
+        stack = JS_ToCStringLen(ctx, &stack_len, stack_val);
+    }
+
+    if (msg && stack && stack_len > 0) {
+        size_t total = msg_len + 1 + stack_len;
+        char *buf = (char *)malloc(total + 1);
+        if (buf) {
+            memcpy(buf, msg, msg_len);
+            buf[msg_len] = '\n';
+            memcpy(buf + msg_len + 1, stack, stack_len);
+            buf[total] = '\0';
+            out->value_ptr = buf;
+            out->value_len = total;
+        }
+    } else if (msg) {
+        out->value_ptr = dup_bytes(msg, msg_len);
+        out->value_len = out->value_ptr ? msg_len : 0;
+    } else {
+        const char *fallback = "JavaScript error";
+        out->value_ptr = dup_bytes(fallback, strlen(fallback));
+        out->value_len = out->value_ptr ? strlen(fallback) : 0;
+    }
+
+    if (stack) JS_FreeCString(ctx, stack);
+    JS_FreeValue(ctx, stack_val);
+    if (msg) JS_FreeCString(ctx, msg);
+    JS_FreeValue(ctx, exc);
+    out->failed = true;
+}
+
+static void capture_exception(JSContext *ctx, SimplexQjsExecResult *out) {
+    capture_error_value(ctx, JS_GetException(ctx), out);
 }
 
 static JSValue js_host_call(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -112,61 +211,177 @@ static JSValue js_host_call(JSContext *ctx, JSValueConst this_val, int argc, JSV
     return parsed;
 }
 
-static void capture_exception(JSContext *ctx, SimplexQjsExecResult *out) {
-    JSValue exc = JS_GetException(ctx);
-    size_t msg_len = 0;
-    const char *msg = JS_ToCStringLen(ctx, &msg_len, exc);
-    JSValue stack_val = JS_GetPropertyStr(ctx, exc, "stack");
-    const char *stack = NULL;
-    size_t stack_len = 0;
-    if (!JS_IsUndefined(stack_val) && !JS_IsNull(stack_val) && !JS_IsException(stack_val)) {
-        stack = JS_ToCStringLen(ctx, &stack_len, stack_val);
+static JSValue js_host_call_async(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    ShimState *st = (ShimState *)JS_GetContextOpaque(ctx);
+    if (!st || !st->host || !st->host->on_call_start || !st->host->on_call_poll) {
+        return JS_ThrowInternalError(ctx, "async host bridge is unavailable");
+    }
+    if (argc < 1 || !JS_IsString(argv[0])) {
+        return JS_ThrowTypeError(ctx, "host call requires a string name");
     }
 
-    if (msg && stack && stack_len > 0) {
-        size_t total = msg_len + 1 + stack_len;
-        char *buf = (char *)malloc(total + 1);
-        if (buf) {
-            memcpy(buf, msg, msg_len);
-            buf[msg_len] = '\n';
-            memcpy(buf + msg_len + 1, stack, stack_len);
-            buf[total] = '\0';
-            out->value_ptr = buf;
-            out->value_len = total;
+    size_t name_len = 0;
+    const char *name = JS_ToCStringLen(ctx, &name_len, argv[0]);
+    if (!name) return JS_EXCEPTION;
+
+    const char *args_json = "[]";
+    size_t args_len = 2;
+    JSValue args_str = JS_UNDEFINED;
+    const char *args_cstr = NULL;
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+        args_str = JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED);
+        if (JS_IsException(args_str)) {
+            JS_FreeCString(ctx, name);
+            return JS_EXCEPTION;
         }
-    } else if (msg) {
-        out->value_ptr = dup_bytes(msg, msg_len);
-        out->value_len = out->value_ptr ? msg_len : 0;
-    } else {
-        const char *fallback = "JavaScript error";
-        out->value_ptr = dup_bytes(fallback, strlen(fallback));
-        out->value_len = out->value_ptr ? strlen(fallback) : 0;
+        if (JS_IsString(args_str)) {
+            args_cstr = JS_ToCStringLen(ctx, &args_len, args_str);
+            if (!args_cstr) {
+                JS_FreeValue(ctx, args_str);
+                JS_FreeCString(ctx, name);
+                return JS_EXCEPTION;
+            }
+            args_json = args_cstr;
+        }
     }
 
-    if (stack) JS_FreeCString(ctx, stack);
-    JS_FreeValue(ctx, stack_val);
-    if (msg) JS_FreeCString(ctx, msg);
-    JS_FreeValue(ctx, exc);
-    out->failed = true;
+    uint64_t call_id = 0;
+    SimplexQjsCallOut sync_err;
+    memset(&sync_err, 0, sizeof(sync_err));
+    bool started = st->host->on_call_start(
+        st->host->ctx,
+        name,
+        name_len,
+        args_json,
+        args_len,
+        &call_id,
+        &sync_err
+    );
+
+    if (args_cstr) JS_FreeCString(ctx, args_cstr);
+    JS_FreeValue(ctx, args_str);
+    JS_FreeCString(ctx, name);
+
+    if (!started) {
+        if (sync_err.fatal_error != 0) {
+            st->fatal_error = sync_err.fatal_error;
+            if (st->host->on_call_free) st->host->on_call_free(st->host->ctx, &sync_err);
+            return JS_ThrowInternalError(ctx, "host execution aborted");
+        }
+        JSValue resolving[2] = { JS_UNDEFINED, JS_UNDEFINED };
+        JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+        if (JS_IsException(promise)) {
+            if (st->host->on_call_free) st->host->on_call_free(st->host->ctx, &sync_err);
+            return JS_EXCEPTION;
+        }
+        const char *msg = (sync_err.error_ptr && sync_err.error_len > 0) ? sync_err.error_ptr : "host call failed";
+        size_t msg_len = (sync_err.error_ptr && sync_err.error_len > 0) ? sync_err.error_len : strlen(msg);
+        JSValue err_val = make_error_value(ctx, msg, msg_len, sync_err.is_type_error);
+        if (st->host->on_call_free) st->host->on_call_free(st->host->ctx, &sync_err);
+        JSValue r = JS_Call(ctx, resolving[1], JS_UNDEFINED, 1, &err_val);
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, err_val);
+        JS_FreeValue(ctx, resolving[0]);
+        JS_FreeValue(ctx, resolving[1]);
+        return promise;
+    }
+
+    JSValue resolving[2] = { JS_UNDEFINED, JS_UNDEFINED };
+    JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+    if (JS_IsException(promise)) {
+        return JS_EXCEPTION;
+    }
+    if (!push_pending(st, call_id, resolving[0], resolving[1])) {
+        JS_FreeValue(ctx, resolving[0]);
+        JS_FreeValue(ctx, resolving[1]);
+        JS_FreeValue(ctx, promise);
+        st->fatal_error = 4;
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    return promise;
+}
+
+static void settle_pending_call(JSContext *ctx, ShimState *st, uint64_t call_id, SimplexQjsCallOut *res) {
+    PendingCall pc;
+    bool found = pop_pending(st, call_id, &pc);
+
+    if (res->fatal_error != 0) {
+        st->fatal_error = res->fatal_error;
+        if (st->host->on_call_free) st->host->on_call_free(st->host->ctx, res);
+        if (found) {
+            JS_FreeValue(ctx, pc.resolve);
+            JS_FreeValue(ctx, pc.reject);
+        }
+        return;
+    }
+
+    if (!found) {
+        if (st->host->on_call_free) st->host->on_call_free(st->host->ctx, res);
+        return;
+    }
+
+    if (res->error_ptr && res->error_len > 0) {
+        JSValue err_val = make_error_value(ctx, res->error_ptr, res->error_len, res->is_type_error);
+        if (st->host->on_call_free) st->host->on_call_free(st->host->ctx, res);
+        JSValue r = JS_Call(ctx, pc.reject, JS_UNDEFINED, 1, &err_val);
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, err_val);
+    } else {
+        const char *json = res->json_ptr ? res->json_ptr : "null";
+        size_t json_len = res->json_ptr ? res->json_len : 4;
+        JSValue parsed = parse_json_slice(ctx, json, json_len, "<host>");
+        if (st->host->on_call_free) st->host->on_call_free(st->host->ctx, res);
+        if (JS_IsException(parsed)) {
+            JSValue err_val = JS_GetException(ctx);
+            JSValue r = JS_Call(ctx, pc.reject, JS_UNDEFINED, 1, &err_val);
+            JS_FreeValue(ctx, r);
+            JS_FreeValue(ctx, err_val);
+        } else {
+            record_host_result(ctx, st, parsed);
+            JSValue r = JS_Call(ctx, pc.resolve, JS_UNDEFINED, 1, &parsed);
+            JS_FreeValue(ctx, r);
+            JS_FreeValue(ctx, parsed);
+        }
+    }
+
+    JS_FreeValue(ctx, pc.resolve);
+    JS_FreeValue(ctx, pc.reject);
+}
+
+static bool drain_microtasks(JSRuntime *rt, ShimState *st) {
+    while (st->fatal_error == 0) {
+        JSContext *pctx = NULL;
+        int ret = JS_ExecutePendingJob(rt, &pctx);
+        if (ret == 0) return true;
+        if (ret < 0) {
+            if (pctx) {
+                JSValue exc = JS_GetException(pctx);
+                JS_FreeValue(pctx, exc);
+            }
+            return false;
+        }
+    }
+    return false;
 }
 
 static const char *host_prelude =
-    "(function(h){"
+    "(function(h,ha){"
     "var _logs=[],_logBytes=0,_maxLog=65536;"
     "function _fmt(a){if(typeof a==='string')return a;try{var j=JSON.stringify(a);if(j!==undefined)return j;}catch(_){}return String(a);}"
     "function _emit(args){if(_logBytes>=_maxLog)return;var s=Array.prototype.map.call(args,_fmt).join(' ');_logs.push(s);_logBytes+=s.length+1;}"
     "globalThis.__simplex_take_logs=function(){return _logs.length?_logs.join('\\n'):'';};"
     "globalThis.console={log:function(){_emit(arguments);},info:function(){_emit(arguments);},warn:function(){_emit(arguments);},error:function(){_emit(arguments);}};"
     "globalThis.print=function(){_emit(arguments);};"
-    "globalThis.bash=function(){return h('bash',Array.prototype.slice.call(arguments));};"
+    "globalThis.bash=function(){return ha('bash',Array.prototype.slice.call(arguments));};"
     "globalThis.readFile=function(){return h('readFile',Array.prototype.slice.call(arguments));};"
     "globalThis.writeFile=function(){return h('writeFile',Array.prototype.slice.call(arguments));};"
-    "globalThis.recall=function(){return h('recall',Array.prototype.slice.call(arguments));};"
+    "globalThis.recall=function(){return ha('recall',Array.prototype.slice.call(arguments));};"
     "globalThis.mcp={"
-    "servers:function(){return h('mcp.servers',[]);},"
-    "search:function(){return h('mcp.search',Array.prototype.slice.call(arguments));},"
-    "describe:function(){return h('mcp.describe',Array.prototype.slice.call(arguments));},"
-    "call:function(){return h('mcp.call',Array.prototype.slice.call(arguments));}"
+    "servers:function(){return ha('mcp.servers',[]);},"
+    "search:function(){return ha('mcp.search',Array.prototype.slice.call(arguments));},"
+    "describe:function(){return ha('mcp.describe',Array.prototype.slice.call(arguments));},"
+    "call:function(){return ha('mcp.call',Array.prototype.slice.call(arguments));}"
     "};"
     "globalThis.delegate={"
     "start:function(){return h('delegate.start',Array.prototype.slice.call(arguments));},"
@@ -182,7 +397,8 @@ static const char *host_prelude =
     "question:function(){return h('delegate.question',Array.prototype.slice.call(arguments));},"
     "finish:function(){return h('delegate.finish',Array.prototype.slice.call(arguments));}"
     "};"
-    "})(globalThis.__simplex_host);delete globalThis.__simplex_host;";
+    "})(globalThis.__simplex_host,globalThis.__simplex_host_async);"
+    "delete globalThis.__simplex_host;delete globalThis.__simplex_host_async;";
 
 void simplex_qjs_exec(
     const char *code_ptr,
@@ -202,10 +418,9 @@ void simplex_qjs_exec(
     JS_SetMaxStackSize(rt, 1 * 1024 * 1024);
 
     ShimState state;
+    memset(&state, 0, sizeof(state));
     state.host = host;
-    state.fatal_error = 0;
     state.last_host_result = JS_UNDEFINED;
-    state.has_last_host_result = false;
     JS_SetInterruptHandler(rt, interrupt_handler, &state);
 
     JSContext *ctx = JS_NewContext(rt);
@@ -219,6 +434,7 @@ void simplex_qjs_exec(
 
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "__simplex_host", JS_NewCFunction(ctx, js_host_call, "__simplex_host", 2));
+    JS_SetPropertyStr(ctx, global, "__simplex_host_async", JS_NewCFunction(ctx, js_host_call_async, "__simplex_host_async", 2));
     JS_FreeValue(ctx, global);
 
     JSValue prelude_res = JS_Eval(ctx, host_prelude, strlen(host_prelude), "<prelude>", JS_EVAL_TYPE_GLOBAL);
@@ -244,7 +460,7 @@ void simplex_qjs_exec(
         JSValue compile_exc = JS_GetException(ctx);
         JS_FreeValue(ctx, compile_exc);
 
-        const char *prefix = "(function() {\n";
+        const char *prefix = "(async function() {\n";
         const char *suffix = "\n})()";
         size_t prefix_len = strlen(prefix);
         size_t suffix_len = strlen(suffix);
@@ -267,6 +483,34 @@ void simplex_qjs_exec(
         free(wrapped);
     }
 
+    bool stalled_promise = false;
+    if (state.fatal_error == 0 && !JS_IsException(val) && JS_IsPromise(val)) {
+        while (state.fatal_error == 0 && JS_PromiseState(ctx, val) == JS_PROMISE_PENDING) {
+            drain_microtasks(rt, &state);
+            if (state.fatal_error != 0 || JS_PromiseState(ctx, val) != JS_PROMISE_PENDING) {
+                break;
+            }
+            if (host && host->is_cancelled && host->is_cancelled(host->ctx)) {
+                state.fatal_error = 1;
+                break;
+            }
+            if (state.pending_count == 0) {
+                stalled_promise = true;
+                break;
+            }
+            uint64_t done_id = 0;
+            SimplexQjsCallOut res;
+            memset(&res, 0, sizeof(res));
+            if (host && host->on_call_poll && host->on_call_poll(host->ctx, 25, &done_id, &res)) {
+                settle_pending_call(ctx, &state, done_id, &res);
+            }
+        }
+    }
+
+    if (host && host->on_abort_pending) {
+        host->on_abort_pending(host->ctx);
+    }
+
     if (state.fatal_error != 0) {
         if (JS_IsException(val)) {
             JSValue exc = JS_GetException(ctx);
@@ -276,6 +520,20 @@ void simplex_qjs_exec(
         }
         out->failed = true;
         out->fatal_error = state.fatal_error;
+        free_all_pending(ctx, &state);
+        JS_FreeValue(ctx, state.last_host_result);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return;
+    }
+
+    if (stalled_promise) {
+        JS_FreeValue(ctx, val);
+        const char *msg = "codemode script returned a Promise that never settled";
+        out->value_ptr = dup_bytes(msg, strlen(msg));
+        out->value_len = out->value_ptr ? strlen(msg) : 0;
+        out->failed = true;
+        free_all_pending(ctx, &state);
         JS_FreeValue(ctx, state.last_host_result);
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
@@ -284,10 +542,26 @@ void simplex_qjs_exec(
 
     if (JS_IsException(val)) {
         capture_exception(ctx, out);
+        free_all_pending(ctx, &state);
         JS_FreeValue(ctx, state.last_host_result);
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
         return;
+    }
+
+    if (JS_IsPromise(val)) {
+        JSPromiseStateEnum pstate = JS_PromiseState(ctx, val);
+        JSValue pres = JS_PromiseResult(ctx, val);
+        JS_FreeValue(ctx, val);
+        if (pstate == JS_PROMISE_REJECTED) {
+            capture_error_value(ctx, pres, out);
+            free_all_pending(ctx, &state);
+            JS_FreeValue(ctx, state.last_host_result);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+            return;
+        }
+        val = pres;
     }
 
     JSValue logs_val = JS_Eval(ctx, "__simplex_take_logs()", 21, "<logs>", JS_EVAL_TYPE_GLOBAL);
@@ -352,17 +626,16 @@ void simplex_qjs_exec(
 
     if (logs_cstr) JS_FreeCString(ctx, logs_cstr);
     JS_FreeValue(ctx, logs_val);
-
     JS_FreeValue(ctx, val);
+    free_all_pending(ctx, &state);
     JS_FreeValue(ctx, state.last_host_result);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
 }
 
 void simplex_qjs_free_result(SimplexQjsExecResult *res) {
-    if (res && res->value_ptr) {
-        free(res->value_ptr);
-        res->value_ptr = NULL;
-        res->value_len = 0;
-    }
+    if (!res) return;
+    free(res->value_ptr);
+    res->value_ptr = NULL;
+    res->value_len = 0;
 }

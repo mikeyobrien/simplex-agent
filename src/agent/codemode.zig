@@ -19,6 +19,9 @@ const c = struct {
         ctx: ?*anyopaque,
         is_cancelled: *const fn (?*anyopaque) callconv(.c) bool,
         on_call: *const fn (?*anyopaque, [*]const u8, usize, [*]const u8, usize, *SimplexQjsCallOut) callconv(.c) void,
+        on_call_start: *const fn (?*anyopaque, [*]const u8, usize, [*]const u8, usize, *u64, *SimplexQjsCallOut) callconv(.c) bool,
+        on_call_poll: *const fn (?*anyopaque, u32, *u64, *SimplexQjsCallOut) callconv(.c) bool,
+        on_abort_pending: *const fn (?*anyopaque) callconv(.c) void,
         on_call_free: *const fn (?*anyopaque, *SimplexQjsCallOut) callconv(.c) void,
     };
 
@@ -127,14 +130,57 @@ pub fn extractCodemodeCode(allocator: std.mem.Allocator, arguments_json: []const
     return try allocator.dupe(u8, code_val.string);
 }
 
+const CompletedCall = struct {
+    id: u64,
+    out: c.SimplexQjsCallOut,
+};
+
+const AsyncCallWorker = struct {
+    id: u64,
+    host: *HostContext,
+    name: []u8,
+    args_json: []u8,
+    thread: ?std.Thread = null,
+
+    fn run(self: *AsyncCallWorker) void {
+        var out: c.SimplexQjsCallOut = .{};
+        self.host.dispatchCall(self.name, self.args_json, &out);
+        self.host.async_mutex.lockUncancelable(self.host.io);
+        self.host.completed.appendAssumeCapacity(.{ .id = self.id, .out = out });
+        self.host.async_cond.signal(self.host.io);
+        self.host.async_mutex.unlock(self.host.io);
+    }
+};
+
 const HostContext = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     opts: HostOptions,
-    bash_calls: usize = 0,
-    invoked_recall: bool = false,
-    active_json: ?[]u8 = null,
-    active_err: ?[]u8 = null,
+    local_cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    bash_calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    invoked_recall: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    journal_mutex: std.Io.Mutex = .init,
+    observer_mutex: std.Io.Mutex = .init,
+    async_mutex: std.Io.Mutex = .init,
+    async_cond: std.Io.Condition = .init,
+    next_call_id: u64 = 1,
+    workers: std.ArrayList(*AsyncCallWorker) = .empty,
+    completed: std.ArrayList(CompletedCall) = .empty,
+
+    fn deinit(self: *HostContext) void {
+        self.cleanupAsync();
+        self.workers.deinit(self.allocator);
+        self.completed.deinit(self.allocator);
+    }
+
+    fn isCancelled(self: *HostContext) bool {
+        if (self.local_cancelled.load(.acquire)) return true;
+        if (self.opts.cancelled.load(.acquire)) {
+            self.local_cancelled.store(true, .release);
+            return true;
+        }
+        return false;
+    }
 
     fn effectiveWorkspace(self: *const HostContext) ?std.Io.Dir {
         if (self.opts.workspace) |ws| return ws;
@@ -142,9 +188,16 @@ const HostContext = struct {
         return null;
     }
 
+    fn appendJournal(self: *HostContext, event: event_log.Event) event_log.WriteError!?event_log.Offset {
+        const writer = self.opts.journal orelse return null;
+        self.journal_mutex.lockUncancelable(self.io);
+        defer self.journal_mutex.unlock(self.io);
+        return try writer.append(event);
+    }
+
     fn isCancelledCb(raw_ctx: ?*anyopaque) callconv(.c) bool {
         const self: *HostContext = @ptrCast(@alignCast(raw_ctx.?));
-        return self.opts.cancelled.load(.acquire);
+        return self.isCancelled();
     }
 
     const NestedCardSpec = struct {
@@ -189,6 +242,8 @@ const HostContext = struct {
             .state = .running,
             .started_at_ms = now_ms,
         }) catch return;
+        self.observer_mutex.lockUncancelable(self.io);
+        defer self.observer_mutex.unlock(self.io);
         obs.onToolStarted(obs.ctx, card);
     }
 
@@ -211,6 +266,8 @@ const HostContext = struct {
             self.allocator.free(out_copy);
             return;
         };
+        self.observer_mutex.lockUncancelable(self.io);
+        defer self.observer_mutex.unlock(self.io);
         obs.onToolFinished(obs.ctx, card);
     }
 
@@ -238,7 +295,22 @@ const HostContext = struct {
             self.allocator.free(out_copy);
             return;
         };
+        self.observer_mutex.lockUncancelable(self.io);
+        defer self.observer_mutex.unlock(self.io);
         obs.onToolFinished(obs.ctx, card);
+    }
+
+    fn freeCallOut(self: *HostContext, out: *c.SimplexQjsCallOut) void {
+        if (out.json_ptr) |ptr| {
+            self.allocator.free(ptr[0..out.json_len]);
+            out.json_ptr = null;
+            out.json_len = 0;
+        }
+        if (out.error_ptr) |ptr| {
+            self.allocator.free(ptr[0..out.error_len]);
+            out.error_ptr = null;
+            out.error_len = 0;
+        }
     }
 
     fn setCallError(self: *HostContext, out: *c.SimplexQjsCallOut, msg: []const u8, is_type_error: bool) void {
@@ -246,8 +318,7 @@ const HostContext = struct {
             out.*.fatal_error = fatal_oom;
             return;
         };
-        if (self.active_err) |prev| self.allocator.free(prev);
-        self.active_err = copy;
+        self.freeCallOut(out);
         out.*.error_ptr = copy.ptr;
         out.*.error_len = copy.len;
         out.*.is_type_error = is_type_error;
@@ -255,41 +326,23 @@ const HostContext = struct {
     }
 
     fn setCallJson(self: *HostContext, out: *c.SimplexQjsCallOut, json: []u8) void {
-        if (self.active_json) |prev| self.allocator.free(prev);
-        self.active_json = json;
+        self.freeCallOut(out);
         out.*.json_ptr = json.ptr;
         out.*.json_len = json.len;
         out.*.fatal_error = fatal_none;
     }
 
-    fn onCallFreeCb(raw_ctx: ?*anyopaque, _: *c.SimplexQjsCallOut) callconv(.c) void {
+    fn onCallFreeCb(raw_ctx: ?*anyopaque, out: *c.SimplexQjsCallOut) callconv(.c) void {
         const self: *HostContext = @ptrCast(@alignCast(raw_ctx.?));
-        if (self.active_json) |buf| {
-            self.allocator.free(buf);
-            self.active_json = null;
-        }
-        if (self.active_err) |buf| {
-            self.allocator.free(buf);
-            self.active_err = null;
-        }
+        self.freeCallOut(out);
     }
 
-    fn onCallCb(
-        raw_ctx: ?*anyopaque,
-        name_ptr: [*]const u8,
-        name_len: usize,
-        args_ptr: [*]const u8,
-        args_len: usize,
-        out: *c.SimplexQjsCallOut,
-    ) callconv(.c) void {
-        const self: *HostContext = @ptrCast(@alignCast(raw_ctx.?));
-        if (self.opts.cancelled.load(.acquire)) {
+    fn dispatchCall(self: *HostContext, name: []const u8, args_json: []const u8, out: *c.SimplexQjsCallOut) void {
+        if (self.isCancelled()) {
             out.*.fatal_error = fatal_cancelled;
             return;
         }
 
-        const name = name_ptr[0..name_len];
-        const args_json = args_ptr[0..args_len];
         const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, args_json, .{}) catch |err| {
             if (err == error.OutOfMemory) {
                 out.*.fatal_error = fatal_oom;
@@ -322,6 +375,140 @@ const HostContext = struct {
         } else {
             self.setCallError(out, "unknown host function", false);
         }
+    }
+
+    fn onCallCb(
+        raw_ctx: ?*anyopaque,
+        name_ptr: [*]const u8,
+        name_len: usize,
+        args_ptr: [*]const u8,
+        args_len: usize,
+        out: *c.SimplexQjsCallOut,
+    ) callconv(.c) void {
+        const self: *HostContext = @ptrCast(@alignCast(raw_ctx.?));
+        self.dispatchCall(name_ptr[0..name_len], args_ptr[0..args_len], out);
+    }
+
+    fn onCallStartCb(
+        raw_ctx: ?*anyopaque,
+        name_ptr: [*]const u8,
+        name_len: usize,
+        args_ptr: [*]const u8,
+        args_len: usize,
+        call_id_out: *u64,
+        sync_err_out: *c.SimplexQjsCallOut,
+    ) callconv(.c) bool {
+        const self: *HostContext = @ptrCast(@alignCast(raw_ctx.?));
+        if (self.isCancelled()) {
+            sync_err_out.*.fatal_error = fatal_cancelled;
+            return false;
+        }
+
+        const name_copy = self.allocator.dupe(u8, name_ptr[0..name_len]) catch {
+            sync_err_out.*.fatal_error = fatal_oom;
+            return false;
+        };
+        const args_copy = self.allocator.dupe(u8, args_ptr[0..args_len]) catch {
+            self.allocator.free(name_copy);
+            sync_err_out.*.fatal_error = fatal_oom;
+            return false;
+        };
+        const worker = self.allocator.create(AsyncCallWorker) catch {
+            self.allocator.free(name_copy);
+            self.allocator.free(args_copy);
+            sync_err_out.*.fatal_error = fatal_oom;
+            return false;
+        };
+
+        self.async_mutex.lockUncancelable(self.io);
+        self.completed.ensureUnusedCapacity(self.allocator, self.workers.items.len + 1) catch {
+            self.async_mutex.unlock(self.io);
+            self.allocator.free(name_copy);
+            self.allocator.free(args_copy);
+            self.allocator.destroy(worker);
+            sync_err_out.*.fatal_error = fatal_oom;
+            return false;
+        };
+        self.async_mutex.unlock(self.io);
+
+        self.workers.ensureUnusedCapacity(self.allocator, 1) catch {
+            self.allocator.free(name_copy);
+            self.allocator.free(args_copy);
+            self.allocator.destroy(worker);
+            sync_err_out.*.fatal_error = fatal_oom;
+            return false;
+        };
+
+        const id = self.next_call_id;
+        self.next_call_id += 1;
+        worker.* = .{
+            .id = id,
+            .host = self,
+            .name = name_copy,
+            .args_json = args_copy,
+        };
+        worker.thread = std.Thread.spawn(.{}, AsyncCallWorker.run, .{worker}) catch {
+            self.allocator.free(name_copy);
+            self.allocator.free(args_copy);
+            self.allocator.destroy(worker);
+            self.setCallError(sync_err_out, "failed to spawn host worker thread", false);
+            return false;
+        };
+        self.workers.appendAssumeCapacity(worker);
+        call_id_out.* = id;
+        return true;
+    }
+
+    fn onCallPollCb(
+        raw_ctx: ?*anyopaque,
+        timeout_ms: u32,
+        call_id_out: *u64,
+        out: *c.SimplexQjsCallOut,
+    ) callconv(.c) bool {
+        const self: *HostContext = @ptrCast(@alignCast(raw_ctx.?));
+        _ = self.isCancelled();
+        self.async_mutex.lockUncancelable(self.io);
+        defer self.async_mutex.unlock(self.io);
+        if (self.completed.items.len == 0 and !self.isCancelled()) {
+            self.async_cond.waitTimeout(self.io, &self.async_mutex, .{
+                .duration = .{
+                    .raw = .fromMilliseconds(@intCast(timeout_ms)),
+                    .clock = .awake,
+                },
+            }) catch {};
+            _ = self.isCancelled();
+        }
+        if (self.completed.items.len == 0) return false;
+        const item = self.completed.orderedRemove(0);
+        call_id_out.* = item.id;
+        out.* = item.out;
+        return true;
+    }
+
+    fn cleanupAsync(self: *HostContext) void {
+        self.local_cancelled.store(true, .release);
+        for (self.workers.items) |worker| {
+            if (worker.thread) |thread| {
+                thread.join();
+                worker.thread = null;
+            }
+            self.allocator.free(worker.name);
+            self.allocator.free(worker.args_json);
+            self.allocator.destroy(worker);
+        }
+        self.workers.clearRetainingCapacity();
+
+        self.async_mutex.lockUncancelable(self.io);
+        for (self.completed.items) |*item| {
+            self.freeCallOut(&item.out);
+        }
+        self.completed.clearRetainingCapacity();
+        self.async_mutex.unlock(self.io);
+    }
+
+    fn onAbortPendingCb(raw_ctx: ?*anyopaque) callconv(.c) void {
+        const self: *HostContext = @ptrCast(@alignCast(raw_ctx.?));
+        self.cleanupAsync();
     }
 
     fn parseNonNegativeMs(val: std.json.Value) ?u64 {
@@ -392,7 +579,7 @@ const HostContext = struct {
                 out.*.fatal_error = fatal_log_write;
                 return;
             };
-            break :blk writer.append(.{ .bash_call = .{
+            break :blk (self.appendJournal(.{ .bash_call = .{
                 .execution = exec_off,
                 .command = command,
                 .call_id = self.opts.call_id,
@@ -401,7 +588,7 @@ const HostContext = struct {
             } }) catch {
                 out.*.fatal_error = fatal_log_write;
                 return;
-            };
+            }).?;
         } else null;
 
         self.emitNestedBashStart(command, started.toMilliseconds());
@@ -410,7 +597,7 @@ const HostContext = struct {
             self.allocator,
             self.io,
             command,
-            self.opts.cancelled,
+            &self.local_cancelled,
             .{
                 .workspace = self.effectiveWorkspace(),
                 .environ_map = self.opts.environ_map,
@@ -435,8 +622,8 @@ const HostContext = struct {
         defer bash_result.deinit(self.allocator);
 
         const elapsed_ms = elapsedSince(self.io, started);
-        if (self.opts.journal) |writer| {
-            _ = writer.append(.{ .bash_result = .{
+        if (self.opts.journal != null) {
+            _ = self.appendJournal(.{ .bash_result = .{
                 .call = call_offset.?,
                 .exit_code = bash_result.exit_code,
                 .stdout = bash_result.stdout,
@@ -455,7 +642,7 @@ const HostContext = struct {
         }
 
         self.emitNestedBashFinish(command, bash_result, elapsed_ms);
-        self.bash_calls += 1;
+        _ = self.bash_calls.fetchAdd(1, .acq_rel);
 
         const encoded = encodeBashResultJson(self.allocator, bash_result) catch {
             out.*.fatal_error = fatal_oom;
@@ -600,19 +787,19 @@ const HostContext = struct {
             return;
         };
 
-        const call_offset: ?event_log.Offset = if (self.opts.journal) |writer| blk: {
+        const call_offset: ?event_log.Offset = if (self.opts.journal != null) blk: {
             const exec_off = self.opts.execution_offset orelse {
                 out.*.fatal_error = fatal_log_write;
                 return;
             };
-            break :blk writer.append(.{ .recall_call = .{
+            break :blk (self.appendJournal(.{ .recall_call = .{
                 .execution = exec_off,
                 .query = query,
                 .limit = limit,
             } }) catch {
                 out.*.fatal_error = fatal_log_write;
                 return;
-            };
+            }).?;
         } else null;
 
         const hits = recall_mod.search(self.allocator, self.io, ws, .{
@@ -634,14 +821,14 @@ const HostContext = struct {
         }
 
         const elapsed_ms = elapsedSince(self.io, started);
-        if (self.opts.journal) |writer| {
+        if (self.opts.journal != null) {
             const hit_offsets = self.allocator.alloc(event_log.Offset, hits.len) catch {
                 out.*.fatal_error = fatal_oom;
                 return;
             };
             defer self.allocator.free(hit_offsets);
             for (hits, 0..) |h, idx| hit_offsets[idx] = h.offset;
-            _ = writer.append(.{ .recall_result = .{
+            _ = self.appendJournal(.{ .recall_result = .{
                 .call = call_offset.?,
                 .mode = .lexical,
                 .hit_offsets = hit_offsets,
@@ -657,7 +844,7 @@ const HostContext = struct {
             return;
         };
         self.emitNestedRecallFinish(query, hits, elapsed_ms);
-        self.invoked_recall = true;
+        self.invoked_recall.store(true, .release);
         self.setCallJson(out, encoded);
     }
 
@@ -671,6 +858,8 @@ const HostContext = struct {
             .state = .running,
             .started_at_ms = now_ms,
         }) catch return;
+        self.observer_mutex.lockUncancelable(self.io);
+        defer self.observer_mutex.unlock(self.io);
         obs.onToolStarted(obs.ctx, card);
     }
 
@@ -689,6 +878,8 @@ const HostContext = struct {
             self.allocator.free(out_copy);
             return;
         };
+        self.observer_mutex.lockUncancelable(self.io);
+        defer self.observer_mutex.unlock(self.io);
         obs.onToolFinished(obs.ctx, card);
     }
 
@@ -718,6 +909,8 @@ const HostContext = struct {
             self.allocator.free(out_copy);
             return;
         };
+        self.observer_mutex.lockUncancelable(self.io);
+        defer self.observer_mutex.unlock(self.io);
         obs.onToolFinished(obs.ctx, card);
     }
 
@@ -739,9 +932,9 @@ const HostContext = struct {
                 defer started.queued.deinit(self.allocator);
                 if (self.opts.observer) |obs| {
                     if (obs.onDelegationQueued) |notify| {
-                        if (self.opts.journal) |writer| {
+                        if (self.opts.journal != null) {
                             if (self.opts.execution_offset) |exec_off| {
-                                _ = writer.append(.{ .delegation_queued = .{
+                                _ = self.appendJournal(.{ .delegation_queued = .{
                                     .execution = exec_off,
                                     .queued = started.queued,
                                 } }) catch {
@@ -751,6 +944,8 @@ const HostContext = struct {
                                 };
                             }
                         }
+                        self.observer_mutex.lockUncancelable(self.io);
+                        defer self.observer_mutex.unlock(self.io);
                         notify(obs.ctx, started.queued);
                     }
                 }
@@ -844,7 +1039,7 @@ const HostContext = struct {
         };
         const server = args[0].string;
         const tool = args[1].string;
-        const desc = mgr.describe(self.allocator, server, tool, self.opts.cancelled) catch |err| switch (err) {
+        const desc = mgr.describe(self.allocator, server, tool, &self.local_cancelled) catch |err| switch (err) {
             error.Cancelled => {
                 out.*.fatal_error = fatal_cancelled;
                 return;
@@ -891,12 +1086,12 @@ const HostContext = struct {
         } else "{}";
 
         const started = std.Io.Clock.awake.now(self.io);
-        const call_offset: ?event_log.Offset = if (self.opts.journal) |writer| blk: {
+        const call_offset: ?event_log.Offset = if (self.opts.journal != null) blk: {
             const exec_off = self.opts.execution_offset orelse {
                 out.*.fatal_error = fatal_log_write;
                 return;
             };
-            break :blk writer.append(.{ .mcp_call = .{
+            break :blk (self.appendJournal(.{ .mcp_call = .{
                 .execution = exec_off,
                 .server = server,
                 .tool = tool,
@@ -905,12 +1100,12 @@ const HostContext = struct {
             } }) catch {
                 out.*.fatal_error = fatal_log_write;
                 return;
-            };
+            }).?;
         } else null;
 
         self.emitNestedMcpStart(server, tool, args_json, started.toMilliseconds());
 
-        const outcome = mgr.call(self.allocator, server, tool, args_json, self.opts.cancelled) catch |err| switch (err) {
+        const outcome = mgr.call(self.allocator, server, tool, args_json, &self.local_cancelled) catch |err| switch (err) {
             error.Cancelled => {
                 out.*.fatal_error = fatal_cancelled;
                 return;
@@ -922,8 +1117,8 @@ const HostContext = struct {
             else => {
                 var buf: [192]u8 = undefined;
                 const msg = std.fmt.bufPrint(&buf, "mcp.call({s}.{s}) failed: {s}", .{ server, tool, @errorName(err) }) catch "mcp.call failed";
-                if (self.opts.journal) |writer| {
-                    _ = writer.append(.{ .mcp_result = .{
+                if (self.opts.journal != null) {
+                    _ = self.appendJournal(.{ .mcp_result = .{
                         .call = call_offset.?,
                         .ok = false,
                         .is_error = true,
@@ -938,8 +1133,8 @@ const HostContext = struct {
         };
         defer outcome.deinit(self.allocator);
 
-        if (self.opts.journal) |writer| {
-            _ = writer.append(.{ .mcp_result = .{
+        if (self.opts.journal != null) {
+            _ = self.appendJournal(.{ .mcp_result = .{
                 .call = call_offset.?,
                 .ok = outcome.ok,
                 .is_error = outcome.is_error,
@@ -1194,15 +1389,15 @@ pub fn execute(
         .io = io,
         .opts = opts,
     };
-    defer {
-        if (host_ctx.active_json) |b| allocator.free(b);
-        if (host_ctx.active_err) |b| allocator.free(b);
-    }
+    defer host_ctx.deinit();
 
     const host: c.SimplexQjsHost = .{
         .ctx = &host_ctx,
         .is_cancelled = HostContext.isCancelledCb,
         .on_call = HostContext.onCallCb,
+        .on_call_start = HostContext.onCallStartCb,
+        .on_call_poll = HostContext.onCallPollCb,
+        .on_abort_pending = HostContext.onAbortPendingCb,
         .on_call_free = HostContext.onCallFreeCb,
     };
 
@@ -1227,8 +1422,8 @@ pub fn execute(
     return .{
         .value = value,
         .failed = raw_res.failed,
-        .invoked_recall = host_ctx.invoked_recall,
-        .bash_calls = host_ctx.bash_calls,
+        .invoked_recall = host_ctx.invoked_recall.load(.acquire),
+        .bash_calls = host_ctx.bash_calls.load(.acquire),
         .elapsed_ms = elapsedSince(io, started),
     };
 }
@@ -1257,12 +1452,12 @@ test "codemode script reads fixture, edits it, branches on a failing check, and 
 
     var cancelled = std.atomic.Value(bool).init(false);
     const script =
-        \\const before = bash("cat fixture.txt");
+        \\const before = await bash("cat fixture.txt");
         \\if (before.exitCode !== 0) return "read failed";
         \\const updated = before.stdout.trim().replace("version=1", "version=2");
-        \\const writeRes = bash("printf '%s\\n' " + JSON.stringify(updated) + " > fixture.txt");
+        \\const writeRes = await bash("printf '%s\\n' " + JSON.stringify(updated) + " > fixture.txt");
         \\if (writeRes.exitCode !== 0) return "write failed";
-        \\const check = bash("grep -q 'version=3' fixture.txt || { echo 'expected version=3' >&2; exit 2; }");
+        \\const check = await bash("grep -q 'version=3' fixture.txt || { echo 'expected version=3' >&2; exit 2; }");
         \\if (check.exitCode !== 0) {
         \\  return { status: "check_failed", exitCode: check.exitCode, diagnostic: check.stderr.trim() };
         \\}
@@ -1335,7 +1530,7 @@ test "injected Bash call-record failure aborts codemode script before touching t
     const exec_off = try writer.append(.{ .execution = .{ .reply = reply } });
 
     var cancelled = std.atomic.Value(bool).init(false);
-    try std.testing.expectError(error.EventLogWriteFailed, execute(allocator, io, "bash('echo dirty > fixture.txt'); return 'done';", .{
+    try std.testing.expectError(error.EventLogWriteFailed, execute(allocator, io, "await bash('echo dirty > fixture.txt'); return 'done';", .{
         .workspace = tmp.dir,
         .journal = &writer,
         .execution_offset = exec_off,
@@ -1370,7 +1565,7 @@ test "codemode enforces sandbox isolation, supports recall(), validates argument
     const res = try execute(
         allocator,
         io,
-        "const hits = recall('UNIQUE_RECALL_NEEDLE_77', 3); return { count: hits.length, text: hits[0].text, hasRequire: typeof require !== 'undefined', hasFetch: typeof fetch !== 'undefined' };",
+        "const hits = await recall('UNIQUE_RECALL_NEEDLE_77', 3); return { count: hits.length, text: hits[0].text, hasRequire: typeof require !== 'undefined', hasFetch: typeof fetch !== 'undefined' };",
         .{
             .workspace = tmp.dir,
             .journal = &writer,
@@ -1446,10 +1641,10 @@ test "codemode script discovers, describes, calls, and filters MCP tools while p
 
     var never_cancel = std.atomic.Value(bool).init(false);
     const js =
-        \\const srvs = mcp.servers();
-        \\const spec = mcp.describe("demo", "echo");
-        \\const found = mcp.search("echo", { server: "demo" });
-        \\const res = mcp.call("demo", found[0].tool, { msg: "from_js" });
+        \\const srvs = await mcp.servers();
+        \\const spec = await mcp.describe("demo", "echo");
+        \\const found = await mcp.search("echo", { server: "demo" });
+        \\const res = await mcp.call("demo", found[0].tool, { msg: "from_js" });
         \\return {
         \\  servers: srvs.map(s => s.name),
         \\  required: spec.inputSchema.required,
@@ -1499,7 +1694,7 @@ test "codemode returns completion values for expression, trailing identifier, II
         .cancelled = &never_cancel,
     };
 
-    const expr_res = try execute(allocator, io, "({ root: bash('printf expr_ok') })", opts);
+    const expr_res = try execute(allocator, io, "return { root: await bash('printf expr_ok') };", opts);
     defer expr_res.deinit(allocator);
     try std.testing.expect(!expr_res.failed);
     try std.testing.expect(std.mem.indexOf(u8, expr_res.value, "expr_ok") != null);
@@ -1509,17 +1704,17 @@ test "codemode returns completion values for expression, trailing identifier, II
     try std.testing.expect(!trail_res.failed);
     try std.testing.expect(std.mem.indexOf(u8, trail_res.value, "trail_ok") != null);
 
-    const iife_res = try execute(allocator, io, "(function(){ var r = bash('printf iife_ok'); return { out: r.stdout }; })()", opts);
+    const iife_res = try execute(allocator, io, "(async function(){ var r = await bash('printf iife_ok'); return { out: r.stdout }; })()", opts);
     defer iife_res.deinit(allocator);
     try std.testing.expect(!iife_res.failed);
     try std.testing.expect(std.mem.indexOf(u8, iife_res.value, "iife_ok") != null);
 
-    const bare_decl_res = try execute(allocator, io, "const r = bash('printf bare_ok');", opts);
+    const bare_decl_res = try execute(allocator, io, "const r = await bash('printf bare_ok');", opts);
     defer bare_decl_res.deinit(allocator);
     try std.testing.expect(!bare_decl_res.failed);
     try std.testing.expect(std.mem.indexOf(u8, bare_decl_res.value, "bare_ok") != null);
 
-    const explicit_ret = try execute(allocator, io, "const r = bash('printf ret_ok'); return r.stdout;", opts);
+    const explicit_ret = try execute(allocator, io, "const r = await bash('printf ret_ok'); return r.stdout;", opts);
     defer explicit_ret.deinit(allocator);
     try std.testing.expect(!explicit_ret.failed);
     try std.testing.expectEqualStrings("ret_ok", explicit_ret.value);
@@ -1549,8 +1744,8 @@ test "codemode writeFile, readFile, and bash stdin handle quotes, backslashes, a
         \\].join('\n') + '\n';
         \\const w = writeFile('nested/demo.py', py);
         \\const back = readFile('nested/demo.py');
-        \\const run = bash('python3 nested/demo.py');
-        \\const piped = bash('python3 -', { stdin: 'print("stdin_ok:" + repr("a\'b\\"c\\\\`"))' });
+        \\const run = await bash('python3 nested/demo.py');
+        \\const piped = await bash('python3 -', { stdin: 'print("stdin_ok:" + repr("a\'b\\"c\\\\`"))' });
         \\return { bytesWritten: w.bytesWritten, same: back === py, runOut: run.stdout.trim(), pipeOut: piped.stdout.trim(), timedOut: piped.timedOut };
     ;
     const res = try execute(allocator, io, script, opts);
@@ -1605,4 +1800,147 @@ test "codemode supports console.log, console.error, and print output capture" {
     defer with_ret.deinit(allocator);
     try std.testing.expect(!with_ret.failed);
     try std.testing.expectEqualStrings("note\nok", with_ret.value);
+}
+
+test "async codemode runs Promise.all across bash and mcp.call concurrently with synchronized journal writes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir_path = dir_buf[0..dir_len];
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_mcp.py", .data = mcp_manager.fake_stdio_server_py });
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "fake_mcp.py" });
+    defer allocator.free(script_path);
+
+    const cfg_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"mcpServers\":{{\"demo\":{{\"command\":\"python3\",\"args\":[\"{s}\"]}}}}}}",
+        .{script_path},
+    );
+    defer allocator.free(cfg_json);
+    try tmp.dir.createDirPath(io, ".simplex");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".simplex/mcp.json", .data = cfg_json });
+
+    const mcp_config = @import("../mcp/config.zig");
+    const cache_path = try std.fs.path.join(allocator, &.{ dir_path, "mcp-cache.json" });
+    defer allocator.free(cache_path);
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+
+    const loaded = try mcp_config.load(allocator, io, null, dir_path);
+    var mgr = try mcp_manager.Manager.init(allocator, io, loaded, cache_path, &host_env, tmp.dir);
+    defer mgr.deinit();
+
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    const req = try journal.append(.{ .user_request = .{ .text = "parallel test" } });
+    const rep = try journal.append(.{ .model_reply = .{ .model = "stub", .kind = .codemode, .text = "par", .request = req } });
+    const exec_off = try journal.append(.{ .execution = .{ .reply = rep } });
+
+    var never_cancel = std.atomic.Value(bool).init(false);
+    const js =
+        \\const [a, b, m] = await Promise.all([
+        \\  bash("sleep 0.35 && printf a_done"),
+        \\  bash("sleep 0.35 && printf b_done"),
+        \\  mcp.call("demo", "echo", { msg: "par_mcp" }),
+        \\]);
+        \\const settled = await Promise.allSettled([
+        \\  bash("printf ok"),
+        \\  bash(123),
+        \\]);
+        \\return {
+        \\  a: a.stdout,
+        \\  b: b.stdout,
+        \\  echoed: m.structuredContent.echoed,
+        \\  s0: settled[0].status,
+        \\  s1: settled[1].status,
+        \\};
+    ;
+
+    const started = std.Io.Clock.awake.now(io);
+    const result = try execute(allocator, io, js, .{
+        .workspace = tmp.dir,
+        .journal = &journal,
+        .execution_offset = exec_off,
+        .call_id = "call_par_1",
+        .cancelled = &never_cancel,
+        .mcp = &mgr,
+    });
+    defer result.deinit(allocator);
+    const wall_ms = elapsedSince(io, started);
+
+    try std.testing.expect(!result.failed);
+    try std.testing.expectEqual(@as(usize, 3), result.bash_calls);
+    try std.testing.expect(wall_ms < 650);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result.value, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("a_done", obj.get("a").?.string);
+    try std.testing.expectEqualStrings("b_done", obj.get("b").?.string);
+    try std.testing.expectEqualStrings("ok:par_mcp", obj.get("echoed").?.string);
+    try std.testing.expectEqualStrings("fulfilled", obj.get("s0").?.string);
+    try std.testing.expectEqualStrings("rejected", obj.get("s1").?.string);
+
+    const entries = try journal.entriesSnapshot(allocator);
+    defer allocator.free(entries);
+    var bash_calls_logged: usize = 0;
+    var bash_results_logged: usize = 0;
+    var mcp_calls_logged: usize = 0;
+    var mcp_results_logged: usize = 0;
+    for (entries) |e| {
+        switch (e.kind) {
+            .bash_call => bash_calls_logged += 1,
+            .bash_result => bash_results_logged += 1,
+            .mcp_call => mcp_calls_logged += 1,
+            .mcp_result => mcp_results_logged += 1,
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), bash_calls_logged);
+    try std.testing.expectEqual(@as(usize, 3), bash_results_logged);
+    try std.testing.expectEqual(@as(usize, 1), mcp_calls_logged);
+    try std.testing.expectEqual(@as(usize, 1), mcp_results_logged);
+}
+
+test "async codemode detects stalled Promises and cancels all in-flight child calls promptly" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var never_cancel = std.atomic.Value(bool).init(false);
+    const stalled = try execute(allocator, io, "await new Promise(() => {});", .{
+        .workspace = tmp.dir,
+        .cancelled = &never_cancel,
+    });
+    defer stalled.deinit(allocator);
+    try std.testing.expect(stalled.failed);
+    try std.testing.expect(std.mem.indexOf(u8, stalled.value, "never settled") != null);
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    const CancelThread = struct {
+        flag: *std.atomic.Value(bool),
+        io: std.Io,
+
+        fn run(self: @This()) void {
+            self.io.sleep(.fromMilliseconds(120), .awake) catch {};
+            self.flag.store(true, .release);
+        }
+    };
+    const t = try std.Thread.spawn(.{}, CancelThread.run, .{CancelThread{ .flag = &cancelled, .io = io }});
+    defer t.join();
+
+    const started = std.Io.Clock.awake.now(io);
+    const err = execute(allocator, io, "await Promise.all([bash('sleep 30'), bash('sleep 30')]);", .{
+        .workspace = tmp.dir,
+        .cancelled = &cancelled,
+    });
+    try std.testing.expectError(error.Cancelled, err);
+    try std.testing.expect(elapsedSince(io, started) < 2000);
 }

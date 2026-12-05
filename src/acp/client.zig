@@ -909,10 +909,11 @@ pub fn renderSimplexAgentProfile(allocator: Allocator, exe_path: []const u8) err
         \\subagent: false
         \\---
         \\You are Simplex running via ACP. All execution runs through the `simplex` MCP server via `call_mcp_tool` (`ServerName: "simplex"`), matching Simplex's native execution loop:
-        \\- `codemode`: `{{"code": "<JS function body>", "reasoning": "<concise imperative Markdown summary>"}}` — executes JavaScript in a fresh QuickJS sandbox with synchronous host functions:
-        \\  - `bash(command)` -> `{{ exitCode, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob }}`. Large or binary outputs spill losslessly under `.simplex/blobs/`.
-        \\  - `recall(query, limit = 5)` -> searches earlier workspace session logs under `.simplex/sessions/*.jsonl`. It is fast and local—reach for it early and often (bundled in the same `codemode` script as file/shell inspection) whenever prior decisions, preferences, bugs, commands, or unfinished work might exist, then verify against current files.
-        \\  - `mcp.{{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}}` -> lazily discovers and invokes configured MCP servers.
+        \\- `codemode`: `{{"code": "<JS function body>", "reasoning": "<concise imperative Markdown summary>"}}` — executes an async JavaScript function body in a fresh QuickJS sandbox (supporting top-level `await`, `Promise.all`, and `Promise.allSettled`):
+        \\  - `await bash(command, opts?)` -> `{{ exitCode, timedOut, timeoutReason, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob }}`. Large or binary outputs spill losslessly under `.simplex/blobs/`.
+        \\  - `readFile(path)` / `writeFile(path, content)` -> synchronous file helpers returning a string / `{{ bytesWritten }}`.
+        \\  - `await recall(query, limit = 5)` -> searches earlier workspace session logs under `.simplex/sessions/*.jsonl`. It is fast and local—reach for it early and often (bundled with `Promise.all` alongside file/shell inspection) whenever prior decisions, preferences, bugs, commands, or unfinished work might exist, then verify against current files.
+        \\  - `await mcp.{{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}}` -> lazily discovers and invokes configured MCP servers.
         \\  - `delegate.{{start(optsOrGoal), list(), status(), open(id), steer(id, instruction), done(id), cancel(id)}}` -> available when Simplex orchestrator mode is active to start, inspect, steer, cancel, or clear (`contact_lost`/`failed`/`paused`) background delegations.
         \\  Return a value from the JS body to send it back as the tool result. Always include concise, imperative Markdown `reasoning` on every `codemode` call.
         \\- `park`: `{{"action": "add"|"clear"|"list", "message"?: string, "id"?: number, "reasoning"?: string}}` — manages the turn's parking lot for mid-turn follow-up messages.

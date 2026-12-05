@@ -1379,7 +1379,7 @@ pub const Orchestrator = struct {
                         const nudge = switch (guard_action) {
                             .nudge_repeat => "\n[loop-guard] Exact same call repeated 3 times with identical output. Change approach or report what is blocking you.",
                             .nudge_oscillation => "\n[loop-guard] Alternating between the same two calls with identical output. Change strategy or report what is blocking you.",
-                            .nudge_js_error => "\n[loop-guard] Consecutive JavaScript errors. Remember codemode is synchronous (no await) and supports writeFile() and bash(cmd, { stdin }).",
+                            .nudge_js_error => "\n[loop-guard] Consecutive JavaScript errors. Remember bash(), recall(), and mcp.*() return Promises (use await or Promise.all), readFile()/writeFile() are synchronous, and bash supports { stdin }.",
                             else => "",
                         };
                         try messages.append(self.allocator, .{
@@ -1898,7 +1898,7 @@ test "runner records live bash and reasoning progress events via HostObserver du
     const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
         .id = "c1",
         .name = "codemode",
-        .arguments = "{\"reasoning\":\"Check current workspace\",\"code\":\"const r = bash('echo hello-worker'); return r.stdout.trim();\"}",
+        .arguments = "{\"reasoning\":\"Check current workspace\",\"code\":\"const r = await bash('echo hello-worker'); return r.stdout.trim();\"}",
     }};
     const steps = [_]provider_mod.ScriptedChatProvider.Step{
         .{ .tool_calls = .{ .tool_calls = &calls } },
@@ -2185,7 +2185,7 @@ test "per-job cancelJob aborts an in-flight bash command promptly without hangin
     const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
         .id = "sleep_call",
         .name = "codemode",
-        .arguments = "{\"code\":\"bash('touch started.flag && sleep 30'); return 'finished';\"}",
+        .arguments = "{\"code\":\"await bash('touch started.flag && sleep 30'); return 'finished';\"}",
     }};
     const steps = [_]provider_mod.ScriptedChatProvider.Step{
         .{ .tool_calls = .{ .tool_calls = &calls } },
@@ -2272,7 +2272,7 @@ test "worktree isolation runs worker inside a dedicated git worktree without pol
     const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
         .id = "wt_call",
         .name = "codemode",
-        .arguments = "{\"code\":\"writeFile('wt_only.txt', 'isolated'); delegate.finish('branch=' + bash('git rev-parse --abbrev-ref HEAD').stdout.trim());\"}",
+        .arguments = "{\"code\":\"writeFile('wt_only.txt', 'isolated'); delegate.finish('branch=' + (await bash('git rev-parse --abbrev-ref HEAD')).stdout.trim());\"}",
     }};
     const steps = [_]provider_mod.ScriptedChatProvider.Step{
         .{ .tool_calls = .{ .tool_calls = &calls } },
