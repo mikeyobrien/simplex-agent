@@ -80,6 +80,7 @@ pub const Command = union(enum) {
     invalid_stats: []const u8,
     mcp: McpAction,
     skills: skills_mod.SkillCommand,
+    learn: ?[]const u8,
     delegate: []const u8,
     work,
     open: []const u8,
@@ -225,6 +226,7 @@ const CommandName = enum {
     mcp,
     skills,
     skill,
+    learn,
     delegate,
     work,
     open,
@@ -268,6 +270,7 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .mcp, .args = "[status|tools|refresh|stop] [name]", .description = "Inspect or manage lazy MCP servers and cached tools" },
     .{ .name = .skills, .args = "[project|global|<query>]", .description = "List discovered SKILL.md skills" },
     .{ .name = .skill, .args = "<name> [prompt]", .description = "Invoke a SKILL.md skill directly (also /skill:<name>)" },
+    .{ .name = .learn, .args = "[prompt]", .description = "Create or update a SKILL.md skill (no prompt: distill this session)" },
     .{ .name = .delegate, .args = "<goal>", .description = "Start a background delegation", .orchestrator_only = true },
     .{ .name = .work, .description = "Open the grouped delegation work list (Ctrl+T)", .orchestrator_only = true },
     .{ .name = .open, .args = "<#N|id>", .description = "Peek at a delegation's read-only public transcript", .orchestrator_only = true },
@@ -324,9 +327,9 @@ pub fn parse(input: []const u8) ?Command {
     if (skills_mod.parseSkillCommand(trimmed)) |skill_cmd| return .{ .skills = skill_cmd };
 
     const rest = trimmed[1..];
-    const space_idx = std.mem.indexOfAny(u8, rest, " \t");
+    const space_idx = std.mem.indexOfAny(u8, rest, " \t\r\n");
     const name = if (space_idx) |idx| rest[0..idx] else rest;
-    const arg = if (space_idx) |idx| std.mem.trim(u8, rest[idx + 1 ..], " \t") else "";
+    const arg = if (space_idx) |idx| std.mem.trim(u8, rest[idx + 1 ..], " \t\r\n") else "";
     const optional_arg = if (arg.len > 0) arg else null;
 
     return switch (lookupCommand(name) orelse return .{ .unknown = name }) {
@@ -367,6 +370,7 @@ pub fn parse(input: []const u8) ?Command {
             .{ .invalid_stats = arg },
         .mcp => .{ .mcp = parseMcpAction(arg) },
         .skill, .skills => unreachable,
+        .learn => .{ .learn = optional_arg },
         .delegate => .{ .delegate = arg },
         .work => .work,
         .open => .{ .open = arg },
@@ -605,6 +609,7 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
         .skills => |skill_cmd| {
             return executeSkillCommand(ctx, skill_cmd, raw_input);
         },
+        .learn => |request| return expandLearnPrompt(ctx.allocator, raw_input, request),
         .delegate => |goal| {
             try executeDelegateCommand(ctx, goal);
             return .handled;
@@ -1039,6 +1044,27 @@ fn appendRecallCard(
 fn elapsedMsSince(io: std.Io, started: std.Io.Timestamp) u64 {
     const signed = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
     return if (signed > 0) @intCast(signed) else 0;
+}
+
+fn expandLearnPrompt(
+    allocator: std.mem.Allocator,
+    raw_input: []const u8,
+    request: ?[]const u8,
+) error{OutOfMemory}!Result {
+    const instructions =
+        \\Create or update one reusable Simplex SKILL.md. Use relevant conversation context and recall() when useful and available.
+        \\Check existing skills first: .agents/skills and .simplex/skills from the workspace root to the working directory, ~/.agents/skills, $SIMPLEX_HOME/skills (default ~/.simplex/skills), and any SIMPLEX_SKILLS_DIRS. Update a matching skill in place if it fits the intended scope.
+        \\Honor the requested scope. For a new repo-specific skill, use .agents/skills/<name>/SKILL.md at the repo root (working directory outside Git). For a new general skill, use ~/.agents/skills/<name>/SKILL.md. Pick a kebab-case name that does not shadow an unrelated skill.
+        \\Use YAML frontmatter delimited by --- with name and description (including clear triggers). Keep the body concise: concrete steps, pitfalls, and verification checks. Omit secrets and session-specific details.
+        \\Re-read the written file to verify its frontmatter and body, then report its exact path, name, and trigger summary.
+    ;
+    const display_text = try allocator.dupe(u8, raw_input);
+    errdefer allocator.free(display_text);
+    const model_text = if (request) |text|
+        try std.fmt.allocPrint(allocator, "{s}\n\nSkill request:\n{s}", .{ instructions, text })
+    else
+        try allocator.dupe(u8, instructions ++ "\n\nDistill a repeatable workflow from this session or recent work. If none is clear, ask what to capture instead of writing a skill.");
+    return .{ .prompt = .{ .display_text = display_text, .model_text = model_text } };
 }
 
 fn executeSkillCommand(
@@ -1604,6 +1630,73 @@ test "parses slash commands case-insensitively and leaves regular prompts untouc
 
     const unknown = parse("/foo bar").?;
     try std.testing.expectEqualStrings("foo", unknown.unknown);
+}
+
+test "/learn accepts a prompt and preserves its internal whitespace" {
+    try std.testing.expectEqualStrings("Capture the release checklist", parse("/learn Capture the release checklist").?.learn.?);
+    try std.testing.expectEqualStrings("project skill\ninclude  the checks", parse(" \t/LeArN\t \r\nproject skill\ninclude  the checks \r\n").?.learn.?);
+    try std.testing.expectEqualStrings("learning", parse("/learning is not a command").?.unknown);
+}
+
+test "bare and whitespace-only /learn request session distillation" {
+    try std.testing.expectEqual(Command{ .learn = null }, parse("/learn").?);
+    try std.testing.expectEqual(Command{ .learn = null }, parse(" \t/learn \r\n\t").?);
+}
+
+test "/learn returns an authoring turn while keeping the slash invocation as display text" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    const ctx: Context = .{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "test",
+        .model_name = "test",
+    };
+
+    const result = try tryExecute(ctx, " \t/learn Capture the release checklist \r\n");
+    try std.testing.expect(result == .prompt);
+    defer result.prompt.deinit(allocator);
+    try std.testing.expectEqualStrings("/learn Capture the release checklist", result.prompt.display_text);
+    const prompt = result.prompt.model_text;
+    for ([_][]const u8{
+        "Update a matching skill in place",
+        ".agents/skills/<name>/SKILL.md",
+        "~/.agents/skills/<name>/SKILL.md",
+        "YAML frontmatter",
+        "verify its frontmatter and body",
+    }) |instruction| try std.testing.expect(std.mem.indexOf(u8, prompt, instruction) != null);
+    try std.testing.expect(std.mem.endsWith(u8, prompt, "Skill request:\nCapture the release checklist"));
+    try std.testing.expectEqual(@as(usize, 0), app.entryCount());
+
+    const bare = try tryExecute(ctx, "/learn \t\n");
+    try std.testing.expect(bare == .prompt);
+    defer bare.prompt.deinit(allocator);
+    try std.testing.expectEqualStrings("/learn", bare.prompt.display_text);
+    try std.testing.expect(std.mem.indexOf(u8, bare.prompt.model_text, "Distill a repeatable workflow from this session") != null);
+}
+
+test "/help shows how to create skills and what bare /learn does" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    const ctx: Context = .{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "test",
+        .model_name = "test",
+    };
+
+    try std.testing.expect((try tryExecute(ctx, "/help")) == .handled);
+    const help = app.copyLatest().?;
+    try std.testing.expect(std.mem.indexOf(u8, help, "/learn [prompt]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "no prompt: distill this session") != null);
 }
 
 test "/show_tools parses boolean aliases and toggles without an argument" {

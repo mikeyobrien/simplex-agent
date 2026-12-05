@@ -132,11 +132,21 @@ Configure external MCP servers in `~/.simplex/mcp.json`, `.mcp.json`, or `.simpl
 | `/mcp` | Inspect, refresh, list tools on, or stop lazy MCP servers |
 | `/recall <query>` | Search past workspace sessions from the local journal |
 | `/hotspots`, `/stats [session\|project\|global]` | View workspace activity and read-only session telemetry |
+| `/learn [prompt]` | Create or update a reusable skill; omit the prompt to distill recent work |
+| `/skills`, `/skill:<name> [prompt]` | List discovered skills or invoke one directly |
 | `/config`, `/status`, `/clear`, `/help` | Manage settings, inspect session state, start fresh, or list commands |
 
 Type `/` at the start of the composer to open the command picker. Keep typing to filter, and use ↑/↓ (or Ctrl+P/Ctrl+N) to choose a command. Tab inserts it with a trailing space so you can add arguments; Enter completes and runs it under the usual submission rules. Esc closes the picker without changing the draft or cancelling a running turn.
 
 Use `/config set show_tools true` to keep nested cards visible across restarts.
+
+### Learning skills
+
+Run `/learn Capture our release checklist as a project skill` to turn a workflow into a reusable `SKILL.md`. Bare `/learn` asks the agent to distill a repeatable workflow from the current session or recent work. If there is nothing clear to capture, it asks for direction. Both forms start a normal agent turn in Native and ACP modes. If a turn is already running, the command stays in the composer; submit it again when the turn ends.
+
+The agent checks for an existing skill in the intended scope before creating one. By default, it writes new repo-specific skills to `.agents/skills/<name>/SKILL.md` at the repo root (the working directory outside Git) and new general skills to `~/.agents/skills/<name>/SKILL.md`. It reports the exact file path, skill name, and when to use it.
+
+`/skills` and `/skill:<name>` rediscover skills on each use, so you can list or invoke a new skill immediately. Simplex builds its automatic skill inventory at startup; restart it to advertise newly added skills or changed descriptions to the Native model automatically.
 
 ## Benchmarks
 

@@ -1954,6 +1954,16 @@ test "slash picker follows typing, wraps instead of recalling history, and Tab o
     try std.testing.expect(!app.hasVisibleSlashMenu(runtime.window));
 
     app.clearPending();
+    for ("/le") |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    const learn = try screen.renderFrame(&app, runtime.window);
+    try std.testing.expect(std.mem.indexOf(u8, learn, "→ /learn ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, learn, "Create or update a SKILL.md skill") != null);
+    _ = try runtime.handleEvent(.tab);
+    try std.testing.expectEqualStrings("/learn ", app.pendingText());
+    try std.testing.expect(!app.hasVisibleSlashMenu(runtime.window));
+    try std.testing.expect(!worker.isBusy());
+
+    app.clearPending();
     for ("/hlp") |byte| _ = try runtime.handleEvent(.{ .char = byte });
     const dismissed = try runtime.handleEvent(.escape);
     try std.testing.expect(dismissed.dirty and !dismissed.quit);
@@ -2045,6 +2055,112 @@ test "Runtime Up and Down arrows recall submitted prompts and slash commands wit
     try std.testing.expectEqual(@as(usize, 2), reloaded.len());
     try std.testing.expectEqualStrings("/help", (try reloaded.prev(allocator, "")).?);
     try std.testing.expectEqualStrings("first question", (try reloaded.prev(allocator, "")).?);
+}
+
+test "Runtime keeps /learn in the composer while busy, then sends an expanded Native turn on resubmit" {
+    const allocator = std.testing.allocator;
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "test", &.{
+        .{ .reply = "Initial answer." },
+        .{ .reply = "Captured the release checklist." },
+    });
+    defer provider.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime: Runtime = .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .provider = provider.chatProvider(),
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 12, .cols = 60 },
+        .last_spinner_ms = 0,
+    };
+
+    _ = app.addPendingSlice("Start a turn");
+    _ = try runtime.handleEvent(.submit);
+    try std.testing.expect(worker.isBusy());
+    const invocation = "/learn Capture the release checklist";
+    _ = app.addPendingSlice(invocation);
+    _ = try runtime.handleEvent(.submit);
+    try std.testing.expectEqualStrings(invocation, app.pendingText());
+    try waitForRuntimeTurn(&runtime);
+    try std.testing.expectEqual(@as(usize, 1), provider.recordedCount());
+
+    const user_entry = app.entryCount();
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try waitForRuntimeTurn(&runtime);
+    try std.testing.expectEqual(@as(usize, 2), provider.recordedCount());
+    const messages = provider.recordedMessages(1);
+    const request = messages[messages.len - 1];
+    try std.testing.expectEqual(.user, request.role);
+    try std.testing.expect(std.mem.indexOf(u8, request.content, "Create or update one reusable Simplex SKILL.md") != null);
+    try std.testing.expect(std.mem.endsWith(u8, request.content, "Capture the release checklist"));
+    try std.testing.expectEqualStrings(invocation, app.entryText(user_entry));
+    try std.testing.expectEqualStrings("Captured the release checklist.", app.copyLatest().?);
+    try std.testing.expect((try runtime.handleEvent(.cursor_up)).dirty);
+    try std.testing.expectEqualStrings(invocation, app.pendingText());
+}
+
+test "Runtime sends bare /learn as a distillation request to the ACP client" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+    var acp = try acp_client_mod.AcpClient.init(allocator, io, .{
+        .binary = "python3",
+        .extra_args = &.{ "-u", "-c", acp_client_mod.fake_acp_server_py },
+        .cwd = cwd,
+        .host_environ = &env,
+    });
+    defer acp.deinit();
+
+    var native = provider_mod.ScriptedChatProvider.init(allocator, "unused-native", &.{});
+    defer native.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.acp = &acp;
+    session.use_acp = true;
+    session.provider_name = "agy";
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime: Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .provider = native.chatProvider(),
+        .acp_client = &acp,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 12, .cols = 60 },
+        .last_spinner_ms = 0,
+    };
+
+    _ = app.addPendingSlice("/learn");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try waitForRuntimeTurn(&runtime);
+    try std.testing.expectEqualStrings("/learn", app.entryText(0));
+    const reply = app.copyLatest().?;
+    try std.testing.expect(std.mem.startsWith(u8, reply, "Reply: Create or update one reusable Simplex SKILL.md"));
+    try std.testing.expect(std.mem.indexOf(u8, reply, "Distill a repeatable workflow from this session") != null);
+    try std.testing.expectEqual(@as(usize, 0), native.recordedCount());
 }
 
 test "Runtime /skill:<name> shows concise invocation in TUI, sends expanded SKILL.md to provider, and saves to prompt history" {
