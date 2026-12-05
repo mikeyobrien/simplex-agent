@@ -18,6 +18,10 @@
   - **In Rex:** `rex send -b <block_id> ...` and inspect with `rex capture -b <block_id> --trim`.
   - **In Omarchy / Hyprland:** focus with `omarchy hyprland focus app org.omarchy.simplex-preview`, verify `hyprctl activewindow -j` matches `org.omarchy.simplex-preview`, send the prompt with `wtype` + `wtype -k Return`, and verify the session output.
 
+# UI/UX Proposals
+
+- Whenever a UI/UX proposal or design study completes, display it side-by-side in a split pane rather than leaving it only in chat: write a clean local HTML view in the artifact directory and open it via `terminal-browser open <file.html> --split right` (or render formatted Markdown in a right-hand Rex split pane if `terminal-browser` is unavailable).
+
 # Task Tracking (TASKS.md)
 
 - Use `TASKS.md` as the single ordered backlog for the current milestone: a `# <milestone>` title, a concise `**Done when:**` outcome statement, and an ordered checklist (`- [ ]` / `- [x]`) where each item states its deliverable and a concrete `**Check:**` or `**Done:**` verification criterion.

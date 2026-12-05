@@ -1,0 +1,72 @@
+# Simplex Assistant & Isolation Boundaries
+
+**Status:** Locked in (clean break — no backwards compatibility or deprecated `orchestrator` aliases/migrations).
+
+## 1. Product Model: Simplex vs. Assistant
+
+- **`simplex-agent`** is the lean, repo-local coding-agent harness (single repo, repo-local `.simplex/` state).
+- **`simplex-agent assistant [chat flags]`** is the personal, cross-repo foreground: one conversation, one Work queue, its own workspace and `AGENTS.md`, dispatching delegated workers into explicit targets and isolation boundaries.
+
+### Naming & State Home
+- **CLI:** `simplex-agent assistant [chat flags]` (replaces `--orchestrator` / `+orchestrator` / `--no-orchestrator` / `SIMPLEX_ORCHESTRATOR` cleanly).
+- **State home:** `${SIMPLEX_HOME:-$HOME/.simplex}/assistant/`, overridable via `--assistant-dir` > `SIMPLEX_ASSISTANT_DIR`. Holds `delegations.jsonl`, `scheduler.lock`, Assistant journals/blobs, and managed worktrees (`worktrees/<dlg_id>/`).
+- **TUI & prompts:** Foreground prompt identifies as **Simplex Assistant**; keep **Work**, **Delegation**, the `⋔` glyph, and inline `[[delegation:id]]` links.
+
+## 2. Role-Scoped `AGENTS.md`
+
+| Role | Sources (broad → specific) | Boundary |
+|---|---|---|
+| **Plain agent** | `~/.simplex/AGENTS.md` → current project layers → explicit extra | Unchanged repo-local behavior. |
+| **Assistant foreground** | `~/.simplex/AGENTS.md` → `~/.simplex/assistant/AGENTS.md` (or configured `assistant.workspace` repo layers instead) → explicit extra | Launch `cwd` is captured only as the default delegation target, never as an Assistant instruction layer. |
+| **Delegated worker** | Worker-allowed global → target repo layers from attached checkout & subdir → worker extra | Never inherits the Assistant's personal `AGENTS.md`. |
+
+## 3. Isolation Boundary Contract
+
+Every delegation separates three concerns from day one:
+
+1. **Target** — canonical repo root (or non-Git dir), repo-relative `subdir`, and pinned `baseCommit`.
+2. **Boundary** — `kind`, user-configured `profile`/backend, runtime `handle`, effective capabilities & enforcement, and resource lifetime.
+3. **Result Evidence** — revision-stamped outcome plus `git_commit`, `patch` (base + digest), or `artifact` references (separate from runtime ownership).
+
+### Model-Facing API (`delegate.start`)
+```ts
+delegate.start({
+  goal: string,
+  title?: string,
+  recipient?: string,
+  nextAction?: string,
+  cwd?: string, // absolute, or relative to captured launch cwd
+  isolation?:
+    | "shared" | "readonly" | "worktree"
+    | { kind: "shared" | "readonly" | "worktree" }
+    | { kind: "container" | "remote", profile: string }
+})
+```
+- `readonly` is explicitly reported as `advisory` enforcement in v1.
+- Future `container` and `remote` boundaries use user-configured named profiles (never arbitrary model-supplied hosts, mounts, credentials, or network grants).
+- Never silently downgrade an unavailable boundary to `shared`.
+- Never store credentials or bearer URLs in boundary handles or evidence.
+
+### Backend Seam & Crash Recovery
+```zig
+prepare(target, spec, generation_key) -> PreparedBoundary
+attach(prepared)                       -> ToolContext
+inspectChanges(prepared)               -> []Evidence
+teardown(prepared)                     -> CleanupStatus
+probe(prepared)                        -> Liveness // durable backends
+```
+- `ToolContext` routes exec/cancel, direct file helpers, instruction discovery, and scoped MCP/recall through the attached runtime—never falling back to the Assistant host for non-local backends.
+- Persist prepare intent **before** provisioning (keyed by delegation ID + boundary `generation`), and persist handle **before** running.
+- Keep instruction `rev` separate from boundary `generation` so steering can reuse a checkout without accepting stale completions.
+- Record evidence before teardown; preserve worktrees with unexported changes by default; distinguish `paused` (known stopped) from `contact_lost` (unknown fate).
+
+### TUI Provenance
+- Keep the Work row attention-first (no backend badges there).
+- Show repo basename in the Work list only when active targets span multiple repos.
+- In the inspector, show quiet provenance: `api · Worktree`, `api · Container / linux-build`, or `api · Remote / team-dev`.
+
+## 4. Worker Model Inheritance & Overrides
+
+- **Default inheritance:** Snapshot the foreground's effective `(provider, model, effort)` at `delegate.start()` and pin it in `job_created` across retries, steers, and resumes (worker-owned provider instances—never sharing mutable foreground state). `delegate.split` children inherit their parent worker's pinned tuple.
+- **Overrides & discovery:** `delegate.start({ goal, provider?, model?, thinking? })` accepts exact backend IDs (switching `provider` requires an explicit `model`; `thinking` maps to reasoning effort, not the `/thinking` display toggle; explicit unsupported values fail preflight with alternatives; never silently fall back to another backend/model). Expose `delegate.models({ provider? })` for exact model & effort inventory without blocking normal inheritance on a live fetch.
+- **`agy` ACP workers:** True inheritance in `agy` mode runs a bounded `agy` ACP worker session with a job-scoped worker bridge (until shipped, inherited `agy` starts return an actionable error with explicit native alternatives rather than silently substituting a native model).
