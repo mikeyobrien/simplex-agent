@@ -105,6 +105,7 @@ pub const Manager = struct {
     cache_path: ?[]u8,
     host_environ: ?*const std.process.Environ.Map,
     workspace: ?std.Io.Dir,
+    blob_workspace: ?std.Io.Dir = null,
     slots: std.ArrayList(LiveSlot) = .empty,
     mutex: std.Io.Mutex = .init,
 
@@ -340,7 +341,7 @@ pub const Manager = struct {
         slot.last_used_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
         const elapsed_ms = elapsedSince(self.io, started);
 
-        const spilled = try applyLosslessSpill(allocator, self.io, self.workspace, parsed.text);
+        const spilled = try applyLosslessSpill(allocator, self.io, self.blob_workspace orelse self.workspace, parsed.text);
         errdefer {
             allocator.free(spilled.text);
             if (spilled.blob_path) |b| allocator.free(b);

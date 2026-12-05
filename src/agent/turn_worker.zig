@@ -896,7 +896,7 @@ const ActiveTurn = struct {
         if (!self.pushUiUpdate(.{ .tool_started = start_card })) return error.OutOfMemory;
 
         const exec_res = try codemode_mod.execute(self.allocator, self.io, code, .{
-            .workspace = if (self.journal) |writer| writer.workspace else null,
+            .workspace = if (self.journal) |writer| writer.execution_workspace else null,
             .environ_map = self.environ_map,
             .journal = self.journal,
             .execution_offset = exec_off,

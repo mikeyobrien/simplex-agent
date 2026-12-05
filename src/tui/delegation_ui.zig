@@ -822,6 +822,12 @@ pub fn buildWorkListItems(allocator: Allocator, snap: SummarySnapshot, state: *c
     return items.toOwnedSlice(allocator);
 }
 
+fn appendRepoLabel(allocator: Allocator, row: *std.ArrayList(u8), root: []const u8) Allocator.Error!void {
+    const label = try store_mod.sanitizePublicText(allocator, std.fs.path.basename(root));
+    defer allocator.free(label);
+    if (label.len > 0) try row.print(allocator, "[{s}] ", .{label});
+}
+
 fn padOrClipRow(allocator: Allocator, line: []const u8, width: usize) Allocator.Error![]u8 {
     if (width == 0) return allocator.dupe(u8, "");
     const vis = codeshape.displayWidth(line);
@@ -955,6 +961,19 @@ pub fn renderWorkListOverlay(
         try content.append(allocator, .{ .text = try padOrClipRow(allocator, b.items, safe_cols) });
     }
 
+    const first_repo = for (snap.requests) |req| {
+        if (req.repo_root) |root| break root;
+    } else null;
+    const show_repo = if (first_repo) |first| blk: {
+        for (snap.requests) |req| {
+            if (req.repo_root) |root| if (!std.mem.eql(u8, first, root)) break :blk true;
+            for (req.children) |child| {
+                if (child.repo_root) |root| if (!std.mem.eql(u8, first, root)) break :blk true;
+            }
+        }
+        break :blk false;
+    } else false;
+
     var selected_first_line: usize = 0;
     if (snap.requests.len == 0) {
         const empty_msg = if (color) pal.muted ++ "  No outstanding delegations." ++ ansi_reset else "  No outstanding delegations.";
@@ -973,7 +992,9 @@ pub fn renderWorkListOverlay(
             if (color) try line1.appendSlice(allocator, stateColor(req.effective_state));
             try line1.appendSlice(allocator, seen_mark);
             if (color) try line1.appendSlice(allocator, if (is_sel) pal.bold else "");
-            try line1.print(allocator, "#{d} {s}", .{ req.numeric_id, req.title });
+            try line1.print(allocator, "#{d} ", .{req.numeric_id});
+            if (show_repo) if (req.repo_root) |root| try appendRepoLabel(allocator, &line1, root);
+            try line1.appendSlice(allocator, req.title);
             if (color) try line1.appendSlice(allocator, pal.normal_weight ++ pal.muted);
             try line1.appendSlice(allocator, " · ");
             if (color) try line1.appendSlice(allocator, stateColor(req.effective_state));
@@ -1047,7 +1068,9 @@ pub fn renderWorkListOverlay(
                     defer cline.deinit(allocator);
                     if (color and c_sel) try cline.appendSlice(allocator, selected_row_bg);
                     try cline.appendSlice(allocator, if (c_sel) "    ▸ " else "      ");
-                    try cline.print(allocator, "#{d} {s} · ", .{ child.numeric_id, child.title });
+                    try cline.print(allocator, "#{d} ", .{child.numeric_id});
+                    if (show_repo) if (child.repo_root) |root| try appendRepoLabel(allocator, &cline, root);
+                    try cline.print(allocator, "{s} · ", .{child.title});
                     if (color) try cline.appendSlice(allocator, stateColor(child.state));
                     try cline.appendSlice(allocator, child.state.shortLabel());
                     if (color) try cline.appendSlice(allocator, ansi_reset);

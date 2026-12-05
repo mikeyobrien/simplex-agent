@@ -856,3 +856,177 @@ test "foreground delegate.steer and delegate.done emit visible nested ⋔ tool c
     const frame = try screen.renderFrame(&app, .{ .rows = 20, .cols = 70 });
     try std.testing.expect(std.mem.indexOf(u8, frame, "⋔ delegate.done #1") != null);
 }
+
+fn testGit(dir: std.Io.Dir, args: []const []const u8) ![]u8 {
+    const result = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = args, .cwd = .{ .dir = dir } });
+    defer std.testing.allocator.free(result.stderr);
+    errdefer std.testing.allocator.free(result.stdout);
+    if (result.term != .exited or result.term.exited != 0) {
+        std.debug.print("git {s}: {s}\n", .{ args[1], result.stderr });
+        return error.GitFailed;
+    }
+    return result.stdout;
+}
+
+test "assistant state unifies parallel worktrees and foreground sessions across repositories" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const codemode = @import("../agent/codemode.zig");
+    const event_log = @import("../journal/event_log.zig");
+    const cli = @import("../cli.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alpha = try tmp.dir.createDirPathOpen(io, "alpha-repo", .{});
+    defer alpha.close(io);
+    const beta = try tmp.dir.createDirPathOpen(io, "beta-repo", .{});
+    defer beta.close(io);
+    const third = try tmp.dir.createDirPathOpen(io, "unrelated", .{});
+    defer third.close(io);
+
+    for ([_]std.Io.Dir{ alpha, beta }, [_][]const u8{ "ALPHA", "BETA" }) |repo, marker| {
+        allocator.free(try testGit(repo, &.{ "git", "init" }));
+        allocator.free(try testGit(repo, &.{ "git", "config", "user.email", "test@simplex.local" }));
+        allocator.free(try testGit(repo, &.{ "git", "config", "user.name", "Simplex Test" }));
+        try repo.createDirPath(io, "sub");
+        try repo.writeFile(io, .{ .sub_path = "sub/base.txt", .data = marker });
+        try repo.writeFile(io, .{ .sub_path = "AGENTS.md", .data = marker });
+        const config_json = try std.fmt.allocPrint(allocator,
+            \\{{"mcpServers":{{"{s}":{{"command":"/bin/false","lifecycle":"lazy"}}}}}}
+        , .{marker});
+        defer allocator.free(config_json);
+        try repo.writeFile(io, .{ .sub_path = ".mcp.json", .data = config_json });
+        try repo.writeFile(io, .{ .sub_path = ".gitignore", .data = "/.simplex/\n" });
+        allocator.free(try testGit(repo, &.{ "git", "add", "." }));
+        allocator.free(try testGit(repo, &.{ "git", "commit", "-m", "initial" }));
+        var repo_journal = try event_log.SessionWriter.open(allocator, io, repo);
+        defer repo_journal.close();
+        _ = try repo_journal.append(.{ .user_request = .{ .text = marker } });
+    }
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const state_path = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "custom-state" });
+    defer allocator.free(state_path);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_ASSISTANT_DIR", state_path);
+    const config = @import("../config.zig").LoadedConfig{};
+    const opts = cli.resolveEffectiveOptions(.{ .orchestrator = true }, &env, &config);
+
+    const Worker = struct {
+        entered: std.atomic.Value(usize) = .init(0),
+
+        fn complete(raw: *anyopaque, alloc: std.mem.Allocator, run_io: std.Io, request: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const alpha_job = std.mem.indexOf(u8, request.messages[1].content, "Alpha job") != null;
+            const marker = if (alpha_job) "ALPHA" else "BETA";
+            const expected_prompt = if (alpha_job) "ALPHA\n\nMCP servers: ALPHA (uncached)." else "BETA\n\nMCP servers: BETA (uncached).";
+            if (!std.mem.endsWith(u8, request.messages[0].content, expected_prompt)) return error.InvalidResponse;
+            _ = self.entered.fetchAdd(1, .acq_rel);
+            const deadline = std.Io.Clock.awake.now(run_io).toMilliseconds() + 4000;
+            while (self.entered.load(.acquire) < 2) {
+                if (std.Io.Clock.awake.now(run_io).toMilliseconds() > deadline) return error.InvalidResponse;
+                run_io.sleep(.fromMilliseconds(5), .awake) catch return error.InvalidResponse;
+            }
+            const code = try std.fmt.allocPrint(alloc,
+                \\ const hits = await recall('{s}');
+                \\ if (hits.length !== 1 || readFile('{s}') !== '{s}') return delegate.finish('wrong repository context');
+                \\ writeFile('isolated.txt', '{s}');
+                \\ const result = await bash('git add isolated.txt && git commit -m isolated');
+                \\ return delegate.finish(result.exitCode === 0 ? 'committed {s}' : result.stderr);
+            , .{ marker, if (alpha_job) "sub/base.txt" else "base.txt", marker, marker, marker });
+            defer alloc.free(code);
+            const calls = try alloc.alloc(provider_mod.ToolCall, 1);
+            errdefer alloc.free(calls);
+            calls[0] = .{
+                .id = try alloc.dupe(u8, "cross_repo"),
+                .name = try alloc.dupe(u8, "codemode"),
+                .arguments = try std.json.Stringify.valueAlloc(alloc, .{ .code = code }, .{}),
+            };
+            errdefer calls[0].deinit(alloc);
+            return .{ .model = try alloc.dupe(u8, "worker"), .text = try alloc.dupe(u8, ""), .tool_calls = calls };
+        }
+    };
+    var worker = Worker{};
+    const vtable: provider_mod.ChatProvider.VTable = .{ .complete = Worker.complete };
+    const provider: provider_mod.ChatProvider = .{ .ptr = &worker, .vtable = &vtable };
+
+    {
+        const state = try store_mod.openControlDir(allocator, io, alpha, null, opts.assistant_dir);
+        defer state.close(io);
+        var orch = try Orchestrator.init(allocator, io, state, .{ .provider = provider, .workspace = alpha, .max_workers = 2 });
+        defer orch.deinit();
+        var journal = try event_log.SessionWriter.openLazyAt(allocator, io, state, alpha, .{});
+        defer journal.close();
+        const user_off = try journal.append(.{ .user_request = .{ .text = "delegate across two repositories" } });
+        const reply_off = try journal.append(.{ .model_reply = .{ .request = user_off, .text = "Delegating", .model = "test", .kind = .codemode } });
+        const exec_off = try journal.append(.{ .execution = .{ .reply = reply_off } });
+        const cancelled = std.atomic.Value(bool).init(false);
+        const result = try codemode.execute(allocator, io,
+            \\ const inlineResult = await bash('cat sub/base.txt');
+            \\ if (inlineResult.stdout.trim() !== 'ALPHA') throw Error('wrong foreground directory');
+            \\ delegate.start({title:'Alpha job', goal:'Commit Alpha', isolation:'worktree', recipient:'user'});
+            \\ delegate.start({title:'Beta job', goal:'Commit Beta', cwd:'../beta-repo/sub', isolation:'worktree', recipient:'user'});
+            \\ return 'queued both';
+        , .{ .cancelled = &cancelled, .journal = &journal, .execution_offset = exec_off, .delegation = orch.foregroundBridge() });
+        defer result.deinit(allocator);
+        try std.testing.expect(!result.failed);
+        try std.testing.expect(std.mem.indexOf(u8, result.value, "queued both") != null);
+        try orch.startWorkers();
+        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 12000;
+        while (true) {
+            const snap = try orch.store.summarySnapshot();
+            defer snap.deinit(allocator);
+            if (snap.counts.failed > 0 or snap.counts.contact_lost > 0 or snap.counts.ready == 2) break;
+            if (std.Io.Clock.awake.now(io).toMilliseconds() > deadline) return error.TimedOut;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        for ([_][]const u8{ "dlg_1", "dlg_2" }, [_][]const u8{ "committed ALPHA", "committed BETA" }) |id, expected| {
+            const tr = (try orch.store.snapshotTranscript(id)).?;
+            defer tr.deinit(allocator);
+            try std.testing.expectEqualStrings(expected, tr.outcome);
+            try std.testing.expect(std.mem.startsWith(u8, tr.worktree_path, state_path));
+        }
+        for ([_][]const u8{ "worktrees/dlg_1", "worktrees/dlg_2" }, [_][]const u8{ "HEAD:isolated.txt", "HEAD:sub/isolated.txt" }, [_][]const u8{ "ALPHA", "BETA" }) |path, object, marker| {
+            const wt = try state.openDir(io, path, .{});
+            defer wt.close(io);
+            const contents = try testGit(wt, &.{ "git", "show", object });
+            defer allocator.free(contents);
+            try std.testing.expectEqualStrings(marker, contents);
+        }
+        for ([_]std.Io.Dir{ alpha, beta }) |repo| {
+            const changes = try testGit(repo, &.{ "git", "status", "--porcelain" });
+            defer allocator.free(changes);
+            try std.testing.expectEqualStrings("", changes);
+        }
+    }
+
+    const state = try store_mod.openControlDir(allocator, io, third, null, opts.assistant_dir);
+    defer state.close(io);
+    var restarted = try Orchestrator.init(allocator, io, state, .{ .provider = provider, .workspace = third });
+    defer restarted.deinit();
+    try std.testing.expect(restarted.isSchedulerOwner());
+    const fork = (try event_log.loadLatestSessionFork(allocator, io, state)).?;
+    defer fork.deinit(allocator);
+    const snap = try restarted.store.summarySnapshot();
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), snap.counts.ready);
+    for (snap.requests) |req| {
+        const steer = try restarted.store.steer(req.id, "Verify the isolated commit");
+        steer.deinit(allocator);
+    }
+    const queued = try restarted.store.summarySnapshot();
+    defer queued.deinit(allocator);
+    const bar = (try delegation_ui.formatWorkRow(allocator, queued, 100, false, 0, 0, false)).?;
+    defer allocator.free(bar);
+    try std.testing.expect(std.mem.indexOf(u8, bar, "2 queued") != null);
+    var list = delegation_ui.WorkListState{};
+    defer list.deinit(allocator);
+    const overlay = try delegation_ui.renderWorkListOverlay(allocator, queued, &list, 16, 100, false, 0);
+    defer overlay.deinit(allocator);
+    for ([_][]const u8{ "[alpha-repo] Alpha job", "[beta-repo] Beta job" }) |label| {
+        for (overlay.rows) |row| {
+            if (std.mem.indexOf(u8, row, label) != null) break;
+        } else return error.MissingRepositoryLabel;
+    }
+}

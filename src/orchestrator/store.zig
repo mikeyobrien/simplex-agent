@@ -7,7 +7,18 @@ const Dir = std.Io.Dir;
 const File = std.Io.File;
 const Io = std.Io;
 
-pub const orchestrator_dir_name = "orchestrator";
+pub const assistant_home = event_log.simplex_dir_name ++ "/assistant";
+
+pub fn openControlDir(allocator: Allocator, io: Io, workspace: Dir, home: ?[]const u8, override: ?[]const u8) !Dir {
+    if (override) |path| {
+        if (path.len > 0) return workspace.createDirPathOpen(io, path, .{ .permissions = .fromMode(0o700) });
+    }
+    const home_path = home orelse return error.MissingHomeDirectory;
+    if (!std.fs.path.isAbsolute(home_path)) return error.InvalidHomeDirectory;
+    const path = try std.fs.path.join(allocator, &.{ home_path, assistant_home });
+    defer allocator.free(path);
+    return workspace.createDirPathOpen(io, path, .{ .permissions = .fromMode(0o700) });
+}
 pub const store_file_name = "delegations.jsonl";
 pub const scheduler_lock_file_name = "scheduler.lock";
 pub const max_title_len: usize = 72;
@@ -189,6 +200,8 @@ pub const CreateJobOptions = struct {
     recipient_job_id: ?[]const u8 = null,
     next_action: []const u8 = "",
     location: ExecutionLocation = .local,
+    cwd: ?[]const u8 = null,
+    repo_root: ?[]const u8 = null,
     isolation: IsolationMode = .shared,
     now_ms: ?i64 = null,
 };
@@ -253,6 +266,8 @@ pub const WorkSnapshot = struct {
     recipient_kind: RecipientKind,
     recipient_job_id: ?[]u8,
     next_action: []u8,
+    cwd: ?[]u8 = null,
+    repo_root: ?[]u8 = null,
     isolation: IsolationMode = .shared,
     worktree_path: []u8,
     branch_name: []u8,
@@ -269,6 +284,8 @@ pub const WorkSnapshot = struct {
         allocator.free(self.goal);
         if (self.recipient_job_id) |r| allocator.free(r);
         allocator.free(self.next_action);
+        if (self.cwd) |cwd| allocator.free(cwd);
+        if (self.repo_root) |root| allocator.free(root);
         allocator.free(self.worktree_path);
         allocator.free(self.branch_name);
         for (self.events) |ev| ev.deinit(allocator);
@@ -286,6 +303,8 @@ pub const TranscriptSnapshot = struct {
     goal: []u8,
     state: JobState,
     location: ExecutionLocation,
+    cwd: ?[]u8 = null,
+    repo_root: ?[]u8 = null,
     isolation: IsolationMode = .shared,
     worktree_path: []u8,
     branch_name: []u8,
@@ -311,6 +330,8 @@ pub const TranscriptSnapshot = struct {
         if (self.parent_id) |p| allocator.free(p);
         allocator.free(self.title);
         allocator.free(self.goal);
+        if (self.cwd) |cwd| allocator.free(cwd);
+        if (self.repo_root) |root| allocator.free(root);
         allocator.free(self.worktree_path);
         allocator.free(self.branch_name);
         allocator.free(self.model_name);
@@ -331,6 +352,7 @@ pub const TranscriptSnapshot = struct {
 pub const ChildSummary = struct {
     id: []u8,
     numeric_id: u64,
+    repo_root: ?[]u8 = null,
     title: []u8,
     state: JobState,
     blocker_text: []u8,
@@ -339,6 +361,7 @@ pub const ChildSummary = struct {
 
     pub fn deinit(self: ChildSummary, allocator: Allocator) void {
         allocator.free(self.id);
+        if (self.repo_root) |root| allocator.free(root);
         allocator.free(self.title);
         allocator.free(self.blocker_text);
         allocator.free(self.last_progress);
@@ -349,6 +372,8 @@ pub const ChildSummary = struct {
 pub const RequestSummary = struct {
     id: []u8,
     numeric_id: u64,
+    repo_root: ?[]u8 = null,
+    cwd: ?[]u8 = null,
     title: []u8,
     effective_state: JobState,
     own_state: JobState,
@@ -376,6 +401,8 @@ pub const RequestSummary = struct {
 
     pub fn deinit(self: RequestSummary, allocator: Allocator) void {
         allocator.free(self.id);
+        if (self.repo_root) |root| allocator.free(root);
+        if (self.cwd) |cwd| allocator.free(cwd);
         allocator.free(self.title);
         allocator.free(self.model_name);
         allocator.free(self.reasoning_effort);
@@ -486,6 +513,8 @@ const JobRecord = struct {
     next_action: []u8,
     state: JobState = .queued,
     location: ExecutionLocation = .local,
+    cwd: ?[]u8 = null,
+    repo_root: ?[]u8 = null,
     isolation: IsolationMode = .shared,
     worktree_path: []u8,
     branch_name: []u8,
@@ -517,6 +546,8 @@ const JobRecord = struct {
         allocator.free(self.goal);
         if (self.recipient_job_id) |r| allocator.free(r);
         allocator.free(self.next_action);
+        if (self.cwd) |cwd| allocator.free(cwd);
+        if (self.repo_root) |root| allocator.free(root);
         allocator.free(self.worktree_path);
         allocator.free(self.branch_name);
         allocator.free(self.model_name);
@@ -699,7 +730,7 @@ fn replaceOwned(allocator: Allocator, slot: *[]u8, value: []const u8) Allocator.
 pub const Store = struct {
     allocator: Allocator,
     io: Io,
-    workspace: ?Dir = null,
+    replayed_length: u64 = 0,
     file: ?File = null,
     lock_file: ?File = null,
     is_scheduler_owner: bool = true,
@@ -718,30 +749,22 @@ pub const Store = struct {
         };
     }
 
-    pub fn open(allocator: Allocator, io: Io, workspace: Dir) !Store {
-        var self = Store{
-            .allocator = allocator,
-            .io = io,
-            .workspace = workspace,
-        };
+    pub fn open(allocator: Allocator, io: Io, dir: Dir) !Store {
+        var self = Store.initInMemory(allocator, io);
         errdefer self.deinit();
 
-        const rel_dir = event_log.simplex_dir_name ++ "/" ++ orchestrator_dir_name;
-        try workspace.createDirPath(io, rel_dir);
-
-        const lock_rel_path = rel_dir ++ "/" ++ scheduler_lock_file_name;
-        const lock_file = try workspace.createFile(io, lock_rel_path, .{
+        const lock_file = try dir.createFile(io, scheduler_lock_file_name, .{
             .read = true,
             .truncate = false,
+            .permissions = .fromMode(0o600),
         });
         self.lock_file = lock_file;
-        const locked = lock_file.tryLock(io, .exclusive) catch false;
-        self.is_scheduler_owner = locked;
+        self.is_scheduler_owner = try lock_file.tryLock(io, .exclusive);
 
-        const rel_path = rel_dir ++ "/" ++ store_file_name;
-        const file = try workspace.createFile(io, rel_path, .{
+        const file = try dir.createFile(io, store_file_name, .{
             .read = true,
             .truncate = false,
+            .permissions = .fromMode(0o600),
         });
         self.file = file;
 
@@ -750,6 +773,29 @@ pub const Store = struct {
             try self.reconcileOnStartup();
         }
         return self;
+    }
+
+    pub fn refreshObserver(self: *Store) !bool {
+        if (self.is_scheduler_owner) return false;
+        const file = self.file orelse return false;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (try file.length(self.io) == self.replayed_length) return false;
+
+        var replay = Store.initInMemory(self.allocator, self.io);
+        replay.is_scheduler_owner = false;
+        replay.file = file;
+        defer {
+            replay.file = null;
+            replay.deinit();
+        }
+        try replay.replayAndTruncatePartialTail();
+        std.mem.swap(std.ArrayList(JobRecord), &self.jobs, &replay.jobs);
+        self.next_numeric_id = replay.next_numeric_id;
+        self.had_clean_shutdown = replay.had_clean_shutdown;
+        self.replayed_length = replay.replayed_length;
+        self.bumpVersion();
+        return true;
     }
 
     pub fn closeCleanly(self: *Store) void {
@@ -843,6 +889,7 @@ pub const Store = struct {
     }
 
     pub fn createJob(self: *Store, opts: CreateJobOptions) !AuthorizedRef {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -886,6 +933,10 @@ pub const Store = struct {
         const owned_next = try sanitizePublicText(self.allocator, if (opts.next_action.len > 0) opts.next_action else default_next);
         errdefer self.allocator.free(owned_next);
 
+        const owned_cwd = if (opts.cwd) |cwd| try self.allocator.dupe(u8, cwd) else null;
+        errdefer if (owned_cwd) |cwd| self.allocator.free(cwd);
+        const owned_root = if (opts.repo_root) |root| try self.allocator.dupe(u8, root) else null;
+        errdefer if (owned_root) |root| self.allocator.free(root);
         var rec = JobRecord{
             .id = owned_id,
             .numeric_id = numeric_id,
@@ -897,21 +948,23 @@ pub const Store = struct {
             .next_action = owned_next,
             .state = .queued,
             .location = opts.location,
+            .cwd = owned_cwd,
+            .repo_root = owned_root,
             .isolation = opts.isolation,
-            .worktree_path = try self.allocator.dupe(u8, ""),
-            .branch_name = try self.allocator.dupe(u8, ""),
-            .model_name = try self.allocator.dupe(u8, ""),
-            .reasoning_effort = try self.allocator.dupe(u8, ""),
+            .worktree_path = &.{},
+            .branch_name = &.{},
+            .model_name = &.{},
+            .reasoning_effort = &.{},
             .created_at_ms = now_ms,
             .updated_at_ms = now_ms,
             .last_contact_ms = now_ms,
-            .waiting_reason = try self.allocator.dupe(u8, ""),
-            .blocker_text = try self.allocator.dupe(u8, ""),
-            .last_progress = try self.allocator.dupe(u8, ""),
-            .outcome = try self.allocator.dupe(u8, ""),
-            .last_steer_text = try self.allocator.dupe(u8, ""),
+            .waiting_reason = &.{},
+            .blocker_text = &.{},
+            .last_progress = &.{},
+            .outcome = &.{},
+            .last_steer_text = &.{},
         };
-        errdefer rec.deinit(self.allocator);
+        errdefer rec.events.deinit(self.allocator);
 
         const req_ev = TranscriptEvent{
             .kind = .request,
@@ -919,26 +972,24 @@ pub const Store = struct {
             .rev = 0,
             .text = try self.allocator.dupe(u8, rec.goal),
         };
+        errdefer self.allocator.free(req_ev.text);
         try rec.events.append(self.allocator, req_ev);
 
-        try self.jobs.append(self.allocator, rec);
+        const ref_id = try self.allocator.dupe(u8, rec.id);
+        errdefer self.allocator.free(ref_id);
+        const ref_title = try self.allocator.dupe(u8, rec.title);
+        errdefer self.allocator.free(ref_title);
+        try self.jobs.ensureUnusedCapacity(self.allocator, 1);
+        if (persist) try self.persistJobCreatedLocked(&rec);
+        self.jobs.appendAssumeCapacity(rec);
         self.next_numeric_id += 1;
-
-        const saved = &self.jobs.items[self.jobs.items.len - 1];
-        if (persist) {
-            try self.persistJobCreatedLocked(saved);
-        }
         self.bumpVersion();
 
-        return .{
-            .id = try self.allocator.dupe(u8, saved.id),
-            .numeric_id = saved.numeric_id,
-            .title = try self.allocator.dupe(u8, saved.title),
-            .state = saved.state,
-        };
+        return .{ .id = ref_id, .numeric_id = numeric_id, .title = ref_title, .state = rec.state };
     }
 
     pub fn appendEvent(self: *Store, id_or_handle: []const u8, kind: EventKind, raw_text: []const u8) !bool {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -964,6 +1015,7 @@ pub const Store = struct {
     }
 
     pub fn heartbeat(self: *Store, id_or_handle: []const u8, progress_text: ?[]const u8) !bool {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -983,6 +1035,7 @@ pub const Store = struct {
     }
 
     pub fn setJobWorktree(self: *Store, id_or_handle: []const u8, worktree_path: []const u8, branch_name: []const u8) !bool {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -997,6 +1050,7 @@ pub const Store = struct {
     }
 
     pub fn setJobModel(self: *Store, id_or_handle: []const u8, model_name: []const u8, reasoning_effort: []const u8) !bool {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1018,6 +1072,7 @@ pub const Store = struct {
     }
 
     pub fn cancelJob(self: *Store, id_or_handle: []const u8) ![]u8 {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1057,6 +1112,7 @@ pub const Store = struct {
     }
 
     pub fn markStaleRunningJobs(self: *Store, stale_after_ms: i64) ![][]u8 {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1092,6 +1148,7 @@ pub const Store = struct {
     }
 
     pub fn claimNextQueued(self: *Store) !?WorkSnapshot {
+        if (!self.is_scheduler_owner) return null;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1170,6 +1227,8 @@ pub const Store = struct {
             .recipient_kind = j.recipient_kind,
             .recipient_job_id = if (j.recipient_job_id) |r| try self.allocator.dupe(u8, r) else null,
             .next_action = try self.allocator.dupe(u8, j.next_action),
+            .cwd = if (j.cwd) |cwd| try self.allocator.dupe(u8, cwd) else null,
+            .repo_root = if (j.repo_root) |root| try self.allocator.dupe(u8, root) else null,
             .isolation = j.isolation,
             .worktree_path = try self.allocator.dupe(u8, j.worktree_path),
             .branch_name = try self.allocator.dupe(u8, j.branch_name),
@@ -1187,6 +1246,7 @@ pub const Store = struct {
         captured_rev: u64,
         outcome: StepOutcome,
     ) !StepApplyResult {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1270,9 +1330,15 @@ pub const Store = struct {
                 const parent_id_copy = try self.allocator.dupe(u8, self.jobs.items[idx].id);
                 defer self.allocator.free(parent_id_copy);
 
+                const cwd = job.cwd;
+                const repo_root = job.repo_root;
+                const isolation = job.isolation;
                 for (specs) |spec| {
                     const child = try self.createJobLocked(.{
                         .parent_id = parent_id_copy,
+                        .cwd = cwd,
+                        .repo_root = repo_root,
+                        .isolation = isolation,
                         .title = spec.title,
                         .goal = spec.goal,
                         .recipient_kind = .delegation,
@@ -1417,6 +1483,7 @@ pub const Store = struct {
     }
 
     pub fn steer(self: *Store, id_or_handle: []const u8, raw_instruction: []const u8) !SteerReceipt {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1468,6 +1535,7 @@ pub const Store = struct {
     }
 
     pub fn answerAtRevision(self: *Store, id_or_handle: []const u8, expected_rev: ?u64, raw_answer: []const u8) !SteerReceipt {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1507,6 +1575,7 @@ pub const Store = struct {
     }
 
     pub fn markSeen(self: *Store, id_or_handle: []const u8) !bool {
+        if (!self.is_scheduler_owner) return false;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1521,6 +1590,7 @@ pub const Store = struct {
     }
 
     pub fn markHandled(self: *Store, id_or_handle: []const u8) !bool {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1535,6 +1605,7 @@ pub const Store = struct {
     }
 
     pub fn markHandledByAgent(self: *Store, id_or_handle: []const u8) ![]u8 {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1569,6 +1640,7 @@ pub const Store = struct {
     }
 
     pub fn revokeAccess(self: *Store, id_or_handle: []const u8) !bool {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1623,6 +1695,8 @@ pub const Store = struct {
             .goal = try self.allocator.dupe(u8, j.goal),
             .state = j.state,
             .location = j.location,
+            .cwd = if (j.cwd) |cwd| try self.allocator.dupe(u8, cwd) else null,
+            .repo_root = if (j.repo_root) |root| try self.allocator.dupe(u8, root) else null,
             .isolation = j.isolation,
             .worktree_path = try self.allocator.dupe(u8, j.worktree_path),
             .branch_name = try self.allocator.dupe(u8, j.branch_name),
@@ -1675,6 +1749,7 @@ pub const Store = struct {
     }
 
     pub fn claimReadyHandoff(self: *Store, allocator: Allocator, event: ReadyHandoff) !?HandoffMessage {
+        if (!self.is_scheduler_owner) return null;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1714,6 +1789,7 @@ pub const Store = struct {
     }
 
     pub fn finishReadyReport(self: *Store, event: ReadyHandoff) !bool {
+        if (!self.is_scheduler_owner) return false;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const idx = self.findJobIndexLocked(event.id) orelse return false;
@@ -1750,6 +1826,7 @@ pub const Store = struct {
     }
 
     pub fn takePendingMainFollowOns(self: *Store) ![]MainFollowOn {
+        if (!self.is_scheduler_owner) return self.allocator.alloc(MainFollowOn, 0);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1827,6 +1904,7 @@ pub const Store = struct {
                 try child_list.append(self.allocator, .{
                     .id = try self.allocator.dupe(u8, k.id),
                     .numeric_id = k.numeric_id,
+                    .repo_root = if (k.repo_root) |root| try self.allocator.dupe(u8, root) else null,
                     .title = try self.allocator.dupe(u8, k.title),
                     .state = k.state,
                     .blocker_text = try self.allocator.dupe(u8, k.blocker_text),
@@ -1875,6 +1953,8 @@ pub const Store = struct {
                 .id = try self.allocator.dupe(u8, j.id),
                 .numeric_id = j.numeric_id,
                 .title = try self.allocator.dupe(u8, j.title),
+                .cwd = if (j.cwd) |cwd| try self.allocator.dupe(u8, cwd) else null,
+                .repo_root = if (j.repo_root) |root| try self.allocator.dupe(u8, root) else null,
                 .effective_state = effective_state,
                 .own_state = j.state,
                 .location = j.location,
@@ -2020,6 +2100,8 @@ pub const Store = struct {
             .recipient_job_id = j.recipient_job_id,
             .next_action = j.next_action,
             .location = @tagName(j.location),
+            .cwd = j.cwd,
+            .repo_root = j.repo_root,
             .isolation = j.isolation.name(),
             .created_at_ms = j.created_at_ms,
         }, .{});
@@ -2093,6 +2175,7 @@ pub const Store = struct {
     fn replayAndTruncatePartialTail(self: *Store) !void {
         const file = self.file orelse return;
         const file_len = try file.length(self.io);
+        self.replayed_length = file_len;
         if (file_len == 0) return;
 
         const raw = try self.allocator.alloc(u8, @intCast(file_len));
@@ -2109,8 +2192,10 @@ pub const Store = struct {
         var valid_end: usize = 0;
         while (pos < content.len) {
             const nl = std.mem.indexOfScalarPos(u8, content, pos, '\n') orelse {
-                try file.setLength(self.io, valid_end);
-                try file.sync(self.io);
+                if (self.is_scheduler_owner) {
+                    try file.setLength(self.io, valid_end);
+                    try file.sync(self.io);
+                }
                 break;
             };
             const line = content[pos..nl];
@@ -2173,6 +2258,8 @@ pub const Store = struct {
                 .recipient_job_id = if (recipient_job_id) |r| try self.allocator.dupe(u8, r) else null,
                 .next_action = try self.allocator.dupe(u8, next_action),
                 .location = location,
+                .cwd = if (getOptionalString(obj, "cwd")) |cwd| try self.allocator.dupe(u8, cwd) else null,
+                .repo_root = if (getOptionalString(obj, "repo_root")) |root| try self.allocator.dupe(u8, root) else null,
                 .isolation = isolation,
                 .worktree_path = try self.allocator.dupe(u8, ""),
                 .branch_name = try self.allocator.dupe(u8, ""),
@@ -2335,7 +2422,7 @@ test "store persists jobs, truncates interrupted final record, reconciles Friday
         const claimed3 = (try store.claimNextQueued()).?;
         defer claimed3.deinit(allocator);
 
-        const raw_file = try tmp.dir.openFile(io, ".simplex/orchestrator/delegations.jsonl", .{ .mode = .read_write });
+        const raw_file = try tmp.dir.openFile(io, store_file_name, .{ .mode = .read_write });
         defer raw_file.close(io);
         const end = try raw_file.length(io);
         try raw_file.writePositionalAll(io, "{\"crc32\":123,\"data\":{\"record\":\"partial_cut", end);
@@ -2536,6 +2623,13 @@ test "scheduler lock prevents second Store instance from clobbering running jobs
         const snap = (try observer.snapshotTranscript(ref.id)).?;
         defer snap.deinit(allocator);
         try std.testing.expectEqual(JobState.running, snap.state);
+        try std.testing.expectError(error.OrchestratorReadOnly, observer.createJob(.{ .goal = "Do not queue" }));
+        try std.testing.expect(!(try observer.refreshObserver()));
+        try std.testing.expect(try owner.heartbeat(ref.id, "Update from scheduler"));
+        try std.testing.expect(try observer.refreshObserver());
+        const updated = (try observer.snapshotTranscript(ref.id)).?;
+        defer updated.deinit(allocator);
+        try std.testing.expectEqualStrings("Update from scheduler", updated.last_progress);
         observer.closeCleanly();
     }
 
@@ -2575,7 +2669,7 @@ test "heartbeat persists lightweight delta records and ticker strips inline mark
         try std.testing.expect(std.mem.indexOf(u8, snap.ticker_items[0], "Ready running zig build test") != null);
     }
 
-    const log_bytes = try tmp.dir.readFileAlloc(io, ".simplex/orchestrator/delegations.jsonl", allocator, .limited(64 * 1024));
+    const log_bytes = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(64 * 1024));
     defer allocator.free(log_bytes);
     try std.testing.expect(std.mem.indexOf(u8, log_bytes, "\"record\":\"job_heartbeat\"") != null);
 

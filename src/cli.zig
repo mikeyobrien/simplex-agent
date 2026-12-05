@@ -216,6 +216,7 @@ pub const ChatFlags = struct {
     prompt: ?[]const u8 = null,
     max_steps: ?usize = null,
     orchestrator: ?bool = null,
+    assistant_dir: ?[]const u8 = null,
 };
 
 pub const EffectiveOptions = struct {
@@ -227,6 +228,7 @@ pub const EffectiveOptions = struct {
     effort: provider_mod.ReasoningEffort,
     max_steps: ?usize = null,
     orchestrator: bool = false,
+    assistant_dir: ?[]const u8 = null,
 };
 
 pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
@@ -323,6 +325,11 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
             const trimmed = std.mem.trim(u8, raw, " \t\r\n");
             const parsed = std.fmt.parseInt(usize, trimmed, 10) catch return null;
             flags.max_steps = parsed;
+            continue;
+        }
+        if (consumeFlagValue(args, &i, "--assistant-dir")) |raw| {
+            if (std.mem.trim(u8, raw, " \t\r\n").len == 0 or std.mem.startsWith(u8, raw, "--")) return null;
+            flags.assistant_dir = raw;
             continue;
         }
         if (std.mem.eql(u8, args[i], "+orchestrator") or std.mem.eql(u8, args[i], "--orchestrator")) {
@@ -427,6 +434,7 @@ pub fn resolveEffectiveOptions(
         .effort = effort,
         .max_steps = max_steps,
         .orchestrator = orchestrator,
+        .assistant_dir = flags.assistant_dir orelse environ_map.get("SIMPLEX_ASSISTANT_DIR"),
     };
 }
 
@@ -1026,6 +1034,7 @@ pub fn runAuthCommand(
             \\Usage:
             \\  simplex-agent                              Start interactive chat
             \\  simplex-agent --orchestrator               Start interactive chat in orchestrator mode (alias: +orchestrator)
+            \\  simplex-agent --assistant-dir <path>        Override the orchestrator state directory
             \\  simplex-agent --version / -V               Show version and exit
             \\  simplex-agent --help / -h                  Show this help message and exit
             \\  simplex-agent --layout <mode>              Set layout (plain, clauses, codeshape, calm)
@@ -1062,6 +1071,7 @@ pub fn runAuthCommand(
             \\  SIMPLEX_EFFORT=none|minimal|low|medium|high|max
             \\  SIMPLEX_MAX_STEPS=<n>
             \\  SIMPLEX_ORCHESTRATOR=on|off
+            \\  SIMPLEX_ASSISTANT_DIR=/path/to/state    Override ~/.simplex/assistant (or --assistant-dir <path>)
             \\  SIMPLEX_HOME=/path/to/global/simplex/dir
             \\  SIMPLEX_AGENTS_FILE=/path/to/extra/AGENTS.md
             \\
@@ -1396,4 +1406,17 @@ test "resolveWorkerModel discovers an advertised model for fallback providers an
     defer override_prov.deinit();
     try std.testing.expect(try override_prov.resolveWorkerModel(allocator, &env, agy_gemini_cfg.model));
     try std.testing.expectEqualStrings("explicit-worker-model", override_prov.modelName());
+}
+
+test "assistant directory flag takes precedence over the environment" {
+    const allocator = std.testing.allocator;
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    const cfg = config_mod.LoadedConfig{};
+    try env.put("SIMPLEX_ASSISTANT_DIR", "/env/state");
+    try std.testing.expectEqualStrings("/env/state", resolveEffectiveOptions(.{}, &env, &cfg).assistant_dir.?);
+    const flags = parseChatFlags(&.{ "--orchestrator", "--assistant-dir", "./cli-state" }).?;
+    try std.testing.expectEqualStrings("./cli-state", resolveEffectiveOptions(flags, &env, &cfg).assistant_dir.?);
+    try std.testing.expect(parseChatFlags(&.{"--assistant-dir"}) == null);
+    try std.testing.expect(parseChatFlags(&.{"--assistant-dir="}) == null);
 }

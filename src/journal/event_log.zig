@@ -1379,6 +1379,7 @@ pub const SessionWriter = struct {
     allocator: Allocator,
     io: Io,
     workspace: Dir,
+    execution_workspace: Dir,
     log: ?Log = null,
     session: Offset = 0,
     cwd: []u8 = &.{},
@@ -1399,10 +1400,16 @@ pub const SessionWriter = struct {
     }
 
     pub fn openLazyWithMeta(allocator: Allocator, io: Io, workspace: Dir, meta: SessionStart) !SessionWriter {
-        const ws_dir = try workspace.openDir(io, ".", .{ .iterate = true });
+        return openLazyAt(allocator, io, workspace, workspace, meta);
+    }
+
+    pub fn openLazyAt(allocator: Allocator, io: Io, storage: Dir, execution_workspace: Dir, meta: SessionStart) !SessionWriter {
+        const ws_dir = try storage.openDir(io, ".", .{ .iterate = true });
         errdefer ws_dir.close(io);
 
-        const ws = try detectWorkspaceMeta(allocator, io, ws_dir);
+        const exec_dir = try execution_workspace.openDir(io, ".", .{});
+        errdefer exec_dir.close(io);
+        const ws = try detectWorkspaceMeta(allocator, io, exec_dir);
         errdefer ws.deinit(allocator);
 
         const pending = try OwnedPendingMeta.fromSessionStart(allocator, meta);
@@ -1410,6 +1417,7 @@ pub const SessionWriter = struct {
             .allocator = allocator,
             .io = io,
             .workspace = ws_dir,
+            .execution_workspace = exec_dir,
             .log = null,
             .session = 0,
             .cwd = ws.cwd,
@@ -1452,6 +1460,7 @@ pub const SessionWriter = struct {
             l.close();
             self.log = null;
         }
+        self.execution_workspace.close(self.io);
         self.workspace.close(self.io);
     }
 

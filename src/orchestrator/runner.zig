@@ -1,5 +1,7 @@
 const std = @import("std");
 const codemode_mod = @import("../agent/codemode.zig");
+const instructions = @import("../instructions.zig");
+const mcp_config = @import("../mcp/config.zig");
 const mcp_manager = @import("../mcp/manager.zig");
 const provider_mod = @import("../providers/provider.zig");
 const store_mod = @import("store.zig");
@@ -29,10 +31,11 @@ pub const default_stale_contact_ms: i64 = 10 * 60 * 1000;
 pub const foreground_system_prompt =
     "Simplex orchestrator mode is active. This single native chat owns the conversation; delegations own background work. " ++
     "Answer short, predictable questions inline (treat 15 seconds as a ceiling for foreground work, not a delay before handing off). " ++
-    "For investigations, multi-step delegations, or uncertain work, call codemode with delegate.start({ title, goal, recipient, nextAction, isolation }) " ++
+    "For investigations, multi-step delegations, or uncertain work, call codemode with delegate.start({ title, goal, cwd, recipient, nextAction, isolation }) " ++
     "and immediately acknowledge the handoff using the returned [[delegation:<id>]] reference token so control returns to the composer. " ++
     "Omit recipient or use 'main_thread' (alias 'main') to report in this conversation. Use 'user' for direct user review, or an existing delegation ID to send evidence to that delegation. " ++
     "You can also use recipient: 'delegation' (alias 'job') with recipientDelegationId set to that ID. " ++
+    "Use cwd to target a different directory (absolute or relative to the launch directory); omit it to work in the launch directory. " ++
     "Use isolation: 'worktree' for parallel code-editing delegations so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'read-only' for audits. " ++
     "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.done(id) (for contact_lost, failed, or paused delegations), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
     "Report delegation_ready results in your final response with their exact [[delegation:id]] reference. Ready delegations clear only after that report is displayed. Use delegate.steer(id, instruction) for rework. Report delegation_failed without hiding it. Worker questions appear directly for the user; never infer or submit approval. " ++
@@ -51,6 +54,8 @@ pub const RunnerOptions = struct {
     provider: ChatProvider,
     model_name: []const u8 = "",
     workspace: ?std.Io.Dir = null,
+    default_cwd: ?[]const u8 = null,
+    assistant_dir: ?std.Io.Dir = null,
     environ_map: ?*const std.process.Environ.Map = null,
     mcp: ?*mcp_manager.Manager = null,
     reasoning_effort: ?provider_mod.ReasoningEffort = null,
@@ -495,10 +500,10 @@ pub const Orchestrator = struct {
     model_name_owned: ?[]u8 = null,
     serialize_provider_calls: bool = false,
 
-    pub fn init(allocator: Allocator, io: Io, workspace: std.Io.Dir, opts: RunnerOptions) !Orchestrator {
-        var store = try Store.open(allocator, io, workspace);
-        errdefer store.deinit();
-        return initWithStore(allocator, io, store, opts);
+    pub fn init(allocator: Allocator, io: Io, assistant_dir: std.Io.Dir, options: RunnerOptions) !Orchestrator {
+        var opts = options;
+        opts.assistant_dir = assistant_dir;
+        return initWithStore(allocator, io, try Store.open(allocator, io, assistant_dir), opts);
     }
 
     pub fn initInMemory(allocator: Allocator, io: Io, opts: RunnerOptions) Orchestrator {
@@ -718,6 +723,7 @@ pub const Orchestrator = struct {
         method: []const u8,
         args: []const std.json.Value,
     ) error{OutOfMemory}!DelegationCallResult {
+        _ = self.store.refreshObserver() catch {};
         if (std.mem.eql(u8, method, "start")) {
             return self.handleDelegateStart(allocator, args);
         }
@@ -769,6 +775,12 @@ pub const Orchestrator = struct {
                 if (obj.get("nextAction")) |nv| {
                     if (nv == .string) opts.next_action = nv.string;
                 }
+                if (obj.get("cwd")) |cv| {
+                    if (cv != .string or std.mem.trim(u8, cv.string, " \t\r\n").len == 0 or std.mem.indexOfScalar(u8, cv.string, 0) != null) {
+                        return delegateStartTypeError(allocator, "cwd must be a non-empty directory path string");
+                    }
+                    opts.cwd = cv.string;
+                }
                 const recipient = obj.get("recipient");
                 if (recipient) |rv| {
                     if (rv != .string) return delegateStartTypeError(allocator, "recipient must be a string");
@@ -807,8 +819,26 @@ pub const Orchestrator = struct {
         if (std.mem.trim(u8, opts.goal, " \t\r\n").len == 0) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start goal must not be empty"), .is_type_error = true } };
         }
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd = opts.cwd orelse self.opts.default_cwd orelse ".";
+        const launch_dir = self.opts.workspace orelse std.Io.Dir.cwd();
+        const dir = launch_dir.openDir(self.io, cwd, .{}) catch {
+            return delegateStartTypeError(allocator, "cwd must name an accessible directory");
+        };
+        defer dir.close(self.io);
+        const path_len = dir.realPath(self.io, &path_buf) catch {
+            return delegateStartTypeError(allocator, "could not resolve cwd to an absolute path");
+        };
+        opts.cwd = path_buf[0..path_len];
+        const project_dirs = try instructions.collectProjectDirs(allocator, self.io, opts.cwd.?);
+        defer {
+            for (project_dirs) |path| allocator.free(path);
+            allocator.free(project_dirs);
+        }
+        opts.repo_root = project_dirs[0];
         const created = self.store.createJob(opts) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.OrchestratorReadOnly => return .{ .err = .{ .message = try allocator.dupe(u8, "The active orchestrator owns this assistant directory; this session is read-only for delegations.") } },
             error.MissingRecipientDelegationId => return delegateStartTypeError(allocator, "recipient 'delegation' (alias 'job') requires recipientDelegationId"),
             error.UnknownRecipientDelegation => return .{ .err = .{
                 .message = try std.fmt.allocPrint(allocator, "unknown recipient '{s}': use 'main_thread', 'user', or an existing delegation ID", .{opts.recipient_job_id.?}),
@@ -869,6 +899,7 @@ pub const Orchestrator = struct {
             handle: []u8,
             reference: []u8,
             title: []const u8,
+            cwd: ?[]const u8,
             state: []const u8,
             model: []const u8,
             thinking: []const u8,
@@ -896,6 +927,7 @@ pub const Orchestrator = struct {
                 .handle = try std.fmt.allocPrint(allocator, "#{d}", .{req.numeric_id}),
                 .reference = try std.fmt.allocPrint(allocator, "[[delegation:{s}]]", .{req.id}),
                 .title = req.title,
+                .cwd = req.cwd,
                 .state = req.effective_state.shortLabel(),
                 .model = req.model_name,
                 .thinking = req.reasoning_effort,
@@ -945,6 +977,7 @@ pub const Orchestrator = struct {
             .recipient = tr.recipient,
             .nextAction = tr.next_action,
             .isolation = @tagName(tr.isolation),
+            .cwd = tr.cwd,
             .worktreePath = tr.worktree_path,
             .branchName = tr.branch_name,
             .rev = tr.rev,
@@ -1023,7 +1056,12 @@ pub const Orchestrator = struct {
         defer snap.deinit(self.allocator);
         self.signalWake();
 
-        try self.runWorkSnapshot(snap);
+        self.runWorkSnapshot(snap) catch |err| {
+            if (self.shutdown.load(.acquire)) return false;
+            const msg = try std.fmt.allocPrint(self.allocator, "Worker failed ({s}).", .{@errorName(err)});
+            defer self.allocator.free(msg);
+            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
+        };
         self.signalWake();
         return true;
     }
@@ -1040,48 +1078,49 @@ pub const Orchestrator = struct {
         }
     };
 
-    fn prepareJobWorktree(self: *Orchestrator, snap: WorkSnapshot) !?PreparedWorktree {
+    fn prepareJobWorktree(self: *Orchestrator, snap: WorkSnapshot, target: ?std.Io.Dir) !?PreparedWorktree {
         if (snap.isolation != .worktree) return null;
-        const ws = self.opts.workspace orelse return error.WorkspaceRequiredForWorktree;
+        const ws = target orelse return error.WorkspaceRequiredForWorktree;
+        const state_dir = self.opts.assistant_dir orelse return error.AssistantDirectoryRequiredForWorktree;
 
         if (snap.worktree_path.len > 0) {
-            const dir = ws.openDir(self.io, snap.worktree_path, .{}) catch return error.WorktreeOpenFailed;
+            const dir = try state_dir.openDir(self.io, snap.worktree_path, .{});
             errdefer dir.close(self.io);
+            const path = try self.allocator.dupe(u8, snap.worktree_path);
+            errdefer self.allocator.free(path);
             return .{
                 .dir = dir,
-                .path = try self.allocator.dupe(u8, snap.worktree_path),
+                .path = path,
                 .branch = try self.allocator.dupe(u8, snap.branch_name),
             };
         }
 
-        const wt_parent = ".simplex/orchestrator/worktrees";
-        ws.createDirPath(self.io, wt_parent) catch return error.WorktreeCreateFailed;
-        const rel_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ wt_parent, snap.id });
-        errdefer self.allocator.free(rel_path);
+        const worktrees = try state_dir.createDirPathOpen(self.io, "worktrees", .{ .permissions = .fromMode(0o700) });
+        defer worktrees.close(self.io);
+        var parent_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const parent_len = try worktrees.realPath(self.io, &parent_buf);
+        const path = try std.fs.path.join(self.allocator, &.{ parent_buf[0..parent_len], snap.id });
+        errdefer self.allocator.free(path);
         const branch = try std.fmt.allocPrint(self.allocator, "simplex/{s}", .{snap.id});
         errdefer self.allocator.free(branch);
 
         const spawn_cwd: std.process.Child.Cwd = if (ws.handle != std.Io.Dir.cwd().handle) .{ .dir = ws } else .inherit;
-        var child = std.process.spawn(self.io, .{
-            .argv = &.{ "git", "worktree", "add", "-b", branch, rel_path, "HEAD" },
+        var child = try std.process.spawn(self.io, .{
+            .argv = &.{ "git", "worktree", "add", "-b", branch, path, "HEAD" },
             .cwd = spawn_cwd,
             .environ_map = self.opts.environ_map,
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,
-        }) catch return error.WorktreeCreateFailed;
-        const term = child.wait(self.io) catch return error.WorktreeCreateFailed;
-        const ok = switch (term) {
-            .exited => |code| code == 0,
-            else => false,
-        };
-        if (!ok) return error.WorktreeCreateFailed;
+        });
+        defer child.kill(self.io);
+        const term = try child.wait(self.io);
+        if (term != .exited or term.exited != 0) return error.WorktreeCreateFailed;
 
-        _ = try self.store.setJobWorktree(snap.id, rel_path, branch);
-        const dir = ws.openDir(self.io, rel_path, .{}) catch return error.WorktreeOpenFailed;
+        _ = try self.store.setJobWorktree(snap.id, path, branch);
         return .{
-            .dir = dir,
-            .path = rel_path,
+            .dir = try worktrees.openDir(self.io, snap.id, .{}),
+            .path = path,
             .branch = branch,
         };
     }
@@ -1103,7 +1142,19 @@ pub const Orchestrator = struct {
         try self.registerActiveJob(snap.id, &job_cancel);
         defer self.unregisterActiveJob(&job_cancel);
 
-        var maybe_wt = self.prepareJobWorktree(snap) catch |err| {
+        const target_dir = if (snap.cwd) |path| std.Io.Dir.cwd().openDir(self.io, path, .{}) catch {
+            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "The delegation's target directory is no longer accessible." });
+            return;
+        } else null;
+        defer if (target_dir) |dir| dir.close(self.io);
+        const target = target_dir orelse self.opts.workspace;
+        const repo_dir = if (snap.repo_root) |root| std.Io.Dir.cwd().openDir(self.io, root, .{}) catch {
+            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "The delegation's repository is no longer accessible." });
+            return;
+        } else null;
+        defer if (repo_dir) |dir| dir.close(self.io);
+
+        var maybe_wt = self.prepareJobWorktree(snap, target) catch |err| {
             const msg = try std.fmt.allocPrint(self.allocator, "Worktree isolation setup failed ({s}).", .{@errorName(err)});
             defer self.allocator.free(msg);
             _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
@@ -1111,7 +1162,15 @@ pub const Orchestrator = struct {
         };
         defer if (maybe_wt) |*wt| wt.deinit(self.allocator, self.io);
 
-        const worker_workspace: ?std.Io.Dir = if (maybe_wt) |wt| wt.dir else self.opts.workspace;
+        const worktree_subdir = if (maybe_wt != null and snap.repo_root != null and snap.cwd != null and snap.cwd.?.len > snap.repo_root.?.len)
+            maybe_wt.?.dir.openDir(self.io, std.mem.trimStart(u8, snap.cwd.?[snap.repo_root.?.len..], "/"), .{}) catch {
+                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "The target subdirectory does not exist in the managed worktree." });
+                return;
+            }
+        else
+            null;
+        defer if (worktree_subdir) |dir| dir.close(self.io);
+        const worker_workspace: ?std.Io.Dir = if (worktree_subdir) |dir| dir else if (maybe_wt) |wt| wt.dir else target;
         const effective_wt_path = if (maybe_wt) |wt| wt.path else snap.worktree_path;
         const effective_branch = if (maybe_wt) |wt| wt.branch else snap.branch_name;
 
@@ -1121,9 +1180,32 @@ pub const Orchestrator = struct {
             messages.deinit(self.allocator);
         }
 
+        const global_dir = if (self.opts.environ_map) |env| try instructions.resolveGlobalDir(self.allocator, env) else null;
+        defer if (global_dir) |path| self.allocator.free(path);
+        const loaded = if (snap.cwd) |cwd| try instructions.load(self.allocator, self.io, worker_system_prompt, .{
+            .cwd = cwd,
+            .global_dir = global_dir,
+            .extra_file = if (self.opts.environ_map) |env| env.get("SIMPLEX_AGENTS_FILE") orelse env.get("SIMPLEX_INSTRUCTIONS_FILE") else null,
+        }) else null;
+        defer if (loaded) |ins| ins.deinit(self.allocator);
+
+        var job_mcp = if (snap.cwd) |cwd| try mcp_manager.Manager.init(
+            self.allocator,
+            self.io,
+            try mcp_config.load(self.allocator, self.io, global_dir, snap.repo_root orelse cwd),
+            null,
+            self.opts.environ_map,
+            worker_workspace,
+        ) else null;
+        defer if (job_mcp) |*mgr| mgr.deinit();
+        if (job_mcp) |*m| m.blob_workspace = self.opts.assistant_dir;
+        const mgr = if (job_mcp) |*m| m else self.opts.mcp;
+        const inventory = if (mgr) |m| try m.formatPromptInventory(self.allocator) else null;
+        defer if (inventory) |inv| self.allocator.free(inv);
+        const prompt = if (loaded) |ins| ins.system_prompt else worker_system_prompt;
         try messages.append(self.allocator, .{
             .role = .system,
-            .content = try self.allocator.dupe(u8, worker_system_prompt),
+            .content = if (inventory) |inv| try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ prompt, inv }) else try self.allocator.dupe(u8, prompt),
         });
         try messages.append(self.allocator, .{
             .role = .user,
@@ -1326,11 +1408,13 @@ pub const Orchestrator = struct {
 
                 const exec_res = codemode_mod.execute(self.allocator, self.io, code, .{
                     .workspace = worker_workspace,
+                    .recall_workspace = repo_dir orelse target,
+                    .blob_workspace = self.opts.assistant_dir,
                     .environ_map = self.opts.environ_map,
                     .call_id = tc.id,
                     .cancelled = &job_cancel,
                     .observer = host_obs.observer(),
-                    .mcp = self.opts.mcp,
+                    .mcp = mgr,
                     .delegation = action_state.bridge(),
                 }) catch |err| {
                     if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
@@ -1546,6 +1630,7 @@ fn formatWorkerContext(allocator: Allocator, snap: WorkSnapshot, worktree_path: 
     try out.print(allocator, "Recipient: {s}", .{snap.recipient_kind.label()});
     if (snap.recipient_job_id) |rid| try out.print(allocator, " ({s})", .{rid});
     try out.print(allocator, "\nNext action: {s}\n", .{snap.next_action});
+    if (snap.cwd) |cwd| try out.print(allocator, "Target directory: {s}\n", .{cwd});
     try out.print(allocator, "Isolation: {s}\n", .{@tagName(snap.isolation)});
     if (snap.isolation == .readonly) {
         try out.appendSlice(allocator, "Readonly isolation is active: do not modify repository files.\n");
@@ -2280,7 +2365,10 @@ test "worktree isolation runs worker inside a dedicated git worktree without pol
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
     defer scripted.deinit();
 
+    const state = try tmp.dir.createDirPathOpen(io, "assistant", .{});
+    defer state.close(io);
     var orch = Orchestrator.initInMemory(allocator, io, .{
+        .assistant_dir = state,
         .provider = scripted.chatProvider(),
         .workspace = tmp.dir,
     });
@@ -2298,11 +2386,11 @@ test "worktree isolation runs worker inside a dedicated git worktree without pol
     defer tr.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
     try std.testing.expectEqualStrings("simplex/dlg_1", tr.branch_name);
-    try std.testing.expectEqualStrings(".simplex/orchestrator/worktrees/dlg_1", tr.worktree_path);
+    try std.testing.expect(std.mem.endsWith(u8, tr.worktree_path, "/assistant/worktrees/dlg_1"));
     try std.testing.expectEqualStrings("branch=simplex/dlg_1", tr.outcome);
 
     try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, "wt_only.txt", .{}));
-    const isolated_data = try tmp.dir.readFileAlloc(io, ".simplex/orchestrator/worktrees/dlg_1/wt_only.txt", allocator, .limited(64));
+    const isolated_data = try tmp.dir.readFileAlloc(io, "assistant/worktrees/dlg_1/wt_only.txt", allocator, .limited(64));
     defer allocator.free(isolated_data);
     try std.testing.expectEqualStrings("isolated", isolated_data);
 }

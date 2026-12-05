@@ -121,6 +121,14 @@ simplex-agent --help                               # Full CLI and environment re
 
 Configure external MCP servers in `~/.simplex/mcp.json`, `.mcp.json`, or `.simplex/mcp.json`, and inspect or refresh them live with `/mcp`.
 
+### Cross-repository orchestration
+
+Run `simplex-agent --orchestrator` to use one Work list across repositories. The assistant keeps `delegations.jsonl`, `scheduler.lock`, foreground journals (`.simplex/sessions/` and `.simplex/blobs/`), and `worktrees/<dlg_id>/` under `~/.simplex/assistant/`. Set `SIMPLEX_ASSISTANT_DIR` or pass `--assistant-dir <path>` (which takes precedence) to isolate the state. The first process owns the scheduler; another process using the same assistant directory can view work but cannot change delegations.
+
+Foreground commands still run from the launch directory. Delegations also default to that directory, but `delegate.start({ title, goal, cwd, isolation })` accepts an absolute path or a path relative to the launch directory. Workers use the target repository's instructions, MCP configuration, and recall history. With `isolation: "worktree"`, commands run in a managed Git worktree rather than the target checkout. The Work list shows repository names when it contains work from more than one repository.
+
+Existing per-repository orchestrator state is left in place and is not imported automatically. Non-orchestrator sessions remain repository-local.
+
 ### Interactive commands
 
 | Command | Action |

@@ -24,6 +24,7 @@ pub const TimeoutReason = enum {
 
 pub const BashOptions = struct {
     workspace: ?std.Io.Dir = null,
+    blob_workspace: ?std.Io.Dir = null,
     environ_map: ?*const std.process.Environ.Map = null,
     stdin_data: ?[]const u8 = null,
     timeout_ms: ?u64 = null,
@@ -352,6 +353,7 @@ pub fn runBashWithOptions(
     if (cancelled.load(.acquire)) return error.Cancelled;
 
     const workspace = opts.workspace;
+    const blob_workspace = opts.blob_workspace orelse workspace;
     const spawn_cwd: std.process.Child.Cwd = if (workspace) |ws|
         (if (ws.handle != std.Io.Dir.cwd().handle) .{ .dir = ws } else .inherit)
     else
@@ -485,14 +487,14 @@ pub fn runBashWithOptions(
         if (stdout_slot) |slot| {
             if ((poll_fds[slot].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
                 const prev_bytes = stdout_cap.total_bytes;
-                stdout_open = try drainPipe(allocator, io, workspace, child.stdout.?.handle, &stdout_cap);
+                stdout_open = try drainPipe(allocator, io, blob_workspace, child.stdout.?.handle, &stdout_cap);
                 if (stdout_cap.total_bytes > prev_bytes) had_activity = true;
             }
         }
         if (stderr_slot) |slot| {
             if ((poll_fds[slot].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
                 const prev_bytes = stderr_cap.total_bytes;
-                stderr_open = try drainPipe(allocator, io, workspace, child.stderr.?.handle, &stderr_cap);
+                stderr_open = try drainPipe(allocator, io, blob_workspace, child.stderr.?.handle, &stderr_cap);
                 if (stderr_cap.total_bytes > prev_bytes) had_activity = true;
             }
         }
@@ -514,12 +516,12 @@ pub fn runBashWithOptions(
         };
     };
 
-    const stdout_done = try stdout_cap.finish(allocator, io, workspace);
+    const stdout_done = try stdout_cap.finish(allocator, io, blob_workspace);
     errdefer {
         allocator.free(stdout_done.text);
         if (stdout_done.blob_path) |p| allocator.free(p);
     }
-    const stderr_done = try stderr_cap.finish(allocator, io, workspace);
+    const stderr_done = try stderr_cap.finish(allocator, io, blob_workspace);
     errdefer {
         allocator.free(stderr_done.text);
         if (stderr_done.blob_path) |p| allocator.free(p);

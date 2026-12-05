@@ -952,7 +952,7 @@ fn executeHotspotsCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemor
         const promote_prefix = "promote ";
         if (std.mem.startsWith(u8, arg, promote_prefix)) {
             const skill_name = std.mem.trim(u8, arg[promote_prefix.len..], " \t");
-            const written = hotspots_mod.promoteHotspotsToSkill(ctx.allocator, journal.io, journal.workspace, skill_name, 2) catch |err| {
+            const written = hotspots_mod.promoteHotspotsToSkillAt(ctx.allocator, journal.io, journal.workspace, journal.execution_workspace, skill_name, 2) catch |err| {
                 try appendFormatted(ctx, "Hotspot skill promotion failed: {s}", .{@errorName(err)});
                 return;
             };

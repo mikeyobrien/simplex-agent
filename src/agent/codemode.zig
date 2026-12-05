@@ -95,6 +95,8 @@ pub const DelegationBridge = struct {
 
 pub const HostOptions = struct {
     workspace: ?std.Io.Dir = null,
+    recall_workspace: ?std.Io.Dir = null,
+    blob_workspace: ?std.Io.Dir = null,
     environ_map: ?*const std.process.Environ.Map = null,
     journal: ?*event_log.SessionWriter = null,
     execution_offset: ?event_log.Offset = null,
@@ -184,7 +186,7 @@ const HostContext = struct {
 
     fn effectiveWorkspace(self: *const HostContext) ?std.Io.Dir {
         if (self.opts.workspace) |ws| return ws;
-        if (self.opts.journal) |j| return j.workspace;
+        if (self.opts.journal) |j| return j.execution_workspace;
         return null;
     }
 
@@ -584,6 +586,7 @@ const HostContext = struct {
             &self.local_cancelled,
             .{
                 .workspace = self.effectiveWorkspace(),
+                .blob_workspace = if (self.opts.journal) |journal| journal.workspace else self.opts.blob_workspace,
                 .environ_map = self.opts.environ_map,
                 .stdin_data = stdin_data,
                 .timeout_ms = timeout_ms,
@@ -641,7 +644,8 @@ const HostContext = struct {
             return;
         }
         const path = args[0].string;
-        const base_dir = self.effectiveWorkspace() orelse std.Io.Dir.cwd();
+        const blob_workspace = if (self.opts.journal) |journal| journal.workspace else self.opts.blob_workspace;
+        const base_dir = (if (event_log.isValidBlobPath(path)) blob_workspace else null) orelse self.effectiveWorkspace() orelse std.Io.Dir.cwd();
         const file = (if (std.fs.path.isAbsolute(path))
             std.Io.Dir.openFileAbsolute(self.io, path, .{})
         else
@@ -766,7 +770,8 @@ const HostContext = struct {
         }
         const started = std.Io.Clock.awake.now(self.io);
 
-        const ws = self.effectiveWorkspace() orelse {
+        const recall_workspace = if (self.opts.journal) |journal| journal.workspace else self.effectiveWorkspace();
+        const ws = self.opts.recall_workspace orelse recall_workspace orelse {
             self.setCallError(out, "recall workspace is unavailable", false);
             return;
         };

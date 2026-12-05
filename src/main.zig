@@ -144,8 +144,9 @@ const Runtime = struct {
             timeout_ms = smooth_scroll_tick_ms;
         } else if (self.worker.isBusy()) {
             timeout_ms = @intCast(spinner_tick_ms);
-        } else if (self.orchestrator != null and self.app.work_row_text != null) {
-            timeout_ms = 500;
+        } else if (self.orchestrator) |orch| {
+            if (self.app.work_row_text != null or !orch.isSchedulerOwner())
+                timeout_ms = 500;
         }
         if (self.exit_armed_until_ms) |deadline_ms| {
             const remaining = deadline_ms - self.nowMs();
@@ -454,6 +455,7 @@ const Runtime = struct {
         if (self.app.stepScroll(self.window)) {
             outcome.dirty = true;
         }
+        if (self.orchestrator) |orch| _ = orch.store.refreshObserver() catch {};
         if (self.app.tickWorkBar(now_ms)) {
             outcome.dirty = true;
         }
@@ -1247,13 +1249,20 @@ pub fn main(init: std.process.Init) !u8 {
         _ = try active_provider.resolveWorkerModel(allocator, init.environ_map, loaded_config.model);
     }
 
+    const assistant_dir = if (opts.orchestrator)
+        try orchestrator_store_mod.openControlDir(allocator, io, .cwd(), init.environ_map.get("HOME"), opts.assistant_dir)
+    else
+        null;
+    defer if (assistant_dir) |dir| dir.close(io);
+    mcp_mgr.blob_workspace = assistant_dir;
+
     var maybe_orchestrator: ?orchestrator_runner_mod.Orchestrator = if (opts.orchestrator)
-        try orchestrator_runner_mod.Orchestrator.init(allocator, io, .cwd(), .{
+        try orchestrator_runner_mod.Orchestrator.init(allocator, io, assistant_dir.?, .{
             .provider = provider,
             .model_name = active_provider.displayModelLabel(),
             .workspace = .cwd(),
             .environ_map = init.environ_map,
-            .mcp = &mcp_mgr,
+            .default_cwd = cwd_path,
             .reasoning_effort = opts.effort,
         })
     else
@@ -1360,7 +1369,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (maybe_orchestrator) |*orch| {
         app.attachDelegationStore(&orch.store);
         if (!orch.isSchedulerOwner()) {
-            try app.appendNotice("Another orchestrator instance already owns workers for this workspace; running in observer mode (background workers will not start here).");
+            try app.appendNotice("Another orchestrator owns this assistant directory; this session can view but not modify delegations.");
         }
         const digest = try orch.store.buildReturnDigest();
         defer digest.deinit(allocator);
@@ -1370,20 +1379,20 @@ pub fn main(init: std.process.Init) !u8 {
         try orch.startWorkers();
     }
 
-    const maybe_fork = event_log_mod.loadLatestSessionFork(allocator, io, .cwd()) catch |err| switch (err) {
+    const maybe_fork = event_log_mod.loadLatestSessionFork(allocator, io, assistant_dir orelse .cwd()) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => null,
     };
     defer if (maybe_fork) |fork| fork.deinit(allocator);
 
-    var journal = event_log_mod.SessionWriter.openLazyWithMeta(allocator, io, .cwd(), .{
+    var journal = event_log_mod.SessionWriter.openLazyAt(allocator, io, assistant_dir orelse .cwd(), .cwd(), .{
         .provider = initial_provider_name,
         .model = initial_model_name,
         .effort = initial_effort_name,
         .layout = @tagName(opts.layout),
         .forked_from = if (maybe_fork) |fork| fork.parent_session_id else null,
     }) catch |err| {
-        std.log.err("cannot open .simplex/sessions/: {s}", .{@errorName(err)});
+        std.log.err("cannot open session journal: {s}", .{@errorName(err)});
         return err;
     };
     defer journal.close();

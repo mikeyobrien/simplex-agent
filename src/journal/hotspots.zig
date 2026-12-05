@@ -655,9 +655,20 @@ pub fn promoteHotspotsToSkill(
     skill_name: []const u8,
     min_sessions: usize,
 ) ![]u8 {
+    return promoteHotspotsToSkillAt(allocator, io, workspace, workspace, skill_name, min_sessions);
+}
+
+pub fn promoteHotspotsToSkillAt(
+    allocator: Allocator,
+    io: Io,
+    storage: Dir,
+    workspace: Dir,
+    skill_name: []const u8,
+    min_sessions: usize,
+) ![]u8 {
     if (!isValidSkillName(skill_name)) return error.InvalidSkillName;
 
-    const report = try analyzeHotspots(allocator, io, workspace, min_sessions);
+    const report = try analyzeHotspots(allocator, io, storage, min_sessions);
     defer report.deinit(allocator);
     if (report.totalPatterns() == 0) return error.NoHotspotsFound;
 
