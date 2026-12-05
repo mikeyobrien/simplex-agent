@@ -42,6 +42,7 @@ const scroll_mod = @import("tui/scroll.zig");
 const skills_mod = @import("skills.zig");
 const stats_mod = @import("journal/stats.zig");
 const stats_render_mod = @import("journal/stats_render.zig");
+const stdio_rpc_mod = @import("stdio_rpc.zig");
 const terminal_mod = @import("tui/terminal.zig");
 const tool_card_mod = @import("tui/tool_card.zig");
 const tools_mod = @import("agent/tools.zig");
@@ -2405,6 +2406,7 @@ test {
     std.testing.refAllDecls(skills_mod);
     std.testing.refAllDecls(stats_mod);
     std.testing.refAllDecls(stats_render_mod);
+    std.testing.refAllDecls(stdio_rpc_mod);
     std.testing.refAllDecls(terminal_mod);
     std.testing.refAllDecls(tool_card_mod);
     std.testing.refAllDecls(tools_mod);

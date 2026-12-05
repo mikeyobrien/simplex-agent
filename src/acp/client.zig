@@ -3,6 +3,7 @@ const codemode_mod = @import("../agent/codemode.zig");
 const event_bus = @import("event_bus.zig");
 const protocol = @import("protocol.zig");
 const provider_mod = @import("../providers/provider.zig");
+const stdio_rpc = @import("../stdio_rpc.zig");
 const tool_card_mod = @import("../tui/tool_card.zig");
 
 const Allocator = std.mem.Allocator;
@@ -11,19 +12,12 @@ const Io = std.Io;
 const handshake_timeout_ms: i64 = 20_000;
 const config_timeout_ms: i64 = 15_000;
 const cancel_grace_ms: i64 = 2_500;
-const max_rpc_line_bytes: usize = 16 * 1024 * 1024;
-const stderr_ring_capacity: usize = 4096;
 
-pub const ClientError = error{
-    SpawnFailed,
-    WriteFailed,
-    ServerExited,
+pub const ClientError = stdio_rpc.Error || error{
     Timeout,
     Cancelled,
-    InvalidResponse,
     InvalidModel,
     RpcError,
-    OutOfMemory,
 };
 
 pub const PromptObserver = struct {
@@ -87,14 +81,11 @@ pub const AcpClient = struct {
     system_prompt_append: ?[]u8 = null,
     ensure_agent_profile: bool = false,
     agent_profile_dir: ?[]u8 = null,
-    child: ?std.process.Child = null,
+    stdio: stdio_rpc.Transport = .{},
     event_server: ?event_bus.EventServer = null,
     delegation_bridge: ?codemode_mod.DelegationBridge = null,
     delegation_server: ?*event_bus.DelegationServer = null,
     next_id: u64 = 1,
-    stdout_buf: std.ArrayList(u8) = .empty,
-    stderr_ring: [stderr_ring_capacity]u8 = undefined,
-    stderr_len: usize = 0,
     session_id: ?[]u8 = null,
     current_model: []u8,
     desired_model: ?[]u8 = null,
@@ -152,7 +143,7 @@ pub const AcpClient = struct {
         if (self.mcp_recall_exe) |p| self.allocator.free(p);
         if (self.system_prompt_append) |p| self.allocator.free(p);
         if (self.agent_profile_dir) |p| self.allocator.free(p);
-        self.stdout_buf.deinit(self.allocator);
+        self.stdio.deinit(self.allocator, self.io);
         if (self.session_id) |s| self.allocator.free(s);
         self.allocator.free(self.current_model);
         if (self.desired_model) |m| self.allocator.free(m);
@@ -181,7 +172,7 @@ pub const AcpClient = struct {
     }
 
     pub fn stderrTail(self: *const AcpClient) []const u8 {
-        return std.mem.trim(u8, self.stderr_ring[0..self.stderr_len], " \t\r\n");
+        return self.stdio.stderrTail();
     }
 
     pub fn lastErrorMessage(self: *const AcpClient) ?[]const u8 {
@@ -220,7 +211,7 @@ pub const AcpClient = struct {
             self.last_error_msg = null;
         }
 
-        if (self.child != null and self.session_id != null) {
+        if (self.stdio.isOpen() and self.session_id != null) {
             if (!self.isAdvertisedModelLocked(new_model)) {
                 self.setLastErrorLocked("model is not advertised by agy ACP (run /model to list options)");
                 return error.InvalidModel;
@@ -242,7 +233,7 @@ pub const AcpClient = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        if (self.child != null and self.session_id != null) {
+        if (self.stdio.isOpen() and self.session_id != null) {
             const wire_effort = self.resolveAdvertisedEffortLocked(effort_name) orelse return;
             var never_cancel = std.atomic.Value(bool).init(false);
             self.applyConfigOptionLocked("thought_level", wire_effort, &never_cancel) catch return;
@@ -367,9 +358,9 @@ pub const AcpClient = struct {
     }
 
     fn ensureSessionLocked(self: *AcpClient, cancelled: *const std.atomic.Value(bool)) ClientError!void {
-        if (self.child != null and self.session_id != null) return;
+        if (self.stdio.isOpen() and self.session_id != null) return;
 
-        if (self.child == null) {
+        if (!self.stdio.isOpen()) {
             try self.spawnAndInitializeLocked(cancelled);
         }
 
@@ -510,8 +501,7 @@ pub const AcpClient = struct {
         try argv.append(self.allocator, self.binary);
         for (self.extra_args) |a| try argv.append(self.allocator, a);
 
-        self.stdout_buf.clearRetainingCapacity();
-        self.stderr_len = 0;
+        self.stdio.clearStderr();
 
         if (self.event_server == null) {
             self.event_server = event_bus.EventServer.init(self.allocator, self.io) catch null;
@@ -541,20 +531,14 @@ pub const AcpClient = struct {
             effective_env = &spawn_env_opt.?;
         }
 
-        const child = std.process.spawn(self.io, .{
+        self.stdio.spawn(self.io, .{
             .argv = argv.items,
-            .cwd = .inherit,
             .environ_map = effective_env,
-            .stdin = .pipe,
-            .stdout = .pipe,
-            .stderr = .pipe,
-            .pgid = 0,
         }) catch {
             self.setLastErrorLocked("failed to spawn agy acp (check PATH or run 'agy --version')");
             return error.SpawnFailed;
         };
 
-        self.child = child;
         errdefer self.closeProcessLocked();
 
         const init_id = self.allocId();
@@ -606,17 +590,7 @@ pub const AcpClient = struct {
     }
 
     fn closeProcessLocked(self: *AcpClient) void {
-        if (self.child) |*ch| {
-            if (ch.id) |pid| {
-                if (pid > 0) {
-                    std.posix.kill(-pid, std.posix.SIG.TERM) catch {};
-                    self.io.sleep(.fromMilliseconds(40), .awake) catch {};
-                    std.posix.kill(-pid, std.posix.SIG.KILL) catch {};
-                }
-            }
-            ch.kill(self.io);
-            self.child = null;
-        }
+        self.stdio.close(self.io);
         if (self.event_server) |*ev_srv| {
             ev_srv.deinit();
             self.event_server = null;
@@ -625,24 +599,12 @@ pub const AcpClient = struct {
             dlg_srv.deinit();
             self.delegation_server = null;
         }
-        self.stdout_buf.clearRetainingCapacity();
     }
 
     fn allocId(self: *AcpClient) u64 {
         const id = self.next_id;
         self.next_id += 1;
         return id;
-    }
-
-    fn writeAllLocked(self: *AcpClient, bytes: []const u8) ClientError!void {
-        const ch = self.child orelse return error.ServerExited;
-        const stdin_file = ch.stdin orelse return error.WriteFailed;
-        var offset: usize = 0;
-        while (offset < bytes.len) {
-            const n = stdin_file.writeStreaming(self.io, &.{}, &.{bytes[offset..]}, 1) catch return error.WriteFailed;
-            if (n == 0) return error.WriteFailed;
-            offset += n;
-        }
     }
 
     fn setLastErrorLocked(self: *AcpClient, msg: []const u8) void {
@@ -656,7 +618,7 @@ pub const AcpClient = struct {
             defer if (opt_id) |o| self.allocator.free(o);
             if (protocol.buildPermissionSelectedResponse(self.allocator, id_json, opt_id)) |reply| {
                 defer self.allocator.free(reply);
-                self.writeAllLocked(reply) catch {};
+                self.stdio.writeAll(self.io, reply) catch {};
             } else |_| {}
         }
     }
@@ -669,11 +631,11 @@ pub const AcpClient = struct {
         cancelled: *const std.atomic.Value(bool),
     ) ClientError![]u8 {
         if (cancelled.load(.acquire)) return error.Cancelled;
-        try self.writeAllLocked(payload);
+        try self.stdio.writeAll(self.io, payload);
 
         const deadline_ms = std.Io.Clock.awake.now(self.io).toMilliseconds() + @max(timeout_ms, 100);
         while (true) {
-            if (try self.popBufferedLineLocked()) |line| {
+            if (try self.stdio.popLine(self.allocator)) |line| {
                 defer self.allocator.free(line);
                 const trimmed = std.mem.trim(u8, line, " \t\r\n");
                 if (trimmed.len == 0) continue;
@@ -726,13 +688,13 @@ pub const AcpClient = struct {
         ttft_ms: *?u64,
     ) ClientError![]u8 {
         if (cancelled.load(.acquire)) return error.Cancelled;
-        try self.writeAllLocked(payload);
+        try self.stdio.writeAll(self.io, payload);
 
         var cancel_sent_ms: ?i64 = null;
         var active_id: u64 = expected_id;
 
         while (true) {
-            if (try self.popBufferedLineLocked()) |line| {
+            if (try self.stdio.popLine(self.allocator)) |line| {
                 defer self.allocator.free(line);
                 const trimmed = std.mem.trim(u8, line, " \t\r\n");
                 if (trimmed.len == 0) continue;
@@ -766,7 +728,7 @@ pub const AcpClient = struct {
                         if (cancel_sent_ms != null) {
                             if (protocol.buildPermissionSelectedResponse(self.allocator, sr.id_json, null)) |reply| {
                                 defer self.allocator.free(reply);
-                                self.writeAllLocked(reply) catch {};
+                                self.stdio.writeAll(self.io, reply) catch {};
                             } else |_| {}
                         } else {
                             self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json);
@@ -796,7 +758,7 @@ pub const AcpClient = struct {
                     cancel_sent_ms = now_ms;
                     if (protocol.buildSessionCancelNotification(self.allocator, session_id)) |cancel_msg| {
                         defer self.allocator.free(cancel_msg);
-                        self.writeAllLocked(cancel_msg) catch {};
+                        self.stdio.writeAll(self.io, cancel_msg) catch {};
                     } else |_| {}
                 } else if (now_ms - cancel_sent_ms.? >= cancel_grace_ms) {
                     self.closeProcessLocked();
@@ -812,7 +774,7 @@ pub const AcpClient = struct {
                             const next_id = self.allocId();
                             const steer_req = try protocol.buildSessionPromptRequest(self.allocator, next_id, session_id, steer_text);
                             defer self.allocator.free(steer_req);
-                            try self.writeAllLocked(steer_req);
+                            try self.stdio.writeAll(self.io, steer_req);
                             active_id = next_id;
                             continue;
                         }
@@ -821,7 +783,7 @@ pub const AcpClient = struct {
             }
 
             try self.pollOnceLocked(25);
-            if (cancel_sent_ms == null and !cancelled.load(.acquire) and std.mem.indexOfScalar(u8, self.stdout_buf.items, '\n') == null) {
+            if (cancel_sent_ms == null and !cancelled.load(.acquire) and !self.stdio.hasBufferedLine()) {
                 self.drainNestedEventsLocked(observer);
             }
         }
@@ -897,89 +859,13 @@ pub const AcpClient = struct {
     }
 
     fn pollOnceLocked(self: *AcpClient, wait_ms: i32) ClientError!void {
-        const ch = self.child orelse return error.ServerExited;
-        var poll_fds: [8]std.posix.pollfd = undefined;
-        var poll_len: usize = 0;
-        var stdout_slot: ?usize = null;
-        var stderr_slot: ?usize = null;
-
-        if (ch.stdout) |out_f| {
-            stdout_slot = poll_len;
-            poll_fds[poll_len] = .{ .fd = out_f.handle, .events = std.posix.POLL.IN, .revents = 0 };
-            poll_len += 1;
-        }
-        if (ch.stderr) |err_f| {
-            stderr_slot = poll_len;
-            poll_fds[poll_len] = .{ .fd = err_f.handle, .events = std.posix.POLL.IN, .revents = 0 };
-            poll_len += 1;
-        }
-        if (poll_len == 0) return error.ServerExited;
-        if (self.event_server) |*ev_srv| {
-            poll_len = ev_srv.appendPollFds(&poll_fds, poll_len);
-        }
-
-        const ready = std.posix.poll(poll_fds[0..poll_len], wait_ms) catch 0;
-        if (ready == 0) return;
-
-        if (stderr_slot) |slot| {
-            if ((poll_fds[slot].revents & std.posix.POLL.IN) != 0) {
-                _ = self.drainStderrLocked(ch.stderr.?.handle);
-            }
-        }
-        if (stdout_slot) |slot| {
-            const revents = poll_fds[slot].revents;
-            if ((revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
-                var chunk: [4096]u8 = undefined;
-                const n = std.posix.read(ch.stdout.?.handle, &chunk) catch 0;
-                if (n == 0) {
-                    if (ch.stderr) |err_f| self.drainStderrAvailableLocked(err_f.handle, 20);
-                    return error.ServerExited;
-                }
-                if (self.stdout_buf.items.len + n > max_rpc_line_bytes) return error.InvalidResponse;
-                try self.stdout_buf.appendSlice(self.allocator, chunk[0..n]);
-            }
-        }
-    }
-
-    fn popBufferedLineLocked(self: *AcpClient) error{OutOfMemory}!?[]u8 {
-        const nl = std.mem.indexOfScalar(u8, self.stdout_buf.items, '\n') orelse return null;
-        const line = try self.allocator.dupe(u8, self.stdout_buf.items[0..nl]);
-        const rest = self.stdout_buf.items.len - (nl + 1);
-        if (rest > 0) {
-            std.mem.copyForwards(u8, self.stdout_buf.items[0..rest], self.stdout_buf.items[nl + 1 ..]);
-        }
-        self.stdout_buf.shrinkRetainingCapacity(rest);
-        return line;
-    }
-
-    fn drainStderrAvailableLocked(self: *AcpClient, fd: std.posix.fd_t, wait_ms: i32) void {
-        var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        var timeout = wait_ms;
-        var reads: usize = 0;
-        while (reads < 8 and (std.posix.poll(&pfd, timeout) catch 0) > 0 and (pfd[0].revents & std.posix.POLL.IN) != 0) : (reads += 1) {
-            if (self.drainStderrLocked(fd) == 0) break;
-            timeout = 0;
-        }
-    }
-
-    fn drainStderrLocked(self: *AcpClient, fd: std.posix.fd_t) usize {
-        var tmp: [1024]u8 = undefined;
-        const n = std.posix.read(fd, &tmp) catch return 0;
-        if (n == 0) return 0;
-        if (n >= stderr_ring_capacity) {
-            @memcpy(self.stderr_ring[0..stderr_ring_capacity], tmp[n - stderr_ring_capacity .. n]);
-            self.stderr_len = stderr_ring_capacity;
-            return n;
-        }
-        if (self.stderr_len + n > stderr_ring_capacity) {
-            const drop = (self.stderr_len + n) - stderr_ring_capacity;
-            const keep = self.stderr_len - drop;
-            std.mem.copyForwards(u8, self.stderr_ring[0..keep], self.stderr_ring[drop..self.stderr_len]);
-            self.stderr_len = keep;
-        }
-        @memcpy(self.stderr_ring[self.stderr_len .. self.stderr_len + n], tmp[0..n]);
-        self.stderr_len += n;
-        return n;
+        var wake_fds: [stdio_rpc.max_wake_fds]std.posix.pollfd = undefined;
+        const wake_len = if (self.event_server) |*ev_srv| ev_srv.appendPollFds(&wake_fds, 0) else 0;
+        try self.stdio.pollOnce(self.allocator, .{
+            .timeout_ms = wait_ms,
+            .wake_fds = wake_fds[0..wake_len],
+            .stderr_at_eof = .poll_available,
+        });
     }
 };
 

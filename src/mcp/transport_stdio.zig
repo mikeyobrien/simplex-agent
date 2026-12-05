@@ -2,6 +2,7 @@ const std = @import("std");
 const cache_mod = @import("cache.zig");
 const config_mod = @import("config.zig");
 const protocol = @import("protocol.zig");
+const stdio_rpc = @import("../stdio_rpc.zig");
 
 const Allocator = std.mem.Allocator;
 const CachedTool = cache_mod.CachedTool;
@@ -9,29 +10,18 @@ const Io = std.Io;
 const ServerConfig = config_mod.ServerConfig;
 
 const default_handshake_timeout_ms: i64 = 15_000;
-const max_rpc_line_bytes: usize = 16 * 1024 * 1024;
-const stderr_ring_capacity: usize = 4096;
 
-pub const TransportError = error{
-    SpawnFailed,
-    WriteFailed,
-    ServerExited,
+pub const TransportError = stdio_rpc.Error || error{
     Timeout,
     Cancelled,
-    InvalidResponse,
     RpcError,
     UnsupportedTransport,
-    OutOfMemory,
 };
 
 pub const StdioTransport = struct {
-    child: std.process.Child,
+    stdio: stdio_rpc.Transport = .{},
     next_id: u64 = 1,
-    stdout_buf: std.ArrayList(u8) = .empty,
-    stderr_ring: [stderr_ring_capacity]u8 = undefined,
-    stderr_len: usize = 0,
     last_error_msg: ?[]u8 = null,
-    alive: bool = true,
 
     pub fn connect(
         allocator: Allocator,
@@ -72,17 +62,12 @@ pub const StdioTransport = struct {
         else
             .inherit;
 
-        const child = std.process.spawn(io, .{
+        var transport: StdioTransport = .{};
+        try transport.stdio.spawn(io, .{
             .argv = argv.items,
             .cwd = spawn_cwd,
             .environ_map = if (env_map_storage) |*m| m else host_environ,
-            .stdin = .pipe,
-            .stdout = .pipe,
-            .stderr = .pipe,
-            .pgid = 0,
-        }) catch return error.SpawnFailed;
-
-        var transport = StdioTransport{ .child = child };
+        });
         errdefer transport.close(allocator, io);
 
         const init_id = transport.allocId();
@@ -93,24 +78,13 @@ pub const StdioTransport = struct {
 
         const notif = try protocol.buildInitializedNotification(allocator);
         defer allocator.free(notif);
-        try transport.writeAll(io, notif);
+        try transport.stdio.writeAll(io, notif);
 
         return transport;
     }
 
     pub fn close(self: *StdioTransport, allocator: Allocator, io: Io) void {
-        if (self.alive) {
-            self.alive = false;
-            if (self.child.id) |pid| {
-                if (pid > 0) {
-                    std.posix.kill(-pid, std.posix.SIG.TERM) catch {};
-                    io.sleep(.fromMilliseconds(40), .awake) catch {};
-                    std.posix.kill(-pid, std.posix.SIG.KILL) catch {};
-                }
-            }
-            self.child.kill(io);
-        }
-        self.stdout_buf.deinit(allocator);
+        self.stdio.deinit(allocator, io);
         if (self.last_error_msg) |m| {
             allocator.free(m);
             self.last_error_msg = null;
@@ -118,7 +92,7 @@ pub const StdioTransport = struct {
     }
 
     pub fn stderrTail(self: *const StdioTransport) []const u8 {
-        return std.mem.trim(u8, self.stderr_ring[0..self.stderr_len], " \t\r\n");
+        return self.stdio.stderrTail();
     }
 
     pub fn listTools(
@@ -188,16 +162,6 @@ pub const StdioTransport = struct {
         return id;
     }
 
-    fn writeAll(self: *StdioTransport, io: Io, bytes: []const u8) TransportError!void {
-        const stdin_file = self.child.stdin orelse return error.WriteFailed;
-        var offset: usize = 0;
-        while (offset < bytes.len) {
-            const n = stdin_file.writeStreaming(io, &.{}, &.{bytes[offset..]}, 1) catch return error.WriteFailed;
-            if (n == 0) return error.WriteFailed;
-            offset += n;
-        }
-    }
-
     fn setLastError(self: *StdioTransport, allocator: Allocator, msg: []const u8) void {
         if (self.last_error_msg) |old| allocator.free(old);
         self.last_error_msg = allocator.dupe(u8, msg) catch null;
@@ -212,16 +176,16 @@ pub const StdioTransport = struct {
         timeout_ms: i64,
         cancelled: *const std.atomic.Value(bool),
     ) TransportError![]u8 {
-        if (!self.alive) return error.ServerExited;
+        if (!self.stdio.isOpen()) return error.ServerExited;
         if (cancelled.load(.acquire)) return error.Cancelled;
 
-        try self.writeAll(io, payload);
+        try self.stdio.writeAll(io, payload);
 
         const start_ms = std.Io.Clock.awake.now(io).toMilliseconds();
         const deadline_ms = start_ms + @max(timeout_ms, 100);
 
         while (true) {
-            if (try self.popBufferedLine(allocator)) |line| {
+            if (try self.stdio.popLine(allocator)) |line| {
                 defer allocator.free(line);
                 const trimmed = std.mem.trim(u8, line, " \t\r\n");
                 if (trimmed.len == 0) continue;
@@ -248,7 +212,7 @@ pub const StdioTransport = struct {
             if (cancelled.load(.acquire)) {
                 if (protocol.buildCancelledNotification(allocator, expected_id, "cancelled by user")) |cancel_msg| {
                     defer allocator.free(cancel_msg);
-                    self.writeAll(io, cancel_msg) catch {};
+                    self.stdio.writeAll(io, cancel_msg) catch {};
                 } else |_| {}
                 return error.Cancelled;
             }
@@ -256,87 +220,8 @@ pub const StdioTransport = struct {
             const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
             if (now_ms >= deadline_ms) return error.Timeout;
 
-            var poll_fds: [2]std.posix.pollfd = undefined;
-            var poll_len: usize = 0;
-            var stdout_slot: ?usize = null;
-            var stderr_slot: ?usize = null;
-
-            if (self.child.stdout) |out_f| {
-                stdout_slot = poll_len;
-                poll_fds[poll_len] = .{
-                    .fd = out_f.handle,
-                    .events = std.posix.POLL.IN,
-                    .revents = 0,
-                };
-                poll_len += 1;
-            }
-            if (self.child.stderr) |err_f| {
-                stderr_slot = poll_len;
-                poll_fds[poll_len] = .{
-                    .fd = err_f.handle,
-                    .events = std.posix.POLL.IN,
-                    .revents = 0,
-                };
-                poll_len += 1;
-            }
-            if (poll_len == 0) return error.ServerExited;
-
-            const remaining_ms = deadline_ms - now_ms;
-            const wait_ms: i32 = @intCast(@min(remaining_ms, 25));
-            const ready = std.posix.poll(poll_fds[0..poll_len], wait_ms) catch 0;
-            if (ready == 0) continue;
-
-            if (stderr_slot) |slot| {
-                if ((poll_fds[slot].revents & std.posix.POLL.IN) != 0) {
-                    self.drainStderr(self.child.stderr.?.handle);
-                }
-            }
-
-            if (stdout_slot) |slot| {
-                const revents = poll_fds[slot].revents;
-                if ((revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
-                    var chunk: [4096]u8 = undefined;
-                    const n = std.posix.read(self.child.stdout.?.handle, &chunk) catch 0;
-                    if (n == 0) {
-                        if (self.child.stderr) |err_f| self.drainStderr(err_f.handle);
-                        return error.ServerExited;
-                    }
-                    if (self.stdout_buf.items.len + n > max_rpc_line_bytes) {
-                        return error.InvalidResponse;
-                    }
-                    try self.stdout_buf.appendSlice(allocator, chunk[0..n]);
-                }
-            }
+            const wait_ms: i32 = @intCast(@min(deadline_ms - now_ms, 25));
+            try self.stdio.pollOnce(allocator, .{ .timeout_ms = wait_ms });
         }
-    }
-
-    fn popBufferedLine(self: *StdioTransport, allocator: Allocator) error{OutOfMemory}!?[]u8 {
-        const nl = std.mem.indexOfScalar(u8, self.stdout_buf.items, '\n') orelse return null;
-        const line = try allocator.dupe(u8, self.stdout_buf.items[0..nl]);
-        const rest = self.stdout_buf.items.len - (nl + 1);
-        if (rest > 0) {
-            std.mem.copyForwards(u8, self.stdout_buf.items[0..rest], self.stdout_buf.items[nl + 1 ..]);
-        }
-        self.stdout_buf.shrinkRetainingCapacity(rest);
-        return line;
-    }
-
-    fn drainStderr(self: *StdioTransport, fd: std.posix.fd_t) void {
-        var tmp: [1024]u8 = undefined;
-        const n = std.posix.read(fd, &tmp) catch return;
-        if (n == 0) return;
-        if (n >= stderr_ring_capacity) {
-            @memcpy(self.stderr_ring[0..stderr_ring_capacity], tmp[n - stderr_ring_capacity .. n]);
-            self.stderr_len = stderr_ring_capacity;
-            return;
-        }
-        if (self.stderr_len + n > stderr_ring_capacity) {
-            const drop = (self.stderr_len + n) - stderr_ring_capacity;
-            const keep = self.stderr_len - drop;
-            std.mem.copyForwards(u8, self.stderr_ring[0..keep], self.stderr_ring[drop..self.stderr_len]);
-            self.stderr_len = keep;
-        }
-        @memcpy(self.stderr_ring[self.stderr_len .. self.stderr_len + n], tmp[0..n]);
-        self.stderr_len += n;
     }
 };
