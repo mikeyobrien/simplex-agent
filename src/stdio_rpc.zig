@@ -10,6 +10,8 @@ pub const max_wake_fds = 6;
 
 pub const Error = error{ SpawnFailed, WriteFailed, ServerExited, InvalidResponse, OutOfMemory };
 
+pub const EmptyObject = struct {};
+
 pub const RawJson = struct {
     raw: []const u8,
 

@@ -152,7 +152,7 @@ pub fn buildInitializeRequest(allocator: Allocator, id: u64) error{OutOfMemory}!
         .method = "initialize",
         .params = .{
             .protocolVersion = acp_protocol_version,
-            .clientCapabilities = .{},
+            .clientCapabilities = stdio_rpc.EmptyObject{},
             .clientInfo = .{
                 .name = "simplex-agent",
                 .version = build_options.version,
@@ -831,6 +831,10 @@ test "parses agy acp session/new configOptions, streaming updates, permission op
 
 test "parseIncomingLine normalizes call_mcp_tool for codemode and recall and buildSessionNewRequest encodes systemPrompt append" {
     const allocator = std.testing.allocator;
+
+    const init_req = try buildInitializeRequest(allocator, 1);
+    defer allocator.free(init_req);
+    try std.testing.expect(std.mem.indexOf(u8, init_req, "\"clientCapabilities\":{}") != null);
 
     const req_with_append = try buildSessionNewRequest(allocator, 7, "/tmp/ws", &.{}, "Configured MCP servers: alpha");
     defer allocator.free(req_with_append);

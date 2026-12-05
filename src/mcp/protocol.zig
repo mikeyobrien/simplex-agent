@@ -68,7 +68,7 @@ pub fn buildInitializeRequest(allocator: Allocator, id: u64) error{OutOfMemory}!
         .method = "initialize",
         .params = .{
             .protocolVersion = protocol_version,
-            .capabilities = .{},
+            .capabilities = stdio_rpc.EmptyObject{},
             .clientInfo = .{
                 .name = "simplex-agent",
                 .version = build_options.version,
@@ -286,6 +286,10 @@ pub fn parseToolsCallResult(allocator: Allocator, result_json: []const u8) !Pars
 
 test "builds and parses MCP JSON-RPC 2.0 requests, tools/list, tools/call, and notifications" {
     const allocator = std.testing.allocator;
+
+    const init_req = try buildInitializeRequest(allocator, 1);
+    defer allocator.free(init_req);
+    try std.testing.expect(std.mem.indexOf(u8, init_req, "\"capabilities\":{}") != null);
 
     const call_req = try buildToolsCallRequest(allocator, 7, "query", "{\"sql\":\"SELECT 1\"}");
     defer allocator.free(call_req);
