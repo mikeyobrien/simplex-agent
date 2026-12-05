@@ -31,6 +31,8 @@ pub const foreground_system_prompt =
     "Answer short, predictable questions inline (treat 15 seconds as a ceiling for foreground work, not a delay before handing off). " ++
     "For investigations, multi-step delegations, or uncertain work, call codemode with delegate.start({ title, goal, recipient, nextAction, isolation }) " ++
     "and immediately acknowledge the handoff using the returned [[delegation:<id>]] reference token so control returns to the composer. " ++
+    "Omit recipient or use 'main_thread' (alias 'main') to report in this conversation. Use 'user' for direct user review, or an existing delegation ID to send evidence to that delegation. " ++
+    "You can also use recipient: 'delegation' (alias 'job') with recipientDelegationId set to that ID. " ++
     "Use isolation: 'worktree' for parallel code-editing delegations so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'read-only' for audits. " ++
     "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.done(id) (for contact_lost, failed, or paused delegations), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
     "Report delegation_ready results in your final response with their exact [[delegation:id]] reference. Ready delegations clear only after that report is displayed. Use delegate.steer(id, instruction) for rework. Report delegation_failed without hiding it. Worker questions appear directly for the user; never infer or submit approval. " ++
@@ -767,21 +769,28 @@ pub const Orchestrator = struct {
                 if (obj.get("nextAction")) |nv| {
                     if (nv == .string) opts.next_action = nv.string;
                 }
-                if (obj.get("recipient")) |rv| {
-                    if (rv == .string) {
-                        if (RecipientKind.parse(rv.string)) |rk| {
-                            opts.recipient_kind = rk;
-                        } else {
-                            opts.recipient_kind = .delegation;
-                            opts.recipient_job_id = rv.string;
-                        }
+                const recipient = obj.get("recipient");
+                if (recipient) |rv| {
+                    if (rv != .string) return delegateStartTypeError(allocator, "recipient must be a string");
+                    if (RecipientKind.parse(rv.string)) |kind| {
+                        opts.recipient_kind = kind;
+                    } else {
+                        opts.recipient_kind = .delegation;
+                        opts.recipient_job_id = rv.string;
                     }
                 }
-                if (obj.get("recipientDelegationId") orelse obj.get("recipientJobId")) |rjv| {
-                    if (rjv == .string) {
-                        opts.recipient_kind = .delegation;
-                        opts.recipient_job_id = rjv.string;
+                const recipient_id = obj.get("recipientDelegationId");
+                const legacy_recipient_id = obj.get("recipientJobId");
+                if (recipient_id != null and legacy_recipient_id != null) {
+                    return delegateStartTypeError(allocator, "specify only one of recipientDelegationId and recipientJobId");
+                }
+                if (recipient_id orelse legacy_recipient_id) |rjv| {
+                    if (rjv != .string) return delegateStartTypeError(allocator, "recipientDelegationId must be a delegation ID string");
+                    if (recipient != null and (opts.recipient_kind != .delegation or opts.recipient_job_id != null)) {
+                        return delegateStartTypeError(allocator, "use recipientDelegationId alone or with recipient: 'delegation' (alias 'job')");
                     }
+                    opts.recipient_kind = .delegation;
+                    opts.recipient_job_id = rjv.string;
                 }
                 if (obj.get("isolation")) |iv| {
                     if (iv == .string) {
@@ -798,8 +807,14 @@ pub const Orchestrator = struct {
         if (std.mem.trim(u8, opts.goal, " \t\r\n").len == 0) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start goal must not be empty"), .is_type_error = true } };
         }
-        const created = self.store.createJob(opts) catch |err| {
-            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "delegate.start failed: {s}", .{@errorName(err)}) } };
+        const created = self.store.createJob(opts) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.MissingRecipientDelegationId => return delegateStartTypeError(allocator, "recipient 'delegation' (alias 'job') requires recipientDelegationId"),
+            error.UnknownRecipientDelegation => return .{ .err = .{
+                .message = try std.fmt.allocPrint(allocator, "unknown recipient '{s}': use 'main_thread', 'user', or an existing delegation ID", .{opts.recipient_job_id.?}),
+                .is_type_error = true,
+            } },
+            else => return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "delegate.start failed: {s}", .{@errorName(err)}) } },
         };
         defer created.deinit(self.allocator);
         self.signalWake();
@@ -822,6 +837,10 @@ pub const Orchestrator = struct {
             .title = created.title,
         };
         return .{ .started = .{ .json = json, .queued = try queued.clone(allocator) } };
+    }
+
+    fn delegateStartTypeError(allocator: Allocator, message: []const u8) error{OutOfMemory}!DelegationCallResult {
+        return .{ .err = .{ .message = try allocator.dupe(u8, message), .is_type_error = true } };
     }
 
     fn handleDelegateStatus(self: *Orchestrator, allocator: Allocator) error{OutOfMemory}!DelegationCallResult {
@@ -880,7 +899,7 @@ pub const Orchestrator = struct {
                 .state = req.effective_state.shortLabel(),
                 .model = req.model_name,
                 .thinking = req.reasoning_effort,
-                .recipient = req.recipient_label,
+                .recipient = req.recipient,
                 .nextAction = req.next_action,
                 .progress = if (req.waiting_reason.len > 0) req.waiting_reason else req.last_progress,
                 .blocker = req.blocker_text,
@@ -923,7 +942,7 @@ pub const Orchestrator = struct {
             .state = tr.state.shortLabel(),
             .model = tr.model_name,
             .thinking = tr.reasoning_effort,
-            .recipient = tr.recipient_label,
+            .recipient = tr.recipient,
             .nextAction = tr.next_action,
             .isolation = @tagName(tr.isolation),
             .worktreePath = tr.worktree_path,
@@ -1630,6 +1649,101 @@ test "delegation worker finishes after more than sixteen model steps" {
     try std.testing.expectEqualStrings(outcome, tr.outcome);
     try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
     try std.testing.expectEqual(@as(usize, 18), scripted.recordedCount());
+}
+
+test "delegate.start rejects invalid recipients and main-thread results queue foreground follow-ons" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &.{});
+    defer scripted.deinit();
+    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer orch.deinit();
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    const started = try codemode_mod.execute(allocator, io,
+        \\for (const [options, expected] of [
+        \\  [{ recipient: 'you' }, "unknown recipient 'you'"],
+        \\  [{ recipient: 'Main thread' }, "unknown recipient 'Main thread'"],
+        \\  [{ recipient: 'dlg_999' }, "unknown recipient 'dlg_999'"],
+        \\  [{ recipient: 'job' }, 'requires recipientDelegationId'],
+        \\  [{ recipientDelegationId: 'dlg_999' }, "unknown recipient 'dlg_999'"],
+        \\  [{ recipient: 'main_thread', recipientDelegationId: 'dlg_999' }, 'use recipientDelegationId alone'],
+        \\  [{ recipient: 42 }, 'recipient must be a string'],
+        \\  [{ recipientDelegationId: null }, 'recipientDelegationId must be a delegation ID string'],
+        \\]) {
+        \\  try {
+        \\    delegate.start({ goal: 'Must not be queued', ...options });
+        \\    throw new Error('recipient unexpectedly accepted: ' + JSON.stringify(options));
+        \\  } catch (e) {
+        \\    if (!(e instanceof TypeError) || !e.message.includes(expected)) throw e;
+        \\  }
+        \\}
+        \\if (delegate.list().length !== 0) throw new Error('invalid starts created delegations');
+        \\const ready = delegate.start({ goal: 'Finish one', recipient: 'main_thread' });
+        \\const recipient = delegate.list()[0].recipient;
+        \\if (recipient !== 'main_thread' || delegate.open(ready.id).recipient !== recipient) {
+        \\  throw new Error('delegate.list/open must expose the canonical recipient');
+        \\}
+        \\const failed = delegate.start({ goal: 'Fail another', recipient });
+        \\return { ready: ready.id, failed: failed.id };
+    , .{ .cancelled = &cancelled, .delegation = orch.foregroundBridge() });
+    defer started.deinit(allocator);
+    if (started.failed) std.debug.print("{s}\n", .{started.value});
+    try std.testing.expect(!started.failed);
+    const ids = try std.json.parseFromSlice(struct { ready: []const u8, failed: []const u8 }, allocator, started.value, .{});
+    defer ids.deinit();
+
+    const cases = [_]struct { id: []const u8, outcome: StepOutcome, state: store_mod.JobState, summary: []const u8 }{
+        .{ .id = ids.value.ready, .outcome = .{ .finish = "Work complete" }, .state = .ready, .summary = "Work complete" },
+        .{ .id = ids.value.failed, .outcome = .{ .failed = "Work failed" }, .state = .failed, .summary = "Work failed" },
+    };
+    for (cases) |case| {
+        const work = (try orch.store.claimNextQueued()).?;
+        defer work.deinit(allocator);
+        try std.testing.expectEqualStrings(case.id, work.id);
+        try std.testing.expectEqual(store_mod.StepApplyResult.applied, try orch.store.applyStepOutcome(work.id, work.rev, case.outcome));
+    }
+    const follow_ons = try orch.store.takePendingMainFollowOns();
+    defer {
+        for (follow_ons) |follow_on| follow_on.deinit(allocator);
+        allocator.free(follow_ons);
+    }
+    try std.testing.expectEqual(cases.len, follow_ons.len);
+    for (cases, follow_ons) |case, follow_on| {
+        try std.testing.expectEqualStrings(case.id, follow_on.id);
+        try std.testing.expectEqual(case.state, follow_on.state);
+        try std.testing.expectEqualStrings(case.summary, follow_on.summary_text);
+    }
+}
+
+test "delegate.start routes to existing recipient IDs and list returns reusable recipient values" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &.{});
+    defer scripted.deinit();
+    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer orch.deinit();
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    const result = try codemode_mod.execute(allocator, io,
+        \\const target = delegate.start({ goal: 'Target', recipient: 'main' });
+        \\for (const [options, expected] of [
+        \\  [{ recipient: target.id }, target.id],
+        \\  [{ recipientDelegationId: target.id }, target.id],
+        \\  [{ recipient: 'delegation', recipientDelegationId: target.id }, target.id],
+        \\  [{ recipient: 'job', recipientJobId: target.id }, target.id],
+        \\  [{ recipient: 'user' }, 'user'],
+        \\]) {
+        \\  const job = delegate.start({ goal: 'Produce evidence', ...options });
+        \\  const entry = delegate.list().find((entry) => entry.id === job.id);
+        \\  if (entry.recipient !== expected) throw new Error('wrong recipient: ' + entry.recipient);
+        \\}
+        \\return delegate.open(target.id).recipient;
+    , .{ .cancelled = &cancelled, .delegation = orch.foregroundBridge() });
+    defer result.deinit(allocator);
+    if (result.failed) std.debug.print("{s}\n", .{result.value});
+    try std.testing.expect(!result.failed);
+    try std.testing.expectEqualStrings("main_thread", result.value);
 }
 
 test "runner executes 100-child fan-out, routes sibling evidence silently, and foreground codemode uses delegate.*" {

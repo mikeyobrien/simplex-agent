@@ -291,6 +291,7 @@ pub const TranscriptSnapshot = struct {
     branch_name: []u8,
     model_name: []u8,
     reasoning_effort: []u8,
+    recipient: []u8,
     recipient_label: []u8,
     next_action: []u8,
     waiting_reason: []u8,
@@ -314,6 +315,7 @@ pub const TranscriptSnapshot = struct {
         allocator.free(self.branch_name);
         allocator.free(self.model_name);
         allocator.free(self.reasoning_effort);
+        allocator.free(self.recipient);
         allocator.free(self.recipient_label);
         allocator.free(self.next_action);
         allocator.free(self.waiting_reason);
@@ -353,6 +355,7 @@ pub const RequestSummary = struct {
     location: ExecutionLocation,
     model_name: []u8,
     reasoning_effort: []u8,
+    recipient: []u8,
     recipient_label: []u8,
     next_action: []u8,
     waiting_reason: []u8,
@@ -376,6 +379,7 @@ pub const RequestSummary = struct {
         allocator.free(self.title);
         allocator.free(self.model_name);
         allocator.free(self.reasoning_effort);
+        allocator.free(self.recipient);
         allocator.free(self.recipient_label);
         allocator.free(self.next_action);
         allocator.free(self.waiting_reason);
@@ -809,6 +813,13 @@ pub const Store = struct {
         return null;
     }
 
+    fn recipientValue(j: *const JobRecord) []const u8 {
+        return if (j.recipient_kind == .delegation)
+            j.recipient_job_id orelse "delegation"
+        else
+            @tagName(j.recipient_kind);
+    }
+
     fn formatRecipientLabelLocked(self: *const Store, j: *const JobRecord) Allocator.Error![]u8 {
         return switch (j.recipient_kind) {
             .main_thread => self.allocator.dupe(u8, "Main thread"),
@@ -834,6 +845,13 @@ pub const Store = struct {
     }
 
     fn createJobLocked(self: *Store, opts: CreateJobOptions, persist: bool) !AuthorizedRef {
+        if (opts.recipient_kind == .delegation) {
+            const id = opts.recipient_job_id orelse return error.MissingRecipientDelegationId;
+            const idx = self.findJobIndexLocked(id) orelse return error.UnknownRecipientDelegation;
+            const target = &self.jobs.items[idx];
+            if (!target.authorized or !std.mem.eql(u8, target.id, id)) return error.UnknownRecipientDelegation;
+        }
+
         const now_ms = opts.now_ms orelse self.nowMs();
         const numeric_id = self.next_numeric_id;
         const owned_id = if (opts.id_override) |custom| blk: {
@@ -1605,6 +1623,7 @@ pub const Store = struct {
             .branch_name = try self.allocator.dupe(u8, j.branch_name),
             .model_name = try self.allocator.dupe(u8, j.model_name),
             .reasoning_effort = try self.allocator.dupe(u8, j.reasoning_effort),
+            .recipient = try self.allocator.dupe(u8, recipientValue(j)),
             .recipient_label = try self.formatRecipientLabelLocked(j),
             .next_action = try self.allocator.dupe(u8, j.next_action),
             .waiting_reason = try self.allocator.dupe(u8, j.waiting_reason),
@@ -1854,6 +1873,7 @@ pub const Store = struct {
                 .location = j.location,
                 .model_name = try self.allocator.dupe(u8, j.model_name),
                 .reasoning_effort = try self.allocator.dupe(u8, j.reasoning_effort),
+                .recipient = try self.allocator.dupe(u8, recipientValue(j)),
                 .recipient_label = try self.formatRecipientLabelLocked(j),
                 .next_action = try self.allocator.dupe(u8, j.next_action),
                 .waiting_reason = try self.allocator.dupe(u8, j.waiting_reason),
