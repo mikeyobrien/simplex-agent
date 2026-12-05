@@ -43,6 +43,7 @@ var next_socket_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
 
 const max_clients: usize = 4;
 const max_line_bytes: usize = 256 * 1024;
+const event_write_timeout_ms: i32 = 1_000;
 
 const ClientSlot = struct {
     fd: std.posix.fd_t,
@@ -258,21 +259,44 @@ pub const EventSender = struct {
         return self.fd;
     }
 
-    fn writeBytes(fd: std.posix.fd_t, bytes: []const u8) bool {
+    fn writeBytes(io: Io, fd: std.posix.fd_t, bytes: []const u8, timeout_ms: i32) bool {
+        const deadline_ms = std.Io.Clock.awake.now(io).toMilliseconds() + timeout_ms;
         var offset: usize = 0;
         while (offset < bytes.len) {
-            const rc = std.c.send(fd, bytes.ptr + offset, bytes.len - offset, std.posix.MSG.NOSIGNAL);
-            if (rc <= 0) return false;
-            offset += @intCast(rc);
+            if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline_ms) return false;
+            const flags = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
+            const rc = std.c.send(fd, bytes.ptr + offset, bytes.len - offset, flags);
+            if (rc > 0) {
+                offset += @intCast(rc);
+                continue;
+            }
+            if (rc == 0) return false;
+            switch (std.c.errno(rc)) {
+                .INTR => continue,
+                .AGAIN => if (!waitWritable(io, fd, deadline_ms)) return false,
+                else => return false,
+            }
         }
         return true;
+    }
+
+    fn waitWritable(io: Io, fd: std.posix.fd_t, deadline_ms: i64) bool {
+        var pfds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+        while (true) {
+            const remaining_ms = deadline_ms - std.Io.Clock.awake.now(io).toMilliseconds();
+            if (remaining_ms <= 0) return false;
+            const ready = std.c.poll(&pfds, pfds.len, @intCast(remaining_ms));
+            if (ready < 0 and std.c.errno(ready) == .INTR) continue;
+            const failed = std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL;
+            return ready > 0 and (pfds[0].revents & failed) == 0 and (pfds[0].revents & std.posix.POLL.OUT) != 0;
+        }
     }
 
     fn sendLine(self: *EventSender, line: []const u8) void {
         var attempts: usize = 0;
         while (attempts < 2) : (attempts += 1) {
             const fd = self.ensureConnected() orelse return;
-            if (writeBytes(fd, line)) return;
+            if (writeBytes(self.io, fd, line, event_write_timeout_ms)) return;
             self.closeFd();
         }
     }
@@ -450,7 +474,7 @@ fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 }
 
 const max_delegate_rpc_bytes: usize = 2 * 1024 * 1024;
-const delegate_rpc_timeout_ms: i64 = 30_000;
+const delegate_rpc_timeout_ms: i32 = 30_000;
 
 fn readLineWithTimeout(allocator: Allocator, io: Io, fd: std.posix.fd_t, timeout_ms: i64) !?[]u8 {
     var buf: std.ArrayList(u8) = .empty;
@@ -706,7 +730,7 @@ pub const DelegationServer = struct {
 
         const resp_line = self.dispatchRequest(line) catch return;
         defer self.allocator.free(resp_line);
-        _ = EventSender.writeBytes(client_fd, resp_line);
+        _ = EventSender.writeBytes(self.io, client_fd, resp_line, delegate_rpc_timeout_ms);
     }
 
     fn dispatchRequest(self: *DelegationServer, line: []const u8) error{OutOfMemory}![]u8 {
@@ -801,7 +825,7 @@ pub const DelegationClient = struct {
         const fd = stream.socket.handle;
         defer _ = std.c.close(fd);
 
-        if (!EventSender.writeBytes(fd, req_out.written())) {
+        if (!EventSender.writeBytes(self.io, fd, req_out.written(), delegate_rpc_timeout_ms)) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "failed to reach orchestrator delegation bridge") } };
         }
 
@@ -813,6 +837,49 @@ pub const DelegationClient = struct {
         return decodeDelegationResponse(allocator, resp_line);
     }
 };
+
+test "delegation bridge response larger than 64 KiB survives Unix socket backpressure" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var outcome: [128 * 1024]u8 = undefined;
+    @memset(&outcome, 'x');
+    @memcpy(outcome[outcome.len - "End of transcript".len ..], "End of transcript");
+    const json = try std.json.Stringify.valueAlloc(allocator, .{ .outcome = outcome[0..] }, .{});
+    defer allocator.free(json);
+    try std.testing.expect(json.len > 64 * 1024);
+    const response = try encodeDelegationResponse(allocator, .{ .json = json });
+    defer allocator.free(response);
+
+    var sockets: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
+    defer _ = std.c.close(sockets[1]);
+    defer _ = std.c.close(sockets[0]);
+    const buf_size: c_int = 4096;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.setsockopt(sockets[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, &buf_size, @sizeOf(c_int)));
+    setNonBlocking(sockets[0]);
+
+    var sent: bool = false;
+    const writer = try std.Thread.spawn(.{}, struct {
+        fn run(call_io: Io, fd: std.posix.fd_t, bytes: []const u8, complete: *bool) void {
+            defer _ = std.c.shutdown(fd, std.c.SHUT.WR);
+            complete.* = EventSender.writeBytes(call_io, fd, bytes, 2_000);
+        }
+    }.run, .{ io, sockets[0], response, &sent });
+
+    var pfds = [_]std.posix.pollfd{.{ .fd = sockets[1], .events = std.posix.POLL.IN, .revents = 0 }};
+    const readable = std.posix.poll(&pfds, 1_000) catch 0;
+    io.sleep(.fromMilliseconds(25), .awake) catch {};
+    const response_line = readLineWithTimeout(allocator, io, sockets[1], 2_000);
+    writer.join();
+    const line = (try response_line) orelse return error.MissingDelegationResponse;
+    defer allocator.free(line);
+    try std.testing.expect(readable > 0);
+    try std.testing.expect(sent);
+    const result = try decodeDelegationResponse(allocator, line);
+    defer freeDelegationResult(allocator, result);
+    try std.testing.expect(result == .json);
+    try std.testing.expectEqualStrings(json, result.json);
+}
 
 test "EventServer and EventSender stream nested bash, recall, and mcp ToolCards in order over Unix socket" {
     const allocator = std.testing.allocator;
