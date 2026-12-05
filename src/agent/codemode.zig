@@ -404,40 +404,31 @@ const HostContext = struct {
             return false;
         }
 
-        const name_copy = self.allocator.dupe(u8, name_ptr[0..name_len]) catch {
-            sync_err_out.*.fatal_error = fatal_oom;
+        call_id_out.* = self.startAsyncCall(name_ptr[0..name_len], args_ptr[0..args_len]) catch |err| {
+            switch (err) {
+                error.OutOfMemory => sync_err_out.*.fatal_error = fatal_oom,
+                error.WorkerSpawnFailed => self.setCallError(sync_err_out, "failed to spawn host worker thread", false),
+            }
             return false;
         };
-        const args_copy = self.allocator.dupe(u8, args_ptr[0..args_len]) catch {
-            self.allocator.free(name_copy);
-            sync_err_out.*.fatal_error = fatal_oom;
-            return false;
-        };
-        const worker = self.allocator.create(AsyncCallWorker) catch {
-            self.allocator.free(name_copy);
-            self.allocator.free(args_copy);
-            sync_err_out.*.fatal_error = fatal_oom;
-            return false;
-        };
+        return true;
+    }
 
-        self.async_mutex.lockUncancelable(self.io);
-        self.completed.ensureUnusedCapacity(self.allocator, self.workers.items.len + 1) catch {
-            self.async_mutex.unlock(self.io);
-            self.allocator.free(name_copy);
-            self.allocator.free(args_copy);
-            self.allocator.destroy(worker);
-            sync_err_out.*.fatal_error = fatal_oom;
-            return false;
-        };
-        self.async_mutex.unlock(self.io);
+    fn startAsyncCall(self: *HostContext, name: []const u8, args_json: []const u8) error{ OutOfMemory, WorkerSpawnFailed }!u64 {
+        const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
+        const args_copy = try self.allocator.dupe(u8, args_json);
+        errdefer self.allocator.free(args_copy);
+        const worker = try self.allocator.create(AsyncCallWorker);
+        errdefer self.allocator.destroy(worker);
 
-        self.workers.ensureUnusedCapacity(self.allocator, 1) catch {
-            self.allocator.free(name_copy);
-            self.allocator.free(args_copy);
-            self.allocator.destroy(worker);
-            sync_err_out.*.fatal_error = fatal_oom;
-            return false;
-        };
+        {
+            self.async_mutex.lockUncancelable(self.io);
+            defer self.async_mutex.unlock(self.io);
+            const max_worker_completions = self.workers.items.len + 1;
+            try self.completed.ensureUnusedCapacity(self.allocator, max_worker_completions);
+        }
+        try self.workers.ensureUnusedCapacity(self.allocator, 1);
 
         const id = self.next_call_id;
         self.next_call_id += 1;
@@ -447,16 +438,9 @@ const HostContext = struct {
             .name = name_copy,
             .args_json = args_copy,
         };
-        worker.thread = std.Thread.spawn(.{}, AsyncCallWorker.run, .{worker}) catch {
-            self.allocator.free(name_copy);
-            self.allocator.free(args_copy);
-            self.allocator.destroy(worker);
-            self.setCallError(sync_err_out, "failed to spawn host worker thread", false);
-            return false;
-        };
+        worker.thread = std.Thread.spawn(.{}, AsyncCallWorker.run, .{worker}) catch return error.WorkerSpawnFailed;
         self.workers.appendAssumeCapacity(worker);
-        call_id_out.* = id;
-        return true;
+        return id;
     }
 
     fn onCallPollCb(
