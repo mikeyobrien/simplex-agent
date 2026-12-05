@@ -140,28 +140,21 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
             synced_history_count += 1;
         }
 
-        if (next_input) |input| {
+        const next_prompt = if (next_input) |input| blk: {
             parking_nudges = 0;
             if (input.is_user) {
                 try turn.recordAcpUserMessage(input.text);
                 synced_history_count += 1;
             }
-            const next_prompt = try turn.allocator.dupe(u8, input.text);
-            acp.last_synced_history_len = synced_history_count;
-            turn.allocator.free(current_prompt);
-            current_prompt = next_prompt;
-            continue;
-        }
-
-        if (parking_lot.count() > 0) {
+            break :blk try turn.allocator.dupe(u8, input.text);
+        } else blk: {
             parking_nudges += 1;
             if (parking_nudges > max_parking_nudges) break;
-            const reminder = try parking_lot.formatUnfinishedPrompt(turn.allocator);
-            acp.last_synced_history_len = synced_history_count;
-            turn.allocator.free(current_prompt);
-            current_prompt = reminder;
-            continue;
-        }
+            break :blk try parking_lot.formatUnfinishedPrompt(turn.allocator);
+        };
+        acp.last_synced_history_len = synced_history_count;
+        turn.allocator.free(current_prompt);
+        current_prompt = next_prompt;
     }
 
     acp.last_synced_history_len = synced_history_count + 1;
