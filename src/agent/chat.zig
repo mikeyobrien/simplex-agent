@@ -368,225 +368,11 @@ pub const Session = struct {
         app.setBusy(true);
     }
 
-    pub fn finishTurn(self: *Session, io: std.Io, app: *App, provider: ChatProvider) error{OutOfMemory}!void {
-        var never_cancelled = std.atomic.Value(bool).init(false);
-        var parking_lot = tools_mod.ParkingLot{};
-        defer parking_lot.deinit(self.allocator);
-
-        var working: std.ArrayList(OwnedMessage) = .empty;
-        defer {
-            for (working.items) |msg| msg.deinit(self.allocator);
-            working.deinit(self.allocator);
-        }
-        for (self.history.items) |msg| {
-            try working.append(self.allocator, try msg.clone(self.allocator));
-        }
-
-        var parking_nudges: usize = 0;
-        var used_call_ids: std.StringHashMapUnmanaged(void) = .empty;
-        defer freeUsedCallIds(self.allocator, &used_call_ids);
-        while (true) {
-            const messages = try toWireMessages(self.allocator, self.system_prompt, working.items);
-            defer self.allocator.free(messages);
-
-            const response = provider.complete(self.allocator, io, .{
-                .messages = messages,
-                .tools = self.tools,
-                .reasoning_effort = self.reasoning_effort,
-                .include_reasoning_summary = true,
-            }) catch |err| {
-                try self.applyResult(app, err);
-                return;
-            };
-
-            if (response.tool_calls.len == 0) {
-                if (parking_lot.count() > 0) {
-                    defer response.deinit(self.allocator);
-                    try appendTrimmedReasoning(app, response.reasoning);
-                    if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
-                        try app.appendEntry(.assistant_prose, response.text);
-                        try self.appendHistory(.assistant, response.text);
-                        try self.cloneLatestHistoryInto(&working);
-                    }
-                    parking_nudges += 1;
-                    if (parking_nudges > max_parking_nudges) break;
-                    const reminder = try parking_lot.formatUnfinishedPrompt(self.allocator);
-                    const msg = try OwnedMessage.create(self.allocator, .user, reminder, &.{}, null, null);
-                    errdefer msg.deinit(self.allocator);
-                    try working.append(self.allocator, msg);
-                    continue;
-                }
-                try self.applyResult(app, response);
-                return;
-            }
-            defer response.deinit(self.allocator);
-            validateAndRecordCallIds(self.allocator, &used_call_ids, response.tool_calls) catch |err| {
-                try self.applyResult(app, err);
-                return;
-            };
-            parking_nudges = 0;
-
-            try appendTrimmedReasoning(app, response.reasoning);
-            if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
-                try app.appendEntry(.assistant_prose, response.text);
-            }
-
-            try self.appendAssistantToolCalls(response.text, response.tool_calls);
-            try self.cloneLatestHistoryInto(&working);
-
-            if (isCodemodeTools(self.tools)) {
-                if (try codemodeValidationError(self.allocator, response.tool_calls)) |err_json| {
-                    defer self.allocator.free(err_json);
-                    for (response.tool_calls) |call| {
-                        try self.appendToolResult(call.id, call.name, err_json);
-                        try self.cloneLatestHistoryInto(&working);
-                    }
-                    continue;
-                }
-
-                const call = response.tool_calls[0];
-                if (std.mem.eql(u8, call.name, "codemode")) {
-                    if (!try self.executeSyncCodemodeCall(io, app, &working, call, &never_cancelled)) return;
-                    continue;
-                }
-            }
-
-            if (!try self.executeSyncToolCalls(io, app, &working, &parking_lot, response.tool_calls, &never_cancelled)) {
-                return;
-            }
-        }
-
-        defer app.setBusy(false);
-        try self.appendHistory(.assistant, parking_limit_message);
-        try app.appendEntry(.assistant_prose, parking_limit_message);
-    }
-
-    fn cloneLatestHistoryInto(self: *const Session, working: *std.ArrayList(OwnedMessage)) error{OutOfMemory}!void {
-        const latest = self.history.items[self.history.items.len - 1];
-        try working.append(self.allocator, try latest.clone(self.allocator));
-    }
-
-    fn executeSyncCodemodeCall(
-        self: *Session,
-        io: std.Io,
-        app: *App,
-        working: *std.ArrayList(OwnedMessage),
-        call: provider_mod.ToolCall,
-        never_cancelled: *std.atomic.Value(bool),
-    ) error{OutOfMemory}!bool {
-        const code = (try codemode_mod.extractCodemodeCode(self.allocator, call.arguments)).?;
-        defer self.allocator.free(code);
-
-        const start_card = try tools_mod.makeRunningCard(self.allocator, io, call);
-        const tool_idx = try app.upsertToolCard(null, start_card);
-
-        var sync_obs = SyncCodemodeObserver{ .app = app };
-        const exec_res = codemode_mod.execute(self.allocator, io, code, .{
-            .workspace = if (self.journal) |w| w.workspace else null,
-            .journal = self.journal,
-            .call_id = call.id,
-            .cancelled = never_cancelled,
-            .mcp = self.mcp,
-            .delegation = self.delegation,
-            .observer = .{
-                .ctx = &sync_obs,
-                .onToolStarted = SyncCodemodeObserver.onStart,
-                .onToolFinished = SyncCodemodeObserver.onFinish,
-                .onDelegationQueued = SyncCodemodeObserver.onDelegationQueued,
-            },
-        }) catch |err| {
-            try self.applyResult(app, err);
-            return false;
-        };
-        defer exec_res.deinit(self.allocator);
-
-        const output_json = try formatCodemodeToolOutput(self.allocator, exec_res);
-        defer self.allocator.free(output_json);
-        const done_card = try tools_mod.makeFinishedCard(self.allocator, call, .{
-            .output_json = output_json,
-            .output_preview = exec_res.value,
-            .ok = !exec_res.failed,
-            .elapsed_ms = exec_res.elapsed_ms,
-        });
-        _ = try app.upsertToolCard(tool_idx, done_card);
-
-        try self.appendToolResult(call.id, call.name, output_json);
-        try self.cloneLatestHistoryInto(working);
-        return true;
-    }
-
-    fn executeSyncToolCalls(
-        self: *Session,
-        io: std.Io,
-        app: *App,
-        working: *std.ArrayList(OwnedMessage),
-        parking_lot: *tools_mod.ParkingLot,
-        tool_calls: []const provider_mod.ToolCall,
-        never_cancelled: *std.atomic.Value(bool),
-    ) error{OutOfMemory}!bool {
-        for (tool_calls) |call| {
-            const start_card = try tools_mod.makeRunningCard(self.allocator, io, call);
-            const tool_idx = try app.upsertToolCard(null, start_card);
-
-            const exec = tools_mod.executeToolCallWithParkingLot(
-                self.allocator,
-                io,
-                call,
-                never_cancelled,
-                parking_lot,
-            ) catch |err| {
-                try self.applyResult(app, err);
-                return false;
-            };
-            defer exec.deinit(self.allocator);
-
-            app.setParkedCount(parking_lot.count());
-            const done_card = try tools_mod.makeFinishedCard(self.allocator, call, exec);
-            _ = try app.upsertToolCard(tool_idx, done_card);
-
-            try self.appendToolResult(call.id, call.name, exec.output_json);
-            try self.cloneLatestHistoryInto(working);
-        }
-        return true;
-    }
-
-    const SyncCodemodeObserver = struct {
-        app: *App,
-        nested_idx: ?usize = null,
-
-        fn onDelegationQueued(ctx: *anyopaque, queued: codemode_mod.DelegationQueued) void {
-            const obs: *SyncCodemodeObserver = @ptrCast(@alignCast(ctx));
-            obs.app.appendDelegationQueued(queued) catch {};
-        }
-
-        fn onStart(ctx: *anyopaque, card: tools_mod.ToolCard) void {
-            const obs: *SyncCodemodeObserver = @ptrCast(@alignCast(ctx));
-            obs.nested_idx = obs.app.upsertToolCard(null, card) catch blk: {
-                card.deinit(obs.app.allocator);
-                break :blk null;
-            };
-        }
-
-        fn onFinish(ctx: *anyopaque, card: tools_mod.ToolCard) void {
-            const obs: *SyncCodemodeObserver = @ptrCast(@alignCast(ctx));
-            _ = obs.app.upsertToolCard(obs.nested_idx, card) catch {
-                card.deinit(obs.app.allocator);
-            };
-            obs.nested_idx = null;
-        }
-    };
-
     fn resetTurnEntries(self: *Session) void {
         self.reasoning_entry_index = null;
         self.streaming_entry_index = null;
         self.active_tool_entry_index = null;
         self.active_nested_tool_entry_index = null;
-    }
-
-    fn appendTrimmedReasoning(app: *App, reasoning: ?[]const u8) error{OutOfMemory}!void {
-        const raw = reasoning orelse return;
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        if (trimmed.len > 0) try app.appendEntry(.assistant_reasoning, trimmed);
     }
 
     pub fn applyReasoningPrefix(self: *Session, app: *App, text: []const u8) error{OutOfMemory}!void {
@@ -762,30 +548,6 @@ pub const Session = struct {
         try self.history.append(self.allocator, msg);
     }
 
-    fn appendAssistantToolCalls(self: *Session, content: []const u8, calls: []const ToolCall) error{OutOfMemory}!void {
-        const owned = try self.allocator.dupe(u8, content);
-        errdefer self.allocator.free(owned);
-        const owned_calls = try provider_mod.cloneToolCalls(self.allocator, calls);
-        const msg = OwnedMessage.create(self.allocator, .assistant, owned, owned_calls, null, null) catch |err| {
-            return err;
-        };
-        errdefer msg.deinit(self.allocator);
-        try self.history.append(self.allocator, msg);
-    }
-
-    fn appendToolResult(self: *Session, call_id: []const u8, tool_name: []const u8, output: []const u8) error{OutOfMemory}!void {
-        const owned = try self.allocator.dupe(u8, output);
-        errdefer self.allocator.free(owned);
-        const owned_id = try self.allocator.dupe(u8, call_id);
-        errdefer self.allocator.free(owned_id);
-        const owned_name = try self.allocator.dupe(u8, tool_name);
-        const msg = OwnedMessage.create(self.allocator, .tool, owned, &.{}, owned_id, owned_name) catch |err| {
-            return err;
-        };
-        errdefer msg.deinit(self.allocator);
-        try self.history.append(self.allocator, msg);
-    }
-
     pub fn appendOwnedMessages(self: *Session, items: []const OwnedMessage) error{OutOfMemory}!void {
         for (items) |item| {
             const copy = try item.clone(self.allocator);
@@ -827,6 +589,14 @@ fn typeText(app: *App, text: []const u8) void {
     for (text) |byte| app.addPendingByte(byte);
 }
 
+fn submitTestTurn(io: std.Io, session: *Session, app: *App, provider: ChatProvider) !void {
+    const turn_worker = @import("turn_worker.zig");
+    var worker = turn_worker.TurnWorker.init(session.allocator);
+    defer worker.deinit();
+    try std.testing.expect(try worker.start(io, session, app, provider));
+    try turn_worker.waitForTestTurn(&worker, session, app);
+}
+
 test "shapes explanatory prose and keeps fenced bash answer verbatim in the terminal" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -852,8 +622,7 @@ test "shapes explanatory prose and keeps fenced bash answer verbatim in the term
     defer screen.deinit();
 
     typeText(&app, "explain and show bash");
-    try std.testing.expect(try session.beginTurn(&app));
-    try session.finishTurn(io, &app, fake.chatProvider());
+    try submitTestTurn(io, &session, &app, fake.chatProvider());
 
     const frame = try screen.renderFrame(&app, .{ .rows = 14, .cols = 80 });
     const plain_frame = try codeshape_mod.stripAnsi(allocator, frame);
@@ -888,12 +657,10 @@ test "sends prior user and assistant turns on subsequent messages" {
     defer session.deinit();
 
     typeText(&app, "first question");
-    _ = try session.beginTurn(&app);
-    try session.finishTurn(io, &app, fake.chatProvider());
+    try submitTestTurn(io, &session, &app, fake.chatProvider());
 
     typeText(&app, "follow up");
-    _ = try session.beginTurn(&app);
-    try session.finishTurn(io, &app, fake.chatProvider());
+    try submitTestTurn(io, &session, &app, fake.chatProvider());
 
     const second_call = fake.recordedMessages(1);
     try std.testing.expectEqual(@as(usize, 3), second_call.len);
@@ -922,18 +689,16 @@ test "shows an error line and drops the failed turn so retry sends clean history
     defer session.deinit();
 
     typeText(&app, "attempt one");
-    _ = try session.beginTurn(&app);
-    try session.finishTurn(io, &app, fake.chatProvider());
+    try submitTestTurn(io, &session, &app, fake.chatProvider());
     try std.testing.expectEqualStrings("[error: provider unavailable]", app.entryText(app.entryCount() - 1));
 
     typeText(&app, "attempt two");
-    _ = try session.beginTurn(&app);
-    try session.finishTurn(io, &app, fake.chatProvider());
+    try submitTestTurn(io, &session, &app, fake.chatProvider());
 
     const retry_messages = fake.recordedMessages(1);
     try std.testing.expectEqual(@as(usize, 1), retry_messages.len);
     try std.testing.expectEqualStrings("attempt two", retry_messages[0].content);
-    try std.testing.expectEqualStrings("back online", app.entryText(app.entryCount() - 1));
+    try std.testing.expectEqualStrings("back online", app.copyLatest().?);
 }
 
 test "sends batched margin annotations as one model review turn and keeps notes in the margin" {
@@ -956,27 +721,25 @@ test "sends batched margin annotations as one model review turn and keeps notes 
     const window = app_mod.Window{ .rows = 14, .cols = 100 };
 
     typeText(&app, "explain crash recovery");
-    try std.testing.expect(try session.beginTurn(&app));
-    try session.finishTurn(io, &app, fake.chatProvider());
+    try submitTestTurn(io, &session, &app, fake.chatProvider());
 
     try app.prepareLayout(window.cols);
-    const clause_row: usize = 9;
+    const clause_row: usize = 7;
     try std.testing.expect(app.handleMouse(window, .press, clause_row, 2));
     try std.testing.expect(app.handleMouse(window, .drag, clause_row, 27));
     try std.testing.expect(app.handleMouse(window, .release, clause_row, 27));
     typeText(&app, "what if fsync fails?");
     try std.testing.expect(try app.pinSelectionNote());
 
-    try std.testing.expect(try session.beginTurn(&app));
-    try session.finishTurn(io, &app, fake.chatProvider());
+    try submitTestTurn(io, &session, &app, fake.chatProvider());
 
     const second_call = fake.recordedMessages(1);
     try std.testing.expectEqual(@as(usize, 3), second_call.len);
     try std.testing.expect(std.mem.indexOf(u8, second_call[2].content, "Regarding \"before it starts the shell\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, second_call[2].content, "what if fsync fails?") != null);
     try std.testing.expectEqual(@as(usize, 0), app.pendingAnnotationCount());
-    try std.testing.expectEqualStrings("Sent 1 note", app.entryText(2));
-    try std.testing.expectEqualStrings("Updated to surface fsync errors cleanly.", app.entryText(app.entryCount() - 1));
+    try std.testing.expectEqualStrings("Sent 1 note", app.entryText(3));
+    try std.testing.expectEqualStrings("Updated to surface fsync errors cleanly.", app.copyLatest().?);
 }
 
 test "turn cannot end until parked items in the parking lot are cleared" {
@@ -1014,8 +777,7 @@ test "turn cannot end until parked items in the parking lot are cleared" {
     session.tools = tools_mod.legacy_tools[0..];
 
     typeText(&app, "do primary task and check zig version");
-    try std.testing.expect(try session.beginTurn(&app));
-    try session.finishTurn(io, &app, fake.chatProvider());
+    try submitTestTurn(io, &session, &app, fake.chatProvider());
 
     try std.testing.expectEqual(@as(usize, 4), fake.recordedCount());
     const third_call = fake.recordedMessages(2);

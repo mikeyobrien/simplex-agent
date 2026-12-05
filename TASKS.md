@@ -26,7 +26,7 @@
 ## P2: Codebase clarity & async codemode (v0.2)
 
 ### Remove dead/duplicate paths first
-- [ ] **Remove duplicate synchronous turn loop (`Session.finishTurn` in `src/agent/chat.zig`).** Migrate the remaining test and benchmark callers in `src/agent/chat.zig`, `src/agent/turn_worker.zig`, and `src/bench.zig` onto `TurnWorker` (or a thin test helper over it) and delete `Session.finishTurn` so there is a single agent turn loop. **Check:** `rg "finishTurn" src/` returns zero matches, `zig build lint-check && zig build test` pass, and both headless and interactive turns complete through the shared worker.
+- [x] **Remove duplicate synchronous turn loop (`Session.finishTurn` in `src/agent/chat.zig`).** Migrate the remaining test and benchmark callers in `src/agent/chat.zig`, `src/agent/turn_worker.zig`, and `src/bench.zig` onto `TurnWorker` (or a thin test helper over it) and delete `Session.finishTurn` so there is a single agent turn loop. **Check:** `rg "finishTurn" src/` returns zero matches, `zig build lint-check && zig build test` pass, and both headless and interactive turns complete through the shared worker.
 - [ ] **Remove legacy non-codemode tool path (`legacy_tools`, `isCodemodeTools`, standalone `bash` tool execution).** Migrate the 5 legacy unit tests (`src/agent/chat.zig` and `src/agent/turn_worker.zig`) to `codemode` + `park`, then remove `legacy_tools`, `isCodemodeTools`, and the parallel non-codemode `executeTurnToolCalls` branch from `src/agent/tools.zig`, `src/agent/chat.zig`, and `src/agent/turn_worker.zig`. **Check:** `rg "legacy_tools|isCodemodeTools" src/` returns zero matches and `zig build lint-check && zig build test` pass.
 
 ### Async & parallel codemode execution

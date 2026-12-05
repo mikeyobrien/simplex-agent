@@ -471,6 +471,13 @@ fn benchJournalRecovery(allocator: std.mem.Allocator, io: std.Io) !void {
     );
 }
 
+fn drainBenchTurn(worker: *TurnWorker, session: *Session, app: *App, fds: []std.posix.pollfd) !void {
+    while (worker.isBusy()) {
+        _ = try std.posix.poll(fds, 50);
+        _ = try worker.pollCompletion(session, app);
+    }
+}
+
 fn benchSubmitWithHistory(allocator: std.mem.Allocator, io: std.Io) !void {
     const repeats: usize = 40;
     const history_turns: usize = 100;
@@ -489,6 +496,10 @@ fn benchSubmitWithHistory(allocator: std.mem.Allocator, io: std.Io) !void {
         var session = Session.init(alloc);
         defer session.deinit();
 
+        var worker = TurnWorker.init(alloc);
+        defer worker.deinit();
+        var fds = [1]std.posix.pollfd{.{ .fd = worker.wakeFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+
         const seed_steps = [_]provider_mod.ScriptedChatProvider.Step{.{ .reply = "Seed assistant response with realistic technical prose explaining invariants, offsets, and crash recovery details across multiple sentences so the history payload size is representative." }};
         for (0..history_turns) |i| {
             var seed_fake = provider_mod.ScriptedChatProvider.init(allocator, "bench", &seed_steps);
@@ -496,25 +507,19 @@ fn benchSubmitWithHistory(allocator: std.mem.Allocator, io: std.Io) !void {
             const prompt = try std.fmt.allocPrint(allocator, "Turn {d}: inspect module state and summarize findings.", .{i});
             defer allocator.free(prompt);
             _ = app.addPendingSlice(prompt);
-            _ = try session.beginTurn(&app);
-            try session.finishTurn(io, &app, seed_fake.chatProvider());
+            _ = try worker.start(io, &session, &app, seed_fake.chatProvider());
+            try drainBenchTurn(&worker, &session, &app, &fds);
         }
 
         const steps = [_]provider_mod.ScriptedChatProvider.Step{.{ .reply = "ok" }};
         var fake = provider_mod.ScriptedChatProvider.init(allocator, "bench", &steps);
         defer fake.deinit();
-        var worker = TurnWorker.init(alloc);
-        defer worker.deinit();
 
         _ = app.addPendingSlice("final submit check");
         ca.reset();
         const start = std.Io.Clock.awake.now(io);
         _ = try worker.start(io, &session, &app, fake.chatProvider());
-        var fds = [1]std.posix.pollfd{.{ .fd = worker.wakeFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
-        while (worker.isBusy()) {
-            _ = try std.posix.poll(&fds, 50);
-            _ = try worker.pollCompletion(&session, &app);
-        }
+        try drainBenchTurn(&worker, &session, &app, &fds);
         samples[rep] = elapsedNs(io, start);
         total_allocs += ca.alloc_count;
         total_alloc_bytes += ca.alloc_bytes;

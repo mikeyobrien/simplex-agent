@@ -2210,7 +2210,7 @@ test "a Bash turn feeds output back to the model and reopens with durable linked
         try session.attachJournal(&app, &journal);
         typeText(&app, "run echo");
         try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
-        try waitForTurn(&worker, &session, &app);
+        try waitForTestTurn(&worker, &session, &app);
         break :blk try allocator.dupe(u8, journal.currentSessionId());
     };
     defer allocator.free(session_id);
@@ -2275,7 +2275,7 @@ test "a Bash turn feeds output back to the model and reopens with durable linked
     try std.testing.expectEqual(@as(usize, 0), unknown.len);
 }
 
-fn waitForTurn(worker: *TurnWorker, session: *Session, app: *App) !void {
+pub fn waitForTestTurn(worker: *TurnWorker, session: *Session, app: *App) !void {
     var fds = [1]std.posix.pollfd{.{ .fd = worker.wakeFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
     const io = std.testing.io;
     const start = std.Io.Clock.awake.now(io).toMilliseconds();
@@ -2329,7 +2329,7 @@ fn checkBashLogFailure(comptime event_name: []const u8, comptime bash_runs: bool
 
         typeText(&app, "update fixture");
         try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
-        try waitForTurn(&worker, &session, &app);
+        try waitForTestTurn(&worker, &session, &app);
         try std.testing.expectEqualStrings(log_write_message, app.entryText(app.entryCount() - 1));
         try std.testing.expectEqual(@as(usize, 1), fake.recordedCount());
         break :blk try allocator.dupe(u8, journal.currentSessionId());
@@ -2408,12 +2408,12 @@ test "a duplicate tool ID in a model reply is rejected before any command runs" 
 
     typeText(&app, "update fixture once");
     try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
-    try waitForTurn(&worker, &session, &app);
+    try waitForTestTurn(&worker, &session, &app);
     try std.testing.expectEqualStrings("[error: invalid response]", app.entryText(app.entryCount() - 1));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "fixture", .{}));
 }
 
-test "both turn paths return the final answer after more than sixteen consecutive tool replies" {
+test "the worker returns the final answer after more than sixteen consecutive tool replies" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const tool_count = 17;
@@ -2430,33 +2430,26 @@ test "both turn paths return the final answer after more than sixteen consecutiv
     }
     steps[tool_count] = .{ .reply = "Completed all tool checks." };
 
-    for ([_]bool{ false, true }) |background| {
-        var fake = Scripted.init(allocator, "scripted", &steps);
-        defer fake.deinit();
-        var app = App.init(allocator);
-        defer app.deinit();
-        var session = Session.init(allocator);
-        defer session.deinit();
-        session.tools = tools_mod.legacy_tools[0..];
+    var fake = Scripted.init(allocator, "scripted", &steps);
+    defer fake.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.tools = tools_mod.legacy_tools[0..];
 
-        typeText(&app, "Check the parking lot repeatedly");
-        if (background) {
-            var worker = TurnWorker.init(allocator);
-            defer worker.deinit();
-            try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
-            try waitForTurn(&worker, &session, &app);
-        } else {
-            try std.testing.expect(try session.beginTurn(&app));
-            try session.finishTurn(io, &app, fake.chatProvider());
-        }
+    typeText(&app, "Check the parking lot repeatedly");
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+    try waitForTestTurn(&worker, &session, &app);
 
-        try std.testing.expectEqual(@as(usize, tool_count + 1), fake.recordedCount());
-        const final_request = fake.recordedMessages(tool_count);
-        const last_result = final_request[final_request.len - 1];
-        try std.testing.expectEqual(Role.tool, last_result.role);
-        try std.testing.expect(std.mem.indexOf(u8, last_result.content, "\"items\":[]") != null);
-        try std.testing.expectEqualStrings("Completed all tool checks.", app.copyLatest().?);
-    }
+    try std.testing.expectEqual(@as(usize, tool_count + 1), fake.recordedCount());
+    const final_request = fake.recordedMessages(tool_count);
+    const last_result = final_request[final_request.len - 1];
+    try std.testing.expectEqual(Role.tool, last_result.role);
+    try std.testing.expect(std.mem.indexOf(u8, last_result.content, "\"items\":[]") != null);
+    try std.testing.expectEqualStrings("Completed all tool checks.", app.copyLatest().?);
 }
 
 test "mid-turn user message is delivered to the active turn before it can finish" {
@@ -2776,7 +2769,7 @@ test "codemode loop correlates failing diagnostic by call ID, applies correction
         try session.attachJournal(&app, &journal);
         typeText(&app, "fix target.txt");
         try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
-        try waitForTurn(&worker, &session, &app);
+        try waitForTestTurn(&worker, &session, &app);
         break :blk try allocator.dupe(u8, journal.currentSessionId());
     };
     defer allocator.free(sid);
@@ -2841,7 +2834,7 @@ test "tagged codemode and fenced examples in ordinary reply text stay literal an
 
     typeText(&app, "show me an example");
     try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
-    try waitForTurn(&worker, &session, &app);
+    try waitForTestTurn(&worker, &session, &app);
 
     try std.testing.expectEqualStrings(literal_reply, app.copyLatest().?);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched.txt", .{}));
@@ -2885,7 +2878,7 @@ test "malformed, unknown, batched, and reused codemode calls never start a scrip
 
     typeText(&app, "test validation");
     try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
-    try waitForTurn(&worker, &session, &app);
+    try waitForTestTurn(&worker, &session, &app);
 
     try std.testing.expectEqual(@as(usize, 4), fake.recordedCount());
     try std.testing.expectEqualStrings("Recovered after validation errors.", app.copyLatest().?);
@@ -2907,7 +2900,7 @@ test "malformed, unknown, batched, and reused codemode calls never start a scrip
 
     typeText(&app2, "test reused id");
     try std.testing.expect(try worker2.start(io, &session2, &app2, fake_reuse.chatProvider()));
-    try waitForTurn(&worker2, &session2, &app2);
+    try waitForTestTurn(&worker2, &session2, &app2);
     try std.testing.expectEqualStrings("[error: invalid response]", app2.copyLatest().?);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched", .{}));
 }
@@ -2941,7 +2934,7 @@ test "codemode allows more than 16 consecutive executions in one turn until the 
 
     typeText(&app, "run 20 steps");
     try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
-    try waitForTurn(&worker, &session, &app);
+    try waitForTestTurn(&worker, &session, &app);
 
     try std.testing.expectEqual(@as(usize, tool_steps + 1), fake.recordedCount());
     try std.testing.expectEqualStrings("completed 20 steps", app.copyLatest().?);
@@ -2981,7 +2974,7 @@ test "cancelling a codemode turn stops running shell children and returns contro
     try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
     io.sleep(.fromMilliseconds(120), .awake) catch {};
     try std.testing.expect(try worker.cancel(&session, &app));
-    try waitForTurn(&worker, &session, &app);
+    try waitForTestTurn(&worker, &session, &app);
     const elapsed_ms = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
     try std.testing.expect(elapsed_ms < 2500);
     try std.testing.expect(!worker.isBusy());
@@ -3176,7 +3169,7 @@ test "shared history payloads keep worker snapshot intact across live history mu
     try session.appendHistory(.user, "completely different live history");
 
     fake.release.store(true, .release);
-    try waitForTurn(&worker, &session, &app);
+    try waitForTestTurn(&worker, &session, &app);
     try std.testing.expect(fake.saw_expected.load(.acquire));
 
     var fake2 = SlowInspectProvider{};
@@ -3233,7 +3226,7 @@ test "codemode displays script reasoning and live nested bash and recall cards w
 
     typeText(&app, "check nested cards");
     try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
-    try waitForTurn(&worker, &session, &app);
+    try waitForTestTurn(&worker, &session, &app);
 
     try app.prepareLayout(52);
     var saw_parent = false;
@@ -3352,7 +3345,7 @@ test "TurnWorker runs ACP turns with journal mirroring and hands off delta conte
 
     typeText(&app, "First question on native");
     try std.testing.expect(try worker.start(io, &session, &app, fake_native.chatProvider()));
-    try waitForTurn(&worker, &session, &app);
+    try waitForTestTurn(&worker, &session, &app);
     try std.testing.expectEqualStrings("Native turn 1 answer", app.copyLatest().?);
     try std.testing.expectEqual(app_mod.EntryKind.turn_summary, app.entries.items[app.entryCount() - 1].kind);
 
@@ -3361,7 +3354,7 @@ test "TurnWorker runs ACP turns with journal mirroring and hands off delta conte
 
     typeText(&app, "Second question on agy");
     try std.testing.expect(try worker.start(io, &session, &app, fake_native.chatProvider()));
-    try waitForTurn(&worker, &session, &app);
+    try waitForTestTurn(&worker, &session, &app);
 
     const agy_reply = app.copyLatest().?;
     try std.testing.expect(std.mem.indexOf(u8, agy_reply, "First question on native") != null);
@@ -3373,7 +3366,7 @@ test "TurnWorker runs ACP turns with journal mirroring and hands off delta conte
 
     typeText(&app, "Third question back on native");
     try std.testing.expect(try worker.start(io, &session, &app, fake_native.chatProvider()));
-    try waitForTurn(&worker, &session, &app);
+    try waitForTestTurn(&worker, &session, &app);
 
     const native_second_call = fake_native.recordedMessages(1);
     try std.testing.expectEqual(@as(usize, 5), native_second_call.len);
