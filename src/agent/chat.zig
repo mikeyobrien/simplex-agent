@@ -94,6 +94,7 @@ pub fn formatCodemodeToolOutput(allocator: std.mem.Allocator, exec_res: codemode
 const SharedMessagePayload = struct {
     refs: std.atomic.Value(usize),
     content: []u8,
+    reasoning: ?[]u8 = null,
     tool_calls: []ToolCall = &.{},
     tool_call_id: ?[]u8 = null,
     tool_name: ?[]u8 = null,
@@ -111,8 +112,21 @@ pub const OwnedMessage = struct {
         tool_call_id: ?[]u8,
         tool_name: ?[]u8,
     ) error{OutOfMemory}!OwnedMessage {
+        return createWithReasoning(allocator, role, content, null, tool_calls, tool_call_id, tool_name);
+    }
+
+    pub fn createWithReasoning(
+        allocator: std.mem.Allocator,
+        role: Role,
+        content: []u8,
+        reasoning: ?[]u8,
+        tool_calls: []ToolCall,
+        tool_call_id: ?[]u8,
+        tool_name: ?[]u8,
+    ) error{OutOfMemory}!OwnedMessage {
         const payload = allocator.create(SharedMessagePayload) catch |err| {
             allocator.free(content);
+            if (reasoning) |r| allocator.free(r);
             provider_mod.freeToolCalls(allocator, tool_calls);
             if (tool_call_id) |id| allocator.free(id);
             if (tool_name) |name| allocator.free(name);
@@ -121,6 +135,7 @@ pub const OwnedMessage = struct {
         payload.* = .{
             .refs = std.atomic.Value(usize).init(1),
             .content = content,
+            .reasoning = reasoning,
             .tool_calls = tool_calls,
             .tool_call_id = tool_call_id,
             .tool_name = tool_name,
@@ -131,6 +146,7 @@ pub const OwnedMessage = struct {
     pub fn deinit(self: OwnedMessage, allocator: std.mem.Allocator) void {
         if (self.payload.refs.fetchSub(1, .acq_rel) == 1) {
             allocator.free(self.payload.content);
+            if (self.payload.reasoning) |r| allocator.free(r);
             provider_mod.freeToolCalls(allocator, self.payload.tool_calls);
             if (self.payload.tool_call_id) |id| allocator.free(id);
             if (self.payload.tool_name) |name| allocator.free(name);
@@ -174,6 +190,7 @@ pub fn toWireMessages(
         slice[offset + index] = .{
             .role = item.role,
             .content = item.payload.content,
+            .reasoning = item.payload.reasoning,
             .tool_calls = item.payload.tool_calls,
             .tool_call_id = item.payload.tool_call_id,
             .tool_name = item.payload.tool_name,

@@ -197,7 +197,7 @@ const js_error_abort_message =
     "Stopped after 8 consecutive codemode JavaScript/validation errors without progress.";
 
 const max_overflow_compactions: usize = 4;
-const proactive_compact_bytes: usize = 900 * 1024;
+const proactive_compact_bytes: usize = 512 * 1024;
 const tool_trim_threshold_bytes: usize = 512;
 const tool_trim_preview_bytes: usize = 240;
 
@@ -205,6 +205,7 @@ fn totalWorkingBytes(working: []const OwnedMessage) usize {
     var total: usize = 0;
     for (working) |msg| {
         total += msg.contentSlice().len;
+        if (msg.payload.reasoning) |r| total += r.len;
         for (msg.payload.tool_calls) |tc| {
             total += tc.name.len + tc.arguments.len;
         }
@@ -229,6 +230,21 @@ fn compactWorkingHistory(
     const protect_tail: usize = @min(working.items.len, 2);
     const trim_end = working.items.len - protect_tail;
     var trimmed_bytes: usize = 0;
+    const protect_reasoning_tail: usize = @min(working.items.len, 4);
+    const reasoning_trim_end = working.items.len - protect_reasoning_tail;
+    for (0..reasoning_trim_end) |idx| {
+        const msg = working.items[idx];
+        if (msg.role != .assistant) continue;
+        const reasoning = msg.payload.reasoning orelse continue;
+        if (reasoning.len == 0) continue;
+        const content_copy = try allocator.dupe(u8, msg.payload.content);
+        errdefer allocator.free(content_copy);
+        const calls_copy = try provider_mod.cloneToolCalls(allocator, msg.payload.tool_calls);
+        const replacement = try OwnedMessage.create(allocator, .assistant, content_copy, calls_copy, null, null);
+        trimmed_bytes += reasoning.len;
+        working.items[idx].deinit(allocator);
+        working.items[idx] = replacement;
+    }
     for (0..trim_end) |idx| {
         const msg = working.items[idx];
         if (msg.role != .tool) continue;
@@ -985,7 +1001,12 @@ const ActiveTurn = struct {
                 if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
                     try self.flushInterimProse(response.text);
                     const content = try self.allocator.dupe(u8, response.text);
-                    try self.appendTurnMessage(&working, try OwnedMessage.create(self.allocator, .assistant, content, &.{}, null, null));
+                    errdefer self.allocator.free(content);
+                    const reasoning_copy = if (response.reasoning) |r|
+                        (if (r.len > 0) try self.allocator.dupe(u8, r) else null)
+                    else
+                        null;
+                    try self.appendTurnMessage(&working, try OwnedMessage.createWithReasoning(self.allocator, .assistant, content, reasoning_copy, &.{}, null, null));
                 }
                 if (inbox_waiting) {
                     if (try self.drainInboxInto(&working, parking_lot.count())) {
@@ -1010,8 +1031,13 @@ const ActiveTurn = struct {
             const assistant: OwnedMessage = blk: {
                 const content = try self.allocator.dupe(u8, response.text);
                 errdefer self.allocator.free(content);
+                const reasoning_copy = if (response.reasoning) |r|
+                    (if (r.len > 0) try self.allocator.dupe(u8, r) else null)
+                else
+                    null;
+                errdefer if (reasoning_copy) |r| self.allocator.free(r);
                 const calls_copy = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls);
-                break :blk try OwnedMessage.create(self.allocator, .assistant, content, calls_copy, null, null);
+                break :blk try OwnedMessage.createWithReasoning(self.allocator, .assistant, content, reasoning_copy, calls_copy, null, null);
             };
             try self.appendTurnMessage(&working, assistant);
 
@@ -4247,6 +4273,71 @@ test "context-length overflow triggers working-history compaction while preservi
         if (entry.kind == .execution_result) exec_results += 1;
     }
     try std.testing.expectEqual(@as(usize, 4), exec_results);
+}
+
+test "multi-turn codemode preserves assistant reasoning into subsequent provider requests" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ReasoningEchoProvider = struct {
+        step: usize = 0,
+        saw_prev_reasoning: bool = false,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            req: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.step += 1;
+            if (self.step == 1) {
+                const calls = try alloc.alloc(provider_mod.ToolCall, 1);
+                calls[0] = .{
+                    .id = try alloc.dupe(u8, "call_think_1"),
+                    .name = try alloc.dupe(u8, "codemode"),
+                    .arguments = try alloc.dupe(u8, "{\"reasoning\":\"Check\",\"code\":\"return 42;\"}"),
+                };
+                return .{
+                    .model = try alloc.dupe(u8, "fake"),
+                    .text = try alloc.dupe(u8, ""),
+                    .reasoning = try alloc.dupe(u8, "Interleaved thought chain step 1."),
+                    .tool_calls = calls,
+                };
+            }
+            for (req.messages) |m| {
+                if (m.role == .assistant) {
+                    if (m.reasoning) |r| {
+                        if (std.mem.eql(u8, r, "Interleaved thought chain step 1.")) {
+                            self.saw_prev_reasoning = true;
+                        }
+                    }
+                }
+            }
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, "Thought preserved."),
+            };
+        }
+    };
+
+    var prov = ReasoningEchoProvider{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "think across steps");
+    try std.testing.expect(try worker.start(io, &session, &app, .{
+        .ptr = &prov,
+        .vtable = &.{ .complete = ReasoningEchoProvider.complete },
+    }));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expect(prov.saw_prev_reasoning);
+    try std.testing.expectEqualStrings("Thought preserved.", app.copyLatest().?);
 }
 
 test "forked lazy session sends inherited history and mints forked session file only on turn submission" {

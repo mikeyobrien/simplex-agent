@@ -1589,3 +1589,20 @@ test "codemode bash timeoutMs and idleTimeoutMs return timedOut metadata and par
     try std.testing.expectEqualStrings("idle", obj.get("timeoutReason").?.string);
     try std.testing.expect(std.mem.indexOf(u8, obj.get("stdout").?.string, "partial_cm") != null);
 }
+
+test "codemode supports console.log, console.error, and print output capture" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var never_cancel = std.atomic.Value(bool).init(false);
+    const opts = HostOptions{ .cancelled = &never_cancel };
+
+    const log_only = try execute(allocator, io, "console.log('hello', { a: 1 }); print('line2');", opts);
+    defer log_only.deinit(allocator);
+    try std.testing.expect(!log_only.failed);
+    try std.testing.expectEqualStrings("hello {\"a\":1}\nline2", log_only.value);
+
+    const with_ret = try execute(allocator, io, "console.warn('note'); return 'ok';", opts);
+    defer with_ret.deinit(allocator);
+    try std.testing.expect(!with_ret.failed);
+    try std.testing.expectEqualStrings("note\nok", with_ret.value);
+}

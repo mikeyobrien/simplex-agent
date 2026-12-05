@@ -70,6 +70,7 @@ pub const ToolDefinition = struct {
 pub const Message = struct {
     role: Role,
     content: []const u8,
+    reasoning: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},
     tool_call_id: ?[]const u8 = null,
     tool_name: ?[]const u8 = null,

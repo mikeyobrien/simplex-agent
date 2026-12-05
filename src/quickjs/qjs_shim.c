@@ -152,6 +152,12 @@ static void capture_exception(JSContext *ctx, SimplexQjsExecResult *out) {
 
 static const char *host_prelude =
     "(function(h){"
+    "var _logs=[],_logBytes=0,_maxLog=65536;"
+    "function _fmt(a){if(typeof a==='string')return a;try{var j=JSON.stringify(a);if(j!==undefined)return j;}catch(_){}return String(a);}"
+    "function _emit(args){if(_logBytes>=_maxLog)return;var s=Array.prototype.map.call(args,_fmt).join(' ');_logs.push(s);_logBytes+=s.length+1;}"
+    "globalThis.__simplex_take_logs=function(){return _logs.length?_logs.join('\\n'):'';};"
+    "globalThis.console={log:function(){_emit(arguments);},info:function(){_emit(arguments);},warn:function(){_emit(arguments);},error:function(){_emit(arguments);}};"
+    "globalThis.print=function(){_emit(arguments);};"
     "globalThis.bash=function(){return h('bash',Array.prototype.slice.call(arguments));};"
     "globalThis.readFile=function(){return h('readFile',Array.prototype.slice.call(arguments));};"
     "globalThis.writeFile=function(){return h('writeFile',Array.prototype.slice.call(arguments));};"
@@ -284,49 +290,68 @@ void simplex_qjs_exec(
         return;
     }
 
-    if (JS_IsUndefined(val) && state.has_last_host_result) {
+    JSValue logs_val = JS_Eval(ctx, "__simplex_take_logs()", 21, "<logs>", JS_EVAL_TYPE_GLOBAL);
+    const char *logs_cstr = NULL;
+    size_t logs_len = 0;
+    if (!JS_IsException(logs_val) && JS_IsString(logs_val)) {
+        logs_cstr = JS_ToCStringLen(ctx, &logs_len, logs_val);
+    }
+
+    if (JS_IsUndefined(val) && logs_len == 0 && state.has_last_host_result) {
         val = JS_DupValue(ctx, state.last_host_result);
     }
 
-    if (JS_IsUndefined(val)) {
+    if (logs_len > 0 && (JS_IsUndefined(val) || JS_IsNull(val))) {
+        out->value_ptr = dup_bytes(logs_cstr, logs_len);
+        out->value_len = out->value_ptr ? logs_len : 0;
+        out->failed = false;
+    } else if (JS_IsUndefined(val)) {
         const char *undef_str = "undefined";
         out->value_ptr = dup_bytes(undef_str, strlen(undef_str));
         out->value_len = out->value_ptr ? strlen(undef_str) : 0;
         out->failed = false;
-    } else if (JS_IsString(val)) {
-        size_t slen = 0;
-        const char *s = JS_ToCStringLen(ctx, &slen, val);
-        if (s) {
-            out->value_ptr = dup_bytes(s, slen);
-            out->value_len = out->value_ptr ? slen : 0;
-            JS_FreeCString(ctx, s);
-        }
-        out->failed = false;
     } else {
-        JSValue json_val = JS_JSONStringify(ctx, val, JS_UNDEFINED, JS_UNDEFINED);
-        if (JS_IsException(json_val)) {
-            capture_exception(ctx, out);
-        } else if (JS_IsUndefined(json_val)) {
-            size_t slen = 0;
-            const char *s = JS_ToCStringLen(ctx, &slen, val);
-            if (s) {
-                out->value_ptr = dup_bytes(s, slen);
-                out->value_len = out->value_ptr ? slen : 0;
-                JS_FreeCString(ctx, s);
-            }
-            out->failed = false;
+        const char *val_cstr = NULL;
+        size_t val_len = 0;
+        JSValue json_val = JS_UNDEFINED;
+        bool val_ok = true;
+        if (JS_IsString(val)) {
+            val_cstr = JS_ToCStringLen(ctx, &val_len, val);
         } else {
-            size_t slen = 0;
-            const char *s = JS_ToCStringLen(ctx, &slen, json_val);
-            if (s) {
-                out->value_ptr = dup_bytes(s, slen);
-                out->value_len = out->value_ptr ? slen : 0;
-                JS_FreeCString(ctx, s);
+            json_val = JS_JSONStringify(ctx, val, JS_UNDEFINED, JS_UNDEFINED);
+            if (JS_IsException(json_val)) {
+                capture_exception(ctx, out);
+                val_ok = false;
+            } else if (JS_IsUndefined(json_val)) {
+                val_cstr = JS_ToCStringLen(ctx, &val_len, val);
+            } else {
+                val_cstr = JS_ToCStringLen(ctx, &val_len, json_val);
+            }
+        }
+        if (val_ok) {
+            if (logs_len > 0 && val_cstr) {
+                size_t total = logs_len + 1 + val_len;
+                char *buf = (char *)malloc(total + 1);
+                if (buf) {
+                    memcpy(buf, logs_cstr, logs_len);
+                    buf[logs_len] = '\n';
+                    memcpy(buf + logs_len + 1, val_cstr, val_len);
+                    buf[total] = '\0';
+                    out->value_ptr = buf;
+                    out->value_len = total;
+                }
+            } else if (val_cstr) {
+                out->value_ptr = dup_bytes(val_cstr, val_len);
+                out->value_len = out->value_ptr ? val_len : 0;
             }
             out->failed = false;
         }
+        if (val_cstr) JS_FreeCString(ctx, val_cstr);
         JS_FreeValue(ctx, json_val);
     }
+
+    if (logs_cstr) JS_FreeCString(ctx, logs_cstr);
+    JS_FreeValue(ctx, logs_val);
 
     JS_FreeValue(ctx, val);
     JS_FreeValue(ctx, state.last_host_result);

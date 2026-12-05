@@ -259,6 +259,15 @@ pub fn encodeChatRequest(
         jw.objectField("role") catch return error.OutOfMemory;
         jw.write(message.role.wireName()) catch return error.OutOfMemory;
 
+        if (message.role == .assistant) {
+            if (message.reasoning) |reasoning| {
+                if (reasoning.len > 0) {
+                    jw.objectField("reasoning_content") catch return error.OutOfMemory;
+                    jw.write(reasoning) catch return error.OutOfMemory;
+                }
+            }
+        }
+
         if (message.role == .assistant and message.tool_calls.len > 0) {
             jw.objectField("content") catch return error.OutOfMemory;
             if (message.content.len > 0) {
@@ -1141,4 +1150,39 @@ test "encodes reasoning_effort in OpenAI-compat requests only when configured" {
     });
     defer allocator.free(without_effort);
     try std.testing.expect(std.mem.indexOf(u8, without_effort, "\"reasoning_effort\"") == null);
+}
+
+test "encodes assistant reasoning_content across tool-call turns when present" {
+    const allocator = std.testing.allocator;
+    const tool_calls = [_]provider_mod.ToolCall{.{
+        .id = @constCast("call_r1"),
+        .name = @constCast("codemode"),
+        .arguments = @constCast("{\"code\":\"return 1;\"}"),
+    }};
+    const msgs = [_]Message{
+        .{ .role = .user, .content = "solve it" },
+        .{
+            .role = .assistant,
+            .content = "",
+            .reasoning = "First inspect state, then compute.",
+            .tool_calls = &tool_calls,
+        },
+        .{
+            .role = .tool,
+            .content = "{\"ok\":true,\"value\":\"1\"}",
+            .tool_call_id = "call_r1",
+            .tool_name = "codemode",
+        },
+    };
+    const encoded = try encodeChatRequest(allocator, "inkling-2-mini", .{ .messages = &msgs });
+    defer allocator.free(encoded);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, encoded, .{});
+    defer parsed.deinit();
+    const wire_msgs = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqualStrings(
+        "First inspect state, then compute.",
+        wire_msgs[1].object.get("reasoning_content").?.string,
+    );
+    try std.testing.expect(wire_msgs[0].object.get("reasoning_content") == null);
 }
