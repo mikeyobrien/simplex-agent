@@ -2098,8 +2098,7 @@ test "Ready wake starts one native follow-up without a keypress or consuming the
     const wake_out = try runtime.handleEvent(.wake);
     try std.testing.expect(wake_out.dirty);
     try std.testing.expectEqualStrings("what happened?", app.pendingText());
-    try std.testing.expect(app.work_row_text != null);
-    try std.testing.expect(std.mem.indexOf(u8, app.work_row_text.?, "ready") != null);
+    try std.testing.expect(app.work_row_text == null);
 
     const open_wl = try runtime.handleEvent(.open_work_list);
     try std.testing.expect(open_wl.dirty);
@@ -2141,7 +2140,7 @@ test "Ready wake starts one native follow-up without a keypress or consuming the
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "[[delegation:dlg_1]]") != null);
 }
 
-test "a code example is not a foreground report and leaves the Ready item visible" {
+test "a code example is not a foreground report and leaves the Ready item unhandled for the orchestrator" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2204,7 +2203,7 @@ test "a code example is not a foreground report and leaves the Ready item visibl
     const after_report = (try orch.store.snapshotTranscript(ref.id)).?;
     defer after_report.deinit(allocator);
     try std.testing.expectEqual(.ready, after_report.state);
-    try std.testing.expect(app.work_row_text != null);
+    try std.testing.expect(app.work_row_text == null);
 }
 
 test "worker questions surface once in chat and only explicit answers reach the selected worker" {

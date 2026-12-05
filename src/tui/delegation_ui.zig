@@ -638,6 +638,13 @@ fn styleWorkRowParts(
     return try out.toOwnedSlice(allocator);
 }
 
+fn isUserVisibleWorkBarState(state: JobState) bool {
+    return switch (state) {
+        .needs_you, .running, .waiting, .queued => true,
+        .ready, .failed, .paused, .contact_lost, .handled => false,
+    };
+}
+
 pub fn formatWorkRow(
     allocator: Allocator,
     snap: SummarySnapshot,
@@ -647,11 +654,19 @@ pub fn formatWorkRow(
     ticker_index: usize,
     typing_paused: bool,
 ) Allocator.Error!?[]u8 {
-    const total = snap.counts.totalOutstanding();
-    if (total == 0 or width == 0) return null;
+    if (width == 0) return null;
 
-    if (snap.requests.len == 1) {
-        const req = snap.requests[0];
+    var visible_total: usize = 0;
+    var single_req: ?store_mod.RequestSummary = null;
+    for (snap.requests) |req| {
+        if (!isUserVisibleWorkBarState(req.effective_state)) continue;
+        visible_total += 1;
+        if (visible_total == 1) single_req = req;
+    }
+    if (visible_total == 0) return null;
+
+    if (visible_total == 1) {
+        const req = single_req.?;
         var dur_buf: [24]u8 = undefined;
         var state_buf: [48]u8 = undefined;
         const state_str = if (req.effective_state == .running and req.started_at_ms != null) blk: {
@@ -662,8 +677,6 @@ pub fn formatWorkRow(
             break :blk "running";
         } else if (req.effective_state == .needs_you)
             "need you"
-        else if (req.effective_state == .ready)
-            "ready to review"
         else
             req.effective_state.shortLabel();
 
@@ -700,15 +713,11 @@ pub fn formatWorkRow(
     const Bucket = struct { count: usize, state: JobState };
     const all_buckets = [_]Bucket{
         .{ .count = snap.counts.needs_you, .state = .needs_you },
-        .{ .count = snap.counts.ready, .state = .ready },
-        .{ .count = snap.counts.failed, .state = .failed },
-        .{ .count = snap.counts.contact_lost, .state = .contact_lost },
-        .{ .count = snap.counts.paused, .state = .paused },
         .{ .count = snap.counts.running, .state = .running },
         .{ .count = snap.counts.waiting, .state = .waiting },
         .{ .count = snap.counts.queued, .state = .queued },
     };
-    var active: [8]Bucket = undefined;
+    var active: [4]Bucket = undefined;
     var active_len: usize = 0;
     for (all_buckets) |b| {
         if (b.count > 0) {
@@ -718,8 +727,8 @@ pub fn formatWorkRow(
     }
     if (active_len == 0) return null;
 
-    var bucket_bufs: [8][32]u8 = undefined;
-    var bucket_labels: [8][]const u8 = undefined;
+    var bucket_bufs: [4][32]u8 = undefined;
+    var bucket_labels: [4][]const u8 = undefined;
     for (0..active_len) |idx| {
         bucket_labels[idx] = std.fmt.bufPrint(&bucket_bufs[idx], "{d} {s}", .{ active[idx].count, active[idx].state.shortLabel() }) catch "";
     }
@@ -742,7 +751,7 @@ pub fn formatWorkRow(
 
     if (fit_count == 0) {
         var tiny_buf: [24]u8 = undefined;
-        const tiny = std.fmt.bufPrint(&tiny_buf, "Work · {d} ›", .{total}) catch "Work";
+        const tiny = std.fmt.bufPrint(&tiny_buf, "Work · {d} ›", .{visible_total}) catch "Work";
         return try truncateToCols(allocator, tiny, width);
     }
 
@@ -1504,7 +1513,7 @@ test "formatWorkRow hides when idle, adapts single/wide/narrow/compact without w
     }
 }
 
-test "formatWorkRow shows all fitting buckets including running before ticker and Transcript Peek formats Markdown with CodeShape" {
+test "formatWorkRow hides orchestrator-only ready and failed states and Transcript Peek formats Markdown with CodeShape" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var store = Store.initInMemory(allocator, io);
@@ -1522,6 +1531,10 @@ test "formatWorkRow shows all fitting buckets including running before ticker an
     defer c2.deinit(allocator);
     _ = try store.applyStepOutcome(c2.id, c2.rev, .{ .failed = "Timed out" });
 
+    const hidden_snap = try store.summarySnapshot();
+    defer hidden_snap.deinit(allocator);
+    try std.testing.expect((try formatWorkRow(allocator, hidden_snap, 80, false, 1000, 0, false)) == null);
+
     const r3 = try store.createJob(.{ .title = "Active job", .goal = "Run" });
     defer r3.deinit(allocator);
     const c3 = (try store.claimNextQueued()).?;
@@ -1533,8 +1546,9 @@ test "formatWorkRow shows all fitting buckets including running before ticker an
 
     const row = (try formatWorkRow(allocator, snap, 80, false, 1000, 0, false)).?;
     defer allocator.free(row);
-    try std.testing.expect(std.mem.indexOf(u8, row, "1 ready · 1 failed · 1 running") != null);
-    try std.testing.expect(std.mem.indexOf(u8, row, "Active job: $ zig build test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, row, "Work · Active job · running") != null);
+    try std.testing.expect(std.mem.indexOf(u8, row, "ready") == null);
+    try std.testing.expect(std.mem.indexOf(u8, row, "failed") == null);
 
     var tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, r1.id) };
     defer tp.deinit(allocator);

@@ -1771,11 +1771,6 @@ pub const Store = struct {
             for (active_ticker.items) |t| self.allocator.free(t);
             active_ticker.deinit(self.allocator);
         }
-        var fallback_ticker: std.ArrayList([]u8) = .empty;
-        errdefer {
-            for (fallback_ticker.items) |t| self.allocator.free(t);
-            fallback_ticker.deinit(self.allocator);
-        }
 
         for (self.jobs.items) |*j| {
             if (!j.authorized or j.parent_id != null) continue;
@@ -1835,18 +1830,19 @@ pub const Store = struct {
 
             const blocker_src = if (j.blocker_text.len > 0) j.blocker_text else (child_blocker orelse "");
             const is_in_flight = effective_state == .running or effective_state == .waiting or effective_state == .needs_you or effective_state == .queued;
-            const target_ticker = if (is_in_flight) &active_ticker else &fallback_ticker;
-            if (j.last_progress.len > 0) {
-                const plain_prog = try stripInlineMarkdown(self.allocator, j.last_progress);
-                defer self.allocator.free(plain_prog);
-                const tick_line = try std.fmt.allocPrint(self.allocator, "{s}: {s}", .{ j.title, plain_prog });
-                try target_ticker.append(self.allocator, tick_line);
-            } else if (c_total > 0) {
-                const tick_line = try std.fmt.allocPrint(self.allocator, "{s}: {d}/{d} done", .{ j.title, c_done, c_total });
-                try target_ticker.append(self.allocator, tick_line);
-            } else if (is_in_flight) {
-                const tick_line = try std.fmt.allocPrint(self.allocator, "{s}: {s}", .{ j.title, effective_state.shortLabel() });
-                try target_ticker.append(self.allocator, tick_line);
+            if (is_in_flight) {
+                if (j.last_progress.len > 0) {
+                    const plain_prog = try stripInlineMarkdown(self.allocator, j.last_progress);
+                    defer self.allocator.free(plain_prog);
+                    const tick_line = try std.fmt.allocPrint(self.allocator, "{s}: {s}", .{ j.title, plain_prog });
+                    try active_ticker.append(self.allocator, tick_line);
+                } else if (c_total > 0) {
+                    const tick_line = try std.fmt.allocPrint(self.allocator, "{s}: {d}/{d} done", .{ j.title, c_done, c_total });
+                    try active_ticker.append(self.allocator, tick_line);
+                } else {
+                    const tick_line = try std.fmt.allocPrint(self.allocator, "{s}: {s}", .{ j.title, effective_state.shortLabel() });
+                    try active_ticker.append(self.allocator, tick_line);
+                }
             }
 
             try requests.append(self.allocator, .{
@@ -1887,19 +1883,10 @@ pub const Store = struct {
             }
         }.lessThan);
 
-        const chosen_ticker = if (active_ticker.items.len > 0) blk: {
-            for (fallback_ticker.items) |t| self.allocator.free(t);
-            fallback_ticker.deinit(self.allocator);
-            break :blk try active_ticker.toOwnedSlice(self.allocator);
-        } else blk: {
-            active_ticker.deinit(self.allocator);
-            break :blk try fallback_ticker.toOwnedSlice(self.allocator);
-        };
-
         return .{
             .counts = counts,
             .requests = try requests.toOwnedSlice(self.allocator),
-            .ticker_items = chosen_ticker,
+            .ticker_items = try active_ticker.toOwnedSlice(self.allocator),
         };
     }
 
@@ -1914,38 +1901,29 @@ pub const Store = struct {
             .contact_lost = snap.counts.contact_lost,
             .failed = snap.counts.failed,
         };
-        if (digest.needs_you + digest.ready + digest.paused + digest.contact_lost + digest.failed == 0) {
+        if (digest.needs_you == 0) {
             return digest;
         }
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.allocator);
 
-        try out.appendSlice(self.allocator, "Since you left:");
-        if (digest.needs_you > 0) try out.print(self.allocator, " {d} need you", .{digest.needs_you});
-        if (digest.ready > 0) try out.print(self.allocator, "{s}{d} ready", .{ if (digest.needs_you > 0) " · " else " ", digest.ready });
-        if (digest.paused > 0) try out.print(self.allocator, "{s}{d} paused", .{ if (digest.needs_you + digest.ready > 0) " · " else " ", digest.paused });
-        if (digest.contact_lost > 0) try out.print(self.allocator, "{s}{d} contact lost", .{ if (digest.needs_you + digest.ready + digest.paused > 0) " · " else " ", digest.contact_lost });
-        if (digest.failed > 0) try out.print(self.allocator, "{s}{d} failed", .{ if (digest.needs_you + digest.ready + digest.paused + digest.contact_lost > 0) " · " else " ", digest.failed });
+        try out.print(self.allocator, "Since you left: {d} need you", .{digest.needs_you});
 
-        const max_lines = @min(snap.requests.len, 6);
-        for (snap.requests[0..max_lines]) |req| {
-            const detail = if (req.effective_state == .needs_you and req.blocker_text.len > 0)
-                req.blocker_text
-            else if (req.effective_state == .ready and req.outcome.len > 0)
-                req.outcome
-            else if (req.waiting_reason.len > 0)
-                req.waiting_reason
-            else
-                req.last_progress;
+        var shown: usize = 0;
+        for (snap.requests) |req| {
+            if (req.effective_state != .needs_you) continue;
+            if (shown >= 6) break;
+            shown += 1;
+            const detail = if (req.blocker_text.len > 0) req.blocker_text else req.last_progress;
             const clipped = detail[0..@min(detail.len, 100)];
             if (clipped.len > 0) {
-                try out.print(self.allocator, "\n  #{d} {s} ({s}) — {s}", .{ req.numeric_id, req.title, req.effective_state.shortLabel(), clipped });
+                try out.print(self.allocator, "\n  #{d} {s} — {s}", .{ req.numeric_id, req.title, clipped });
             } else {
-                try out.print(self.allocator, "\n  #{d} {s} ({s})", .{ req.numeric_id, req.title, req.effective_state.shortLabel() });
+                try out.print(self.allocator, "\n  #{d} {s}", .{ req.numeric_id, req.title });
             }
         }
-        try out.appendSlice(self.allocator, "\nPress Ctrl+T or run /work to inspect details.");
+        try out.appendSlice(self.allocator, "\nReply with /answer #<number> <decision>, or press Ctrl+T to inspect.");
         digest.text = try out.toOwnedSlice(self.allocator);
         return digest;
     }
@@ -2352,10 +2330,15 @@ test "store persists jobs, truncates interrupted final record, reconciles Friday
     const digest = try reopened.buildReturnDigest();
     defer digest.deinit(allocator);
     try std.testing.expect(digest.text != null);
-    try std.testing.expect(std.mem.indexOf(u8, digest.text.?, "Since you left:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, digest.text.?, "1 need you") != null);
-    try std.testing.expect(std.mem.indexOf(u8, digest.text.?, "1 ready") != null);
-    try std.testing.expect(std.mem.indexOf(u8, digest.text.?, "1 contact lost") != null);
+    try std.testing.expect(std.mem.indexOf(u8, digest.text.?, "Since you left: 1 need you") != null);
+    try std.testing.expect(std.mem.indexOf(u8, digest.text.?, "ready") == null);
+    try std.testing.expect(std.mem.indexOf(u8, digest.text.?, "contact lost") == null);
+
+    const answer_receipt = try reopened.answer(snap.requests[0].id, "Approved");
+    defer answer_receipt.deinit(allocator);
+    const no_needs_digest = try reopened.buildReturnDigest();
+    defer no_needs_digest.deinit(allocator);
+    try std.testing.expect(no_needs_digest.text == null);
 }
 
 test "store delivers sibling evidence directly to target job without user noise and rolls up 100 children into 1 request" {

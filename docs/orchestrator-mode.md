@@ -21,7 +21,7 @@ Narrow:   Work · 2 need you · 8 running ›
 Compact:  Work · 2 need you ›
 ~~~
 
-Choose the layout by available terminal columns, not device type. Fit complete labels: remove the ticker first, then secondary counts and the task name as necessary. The compact summary shows the highest applicable state: **needs you → results ready → running → queued**; if all work is waiting, say so. “Needs you” means the user can actually unblock something, not merely that a worker emitted an update.
+Choose the layout by available terminal columns, not device type. Fit complete labels: remove the ticker first, then secondary counts and the task name as necessary. The compact summary only surfaces items needing user input or active in-flight work (**needs you → running → waiting → queued**); **ready**, **failed**, **paused**, and **contact lost** stay with the orchestrator to resolve rather than cluttering the user bar. “Needs you” means the user can actually unblock something, not merely that a worker emitted an update.
 
 On wide viewports, an optional horizontal ticker cycles through recent **per-request** milestones in the space left after the fixed summary. Only the activity text moves. Pause motion while the user types; resume after an idle interval. If there is no room for a readable update, omit the ticker. No decision, error requiring action, or unread result should be discoverable only by watching text scroll.
 
@@ -31,7 +31,7 @@ Activate the whole row (tap/click or keyboard action) to open the work list. Put
 
 Keep the task identity, latest meaningful progress, last contact, pending steering and unread outcome available across visits. Separate **running**, **waiting for a known condition** (show what or until when), **blocked on the user**, and **contact lost**. Elapsed time alone proves neither progress nor failure. Show the last known update rather than inventing a percentage or ETA.
 
-Closing the client is not evidence that a worker kept running. If execution survives disconnect, reconcile with the worker on return; if work cannot continue, show **paused** rather than **running**. On return, offer a short “since you left” summary of outcomes and blockers, with details in the work list. A day of progress events should not replay as a day of chat messages.
+Closing the client is not evidence that a worker kept running. If execution survives disconnect, reconcile with the worker on return; if work cannot continue, record **paused** rather than **running**. On return, offer a short “since you left” summary only when items actually **need you** (awaiting your decision); ready, failed, paused, and contact-lost states remain with the orchestrator to resolve. A day of progress events should not replay as a day of chat messages.
 
 ## Who receives a delegation result?
 
