@@ -134,6 +134,8 @@ Configure external MCP servers in `~/.simplex/mcp.json`, `.mcp.json`, or `.simpl
 | `/hotspots`, `/stats [session\|project\|global]` | View workspace activity and read-only session telemetry |
 | `/config`, `/status`, `/clear`, `/help` | Manage settings, inspect session state, start fresh, or list commands |
 
+Type `/` at the start of the composer to open the command picker. Keep typing to filter, and use ↑/↓ (or Ctrl+P/Ctrl+N) to choose a command. Tab inserts it with a trailing space so you can add arguments; Enter completes and runs it under the usual submission rules. Esc closes the picker without changing the draft or cancelling a running turn.
+
 Use `/config set show_tools true` to keep nested cards visible across restarts.
 
 ## Benchmarks

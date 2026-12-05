@@ -6,6 +6,7 @@ const DelegationQueued = @import("../orchestrator/queued.zig").Queued;
 const delegation_ui = @import("delegation_ui.zig");
 const orchestrator_store = @import("../orchestrator/store.zig");
 const scroll_mod = @import("scroll.zig");
+const slash_menu = @import("slash_menu.zig");
 const tool_card_mod = @import("tool_card.zig");
 
 const Composer = composer_mod.Composer;
@@ -131,6 +132,7 @@ pub const Layout = struct {
     history_rows: usize,
     first_message_row: usize,
     work_row: ?usize = null,
+    slash_rows: usize = 0,
     separator_row: ?usize,
     prompt_start_row: usize,
     prompt_rows: usize,
@@ -297,6 +299,7 @@ pub const App = struct {
     meta_revision: u64 = 0,
     spinner_revision: u64 = 0,
     composer: Composer = .{},
+    slash_commands: slash_menu.Menu = .{},
     prompt_history: PromptHistory = .{},
     stream_cache: StreamBlockCache = .{},
     activity: Activity = .idle,
@@ -691,6 +694,7 @@ pub const App = struct {
                 if (plain_cols == 0) return self.clearSelection();
                 const clamped_col = @min(col, plain_cols - 1);
 
+                _ = self.dismissSlashMenu();
                 self.selection = .{
                     .entry_index = entry_index,
                     .anchor_row = rendered_index,
@@ -1417,11 +1421,48 @@ pub const App = struct {
         if (layout.work_row) |work_row| {
             if (row == work_row) return self.work_row_text orelse "";
         }
+        if (layout.slash_rows > 0) {
+            const end = layout.work_row orelse layout.separator_row.?;
+            const start = end - layout.slash_rows;
+            if (row >= start) return self.slashMenuRow(window.cols, layout.slash_rows, row - start);
+        }
         if (row < layout.header_rows) return if (layout.header_rows == 1) compact_header else header[row];
         if (row < layout.first_message_row) return "";
 
         const visual_offset = row - layout.first_message_row;
         return self.visibleRenderedRowAt(geom.first_visible_row, visual_offset);
+    }
+
+    fn slashMenuRow(self: *App, width: usize, rows: usize, row: usize) []const u8 {
+        const menu = &self.slash_commands;
+        const cols = @min(width, max_line - 32);
+        const overflow = menu.len > rows;
+        const visible = rows - @intFromBool(overflow and rows > 1);
+        var line = FixedLine{ .buf = &self.scratch };
+        if (row == visible) {
+            var buf: [32]u8 = undefined;
+            const count = std.fmt.bufPrint(&buf, "  ({d}/{d})", .{ menu.selected + 1, menu.len }) catch unreachable;
+            self.appendPlaceholder(&line, count, cols);
+        } else {
+            const index = menu.firstVisible(visible) + row;
+            const item = menu.matches[index];
+            const selected = index == menu.selected;
+            if (self.color and selected) line.append("\x1b[7m");
+            if (cols > 2) line.append(if (selected) "→ " else "  ");
+            if (cols > 0) line.append("/");
+            const used_prefix: usize = if (cols > 2) 3 else 1;
+            const name = item.name[0..@min(item.name.len, cols -| used_prefix)];
+            line.append(name);
+            const name_cols = used_prefix + name.len;
+            if (cols > 40) {
+                const desc_col = @max(name_cols + 2, 16);
+                if (self.color and !selected) line.append(placeholder_fg);
+                line.appendRepeat(" ", desc_col - name_cols);
+                line.append(item.description[0..@min(item.description.len, cols -| desc_col)]);
+            }
+            if (self.color) line.append(ansi_reset);
+        }
+        return line.written();
     }
 
     pub fn separatorLine(self: *App, width: usize) []const u8 {
@@ -1921,30 +1962,85 @@ pub const App = struct {
         if (self.color) line.append(default_fg);
     }
 
+    fn refreshSlashMenu(self: *App) void {
+        if (self.composer.paste_active or self.hasOverlay() or self.hasSelection()) return;
+        self.slash_commands.refresh(self.pendingText(), self.composer.cursor, self.composer.revision, self.orchestrator_mode);
+    }
+
+    fn hasCurrentSlashMenu(self: *const App) bool {
+        return self.slash_commands.len != 0 and self.slash_commands.draft_revision == self.composer.revision and
+            !self.composer.paste_active and !self.hasOverlay() and !self.hasSelection();
+    }
+
+    pub fn dismissSlashMenu(self: *App) bool {
+        const was_active = self.hasCurrentSlashMenu();
+        self.slash_commands.len = 0;
+        if (was_active) self.meta_revision += 1;
+        return was_active;
+    }
+
+    pub fn hasVisibleSlashMenu(self: *const App, window: Window) bool {
+        return self.hasCurrentSlashMenu() and self.layoutFor(window).slash_rows != 0;
+    }
+
+    pub fn moveSlashSelection(self: *App, window: Window, up: bool) bool {
+        if (!self.hasVisibleSlashMenu(window)) return false;
+        self.slash_commands.move(up);
+        self.meta_revision += 1;
+        return true;
+    }
+
+    pub fn completeSlashCommand(self: *App, window: Window) bool {
+        if (!self.hasVisibleSlashMenu(window)) return false;
+        const menu = &self.slash_commands;
+        const name = menu.matches[menu.selected].name;
+        var buf: [max_line]u8 = undefined;
+        const replacement = std.fmt.bufPrint(&buf, "/{s} ", .{name}) catch unreachable;
+        const end = menu.token_end + @as(usize, @intFromBool(menu.token_end < self.pendingText().len));
+        if (!self.composer.replaceRange(menu.token_start, end, replacement)) return false;
+        self.prompt_history.onEdit();
+        _ = self.dismissSlashMenu();
+        return true;
+    }
+
     pub fn addPendingByte(self: *App, byte: u8) void {
         if (self.hasSelection() and byte == '\n') return;
         if (!self.hasSelection()) self.prompt_history.onEdit();
+        const revision = self.composer.revision;
         self.composer.addByte(self.allocator, byte);
+        if (self.composer.revision != revision) self.refreshSlashMenu();
     }
 
     pub fn moveCursorLeft(self: *App) bool {
         if (!self.hasSelection()) self.prompt_history.onEdit();
-        return self.composer.moveLeft();
+        const was_open = self.hasCurrentSlashMenu();
+        if (!self.composer.moveLeft()) return false;
+        if (was_open) self.refreshSlashMenu();
+        return true;
     }
 
     pub fn moveCursorRight(self: *App) bool {
         if (!self.hasSelection()) self.prompt_history.onEdit();
-        return self.composer.moveRight();
+        const was_open = self.hasCurrentSlashMenu();
+        if (!self.composer.moveRight()) return false;
+        if (was_open) self.refreshSlashMenu();
+        return true;
     }
 
     pub fn moveCursorLineStart(self: *App) bool {
         if (!self.hasSelection()) self.prompt_history.onEdit();
-        return self.composer.moveLineStart();
+        const was_open = self.hasCurrentSlashMenu();
+        if (!self.composer.moveLineStart()) return false;
+        if (was_open) self.refreshSlashMenu();
+        return true;
     }
 
     pub fn moveCursorLineEnd(self: *App) bool {
         if (!self.hasSelection()) self.prompt_history.onEdit();
-        return self.composer.moveLineEnd();
+        const was_open = self.hasCurrentSlashMenu();
+        if (!self.composer.moveLineEnd()) return false;
+        if (was_open) self.refreshSlashMenu();
+        return true;
     }
 
     pub fn moveCursorVertical(self: *App, window: Window, delta: isize) bool {
@@ -1976,17 +2072,23 @@ pub const App = struct {
 
     pub fn deleteForward(self: *App) bool {
         if (!self.hasSelection()) self.prompt_history.onEdit();
-        return self.composer.deleteForward(self.allocator);
+        if (!self.composer.deleteForward(self.allocator)) return false;
+        self.refreshSlashMenu();
+        return true;
     }
 
     pub fn deleteWordBackward(self: *App) bool {
         if (!self.hasSelection()) self.prompt_history.onEdit();
-        return self.composer.deleteWordBackward(self.allocator);
+        if (!self.composer.deleteWordBackward(self.allocator)) return false;
+        self.refreshSlashMenu();
+        return true;
     }
 
     pub fn killToLineStart(self: *App) bool {
         if (!self.hasSelection()) self.prompt_history.onEdit();
-        return self.composer.killToLineStart(self.allocator);
+        if (!self.composer.killToLineStart(self.allocator)) return false;
+        self.refreshSlashMenu();
+        return true;
     }
 
     pub fn replaceTrailingBackslashWithNewline(self: *App) bool {
@@ -1995,8 +2097,10 @@ pub const App = struct {
         return self.composer.replaceTrailingBackslashWithNewline();
     }
 
-    pub fn beginPaste(self: *App) void {
+    pub fn beginPaste(self: *App) bool {
+        const dismissed = self.dismissSlashMenu();
         self.composer.beginPaste();
+        return dismissed;
     }
 
     pub fn finishPaste(self: *App) error{OutOfMemory}!bool {
@@ -2020,7 +2124,9 @@ pub const App = struct {
 
     pub fn backspace(self: *App) void {
         if (!self.hasSelection()) self.prompt_history.onEdit();
+        const revision = self.composer.revision;
         self.composer.backspace(self.allocator);
+        if (self.composer.revision != revision) self.refreshSlashMenu();
     }
 
     pub fn clearPending(self: *App) void {
@@ -2394,6 +2500,12 @@ pub const App = struct {
         return self.layoutForWithPromptRows(window, self.promptRowCount(window));
     }
 
+    fn menuRowCount(matches: usize, available: usize) usize {
+        const visible = @min(matches, slash_menu.max_visible);
+        if (matches == visible and available >= visible) return visible;
+        return @min(available, visible + 1);
+    }
+
     fn layoutForWithPromptRows(self: *const App, window: Window, desired_prompt_rows: usize) Layout {
         const bottom_separator_row: ?usize = if (window.rows >= 3) window.rows - 1 else null;
         const prompt_end_row = bottom_separator_row orelse window.rows;
@@ -2413,7 +2525,9 @@ pub const App = struct {
 
         const separator_row = prompt_start_row - 1;
         const work_row: ?usize = if (self.work_row_text != null and separator_row >= 1) separator_row - 1 else null;
-        const content_rows = work_row orelse separator_row;
+        const menu_end = work_row orelse separator_row;
+        const menu_rows = if (self.hasCurrentSlashMenu()) menuRowCount(self.slash_commands.len, menu_end -| 1) else 0;
+        const content_rows = menu_end - menu_rows;
         const total_visual_rows = self.rendered_rows.items.len;
         const spare_rows = content_rows -| total_visual_rows;
         const header_rows: usize = if (window.cols >= header_width and spare_rows >= header.len)
@@ -2430,6 +2544,7 @@ pub const App = struct {
             .history_rows = history_rows,
             .first_message_row = header_rows + history_rows - visible_rows,
             .work_row = work_row,
+            .slash_rows = menu_rows,
             .separator_row = separator_row,
             .prompt_start_row = prompt_start_row,
             .prompt_rows = prompt_rows,
@@ -2468,6 +2583,7 @@ pub const App = struct {
 
     pub fn setOrchestratorMode(self: *App, enabled: bool) void {
         if (self.orchestrator_mode != enabled) {
+            _ = self.dismissSlashMenu();
             self.orchestrator_mode = enabled;
             self.meta_revision += 1;
         }
@@ -2631,6 +2747,7 @@ pub const App = struct {
     }
 
     pub fn openWorkList(self: *App, window: Window) error{OutOfMemory}!void {
+        _ = self.dismissSlashMenu();
         const anchor = switch (self.overlay) {
             .none => self.captureChatReturnAnchorGeneral(window),
             .work_list => return,
@@ -2653,6 +2770,7 @@ pub const App = struct {
         const maybe_tr = try store.snapshotTranscript(id_or_handle);
         defer if (maybe_tr) |tr| tr.deinit(self.allocator);
 
+        _ = self.dismissSlashMenu();
         var anchor = anchor_override orelse switch (self.overlay) {
             .none => self.captureChatReturnAnchorGeneral(window),
             .work_list => |wl| wl.return_anchor,
@@ -3337,7 +3455,7 @@ test "collapses multiline pastes into [paste #N +M lines] markers, expands on su
     defer app.deinit();
 
     for ("Explain: ") |b| app.addPendingByte(b);
-    app.beginPaste();
+    _ = app.beginPaste();
     const snippet = "line 1\r\nline 2\nline 3\nline 4";
     for (snippet) |b| app.addPendingByte(b);
     try std.testing.expect(try app.finishPaste());
@@ -4587,4 +4705,93 @@ test "auto-pinned completed turn embeds green Done before remaining lines and om
     defer std.testing.allocator.free(manual_sep);
     try std.testing.expect(std.mem.indexOf(u8, manual_sep, "Done") == null);
     try std.testing.expect(std.mem.indexOf(u8, manual_sep, "↓ ") != null);
+}
+
+test "slash picker hides for no match, a missing slash, non-slash input, and a cursor past the token" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    const window: Window = .{ .rows = 14, .cols = 72 };
+
+    app.addPendingByte('/');
+    try std.testing.expect(app.hasVisibleSlashMenu(window));
+    app.addPendingByte('z');
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
+    app.backspace();
+    try std.testing.expect(app.hasVisibleSlashMenu(window));
+    app.backspace();
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
+    for ("say /help") |byte| app.addPendingByte(byte);
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
+
+    app.replacePendingText("/mode chosen-model");
+    try std.testing.expect(app.moveCursorLineStart());
+    try std.testing.expect(app.moveCursorRight());
+    try std.testing.expect(app.deleteForward());
+    try std.testing.expect(app.hasVisibleSlashMenu(window));
+    try std.testing.expect(app.moveCursorLineEnd());
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
+}
+
+test "slash completion keeps arguments and does not take over pasted or multiline drafts" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    const window: Window = .{ .rows = 14, .cols = 72 };
+    app.addPendingByte('/');
+    _ = app.beginPaste();
+    for ("model chosen-model\t") |byte| app.addPendingByte(byte);
+    try std.testing.expect(try app.finishPaste());
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
+    try std.testing.expectEqualStrings("/model chosen-model\t", app.pendingText());
+
+    try std.testing.expect(app.moveCursorLineStart());
+    for (0..4) |_| try std.testing.expect(app.moveCursorRight());
+    app.backspace();
+    try std.testing.expect(app.completeSlashCommand(window));
+    try std.testing.expectEqualStrings("/model chosen-model\t", app.pendingText());
+
+    app.clearPending();
+    for ("/model\nlocal notes") |byte| app.addPendingByte(byte);
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
+    try std.testing.expectEqualStrings("/model\nlocal notes", app.pendingText());
+}
+
+test "narrow slash menu clips names, scrolls to the selection, and leaves transcript and dividers intact" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.color = false;
+    const window: Window = .{ .rows = 6, .cols = 9 };
+    try app.appendEntry(.literal, "Prior");
+    app.addPendingByte('/');
+    try std.testing.expectEqualStrings("Prior", app.rowText(window, 0));
+    try std.testing.expectEqualStrings("→ /help", app.rowText(window, 1));
+    try std.testing.expect(std.mem.startsWith(u8, app.rowText(window, 2), "  (1/"));
+    try std.testing.expect(app.moveSlashSelection(window, true));
+    try std.testing.expectEqualStrings("→ /quit", app.rowText(window, 1));
+    try std.testing.expectEqualStrings("  (21/21)", app.rowText(window, 2));
+    try std.testing.expectEqualStrings("─────────", app.rowText(window, 3));
+    try std.testing.expectEqualStrings("> /", app.rowText(window, 4));
+    try std.testing.expectEqualStrings("─────────", app.rowText(window, 5));
+
+    app.clearPending();
+    for ("/show_t") |byte| app.addPendingByte(byte);
+    try std.testing.expectEqualStrings("→ /show_t", app.rowText(window, 2));
+}
+
+test "delegation suggestions require orchestrator mode and stay closed after leaving Work" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.color = false;
+    const window: Window = .{ .rows = 12, .cols = 64 };
+    for ("/work") |byte| app.addPendingByte(byte);
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
+    app.setOrchestratorMode(true);
+    app.backspace();
+    app.addPendingByte('k');
+    try std.testing.expect(app.hasVisibleSlashMenu(window));
+    try std.testing.expect(std.mem.startsWith(u8, app.rowText(window, 8), "→ /work "));
+    try app.openWorkList(window);
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
+    try std.testing.expect(app.closeOverlay(window));
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
+    try std.testing.expectEqualStrings("/work", app.pendingText());
 }

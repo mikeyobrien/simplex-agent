@@ -158,6 +158,13 @@ pub const Composer = struct {
         self.revision += 1;
     }
 
+    pub fn replaceRange(self: *Composer, start: usize, end: usize, replacement: []const u8) bool {
+        if (self.pending_len - (end - start) + replacement.len > max_pending) return false;
+        self.removeRange(start, end);
+        self.cursor = start;
+        return self.insertSliceAtCursor(replacement);
+    }
+
     fn pruneOrphanedBlocks(self: *Composer, allocator: std.mem.Allocator) void {
         const current = self.text();
         var idx = self.pasted_blocks.items.len;

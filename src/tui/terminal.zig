@@ -71,6 +71,7 @@ pub const Event = union(enum) {
     cursor_home,
     cursor_end,
     submit,
+    tab,
     toggle_tools,
     open_editor,
     open_work_list,
@@ -312,7 +313,7 @@ pub const Terminal = struct {
             key.escape => decodeEscapeEvent(&self.input, self.stdin_fd, &self.in_paste),
             '\r' => .submit,
             '\n' => if (self.saved_termios != null) .{ .char = '\n' } else .submit,
-            '\t' => .{ .char = ' ' },
+            '\t' => .tab,
             key.backspace_del, key.backspace_bs => .backspace,
             key.first_printable...key.last_printable, 0x80...0xFF => .{ .char = byte },
             else => .ignored,
@@ -580,6 +581,7 @@ fn parseCsiUEvent(params: []const u8) ?Event {
         return switch (codepoint) {
             27 => .escape,
             13 => .submit,
+            9 => .tab,
             127, 8 => .backspace,
             key.first_printable...key.last_printable => .{ .char = @intCast(codepoint) },
             else => null,
@@ -859,4 +861,21 @@ test "parses DEC mode 2048 in-band resize CSI reports and ignores non-48 or zero
     try std.testing.expect(parseCsiEvent("48;0;80;0;0", 't') == null);
     try std.testing.expect(parseCsiEvent("48;24;0;0;0", 't') == null);
     try std.testing.expect(parseCsiEvent("8;24;80", 't') == null);
+}
+
+test "raw and CSI Tab are completion keys, but pasted Tab stays text" {
+    var terminal = Terminal{
+        .stdin_fd = -1,
+        .saved_termios = null,
+        .resize_watcher = .{},
+        .last_window = .{},
+    };
+    const keys = "\t\x1b[9u\x1b[200~\t\x1b[201~";
+    @memcpy(terminal.input.data[0..keys.len], keys);
+    terminal.input.end = keys.len;
+    try std.testing.expectEqual(Event.tab, terminal.tryNextBufferedEvent().?);
+    try std.testing.expectEqual(Event.tab, terminal.tryNextBufferedEvent().?);
+    try std.testing.expectEqual(Event.paste_start, terminal.tryNextBufferedEvent().?);
+    try std.testing.expectEqual(Event{ .char = '\t' }, terminal.tryNextBufferedEvent().?);
+    try std.testing.expectEqual(Event.paste_end, terminal.tryNextBufferedEvent().?);
 }

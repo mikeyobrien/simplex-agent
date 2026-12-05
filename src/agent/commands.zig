@@ -205,47 +205,118 @@ pub const Context = struct {
     skills_override: ?skills_mod.DiscoverOptions = null,
 };
 
-pub const help_text =
-    \\Slash commands:
-    \\  /help, /?                                Show available commands
-    \\  /clear, /new                             Clear transcript and start a fresh conversation
-    \\  /layout [mode]                           Show or switch layout (plain, clauses, codeshape, calm)
-    \\  /thinking [on|off]                       Toggle or set model thinking display
-    \\  /show_tools [true|false]                 Toggle or set nested codemode tool cards (default: hidden)
-    \\  /tool-cards [mode]                       Show or switch tool cards (compact, codeshape)
-    \\  /effort [level]                          Show or switch reasoning effort (none, minimal, low, medium, high, max)
-    \\  /config [set|unset] [--project] <k> [v]  Show or edit .simplex/config.json
-    \\  /login                                   Sign in with ChatGPT OAuth and switch to chatgpt
-    \\  /provider [agy|bedrock|chatgpt|openai]   Show or switch active provider mid-session
-    \\  /acp reset                               Restart the agy ACP subprocess and start a fresh ACP session
-    \\  /model [name]                            Show or switch the active model
-    \\  /models [filter]                         List available models (optional substring filter)
-    \\  /recall [query]                          Search past session events across this workspace
-    \\  /hotspots [promote <skill-name>]         Analyze recurring cross-session hotspots or promote a skill
-    \\  /stats [session|project|global]          Show read-only historical stats (default: project)
-    \\  /mcp [status|tools|refresh|stop] [name]  Inspect or manage lazy MCP servers and cached tools
-    \\  /skills [project|global|<query>]         List discovered SKILL.md skills
-    \\  /skill:<name> [prompt]                   Invoke a SKILL.md skill directly
-    \\  /delegate <goal>                         Start a background delegation (orchestrator mode)
-    \\  /work                                    Open the grouped delegation work list (Ctrl+T)
-    \\  /open <#N|id>                            Peek at a delegation's read-only public transcript
-    \\  /steer <#N|id> <instruction>             Send a one-shot steering instruction to a delegation
-    \\  /answer <#N|id> <response>               Answer a pending decision/approval on a delegation
-    \\  /done <#N|id>                            Accept and mark a finished delegation handled
-    \\  /cancel <#N|id>                          Cancel a queued, running, or waiting delegation
-    \\  /status                                  Show provider, model, layout, and session counts
-    \\  /quit, /exit                             Exit simplex
-    \\
-    \\Shortcuts:
-    \\  Up / Down, Ctrl+P / Ctrl+N               Browse prompt history (or move across prompt lines)
-    \\  End / Option+Down / click separator      Jump to bottom and follow live output
-    \\  Ctrl+T / click Work row                  Open delegation work list (orchestrator mode)
-    \\  Alt+N / Alt+P, Enter                     Focus and open inline delegation links
-    \\  Ctrl+G                                   Edit current prompt in $VISUAL / $EDITOR
-    \\  Ctrl+O                                   Expand or collapse tool outputs
-    \\  Esc                                      Cancel active turn or dismiss selection/notes
-    \\  Ctrl+C                                   Cancel turn, clear input, or press twice to exit
-;
+const CommandName = enum {
+    help,
+    clear,
+    layout,
+    thinking,
+    show_tools,
+    @"tool-cards",
+    effort,
+    config,
+    login,
+    provider,
+    acp,
+    model,
+    models,
+    recall,
+    hotspots,
+    stats,
+    mcp,
+    skills,
+    skill,
+    delegate,
+    work,
+    open,
+    steer,
+    answer,
+    done,
+    cancel,
+    status,
+    quit,
+};
+
+pub const CommandSpec = struct {
+    name: CommandName,
+    args: []const u8 = "",
+    description: []const u8,
+    aliases: []const []const u8 = &.{},
+    orchestrator_only: bool = false,
+
+    pub fn spelling(self: CommandSpec) []const u8 {
+        return @tagName(self.name);
+    }
+};
+
+pub const command_registry = [_]CommandSpec{
+    .{ .name = .help, .description = "Show available commands", .aliases = &.{"?"} },
+    .{ .name = .clear, .description = "Clear transcript and start a fresh conversation", .aliases = &.{"new"} },
+    .{ .name = .layout, .args = "[mode]", .description = "Show or switch layout (plain, clauses, codeshape, calm)" },
+    .{ .name = .thinking, .args = "[on|off]", .description = "Toggle or set model thinking display", .aliases = &.{"reasoning"} },
+    .{ .name = .show_tools, .args = "[true|false]", .description = "Toggle or set nested codemode tool cards (default: hidden)" },
+    .{ .name = .@"tool-cards", .args = "[mode]", .description = "Show or switch tool cards (compact, codeshape)", .aliases = &.{ "tool_cards", "tool-reasoning", "tool_reasoning" } },
+    .{ .name = .effort, .args = "[level]", .description = "Show or switch reasoning effort (none, minimal, low, medium, high, max)" },
+    .{ .name = .config, .args = "[set|unset] [--project] <k> [v]", .description = "Show or edit .simplex/config.json" },
+    .{ .name = .login, .description = "Sign in with ChatGPT OAuth and switch to chatgpt" },
+    .{ .name = .provider, .args = "[agy|bedrock|chatgpt|openai]", .description = "Show or switch active provider mid-session" },
+    .{ .name = .acp, .args = "reset", .description = "Restart the agy ACP subprocess and start a fresh ACP session" },
+    .{ .name = .model, .args = "[name]", .description = "Show or switch the active model" },
+    .{ .name = .models, .args = "[filter]", .description = "List available models (optional substring filter)" },
+    .{ .name = .recall, .args = "[query]", .description = "Search past session events across this workspace" },
+    .{ .name = .hotspots, .args = "[promote <skill-name>]", .description = "Analyze recurring cross-session hotspots or promote a skill" },
+    .{ .name = .stats, .args = "[session|project|global]", .description = "Show read-only historical stats (default: project)" },
+    .{ .name = .mcp, .args = "[status|tools|refresh|stop] [name]", .description = "Inspect or manage lazy MCP servers and cached tools" },
+    .{ .name = .skills, .args = "[project|global|<query>]", .description = "List discovered SKILL.md skills" },
+    .{ .name = .skill, .args = "<name> [prompt]", .description = "Invoke a SKILL.md skill directly (also /skill:<name>)" },
+    .{ .name = .delegate, .args = "<goal>", .description = "Start a background delegation", .orchestrator_only = true },
+    .{ .name = .work, .description = "Open the grouped delegation work list (Ctrl+T)", .orchestrator_only = true },
+    .{ .name = .open, .args = "<#N|id>", .description = "Peek at a delegation's read-only public transcript", .orchestrator_only = true },
+    .{ .name = .steer, .args = "<#N|id> <instruction>", .description = "Send a one-shot steering instruction to a delegation", .orchestrator_only = true },
+    .{ .name = .answer, .args = "<#N|id> <response>", .description = "Answer a pending decision/approval on a delegation", .orchestrator_only = true },
+    .{ .name = .done, .args = "<#N|id>", .description = "Accept and mark a finished delegation handled", .orchestrator_only = true },
+    .{ .name = .cancel, .args = "<#N|id>", .description = "Cancel a queued, running, or waiting delegation", .orchestrator_only = true },
+    .{ .name = .status, .description = "Show provider, model, layout, and session counts" },
+    .{ .name = .quit, .description = "Exit simplex", .aliases = &.{"exit"} },
+};
+
+fn lookupCommand(name: []const u8) ?CommandName {
+    for (&command_registry) |*spec| {
+        if (std.ascii.eqlIgnoreCase(name, spec.spelling())) return spec.name;
+        for (spec.aliases) |alias| {
+            if (std.ascii.eqlIgnoreCase(name, alias)) return spec.name;
+        }
+    }
+    return null;
+}
+
+pub const help_text = commandHelp(false);
+const orchestrator_help_text = commandHelp(true);
+
+fn commandHelp(comptime orchestrator: bool) []const u8 {
+    @setEvalBranchQuota(5000);
+    var text: []const u8 = "Slash commands:\n";
+    for (command_registry) |spec| {
+        if (spec.orchestrator_only and !orchestrator) continue;
+        var usage: []const u8 = "  /" ++ spec.spelling();
+        if (spec.args.len != 0) usage = usage ++ " " ++ spec.args;
+        for (spec.aliases) |alias| usage = usage ++ ", /" ++ alias;
+        const padding = "                                           "[0..@max(2, 43 -| usage.len)];
+        text = text ++ usage ++ padding ++ spec.description ++ "\n";
+    }
+    return text ++
+        \\
+        \\Shortcuts:
+        \\  / at start, Up / Down, Tab / Enter       Pick a command; Tab completes, Enter runs it
+        \\  Up / Down, Ctrl+P / Ctrl+N               Browse prompt history (or move across prompt lines)
+        \\  End / Option+Down / click separator      Jump to bottom and follow live output
+        \\  Ctrl+T / click Work row                  Open delegation work list (orchestrator mode)
+        \\  Alt+N / Alt+P, Enter                     Focus and open inline delegation links
+        \\  Ctrl+G                                   Edit current prompt in $VISUAL / $EDITOR
+        \\  Ctrl+O                                   Expand or collapse tool outputs
+        \\  Esc                                      Dismiss autocomplete, cancel active turn, or dismiss selection/notes
+        \\  Ctrl+C                                   Cancel turn, clear input, or press twice to exit
+    ;
+}
 
 pub fn parse(input: []const u8) ?Command {
     const trimmed = std.mem.trim(u8, input, " \t\r\n");
@@ -256,95 +327,54 @@ pub fn parse(input: []const u8) ?Command {
     const space_idx = std.mem.indexOfAny(u8, rest, " \t");
     const name = if (space_idx) |idx| rest[0..idx] else rest;
     const arg = if (space_idx) |idx| std.mem.trim(u8, rest[idx + 1 ..], " \t") else "";
+    const optional_arg = if (arg.len > 0) arg else null;
 
-    if (std.ascii.eqlIgnoreCase(name, "help") or std.mem.eql(u8, name, "?")) return .help;
-    if (std.ascii.eqlIgnoreCase(name, "clear") or std.ascii.eqlIgnoreCase(name, "new")) return .clear;
-    if (std.ascii.eqlIgnoreCase(name, "quit") or std.ascii.eqlIgnoreCase(name, "exit")) return .quit;
-    if (std.ascii.eqlIgnoreCase(name, "status")) return .status;
-    if (std.ascii.eqlIgnoreCase(name, "login")) return .login;
-    if (std.ascii.eqlIgnoreCase(name, "models")) return .{ .models = if (arg.len > 0) arg else null };
-
-    if (std.ascii.eqlIgnoreCase(name, "layout")) {
-        if (arg.len == 0) return .{ .layout = null };
-        if (LayoutMode.parse(arg)) |mode| return .{ .layout = mode };
-        return .{ .invalid_layout = arg };
-    }
-
-    if (std.ascii.eqlIgnoreCase(name, "tool-cards") or
-        std.ascii.eqlIgnoreCase(name, "tool_cards") or
-        std.ascii.eqlIgnoreCase(name, "tool-reasoning") or
-        std.ascii.eqlIgnoreCase(name, "tool_reasoning"))
-    {
-        if (arg.len == 0) return .{ .tool_reasoning = null };
-        if (ToolReasoningMode.parse(arg)) |mode| return .{ .tool_reasoning = mode };
-        return .{ .invalid_tool_reasoning = arg };
-    }
-
-    if (std.ascii.eqlIgnoreCase(name, "thinking") or
-        std.ascii.eqlIgnoreCase(name, "reasoning"))
-    {
-        if (parseToggleArg(arg)) |setting| return .{ .reasoning = setting };
-        return .{ .invalid_reasoning = arg };
-    }
-
-    if (std.ascii.eqlIgnoreCase(name, "show_tools")) {
-        if (parseToggleArg(arg)) |setting| return .{ .show_tools = setting };
-        return .{ .invalid_show_tools = arg };
-    }
-
-    if (std.ascii.eqlIgnoreCase(name, "effort")) {
-        if (arg.len == 0) return .{ .effort = .show };
-        return switch (config_mod.parseEffortSetting(arg)) {
+    return switch (lookupCommand(name) orelse return .{ .unknown = name }) {
+        .help => .help,
+        .clear => .clear,
+        .quit => .quit,
+        .status => .status,
+        .login => .login,
+        .models => .{ .models = optional_arg },
+        .layout => blk: {
+            if (arg.len == 0) break :blk .{ .layout = null };
+            if (LayoutMode.parse(arg)) |mode| break :blk .{ .layout = mode };
+            break :blk .{ .invalid_layout = arg };
+        },
+        .@"tool-cards" => blk: {
+            if (arg.len == 0) break :blk .{ .tool_reasoning = null };
+            if (ToolReasoningMode.parse(arg)) |mode| break :blk .{ .tool_reasoning = mode };
+            break :blk .{ .invalid_tool_reasoning = arg };
+        },
+        .thinking => if (parseToggleArg(arg)) |setting| .{ .reasoning = setting } else .{ .invalid_reasoning = arg },
+        .show_tools => if (parseToggleArg(arg)) |setting| .{ .show_tools = setting } else .{ .invalid_show_tools = arg },
+        .effort => if (arg.len == 0) .{ .effort = .show } else switch (config_mod.parseEffortSetting(arg)) {
             .default => .{ .effort = .default },
             .level => |effort| .{ .effort = .{ .level = effort } },
             .invalid => .{ .invalid_effort = arg },
-        };
-    }
-
-    if (std.ascii.eqlIgnoreCase(name, "config")) {
-        return .{ .config = parseConfigAction(arg) };
-    }
-
-    if (std.ascii.eqlIgnoreCase(name, "provider")) {
-        return .{ .provider = if (arg.len > 0) arg else null };
-    }
-
-    if (std.ascii.eqlIgnoreCase(name, "acp")) {
-        if (std.ascii.eqlIgnoreCase(arg, "reset")) return .acp_reset;
-        return .acp_usage;
-    }
-
-    if (std.ascii.eqlIgnoreCase(name, "model")) {
-        return .{ .model = if (arg.len > 0) arg else null };
-    }
-
-    if (std.ascii.eqlIgnoreCase(name, "recall")) {
-        return .{ .recall = arg };
-    }
-
-    if (std.ascii.eqlIgnoreCase(name, "hotspots")) {
-        return .{ .hotspots = if (arg.len > 0) arg else null };
-    }
-
-    if (std.ascii.eqlIgnoreCase(name, "stats")) {
-        if (arg.len == 0) return .{ .stats = .project };
-        if (stats_mod.Scope.parse(arg)) |scope| return .{ .stats = scope };
-        return .{ .invalid_stats = arg };
-    }
-
-    if (std.ascii.eqlIgnoreCase(name, "mcp")) {
-        return .{ .mcp = parseMcpAction(arg) };
-    }
-
-    if (std.ascii.eqlIgnoreCase(name, "delegate")) return .{ .delegate = arg };
-    if (std.ascii.eqlIgnoreCase(name, "work")) return .work;
-    if (std.ascii.eqlIgnoreCase(name, "open")) return .{ .open = arg };
-    if (std.ascii.eqlIgnoreCase(name, "steer")) return .{ .steer = arg };
-    if (std.ascii.eqlIgnoreCase(name, "answer")) return .{ .answer = arg };
-    if (std.ascii.eqlIgnoreCase(name, "done")) return .{ .done = arg };
-    if (std.ascii.eqlIgnoreCase(name, "cancel")) return .{ .cancel = arg };
-
-    return .{ .unknown = name };
+        },
+        .config => .{ .config = parseConfigAction(arg) },
+        .provider => .{ .provider = optional_arg },
+        .acp => if (std.ascii.eqlIgnoreCase(arg, "reset")) .acp_reset else .acp_usage,
+        .model => .{ .model = optional_arg },
+        .recall => .{ .recall = arg },
+        .hotspots => .{ .hotspots = optional_arg },
+        .stats => if (arg.len == 0)
+            .{ .stats = .project }
+        else if (stats_mod.Scope.parse(arg)) |scope|
+            .{ .stats = scope }
+        else
+            .{ .invalid_stats = arg },
+        .mcp => .{ .mcp = parseMcpAction(arg) },
+        .skill, .skills => unreachable,
+        .delegate => .{ .delegate = arg },
+        .work => .work,
+        .open => .{ .open = arg },
+        .steer => .{ .steer = arg },
+        .answer => .{ .answer = arg },
+        .done => .{ .done = arg },
+        .cancel => .{ .cancel = arg },
+    };
 }
 
 fn parseMcpAction(arg: []const u8) McpAction {
@@ -441,7 +471,7 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
 fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{OutOfMemory}!Result {
     switch (command) {
         .help => {
-            try ctx.app.appendEntry(.literal, help_text);
+            try ctx.app.appendEntry(.literal, if (ctx.orchestrator != null) orchestrator_help_text else help_text);
             return .handled;
         },
         .clear => {
@@ -2188,4 +2218,26 @@ test "orchestrator slash commands /delegate, /work, /open, /steer, /answer, /don
     const final_tr = (try orch.store.snapshotTranscript("dlg_1")).?;
     defer final_tr.deinit(allocator);
     try std.testing.expectEqual(orchestrator_store.JobState.handled, final_tr.state);
+}
+
+test "documented slash commands and aliases parse, and help lists delegation commands only in orchestrator mode" {
+    for ([_][]const u8{ help_text, orchestrator_help_text }) |help| {
+        var lines = std.mem.splitScalar(u8, help, '\n');
+        _ = lines.next();
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "  /")) break;
+            const usage = line[0 .. std.mem.indexOf(u8, line[2..], "  ").? + 2];
+            var spellings = std.mem.splitSequence(u8, usage, ", ");
+            while (spellings.next()) |spelling| {
+                const trimmed = std.mem.trimStart(u8, spelling, " ");
+                const name = trimmed[0 .. std.mem.indexOfScalar(u8, trimmed, ' ') orelse trimmed.len];
+                const command = parse(name) orelse return error.TestUnexpectedResult;
+                try std.testing.expect(command != .unknown);
+            }
+        }
+    }
+    try std.testing.expect(std.mem.indexOf(u8, help_text, "\n  /work ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, orchestrator_help_text, "\n  /work ") != null);
+    try std.testing.expectEqual(Command.help, parse("/?").?);
+    try std.testing.expectEqual(Command.clear, parse("/new").?);
 }

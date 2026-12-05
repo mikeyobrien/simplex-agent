@@ -168,6 +168,12 @@ const Runtime = struct {
             outcome.dirty = true;
         }
 
+        if (event == .escape and self.app.hasVisibleSlashMenu(self.window)) {
+            _ = self.app.dismissSlashMenu();
+            outcome.dirty = true;
+            return outcome;
+        }
+
         if (self.app.hasOverlay()) {
             if (try self.handleOverlayEvent(event, &outcome)) {
                 return outcome;
@@ -246,7 +252,9 @@ const Runtime = struct {
                     outcome.dirty = true;
                 }
             },
-            .paste_start => self.app.beginPaste(),
+            .paste_start => {
+                if (self.app.beginPaste()) outcome.dirty = true;
+            },
             .paste_end => {
                 if (try self.app.finishPaste()) outcome.dirty = true;
             },
@@ -268,6 +276,7 @@ const Runtime = struct {
                 outcome.dirty = true;
             },
             .submit => {
+                if (self.app.completeSlashCommand(self.window)) outcome.dirty = true;
                 if (self.app.hasFocusedLink() and self.app.composer.isEmpty()) {
                     if (try self.app.openFocusedLink(self.window)) {
                         outcome.dirty = true;
@@ -294,10 +303,10 @@ const Runtime = struct {
                 if (self.app.killToLineStart()) outcome.dirty = true;
             },
             .cursor_up => {
-                if (try self.app.cursorUp(self.window)) outcome.dirty = true;
+                if (self.app.moveSlashSelection(self.window, true) or try self.app.cursorUp(self.window)) outcome.dirty = true;
             },
             .cursor_down => {
-                if (self.app.cursorDown(self.window)) outcome.dirty = true;
+                if (self.app.moveSlashSelection(self.window, false) or self.app.cursorDown(self.window)) outcome.dirty = true;
             },
             .cursor_left => {
                 if (self.app.moveCursorLeft()) outcome.dirty = true;
@@ -311,7 +320,13 @@ const Runtime = struct {
             .cursor_end => {
                 if (self.app.moveCursorLineEnd()) outcome.dirty = true;
             },
-            .char => |byte| {
+            .char, .tab => {
+                if (event == .tab and self.app.completeSlashCommand(self.window)) {
+                    self.app.noteUserTyping(self.nowMs());
+                    outcome.dirty = true;
+                    return outcome;
+                }
+                const byte = if (event == .tab) ' ' else event.char;
                 if (self.app.hasFocusedLink()) {
                     self.app.focused_link = null;
                     self.app.needs_full_layout = true;
@@ -379,7 +394,8 @@ const Runtime = struct {
                 if (res.dirty) outcome.dirty = true;
                 return true;
             },
-            .char => |byte| {
+            .char, .tab => {
+                const byte = if (event == .tab) ' ' else event.char;
                 const res = try self.app.handleOverlayKey(self.window, .{ .char = byte });
                 if (res.mutated_store) {
                     if (self.orchestrator) |orch| orch.signalWake();
@@ -1749,7 +1765,7 @@ test "double Ctrl-C when idle arms exit with timeout, clears draft, disarms on o
     try std.testing.expect(!app.isExitArmed());
 }
 
-test "Ctrl-C during an active turn cancels work without clearing composer draft or arming exit" {
+test "Esc dismisses the picker before turn cancellation, while Ctrl-C still cancels an active turn" {
     const GatedProvider = struct {
         started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1818,7 +1834,14 @@ test "Ctrl-C during an active turn cancels work without clearing composer draft 
         std.Thread.yield() catch {};
     }
 
-    _ = app.addPendingSlice("follow-up draft");
+    for ("/hlp") |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    try std.testing.expect(app.hasVisibleSlashMenu(runtime.window));
+    const dismissed = try runtime.handleEvent(.escape);
+    try std.testing.expect(dismissed.dirty and !dismissed.quit);
+    try std.testing.expect(worker.isBusy());
+    try std.testing.expectEqualStrings("/hlp", app.pendingText());
+    try std.testing.expect(!app.hasVisibleSlashMenu(runtime.window));
+    app.replacePendingText("follow-up draft");
 
     const cancel_out = try runtime.handleEvent(.ctrl_c);
     try std.testing.expect(cancel_out.dirty and !cancel_out.quit);
@@ -1839,7 +1862,7 @@ test "Ctrl-C during an active turn cancels work without clearing composer draft 
     try std.testing.expect(!app.isExitArmed());
 }
 
-test "Runtime handles /show_tools locally without interrupting or steering an active turn" {
+test "Enter completes slash commands without bypassing busy-turn command rules" {
     const allocator = std.testing.allocator;
     const steps: []const provider_mod.ScriptedChatProvider.Step = &.{.{ .reply = "Done." }};
     var provider = provider_mod.ScriptedChatProvider.init(allocator, "test", steps);
@@ -1867,13 +1890,84 @@ test "Runtime handles /show_tools locally without interrupting or steering an ac
     _ = app.addPendingSlice("Start a turn");
     try std.testing.expect(try worker.start(runtime.io, &session, &app, runtime.provider));
     try std.testing.expect(worker.isBusy());
-    _ = app.addPendingSlice("/show_tools true");
+    for ("/hlp") |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try std.testing.expectEqualStrings("/help ", app.pendingText());
+    app.clearPending();
+    for ("/shw_tls") |byte| _ = try runtime.handleEvent(.{ .char = byte });
     try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
     try std.testing.expectEqualStrings("Nested tool cards: on", app.copyLatest().?);
     try std.testing.expectEqualStrings("", app.pendingText());
     try std.testing.expect(worker.isBusy());
     _ = try worker.pollCompletion(&session, &app);
     try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.parked);
+}
+
+test "slash picker follows typing, wraps instead of recalling history, and Tab only completes" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.color = false;
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .provider = undefined,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 14, .cols = 72 },
+        .last_spinner_ms = 0,
+    };
+    _ = try app.recordPromptHistory("older prompt");
+    try app.appendEntry(.literal, "Existing transcript");
+    _ = try runtime.handleEvent(.{ .char = '/' });
+    const opened = try screen.renderFrame(&app, runtime.window);
+    try std.testing.expect(std.mem.indexOf(u8, opened, "→ /help") != null);
+    try std.testing.expect(std.mem.indexOf(u8, opened, "Show available commands") != null);
+    try std.testing.expect(std.mem.indexOf(u8, opened, "(1/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, opened, "Existing transcript") != null);
+
+    for ("mode") |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    const filtered = try screen.renderFrame(&app, runtime.window);
+    try std.testing.expect(std.mem.indexOf(u8, filtered, "→ /model ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filtered, "  /models ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filtered, "/help") == null);
+
+    _ = try runtime.handleEvent(.cursor_up);
+    try std.testing.expectEqualStrings("/mode", app.pendingText());
+    const wrapped_up = try screen.renderFrame(&app, runtime.window);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped_up, "→ /models ") != null);
+    _ = try runtime.handleEvent(.cursor_down);
+    const wrapped_down = try screen.renderFrame(&app, runtime.window);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped_down, "→ /model ") != null);
+    _ = try runtime.handleEvent(.cursor_down);
+    _ = try runtime.handleEvent(.tab);
+    try std.testing.expectEqualStrings("/models ", app.pendingText());
+    try std.testing.expectEqualStrings("Existing transcript", app.copyLatest().?);
+    try std.testing.expect(!app.hasVisibleSlashMenu(runtime.window));
+
+    app.clearPending();
+    for ("/hlp") |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    const dismissed = try runtime.handleEvent(.escape);
+    try std.testing.expect(dismissed.dirty and !dismissed.quit);
+    try std.testing.expect(!app.hasVisibleSlashMenu(runtime.window));
+    try std.testing.expectEqualStrings("/hlp", app.pendingText());
+    _ = try runtime.handleEvent(.tab);
+    try std.testing.expectEqualStrings("/hlp ", app.pendingText());
+    app.clearPending();
+    for ("/hlp") |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    const submitted = try runtime.handleEvent(.submit);
+    try std.testing.expect(submitted.dirty and !submitted.quit);
+    try std.testing.expectEqualStrings("", app.pendingText());
+    try std.testing.expect(std.mem.startsWith(u8, app.copyLatest().?, "Slash commands:"));
+    try std.testing.expect(!worker.isBusy());
 }
 
 test "Runtime Up and Down arrows recall submitted prompts and slash commands without hijacking scroll and persist to disk" {
