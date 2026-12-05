@@ -51,7 +51,11 @@ const handoff_band_bg = "\x1b[48;2;24;44;30m";
 const placeholder_fg = "\x1b[38;2;111;111;111m";
 const default_fg = "\x1b[39m";
 const ansi_reset = "\x1b[0m";
-const separator_buffer_capacity = max_line * separator_char.len + 160;
+const right_badge_chrome_cols = 3;
+const right_badge_min_leading_cols = 2;
+const right_badge_min_overhead = right_badge_chrome_cols + right_badge_min_leading_cols;
+const cwd_badge_max_bytes = std.fs.max_path_bytes;
+const separator_buffer_capacity = max_line * separator_char.len + cwd_badge_max_bytes + 160;
 
 pub const Annotation = annotations_mod.Annotation;
 pub const DragSelection = annotations_mod.DragSelection;
@@ -184,6 +188,12 @@ const FixedLine = struct {
     }
 };
 
+const RightBadge = struct {
+    text: []const u8,
+    cols: usize,
+    ellipsis: bool = false,
+};
+
 const RenderedRow = struct {
     text: []u8,
     plain: []u8,
@@ -281,6 +291,7 @@ pub const App = struct {
     last_tool_tick_sec: ?u64 = null,
     pending_inputs: PendingInputs = .{},
     exit_armed: bool = false,
+    cwd_label: ?[]u8 = null,
     model_label: ?[]u8 = null,
     effort_label: ?[]const u8 = null,
     meta_revision: u64 = 0,
@@ -324,6 +335,7 @@ pub const App = struct {
         self.overlay.deinit(self.allocator);
         if (self.rendered_overlay) |ro| ro.deinit(self.allocator);
         if (self.work_row_text) |wr| self.allocator.free(wr);
+        if (self.cwd_label) |label| self.allocator.free(label);
         if (self.model_label) |label| self.allocator.free(label);
         self.composer.deinit(self.allocator);
         self.prompt_history.deinit(self.allocator);
@@ -446,6 +458,48 @@ pub const App = struct {
             .idle => {},
             .working => |*state| state.phase = phase,
         }
+    }
+
+    pub fn setWorkingDirectory(self: *App, path: []const u8, home: ?[]const u8) error{OutOfMemory}!void {
+        const next = if (homeRelativeSuffix(path, home)) |suffix|
+            try std.fmt.allocPrint(self.allocator, "~{s}", .{suffix})
+        else
+            try self.allocator.dupe(u8, path);
+
+        var index: usize = 0;
+        while (index < next.len) {
+            const len = std.unicode.utf8ByteSequenceLength(next[index]) catch 0;
+            const codepoint = if (len > 0 and index + len <= next.len)
+                std.unicode.utf8Decode(next[index .. index + len]) catch null
+            else
+                null;
+            if (codepoint) |cp| {
+                if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) @memset(next[index .. index + len], '?');
+                index += len;
+            } else {
+                next[index] = '?';
+                index += 1;
+            }
+        }
+
+        if (self.cwd_label) |old| {
+            if (std.mem.eql(u8, old, next)) {
+                self.allocator.free(next);
+                return;
+            }
+            self.allocator.free(old);
+        }
+        self.cwd_label = next;
+        self.meta_revision += 1;
+    }
+
+    fn homeRelativeSuffix(path: []const u8, home: ?[]const u8) ?[]const u8 {
+        const raw_home = home orelse return null;
+        if (!std.fs.path.isAbsolute(raw_home)) return null;
+        const prefix = std.mem.trimEnd(u8, raw_home, "/");
+        if (std.mem.eql(u8, path, prefix) or (prefix.len == 0 and std.mem.eql(u8, path, "/"))) return "";
+        if (path.len > prefix.len and path[prefix.len] == '/' and std.mem.startsWith(u8, path, prefix)) return path[prefix.len..];
+        return null;
     }
 
     pub fn setModelLabel(self: *App, model: ?[]const u8) error{OutOfMemory}!void {
@@ -1377,7 +1431,7 @@ pub const App = struct {
     pub fn bottomSeparatorLine(self: *App, width: usize) []const u8 {
         const cols = @min(width, max_line);
         var right_buf: [128]u8 = undefined;
-        const right = if (cols >= 2) self.selectRightBadge(&right_buf, cols - 2) else null;
+        const right = self.selectModelBadge(&right_buf, cols);
 
         var line = FixedLine{ .buf = &self.separator };
         const border_style: ?[]const u8 = if (!self.color)
@@ -1389,19 +1443,7 @@ pub const App = struct {
         else
             null;
         if (border_style) |style| line.append(style);
-        if (right) |badge| {
-            const badge_cols = displayWidth(badge);
-            const lead = cols - (badge_cols + 3);
-            line.appendRepeat(separator_char, lead);
-            line.append(" ");
-            if (self.color and border_style == null) line.append(placeholder_fg);
-            line.append(badge);
-            if (self.color and border_style == null) line.append(default_fg);
-            line.append(" ");
-            line.append(separator_char);
-        } else {
-            line.appendRepeat(separator_char, cols);
-        }
+        appendRightBadge(&line, cols, right, self.color and border_style == null);
         if (border_style != null) line.append(ansi_reset);
         return line.written();
     }
@@ -1430,7 +1472,7 @@ pub const App = struct {
                     }
                     break :blk self.scrollSeparatorLine(cols, below);
                 }
-                break :blk self.plainSeparatorLine(cols);
+                break :blk self.plainSeparatorLine(cols, null);
             },
             .working => |state| self.workingSeparatorLine(cols, spinner_frames[state.frame], state.phase, state.elapsed_ms, below),
         };
@@ -1497,25 +1539,60 @@ pub const App = struct {
 
     fn labeledSeparatorLine(self: *App, cols: usize, label: []const u8) []const u8 {
         if (!fitsLabeledSeparator(cols, label)) {
-            return self.plainSeparatorLine(cols);
+            return self.plainSeparatorLine(cols, null);
         }
         return self.renderLabeledSeparator(cols, label, self.color);
     }
 
-    fn selectRightBadge(self: *const App, buf: []u8, available_cols: usize) ?[]const u8 {
+    fn selectModelBadge(self: *const App, buf: []u8, available_cols: usize) ?RightBadge {
         const model = self.model_label orelse return null;
         if (model.len == 0) return null;
 
         if (self.effort_label) |effort| {
             if (effort.len > 0) {
                 if (std.fmt.bufPrint(buf, "{s} · {s}", .{ model, effort })) |full| {
-                    if (displayWidth(full) + 3 <= available_cols) return full;
+                    const full_cols = displayWidth(full);
+                    if (full_cols + right_badge_min_overhead <= available_cols) return .{ .text = full, .cols = full_cols };
                 } else |_| {}
             }
         }
 
-        if (displayWidth(model) + 3 <= available_cols) return model;
+        const model_cols = displayWidth(model);
+        if (model_cols + right_badge_min_overhead <= available_cols) return .{ .text = model, .cols = model_cols };
         return null;
+    }
+
+    fn selectCwdBadge(self: *const App, available_cols: usize) ?RightBadge {
+        var text = self.cwd_label orelse return null;
+        const max_cols = available_cols -| right_badge_min_overhead;
+        if (max_cols == 0 or text.len == 0) return null;
+
+        var cols = displayWidth(text);
+        if (cols <= max_cols and text.len <= cwd_badge_max_bytes) return .{ .text = text, .cols = cols };
+
+        while (text.len > 0 and (cols + 1 > max_cols or text.len + "…".len > cwd_badge_max_bytes)) {
+            const grapheme = codeshape.nextGrapheme(text, 0);
+            cols -|= displayWidth(text[0..grapheme.len]);
+            text = text[grapheme.len..];
+        }
+        cols = displayWidth(text);
+        if (cols == 0 or cols + 1 > max_cols) return null;
+        return .{ .text = text, .cols = cols + 1, .ellipsis = true };
+    }
+
+    fn appendRightBadge(line: *FixedLine, cols: usize, right: ?RightBadge, muted: bool) void {
+        const badge = right orelse {
+            line.appendRepeat(separator_char, cols);
+            return;
+        };
+        line.appendRepeat(separator_char, cols - (badge.cols + right_badge_chrome_cols));
+        line.append(" ");
+        if (muted) line.append(placeholder_fg);
+        if (badge.ellipsis) line.append("…");
+        line.append(badge.text);
+        if (muted) line.append(default_fg);
+        line.append(" ");
+        line.append(separator_char);
     }
 
     fn exitArmedSeparatorLine(self: *App, cols: usize) []const u8 {
@@ -1529,14 +1606,7 @@ pub const App = struct {
                 return self.renderStyledLabeledSeparator(cols, label, self.color, exit_armed_border_style, exit_armed_label_style);
             }
         }
-        if (self.color) {
-            var line = FixedLine{ .buf = &self.separator };
-            line.append(exit_armed_border_style);
-            line.appendRepeat(separator_char, cols);
-            line.append(ansi_reset);
-            return line.written();
-        }
-        return self.plainSeparatorLine(cols);
+        return self.plainSeparatorLine(cols, if (self.color) exit_armed_border_style else null);
     }
 
     fn renderLabeledSeparator(self: *App, cols: usize, label: []const u8, use_color: bool) []const u8 {
@@ -1562,7 +1632,7 @@ pub const App = struct {
         line.append(label);
         if (use_color) line.append(border_style);
         line.append(" ");
-        line.appendRepeat(separator_char, remaining);
+        appendRightBadge(&line, remaining, self.selectCwdBadge(remaining), false);
         if (use_color) line.append(ansi_reset);
         return line.written();
     }
@@ -1574,9 +1644,11 @@ pub const App = struct {
         return self.labeledSeparatorLine(cols, label);
     }
 
-    fn plainSeparatorLine(self: *App, cols: usize) []const u8 {
+    fn plainSeparatorLine(self: *App, cols: usize, border_style: ?[]const u8) []const u8 {
         var line = FixedLine{ .buf = &self.separator };
-        line.appendRepeat(separator_char, cols);
+        if (border_style) |style| line.append(style);
+        appendRightBadge(&line, cols, self.selectCwdBadge(cols), self.color and border_style == null);
+        if (border_style != null) line.append(ansi_reset);
         return line.written();
     }
 
@@ -3785,6 +3857,72 @@ test "multiline chat prompt grows with newlines and wraps while annotation note 
     try std.testing.expectEqualStrings("note> ab", app.rowText(window, window.rows - 2));
     try std.testing.expectEqualStrings("────────────────────", app.rowText(window, window.rows - 1));
     try std.testing.expectEqual(@as(usize, window.rows - 1), app.promptCursorPos(window).row);
+}
+
+test "top composer separator displays the working directory in the model badge style" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    try app.setWorkingDirectory("/var/projects/simplex", null);
+    try app.setModelLabel("gpt-6.2-sol");
+    app.setEffortLabel("high");
+
+    const window = Window{ .rows = 12, .cols = 40 };
+    const top = app.rowText(window, window.rows - 3);
+    try std.testing.expectEqual(window.cols, displayWidth(top));
+    try std.testing.expect(std.mem.endsWith(u8, top, " " ++ placeholder_fg ++ "/var/projects/simplex" ++ default_fg ++ " ─"));
+
+    const bottom = app.rowText(window, window.rows - 1);
+    try std.testing.expect(std.mem.endsWith(u8, bottom, " " ++ placeholder_fg ++ "gpt-6.2-sol · high" ++ default_fg ++ " ─"));
+}
+
+test "working directory badge abbreviates HOME only on a path boundary" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.setColor(false);
+
+    for ([_]struct { path: []const u8, home: []const u8, badge: []const u8 }{
+        .{ .path = "/home/ana", .home = "/home/ana", .badge = " ~ ─" },
+        .{ .path = "/home/ana/src/simplex", .home = "/home/ana/", .badge = " ~/src/simplex ─" },
+        .{ .path = "/home/anabelle/src", .home = "/home/ana", .badge = " /home/anabelle/src ─" },
+        .{ .path = "/home/ana/src/simplex", .home = "", .badge = " /home/ana/src/simplex ─" },
+    }) |example| {
+        try app.setWorkingDirectory(example.path, example.home);
+        try std.testing.expect(std.mem.endsWith(u8, app.separatorLine(40), example.badge));
+    }
+}
+
+test "working directory badge truncates at grapheme boundaries and yields to Thinking on narrow rows" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    try app.setWorkingDirectory("/var/somewhere/界x", null);
+    app.setBusy(true);
+    app.setBusyPhase(.thinking);
+
+    const narrow = try codeshape.stripAnsi(allocator, app.separatorLine(28));
+    defer allocator.free(narrow);
+    try std.testing.expectEqualStrings("─ ⠋ Thinking (0s) ── …/界x ─", narrow);
+    try std.testing.expectEqual(@as(usize, 28), displayWidth(narrow));
+
+    const wide_char_clipped = try codeshape.stripAnsi(allocator, app.separatorLine(26));
+    defer allocator.free(wide_char_clipped);
+    try std.testing.expectEqualStrings("─ ⠋ Thinking (0s) ─── …x ─", wide_char_clipped);
+    try std.testing.expectEqual(@as(usize, 26), displayWidth(wide_char_clipped));
+
+    const tiny = try codeshape.stripAnsi(allocator, app.separatorLine(24));
+    defer allocator.free(tiny);
+    try std.testing.expectEqualStrings("─ ⠋ Thinking (0s) ──────", tiny);
+    try std.testing.expectEqual(@as(usize, 24), displayWidth(tiny));
+}
+
+test "working directory badge renders unusual path bytes as single-line text" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.setColor(false);
+    try app.setWorkingDirectory("/var/line\n\x1b[D\xff", null);
+    const row = app.separatorLine(30);
+    try std.testing.expect(std.mem.endsWith(u8, row, " /var/line??[D? ─"));
+    try std.testing.expectEqual(@as(usize, 30), displayWidth(row));
 }
 
 test "bottom separator right-justifies model and effort and drops effort before model as width narrows" {

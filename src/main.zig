@@ -1302,6 +1302,7 @@ pub fn main(init: std.process.Init) !u8 {
     app.setShowReasoning(opts.show_reasoning);
     app.setShowTools(opts.show_tools);
     app.setOrchestratorMode(opts.orchestrator);
+    try app.setWorkingDirectory(cwd_path, init.environ_map.get("HOME"));
     try app.setModelLabel(initial_model_name);
     app.setEffortLabel(initial_effort_name);
     if (agy_model_notice) |notice| try app.appendNotice(notice);
