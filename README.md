@@ -129,6 +129,12 @@ Foreground commands still run from the launch directory. Delegations also defaul
 
 Existing per-repository orchestrator state is left in place and is not imported automatically. Non-orchestrator sessions remain repository-local.
 
+### Sending images
+
+In the TUI, press **Ctrl+V** (or **Cmd+V** on macOS) to attach a clipboard image. You can also paste or drag in a local PNG, JPEG, WebP, or GIF path, even if the terminal quotes or escapes spaces in it. Press **Enter** to send with or without text, or **Backspace** on an empty composer to remove the last attachment.
+
+A draft can hold up to eight images and 20 MiB total. The transcript shows attachment badges, with inline PNG previews in Kitty-compatible terminals. Image prompts need an image-capable model or ACP agent; Simplex journals the original attachment bytes separately under `.simplex/blobs/`.
+
 ### Interactive commands
 
 | Command | Action |

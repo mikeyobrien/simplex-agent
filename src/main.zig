@@ -1,3 +1,6 @@
+const kitty = @import("tui/kitty.zig");
+const clipboard_mod = @import("tui/clipboard.zig");
+const image = @import("image.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const acp_client_mod = @import("acp/client.zig");
@@ -99,6 +102,7 @@ const Runtime = struct {
     session: *Session,
     worker: *TurnWorker,
     screen: *Screen,
+    clipboard_images: clipboard_mod.Reader = .{},
     window: app_mod.Window,
     last_spinner_ms: i64,
     exit_armed_until_ms: ?i64 = null,
@@ -257,12 +261,21 @@ const Runtime = struct {
                 if (self.app.beginPaste()) outcome.dirty = true;
             },
             .paste_end => {
-                if (try self.app.finishPaste()) outcome.dirty = true;
+                if (self.app.composer.paste_active) {
+                    const text = self.app.composer.paste_buffer.items;
+                    if (try self.tryPasteImage(if (text.len == 0) null else text)) {
+                        self.app.composer.paste_active = false;
+                        self.app.composer.paste_buffer.clearRetainingCapacity();
+                        outcome.dirty = true;
+                    } else if (try self.app.finishPaste()) outcome.dirty = true;
+                }
             },
             .paste_clipboard => {
-                if (readClipboard(self.allocator, self.io)) |text| {
+                if (try self.tryPasteImage(null)) {
+                    outcome.dirty = true;
+                } else if (clipboard_mod.readText(self.allocator, self.io, app_mod.max_pending)) |text| {
                     defer self.allocator.free(text);
-                    if (try self.app.addPastedText(text)) outcome.dirty = true;
+                    if (try self.tryPasteImage(text) or try self.app.addPastedText(text)) outcome.dirty = true;
                 }
             },
             .resized => |new_window| {
@@ -278,7 +291,7 @@ const Runtime = struct {
             },
             .submit => {
                 if (self.app.completeSlashCommand(self.window)) outcome.dirty = true;
-                if (self.app.hasFocusedLink() and self.app.composer.isEmpty()) {
+                if (self.app.hasFocusedLink() and self.app.composer.isEmpty() and self.app.pendingImages().len == 0) {
                     if (try self.app.openFocusedLink(self.window)) {
                         outcome.dirty = true;
                     }
@@ -425,7 +438,7 @@ const Runtime = struct {
             outcome.quit = true;
             return;
         }
-        if (self.app.pendingText().len > 0) {
+        if (self.app.pendingText().len > 0 or self.app.pendingImages().len != 0) {
             self.app.clearPending();
         }
         _ = self.app.clearSelection();
@@ -474,6 +487,33 @@ const Runtime = struct {
         }
     }
 
+    fn tryPasteImage(self: *Runtime, path_text: ?[]const u8) !bool {
+        if (self.app.hasSelection()) return false;
+        const captured = if (path_text) |text|
+            clipboard_mod.capturePath(self.allocator, self.io, .cwd(), text, image.max_bytes)
+        else
+            self.clipboard_images.capture(self.allocator, self.io, image.max_bytes);
+        const attachment = (captured catch |err| switch (err) {
+            error.ImageTooLarge => return self.showImageLimit(),
+            else => return err,
+        }) orelse return false;
+        errdefer self.allocator.free(attachment.bytes);
+        self.app.attachImage(attachment) catch |err| switch (err) {
+            error.ImageTooLarge => {
+                const handled = try self.showImageLimit();
+                self.allocator.free(attachment.bytes);
+                return handled;
+            },
+            else => return err,
+        };
+        return true;
+    }
+
+    fn showImageLimit(self: *Runtime) !bool {
+        try self.app.appendNotice("Image not attached: a draft can hold up to 8 images and 20 MiB total.");
+        return true;
+    }
+
     fn handleSubmit(self: *Runtime, outcome: *LoopOutcome) !void {
         if (!self.app.hasSelection() and self.app.replaceTrailingBackslashWithNewline()) {
             outcome.dirty = true;
@@ -500,7 +540,8 @@ const Runtime = struct {
             else => {},
         };
         const is_skill_invoke = if (skills_mod.parseSkillCommand(pending)) |cmd| cmd == .invoke else false;
-        if (pending.len == 0 or (pending[0] == '/' and !is_skill_invoke)) return;
+        if ((pending.len == 0 and self.app.pendingImages().len == 0) or
+            (pending.len != 0 and pending[0] == '/' and !is_skill_invoke)) return;
 
         const raw_expanded = try self.app.expandPendingText(self.allocator);
         defer self.allocator.free(raw_expanded);
@@ -515,7 +556,7 @@ const Runtime = struct {
         }
 
         const model_payload = skill_expanded orelse raw_expanded;
-        const enqueued = self.worker.enqueueUserMessage(model_payload) catch |err| switch (err) {
+        const enqueued = self.worker.enqueueUserMessageWithImages(model_payload, self.app.pendingImages()) catch |err| switch (err) {
             error.EventLogWriteFailed => {
                 try self.app.appendNotice(chat_mod.log_write_message);
                 outcome.dirty = true;
@@ -759,6 +800,7 @@ const Runtime = struct {
         defer self.allocator.free(initial);
 
         if (self.terminal) |term| {
+            self.screen.clearImages(self.io) catch {};
             screen_mod.suspendAltScreen(self.io) catch {};
             term.suspendRawMode();
         }
@@ -926,6 +968,7 @@ const Runtime = struct {
         const env = self.environ_map orelse return error.Unavailable;
 
         if (self.terminal) |term| {
+            self.screen.clearImages(self.io) catch {};
             screen_mod.suspendAltScreen(self.io) catch {};
             term.suspendRawMode();
         }
@@ -1080,48 +1123,6 @@ fn runHeadlessPrompt(
     try err_writer.interface.writeByte('\n');
     try err_writer.interface.flush();
     return 1;
-}
-
-fn readClipboard(allocator: std.mem.Allocator, io: std.Io) ?[]u8 {
-    const argv: []const []const u8 = switch (builtin.os.tag) {
-        .macos => &.{"pbpaste"},
-        .linux => &.{ "xclip", "-o", "-selection", "clipboard" },
-        else => return null,
-    };
-
-    var child = std.process.spawn(io, .{
-        .argv = argv,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .ignore,
-    }) catch return null;
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    if (child.stdout) |stdout_file| {
-        var read_buf: [4096]u8 = undefined;
-        var reader = stdout_file.reader(io, &read_buf);
-        while (out.items.len < app_mod.max_pending) {
-            const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
-                error.EndOfStream => break,
-                else => break,
-            };
-            const take = @min(chunk.len, app_mod.max_pending - out.items.len);
-            out.appendSlice(allocator, chunk[0..take]) catch break;
-            reader.interface.toss(take);
-        }
-    }
-
-    _ = child.wait(io) catch {};
-    if (out.items.len == 0) {
-        out.deinit(allocator);
-        return null;
-    }
-    return out.toOwnedSlice(allocator) catch {
-        out.deinit(allocator);
-        return null;
-    };
 }
 
 fn composeSystemPrompt(
@@ -1414,6 +1415,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
 
+    app.inline_images = kitty.supported(init.environ_map);
     var screen = Screen.init(allocator);
     defer screen.deinit();
 
@@ -1461,7 +1463,12 @@ pub fn main(init: std.process.Init) !u8 {
 
         defer runtime.shown_questions.deinit(allocator);
         try screen_mod.enterAltScreen(io);
-        defer screen_mod.leaveAltScreenAndPrintViewport(io, &app, runtime.window) catch {};
+        defer {
+            app.inline_images = false;
+            app.needs_full_layout = true;
+            screen_mod.leaveAltScreenAndPrintViewport(io, &app, runtime.window) catch {};
+        }
+        defer screen.clearImages(io) catch {};
 
         if (runtime.orchestrator) |orch| orch.signalWake();
         try runtime.render();
@@ -2935,4 +2942,102 @@ test "applyStartupAgyModel falls back to default model for stale config model bu
     try std.testing.expectEqual(@as(?[]u8, null), try applyStartupAgyModel(allocator, &client, null, &other_provider_cfg));
 
     try std.testing.expectError(error.InvalidModel, applyStartupAgyModel(allocator, &client, "bogus-explicit-model", &stale_cfg));
+}
+
+test "image paste preserves normal text and submits clipboard and path attachments losslessly" {
+    const FakeClipboard = struct {
+        const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x20\x00\x00\x00\x20";
+        fn read(_: ?*anyopaque, allocator: std.mem.Allocator, _: std.Io, _: usize) !?[]u8 {
+            return try allocator.dupe(u8, png);
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal = try event_log_mod.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    const jpeg = "\xff\xd8\xff\xe0\x00\x10JFIF\x00\xff\xd9";
+    try tmp.dir.writeFile(io, .{ .sub_path = "drop photo.jpg", .data = jpeg });
+    const path = try tmp.dir.realPathFileAlloc(io, "drop photo.jpg", allocator);
+    defer allocator.free(path);
+
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "vision-test", &.{.{ .reply = "Got the images." }});
+    defer provider.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime: Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider.chatProvider(),
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .clipboard_images = .{ .read = FakeClipboard.read },
+        .window = .{ .rows = 16, .cols = 80 },
+        .last_spinner_ms = 0,
+    };
+    _ = try runtime.handleEvent(.paste_start);
+    for ("keep this text") |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    _ = try runtime.handleEvent(.paste_end);
+    try std.testing.expectEqualStrings("keep this text", app.pendingText());
+    try std.testing.expectEqual(@as(usize, 0), app.pendingImages().len);
+
+    _ = try runtime.handleEvent(.paste_clipboard);
+    try std.testing.expectEqualStrings("keep this text", app.pendingText());
+    try std.testing.expect(std.mem.indexOf(u8, try screen.renderFrame(&app, runtime.window), "[image #1 · png") != null);
+    _ = try runtime.handleEvent(.ctrl_c);
+    try std.testing.expectEqual(@as(usize, 0), app.pendingImages().len);
+    _ = try runtime.handleEvent(.paste_clipboard);
+    _ = try runtime.handleEvent(.backspace);
+    try std.testing.expectEqual(@as(usize, 0), app.pendingImages().len);
+
+    _ = try runtime.handleEvent(.paste_start);
+    _ = try runtime.handleEvent(.paste_end);
+    try std.testing.expectEqual(@as(usize, 1), app.pendingImages().len);
+    _ = try runtime.handleEvent(.paste_start);
+    _ = try runtime.handleEvent(.{ .char = '\'' });
+    for (path) |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    _ = try runtime.handleEvent(.{ .char = '\'' });
+    _ = try runtime.handleEvent(.paste_end);
+    try std.testing.expectEqual(@as(usize, 2), app.pendingImages().len);
+    try std.testing.expectEqualStrings("", app.pendingText());
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try waitForRuntimeTurn(&runtime);
+    try std.testing.expectEqual(@as(usize, 0), app.pendingImages().len);
+    const messages = provider.recordedMessages(0);
+    const request = messages[messages.len - 1];
+    try std.testing.expectEqualStrings("", request.content);
+    try std.testing.expectEqual(@as(usize, 2), request.images.len);
+    try std.testing.expectEqualStrings(FakeClipboard.png, request.images[0].bytes);
+    try std.testing.expectEqualStrings(jpeg, request.images[1].bytes);
+    const frame = try screen.renderFrame(&app, runtime.window);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "[image #2 · jpeg") != null);
+
+    const entries = try journal.entriesSnapshot(allocator);
+    defer allocator.free(entries);
+    for (entries) |entry| {
+        if (entry.kind != .user_request) continue;
+        const record = try journal.readRecord(allocator, entry.offset);
+        defer record.deinit();
+        const refs = record.value.event.user_request.images;
+        try std.testing.expectEqual(@as(usize, 2), refs.len);
+        try std.testing.expectEqualStrings("image/jpeg", refs[1].mime_type);
+        try std.testing.expectEqual(@as(usize, jpeg.len), refs[1].size);
+        try std.testing.expect(std.mem.startsWith(u8, refs[1].blob, ".simplex/blobs/"));
+        break;
+    } else return error.MissingImageJournalRecord;
+    const fork = (try event_log_mod.loadLatestSessionFork(allocator, io, tmp.dir)).?;
+    defer fork.deinit(allocator);
+    const restored = fork.entries[0].user_with_images;
+    try std.testing.expectEqualStrings(FakeClipboard.png, restored.attachments[0].bytes);
+    try std.testing.expectEqualStrings(jpeg, restored.attachments[1].bytes);
 }

@@ -1,3 +1,4 @@
+const image = @import("../image.zig");
 const std = @import("std");
 const acp_client = @import("../acp/client.zig");
 const app_mod = @import("../tui/app.zig");
@@ -87,6 +88,7 @@ pub fn formatCodemodeToolOutput(allocator: std.mem.Allocator, exec_res: codemode
 const SharedMessagePayload = struct {
     refs: std.atomic.Value(usize),
     content: []u8,
+    images: []const image.Attachment = &.{},
     reasoning: ?[]u8 = null,
     tool_calls: []ToolCall = &.{},
     tool_call_id: ?[]u8 = null,
@@ -136,9 +138,22 @@ pub const OwnedMessage = struct {
         return .{ .role = role, .payload = payload };
     }
 
+    pub fn createUser(allocator: std.mem.Allocator, text: []const u8, attachments: []const image.Attachment) error{OutOfMemory}!OwnedMessage {
+        const owned_images = try image.clone(allocator, attachments);
+        errdefer image.free(allocator, owned_images);
+        const message = try create(allocator, .user, try allocator.dupe(u8, text), &.{}, null, null);
+        message.payload.images = owned_images;
+        return message;
+    }
+
+    pub fn images(self: OwnedMessage) []const image.Attachment {
+        return self.payload.images;
+    }
+
     pub fn deinit(self: OwnedMessage, allocator: std.mem.Allocator) void {
         if (self.payload.refs.fetchSub(1, .acq_rel) == 1) {
             allocator.free(self.payload.content);
+            image.free(allocator, self.payload.images);
             if (self.payload.reasoning) |r| allocator.free(r);
             provider_mod.freeToolCalls(allocator, self.payload.tool_calls);
             if (self.payload.tool_call_id) |id| allocator.free(id);
@@ -183,6 +198,7 @@ pub fn toWireMessages(
         slice[offset + index] = .{
             .role = item.role,
             .content = item.payload.content,
+            .images = item.images(),
             .reasoning = item.payload.reasoning,
             .tool_calls = item.payload.tool_calls,
             .tool_call_id = item.payload.tool_call_id,
@@ -282,6 +298,13 @@ pub const Session = struct {
                     try self.appendHistory(.user, text);
                     try app.appendEntry(.user_prose, text);
                 },
+                .user_with_images => |user| {
+                    if (user.text.len != 0 or user.attachments.len != 0) {
+                        try self.appendUserHistory(user.text, user.attachments);
+                    }
+                    const display = if (user.text.len == 0 and user.attachments.len == 0) "[image unavailable]" else user.text;
+                    try app.appendUserWithImages(display, user.attachments);
+                },
                 .assistant => |text| {
                     try self.appendHistory(.assistant, text);
                     try app.appendEntry(.assistant_prose, text);
@@ -317,29 +340,31 @@ pub const Session = struct {
             const summary = try self.allocator.dupe(u8, std.mem.trim(u8, expanded_pending, " \t\r\n"));
             defer self.allocator.free(summary);
 
+            const attachments = try image.clone(self.allocator, app.pendingImages());
+            defer image.free(self.allocator, attachments);
             const review = (try app.takePendingReview(self.allocator)) orelse return false;
             defer self.allocator.free(review);
 
-            try self.appendHistory(.user, review);
+            try self.appendUserHistory(review, attachments);
             if (summary.len > 0) {
-                try app.appendEntry(.user_prose, summary);
+                try app.appendUserWithImages(summary, attachments);
             } else {
                 var label_buf: [32]u8 = undefined;
                 const noun = if (pending_notes == 1) "note" else "notes";
                 const label = std.fmt.bufPrint(&label_buf, "Sent {d} {s}", .{ pending_notes, noun }) catch "Sent notes";
-                try app.appendEntry(.user_prose, label);
+                try app.appendUserWithImages(label, attachments);
             }
             app.setBusy(true);
             return true;
         }
 
         const text = app.pendingText();
-        if (text.len == 0) return false;
+        if (text.len == 0 and app.pendingImages().len == 0) return false;
 
         const expanded = try app.expandPendingText(self.allocator);
         defer self.allocator.free(expanded);
 
-        try self.appendHistory(.user, expanded);
+        try self.appendUserHistory(expanded, app.pendingImages());
         try app.send();
         app.setBusy(true);
         return true;
@@ -351,11 +376,11 @@ pub const Session = struct {
         display_text: []const u8,
         model_text: []const u8,
     ) error{OutOfMemory}!bool {
-        if (display_text.len == 0 or model_text.len == 0) return false;
+        if ((display_text.len == 0 or model_text.len == 0) and app.pendingImages().len == 0) return false;
         self.resetTurnEntries();
-        try self.appendHistory(.user, model_text);
+        try self.appendUserHistory(model_text, app.pendingImages());
         _ = try app.recordPromptHistory(display_text);
-        try app.appendEntry(.user_prose, display_text);
+        try app.appendUserWithImages(display_text, app.pendingImages());
         app.clearPending();
         app.setBusy(true);
         return true;
@@ -538,6 +563,12 @@ pub const Session = struct {
             copied += 1;
         }
         return copies;
+    }
+
+    pub fn appendUserHistory(self: *Session, text: []const u8, attachments: []const image.Attachment) error{OutOfMemory}!void {
+        const message = try OwnedMessage.createUser(self.allocator, text, attachments);
+        errdefer message.deinit(self.allocator);
+        try self.history.append(self.allocator, message);
     }
 
     pub fn appendHistory(self: *Session, role: Role, content: []const u8) error{OutOfMemory}!void {

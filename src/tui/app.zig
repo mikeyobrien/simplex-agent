@@ -1,3 +1,5 @@
+const kitty = @import("kitty.zig");
+const image = @import("../image.zig");
 const std = @import("std");
 const annotations_mod = @import("annotations.zig");
 const codeshape = @import("../codeshape/codeshape.zig");
@@ -93,6 +95,8 @@ pub const EntryKind = enum {
 pub const Entry = struct {
     kind: EntryKind,
     text: []u8,
+    images: []const image.Attachment = &.{},
+    image_revision: u64 = 0,
     tool_card: ?ToolCard = null,
     delegation_id: ?[]u8 = null,
 
@@ -102,6 +106,7 @@ pub const Entry = struct {
 
     fn deinit(self: *const Entry, allocator: std.mem.Allocator) void {
         allocator.free(self.text);
+        image.free(allocator, self.images);
         if (self.tool_card) |*card| card.deinit(allocator);
         if (self.delegation_id) |id| allocator.free(id);
     }
@@ -196,10 +201,18 @@ const RightBadge = struct {
     ellipsis: bool = false,
 };
 
+pub const InlineImage = struct {
+    attachment: image.Attachment,
+    size: kitty.Size,
+    entry_revision: u64,
+    index: usize,
+};
+
 const RenderedRow = struct {
     text: []u8,
     plain: []u8,
     entry_index: ?usize,
+    inline_image: ?InlineImage = null,
 };
 
 pub const MouseAction = enum {
@@ -299,6 +312,8 @@ pub const App = struct {
     meta_revision: u64 = 0,
     spinner_revision: u64 = 0,
     composer: Composer = .{},
+    pending_images: std.ArrayList(image.Attachment) = .empty,
+    inline_images: bool = false,
     slash_commands: slash_menu.Menu = .{},
     prompt_history: PromptHistory = .{},
     stream_cache: StreamBlockCache = .{},
@@ -340,6 +355,8 @@ pub const App = struct {
         if (self.work_row_text) |wr| self.allocator.free(wr);
         if (self.cwd_label) |label| self.allocator.free(label);
         if (self.model_label) |label| self.allocator.free(label);
+        self.clearImages();
+        self.pending_images.deinit(self.allocator);
         self.composer.deinit(self.allocator);
         self.prompt_history.deinit(self.allocator);
         self.stream_cache.deinit(self.allocator);
@@ -982,8 +999,12 @@ pub const App = struct {
                     }
                     try self.rendered_links.appendSlice(self.allocator, spans.items);
                 }
-                for (composed) |row| {
+                var image_row: usize = 0;
+                var next_image: usize = 0;
+                for (composed, 0..) |row, row_index| {
+                    const preview = if (row_index == image_row) self.nextInlineImage(entry, safe_width, &next_image, &image_row) else null;
                     self.rendered_rows.appendAssumeCapacity(.{
+                        .inline_image = preview,
                         .text = row.text,
                         .plain = row.plain,
                         .entry_index = entry_index,
@@ -1006,7 +1027,7 @@ pub const App = struct {
 
     fn formatEntry(self: *App, entry_index: usize, entry: *Entry, width: usize) error{OutOfMemory}![][]u8 {
         return switch (entry.kind) {
-            .user_prose => self.formatUserEntry(entry.text, width),
+            .user_prose => self.formatUserWithImages(entry, width),
             .assistant_prose => self.formatStreamingProse(entry_index, entry.text, width),
             .assistant_reasoning => self.formatReasoningEntry(entry.text, width),
             .literal => codeshape.formatLiteral(self.allocator, entry.text, width),
@@ -1153,6 +1174,51 @@ pub const App = struct {
             row.* = toned;
         }
         return rows;
+    }
+
+    fn imagePreviewSize(self: *const App, attachment: image.Attachment, width: usize) ?kitty.Size {
+        if (!self.inline_images) return null;
+        return kitty.thumbnail(attachment, width -| 2);
+    }
+
+    fn nextInlineImage(self: *const App, entry: *const Entry, width: usize, next: *usize, row: *usize) ?InlineImage {
+        while (next.* < entry.images.len) {
+            const index = next.*;
+            const attachment = entry.images[index];
+            next.* += 1;
+            if (self.imagePreviewSize(attachment, width)) |size| {
+                row.* += size.rows;
+                return .{ .attachment = attachment, .size = size, .entry_revision = entry.image_revision, .index = index };
+            }
+        }
+        return null;
+    }
+
+    fn formatUserWithImages(self: *App, entry: *const Entry, width: usize) error{OutOfMemory}![][]u8 {
+        if (entry.images.len == 0) return self.formatUserEntry(entry.text, width);
+        var rows: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (rows.items) |row| self.allocator.free(row);
+            rows.deinit(self.allocator);
+        }
+        for (entry.images) |attachment| {
+            const size = self.imagePreviewSize(attachment, width) orelse continue;
+            try rows.ensureUnusedCapacity(self.allocator, size.rows);
+            for (0..size.rows) |_| rows.appendAssumeCapacity(try self.allocator.dupe(u8, ""));
+        }
+        for (entry.images, 1..) |attachment, index| {
+            var buffer: [80]u8 = undefined;
+            const label = image.badge(&buffer, attachment, index);
+            try rows.ensureUnusedCapacity(self.allocator, 1);
+            rows.appendAssumeCapacity(try styleBandRow(self.allocator, label[0..codeshape.nextColumnEnd(label, width)], width, user_band_bg));
+        }
+        if (entry.text.len != 0) {
+            const prose = try self.formatUserEntry(entry.text, width);
+            errdefer codeshape.freeRows(self.allocator, prose);
+            try rows.appendSlice(self.allocator, prose);
+            self.allocator.free(prose);
+        }
+        return rows.toOwnedSlice(self.allocator);
     }
 
     fn formatUserEntry(self: *App, text: []const u8, width: usize) error{OutOfMemory}![][]u8 {
@@ -1380,7 +1446,8 @@ pub const App = struct {
             break :blk fl.visible_rows;
         };
 
-        const layout = self.layoutForWithPromptRows(window, prompt_rows);
+        const attachment_rows: usize = @intFromBool(window.rows >= 4 and !self.hasSelection() and self.pendingImages().len != 0);
+        const layout = self.layoutForWithPromptRows(window, prompt_rows + attachment_rows);
         const first_visible = self.firstVisibleRow(layout.history_rows);
         const total = self.rendered_rows.items.len;
         const rows_below = total -| (first_visible + layout.history_rows);
@@ -1397,6 +1464,18 @@ pub const App = struct {
         if (window.rows == 0 or row >= window.rows) return "";
         self.prepareLayout(window.cols) catch {};
         return self.rowTextInFrame(self.frameGeometry(window), row);
+    }
+
+    pub fn inlineImageAt(self: *const App, geom: FrameGeometry, row: usize) ?InlineImage {
+        if (!self.inline_images or self.hasOverlay() or self.hasSelection()) return null;
+        const layout = geom.layout;
+        const end = layout.header_rows + layout.history_rows;
+        if (row < layout.first_message_row or row >= end) return null;
+        const index = geom.first_visible_row + row - layout.first_message_row;
+        if (index >= self.rendered_rows.items.len) return null;
+        const preview = self.rendered_rows.items[index].inline_image orelse return null;
+        if (preview.size.rows > end - row) return null;
+        return preview;
     }
 
     pub fn rowTextInFrame(self: *App, geom: FrameGeometry, row: usize) []const u8 {
@@ -1888,6 +1967,9 @@ pub const App = struct {
 
     fn promptRowLineInFrame(self: *App, geom: FrameGeometry, offset: usize) []const u8 {
         const window = geom.window;
+        if (!self.hasSelection() and self.pendingImages().len != 0 and window.rows >= 4 and offset + 1 == geom.layout.prompt_rows) {
+            return self.attachmentLine(window.cols);
+        }
         if (self.hasSelection() or self.composer.isEmpty()) {
             return self.pendingLine(window.cols);
         }
@@ -1922,6 +2004,18 @@ pub const App = struct {
         }
         self.scratch_len = line.len;
         return line.written();
+    }
+
+    fn attachmentLine(self: *App, width: usize) []const u8 {
+        var line = FixedLine{ .buf = &self.scratch };
+        for (self.pendingImages(), 1..) |attachment, index| {
+            var buffer: [80]u8 = undefined;
+            const label = image.badge(&buffer, attachment, index);
+            if (index != 1) line.append(" ");
+            line.append(label);
+        }
+        const text = line.written();
+        return text[0..codeshape.nextColumnEnd(text, width)];
     }
 
     pub fn pendingLine(self: *App, width: usize) []const u8 {
@@ -2108,6 +2202,26 @@ pub const App = struct {
         return self.composer.finishPaste(self.allocator);
     }
 
+    pub fn pendingImages(self: *const App) []const image.Attachment {
+        return self.pending_images.items;
+    }
+
+    pub fn attachImage(self: *App, attachment: image.Attachment) error{ OutOfMemory, ImageTooLarge }!void {
+        var total = attachment.bytes.len;
+        for (self.pendingImages()) |existing| total += existing.bytes.len;
+        if (total > image.max_bytes or self.pending_images.items.len >= image.max_attachments) return error.ImageTooLarge;
+        try self.pending_images.append(self.allocator, attachment);
+        _ = self.dismissSlashMenu();
+        self.composer.revision += 1;
+    }
+
+    fn clearImages(self: *App) void {
+        if (self.pending_images.items.len == 0) return;
+        for (self.pendingImages()) |attachment| self.allocator.free(attachment.bytes);
+        self.pending_images.clearRetainingCapacity();
+        self.composer.revision += 1;
+    }
+
     pub fn addPastedText(self: *App, text: []const u8) error{OutOfMemory}!bool {
         if (!self.hasSelection()) self.prompt_history.onEdit();
         return self.composer.addPastedText(self.allocator, text);
@@ -2123,6 +2237,13 @@ pub const App = struct {
     }
 
     pub fn backspace(self: *App) void {
+        if (!self.hasSelection() and self.composer.isEmpty()) {
+            if (self.pending_images.pop()) |removed| {
+                self.allocator.free(removed.bytes);
+                self.composer.revision += 1;
+                return;
+            }
+        }
         if (!self.hasSelection()) self.prompt_history.onEdit();
         const revision = self.composer.revision;
         self.composer.backspace(self.allocator);
@@ -2132,6 +2253,7 @@ pub const App = struct {
     pub fn clearPending(self: *App) void {
         if (!self.hasSelection()) self.prompt_history.resetNavigation(self.allocator);
         self.composer.clear(self.allocator);
+        self.clearImages();
     }
 
     pub fn replacePendingText(self: *App, text: []const u8) void {
@@ -2285,11 +2407,11 @@ pub const App = struct {
     }
 
     pub fn send(self: *App) error{OutOfMemory}!void {
-        if (self.composer.isEmpty()) return;
+        if (self.composer.isEmpty() and self.pendingImages().len == 0) return;
         const expanded = try self.expandPendingText(self.allocator);
         defer self.allocator.free(expanded);
         _ = try self.recordPromptHistory(expanded);
-        try self.appendEntry(.user_prose, expanded);
+        try self.appendUserWithImages(expanded, self.pendingImages());
         self.clearPending();
     }
 
@@ -2385,6 +2507,21 @@ pub const App = struct {
         errdefer self.allocator.free(id);
         try self.entries.append(self.allocator, .{ .kind = .delegation_queued, .text = text, .delegation_id = id });
         self.version += 1;
+    }
+
+    pub fn appendUserWithImages(self: *App, text: []const u8, images: []const image.Attachment) error{OutOfMemory}!void {
+        if (images.len == 0) return self.appendEntry(.user_prose, text);
+        const owned = if (images.ptr == self.pendingImages().ptr)
+            try self.allocator.dupe(image.Attachment, images)
+        else
+            try image.clone(self.allocator, images);
+        const from_draft = images.ptr == self.pendingImages().ptr;
+        errdefer if (from_draft) self.allocator.free(owned) else image.free(self.allocator, owned);
+        try self.appendEntry(.user_prose, text);
+        const entry = &self.entries.items[self.entries.items.len - 1];
+        entry.images = owned;
+        entry.image_revision = self.version;
+        if (from_draft) self.pending_images.clearRetainingCapacity();
     }
 
     pub fn appendEntry(self: *App, kind: EntryKind, text: []const u8) error{OutOfMemory}!void {
@@ -2497,7 +2634,8 @@ pub const App = struct {
     }
 
     fn layoutFor(self: *const App, window: Window) Layout {
-        return self.layoutForWithPromptRows(window, self.promptRowCount(window));
+        const attachment_rows: usize = @intFromBool(window.rows >= 4 and !self.hasSelection() and self.pendingImages().len != 0);
+        return self.layoutForWithPromptRows(window, self.promptRowCount(window) + attachment_rows);
     }
 
     fn menuRowCount(matches: usize, available: usize) usize {

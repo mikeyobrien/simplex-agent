@@ -1,3 +1,4 @@
+const image = @import("../image.zig");
 const std = @import("std");
 const acp_client = @import("client.zig");
 const acp_protocol = @import("protocol.zig");
@@ -48,16 +49,18 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
     var parking_nudges: usize = 0;
 
     var synced_history_count: usize = turn.messages.len;
+    var current_images: []const image.Attachment = &.{};
     var current_prompt = if (turn.has_initial_user) blk: {
         if (turn.messages.len == 0) return error.InvalidResponse;
         const prior = turn.messages[0 .. turn.messages.len - 1];
         const text = turn.messages[prior.len].contentSlice();
+        current_images = turn.messages[prior.len].images();
         break :blk try buildAcpPromptText(turn.allocator, prior, acp.last_synced_history_len, text, true);
     } else blk: {
         const initial = (try turn.nextAcpInput()) orelse return error.Cancelled;
-        defer turn.allocator.free(initial.text);
+        defer initial.deinit(turn.allocator);
         if (initial.is_user) {
-            try turn.recordAcpUserMessage(initial.text);
+            current_images = try turn.recordAcpUserMessage(initial.text, initial.images);
             synced_history_count += 1;
         }
         break :blk try buildAcpPromptText(turn.allocator, turn.messages, acp.last_synced_history_len, initial.text, initial.is_user);
@@ -76,7 +79,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
 
         _ = turn.beginModelCall(model_calls);
 
-        const outcome = acp.prompt(turn.allocator, current_prompt, &turn.cancelled, .{
+        const outcome = acp.promptWithImages(turn.allocator, current_prompt, current_images, &turn.cancelled, .{
             .ctx = &tracker,
             .onPromptSent = Tracker.onPromptSent,
             .onReasoningDelta = Tracker.onReasoningDelta,
@@ -108,7 +111,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
             if (try turn.nextAcpInput()) |input| break input;
             if (lot_non_empty or turn.tryBeginCloseIfInboxEmpty()) break null;
         };
-        defer if (next_input) |input| turn.allocator.free(input.text);
+        defer if (next_input) |input| input.deinit(turn.allocator);
         const is_final = next_input == null and !lot_non_empty;
         const journal_response = ChatResponse{
             .model = outcome.model,
@@ -141,10 +144,11 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
             synced_history_count += 1;
         }
 
+        current_images = &.{};
         const next_prompt = if (next_input) |input| blk: {
             parking_nudges = 0;
             if (input.is_user) {
-                try turn.recordAcpUserMessage(input.text);
+                current_images = try turn.recordAcpUserMessage(input.text, input.images);
                 synced_history_count += 1;
             }
             break :blk try turn.allocator.dupe(u8, input.text);
@@ -206,12 +210,12 @@ fn AcpTurnTracker(comptime Turn: type) type {
 
         fn pollSteerMessage(ctx: *anyopaque, out_allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            const text = (self.turn.popInbox(true) orelse return null).user;
-            defer self.turn.allocator.free(text);
+            const user = (self.turn.popInbox(true) orelse return null).user;
+            defer user.deinit(self.turn.allocator);
 
-            const out_copy = try out_allocator.dupe(u8, text);
+            const out_copy = try out_allocator.dupe(u8, user.text);
             errdefer out_allocator.free(out_copy);
-            try self.turn.recordAcpUserMessage(text);
+            _ = try self.turn.recordAcpUserMessage(user.text, &.{});
             self.synced_history_count.* += 1;
             return out_copy;
         }

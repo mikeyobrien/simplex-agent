@@ -1,3 +1,4 @@
+const kitty = @import("kitty.zig");
 const std = @import("std");
 const app_mod = @import("app.zig");
 const codeshape = @import("../codeshape/codeshape.zig");
@@ -59,6 +60,14 @@ const CachedRow = struct {
     }
 };
 
+const Placement = struct {
+    id: u32 = 0,
+    entry_revision: u64,
+    image_index: usize,
+    row: usize,
+    size: kitty.Size,
+};
+
 pub const Screen = struct {
     allocator: std.mem.Allocator,
     cached_rows: std.ArrayList(CachedRow) = .empty,
@@ -69,6 +78,8 @@ pub const Screen = struct {
     last_geom: ?app_mod.FrameGeometry = null,
     last_state_key: ?app_mod.FrameStateKey = null,
     last_spinner_revision: u64 = 0,
+    placements: std.ArrayList(Placement) = .empty,
+    next_image_id: u32 = 0x51000000,
 
     pub fn init(allocator: std.mem.Allocator) Screen {
         return .{ .allocator = allocator };
@@ -80,6 +91,7 @@ pub const Screen = struct {
         }
         self.cached_rows.deinit(self.allocator);
         self.frame_buffer.deinit(self.allocator);
+        self.placements.deinit(self.allocator);
     }
 
     pub fn invalidate(self: *Screen) void {
@@ -94,13 +106,25 @@ pub const Screen = struct {
     }
 
     pub fn prepareResize(self: *Screen, io: std.Io) void {
+        self.clearImages(io) catch {};
         writeStdout(io, ansi.hide_cursor) catch {};
+        self.invalidate();
+    }
+
+    pub fn clearImages(self: *Screen, io: std.Io) !void {
+        self.frame_buffer.clearRetainingCapacity();
+        for (self.placements.items) |placement| try kitty.appendDelete(&self.frame_buffer, self.allocator, placement.id);
+        try writeStdout(io, self.frame_buffer.items);
+        self.placements.clearRetainingCapacity();
         self.invalidate();
     }
 
     pub fn render(self: *Screen, io: std.Io, app: *App, window: Window) !void {
         const frame = try self.renderFrame(app, window);
-        errdefer self.invalidate();
+        errdefer {
+            self.clearImages(io) catch {};
+            self.invalidate();
+        }
         try writeStdout(io, frame);
     }
 
@@ -175,6 +199,8 @@ pub const Screen = struct {
             }
         }
 
+        try self.updateImages(app, geom, cleared_screen, &frame_started);
+
         self.last_window = window;
         self.last_geom = geom;
         self.last_state_key = app.frameStateKey();
@@ -191,6 +217,46 @@ pub const Screen = struct {
         self.cursor = target_cursor;
 
         return self.frame_buffer.items;
+    }
+
+    fn updateImages(self: *Screen, app: *const App, geom: app_mod.FrameGeometry, redraw_all: bool, frame_started: *bool) !void {
+        if (!app.inline_images and self.placements.items.len == 0) return;
+        var next: std.ArrayList(Placement) = .empty;
+        defer next.deinit(self.allocator);
+        for (0..geom.window.rows) |row| {
+            const preview = app.inlineImageAt(geom, row) orelse continue;
+            var placement = Placement{ .entry_revision = preview.entry_revision, .image_index = preview.index, .row = row, .size = preview.size };
+            if (!redraw_all) {
+                for (self.placements.items) |old| {
+                    if (old.entry_revision == placement.entry_revision and old.image_index == placement.image_index and
+                        old.row == placement.row and std.meta.eql(old.size, placement.size))
+                    {
+                        placement.id = old.id;
+                        break;
+                    }
+                }
+            }
+            try next.append(self.allocator, placement);
+        }
+        for (self.placements.items) |old| {
+            for (next.items) |placement| {
+                if (placement.id == old.id) break;
+            } else {
+                try self.beginFrame(frame_started);
+                try kitty.appendDelete(&self.frame_buffer, self.allocator, old.id);
+            }
+        }
+        for (next.items) |*placement| {
+            if (placement.id != 0) continue;
+            const preview = app.inlineImageAt(geom, placement.row).?;
+            try self.beginFrame(frame_started);
+            try appendCursorMove(self.allocator, &self.frame_buffer, .{ .row = placement.row + 1, .col = 2 });
+            placement.id = self.next_image_id;
+            self.next_image_id = @max(self.next_image_id +% 1, 1);
+            try kitty.appendPng(&self.frame_buffer, self.allocator, placement.id, placement.size, preview.attachment.bytes);
+        }
+        try self.frame_buffer.ensureUnusedCapacity(self.allocator, 128);
+        std.mem.swap(std.ArrayList(Placement), &self.placements, &next);
     }
 
     fn beginFrame(self: *Screen, started: *bool) error{OutOfMemory}!void {
@@ -670,4 +736,37 @@ test "appendClippedAnsi clips on whole grapheme boundaries without splitting ZWJ
     defer out5.deinit(allocator);
     try appendClippedAnsi(allocator, &out5, tone_and_flag, 5);
     try std.testing.expectEqualStrings("a👋🏽🇺🇸", out5.items);
+}
+
+test "inline image placements are reused, deleted off-screen, and rebuilt when visible again" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.inline_images = true;
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    const window: Window = .{ .rows = 20, .cols = 60 };
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x20\x00\x00\x00\x20";
+    try app.appendUserWithImages("first", &.{.{ .format = .png, .bytes = png }});
+    const first = try screen.renderFrame(&app, window);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\x1b_Ga=T,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "[image #1 · png") != null);
+    try std.testing.expectEqualStrings("", try screen.renderFrame(&app, window));
+    _ = app.addPendingSlice("composer edit");
+    const edited = try screen.renderFrame(&app, window);
+    try std.testing.expect(std.mem.indexOf(u8, edited, "\x1b_G") == null);
+
+    for (0..20) |_| try app.appendEntry(.assistant_prose, "another row");
+    _ = app.scrollToBottom(window);
+    const scrolled = try screen.renderFrame(&app, window);
+    try std.testing.expect(std.mem.indexOf(u8, scrolled, "\x1b_Ga=d,d=I,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scrolled, "\x1b_Ga=T,") == null);
+    _ = app.scrollToTop(window);
+    const returned = try screen.renderFrame(&app, window);
+    try std.testing.expect(std.mem.indexOf(u8, returned, "\x1b_Ga=T,") != null);
+
+    app.clearTranscript();
+    const cleared = try screen.renderFrame(&app, window);
+    try std.testing.expect(std.mem.indexOf(u8, cleared, "\x1b_Ga=d,d=I,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cleared, "\x1b_Ga=T,") == null);
 }

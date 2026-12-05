@@ -1,3 +1,4 @@
+const image = @import("../image.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -52,9 +53,16 @@ pub const UserRequestSource = enum {
     mid_turn,
 };
 
+pub const ImageRef = struct {
+    mime_type: []const u8,
+    size: usize,
+    blob: []const u8,
+};
+
 pub const UserRequest = struct {
     text: []const u8,
     source: UserRequestSource = .prompt,
+    images: []const ImageRef = &.{},
 };
 
 pub const RecallMode = enum {
@@ -1106,12 +1114,23 @@ pub fn detectWorkspaceMeta(allocator: Allocator, io: Io, workspace: Dir) error{O
 
 pub const ForkedEntry = union(enum) {
     user: []u8,
+    user_with_images: struct {
+        text: []u8,
+        refs: []ImageRef,
+        attachments: []const image.Attachment = &.{},
+    },
     assistant: []u8,
     delegation_queued: DelegationQueued,
 
     pub fn deinit(self: ForkedEntry, allocator: Allocator) void {
         switch (self) {
             .user, .assistant => |text| allocator.free(text),
+            .user_with_images => |user| {
+                allocator.free(user.text);
+                for (user.refs) |ref| allocator.free(ref.blob);
+                allocator.free(user.refs);
+                image.free(allocator, user.attachments);
+            },
             .delegation_queued => |queued| queued.deinit(allocator),
         }
     }
@@ -1143,6 +1162,28 @@ const SessionTranscriptScan = struct {
         self.entries.deinit(self.allocator);
     }
 
+    fn copyUserRequest(self: *SessionTranscriptScan, request: UserRequest) !ForkedEntry {
+        const text = try self.allocator.dupe(u8, request.text);
+        errdefer self.allocator.free(text);
+        if (request.images.len == 0) return .{ .user = text };
+        const refs = try self.allocator.alloc(ImageRef, @min(request.images.len, image.max_attachments));
+        var count: usize = 0;
+        errdefer {
+            for (refs[0..count]) |ref| self.allocator.free(ref.blob);
+            self.allocator.free(refs);
+        }
+        for (request.images[0..refs.len], refs) |source, *ref| {
+            ref.* = source;
+            ref.mime_type = "";
+            for (std.enums.values(image.Format)) |format| {
+                if (std.mem.eql(u8, source.mime_type, format.mimeType())) ref.mime_type = format.mimeType();
+            }
+            ref.blob = try self.allocator.dupe(u8, source.blob);
+            count += 1;
+        }
+        return .{ .user_with_images = .{ .text = text, .refs = refs } };
+    }
+
     fn onRecord(self: *SessionTranscriptScan, _: Offset, rec: Record) anyerror!void {
         switch (rec.event) {
             .session_start => |meta| {
@@ -1156,10 +1197,10 @@ const SessionTranscriptScan = struct {
             },
             .user_request => |req| {
                 const trimmed = std.mem.trim(u8, req.text, " \t\r\n");
-                if (trimmed.len > 0) {
+                if (trimmed.len > 0 or req.images.len != 0) {
                     self.saw_user_request = true;
                     try self.entries.ensureUnusedCapacity(self.allocator, 1);
-                    self.entries.appendAssumeCapacity(.{ .user = try self.allocator.dupe(u8, req.text) });
+                    self.entries.appendAssumeCapacity(try self.copyUserRequest(req));
                 }
             },
             .model_reply => |reply| {
@@ -1322,12 +1363,42 @@ pub fn loadLatestSessionFork(allocator: Allocator, io: Io, workspace: Dir) !?For
         }
     }
 
+    try restoreForkImages(allocator, io, workspace, combined.items);
     const owned_parent = try allocator.dupe(u8, parent_id);
     errdefer allocator.free(owned_parent);
     return .{
         .parent_session_id = owned_parent,
         .entries = try combined.toOwnedSlice(allocator),
     };
+}
+
+fn restoreForkImages(allocator: Allocator, io: Io, workspace: Dir, entries: []ForkedEntry) !void {
+    for (entries) |*entry| {
+        if (entry.* != .user_with_images) continue;
+        const user = &entry.user_with_images;
+        var attachments: std.ArrayList(image.Attachment) = .empty;
+        errdefer {
+            for (attachments.items) |attachment| allocator.free(attachment.bytes);
+            attachments.deinit(allocator);
+        }
+        var remaining: usize = image.max_bytes;
+        for (user.refs) |ref| {
+            if (ref.size == 0 or ref.size > remaining or ref.mime_type.len == 0) continue;
+            try attachments.ensureUnusedCapacity(allocator, 1);
+            const bytes = readBlob(allocator, io, workspace, ref.blob, ref.size + 1) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            const format = image.Format.sniff(bytes);
+            if (bytes.len != ref.size or format == null or !std.mem.eql(u8, format.?.mimeType(), ref.mime_type)) {
+                allocator.free(bytes);
+                continue;
+            }
+            attachments.appendAssumeCapacity(.{ .format = format.?, .bytes = bytes });
+            remaining -= bytes.len;
+        }
+        user.attachments = try attachments.toOwnedSlice(allocator);
+    }
 }
 
 const OwnedPendingMeta = struct {
@@ -1553,6 +1624,24 @@ pub const SessionWriter = struct {
 
     pub fn readBlob(self: *SessionWriter, allocator: Allocator, blob_path: []const u8, max_bytes: ?usize) ![]u8 {
         return @import("event_log.zig").readBlob(allocator, self.io, self.workspace, blob_path, max_bytes);
+    }
+
+    pub fn appendUserRequest(self: *SessionWriter, allocator: Allocator, text: []const u8, source: UserRequestSource, attachments: []const image.Attachment) (WriteError || error{OutOfMemory})!Offset {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const refs = try scratch.alloc(ImageRef, attachments.len);
+        for (attachments, refs) |attachment, *ref| {
+            ref.* = .{
+                .mime_type = attachment.format.mimeType(),
+                .size = attachment.bytes.len,
+                .blob = self.writeBlob(scratch, attachment.bytes) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.EventLogWriteFailed,
+                },
+            };
+        }
+        return self.append(.{ .user_request = .{ .text = text, .source = source, .images = refs } });
     }
 
     pub fn append(self: *SessionWriter, event: Event) WriteError!Offset {

@@ -1,3 +1,4 @@
+const image = @import("../image.zig");
 const delegation_store = @import("../orchestrator/store.zig");
 const std = @import("std");
 const acp_client = @import("../acp/client.zig");
@@ -378,14 +379,33 @@ const ClaimedHandoff = struct {
     pending_title: ?[]u8,
     reported: bool = false,
 };
-const AcpInput = struct { text: []u8, is_user: bool };
+const UserInput = struct {
+    text: []u8,
+    images: []const image.Attachment,
+
+    pub fn deinit(self: UserInput, allocator: std.mem.Allocator) void {
+        allocator.free(self.text);
+        image.free(allocator, self.images);
+    }
+};
+
+const AcpInput = struct {
+    text: []u8,
+    images: []const image.Attachment = &.{},
+    is_user: bool,
+
+    pub fn deinit(self: AcpInput, allocator: std.mem.Allocator) void {
+        allocator.free(self.text);
+        image.free(allocator, self.images);
+    }
+};
 const InboxInput = union(enum) {
-    user: []u8,
+    user: UserInput,
     ready: ReadyInput,
 
     fn deinit(self: InboxInput, allocator: std.mem.Allocator) void {
         switch (self) {
-            .user => |text| allocator.free(text),
+            .user => |user| user.deinit(allocator),
             .ready => {},
         }
     }
@@ -571,14 +591,7 @@ const ActiveTurn = struct {
         for (drained.items) |input| {
             if (self.cancelled.load(.acquire)) return error.Cancelled;
             switch (input) {
-                .user => |text| try self.appendTurnMessage(working, try OwnedMessage.create(
-                    self.allocator,
-                    .user,
-                    try self.allocator.dupe(u8, text),
-                    &.{},
-                    null,
-                    null,
-                )),
+                .user => |user| try self.appendTurnMessage(working, try OwnedMessage.createUser(self.allocator, user.text, user.images)),
                 .ready => |ready| {
                     const evidence = (try self.claimHandoff(ready)) orelse continue;
                     defer self.allocator.free(evidence);
@@ -663,7 +676,10 @@ const ActiveTurn = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         for (self.inbox.items, 0..) |item, idx| {
-            if (users_only and item != .user) continue;
+            if (users_only) {
+                if (item != .user) continue;
+                if (item.user.images.len != 0) return null;
+            }
             const input = self.inbox.orderedRemove(idx);
             self.publishPendingInputsLocked();
             return input;
@@ -675,7 +691,7 @@ const ActiveTurn = struct {
         while (true) {
             const input = self.popInbox(false) orelse return null;
             switch (input) {
-                .user => |text| return .{ .text = text, .is_user = true },
+                .user => |user| return .{ .text = user.text, .images = user.images, .is_user = true },
                 .ready => |ready| {
                     const evidence = (try self.claimHandoff(ready)) orelse continue;
                     defer self.allocator.free(evidence);
@@ -688,11 +704,11 @@ const ActiveTurn = struct {
         }
     }
 
-    pub fn recordAcpUserMessage(self: *ActiveTurn, text: []const u8) error{OutOfMemory}!void {
-        const content = try self.allocator.dupe(u8, text);
-        const message = try OwnedMessage.create(self.allocator, .user, content, &.{}, null, null);
+    pub fn recordAcpUserMessage(self: *ActiveTurn, text: []const u8, attachments: []const image.Attachment) error{OutOfMemory}![]const image.Attachment {
+        const message = try OwnedMessage.createUser(self.allocator, text, attachments);
         errdefer message.deinit(self.allocator);
         try self.produced_messages.append(self.allocator, message);
+        return message.images();
     }
 
     pub fn tryBeginCloseIfInboxEmpty(self: *ActiveTurn) bool {
@@ -1322,10 +1338,8 @@ pub const TurnWorker = struct {
         if (handoff == null) {
             if (session.journal) |journal| {
                 const user = session.history.items[session.history.items.len - 1];
-                req_offset = journal.append(.{ .user_request = .{
-                    .text = user.contentSlice(),
-                    .source = if (had_review_notes) .review else .prompt,
-                } }) catch |err| {
+                req_offset = journal.appendUserRequest(self.allocator, user.contentSlice(), if (had_review_notes) .review else .prompt, user.images()) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
                     try session.applyResult(app, err);
                     return true;
                 };
@@ -1371,6 +1385,10 @@ pub const TurnWorker = struct {
     }
 
     pub fn enqueueUserMessage(self: *TurnWorker, text: []const u8) (error{OutOfMemory} || event_log.WriteError)!bool {
+        return self.enqueueUserMessageWithImages(text, &.{});
+    }
+
+    pub fn enqueueUserMessageWithImages(self: *TurnWorker, text: []const u8, attachments: []const image.Attachment) (error{OutOfMemory} || event_log.WriteError)!bool {
         const turn = self.active orelse return false;
         if (turn.completed.load(.acquire)) return false;
 
@@ -1380,11 +1398,10 @@ pub const TurnWorker = struct {
         try turn.inbox.ensureUnusedCapacity(self.allocator, 1);
         const duped = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(duped);
-        if (turn.journal) |journal| _ = try journal.append(.{ .user_request = .{
-            .text = text,
-            .source = .mid_turn,
-        } });
-        turn.inbox.appendAssumeCapacity(.{ .user = duped });
+        const copies = try image.clone(self.allocator, attachments);
+        errdefer image.free(self.allocator, copies);
+        if (turn.journal) |journal| _ = try journal.appendUserRequest(self.allocator, text, .mid_turn, attachments);
+        turn.inbox.appendAssumeCapacity(.{ .user = .{ .text = duped, .images = copies } });
         turn.publishPendingInputsLocked();
         return true;
     }

@@ -309,6 +309,7 @@ pub const Terminal = struct {
             key.ctrl_p => .cursor_up,
             key.ctrl_t => .open_work_list,
             key.ctrl_u => .kill_line,
+            0x16 => .paste_clipboard,
             key.ctrl_w => .delete_word,
             key.escape => decodeEscapeEvent(&self.input, self.stdin_fd, &self.in_paste),
             '\r' => .submit,
@@ -575,7 +576,7 @@ fn parseCsiUEvent(params: []const u8) ?Event {
     if (has_ctrl and (codepoint == 'p' or codepoint == 'P')) return .cursor_up;
     if (has_ctrl and (codepoint == 'u' or codepoint == 'U')) return .kill_line;
     if (has_ctrl and (codepoint == 'w' or codepoint == 'W')) return .delete_word;
-    if (has_super and (codepoint == 'v' or codepoint == 'V')) return .paste_clipboard;
+    if ((has_super or has_ctrl) and (codepoint == 'v' or codepoint == 'V')) return .paste_clipboard;
     if (codepoint == 13 and (mods == 1 or mods == 2)) return .{ .char = '\n' };
     if (mods == 0) {
         return switch (codepoint) {
