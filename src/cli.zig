@@ -439,8 +439,11 @@ fn unconfiguredComplete(
     _: *anyopaque,
     _: std.mem.Allocator,
     _: std.Io,
-    _: provider_mod.ChatRequest,
+    request: provider_mod.ChatRequest,
 ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+    if (request.error_detail) |d| {
+        d.set("no native worker provider configured (run simplex-agent login or set SIMPLEX_BASE_URL)");
+    }
     return error.Unauthorized;
 }
 
@@ -521,6 +524,53 @@ pub const ActiveProvider = struct {
     pub fn setModelErased(ctx: *anyopaque, new_model: []const u8) error{OutOfMemory}!void {
         const self: *ActiveProvider = @ptrCast(@alignCast(ctx));
         try self.setModel(new_model);
+    }
+
+    pub fn ensureDefaultModel(
+        self: *ActiveProvider,
+        allocator: std.mem.Allocator,
+        preferred_model: ?[]const u8,
+    ) error{OutOfMemory}!bool {
+        if (!self.isConfiguredProvider()) return false;
+        if (self.modelName().len > 0) return true;
+        const models = try ActiveProvider.listModelsErased(self, allocator) orelse return false;
+        defer {
+            for (models) |m| allocator.free(m);
+            allocator.free(models);
+        }
+        if (preferred_model) |pref| {
+            if (pref.len > 0) {
+                for (models) |m| {
+                    if (std.mem.eql(u8, m, pref)) {
+                        try self.setModel(m);
+                        return true;
+                    }
+                }
+            }
+        }
+        for (models) |m| {
+            if (m.len > 0) {
+                try self.setModel(m);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn resolveWorkerModel(
+        self: *ActiveProvider,
+        allocator: std.mem.Allocator,
+        environ_map: *const std.process.Environ.Map,
+        preferred_model: ?[]const u8,
+    ) error{OutOfMemory}!bool {
+        if (!self.isConfiguredProvider()) return false;
+        if (environ_map.get("SIMPLEX_WORKER_MODEL")) |explicit| {
+            if (explicit.len > 0) {
+                try self.setModel(explicit);
+                return true;
+            }
+        }
+        return self.ensureDefaultModel(allocator, preferred_model);
     }
 
     pub fn listModelsErased(ctx: *anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
@@ -1275,4 +1325,72 @@ test "selectProviderWithOptions ignores config model from a different provider w
     });
     defer explicit.deinit();
     try std.testing.expectEqualStrings("gpt-5", explicit.modelName());
+}
+
+test "resolveWorkerModel discovers an advertised model for fallback providers and honors SIMPLEX_WORKER_MODEL" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const StubModels = struct {
+        server: std.Io.net.Server,
+        io: std.Io,
+
+        fn serveTwo(self: *@This()) void {
+            for (0..2) |_| {
+                var stream = self.server.accept(self.io) catch return;
+                defer stream.close(self.io);
+                var read_buf: [2048]u8 = undefined;
+                var write_buf: [2048]u8 = undefined;
+                var reader = stream.reader(self.io, &read_buf);
+                var writer = stream.writer(self.io, &write_buf);
+                var http = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = http.receiveHead() catch return;
+                req.respond("{\"data\":[{\"id\":\"worker-default\"},{\"id\":\"gpt-6.2-sol\"}]}", .{
+                    .status = .ok,
+                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                }) catch return;
+            }
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var stub = StubModels{
+        .server = try addr.listen(io, .{ .reuse_address = true }),
+        .io = io,
+    };
+    defer stub.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, StubModels.serveTwo, .{&stub});
+    defer thread.join();
+
+    var url_buf: [64]u8 = undefined;
+    const base_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1", .{stub.server.socket.address.getPort()});
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_BASE_URL", base_url);
+
+    const agy_gemini_cfg = config_mod.LoadedConfig{
+        .provider = @constCast("agy"),
+        .model = @constCast("gemini-4-neon"),
+    };
+    var fallback_default = try selectProviderWithOptions(allocator, io, &env, &agy_gemini_cfg, null, .{});
+    defer fallback_default.deinit();
+    try std.testing.expectEqualStrings("", fallback_default.modelName());
+    try std.testing.expect(try fallback_default.resolveWorkerModel(allocator, &env, agy_gemini_cfg.model));
+    try std.testing.expectEqualStrings("worker-default", fallback_default.modelName());
+
+    const agy_matching_cfg = config_mod.LoadedConfig{
+        .provider = @constCast("agy"),
+        .model = @constCast("gpt-6.2-sol"),
+    };
+    var fallback_pref = try selectProviderWithOptions(allocator, io, &env, &agy_matching_cfg, null, .{});
+    defer fallback_pref.deinit();
+    try std.testing.expect(try fallback_pref.resolveWorkerModel(allocator, &env, agy_matching_cfg.model));
+    try std.testing.expectEqualStrings("gpt-6.2-sol", fallback_pref.modelName());
+
+    try env.put("SIMPLEX_WORKER_MODEL", "explicit-worker-model");
+    var override_prov = try selectProviderWithOptions(allocator, io, &env, &agy_gemini_cfg, null, .{});
+    defer override_prov.deinit();
+    try std.testing.expect(try override_prov.resolveWorkerModel(allocator, &env, agy_gemini_cfg.model));
+    try std.testing.expectEqualStrings("explicit-worker-model", override_prov.modelName());
 }

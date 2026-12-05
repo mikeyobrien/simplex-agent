@@ -55,7 +55,12 @@ pub const ChatGptProvider = struct {
         io: std.Io,
         request: ChatRequest,
     ) ChatProvider.Error!ChatResponse {
-        if (self.config.model.len == 0) return error.InvalidResponse;
+        if (self.config.model.len == 0) {
+            if (request.error_detail) |d| {
+                d.set("ChatGPT provider requires a model (run /model or set SIMPLEX_WORKER_MODEL)");
+            }
+            return error.InvalidResponse;
+        }
         var active_creds = try self.acquireValidCredentials(allocator, io, false);
         defer active_creds.deinit(allocator);
 

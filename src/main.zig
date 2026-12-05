@@ -853,6 +853,18 @@ const Runtime = struct {
         if (cli_mod.isAgyProviderName(target)) {
             const acp = self.acp_client orelse return error.Unavailable;
             try acp.connect();
+            if (self.orchestrator) |orch| {
+                if (self.active_provider) |active| {
+                    if (!active.isReady()) {
+                        const pref_model = if (self.loaded_config) |cfg| cfg.model else null;
+                        const resolved = if (self.environ_map) |env|
+                            try active.resolveWorkerModel(self.allocator, env, pref_model)
+                        else
+                            try active.ensureDefaultModel(self.allocator, pref_model);
+                        if (resolved) orch.setModelName(active.displayModelLabel());
+                    }
+                }
+            }
             self.session.use_acp = true;
             self.session.provider_name = "agy";
             try self.app.setModelLabel(acp.modelName());
@@ -1213,6 +1225,10 @@ pub fn main(init: std.process.Init) !u8 {
 
     const mcp_inventory = try mcp_mgr.formatPromptInventory(allocator);
     defer if (mcp_inventory) |inv| allocator.free(inv);
+
+    if (opts.orchestrator and wants_agy) {
+        _ = try active_provider.resolveWorkerModel(allocator, init.environ_map, loaded_config.model);
+    }
 
     var maybe_orchestrator: ?orchestrator_runner_mod.Orchestrator = if (opts.orchestrator)
         try orchestrator_runner_mod.Orchestrator.init(allocator, io, .cwd(), .{
