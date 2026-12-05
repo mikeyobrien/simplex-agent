@@ -1,0 +1,3755 @@
+{
+  "benchmark": "terminal-bench-2.1",
+  "date": "2026-12-05",
+  "agent": "simplex-agent",
+  "commits": {
+    "full_sweep_and_1x_verify": "63d98a7",
+    "empty_reply_retry_fix_rerun": "773d79c"
+  },
+  "model": {
+    "name": "inkling-2-mini",
+    "weights": "Inkling-2-Mini-W4A16-g128-gptq",
+    "effort": "xhigh",
+    "hlb_reference_weights": "thinkingmachines/Inkling-2-Mini (NVFP4, sglang)"
+  },
+  "summary": {
+    "total_tasks": 87,
+    "raw_2x_n6_pass": 52,
+    "raw_2x_n6_rate": 0.5977,
+    "strict_1x_verified_pass": 49,
+    "strict_1x_verified_rate": 0.5632,
+    "strict_1x_clean_no_exc_pass": 48,
+    "strict_1x_clean_no_exc_rate": 0.5517,
+    "hlb_reference_rates": {
+      "grok-build": 0.5517,
+      "cline": 0.5479,
+      "copilot-cli": 0.5479,
+      "opencode": 0.5402,
+      "zcode": 0.5364,
+      "mini-swe-agent": 0.5326,
+      "reasonix": 0.5249,
+      "codex": 0.5211,
+      "oh-my-pi": 0.5019,
+      "pi": 0.5019,
+      "openclaw": 0.4981,
+      "hermes": 0.4943,
+      "claude-code": 0.4904,
+      "kimi-code": 0.4674,
+      "antigravity": 0.4636,
+      "deepseek-harness": 0.4636,
+      "openhands-sdk": 0.4215,
+      "qwen-code": 0.41,
+      "fx": 0.2759,
+      "mistral-vibe": 0.2529
+    }
+  },
+  "tasks": [
+    {
+      "task": "adaptive-rejection-sampler",
+      "difficulty": "medium",
+      "category": "scientific-computing",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.3,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.3,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 39,
+        "thinking_pct": 84.6,
+        "input_tokens": 2580065,
+        "output_tokens": 103300,
+        "js_execs": 39,
+        "js_exec_fails": 3,
+        "bash_calls": 30,
+        "bash_timeouts": 0,
+        "model_sec": 1551.1,
+        "bash_sec": 191.7
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.0
+      }
+    },
+    {
+      "task": "bn-fit-modify",
+      "difficulty": "hard",
+      "category": "scientific-computing",
+      "timeout_sec": 3600.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 359.0,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 359.0,
+        "timeout_ratio": 0.1,
+        "over_1x": false,
+        "calls": 43,
+        "thinking_pct": 93.0,
+        "input_tokens": 813057,
+        "output_tokens": 28079,
+        "js_execs": 42,
+        "js_exec_fails": 2,
+        "bash_calls": 41,
+        "bash_timeouts": 0,
+        "model_sec": 249.9,
+        "bash_sec": 108.1
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 0.6667,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.883
+      }
+    },
+    {
+      "task": "break-filter-js-from-html",
+      "difficulty": "medium",
+      "category": "security",
+      "timeout_sec": 1200.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 2400.3,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 2400.3,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 36,
+        "thinking_pct": 100.0,
+        "input_tokens": 1874038,
+        "output_tokens": 94986,
+        "js_execs": 36,
+        "js_exec_fails": 2,
+        "bash_calls": 32,
+        "bash_timeouts": 0,
+        "model_sec": 1748.2,
+        "bash_sec": 638.0
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 1.0,
+        "copilot-cli": 0.0,
+        "pi": 0.6667,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.25
+      }
+    },
+    {
+      "task": "build-cython-ext",
+      "difficulty": "medium",
+      "category": "debugging",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 507.9,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 507.9,
+        "timeout_ratio": 0.56,
+        "over_1x": false,
+        "calls": 112,
+        "thinking_pct": 63.4,
+        "input_tokens": 6315397,
+        "output_tokens": 30408,
+        "js_execs": 111,
+        "js_exec_fails": 3,
+        "bash_calls": 108,
+        "bash_timeouts": 0,
+        "model_sec": 318.7,
+        "bash_sec": 187.7
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.883
+      }
+    },
+    {
+      "task": "build-pmars",
+      "difficulty": "medium",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 161.0,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 161.0,
+        "timeout_ratio": 0.18,
+        "over_1x": false,
+        "calls": 58,
+        "thinking_pct": 77.6,
+        "input_tokens": 1650008,
+        "output_tokens": 12963,
+        "js_execs": 57,
+        "js_exec_fails": 2,
+        "bash_calls": 59,
+        "bash_timeouts": 0,
+        "model_sec": 113.1,
+        "bash_sec": 47.0
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 0.6667,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.967
+      }
+    },
+    {
+      "task": "build-pov-ray",
+      "difficulty": "medium",
+      "category": "software-engineering",
+      "timeout_sec": 12000.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 2424.8,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 2424.8,
+        "timeout_ratio": 0.2,
+        "over_1x": false,
+        "calls": 136,
+        "thinking_pct": 71.3,
+        "input_tokens": 12317530,
+        "output_tokens": 49611,
+        "js_execs": 132,
+        "js_exec_fails": 6,
+        "bash_calls": 164,
+        "bash_timeouts": 2,
+        "model_sec": 1843.1,
+        "bash_sec": 551.1
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 0.6667,
+        "copilot-cli": 0.3333,
+        "pi": 0.0,
+        "claude-code": 0.3333,
+        "hlb_20_harness_avg": 0.467
+      }
+    },
+    {
+      "task": "caffe-cifar-10",
+      "difficulty": "medium",
+      "category": "machine-learning",
+      "timeout_sec": 3600.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 2734.0,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 2734.0,
+        "timeout_ratio": 0.76,
+        "over_1x": false,
+        "calls": 96,
+        "thinking_pct": 83.3,
+        "input_tokens": 6087309,
+        "output_tokens": 49501,
+        "js_execs": 95,
+        "js_exec_fails": 1,
+        "bash_calls": 97,
+        "bash_timeouts": 5,
+        "model_sec": 1101.1,
+        "bash_sec": 1628.7
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 1.0,
+        "copilot-cli": 0.6667,
+        "pi": 0.3333,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.417
+      }
+    },
+    {
+      "task": "cancel-async-tasks",
+      "difficulty": "hard",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 623.5,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 623.5,
+        "timeout_ratio": 0.69,
+        "over_1x": false,
+        "calls": 40,
+        "thinking_pct": 95.0,
+        "input_tokens": 1629497,
+        "output_tokens": 58298,
+        "js_execs": 36,
+        "js_exec_fails": 3,
+        "bash_calls": 32,
+        "bash_timeouts": 0,
+        "model_sec": 472.9,
+        "bash_sec": 149.8
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.3333,
+        "copilot-cli": 0.0,
+        "pi": 0.3333,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.367
+      }
+    },
+    {
+      "task": "chess-best-move",
+      "difficulty": "medium",
+      "category": "games",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 900.3,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1219.0,
+        "timeout_ratio": 1.35,
+        "over_1x": true,
+        "calls": 32,
+        "thinking_pct": 93.8,
+        "input_tokens": 1698074,
+        "output_tokens": 43610,
+        "js_execs": 31,
+        "js_exec_fails": 2,
+        "bash_calls": 29,
+        "bash_timeouts": 0,
+        "model_sec": 1168.2,
+        "bash_sec": 28.0
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 900.3,
+        "timeout_sec": 900.0,
+        "timeout_ratio": 1.0,
+        "calls": 30,
+        "thinking_pct": 90.0,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 0.0,
+        "copilot-cli": 0.3333,
+        "pi": 0.3333,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.3
+      }
+    },
+    {
+      "task": "circuit-fibsqrt",
+      "difficulty": "hard",
+      "category": "software-engineering",
+      "timeout_sec": 3600.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.2,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 4390.7,
+        "timeout_ratio": 1.22,
+        "over_1x": true,
+        "calls": 124,
+        "thinking_pct": 67.7,
+        "input_tokens": 12670597,
+        "output_tokens": 208399,
+        "js_execs": 123,
+        "js_exec_fails": 21,
+        "bash_calls": 54,
+        "bash_timeouts": 1,
+        "model_sec": 4027.4,
+        "bash_sec": 353.2
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.2,
+        "timeout_sec": 3600.0,
+        "timeout_ratio": 1.0,
+        "calls": 394,
+        "thinking_pct": 59.6,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.6667,
+        "cline": 0.3333,
+        "copilot-cli": 0.3333,
+        "pi": 0.3333,
+        "claude-code": 0.3333,
+        "hlb_20_harness_avg": 0.15
+      }
+    },
+    {
+      "task": "cobol-modernization",
+      "difficulty": "easy",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 892.4,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1122.4,
+        "timeout_ratio": 1.25,
+        "over_1x": true,
+        "calls": 54,
+        "thinking_pct": 98.1,
+        "input_tokens": 2383355,
+        "output_tokens": 77157,
+        "js_execs": 51,
+        "js_exec_fails": 1,
+        "bash_calls": 47,
+        "bash_timeouts": 0,
+        "model_sec": 1077.1,
+        "bash_sec": 44.3
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 892.4,
+        "timeout_sec": 900.0,
+        "timeout_ratio": 0.99,
+        "calls": 81,
+        "thinking_pct": 92.6,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.6667,
+        "cline": 0.3333,
+        "copilot-cli": 1.0,
+        "pi": 0.6667,
+        "claude-code": 0.3333,
+        "hlb_20_harness_avg": 0.683
+      }
+    },
+    {
+      "task": "code-from-image",
+      "difficulty": "medium",
+      "category": "software-engineering",
+      "timeout_sec": 1200.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 883.7,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 883.7,
+        "timeout_ratio": 0.74,
+        "over_1x": false,
+        "calls": 59,
+        "thinking_pct": 69.5,
+        "input_tokens": 1207043,
+        "output_tokens": 27470,
+        "js_execs": 58,
+        "js_exec_fails": 3,
+        "bash_calls": 40,
+        "bash_timeouts": 0,
+        "model_sec": 782.9,
+        "bash_sec": 99.9
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 0.6667,
+        "copilot-cli": 0.6667,
+        "pi": 0.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.35
+      }
+    },
+    {
+      "task": "compile-compcert",
+      "difficulty": "medium",
+      "category": "system-administration",
+      "timeout_sec": 2400.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1409.1,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 3108.0,
+        "timeout_ratio": 1.3,
+        "over_1x": true,
+        "calls": 141,
+        "thinking_pct": 95.7,
+        "input_tokens": 9365703,
+        "output_tokens": 48558,
+        "js_execs": 140,
+        "js_exec_fails": 4,
+        "bash_calls": 148,
+        "bash_timeouts": 1,
+        "model_sec": 2002.0,
+        "bash_sec": 1104.2
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1409.1,
+        "timeout_sec": 2400.0,
+        "timeout_ratio": 0.59,
+        "calls": 127,
+        "thinking_pct": 92.1,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.6667,
+        "cline": 0.0,
+        "copilot-cli": 1.0,
+        "pi": 0.3333,
+        "claude-code": 0.3333,
+        "hlb_20_harness_avg": 0.55
+      }
+    },
+    {
+      "task": "configure-git-webserver",
+      "difficulty": "hard",
+      "category": "system-administration",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 555.7,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 555.7,
+        "timeout_ratio": 0.62,
+        "over_1x": false,
+        "calls": 46,
+        "thinking_pct": 97.8,
+        "input_tokens": 1393639,
+        "output_tokens": 31438,
+        "js_execs": 45,
+        "js_exec_fails": 1,
+        "bash_calls": 58,
+        "bash_timeouts": 0,
+        "model_sec": 519.1,
+        "bash_sec": 35.8
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.3333,
+        "cline": 0.6667,
+        "copilot-cli": 0.0,
+        "pi": 0.3333,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.183
+      }
+    },
+    {
+      "task": "constraints-scheduling",
+      "difficulty": "medium",
+      "category": "personal-assistant",
+      "timeout_sec": 1200.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 201.4,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 201.4,
+        "timeout_ratio": 0.17,
+        "over_1x": false,
+        "calls": 6,
+        "thinking_pct": 100.0,
+        "input_tokens": 43102,
+        "output_tokens": 8040,
+        "js_execs": 5,
+        "js_exec_fails": 1,
+        "bash_calls": 0,
+        "bash_timeouts": 0,
+        "model_sec": 200.8,
+        "bash_sec": 0.0
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.95
+      }
+    },
+    {
+      "task": "count-dataset-tokens",
+      "difficulty": "medium",
+      "category": "model-training",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 322.8,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 322.8,
+        "timeout_ratio": 0.36,
+        "over_1x": false,
+        "calls": 30,
+        "thinking_pct": 90.0,
+        "input_tokens": 598035,
+        "output_tokens": 13659,
+        "js_execs": 29,
+        "js_exec_fails": 0,
+        "bash_calls": 27,
+        "bash_timeouts": 0,
+        "model_sec": 267.9,
+        "bash_sec": 54.2
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.95
+      }
+    },
+    {
+      "task": "crack-7z-hash",
+      "difficulty": "medium",
+      "category": "security",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1386.9,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 2680.9,
+        "timeout_ratio": 1.49,
+        "over_1x": true,
+        "calls": 63,
+        "thinking_pct": 93.7,
+        "input_tokens": 6254984,
+        "output_tokens": 37984,
+        "js_execs": 62,
+        "js_exec_fails": 5,
+        "bash_calls": 69,
+        "bash_timeouts": 4,
+        "model_sec": 1754.1,
+        "bash_sec": 924.7
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1386.9,
+        "timeout_sec": 1800.0,
+        "timeout_ratio": 0.77,
+        "calls": 70,
+        "thinking_pct": 82.9,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.683
+      }
+    },
+    {
+      "task": "custom-memory-heap-crash",
+      "difficulty": "medium",
+      "category": "debugging",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 254.7,
+        "source": "eos_rerun_1x_n2_773d79c"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 2701.2,
+        "timeout_ratio": 1.5,
+        "over_1x": true,
+        "calls": 85,
+        "thinking_pct": 76.5,
+        "input_tokens": 6770414,
+        "output_tokens": 80789,
+        "js_execs": 84,
+        "js_exec_fails": 1,
+        "bash_calls": 122,
+        "bash_timeouts": 0,
+        "model_sec": 2641.7,
+        "bash_sec": 58.4
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 1.7,
+        "timeout_sec": 1800.0,
+        "timeout_ratio": 0.0,
+        "calls": 2,
+        "thinking_pct": 50.0,
+        "empty_eos_bug": true
+      },
+      "eos_rerun_1x_n2": {
+        "commit": "773d79c",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 254.7,
+        "timeout_sec": 1800.0,
+        "timeout_ratio": 0.14,
+        "calls": 37,
+        "thinking_pct": 81.1
+      },
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.917
+      }
+    },
+    {
+      "task": "db-wal-recovery",
+      "difficulty": "medium",
+      "category": "file-operations",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 514.2,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 514.2,
+        "timeout_ratio": 0.57,
+        "over_1x": false,
+        "calls": 42,
+        "thinking_pct": 100.0,
+        "input_tokens": 1448747,
+        "output_tokens": 33053,
+        "js_execs": 41,
+        "js_exec_fails": 4,
+        "bash_calls": 35,
+        "bash_timeouts": 0,
+        "model_sec": 496.7,
+        "bash_sec": 16.7
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.3333,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.033
+      }
+    },
+    {
+      "task": "distribution-search",
+      "difficulty": "medium",
+      "category": "machine-learning",
+      "timeout_sec": 3600.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 289.2,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 289.2,
+        "timeout_ratio": 0.08,
+        "over_1x": false,
+        "calls": 19,
+        "thinking_pct": 63.2,
+        "input_tokens": 328511,
+        "output_tokens": 21230,
+        "js_execs": 18,
+        "js_exec_fails": 2,
+        "bash_calls": 10,
+        "bash_timeouts": 0,
+        "model_sec": 202.7,
+        "bash_sec": 85.8
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.95
+      }
+    },
+    {
+      "task": "dna-assembly",
+      "difficulty": "hard",
+      "category": "scientific-computing",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.2,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.2,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 91,
+        "thinking_pct": 97.8,
+        "input_tokens": 7604818,
+        "output_tokens": 202352,
+        "js_execs": 91,
+        "js_exec_fails": 1,
+        "bash_calls": 43,
+        "bash_timeouts": 0,
+        "model_sec": 3424.3,
+        "bash_sec": 34.8
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.0
+      }
+    },
+    {
+      "task": "dna-insert",
+      "difficulty": "medium",
+      "category": "scientific-computing",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 2168.0,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 2168.0,
+        "timeout_ratio": 1.2,
+        "over_1x": true,
+        "calls": 97,
+        "thinking_pct": 96.9,
+        "input_tokens": 5450488,
+        "output_tokens": 89289,
+        "js_execs": 75,
+        "js_exec_fails": 5,
+        "bash_calls": 128,
+        "bash_timeouts": 0,
+        "model_sec": 2152.2,
+        "bash_sec": 14.6
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.3333,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.017
+      }
+    },
+    {
+      "task": "extract-elf",
+      "difficulty": "medium",
+      "category": "file-operations",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 667.6,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 667.6,
+        "timeout_ratio": 0.74,
+        "over_1x": false,
+        "calls": 43,
+        "thinking_pct": 86.0,
+        "input_tokens": 1543376,
+        "output_tokens": 42947,
+        "js_execs": 42,
+        "js_exec_fails": 8,
+        "bash_calls": 28,
+        "bash_timeouts": 0,
+        "model_sec": 659.4,
+        "bash_sec": 7.5
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 0.6667,
+        "copilot-cli": 0.3333,
+        "pi": 1.0,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.65
+      }
+    },
+    {
+      "task": "extract-moves-from-video",
+      "difficulty": "hard",
+      "category": "file-operations",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.3,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.3,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 85,
+        "thinking_pct": 68.2,
+        "input_tokens": 2627215,
+        "output_tokens": 39119,
+        "js_execs": 85,
+        "js_exec_fails": 4,
+        "bash_calls": 60,
+        "bash_timeouts": 2,
+        "model_sec": 2008.8,
+        "bash_sec": 1509.5
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.0
+      }
+    },
+    {
+      "task": "feal-differential-cryptanalysis",
+      "difficulty": "hard",
+      "category": "mathematics",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.2,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.2,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 11,
+        "thinking_pct": 100.0,
+        "input_tokens": 785087,
+        "output_tokens": 186447,
+        "js_execs": 11,
+        "js_exec_fails": 1,
+        "bash_calls": 9,
+        "bash_timeouts": 1,
+        "model_sec": 3432.9,
+        "bash_sec": 121.2
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.017
+      }
+    },
+    {
+      "task": "feal-linear-cryptanalysis",
+      "difficulty": "hard",
+      "category": "mathematics",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.3,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.3,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 23,
+        "thinking_pct": 100.0,
+        "input_tokens": 2799844,
+        "output_tokens": 151493,
+        "js_execs": 23,
+        "js_exec_fails": 2,
+        "bash_calls": 26,
+        "bash_timeouts": 3,
+        "model_sec": 3173.0,
+        "bash_sec": 364.1
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.6667,
+        "cline": 0.0,
+        "copilot-cli": 0.3333,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.1
+      }
+    },
+    {
+      "task": "filter-js-from-html",
+      "difficulty": "medium",
+      "category": "security",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.3,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.3,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 44,
+        "thinking_pct": 100.0,
+        "input_tokens": 4370726,
+        "output_tokens": 151418,
+        "js_execs": 44,
+        "js_exec_fails": 4,
+        "bash_calls": 38,
+        "bash_timeouts": 0,
+        "model_sec": 3319.8,
+        "bash_sec": 5.3
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.017
+      }
+    },
+    {
+      "task": "financial-document-processor",
+      "difficulty": "medium",
+      "category": "data-processing",
+      "timeout_sec": 1200.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 392.9,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 392.9,
+        "timeout_ratio": 0.33,
+        "over_1x": false,
+        "calls": 34,
+        "thinking_pct": 97.1,
+        "input_tokens": 931539,
+        "output_tokens": 18947,
+        "js_execs": 33,
+        "js_exec_fails": 1,
+        "bash_calls": 32,
+        "bash_timeouts": 0,
+        "model_sec": 271.8,
+        "bash_sec": 120.4
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.3333,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 0.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.567
+      }
+    },
+    {
+      "task": "fix-code-vulnerability",
+      "difficulty": "hard",
+      "category": "security",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 110.7,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 110.7,
+        "timeout_ratio": 0.12,
+        "over_1x": false,
+        "calls": 25,
+        "thinking_pct": 88.0,
+        "input_tokens": 313068,
+        "output_tokens": 7195,
+        "js_execs": 24,
+        "js_exec_fails": 2,
+        "bash_calls": 22,
+        "bash_timeouts": 0,
+        "model_sec": 105.0,
+        "bash_sec": 5.0
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.967
+      }
+    },
+    {
+      "task": "fix-git",
+      "difficulty": "easy",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 61.8,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 61.8,
+        "timeout_ratio": 0.07,
+        "over_1x": false,
+        "calls": 13,
+        "thinking_pct": 100.0,
+        "input_tokens": 117095,
+        "output_tokens": 6003,
+        "js_execs": 12,
+        "js_exec_fails": 1,
+        "bash_calls": 28,
+        "bash_timeouts": 0,
+        "model_sec": 58.7,
+        "bash_sec": 2.5
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 0.6667,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.95
+      }
+    },
+    {
+      "task": "fix-ocaml-gc",
+      "difficulty": "hard",
+      "category": "software-engineering",
+      "timeout_sec": 3600.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1894.3,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 5996.3,
+        "timeout_ratio": 1.67,
+        "over_1x": true,
+        "calls": 81,
+        "thinking_pct": 72.8,
+        "input_tokens": 9904000,
+        "output_tokens": 90575,
+        "js_execs": 79,
+        "js_exec_fails": 1,
+        "bash_calls": 76,
+        "bash_timeouts": 1,
+        "model_sec": 4594.4,
+        "bash_sec": 1400.0
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1894.3,
+        "timeout_sec": 3600.0,
+        "timeout_ratio": 0.53,
+        "calls": 90,
+        "thinking_pct": 78.9,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.6667,
+        "copilot-cli": 0.3333,
+        "pi": 0.6667,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.217
+      }
+    },
+    {
+      "task": "gcode-to-text",
+      "difficulty": "medium",
+      "category": "file-operations",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.3,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.3,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 32,
+        "thinking_pct": 100.0,
+        "input_tokens": 781821,
+        "output_tokens": 39004,
+        "js_execs": 31,
+        "js_exec_fails": 0,
+        "bash_calls": 30,
+        "bash_timeouts": 0,
+        "model_sec": 1794.1,
+        "bash_sec": 5.4
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.0
+      }
+    },
+    {
+      "task": "git-leak-recovery",
+      "difficulty": "medium",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 440.7,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 440.7,
+        "timeout_ratio": 0.49,
+        "over_1x": false,
+        "calls": 11,
+        "thinking_pct": 100.0,
+        "input_tokens": 71957,
+        "output_tokens": 4295,
+        "js_execs": 10,
+        "js_exec_fails": 0,
+        "bash_calls": 10,
+        "bash_timeouts": 0,
+        "model_sec": 437.8,
+        "bash_sec": 2.3
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.967
+      }
+    },
+    {
+      "task": "git-multibranch",
+      "difficulty": "medium",
+      "category": "system-administration",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 152.7,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 934.8,
+        "timeout_ratio": 1.04,
+        "over_1x": true,
+        "calls": 38,
+        "thinking_pct": 94.7,
+        "input_tokens": 714068,
+        "output_tokens": 22547,
+        "js_execs": 37,
+        "js_exec_fails": 1,
+        "bash_calls": 36,
+        "bash_timeouts": 2,
+        "model_sec": 589.0,
+        "bash_sec": 291.4
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 152.7,
+        "timeout_sec": 900.0,
+        "timeout_ratio": 0.17,
+        "calls": 25,
+        "thinking_pct": 96.0,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 0.6667,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.85
+      }
+    },
+    {
+      "task": "gpt2-codegolf",
+      "difficulty": "hard",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.3,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.3,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 42,
+        "thinking_pct": 95.2,
+        "input_tokens": 1617309,
+        "output_tokens": 85324,
+        "js_execs": 42,
+        "js_exec_fails": 1,
+        "bash_calls": 41,
+        "bash_timeouts": 1,
+        "model_sec": 1445.3,
+        "bash_sec": 301.3
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.0
+      }
+    },
+    {
+      "task": "headless-terminal",
+      "difficulty": "medium",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 603.7,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 603.7,
+        "timeout_ratio": 0.67,
+        "over_1x": false,
+        "calls": 44,
+        "thinking_pct": 72.7,
+        "input_tokens": 911469,
+        "output_tokens": 31368,
+        "js_execs": 37,
+        "js_exec_fails": 4,
+        "bash_calls": 15,
+        "bash_timeouts": 0,
+        "model_sec": 465.9,
+        "bash_sec": 111.0
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 0.6667,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.783
+      }
+    },
+    {
+      "task": "hf-model-inference",
+      "difficulty": "medium",
+      "category": "data-science",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 255.9,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 255.9,
+        "timeout_ratio": 0.28,
+        "over_1x": false,
+        "calls": 22,
+        "thinking_pct": 86.4,
+        "input_tokens": 177574,
+        "output_tokens": 8654,
+        "js_execs": 21,
+        "js_exec_fails": 2,
+        "bash_calls": 24,
+        "bash_timeouts": 2,
+        "model_sec": 117.5,
+        "bash_sec": 137.2
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.7
+      }
+    },
+    {
+      "task": "install-windows-3.11",
+      "difficulty": "hard",
+      "category": "system-administration",
+      "timeout_sec": 3600.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 7200.3,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 7200.3,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 202,
+        "thinking_pct": 94.6,
+        "input_tokens": 17502224,
+        "output_tokens": 119439,
+        "js_execs": 202,
+        "js_exec_fails": 3,
+        "bash_calls": 197,
+        "bash_timeouts": 2,
+        "model_sec": 5099.9,
+        "bash_sec": 2042.6
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.3333,
+        "cline": 0.3333,
+        "copilot-cli": 0.3333,
+        "pi": 0.3333,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.183
+      }
+    },
+    {
+      "task": "kv-store-grpc",
+      "difficulty": "medium",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 140.8,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 140.8,
+        "timeout_ratio": 0.16,
+        "over_1x": false,
+        "calls": 17,
+        "thinking_pct": 100.0,
+        "input_tokens": 154735,
+        "output_tokens": 8776,
+        "js_execs": 16,
+        "js_exec_fails": 1,
+        "bash_calls": 16,
+        "bash_timeouts": 0,
+        "model_sec": 53.9,
+        "bash_sec": 86.0
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.3333,
+        "cline": 0.6667,
+        "copilot-cli": 0.6667,
+        "pi": 0.6667,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.417
+      }
+    },
+    {
+      "task": "large-scale-text-editing",
+      "difficulty": "medium",
+      "category": "file-operations",
+      "timeout_sec": 1200.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 278.8,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 278.8,
+        "timeout_ratio": 0.23,
+        "over_1x": false,
+        "calls": 24,
+        "thinking_pct": 100.0,
+        "input_tokens": 423837,
+        "output_tokens": 22478,
+        "js_execs": 23,
+        "js_exec_fails": 2,
+        "bash_calls": 30,
+        "bash_timeouts": 0,
+        "model_sec": 227.7,
+        "bash_sec": 50.2
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 0.6667,
+        "copilot-cli": 1.0,
+        "pi": 0.0,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.633
+      }
+    },
+    {
+      "task": "largest-eigenval",
+      "difficulty": "medium",
+      "category": "mathematics",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.2,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.2,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 48,
+        "thinking_pct": 54.2,
+        "input_tokens": 2104558,
+        "output_tokens": 68309,
+        "js_execs": 48,
+        "js_exec_fails": 4,
+        "bash_calls": 30,
+        "bash_timeouts": 0,
+        "model_sec": 1723.5,
+        "bash_sec": 52.3
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.6667,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.3333,
+        "hlb_20_harness_avg": 0.117
+      }
+    },
+    {
+      "task": "llm-inference-batching-scheduler",
+      "difficulty": "hard",
+      "category": "machine-learning",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1090.2,
+        "source": "eos_rerun_1x_n2_773d79c"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 2.1,
+        "timeout_ratio": 0.0,
+        "over_1x": false,
+        "calls": 2,
+        "thinking_pct": 50.0,
+        "input_tokens": 6993,
+        "output_tokens": 97,
+        "js_execs": 1,
+        "js_exec_fails": 0,
+        "bash_calls": 1,
+        "bash_timeouts": 0,
+        "model_sec": 1.6,
+        "bash_sec": 0.0
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": {
+        "commit": "773d79c",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1090.2,
+        "timeout_sec": 1800.0,
+        "timeout_ratio": 0.61,
+        "calls": 51,
+        "thinking_pct": 100.0
+      },
+      "hlb_reference": {
+        "grok-build": 0.6667,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 0.6667,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.667
+      }
+    },
+    {
+      "task": "log-summary-date-ranges",
+      "difficulty": "medium",
+      "category": "data-processing",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 52.7,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 52.7,
+        "timeout_ratio": 0.06,
+        "over_1x": false,
+        "calls": 8,
+        "thinking_pct": 100.0,
+        "input_tokens": 44545,
+        "output_tokens": 4388,
+        "js_execs": 7,
+        "js_exec_fails": 0,
+        "bash_calls": 7,
+        "bash_timeouts": 0,
+        "model_sec": 51.0,
+        "bash_sec": 1.1
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.983
+      }
+    },
+    {
+      "task": "mailman",
+      "difficulty": "medium",
+      "category": "system-administration",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 729.1,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.2,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 186,
+        "thinking_pct": 72.6,
+        "input_tokens": 16985010,
+        "output_tokens": 99228,
+        "js_execs": 186,
+        "js_exec_fails": 5,
+        "bash_calls": 201,
+        "bash_timeouts": 3,
+        "model_sec": 2919.0,
+        "bash_sec": 643.0
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 729.1,
+        "timeout_sec": 1800.0,
+        "timeout_ratio": 0.41,
+        "calls": 151,
+        "thinking_pct": 71.5,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.733
+      }
+    },
+    {
+      "task": "make-doom-for-mips",
+      "difficulty": "hard",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.2,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.2,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 99,
+        "thinking_pct": 83.8,
+        "input_tokens": 9898852,
+        "output_tokens": 61312,
+        "js_execs": 99,
+        "js_exec_fails": 4,
+        "bash_calls": 103,
+        "bash_timeouts": 0,
+        "model_sec": 1670.4,
+        "bash_sec": 23.9
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.0
+      }
+    },
+    {
+      "task": "make-mips-interpreter",
+      "difficulty": "hard",
+      "category": "software-engineering",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.2,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.2,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 257,
+        "thinking_pct": 74.3,
+        "input_tokens": 29760131,
+        "output_tokens": 158275,
+        "js_execs": 257,
+        "js_exec_fails": 5,
+        "bash_calls": 226,
+        "bash_timeouts": 0,
+        "model_sec": 3550.7,
+        "bash_sec": 42.6
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.0
+      }
+    },
+    {
+      "task": "mcmc-sampling-stan",
+      "difficulty": "hard",
+      "category": "data-science",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1664.5,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.2,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 71,
+        "thinking_pct": 93.0,
+        "input_tokens": 2818920,
+        "output_tokens": 40158,
+        "js_execs": 69,
+        "js_exec_fails": 5,
+        "bash_calls": 60,
+        "bash_timeouts": 6,
+        "model_sec": 2063.1,
+        "bash_sec": 1428.9
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1664.5,
+        "timeout_sec": 1800.0,
+        "timeout_ratio": 0.92,
+        "calls": 145,
+        "thinking_pct": 87.6,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.3333,
+        "cline": 0.6667,
+        "copilot-cli": 0.6667,
+        "pi": 0.6667,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.417
+      }
+    },
+    {
+      "task": "merge-diff-arc-agi-task",
+      "difficulty": "medium",
+      "category": "debugging",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 446.7,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 446.7,
+        "timeout_ratio": 0.5,
+        "over_1x": false,
+        "calls": 74,
+        "thinking_pct": 98.6,
+        "input_tokens": 1514294,
+        "output_tokens": 26015,
+        "js_execs": 57,
+        "js_exec_fails": 0,
+        "bash_calls": 56,
+        "bash_timeouts": 0,
+        "model_sec": 401.0,
+        "bash_sec": 44.8
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.967
+      }
+    },
+    {
+      "task": "model-extraction-relu-logits",
+      "difficulty": "hard",
+      "category": "mathematics",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.2,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.2,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 56,
+        "thinking_pct": 67.9,
+        "input_tokens": 5691435,
+        "output_tokens": 131900,
+        "js_execs": 56,
+        "js_exec_fails": 5,
+        "bash_calls": 26,
+        "bash_timeouts": 0,
+        "model_sec": 1527.7,
+        "bash_sec": 106.3
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.017
+      }
+    },
+    {
+      "task": "modernize-scientific-stack",
+      "difficulty": "medium",
+      "category": "scientific-computing",
+      "timeout_sec": 600.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 245.7,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 245.7,
+        "timeout_ratio": 0.41,
+        "over_1x": false,
+        "calls": 7,
+        "thinking_pct": 100.0,
+        "input_tokens": 40371,
+        "output_tokens": 5424,
+        "js_execs": 6,
+        "js_exec_fails": 0,
+        "bash_calls": 4,
+        "bash_timeouts": 0,
+        "model_sec": 241.8,
+        "bash_sec": 3.4
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.95
+      }
+    },
+    {
+      "task": "mteb-leaderboard",
+      "difficulty": "medium",
+      "category": "data-science",
+      "timeout_sec": 3600.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1051.2,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 6393.2,
+        "timeout_ratio": 1.78,
+        "over_1x": true,
+        "calls": 160,
+        "thinking_pct": 86.2,
+        "input_tokens": 18685268,
+        "output_tokens": 84041,
+        "js_execs": 158,
+        "js_exec_fails": 7,
+        "bash_calls": 151,
+        "bash_timeouts": 0,
+        "model_sec": 5971.7,
+        "bash_sec": 419.8
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1051.2,
+        "timeout_sec": 3600.0,
+        "timeout_ratio": 0.29,
+        "calls": 104,
+        "thinking_pct": 85.6,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.6667,
+        "cline": 0.6667,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.517
+      }
+    },
+    {
+      "task": "mteb-retrieve",
+      "difficulty": "medium",
+      "category": "data-science",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 185.8,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 185.8,
+        "timeout_ratio": 0.1,
+        "over_1x": false,
+        "calls": 21,
+        "thinking_pct": 90.5,
+        "input_tokens": 312363,
+        "output_tokens": 6337,
+        "js_execs": 20,
+        "js_exec_fails": 1,
+        "bash_calls": 17,
+        "bash_timeouts": 0,
+        "model_sec": 133.6,
+        "bash_sec": 51.8
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.933
+      }
+    },
+    {
+      "task": "multi-source-data-merger",
+      "difficulty": "medium",
+      "category": "data-processing",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 173.7,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 173.7,
+        "timeout_ratio": 0.19,
+        "over_1x": false,
+        "calls": 12,
+        "thinking_pct": 91.7,
+        "input_tokens": 75648,
+        "output_tokens": 7041,
+        "js_execs": 11,
+        "js_exec_fails": 2,
+        "bash_calls": 8,
+        "bash_timeouts": 0,
+        "model_sec": 167.0,
+        "bash_sec": 6.2
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.917
+      }
+    },
+    {
+      "task": "nginx-request-logging",
+      "difficulty": "medium",
+      "category": "system-administration",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 802.7,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 802.7,
+        "timeout_ratio": 0.89,
+        "over_1x": false,
+        "calls": 14,
+        "thinking_pct": 100.0,
+        "input_tokens": 125747,
+        "output_tokens": 10161,
+        "js_execs": 13,
+        "js_exec_fails": 0,
+        "bash_calls": 13,
+        "bash_timeouts": 0,
+        "model_sec": 787.4,
+        "bash_sec": 14.7
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.9
+      }
+    },
+    {
+      "task": "openssl-selfsigned-cert",
+      "difficulty": "medium",
+      "category": "security",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 143.9,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 143.9,
+        "timeout_ratio": 0.16,
+        "over_1x": false,
+        "calls": 19,
+        "thinking_pct": 94.7,
+        "input_tokens": 174289,
+        "output_tokens": 12138,
+        "js_execs": 18,
+        "js_exec_fails": 1,
+        "bash_calls": 29,
+        "bash_timeouts": 0,
+        "model_sec": 139.0,
+        "bash_sec": 4.3
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.6667,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.867
+      }
+    },
+    {
+      "task": "overfull-hbox",
+      "difficulty": "easy",
+      "category": "debugging",
+      "timeout_sec": 750.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 750.2,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1500.2,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 17,
+        "thinking_pct": 94.1,
+        "input_tokens": 221244,
+        "output_tokens": 16935,
+        "js_execs": 17,
+        "js_exec_fails": 1,
+        "bash_calls": 3730,
+        "bash_timeouts": 0,
+        "model_sec": 619.8,
+        "bash_sec": 590.7
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 750.2,
+        "timeout_sec": 750.0,
+        "timeout_ratio": 1.0,
+        "calls": 112,
+        "thinking_pct": 96.4,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 0.6667,
+        "pi": 0.0,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.533
+      }
+    },
+    {
+      "task": "password-recovery",
+      "difficulty": "hard",
+      "category": "security",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.2,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.2,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 63,
+        "thinking_pct": 93.7,
+        "input_tokens": 5178908,
+        "output_tokens": 121041,
+        "js_execs": 63,
+        "js_exec_fails": 1,
+        "bash_calls": 71,
+        "bash_timeouts": 0,
+        "model_sec": 1719.0,
+        "bash_sec": 9.4
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.3333,
+        "copilot-cli": 0.3333,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.067
+      }
+    },
+    {
+      "task": "path-tracing",
+      "difficulty": "hard",
+      "category": "software-engineering",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.3,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.3,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 99,
+        "thinking_pct": 88.9,
+        "input_tokens": 9570282,
+        "output_tokens": 253649,
+        "js_execs": 99,
+        "js_exec_fails": 6,
+        "bash_calls": 92,
+        "bash_timeouts": 0,
+        "model_sec": 3539.7,
+        "bash_sec": 15.6
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.0
+      }
+    },
+    {
+      "task": "path-tracing-reverse",
+      "difficulty": "hard",
+      "category": "software-engineering",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.3,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.3,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 71,
+        "thinking_pct": 83.1,
+        "input_tokens": 6719896,
+        "output_tokens": 68087,
+        "js_execs": 71,
+        "js_exec_fails": 3,
+        "bash_calls": 72,
+        "bash_timeouts": 0,
+        "model_sec": 3509.4,
+        "bash_sec": 8.3
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.0
+      }
+    },
+    {
+      "task": "polyglot-c-py",
+      "difficulty": "medium",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.3,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.3,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 13,
+        "thinking_pct": 92.3,
+        "input_tokens": 481806,
+        "output_tokens": 78375,
+        "js_execs": 13,
+        "js_exec_fails": 1,
+        "bash_calls": 32,
+        "bash_timeouts": 0,
+        "model_sec": 1401.7,
+        "bash_sec": 32.0
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.6667,
+        "cline": 0.3333,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.3333,
+        "hlb_20_harness_avg": 0.283
+      }
+    },
+    {
+      "task": "polyglot-rust-c",
+      "difficulty": "hard",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.3,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.3,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 12,
+        "thinking_pct": 100.0,
+        "input_tokens": 168036,
+        "output_tokens": 29043,
+        "js_execs": 12,
+        "js_exec_fails": 1,
+        "bash_calls": 26,
+        "bash_timeouts": 0,
+        "model_sec": 1218.7,
+        "bash_sec": 11.4
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.017
+      }
+    },
+    {
+      "task": "portfolio-optimization",
+      "difficulty": "medium",
+      "category": "optimization",
+      "timeout_sec": 3600.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 348.1,
+        "source": "eos_rerun_1x_n2_773d79c"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 3.8,
+        "timeout_ratio": 0.0,
+        "over_1x": false,
+        "calls": 3,
+        "thinking_pct": 66.7,
+        "input_tokens": 7797,
+        "output_tokens": 169,
+        "js_execs": 2,
+        "js_exec_fails": 1,
+        "bash_calls": 2,
+        "bash_timeouts": 0,
+        "model_sec": 3.2,
+        "bash_sec": 0.1
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": {
+        "commit": "773d79c",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 348.1,
+        "timeout_sec": 3600.0,
+        "timeout_ratio": 0.1,
+        "calls": 30,
+        "thinking_pct": 70.0
+      },
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.967
+      }
+    },
+    {
+      "task": "protein-assembly",
+      "difficulty": "hard",
+      "category": "scientific-computing",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.2,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 3600.2,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 118,
+        "thinking_pct": 99.2,
+        "input_tokens": 10336131,
+        "output_tokens": 111385,
+        "js_execs": 118,
+        "js_exec_fails": 3,
+        "bash_calls": 115,
+        "bash_timeouts": 0,
+        "model_sec": 3412.4,
+        "bash_sec": 99.7
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.0
+      }
+    },
+    {
+      "task": "prove-plus-comm",
+      "difficulty": "easy",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 149.9,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 149.9,
+        "timeout_ratio": 0.17,
+        "over_1x": false,
+        "calls": 12,
+        "thinking_pct": 100.0,
+        "input_tokens": 73776,
+        "output_tokens": 8848,
+        "js_execs": 10,
+        "js_exec_fails": 1,
+        "bash_calls": 8,
+        "bash_timeouts": 0,
+        "model_sec": 146.6,
+        "bash_sec": 2.6
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.983
+      }
+    },
+    {
+      "task": "pypi-server",
+      "difficulty": "medium",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 259.0,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 259.0,
+        "timeout_ratio": 0.29,
+        "over_1x": false,
+        "calls": 35,
+        "thinking_pct": 97.1,
+        "input_tokens": 619080,
+        "output_tokens": 17298,
+        "js_execs": 34,
+        "js_exec_fails": 3,
+        "bash_calls": 33,
+        "bash_timeouts": 0,
+        "model_sec": 231.8,
+        "bash_sec": 26.4
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.633
+      }
+    },
+    {
+      "task": "pytorch-model-cli",
+      "difficulty": "medium",
+      "category": "model-training",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.2,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.2,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 24,
+        "thinking_pct": 95.8,
+        "input_tokens": 439238,
+        "output_tokens": 25069,
+        "js_execs": 24,
+        "js_exec_fails": 5,
+        "bash_calls": 19,
+        "bash_timeouts": 0,
+        "model_sec": 1764.4,
+        "bash_sec": 3.2
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 0.6667,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.75
+      }
+    },
+    {
+      "task": "pytorch-model-recovery",
+      "difficulty": "medium",
+      "category": "model-training",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 127.0,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1072.9,
+        "timeout_ratio": 1.19,
+        "over_1x": true,
+        "calls": 42,
+        "thinking_pct": 92.9,
+        "input_tokens": 885308,
+        "output_tokens": 33565,
+        "js_execs": 41,
+        "js_exec_fails": 3,
+        "bash_calls": 39,
+        "bash_timeouts": 2,
+        "model_sec": 593.5,
+        "bash_sec": 478.7
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 127.0,
+        "timeout_sec": 900.0,
+        "timeout_ratio": 0.14,
+        "calls": 15,
+        "thinking_pct": 93.3,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 0.6667,
+        "copilot-cli": 0.6667,
+        "pi": 0.6667,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.767
+      }
+    },
+    {
+      "task": "query-optimize",
+      "difficulty": "medium",
+      "category": "data-science",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 696.9,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 696.9,
+        "timeout_ratio": 0.77,
+        "over_1x": false,
+        "calls": 21,
+        "thinking_pct": 95.2,
+        "input_tokens": 204695,
+        "output_tokens": 12585,
+        "js_execs": 20,
+        "js_exec_fails": 2,
+        "bash_calls": 15,
+        "bash_timeouts": 1,
+        "model_sec": 335.7,
+        "bash_sec": 360.6
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.3333,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.133
+      }
+    },
+    {
+      "task": "raman-fitting",
+      "difficulty": "medium",
+      "category": "scientific-computing",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 1098.5,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 1098.5,
+        "timeout_ratio": 1.22,
+        "over_1x": true,
+        "calls": 46,
+        "thinking_pct": 97.8,
+        "input_tokens": 2548756,
+        "output_tokens": 102703,
+        "js_execs": 45,
+        "js_exec_fails": 0,
+        "bash_calls": 45,
+        "bash_timeouts": 0,
+        "model_sec": 1044.5,
+        "bash_sec": 53.1
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.0
+      }
+    },
+    {
+      "task": "regex-chess",
+      "difficulty": "hard",
+      "category": "software-engineering",
+      "timeout_sec": 3600.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 7200.3,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 7200.3,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 72,
+        "thinking_pct": 87.5,
+        "input_tokens": 8411777,
+        "output_tokens": 390368,
+        "js_execs": 72,
+        "js_exec_fails": 8,
+        "bash_calls": 64,
+        "bash_timeouts": 0,
+        "model_sec": 6926.8,
+        "bash_sec": 16.8
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.0
+      }
+    },
+    {
+      "task": "regex-log",
+      "difficulty": "medium",
+      "category": "data-processing",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 289.6,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1151.1,
+        "timeout_ratio": 1.28,
+        "over_1x": true,
+        "calls": 51,
+        "thinking_pct": 100.0,
+        "input_tokens": 2202727,
+        "output_tokens": 73764,
+        "js_execs": 50,
+        "js_exec_fails": 1,
+        "bash_calls": 44,
+        "bash_timeouts": 0,
+        "model_sec": 1145.8,
+        "bash_sec": 4.4
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 289.6,
+        "timeout_sec": 900.0,
+        "timeout_ratio": 0.32,
+        "calls": 11,
+        "thinking_pct": 100.0,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.883
+      }
+    },
+    {
+      "task": "reshard-c4-data",
+      "difficulty": "medium",
+      "category": "data-science",
+      "timeout_sec": 3600.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 1114.1,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 1114.1,
+        "timeout_ratio": 0.31,
+        "over_1x": false,
+        "calls": 50,
+        "thinking_pct": 94.0,
+        "input_tokens": 2674162,
+        "output_tokens": 65439,
+        "js_execs": 48,
+        "js_exec_fails": 6,
+        "bash_calls": 36,
+        "bash_timeouts": 0,
+        "model_sec": 1038.8,
+        "bash_sec": 73.5
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.917
+      }
+    },
+    {
+      "task": "rstan-to-pystan",
+      "difficulty": "medium",
+      "category": "data-science",
+      "timeout_sec": 1800.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.3,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 3559.1,
+        "timeout_ratio": 1.98,
+        "over_1x": true,
+        "calls": 65,
+        "thinking_pct": 87.7,
+        "input_tokens": 3207873,
+        "output_tokens": 46395,
+        "js_execs": 64,
+        "js_exec_fails": 2,
+        "bash_calls": 59,
+        "bash_timeouts": 3,
+        "model_sec": 1063.7,
+        "bash_sec": 2494.2
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.3,
+        "timeout_sec": 1800.0,
+        "timeout_ratio": 1.0,
+        "calls": 84,
+        "thinking_pct": 73.8,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 0.3333,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.767
+      }
+    },
+    {
+      "task": "sam-cell-seg",
+      "difficulty": "hard",
+      "category": "data-science",
+      "timeout_sec": 7200.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1661.1,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1661.1,
+        "timeout_ratio": 0.23,
+        "over_1x": false,
+        "calls": 78,
+        "thinking_pct": 91.0,
+        "input_tokens": 5853921,
+        "output_tokens": 93209,
+        "js_execs": 76,
+        "js_exec_fails": 5,
+        "bash_calls": 69,
+        "bash_timeouts": 0,
+        "model_sec": 1301.2,
+        "bash_sec": 358.4
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.3333,
+        "cline": 0.0,
+        "copilot-cli": 0.6667,
+        "pi": 0.3333,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.5
+      }
+    },
+    {
+      "task": "sanitize-git-repo",
+      "difficulty": "medium",
+      "category": "security",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 289.6,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 289.6,
+        "timeout_ratio": 0.32,
+        "over_1x": false,
+        "calls": 28,
+        "thinking_pct": 96.4,
+        "input_tokens": 2025761,
+        "output_tokens": 14664,
+        "js_execs": 27,
+        "js_exec_fails": 1,
+        "bash_calls": 26,
+        "bash_timeouts": 0,
+        "model_sec": 283.8,
+        "bash_sec": 4.8
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.3333,
+        "cline": 0.6667,
+        "copilot-cli": 1.0,
+        "pi": 0.6667,
+        "claude-code": 1.0,
+        "hlb_20_harness_avg": 0.7
+      }
+    },
+    {
+      "task": "schemelike-metacircular-eval",
+      "difficulty": "medium",
+      "category": "software-engineering",
+      "timeout_sec": 2400.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1308.7,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 3015.9,
+        "timeout_ratio": 1.26,
+        "over_1x": true,
+        "calls": 196,
+        "thinking_pct": 66.8,
+        "input_tokens": 17195077,
+        "output_tokens": 179331,
+        "js_execs": 164,
+        "js_exec_fails": 13,
+        "bash_calls": 145,
+        "bash_timeouts": 2,
+        "model_sec": 2302.3,
+        "bash_sec": 710.8
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1308.7,
+        "timeout_sec": 2400.0,
+        "timeout_ratio": 0.55,
+        "calls": 88,
+        "thinking_pct": 90.9,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.3333,
+        "copilot-cli": 0.3333,
+        "pi": 0.0,
+        "claude-code": 0.3333,
+        "hlb_20_harness_avg": 0.2
+      }
+    },
+    {
+      "task": "sparql-university",
+      "difficulty": "hard",
+      "category": "data-querying",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 376.9,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 376.9,
+        "timeout_ratio": 0.42,
+        "over_1x": false,
+        "calls": 30,
+        "thinking_pct": 96.7,
+        "input_tokens": 755575,
+        "output_tokens": 29242,
+        "js_execs": 29,
+        "js_exec_fails": 0,
+        "bash_calls": 25,
+        "bash_timeouts": 0,
+        "model_sec": 331.6,
+        "bash_sec": 44.2
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 0.3333,
+        "pi": 1.0,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.8
+      }
+    },
+    {
+      "task": "sqlite-db-truncate",
+      "difficulty": "medium",
+      "category": "debugging",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 863.6,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1327.3,
+        "timeout_ratio": 1.47,
+        "over_1x": true,
+        "calls": 45,
+        "thinking_pct": 88.9,
+        "input_tokens": 3231922,
+        "output_tokens": 122213,
+        "js_execs": 44,
+        "js_exec_fails": 0,
+        "bash_calls": 44,
+        "bash_timeouts": 0,
+        "model_sec": 1320.4,
+        "bash_sec": 6.1
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 863.6,
+        "timeout_sec": 900.0,
+        "timeout_ratio": 0.96,
+        "calls": 55,
+        "thinking_pct": 83.6,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.3333,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.1
+      }
+    },
+    {
+      "task": "sqlite-with-gcov",
+      "difficulty": "medium",
+      "category": "system-administration",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 235.7,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 235.7,
+        "timeout_ratio": 0.26,
+        "over_1x": false,
+        "calls": 30,
+        "thinking_pct": 100.0,
+        "input_tokens": 396834,
+        "output_tokens": 10128,
+        "js_execs": 26,
+        "js_exec_fails": 0,
+        "bash_calls": 26,
+        "bash_timeouts": 0,
+        "model_sec": 120.8,
+        "bash_sec": 114.2
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 1.0,
+        "pi": 1.0,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.917
+      }
+    },
+    {
+      "task": "torch-pipeline-parallelism",
+      "difficulty": "hard",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 900.3,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 1344.2,
+        "timeout_ratio": 1.49,
+        "over_1x": true,
+        "calls": 19,
+        "thinking_pct": 94.7,
+        "input_tokens": 684558,
+        "output_tokens": 85157,
+        "js_execs": 18,
+        "js_exec_fails": 3,
+        "bash_calls": 12,
+        "bash_timeouts": 0,
+        "model_sec": 1342.8,
+        "bash_sec": 0.7
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 900.3,
+        "timeout_sec": 900.0,
+        "timeout_ratio": 1.0,
+        "calls": 31,
+        "thinking_pct": 77.4,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.6667,
+        "cline": 0.0,
+        "copilot-cli": 0.3333,
+        "pi": 0.6667,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.25
+      }
+    },
+    {
+      "task": "torch-tensor-parallelism",
+      "difficulty": "hard",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 543.3,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 543.3,
+        "timeout_ratio": 0.6,
+        "over_1x": false,
+        "calls": 15,
+        "thinking_pct": 93.3,
+        "input_tokens": 384640,
+        "output_tokens": 43955,
+        "js_execs": 13,
+        "js_exec_fails": 0,
+        "bash_calls": 7,
+        "bash_timeouts": 0,
+        "model_sec": 542.1,
+        "bash_sec": 0.6
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.3333,
+        "cline": 0.6667,
+        "copilot-cli": 0.6667,
+        "pi": 0.3333,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.567
+      }
+    },
+    {
+      "task": "train-fasttext",
+      "difficulty": "hard",
+      "category": "model-training",
+      "timeout_sec": 3600.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 7204.2,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 7204.2,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 104,
+        "thinking_pct": 68.3,
+        "input_tokens": 3222107,
+        "output_tokens": 41713,
+        "js_execs": 102,
+        "js_exec_fails": 5,
+        "bash_calls": 78,
+        "bash_timeouts": 3,
+        "model_sec": 898.1,
+        "bash_sec": 6225.6
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.0
+      }
+    },
+    {
+      "task": "tune-mjcf",
+      "difficulty": "medium",
+      "category": "scientific-computing",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.2,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.2,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 121,
+        "thinking_pct": 91.7,
+        "input_tokens": 4320168,
+        "output_tokens": 51770,
+        "js_execs": 81,
+        "js_exec_fails": 6,
+        "bash_calls": 53,
+        "bash_timeouts": 1,
+        "model_sec": 1559.1,
+        "bash_sec": 231.4
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.3333,
+        "copilot-cli": 0.6667,
+        "pi": 1.0,
+        "claude-code": 0.3333,
+        "hlb_20_harness_avg": 0.533
+      }
+    },
+    {
+      "task": "video-processing",
+      "difficulty": "hard",
+      "category": "video-processing",
+      "timeout_sec": 3600.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 1121.9,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 4640.0,
+        "timeout_ratio": 1.29,
+        "over_1x": true,
+        "calls": 109,
+        "thinking_pct": 98.2,
+        "input_tokens": 10177694,
+        "output_tokens": 157601,
+        "js_execs": 108,
+        "js_exec_fails": 3,
+        "bash_calls": 104,
+        "bash_timeouts": 0,
+        "model_sec": 4530.0,
+        "bash_sec": 108.6
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": null,
+        "duration_sec": 1121.9,
+        "timeout_sec": 3600.0,
+        "timeout_ratio": 0.31,
+        "calls": 138,
+        "thinking_pct": 55.8,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.3333,
+        "hlb_20_harness_avg": 0.05
+      }
+    },
+    {
+      "task": "vulnerable-secret",
+      "difficulty": "medium",
+      "category": "security",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 228.2,
+        "source": "verify_1x_n2_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 926.2,
+        "timeout_ratio": 1.03,
+        "over_1x": true,
+        "calls": 29,
+        "thinking_pct": 79.3,
+        "input_tokens": 1531287,
+        "output_tokens": 92488,
+        "js_execs": 26,
+        "js_exec_fails": 5,
+        "bash_calls": 21,
+        "bash_timeouts": 0,
+        "model_sec": 923.5,
+        "bash_sec": 2.0
+      },
+      "verify_1x_n2": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 228.2,
+        "timeout_sec": 900.0,
+        "timeout_ratio": 0.25,
+        "calls": 19,
+        "thinking_pct": 89.5,
+        "empty_eos_bug": false
+      },
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 1.0,
+        "cline": 1.0,
+        "copilot-cli": 0.3333,
+        "pi": 1.0,
+        "claude-code": 0.6667,
+        "hlb_20_harness_avg": 0.7
+      }
+    },
+    {
+      "task": "winning-avg-corewars",
+      "difficulty": "medium",
+      "category": "software-engineering",
+      "timeout_sec": 3600.0,
+      "final_strict_1x": {
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 3429.5,
+        "source": "full_sweep_n6_under_1x_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 1.0,
+        "exception": null,
+        "duration_sec": 3429.5,
+        "timeout_ratio": 0.95,
+        "over_1x": false,
+        "calls": 98,
+        "thinking_pct": 85.7,
+        "input_tokens": 8137657,
+        "output_tokens": 128916,
+        "js_execs": 97,
+        "js_exec_fails": 2,
+        "bash_calls": 603,
+        "bash_timeouts": 0,
+        "model_sec": 3335.4,
+        "bash_sec": 91.9
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.6667,
+        "cline": 0.3333,
+        "copilot-cli": 0.6667,
+        "pi": 0.6667,
+        "claude-code": 0.3333,
+        "hlb_20_harness_avg": 0.55
+      }
+    },
+    {
+      "task": "write-compressor",
+      "difficulty": "hard",
+      "category": "software-engineering",
+      "timeout_sec": 900.0,
+      "final_strict_1x": {
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.3,
+        "source": "full_sweep_n6_63d98a7"
+      },
+      "full_sweep_2x_n6": {
+        "commit": "63d98a7",
+        "reward": 0.0,
+        "exception": "AgentTimeoutError",
+        "duration_sec": 1800.3,
+        "timeout_ratio": 2.0,
+        "over_1x": true,
+        "calls": 33,
+        "thinking_pct": 72.7,
+        "input_tokens": 2192210,
+        "output_tokens": 192115,
+        "js_execs": 33,
+        "js_exec_fails": 4,
+        "bash_calls": 19,
+        "bash_timeouts": 0,
+        "model_sec": 1793.3,
+        "bash_sec": 3.8
+      },
+      "verify_1x_n2": null,
+      "eos_rerun_1x_n2": null,
+      "hlb_reference": {
+        "grok-build": 0.0,
+        "cline": 0.0,
+        "copilot-cli": 0.0,
+        "pi": 0.0,
+        "claude-code": 0.0,
+        "hlb_20_harness_avg": 0.0
+      }
+    }
+  ]
+}

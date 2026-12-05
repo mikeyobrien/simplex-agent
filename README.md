@@ -136,6 +136,12 @@ Configure external MCP servers in `~/.simplex/mcp.json`, `.mcp.json`, or `.simpl
 
 Use `/config set show_tools true` to keep nested cards visible across restarts.
 
+## Benchmarks
+
+On the full 87-task [Terminal-Bench 2.1](https://huggingface.co/spaces/harness-hub/harness-leaderboard) suite running `Inkling-2-Mini` (`W4A16-g128-gptq`, `SIMPLEX_EFFORT=xhigh`), Simplex scores **`56.32%` (`49 / 87`)** under strict `1.0×` timeouts (`55.17%` / `48 / 87` requiring zero timeout exceptions), placing ahead of all 20 harnesses on the Harness Leaderboard (`grok-build` `55.17%`, `copilot-cli` / `cline` `54.79%`, `codex` `52.11%`, `pi` `50.19%`, `claude-code` `49.04%`) and leading on `hard` tasks (`33.3%` vs `24.4%` / `25.6%`).
+
+See [benchmarks/terminal-bench-2.1/README.md](benchmarks/terminal-bench-2.1/README.md) for the full methodology, strict `1.0×` verification breakdown, per-task [results.json](benchmarks/terminal-bench-2.1/results.json), and reproducible [Harbor adapter](benchmarks/terminal-bench-2.1/simplex_harbor_agent.py).
+
 ## Further reading
 
 | Document | Topic |
@@ -147,6 +153,7 @@ Use `/config set show_tools true` to keep nested cards visible across restarts.
 | [docs/loop-guard.md](docs/loop-guard.md) | Why Simplex avoids fixed step caps |
 | [docs/recall-efficiency.md](docs/recall-efficiency.md) | Journal search and bounded reads |
 | [docs/eval.md](docs/eval.md) | Local harness evaluation |
+| [benchmarks/terminal-bench-2.1/README.md](benchmarks/terminal-bench-2.1/README.md) | Full 87-task Terminal-Bench 2.1 evaluation & Harbor adapter |
 
 ## Development
 
