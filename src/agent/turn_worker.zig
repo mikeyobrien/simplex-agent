@@ -197,6 +197,9 @@ const js_error_abort_message =
     "Stopped after 8 consecutive codemode JavaScript/validation errors without progress.";
 
 const max_overflow_compactions: usize = 4;
+const max_empty_reply_retries: usize = 3;
+const empty_reply_nudge_text =
+    "Your previous response was empty. Continue working on the task and either invoke a tool or provide your final answer.";
 const proactive_compact_bytes: usize = 512 * 1024;
 const tool_trim_threshold_bytes: usize = 512;
 const tool_trim_preview_bytes: usize = 240;
@@ -918,6 +921,7 @@ const ActiveTurn = struct {
 
         var loop_guard: LoopGuard = .{};
         var overflow_compactions: usize = 0;
+        var empty_reply_retries: usize = 0;
         var parking_nudges: usize = 0;
         var used_call_ids: std.StringHashMapUnmanaged(void) = .empty;
         defer freeUsedCallIds(self.allocator, &used_call_ids);
@@ -926,6 +930,7 @@ const ActiveTurn = struct {
 
             if (try self.drainInboxInto(&working, parking_lot.count())) {
                 loop_guard.reset();
+                empty_reply_retries = 0;
             }
 
             if (self.max_steps) |limit| {
@@ -984,7 +989,10 @@ const ActiveTurn = struct {
                 try validateAndRecordCallIds(self.allocator, &used_call_ids, response.tool_calls);
             }
             const lot_non_empty = parking_lot.count() > 0;
-            const is_final = if (response.tool_calls.len == 0 and !lot_non_empty)
+            const trimmed_text = std.mem.trim(u8, response.text, " \t\r\n");
+            const is_empty_reply = response.tool_calls.len == 0 and trimmed_text.len == 0;
+            const retry_empty = is_empty_reply and !lot_non_empty and empty_reply_retries < max_empty_reply_retries;
+            const is_final = if (response.tool_calls.len == 0 and !lot_non_empty and !retry_empty)
                 self.tryBeginCloseIfInboxEmpty()
             else
                 false;
@@ -998,7 +1006,23 @@ const ActiveTurn = struct {
                 }
 
                 try self.flushInterimReasoning(response.reasoning);
-                if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
+                if (retry_empty) {
+                    empty_reply_retries += 1;
+                    if (inbox_waiting) {
+                        if (try self.drainInboxInto(&working, parking_lot.count())) {
+                            loop_guard.reset();
+                            empty_reply_retries = 0;
+                        }
+                    } else if (empty_reply_retries == 2) {
+                        const nudge = try self.allocator.dupe(u8, empty_reply_nudge_text);
+                        errdefer self.allocator.free(nudge);
+                        const msg = try OwnedMessage.create(self.allocator, .user, nudge, &.{}, null, null);
+                        errdefer msg.deinit(self.allocator);
+                        try working.append(self.allocator, msg);
+                    }
+                    continue;
+                }
+                if (trimmed_text.len > 0) {
                     try self.flushInterimProse(response.text);
                     const content = try self.allocator.dupe(u8, response.text);
                     errdefer self.allocator.free(content);
@@ -1011,6 +1035,7 @@ const ActiveTurn = struct {
                 if (inbox_waiting) {
                     if (try self.drainInboxInto(&working, parking_lot.count())) {
                         loop_guard.reset();
+                        empty_reply_retries = 0;
                     }
                 }
                 if (lot_non_empty) {
@@ -1024,6 +1049,7 @@ const ActiveTurn = struct {
                 continue;
             }
             parking_nudges = 0;
+            empty_reply_retries = 0;
 
             try self.flushInterimReasoning(response.reasoning);
             try self.flushInterimProse(response.text);
@@ -4447,4 +4473,96 @@ test "forked lazy session sends inherited history and mints forked session file 
     const start_rec = try journal.readRecord(allocator, journal.session);
     defer start_rec.deinit();
     try std.testing.expectEqualStrings(parent_id, start_rec.value.event.session_start.forked_from.?);
+}
+
+test "empty model replies retry with nudge before terminating turn" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const EmptyThenAnswerProvider = struct {
+        calls: usize = 0,
+        saw_nudge_on_third: bool = false,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            req: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls <= 2) {
+                return .{
+                    .model = try alloc.dupe(u8, "stub"),
+                    .text = try alloc.dupe(u8, ""),
+                };
+            }
+            if (req.messages.len > 0 and std.mem.indexOf(u8, req.messages[req.messages.len - 1].content, "previous response was empty") != null) {
+                self.saw_nudge_on_third = true;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "stub"),
+                .text = try alloc.dupe(u8, "Recovered answer after empty EOS."),
+            };
+        }
+    };
+
+    var prov = EmptyThenAnswerProvider{};
+    const chat_prov = ChatProvider{ .ptr = &prov, .vtable = &.{ .complete = EmptyThenAnswerProvider.complete } };
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.tools = &.{};
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "solve portfolio optimization");
+    try std.testing.expect(try worker.start(io, &session, &app, chat_prov));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 3), prov.calls);
+    try std.testing.expect(prov.saw_nudge_on_third);
+    try std.testing.expectEqualStrings("Recovered answer after empty EOS.", session.history.items[session.history.items.len - 1].contentSlice());
+}
+
+test "repeated empty model replies terminate cleanly after retry budget" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const AlwaysEmptyProvider = struct {
+        calls: usize = 0,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            _: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            return .{
+                .model = try alloc.dupe(u8, "stub"),
+                .text = try alloc.dupe(u8, "   "),
+            };
+        }
+    };
+
+    var prov = AlwaysEmptyProvider{};
+    const chat_prov = ChatProvider{ .ptr = &prov, .vtable = &.{ .complete = AlwaysEmptyProvider.complete } };
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.tools = &.{};
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "hello");
+    try std.testing.expect(try worker.start(io, &session, &app, chat_prov));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expectEqual(max_empty_reply_retries + 1, prov.calls);
 }
