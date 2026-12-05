@@ -249,7 +249,7 @@ pub fn encodeResponsesRequest(
     jw.objectField("instructions") catch return error.OutOfMemory;
     jw.write(instructions) catch return error.OutOfMemory;
 
-    try writeResponsesInputMessages(&jw, request.messages);
+    try writeResponsesInputMessages(allocator, &jw, request.messages);
 
     if (request.tools.len > 0) {
         try writeResponsesTools(&jw, request.tools);
@@ -279,38 +279,47 @@ pub fn encodeResponsesRequest(
 }
 
 fn writeResponsesMessage(
+    allocator: std.mem.Allocator,
     jw: *std.json.Stringify,
-    role: []const u8,
-    content_type: []const u8,
-    text: []const u8,
+    message: Message,
 ) error{OutOfMemory}!void {
+    const has_images = message.role == .user and message.images.len > 0;
     jw.beginObject() catch return error.OutOfMemory;
     jw.objectField("type") catch return error.OutOfMemory;
     jw.write("message") catch return error.OutOfMemory;
     jw.objectField("role") catch return error.OutOfMemory;
-    jw.write(role) catch return error.OutOfMemory;
+    jw.write(message.role.wireName()) catch return error.OutOfMemory;
     jw.objectField("content") catch return error.OutOfMemory;
     jw.beginArray() catch return error.OutOfMemory;
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("type") catch return error.OutOfMemory;
-    jw.write(content_type) catch return error.OutOfMemory;
-    jw.objectField("text") catch return error.OutOfMemory;
-    jw.write(text) catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
+    if (message.content.len > 0 or !has_images) {
+        const content_type = if (message.role == .user) "input_text" else "output_text";
+        jw.write(.{ .type = content_type, .text = message.content }) catch return error.OutOfMemory;
+    }
+    if (has_images) {
+        for (message.images) |attachment| {
+            const url = try provider_mod.allocImageDataUrl(allocator, attachment);
+            defer allocator.free(url);
+            jw.write(.{ .type = "input_image", .image_url = url, .detail = "auto" }) catch return error.OutOfMemory;
+        }
+    }
     jw.endArray() catch return error.OutOfMemory;
     jw.endObject() catch return error.OutOfMemory;
 }
 
-fn writeResponsesInputMessages(jw: *std.json.Stringify, messages: []const Message) error{OutOfMemory}!void {
+fn writeResponsesInputMessages(
+    allocator: std.mem.Allocator,
+    jw: *std.json.Stringify,
+    messages: []const Message,
+) error{OutOfMemory}!void {
     jw.objectField("input") catch return error.OutOfMemory;
     jw.beginArray() catch return error.OutOfMemory;
     for (messages) |message| {
         switch (message.role) {
             .system => {},
-            .user => try writeResponsesMessage(jw, "user", "input_text", message.content),
+            .user => try writeResponsesMessage(allocator, jw, message),
             .assistant => {
                 if (message.content.len > 0 or message.tool_calls.len == 0) {
-                    try writeResponsesMessage(jw, "assistant", "output_text", message.content);
+                    try writeResponsesMessage(allocator, jw, message);
                 }
                 for (message.tool_calls) |tc| {
                     jw.beginObject() catch return error.OutOfMemory;
@@ -1063,4 +1072,30 @@ test "streams ChatGPT Responses reasoning summary deltas to reasoning_sink and f
     defer response.deinit(allocator);
     try std.testing.expectEqualStrings("Checking inputs.", response.reasoning.?);
     try std.testing.expectEqualStrings("Done.", response.text);
+}
+
+test "responses requests use input_image with a data URL and omit empty image captions" {
+    const allocator = std.testing.allocator;
+    const messages = [_]Message{
+        .{ .role = .user, .content = "explain", .images = &.{.{ .format = .png, .bytes = "\x00\xff" }} },
+        .{ .role = .assistant, .content = "the first one" },
+        .{ .role = .user, .content = "", .images = &.{.{ .format = .gif, .bytes = "abc" }} },
+    };
+    const body = try encodeResponsesRequest(allocator, "vision", .{ .messages = &messages });
+    defer allocator.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+
+    const items = parsed.value.object.get("input").?.array.items;
+    const mixed = items[0].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), mixed.len);
+    try std.testing.expectEqualStrings("input_text", mixed[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("explain", mixed[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("input_image", mixed[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("data:image/png;base64,AP8=", mixed[1].object.get("image_url").?.string);
+    try std.testing.expectEqualStrings("auto", mixed[1].object.get("detail").?.string);
+    try std.testing.expectEqualStrings("output_text", items[1].object.get("content").?.array.items[0].object.get("type").?.string);
+    const image_only = items[2].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), image_only.len);
+    try std.testing.expectEqualStrings("data:image/gif;base64,YWJj", image_only[0].object.get("image_url").?.string);
 }

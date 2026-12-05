@@ -1,6 +1,7 @@
 const std = @import("std");
 const codemode_mod = @import("../agent/codemode.zig");
 const event_bus = @import("event_bus.zig");
+const image = @import("../image.zig");
 const protocol = @import("protocol.zig");
 const provider_mod = @import("../providers/provider.zig");
 const stdio_rpc = @import("../stdio_rpc.zig");
@@ -88,6 +89,7 @@ pub const AcpClient = struct {
     delegation_server: ?*event_bus.DelegationServer = null,
     next_id: u64 = 1,
     session_id: ?[]u8 = null,
+    prompt_images_supported: bool = false,
     current_model: []u8,
     desired_model: ?[]u8 = null,
     available_models: [][]u8 = &.{},
@@ -294,6 +296,17 @@ pub const AcpClient = struct {
         cancelled: *const std.atomic.Value(bool),
         observer: ?PromptObserver,
     ) ClientError!PromptOutcome {
+        return self.promptWithImages(allocator, prompt_text, &.{}, cancelled, observer);
+    }
+
+    pub fn promptWithImages(
+        self: *AcpClient,
+        allocator: Allocator,
+        prompt_text: []const u8,
+        images: []const image.Attachment,
+        cancelled: *const std.atomic.Value(bool),
+        observer: ?PromptObserver,
+    ) ClientError!PromptOutcome {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -305,9 +318,13 @@ pub const AcpClient = struct {
         const started = std.Io.Clock.awake.now(self.io);
         try self.ensureSessionLocked(cancelled);
         const sid = self.session_id orelse return error.InvalidResponse;
+        if (images.len != 0 and !self.prompt_images_supported) {
+            self.setLastErrorLocked("the ACP agent does not advertise support for image prompts");
+            return error.RpcError;
+        }
 
         const req_id = self.allocId();
-        const req = try protocol.buildSessionPromptRequest(self.allocator, req_id, sid, prompt_text);
+        const req = try protocol.buildSessionPromptRequestWithImages(self.allocator, req_id, sid, prompt_text, images);
         defer self.allocator.free(req);
 
         var text_buf: std.ArrayList(u8) = .empty;
@@ -546,7 +563,11 @@ pub const AcpClient = struct {
         const init_req = try protocol.buildInitializeRequest(self.allocator, init_id);
         defer self.allocator.free(init_req);
         const init_res = try self.exchangeSimpleLocked(init_req, init_id, handshake_timeout_ms, cancelled);
-        self.allocator.free(init_res);
+        defer self.allocator.free(init_res);
+        self.prompt_images_supported = protocol.parsePromptImageCapability(self.allocator, init_res) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidResponse,
+        };
     }
 
     fn applyConfigOptionLocked(
@@ -592,6 +613,7 @@ pub const AcpClient = struct {
 
     fn closeProcessLocked(self: *AcpClient) void {
         self.stdio.close(self.io);
+        self.prompt_images_supported = false;
         if (self.event_server) |*ev_srv| {
             ev_srv.deinit();
             self.event_server = null;
@@ -981,7 +1003,10 @@ pub const fake_acp_server_py =
     \\    mid = msg.get("id")
     \\    method = msg.get("method")
     \\    if method == "initialize":
-    \\        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}}), flush=True)
+    \\        caps = {"loadSession": True}
+    \\        if "--no-images" not in sys.argv:
+    \\            caps["promptCapabilities"] = {"image": True}
+    \\        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":caps}}), flush=True)
     \\    elif method == "session/new":
     \\        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
     \\            "sessionId": sid,
@@ -993,7 +1018,12 @@ pub const fake_acp_server_py =
     \\    elif method == "session/set_config_option":
     \\        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[]}}), flush=True)
     \\    elif method == "session/prompt":
-    \\        txt = msg["params"]["prompt"][0]["text"]
+    \\        parts = msg["params"]["prompt"]
+    \\        if "--no-images" in sys.argv:
+    \\            assert all(part["type"] == "text" for part in parts)
+    \\        txt = parts[0].get("text", "")
+    \\        if txt == "CHECK_IMAGE":
+    \\            assert parts[1:] == [{"type":"image","mimeType":"image/png","data":"AP8="}]
     \\        if "SLOW_CANCEL" in txt:
     \\            time.sleep(30)
     \\        if "ASK_PERM" in txt:
@@ -1320,4 +1350,46 @@ test "AcpClient syncs real effort, forwards systemPrompt append, and fails fast 
     const out = try client.prompt(allocator, "ping", &cancelled, null);
     defer out.deinit(allocator);
     try std.testing.expectEqualStrings("APPEND=Configured MCP servers: demo_srv", out.text);
+}
+
+test "AcpClient sends images only to agents that advertise image prompts and preserves text prompts" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_acp.py", .data = fake_acp_server_py });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "fake_acp.py" });
+    defer allocator.free(script_path);
+
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+    const cancelled = std.atomic.Value(bool).init(false);
+    const images = [_]image.Attachment{.{ .format = .png, .bytes = "\x00\xff" }};
+
+    for ([_]bool{ true, false }) |supports_images| {
+        const args: []const []const u8 = if (supports_images) &.{script_path} else &.{ script_path, "--no-images" };
+        var client = try AcpClient.init(allocator, io, .{
+            .binary = "python3",
+            .extra_args = args,
+            .cwd = dir_path,
+            .host_environ = &host_env,
+        });
+        defer client.deinit();
+
+        if (supports_images) {
+            const out = try client.promptWithImages(allocator, "CHECK_IMAGE", &images, &cancelled, null);
+            defer out.deinit(allocator);
+            try std.testing.expectEqualStrings("Reply: CHECK_IMAGE", out.text);
+        } else {
+            try std.testing.expectError(error.RpcError, client.promptWithImages(allocator, "CHECK_IMAGE", &images, &cancelled, null));
+            try std.testing.expectEqualStrings("the ACP agent does not advertise support for image prompts", client.lastErrorMessage().?);
+        }
+
+        const out = try client.prompt(allocator, "plain text", &cancelled, null);
+        defer out.deinit(allocator);
+        try std.testing.expectEqualStrings("Reply: plain text", out.text);
+    }
 }

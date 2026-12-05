@@ -295,7 +295,20 @@ pub fn encodeChatRequest(
             jw.endArray() catch return error.OutOfMemory;
         } else {
             jw.objectField("content") catch return error.OutOfMemory;
-            jw.write(message.content) catch return error.OutOfMemory;
+            if (message.role == .user and message.images.len > 0) {
+                jw.beginArray() catch return error.OutOfMemory;
+                if (message.content.len > 0) {
+                    jw.write(.{ .type = "text", .text = message.content }) catch return error.OutOfMemory;
+                }
+                for (message.images) |attachment| {
+                    const url = try provider_mod.allocImageDataUrl(allocator, attachment);
+                    defer allocator.free(url);
+                    jw.write(.{ .type = "image_url", .image_url = .{ .url = url } }) catch return error.OutOfMemory;
+                }
+                jw.endArray() catch return error.OutOfMemory;
+            } else {
+                jw.write(message.content) catch return error.OutOfMemory;
+            }
             if (message.role == .tool) {
                 if (message.tool_call_id) |call_id| {
                     jw.objectField("tool_call_id") catch return error.OutOfMemory;
@@ -1185,4 +1198,33 @@ test "encodes assistant reasoning_content across tool-call turns when present" {
         wire_msgs[1].object.get("reasoning_content").?.string,
     );
     try std.testing.expect(wire_msgs[0].object.get("reasoning_content") == null);
+}
+
+test "chat completions send ordered image URL parts without changing text-only messages" {
+    const allocator = std.testing.allocator;
+    const messages = [_]Message{
+        .{ .role = .user, .content = "plain text" },
+        .{ .role = .user, .content = "compare", .images = &.{
+            .{ .format = .png, .bytes = "\x00\xff" },
+            .{ .format = .webp, .bytes = "abc" },
+        } },
+        .{ .role = .user, .content = "", .images = &.{.{ .format = .jpeg, .bytes = "\xff" }} },
+    };
+    const body = try encodeChatRequest(allocator, "vision", .{ .messages = &messages });
+    defer allocator.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+
+    const wire_messages = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqualStrings("plain text", wire_messages[0].object.get("content").?.string);
+    const parts = wire_messages[1].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), parts.len);
+    try std.testing.expectEqualStrings("text", parts[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("compare", parts[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("image_url", parts[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("data:image/png;base64,AP8=", parts[1].object.get("image_url").?.object.get("url").?.string);
+    try std.testing.expectEqualStrings("data:image/webp;base64,YWJj", parts[2].object.get("image_url").?.object.get("url").?.string);
+    const image_only = wire_messages[2].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), image_only.len);
+    try std.testing.expectEqualStrings("data:image/jpeg;base64,/w==", image_only[0].object.get("image_url").?.object.get("url").?.string);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const image = @import("../image.zig");
 
 pub const Role = enum {
     system,
@@ -70,11 +71,22 @@ pub const ToolDefinition = struct {
 pub const Message = struct {
     role: Role,
     content: []const u8,
+    images: []const image.Attachment = &.{},
     reasoning: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},
     tool_call_id: ?[]const u8 = null,
     tool_name: ?[]const u8 = null,
 };
+
+pub fn allocImageDataUrl(allocator: std.mem.Allocator, attachment: image.Attachment) error{OutOfMemory}![]u8 {
+    const encoder = std.base64.standard.Encoder;
+    const mime = attachment.format.mimeType();
+    const prefix_len = "data:".len + mime.len + ";base64,".len;
+    const url = try allocator.alloc(u8, prefix_len + encoder.calcSize(attachment.bytes.len));
+    _ = std.fmt.bufPrint(url[0..prefix_len], "data:{s};base64,", .{mime}) catch unreachable;
+    _ = encoder.encode(url[prefix_len..], attachment.bytes);
+    return url;
+}
 
 pub const StreamSink = struct {
     ctx: *anyopaque,
@@ -290,7 +302,15 @@ pub const ScriptedChatProvider = struct {
     pub const RecordedMessage = struct {
         role: Role,
         content: []u8,
+        images: []const image.Attachment = &.{},
         tool_call_id: ?[]u8 = null,
+
+        fn deinit(self: RecordedMessage, allocator: std.mem.Allocator) void {
+            allocator.free(self.content);
+            for (self.images) |attachment| allocator.free(attachment.bytes);
+            if (self.images.len > 0) allocator.free(self.images);
+            if (self.tool_call_id) |id| allocator.free(id);
+        }
     };
 
     allocator: std.mem.Allocator,
@@ -309,10 +329,7 @@ pub const ScriptedChatProvider = struct {
 
     pub fn deinit(self: *ScriptedChatProvider) void {
         for (self.recorded_requests.items) |messages| {
-            for (messages) |message| {
-                self.allocator.free(message.content);
-                if (message.tool_call_id) |id| self.allocator.free(id);
-            }
+            for (messages) |message| message.deinit(self.allocator);
             self.allocator.free(messages);
         }
         self.recorded_requests.deinit(self.allocator);
@@ -433,10 +450,7 @@ pub const ScriptedChatProvider = struct {
         const copies = try self.allocator.alloc(RecordedMessage, request.messages.len);
         var copied: usize = 0;
         errdefer {
-            for (copies[0..copied]) |message| {
-                self.allocator.free(message.content);
-                if (message.tool_call_id) |id| self.allocator.free(id);
-            }
+            for (copies[0..copied]) |message| message.deinit(self.allocator);
             self.allocator.free(copies);
         }
 
@@ -444,15 +458,35 @@ pub const ScriptedChatProvider = struct {
             const content = try self.allocator.dupe(u8, message.content);
             errdefer self.allocator.free(content);
             const tool_call_id = if (message.tool_call_id) |id| try self.allocator.dupe(u8, id) else null;
+            errdefer if (tool_call_id) |id| self.allocator.free(id);
             copies[index] = .{
                 .role = message.role,
                 .content = content,
+                .images = try cloneRecordedImages(self.allocator, message.images),
                 .tool_call_id = tool_call_id,
             };
             copied += 1;
         }
 
         try self.recorded_requests.append(self.allocator, copies);
+    }
+
+    fn cloneRecordedImages(allocator: std.mem.Allocator, images: []const image.Attachment) error{OutOfMemory}![]const image.Attachment {
+        if (images.len == 0) return &.{};
+        const copies = try allocator.alloc(image.Attachment, images.len);
+        var copied: usize = 0;
+        errdefer {
+            for (copies[0..copied]) |attachment| allocator.free(attachment.bytes);
+            allocator.free(copies);
+        }
+        for (images, 0..) |attachment, index| {
+            copies[index] = .{
+                .format = attachment.format,
+                .bytes = try allocator.dupe(u8, attachment.bytes),
+            };
+            copied += 1;
+        }
+        return copies;
     }
 };
 
@@ -533,4 +567,24 @@ test "scripted provider replays replies and errors in order and records sent mes
     try std.testing.expectEqual(Role.system, fake.recordedMessages(0)[0].role);
     try std.testing.expectEqualStrings("show echo example", fake.recordedMessages(0)[1].content);
     try std.testing.expectEqualStrings("retry", fake.recordedMessages(1)[0].content);
+}
+
+test "scripted provider retains recorded attachments after the request buffers change" {
+    const allocator = std.testing.allocator;
+    const steps = [_]ScriptedChatProvider.Step{.{ .reply = "ok" }};
+    var fake = ScriptedChatProvider.init(allocator, "vision", &steps);
+    defer fake.deinit();
+
+    var bytes = [_]u8{ 0, 255 };
+    var images = [_]image.Attachment{.{ .format = .png, .bytes = &bytes }};
+    const messages = [_]Message{.{ .role = .user, .content = "describe", .images = &images }};
+    const response = try fake.chatProvider().complete(allocator, std.testing.io, .{ .messages = &messages });
+    defer response.deinit(allocator);
+    bytes[0] = 3;
+    images[0].format = .jpeg;
+
+    const recorded = fake.recordedMessages(0)[0].images;
+    try std.testing.expectEqual(@as(usize, 1), recorded.len);
+    try std.testing.expectEqual(image.Format.png, recorded[0].format);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255 }, recorded[0].bytes);
 }

@@ -1092,10 +1092,18 @@ fn writeConverseBody(
                     jw.endObject() catch return error.OutOfMemory;
                     jw.endObject() catch return error.OutOfMemory;
                 } else {
-                    jw.beginObject() catch return error.OutOfMemory;
-                    jw.objectField("text") catch return error.OutOfMemory;
-                    jw.write(if (cur.content.len > 0) cur.content else " ") catch return error.OutOfMemory;
-                    jw.endObject() catch return error.OutOfMemory;
+                    if (cur.content.len > 0 or cur.images.len == 0) {
+                        jw.write(.{ .text = if (cur.content.len > 0) cur.content else " " }) catch return error.OutOfMemory;
+                    }
+                    for (cur.images) |attachment| {
+                        const encoder = std.base64.standard.Encoder;
+                        const buffer = try allocator.alloc(u8, encoder.calcSize(attachment.bytes.len));
+                        defer allocator.free(buffer);
+                        jw.write(.{ .image = .{
+                            .format = @tagName(attachment.format),
+                            .source = .{ .bytes = encoder.encode(buffer, attachment.bytes) },
+                        } }) catch return error.OutOfMemory;
+                    }
                 }
             }
             jw.endArray() catch return error.OutOfMemory;
@@ -2061,4 +2069,31 @@ test "BedrockProvider auto-routes Mantle-only models on Converse rejection and c
 
     try std.testing.expectEqual(@as(usize, 1), converse_srv.hits.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), mantle_srv.hits.load(.acquire));
+}
+
+test "Bedrock Converse keeps user images alongside merged tool results with raw base64 bytes" {
+    const allocator = std.testing.allocator;
+    const messages = [_]Message{
+        .{ .role = .tool, .content = "tool output", .tool_call_id = "tool-1" },
+        .{ .role = .user, .content = "caption", .images = &.{.{ .format = .jpeg, .bytes = "\xff" }} },
+        .{ .role = .user, .content = "", .images = &.{.{ .format = .webp, .bytes = "\x00\xff" }} },
+    };
+    const body = try encodeConverseRequest(allocator, .{ .messages = &messages }, 1024);
+    defer allocator.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+
+    const wire_messages = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), wire_messages.len);
+    try std.testing.expectEqualStrings("user", wire_messages[0].object.get("role").?.string);
+    const parts = wire_messages[0].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), parts.len);
+    try std.testing.expectEqualStrings("tool-1", parts[0].object.get("toolResult").?.object.get("toolUseId").?.string);
+    try std.testing.expectEqualStrings("caption", parts[1].object.get("text").?.string);
+    const jpeg = parts[2].object.get("image").?.object;
+    try std.testing.expectEqualStrings("jpeg", jpeg.get("format").?.string);
+    try std.testing.expectEqualStrings("/w==", jpeg.get("source").?.object.get("bytes").?.string);
+    const webp = parts[3].object.get("image").?.object;
+    try std.testing.expectEqualStrings("webp", webp.get("format").?.string);
+    try std.testing.expectEqualStrings("AP8=", webp.get("source").?.object.get("bytes").?.string);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const image = @import("../image.zig");
 const provider_mod = @import("../providers/provider.zig");
 const stdio_rpc = @import("../stdio_rpc.zig");
 
@@ -161,6 +162,18 @@ pub fn buildInitializeRequest(allocator: Allocator, id: u64) error{OutOfMemory}!
     });
 }
 
+pub fn parsePromptImageCapability(allocator: Allocator, result_json: []const u8) !bool {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result_json, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const agent_caps = parsed.value.object.get("agentCapabilities") orelse return false;
+    if (agent_caps != .object) return false;
+    const prompt_caps = agent_caps.object.get("promptCapabilities") orelse return false;
+    if (prompt_caps != .object) return false;
+    const image_cap = prompt_caps.object.get("image") orelse return false;
+    return image_cap == .bool and image_cap.bool;
+}
+
 pub fn buildSessionNewRequest(
     allocator: Allocator,
     id: u64,
@@ -239,24 +252,63 @@ pub fn buildSetConfigOptionRequest(
     });
 }
 
+const PromptPart = struct {
+    type: []const u8,
+    text: ?[]const u8 = null,
+    mimeType: ?[]const u8 = null,
+    data: ?[]const u8 = null,
+};
+
 pub fn buildSessionPromptRequest(
     allocator: Allocator,
     id: u64,
     session_id: []const u8,
     prompt_text: []const u8,
 ) error{OutOfMemory}![]u8 {
-    const PromptPart = struct {
-        type: []const u8 = "text",
-        text: []const u8,
-    };
-    const prompt_parts = [_]PromptPart{.{ .text = prompt_text }};
+    return buildSessionPromptRequestWithImages(allocator, id, session_id, prompt_text, &.{});
+}
+
+pub fn buildSessionPromptRequestWithImages(
+    allocator: Allocator,
+    id: u64,
+    session_id: []const u8,
+    prompt_text: []const u8,
+    images: []const image.Attachment,
+) error{OutOfMemory}![]u8 {
+    const text_part: PromptPart = .{ .type = "text", .text = prompt_text };
+    if (images.len == 0) return encodePromptParts(allocator, id, session_id, &.{text_part});
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const text_count: usize = if (prompt_text.len == 0) 0 else 1;
+    const parts = try scratch.alloc(PromptPart, text_count + images.len);
+    if (text_count != 0) parts[0] = text_part;
+    const encoder = std.base64.standard.Encoder;
+    for (images, parts[text_count..]) |attachment, *part| {
+        const buffer = try scratch.alloc(u8, encoder.calcSize(attachment.bytes.len));
+        part.* = .{
+            .type = "image",
+            .mimeType = attachment.format.mimeType(),
+            .data = encoder.encode(buffer, attachment.bytes),
+        };
+    }
+    return encodePromptParts(allocator, id, session_id, parts);
+}
+
+fn encodePromptParts(
+    allocator: Allocator,
+    id: u64,
+    session_id: []const u8,
+    parts: []const PromptPart,
+) error{OutOfMemory}![]u8 {
     return stdio_rpc.encodeJsonLine(allocator, .{
         .jsonrpc = "2.0",
         .id = id,
         .method = "session/prompt",
         .params = .{
             .sessionId = session_id,
-            .prompt = &prompt_parts,
+            .prompt = parts,
         },
     });
 }
@@ -883,4 +935,35 @@ test "parseIncomingLine normalizes call_mcp_tool for codemode and recall and bui
     const rt_ev = rt_msg.session_update.tool_call;
     try std.testing.expectEqualStrings("simplex.recall_read_turn", rt_ev.name);
     try std.testing.expectEqualStrings("recall_read_turn", rt_ev.title);
+}
+
+test "ACP prompt requests carry ordered inline images with MIME types and unchanged text prompts" {
+    const allocator = std.testing.allocator;
+    const images = [_]image.Attachment{
+        .{ .format = .png, .bytes = "\x00\xff" },
+        .{ .format = .jpeg, .bytes = "\xff" },
+    };
+    const mixed = try buildSessionPromptRequestWithImages(allocator, 10, "session-1", "compare", &images);
+    defer allocator.free(mixed);
+    try std.testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"session-1\",\"prompt\":[" ++
+            "{\"type\":\"text\",\"text\":\"compare\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AP8=\"}," ++
+            "{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"data\":\"/w==\"}]}}\n",
+        mixed,
+    );
+
+    const image_only = try buildSessionPromptRequestWithImages(allocator, 11, "session-1", "", images[0..1]);
+    defer allocator.free(image_only);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, image_only, .{});
+    defer parsed.deinit();
+    const parts = parsed.value.object.get("params").?.object.get("prompt").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), parts.len);
+    try std.testing.expectEqualStrings("image", parts[0].object.get("type").?.string);
+
+    const text_only = try buildSessionPromptRequest(allocator, 12, "session-1", "plain text");
+    defer allocator.free(text_only);
+    try std.testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"session-1\",\"prompt\":[{\"type\":\"text\",\"text\":\"plain text\"}]}}\n",
+        text_only,
+    );
 }
