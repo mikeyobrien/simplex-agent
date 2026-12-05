@@ -17,25 +17,6 @@ pub const runBashWithWorkspace = bash_mod.runBashWithWorkspace;
 pub const runBashWithOptions = bash_mod.runBashWithOptions;
 pub const max_command_display_cols: usize = 72;
 
-const bash_primary_command =
-    "Use Markdown: wrap the primary command in inline code backticks (like `git status` or `rg`) so commands are colorized, and use **bold** sparingly when emphasis helps. Name only the primary command. Do not name or explain setup or output-processing commands, even if the user supplied the full pipeline. Example: for cd src && rg -l needle | head -n 1, write: `rg` to find matching files.";
-
-pub const bash_parameters_json = bashParametersJson(
-    "Short Markdown phrase (<=12 words). Start with the primary command in backticks (executable and subcommand only, like `git status`; omit flags and arguments), then say why you are running it. " ++
-        bash_primary_command ++ " Present-tense, no period.",
-);
-
-pub const bash_codeshape_parameters_json = bashParametersJson(
-    "In 1-2 Markdown sentences, start by naming the primary command in backticks (executable and subcommand only, like `git status`; omit flags and arguments), then explain why you are running it or what you expect to confirm. " ++
-        bash_primary_command,
-);
-
-fn bashParametersJson(comptime reasoning_description: []const u8) []const u8 {
-    return "{\"type\":\"object\",\"properties\":{\"reasoning\":{\"type\":\"string\",\"description\":\"" ++
-        reasoning_description ++
-        "\"},\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute with bash -c\"}},\"required\":[\"reasoning\",\"command\"],\"additionalProperties\":false}";
-}
-
 pub const park_parameters_json =
     \\{"type":"object","properties":{"reasoning":{"type":"string","description":"Short Markdown phrase (<=12 words) stating why you are parking, listing, or clearing this item; use `inline code` for commands/symbols and **bold** sparingly if needed."},"action":{"type":"string","enum":["add","clear","list"],"description":"Action on the parking lot: add a message to hold for later in this turn, clear an addressed item (by id, or omit id to clear all), or list parked items. Defaults to add."},"message":{"type":"string","description":"The user message or follow-up item to park (required when action is add)."},"id":{"type":"integer","description":"Parked item ID to clear (optional when action is clear; omit to clear all)."}},"required":["reasoning"],"additionalProperties":false}
 ;
@@ -87,19 +68,6 @@ pub const codemode_codeshape_tools = [_]provider_mod.ToolDefinition{
         .name = "park",
         .description = park_description,
         .parameters_json = park_codeshape_parameters_json,
-    },
-};
-
-pub const legacy_tools = [_]provider_mod.ToolDefinition{
-    .{
-        .name = "bash",
-        .description = "Run a bash command in the workspace and return exit_code, stdout, and stderr. Use it to read files, edit code, run builds and tests, and inspect git diffs.",
-        .parameters_json = bash_parameters_json,
-    },
-    .{
-        .name = "park",
-        .description = "Manage the turn's parking lot for follow-up user messages. When a new user message arrives mid-turn (or a secondary request should wait), either address it right away or park it with action=\"add\". Clear each parked item with action=\"clear\" once addressed.",
-        .parameters_json = park_parameters_json,
     },
 };
 
@@ -222,43 +190,6 @@ pub const ToolExecution = struct {
     }
 };
 
-const BashArgs = struct {
-    reasoning: ?[]const u8 = null,
-    command: ?[]const u8 = null,
-};
-
-pub const ParsedBashArgs = struct {
-    reasoning: []u8,
-    command: []u8,
-
-    pub fn deinit(self: ParsedBashArgs, allocator: std.mem.Allocator) void {
-        allocator.free(self.reasoning);
-        allocator.free(self.command);
-    }
-};
-
-pub fn extractBashArgs(allocator: std.mem.Allocator, arguments_json: []const u8) error{OutOfMemory}!?ParsedBashArgs {
-    const parsed = std.json.parseFromSlice(BashArgs, allocator, arguments_json, .{
-        .ignore_unknown_fields = true,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    defer parsed.deinit();
-
-    const cmd = parsed.value.command orelse return null;
-    if (cmd.len == 0) return null;
-
-    const reasoning_raw = std.mem.trim(u8, parsed.value.reasoning orelse "", " \t\r\n");
-    const reasoning = try allocator.dupe(u8, reasoning_raw);
-    errdefer allocator.free(reasoning);
-    const command = try allocator.dupe(u8, cmd);
-    return .{
-        .reasoning = reasoning,
-        .command = command,
-    };
-}
-
 const ParkArgs = struct {
     reasoning: ?[]const u8 = null,
     action: ?[]const u8 = null,
@@ -361,10 +292,6 @@ fn extractCardSummary(
                 }
             }
         }
-    } else if (std.mem.eql(u8, call.name, "bash")) {
-        if (try extractBashArgs(allocator, call.arguments)) |parsed| {
-            return .{ .reasoning = parsed.reasoning, .command = parsed.command };
-        }
     } else if (std.mem.eql(u8, call.name, "park")) {
         if (try extractParkArgs(allocator, call.arguments)) |parsed| {
             defer parsed.deinit(allocator);
@@ -428,47 +355,6 @@ pub fn makeFinishedCard(
     };
 }
 
-pub fn extractBashCommand(allocator: std.mem.Allocator, arguments_json: []const u8) error{OutOfMemory}!?[]u8 {
-    const parsed = (try extractBashArgs(allocator, arguments_json)) orelse return null;
-    allocator.free(parsed.reasoning);
-    return parsed.command;
-}
-
-pub fn formatToolStatusLine(
-    allocator: std.mem.Allocator,
-    call: provider_mod.ToolCall,
-    completed: ?ToolExecution,
-) error{OutOfMemory}![]u8 {
-    var summary_buf: std.ArrayList(u8) = .empty;
-    defer summary_buf.deinit(allocator);
-
-    if (std.mem.eql(u8, call.name, "bash")) {
-        try summary_buf.appendSlice(allocator, "$ ");
-        const maybe_cmd = try extractBashCommand(allocator, call.arguments);
-        defer if (maybe_cmd) |c| allocator.free(c);
-        const raw = maybe_cmd orelse call.arguments;
-        try appendSingleLinePreview(allocator, &summary_buf, raw, max_command_display_cols);
-    } else {
-        try summary_buf.appendSlice(allocator, "[tool: ");
-        try summary_buf.appendSlice(allocator, call.name);
-        try summary_buf.append(allocator, ']');
-    }
-
-    if (completed) |done| {
-        if (done.ok) {
-            try summary_buf.appendSlice(allocator, "  ✓");
-        } else if (done.exit_code) |code| {
-            var code_buf: [24]u8 = undefined;
-            const badge = std.fmt.bufPrint(&code_buf, "  ✗ exit {d}", .{code}) catch "  ✗";
-            try summary_buf.appendSlice(allocator, badge);
-        } else {
-            try summary_buf.appendSlice(allocator, "  ✗ error");
-        }
-    }
-
-    return summary_buf.toOwnedSlice(allocator);
-}
-
 fn appendSingleLinePreview(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -496,15 +382,6 @@ fn appendSingleLinePreview(
     }
 }
 
-pub fn executeToolCall(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    call: provider_mod.ToolCall,
-    cancelled: *const std.atomic.Value(bool),
-) error{ Cancelled, OutOfMemory }!ToolExecution {
-    return executeToolCallWithParkingLot(allocator, io, call, cancelled, null);
-}
-
 fn makeToolError(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -529,95 +406,40 @@ pub fn executeToolCallWithParkingLot(
     cancelled: *const std.atomic.Value(bool),
     parking_lot: ?*ParkingLot,
 ) error{ Cancelled, OutOfMemory }!ToolExecution {
-    return executeTurnToolCall(allocator, io, call, cancelled, parking_lot, null) catch |err| switch (err) {
-        error.EventLogWriteFailed, error.BashOutcomeUnknown => unreachable,
+    return executeParkToolCall(allocator, io, call, cancelled, parking_lot, null) catch |err| switch (err) {
+        error.EventLogWriteFailed => unreachable,
         else => |tool_err| return tool_err,
     };
 }
 
-pub const BashJournal = struct {
+pub const ToolJournal = struct {
     writer: *event_log.SessionWriter,
     execution: event_log.Offset,
 };
 
-pub fn executeTurnToolCall(
+pub fn executeParkToolCall(
     allocator: std.mem.Allocator,
     io: std.Io,
     call: provider_mod.ToolCall,
     cancelled: *const std.atomic.Value(bool),
     parking_lot: ?*ParkingLot,
-    journal: ?BashJournal,
-) (error{ Cancelled, OutOfMemory } || event_log.WriteError || BashError)!ToolExecution {
+    journal: ?ToolJournal,
+) (error{ Cancelled, OutOfMemory } || event_log.WriteError)!ToolExecution {
     const started_at = std.Io.Clock.awake.now(io);
+    if (cancelled.load(.acquire)) return error.Cancelled;
     if (std.mem.eql(u8, call.name, "park")) {
         return executeParkTool(allocator, io, call.arguments, parking_lot, started_at, journal);
     }
-    if (!std.mem.eql(u8, call.name, "bash")) {
-        const msg = try std.json.Stringify.valueAlloc(allocator, .{
-            .@"error" = "unknown tool",
-            .tool = call.name,
-        }, .{});
-        errdefer allocator.free(msg);
-        return .{
-            .output_json = msg,
-            .output_preview = try allocator.dupe(u8, "unknown tool"),
-            .ok = false,
-            .elapsed_ms = elapsedSince(io, started_at),
-        };
-    }
-
-    const parsed_args = (try extractBashArgs(allocator, call.arguments)) orelse {
-        return makeToolError(allocator, io, started_at, "missing or invalid bash command argument");
-    };
-    defer parsed_args.deinit(allocator);
-    const command = parsed_args.command;
-    const reasoning: ?[]const u8 = if (parsed_args.reasoning.len > 0) parsed_args.reasoning else null;
-
-    if (cancelled.load(.acquire)) return error.Cancelled;
-    const call_offset = if (journal) |j| try j.writer.append(.{ .bash_call = .{
-        .execution = j.execution,
-        .command = command,
-        .call_id = call.id,
-        .reasoning = reasoning,
-        .cwd = j.writer.cwd,
-    } }) else null;
-
-    const maybe_workspace: ?std.Io.Dir = if (journal) |j| j.writer.workspace else null;
-    const bash_result = runBashWithWorkspace(allocator, io, command, cancelled, maybe_workspace) catch |err| switch (err) {
-        error.Cancelled => return error.Cancelled,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            if (journal != null) return error.BashOutcomeUnknown;
-            return makeToolError(allocator, io, started_at, "failed to start bash");
-        },
-    };
-    defer bash_result.deinit(allocator);
-    const elapsed_ms = elapsedSince(io, started_at);
-    if (journal) |j| {
-        _ = try j.writer.append(.{ .bash_result = .{
-            .call = call_offset.?,
-            .exit_code = bash_result.exit_code,
-            .stdout = bash_result.stdout,
-            .stderr = bash_result.stderr,
-            .stdout_bytes = bash_result.stdout_bytes,
-            .stderr_bytes = bash_result.stderr_bytes,
-            .stdout_blob = bash_result.stdout_blob,
-            .stderr_blob = bash_result.stderr_blob,
-            .stdout_truncated = bash_result.stdout_truncated,
-            .stderr_truncated = bash_result.stderr_truncated,
-            .elapsed_ms = elapsed_ms,
-        } });
-    }
-    const payload = try encodeBashResultJson(allocator, bash_result);
-    errdefer allocator.free(payload);
-
-    const preview = try combineOutputPreview(allocator, bash_result.stdout, bash_result.stderr);
+    const msg = try std.json.Stringify.valueAlloc(allocator, .{
+        .@"error" = "unknown tool",
+        .tool = call.name,
+    }, .{});
+    errdefer allocator.free(msg);
     return .{
-        .output_json = payload,
-        .output_preview = preview,
-        .ok = bash_result.exit_code == 0,
-        .exit_code = bash_result.exit_code,
-        .elapsed_ms = elapsed_ms,
+        .output_json = msg,
+        .output_preview = try allocator.dupe(u8, "unknown tool"),
+        .ok = false,
+        .elapsed_ms = elapsedSince(io, started_at),
     };
 }
 
@@ -627,7 +449,7 @@ fn executeParkTool(
     arguments_json: []const u8,
     maybe_lot: ?*ParkingLot,
     started_at: std.Io.Timestamp,
-    journal: ?BashJournal,
+    journal: ?ToolJournal,
 ) (error{OutOfMemory} || event_log.WriteError)!ToolExecution {
     const lot = maybe_lot orelse return makeToolError(allocator, io, started_at, "parking lot is unavailable");
     const parsed = (try extractParkArgs(allocator, arguments_json)) orelse {
@@ -682,7 +504,7 @@ fn finishParkAction(
     io: std.Io,
     lot: *const ParkingLot,
     started_at: std.Io.Timestamp,
-    journal: ?BashJournal,
+    journal: ?ToolJournal,
     action: event_log.ParkAction,
     item_id: ?usize,
     cleared: ?usize,
@@ -751,104 +573,6 @@ fn encodeParkingLotState(
 fn elapsedSince(io: std.Io, started_at: std.Io.Timestamp) u64 {
     const signed = started_at.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
     return if (signed > 0) @intCast(signed) else 0;
-}
-
-fn combineOutputPreview(
-    allocator: std.mem.Allocator,
-    stdout: []const u8,
-    stderr: []const u8,
-) error{OutOfMemory}![]u8 {
-    if (stdout.len == 0) return allocator.dupe(u8, stderr);
-    if (stderr.len == 0) return allocator.dupe(u8, stdout);
-    const sep = if (std.mem.endsWith(u8, stdout, "\n")) "" else "\n";
-    return std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ stdout, sep, stderr });
-}
-
-fn encodeBashResultJson(allocator: std.mem.Allocator, result: BashResult) error{OutOfMemory}![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-
-    var jw: std.json.Stringify = .{ .writer = &out.writer };
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("exit_code") catch return error.OutOfMemory;
-    jw.write(result.exit_code) catch return error.OutOfMemory;
-    jw.objectField("stdout") catch return error.OutOfMemory;
-    jw.write(result.stdout) catch return error.OutOfMemory;
-    jw.objectField("stderr") catch return error.OutOfMemory;
-    jw.write(result.stderr) catch return error.OutOfMemory;
-    jw.objectField("stdout_bytes") catch return error.OutOfMemory;
-    jw.write(result.stdout_bytes) catch return error.OutOfMemory;
-    jw.objectField("stderr_bytes") catch return error.OutOfMemory;
-    jw.write(result.stderr_bytes) catch return error.OutOfMemory;
-    jw.objectField("stdout_truncated") catch return error.OutOfMemory;
-    jw.write(result.stdout_truncated) catch return error.OutOfMemory;
-    jw.objectField("stderr_truncated") catch return error.OutOfMemory;
-    jw.write(result.stderr_truncated) catch return error.OutOfMemory;
-    if (result.stdout_blob) |blob| {
-        jw.objectField("stdout_blob") catch return error.OutOfMemory;
-        jw.write(blob) catch return error.OutOfMemory;
-    }
-    if (result.stderr_blob) |blob| {
-        jw.objectField("stderr_blob") catch return error.OutOfMemory;
-        jw.write(blob) catch return error.OutOfMemory;
-    }
-    jw.endObject() catch return error.OutOfMemory;
-    return out.toOwnedSlice();
-}
-
-test "executes bash command capturing exit code, stdout, and stderr" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var cancelled = std.atomic.Value(bool).init(false);
-
-    const call = provider_mod.ToolCall{
-        .id = @constCast("call_1"),
-        .name = @constCast("bash"),
-        .arguments = @constCast("{\"command\":\"echo hello_out; echo hello_err >&2; exit 7\"}"),
-    };
-
-    const result = try executeToolCall(allocator, io, call, &cancelled);
-    defer result.deinit(allocator);
-
-    try std.testing.expect(!result.ok);
-    try std.testing.expectEqual(@as(?i32, 7), result.exit_code);
-
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result.output_json, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(i64, 7), parsed.value.object.get("exit_code").?.integer);
-    try std.testing.expectEqualStrings("hello_out\n", parsed.value.object.get("stdout").?.string);
-    try std.testing.expectEqualStrings("hello_err\n", parsed.value.object.get("stderr").?.string);
-}
-
-test "formats concise single-line tool status badges for running, succeeded, and failed commands" {
-    const allocator = std.testing.allocator;
-    const call = provider_mod.ToolCall{
-        .id = @constCast("call_1"),
-        .name = @constCast("bash"),
-        .arguments = @constCast("{\"command\":\"git status\\n--short\"}"),
-    };
-
-    const running = try formatToolStatusLine(allocator, call, null);
-    defer allocator.free(running);
-    try std.testing.expectEqualStrings("$ git status --short", running);
-
-    const ok_line = try formatToolStatusLine(allocator, call, .{
-        .output_json = @constCast("{}"),
-        .output_preview = @constCast(""),
-        .ok = true,
-        .exit_code = 0,
-    });
-    defer allocator.free(ok_line);
-    try std.testing.expectEqualStrings("$ git status --short  ✓", ok_line);
-
-    const fail_line = try formatToolStatusLine(allocator, call, .{
-        .output_json = @constCast("{}"),
-        .output_preview = @constCast(""),
-        .ok = false,
-        .exit_code = 2,
-    });
-    defer allocator.free(fail_line);
-    try std.testing.expectEqualStrings("$ git status --short  ✗ exit 2", fail_line);
 }
 
 test "park tool adds, lists, clears by id or all, and formats unfinished parking lot prompt" {

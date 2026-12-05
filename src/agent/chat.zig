@@ -22,13 +22,6 @@ pub const parking_limit_message = "Stopped because the parking lot still has unf
 pub const log_write_message = "[error: could not write the workspace event log; restart to check unresolved Bash calls]";
 pub const TurnError = ChatProvider.Error || event_log.WriteError || tools_mod.BashError;
 
-pub fn isCodemodeTools(tools: []const ToolDefinition) bool {
-    for (tools) |tool| {
-        if (std.mem.eql(u8, tool.name, "codemode")) return true;
-    }
-    return false;
-}
-
 pub fn validateAndRecordCallIds(
     allocator: std.mem.Allocator,
     used_ids: *std.StringHashMapUnmanaged(void),
@@ -774,7 +767,6 @@ test "turn cannot end until parked items in the parking lot are cleared" {
     defer app.deinit();
     var session = Session.init(allocator);
     defer session.deinit();
-    session.tools = tools_mod.legacy_tools[0..];
 
     typeText(&app, "do primary task and check zig version");
     try submitTestTurn(io, &session, &app, fake.chatProvider());

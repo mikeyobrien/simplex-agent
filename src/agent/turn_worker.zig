@@ -31,7 +31,6 @@ const WakePipe = wake_pipe_mod.WakePipe;
 const max_parking_nudges = chat_mod.max_parking_nudges;
 const parking_limit_message = chat_mod.parking_limit_message;
 const log_write_message = chat_mod.log_write_message;
-const isCodemodeTools = chat_mod.isCodemodeTools;
 const validateAndRecordCallIds = chat_mod.validateAndRecordCallIds;
 const freeUsedCallIds = chat_mod.freeUsedCallIds;
 const codemodeValidationError = chat_mod.codemodeValidationError;
@@ -741,47 +740,40 @@ const ActiveTurn = struct {
         if (!self.pushUiUpdate(.{ .finish_stream = prose })) return error.OutOfMemory;
     }
 
-    fn executeTurnToolCalls(
+    fn executeParkCall(
         self: *ActiveTurn,
         working: *std.ArrayList(OwnedMessage),
         parking_lot: *tools_mod.ParkingLot,
-        calls: []const ToolCall,
-        bash_journal: ?tools_mod.BashJournal,
+        call: ToolCall,
+        reply: ?event_log.Offset,
     ) TurnError!void {
-        for (calls) |call| {
-            if (self.cancelled.load(.acquire)) return error.Cancelled;
+        if (self.cancelled.load(.acquire)) return error.Cancelled;
 
-            const start_card = try tools_mod.makeRunningCard(self.allocator, self.io, call);
-            if (!self.pushUiUpdate(.{ .tool_started = start_card })) return error.OutOfMemory;
+        const journal: ?tools_mod.ToolJournal = if (self.journal) |writer| .{
+            .writer = writer,
+            .execution = try writer.append(.{ .execution = .{ .reply = reply.? } }),
+        } else null;
 
-            const exec = try tools_mod.executeTurnToolCall(
-                self.allocator,
-                self.io,
-                call,
-                &self.cancelled,
-                parking_lot,
-                bash_journal,
-            );
-            defer exec.deinit(self.allocator);
+        const start_card = try tools_mod.makeRunningCard(self.allocator, self.io, call);
+        if (!self.pushUiUpdate(.{ .tool_started = start_card })) return error.OutOfMemory;
 
-            if (std.mem.eql(u8, call.name, "park")) {
-                const total_parked = self.setModelParkedCount(parking_lot.count());
-                if (!self.pushUiUpdate(.{ .parked_count = total_parked })) return error.OutOfMemory;
-            }
+        const exec = try tools_mod.executeParkToolCall(
+            self.allocator,
+            self.io,
+            call,
+            &self.cancelled,
+            parking_lot,
+            journal,
+        );
+        defer exec.deinit(self.allocator);
 
-            const done_card = try tools_mod.makeFinishedCard(self.allocator, call, exec);
-            if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
+        const total_parked = self.setModelParkedCount(parking_lot.count());
+        if (!self.pushUiUpdate(.{ .parked_count = total_parked })) return error.OutOfMemory;
 
-            const message: OwnedMessage = blk: {
-                const content = try self.allocator.dupe(u8, exec.output_json);
-                errdefer self.allocator.free(content);
-                const tool_call_id = try self.allocator.dupe(u8, call.id);
-                errdefer self.allocator.free(tool_call_id);
-                const tool_name = try self.allocator.dupe(u8, call.name);
-                break :blk try OwnedMessage.create(self.allocator, .tool, content, &.{}, tool_call_id, tool_name);
-            };
-            try self.appendTurnMessage(working, message);
-        }
+        const done_card = try tools_mod.makeFinishedCard(self.allocator, call, exec);
+        if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
+
+        try self.appendToolResultMessage(working, call, exec.output_json);
     }
 
     fn recordReply(self: *ActiveTurn, response: ChatResponse, elapsed_ms: u64, ttft_ms: ?u64, is_final: bool) TurnError!?event_log.Offset {
@@ -1115,55 +1107,49 @@ const ActiveTurn = struct {
             };
             try self.appendTurnMessage(&working, assistant);
 
-            if (isCodemodeTools(self.tools)) {
-                if (try codemodeValidationError(self.allocator, response.tool_calls)) |err_json| {
-                    defer self.allocator.free(err_json);
-                    const first_call = response.tool_calls[0];
-                    const sig = StepSig{
-                        .call_hash = LoopGuard.hashCall(first_call.name, first_call.arguments),
-                        .outcome_hash = LoopGuard.hashOutcome(true, err_json),
-                    };
-                    const action = loop_guard.recordStep(sig, true);
-                    const maybe_nudge: ?[]const u8 = switch (action) {
-                        .nudge_repeat => repeat_nudge_text,
-                        .nudge_oscillation => oscillation_nudge_text,
-                        .nudge_js_error => js_error_nudge_text,
-                        else => null,
-                    };
-                    for (response.tool_calls, 0..) |call, call_idx| {
-                        if (call_idx == 0 and maybe_nudge != null) {
-                            const combined = try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ err_json, maybe_nudge.? });
-                            defer self.allocator.free(combined);
-                            try self.appendToolResultMessage(&working, call, combined);
-                        } else {
-                            try self.appendToolResultMessage(&working, call, err_json);
-                        }
-                    }
-                    switch (action) {
-                        .abort_repeat => return self.makeNoticeResponse(response.model, repeat_abort_message),
-                        .abort_oscillation => return self.makeNoticeResponse(response.model, oscillation_abort_message),
-                        .abort_js_error => return self.makeNoticeResponse(response.model, js_error_abort_message),
-                        else => continue,
+            if (try codemodeValidationError(self.allocator, response.tool_calls)) |err_json| {
+                defer self.allocator.free(err_json);
+                const first_call = response.tool_calls[0];
+                const sig = StepSig{
+                    .call_hash = LoopGuard.hashCall(first_call.name, first_call.arguments),
+                    .outcome_hash = LoopGuard.hashOutcome(true, err_json),
+                };
+                const action = loop_guard.recordStep(sig, true);
+                const maybe_nudge: ?[]const u8 = switch (action) {
+                    .nudge_repeat => repeat_nudge_text,
+                    .nudge_oscillation => oscillation_nudge_text,
+                    .nudge_js_error => js_error_nudge_text,
+                    else => null,
+                };
+                for (response.tool_calls, 0..) |call, call_idx| {
+                    if (call_idx == 0 and maybe_nudge != null) {
+                        const combined = try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ err_json, maybe_nudge.? });
+                        defer self.allocator.free(combined);
+                        try self.appendToolResultMessage(&working, call, combined);
+                    } else {
+                        try self.appendToolResultMessage(&working, call, err_json);
                     }
                 }
-
-                const call = response.tool_calls[0];
-                if (std.mem.eql(u8, call.name, "codemode")) {
-                    const action = try self.executeCodemodeCall(&working, call, reply, &loop_guard);
-                    switch (action) {
-                        .abort_repeat => return self.makeNoticeResponse(response.model, repeat_abort_message),
-                        .abort_oscillation => return self.makeNoticeResponse(response.model, oscillation_abort_message),
-                        .abort_js_error => return self.makeNoticeResponse(response.model, js_error_abort_message),
-                        else => continue,
-                    }
+                switch (action) {
+                    .abort_repeat => return self.makeNoticeResponse(response.model, repeat_abort_message),
+                    .abort_oscillation => return self.makeNoticeResponse(response.model, oscillation_abort_message),
+                    .abort_js_error => return self.makeNoticeResponse(response.model, js_error_abort_message),
+                    else => continue,
                 }
             }
 
-            const bash_journal: ?tools_mod.BashJournal = if (self.journal) |writer| .{
-                .writer = writer,
-                .execution = try writer.append(.{ .execution = .{ .reply = reply.? } }),
-            } else null;
-            try self.executeTurnToolCalls(&working, &parking_lot, response.tool_calls, bash_journal);
+            const call = response.tool_calls[0];
+            if (std.mem.eql(u8, call.name, "codemode")) {
+                const action = try self.executeCodemodeCall(&working, call, reply, &loop_guard);
+                switch (action) {
+                    .abort_repeat => return self.makeNoticeResponse(response.model, repeat_abort_message),
+                    .abort_oscillation => return self.makeNoticeResponse(response.model, oscillation_abort_message),
+                    .abort_js_error => return self.makeNoticeResponse(response.model, js_error_abort_message),
+                    else => continue,
+                }
+            }
+
+            try self.executeParkCall(&working, &parking_lot, call, reply);
         }
 
         return self.makeParkingLimitResponse("simplex");
@@ -2258,8 +2244,8 @@ test "a Bash turn feeds output back to the model and reopens with durable linked
     const tool_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
         .{
             .id = "call_echo",
-            .name = "bash",
-            .arguments = "{\"reasoning\":\"verify printf output\",\"command\":\"printf simplex_tool_ok; printf diagnostic >&2; exit 7\"}",
+            .name = "codemode",
+            .arguments = "{\"reasoning\":\"verify printf output\",\"code\":\"return bash('printf simplex_tool_ok; printf diagnostic >&2; exit 7');\"}",
         },
     };
     const steps = [_]provider_mod.ScriptedChatProvider.Step{
@@ -2277,7 +2263,6 @@ test "a Bash turn feeds output back to the model and reopens with durable linked
     defer app.deinit();
     var session = Session.init(allocator);
     defer session.deinit();
-    session.tools = tools_mod.legacy_tools[0..];
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
 
@@ -2302,7 +2287,7 @@ test "a Bash turn feeds output back to the model and reopens with durable linked
     try std.testing.expectEqualStrings("Observed simplex_tool_ok from bash.", app.copyLatest().?);
     var saw_tool_card = false;
     for (0..app.entryCount()) |idx| {
-        if (std.mem.indexOf(u8, app.entryText(idx), "$ verify printf output") != null) {
+        if (std.mem.indexOf(u8, app.entryText(idx), "verify printf output") != null) {
             saw_tool_card = true;
         }
     }
@@ -2313,8 +2298,8 @@ test "a Bash turn feeds output back to the model and reopens with durable linked
     defer log.close();
     const events = try log.offsets(allocator, 0);
     defer allocator.free(events);
-    try std.testing.expectEqual(@as(usize, 8), events.len);
-    const turn_end = try log.read(allocator, events[7]);
+    try std.testing.expectEqual(@as(usize, 9), events.len);
+    const turn_end = try log.read(allocator, events[8]);
     defer turn_end.deinit();
     try std.testing.expectEqual(event_log.TurnOutcome.completed, turn_end.value.event.turn_end.outcome);
     const request = try log.read(allocator, events[1]);
@@ -2324,7 +2309,7 @@ test "a Bash turn feeds output back to the model and reopens with durable linked
     const reply = try log.read(allocator, events[2]);
     defer reply.deinit();
     const recorded_reply = reply.value.event.model_reply;
-    try std.testing.expectEqual(.tool_calls, recorded_reply.kind);
+    try std.testing.expectEqual(.codemode, recorded_reply.kind);
     try std.testing.expectEqualStrings("gpt-5.3-codex", recorded_reply.model);
     try std.testing.expectEqualStrings("Checking with bash.", recorded_reply.text);
     try std.testing.expectEqual(@as(usize, 1), recorded_reply.tool_calls.len);
@@ -2343,7 +2328,10 @@ test "a Bash turn feeds output back to the model and reopens with durable linked
     try std.testing.expectEqual(@as(i32, 7), bash_result.exit_code);
     try std.testing.expectEqualStrings("simplex_tool_ok", bash_result.stdout);
     try std.testing.expectEqualStrings("diagnostic", bash_result.stderr);
-    const answer = try log.read(allocator, events[6]);
+    const exec_result = try log.read(allocator, events[6]);
+    defer exec_result.deinit();
+    try std.testing.expectEqual(events[3], exec_result.value.event.execution_result.execution);
+    const answer = try log.read(allocator, events[7]);
     defer answer.deinit();
     try std.testing.expectEqual(.answer, answer.value.event.model_reply.kind);
     try std.testing.expectEqualStrings("Observed simplex_tool_ok from bash.", answer.value.event.model_reply.text);
@@ -2378,12 +2366,12 @@ fn checkBashLogFailure(comptime event_name: []const u8, comptime bash_runs: bool
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = try tmp.dir.realPath(io, &path_buf);
-    const command = try std.fmt.allocPrint(allocator, "printf x >> \"{s}/fixture\"", .{path_buf[0..path_len]});
-    defer allocator.free(command);
-    const args = try std.json.Stringify.valueAlloc(allocator, .{ .command = command }, .{});
+    const code = try std.fmt.allocPrint(allocator, "return bash('printf x >> \"{s}/fixture\"');", .{path_buf[0..path_len]});
+    defer allocator.free(code);
+    const args = try std.json.Stringify.valueAlloc(allocator, .{ .code = code }, .{});
     defer allocator.free(args);
     const steps = [_]provider_mod.ScriptedChatProvider.Step{
-        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "mutate", .name = "bash", .arguments = args }} } },
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "mutate", .name = "codemode", .arguments = args }} } },
         .{ .reply = "Bash result received." },
     };
     var fake = provider_mod.ScriptedChatProvider.init(allocator, "scripted", &steps);
@@ -2399,7 +2387,6 @@ fn checkBashLogFailure(comptime event_name: []const u8, comptime bash_runs: bool
         defer app.deinit();
         var session = Session.init(allocator);
         defer session.deinit();
-        session.tools = tools_mod.legacy_tools[0..];
         try session.attachJournal(&app, &journal);
         var worker = TurnWorker.init(allocator);
         defer worker.deinit();
@@ -2513,7 +2500,6 @@ test "the worker returns the final answer after more than sixteen consecutive to
     defer app.deinit();
     var session = Session.init(allocator);
     defer session.deinit();
-    session.tools = tools_mod.legacy_tools[0..];
 
     typeText(&app, "Check the parking lot repeatedly");
     var worker = TurnWorker.init(allocator);
@@ -2767,7 +2753,6 @@ test "parking lot blocker sends an invisible nudge not shown in transcript or st
     defer app.deinit();
     var session = Session.init(allocator);
     defer session.deinit();
-    session.tools = tools_mod.legacy_tools[0..];
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
 
@@ -3773,7 +3758,9 @@ test "Native codemode turn supports park alongside codemode, updates parked badg
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
 
-    try std.testing.expect(isCodemodeTools(session.tools));
+    try std.testing.expectEqual(@as(usize, 2), session.tools.len);
+    try std.testing.expectEqualStrings("codemode", session.tools[0].name);
+    try std.testing.expectEqualStrings("park", session.tools[1].name);
 
     typeText(&app, "do main task");
     try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
