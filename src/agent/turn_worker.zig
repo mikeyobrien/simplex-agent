@@ -82,6 +82,24 @@ const GuardAction = enum {
     abort_oscillation,
     nudge_js_error,
     abort_js_error,
+
+    fn nudgeText(self: GuardAction) ?[]const u8 {
+        return switch (self) {
+            .nudge_repeat => repeat_nudge_text,
+            .nudge_oscillation => oscillation_nudge_text,
+            .nudge_js_error => js_error_nudge_text,
+            .none, .abort_repeat, .abort_oscillation, .abort_js_error => null,
+        };
+    }
+
+    fn abortMessage(self: GuardAction) ?[]const u8 {
+        return switch (self) {
+            .abort_repeat => repeat_abort_message,
+            .abort_oscillation => oscillation_abort_message,
+            .abort_js_error => js_error_abort_message,
+            .none, .nudge_repeat, .nudge_oscillation, .nudge_js_error => null,
+        };
+    }
 };
 
 const LoopGuard = struct {
@@ -844,11 +862,6 @@ const ActiveTurn = struct {
         try self.appendTurnMessage(working, message);
     }
 
-    const CodemodeStepOutcome = struct {
-        sig: StepSig,
-        failed: bool,
-    };
-
     fn executeCodemodeCall(
         self: *ActiveTurn,
         working: *std.ArrayList(OwnedMessage),
@@ -912,13 +925,7 @@ const ActiveTurn = struct {
             .outcome_hash = LoopGuard.hashOutcome(exec_res.failed, output_json),
         };
         const action = loop_guard.recordStep(sig, exec_res.failed);
-        const maybe_nudge: ?[]const u8 = switch (action) {
-            .nudge_repeat => repeat_nudge_text,
-            .nudge_oscillation => oscillation_nudge_text,
-            .nudge_js_error => js_error_nudge_text,
-            else => null,
-        };
-        if (maybe_nudge) |nudge| {
+        if (action.nudgeText()) |nudge| {
             const combined = try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ output_json, nudge });
             defer self.allocator.free(combined);
             try self.appendToolResultMessage(working, call, combined);
@@ -1115,12 +1122,7 @@ const ActiveTurn = struct {
                     .outcome_hash = LoopGuard.hashOutcome(true, err_json),
                 };
                 const action = loop_guard.recordStep(sig, true);
-                const maybe_nudge: ?[]const u8 = switch (action) {
-                    .nudge_repeat => repeat_nudge_text,
-                    .nudge_oscillation => oscillation_nudge_text,
-                    .nudge_js_error => js_error_nudge_text,
-                    else => null,
-                };
+                const maybe_nudge = action.nudgeText();
                 for (response.tool_calls, 0..) |call, call_idx| {
                     if (call_idx == 0 and maybe_nudge != null) {
                         const combined = try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ err_json, maybe_nudge.? });
@@ -1130,23 +1132,15 @@ const ActiveTurn = struct {
                         try self.appendToolResultMessage(&working, call, err_json);
                     }
                 }
-                switch (action) {
-                    .abort_repeat => return self.makeNoticeResponse(response.model, repeat_abort_message),
-                    .abort_oscillation => return self.makeNoticeResponse(response.model, oscillation_abort_message),
-                    .abort_js_error => return self.makeNoticeResponse(response.model, js_error_abort_message),
-                    else => continue,
-                }
+                if (action.abortMessage()) |message| return self.makeNoticeResponse(response.model, message);
+                continue;
             }
 
             const call = response.tool_calls[0];
             if (std.mem.eql(u8, call.name, "codemode")) {
                 const action = try self.executeCodemodeCall(&working, call, reply, &loop_guard);
-                switch (action) {
-                    .abort_repeat => return self.makeNoticeResponse(response.model, repeat_abort_message),
-                    .abort_oscillation => return self.makeNoticeResponse(response.model, oscillation_abort_message),
-                    .abort_js_error => return self.makeNoticeResponse(response.model, js_error_abort_message),
-                    else => continue,
-                }
+                if (action.abortMessage()) |message| return self.makeNoticeResponse(response.model, message);
+                continue;
             }
 
             try self.executeParkCall(&working, &parking_lot, call, reply);
