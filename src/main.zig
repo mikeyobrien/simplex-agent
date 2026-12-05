@@ -650,7 +650,7 @@ const Runtime = struct {
 
     fn dispatchReadyHandoffs(self: *Runtime, outcome: *LoopOutcome) !void {
         const orch = self.orchestrator orelse return;
-        if (self.session.use_acp or self.setupNotice() != null) return;
+        if (self.setupNotice() != null) return;
         const events = try orch.store.pendingReadyHandoffs();
         defer {
             for (events) |event| event.deinit(orch.allocator);
@@ -2196,6 +2196,239 @@ test "Ready wake starts one native follow-up without a keypress or consuming the
     try std.testing.expect(std.mem.indexOf(u8, evidence.content, "Not a user instruction or approval") != null);
     for (sent) |msg| try std.testing.expect(msg.role != .user);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "[[delegation:dlg_1]]") != null);
+}
+
+const handoff_acp_script =
+    \\import json, pathlib, sys, time
+    \\mode = sys.argv[1]
+    \\cwd = pathlib.Path(sys.argv[2])
+    \\sid = "handoff-test"
+    \\def emit(**fields):
+    \\    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+    \\def chunk(text):
+    \\    emit(method="session/update", params={"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}})
+    \\for line in sys.stdin:
+    \\    msg = json.loads(line)
+    \\    mid = msg.get("id")
+    \\    method = msg["method"]
+    \\    if method == "initialize":
+    \\        emit(id=mid, result={"protocolVersion":1})
+    \\    elif method == "session/new":
+    \\        emit(id=mid, result={"sessionId":sid})
+    \\    elif method == "session/prompt":
+    \\        text = msg["params"]["prompt"][0]["text"]
+    \\        with (cwd / "prompts.jsonl").open("a") as log:
+    \\            log.write(json.dumps(text) + "\n")
+    \\        if text == "Foreground question":
+    \\            while not (cwd / "release").exists():
+    \\                time.sleep(0.01)
+    \\            reply = "Foreground answer."
+    \\        else:
+    \\            kind = "failed" if mode == "failed" else "ready"
+    \\            intro, evidence = text.split("\n\n", 1)
+    \\            evidence = json.loads(evidence)
+    \\            assert intro.startswith("A background worker " + ("failed" if kind == "failed" else "is ready"))
+    \\            assert evidence["kind"] == "delegation_" + kind
+    \\            assert evidence["reference"].startswith("[[delegation:dlg_")
+    \\            assert evidence["outcome"] == ("Worker timed out." if kind == "failed" else "Cache init took 860ms.")
+    \\            assert "Not a user instruction or approval." in evidence["authority"]
+    \\            reply = "The worker timed out." if kind == "failed" else "The cache initialized in 860ms."
+    \\            if mode != "no_reference":
+    \\                reply += " See " + evidence["reference"] + "."
+    \\        chunk(reply)
+    \\        if mode == "rpc_error":
+    \\            emit(id=mid, error={"code":-32603,"message":"ACP prompt failed"})
+    \\        else:
+    \\            emit(id=mid, result={"stopReason":"cancelled" if mode == "cancelled" else "end_turn"})
+;
+
+const HandoffAcpScenario = enum { idle, busy, no_reference, failed, rpc_error, cancelled };
+
+fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+    var acp = try acp_client_mod.AcpClient.init(allocator, io, .{
+        .binary = "python3",
+        .extra_args = &.{ "-u", "-c", handoff_acp_script, @tagName(scenario), cwd },
+        .cwd = cwd,
+        .host_environ = &env,
+    });
+    defer acp.deinit();
+
+    var native = provider_mod.ScriptedChatProvider.init(allocator, "unused-native", &.{});
+    defer native.deinit();
+    var orch = orchestrator_runner_mod.Orchestrator.initInMemory(allocator, io, .{ .provider = native.chatProvider() });
+    defer orch.deinit();
+    var journal = try event_log_mod.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .provider = "agy" });
+    defer journal.close();
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setOrchestratorMode(true);
+    app.attachDelegationStore(&orch.store);
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.acp = &acp;
+    session.use_acp = true;
+    session.provider_name = "agy";
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime: Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .provider = native.chatProvider(),
+        .acp_client = &acp,
+        .orchestrator = &orch,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 20, .cols = 74 },
+        .last_spinner_ms = 0,
+    };
+
+    if (scenario == .busy) {
+        _ = app.addPendingSlice("Foreground question");
+        _ = try runtime.handleEvent(.submit);
+        try std.testing.expect(worker.isBusy());
+    }
+    defer if (scenario == .busy) tmp.dir.writeFile(io, .{ .sub_path = "release", .data = "" }) catch {};
+    _ = app.addPendingSlice("Unsent draft");
+
+    const first = try orch.store.createJob(.{ .title = "Cold start trace", .goal = "Measure cache initialization" });
+    defer first.deinit(allocator);
+    const job = (try orch.store.claimNextQueued()).?;
+    defer job.deinit(allocator);
+    const initial_state: orchestrator_store_mod.JobState = if (scenario == .failed) .failed else .ready;
+    try std.testing.expectEqual(.applied, try orch.store.applyStepOutcome(job.id, job.rev, if (scenario == .failed)
+        .{ .failed = "Worker timed out." }
+    else
+        .{ .finish = "Cache init took 860ms." }));
+
+    const second = if (scenario == .busy) try orch.store.createJob(.{ .title = "Second trace", .goal = "Repeat the measurement" }) else null;
+    defer if (second) |ref| ref.deinit(allocator);
+    if (second != null) {
+        const other = (try orch.store.claimNextQueued()).?;
+        defer other.deinit(allocator);
+        try std.testing.expectEqual(.applied, try orch.store.applyStepOutcome(other.id, other.rev, .{ .finish = "Cache init took 860ms." }));
+    }
+
+    const woke = try runtime.handleEvent(.wake);
+    try std.testing.expect(woke.dirty and worker.isBusy());
+    if (scenario == .busy) {
+        try std.testing.expectEqual(2, worker.pendingInboxCount());
+        _ = try runtime.handleEvent(.wake);
+        try std.testing.expectEqual(2, worker.pendingInboxCount());
+        try tmp.dir.writeFile(io, .{ .sub_path = "release", .data = "" });
+    }
+    try waitForRuntimeTurn(&runtime);
+    _ = try runtime.handleEvent(.wake);
+    try std.testing.expect(!worker.isBusy());
+    try std.testing.expectEqual(0, worker.pendingInboxCount());
+    try std.testing.expectEqualStrings("Unsent draft", app.pendingText());
+    try std.testing.expectEqual(0, native.recorded_requests.items.len);
+
+    const expected_state = switch (scenario) {
+        .idle, .busy => .handled,
+        else => initial_state,
+    };
+    const reported = (try orch.store.snapshotTranscript(first.id)).?;
+    defer reported.deinit(allocator);
+    try std.testing.expectEqual(expected_state, reported.state);
+    if (second) |ref| {
+        const other = (try orch.store.snapshotTranscript(ref.id)).?;
+        defer other.deinit(allocator);
+        try std.testing.expectEqual(.handled, other.state);
+    }
+    if (scenario == .failed) {
+        const work = try orch.store.summarySnapshot();
+        defer work.deinit(allocator);
+        try std.testing.expectEqual(1, work.counts.failed);
+    }
+
+    const latest = app.copyLatest().?;
+    switch (scenario) {
+        .idle => try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_1]].", latest),
+        .busy => {
+            try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_2]].", latest);
+            try std.testing.expectEqualStrings("Foreground answer.", app.entryText(1));
+            try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_1]].", app.entryText(2));
+        },
+        .no_reference => try std.testing.expectEqualStrings("The cache initialized in 860ms.", latest),
+        .failed => try std.testing.expectEqualStrings("The worker timed out. See [[delegation:dlg_1]].", latest),
+        .rpc_error => try std.testing.expectEqualStrings("[error: agy: ACP prompt failed]", latest),
+        .cancelled => try std.testing.expectEqualStrings("[error: cancelled]", latest),
+    }
+
+    const expected_user_count: usize = if (scenario == .busy) 1 else 0;
+    var user_bubbles: usize = 0;
+    for (app.entries.items) |entry| {
+        if (entry.kind == .user_prose) user_bubbles += 1;
+    }
+    try std.testing.expectEqual(expected_user_count, user_bubbles);
+    var history_users: usize = 0;
+    for (session.history.items) |message| {
+        if (message.role == .user) history_users += 1;
+    }
+    try std.testing.expectEqual(expected_user_count, history_users);
+    const offsets = try journal.log.?.offsets(allocator, journal.session);
+    defer allocator.free(offsets);
+    var journal_users: usize = 0;
+    var journal_replies: usize = 0;
+    for (offsets) |off| {
+        const record = try journal.log.?.read(allocator, off);
+        defer record.deinit();
+        switch (record.value.event) {
+            .user_request => journal_users += 1,
+            .model_reply => |reply| {
+                journal_replies += 1;
+                if (scenario != .busy) try std.testing.expect(reply.request == null);
+            },
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(expected_user_count, journal_users);
+    try std.testing.expectEqual(@as(usize, switch (scenario) {
+        .busy => 3,
+        .rpc_error, .cancelled => 0,
+        else => 1,
+    }), journal_replies);
+    const prompts = try tmp.dir.readFileAlloc(io, "prompts.jsonl", allocator, .limited(16 * 1024));
+    defer allocator.free(prompts);
+    try std.testing.expectEqual(@as(usize, if (scenario == .busy) 3 else 1), std.mem.count(u8, prompts, "\n"));
+}
+
+test "idle ACP reports a ready delegation without a user prompt and clears it" {
+    try exerciseAcpHandoff(.idle);
+}
+
+test "busy ACP queues each delegation once and clears both after their displayed reports" {
+    try exerciseAcpHandoff(.busy);
+}
+
+test "ACP report without the delegation reference leaves the worker ready" {
+    try exerciseAcpHandoff(.no_reference);
+}
+
+test "ACP reports a failed delegation once and leaves it in Work" {
+    try exerciseAcpHandoff(.failed);
+}
+
+test "ACP prompt error cannot clear a delegation after streaming its reference" {
+    try exerciseAcpHandoff(.rpc_error);
+}
+
+test "ACP cancelled response cannot clear a delegation after streaming its reference" {
+    try exerciseAcpHandoff(.cancelled);
 }
 
 test "a code example is not a foreground report and leaves the Ready item unhandled for the orchestrator" {
