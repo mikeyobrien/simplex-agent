@@ -262,6 +262,45 @@ const StreamBlockCache = struct {
     }
 };
 
+const ProjectRead = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []u8,
+    wake_fd: std.posix.fd_t,
+    done: std.atomic.Value(bool) = .init(false),
+    result: ?[]u8 = null,
+    missing: bool = false,
+
+    fn run(self: *ProjectRead) void {
+        defer {
+            self.done.store(true, .release);
+            @import("wake_pipe.zig").WakePipe.notifyFd(self.wake_fd);
+        }
+        self.read() catch {};
+    }
+
+    fn read(self: *ProjectRead) !void {
+        const dir = try std.Io.Dir.openDirAbsolute(self.io, self.root, .{ .follow_symlinks = false });
+        defer dir.close(self.io);
+        const stat = dir.statFile(self.io, "TASKS.md", .{ .follow_symlinks = false }) catch |err| {
+            self.missing = err == error.FileNotFound;
+            return;
+        };
+        if (stat.kind != .file or stat.size > 64 * 1024) return;
+        const flags: std.posix.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true };
+        const fd = std.c.openat(dir.handle, "TASKS.md", flags);
+        if (fd < 0) return;
+        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+        defer file.close(self.io);
+        const opened = try file.stat(self.io);
+        if (opened.kind != .file or opened.inode != stat.inode or opened.size != stat.size or opened.mtime.nanoseconds != stat.mtime.nanoseconds) return;
+        const text = try self.allocator.alloc(u8, @intCast(stat.size));
+        defer self.allocator.free(text);
+        const len = try file.readPositionalAll(self.io, text, 0);
+        self.result = try orchestrator_store.sanitizePublicText(self.allocator, text[0..len]);
+    }
+};
+
 pub const App = struct {
     const header = [_][]const u8{
         " ____  _                 _",
@@ -329,10 +368,18 @@ pub const App = struct {
     rendered_overlay: ?delegation_ui.RenderedOverlay = null,
     work_row_text: ?[]u8 = null,
     work_row_width: usize = 0,
+    work_cue_revision: u64 = 0,
     work_row_store_version: u64 = 0,
-    work_ticker_index: usize = 0,
-    last_ticker_advance_ms: i64 = 0,
-    last_typing_ms: i64 = 0,
+    work_projection: ?orchestrator_store.WorkProjection = null,
+    work_roots: [][]const u8 = &.{},
+    work_return: ?delegation_ui.WorkListState = null,
+    work_undo: ?orchestrator_store.HandleReceipt = null,
+    work_overlay_geometry: ?struct { window: Window, revision: u64, color: bool } = null,
+    task_cache_root: ?[]u8 = null,
+    task_cache_text: ?[]u8 = null,
+    task_cache: ?delegation_ui.ProjectTask = null,
+    project_reader: ?struct { thread: std.Thread, read: *ProjectRead } = null,
+    project_wake_fd: std.posix.fd_t = -1,
     work_now_ms: i64 = 0,
     overlay_revision: u64 = 0,
 
@@ -352,6 +399,11 @@ pub const App = struct {
         self.rendered_links.deinit(self.allocator);
         self.overlay.deinit(self.allocator);
         if (self.rendered_overlay) |ro| ro.deinit(self.allocator);
+        if (self.work_return) |*state| state.deinit(self.allocator);
+        self.clearWorkUndo();
+        self.clearWorkProjection();
+        self.finishProjectRead();
+        self.clearProjectTask();
         if (self.work_row_text) |wr| self.allocator.free(wr);
         if (self.cwd_label) |label| self.allocator.free(label);
         if (self.model_label) |label| self.allocator.free(label);
@@ -394,6 +446,7 @@ pub const App = struct {
     pub fn setColor(self: *App, enabled: bool) void {
         if (self.color != enabled) {
             self.color = enabled;
+            self.work_row_width = 0;
             self.needs_full_layout = true;
             self.version += 1;
         }
@@ -612,7 +665,7 @@ pub const App = struct {
             .selection = self.selection,
             .pending_annotations = self.pendingAnnotationCount(),
             .orchestrator_mode = self.orchestrator_mode,
-            .work_store_version = if (self.delegation_store) |s| s.currentVersion() else 0,
+            .work_store_version = self.work_cue_revision,
             .overlay_revision = self.overlay_revision,
             .focused_link = self.focused_link,
         };
@@ -1594,7 +1647,7 @@ pub const App = struct {
                 }
                 break :blk self.plainSeparatorLine(cols, null);
             },
-            .working => |state| self.workingSeparatorLine(cols, spinner_frames[state.frame], state.phase, state.elapsed_ms, below),
+            .working => |state| self.workingSeparatorLine(cols, if (self.orchestrator_mode) "●" else spinner_frames[state.frame], state.phase, state.elapsed_ms, below),
         };
     }
 
@@ -1792,7 +1845,7 @@ pub const App = struct {
         var elapsed_buf: [24]u8 = undefined;
         const elapsed = formatLiveElapsed(&elapsed_buf, elapsed_ms);
         var status_buf: [48]u8 = undefined;
-        const status_with_elapsed = std.fmt.bufPrint(&status_buf, "{s} ({s})", .{ status_word, elapsed }) catch status_word;
+        const status_with_elapsed = if (self.orchestrator_mode) status_word else std.fmt.bufPrint(&status_buf, "{s} ({s})", .{ status_word, elapsed }) catch status_word;
 
         var parked_buf: [40]u8 = undefined;
         const parked = if (self.pending_inputs.parked > 0)
@@ -2728,10 +2781,26 @@ pub const App = struct {
     }
 
     pub fn attachDelegationStore(self: *App, store: ?*orchestrator_store.Store) void {
+        self.finishProjectRead();
+        self.clearWorkProjection();
+        self.clearWorkUndo();
+        self.clearProjectTask();
         self.delegation_store = store;
         self.work_row_store_version = 0;
         self.needs_full_layout = true;
         self.version += 1;
+    }
+
+    pub fn overlayAcceptsText(self: *const App) bool {
+        return switch (self.overlay) {
+            .none => false,
+            .work_list => |state| state.jumping or state.input_mode != .none,
+            .transcript_peek => |state| state.input_mode != .none,
+        };
+    }
+
+    pub fn isAssistant(self: *const App) bool {
+        return self.orchestrator_mode;
     }
 
     pub fn hasOverlay(self: *const App) bool {
@@ -2742,82 +2811,158 @@ pub const App = struct {
         return self.focused_link != null;
     }
 
-    pub fn noteUserTyping(self: *App, now_ms: i64) void {
-        self.last_typing_ms = now_ms;
-        self.work_now_ms = now_ms;
-        self.work_row_store_version = 0;
+    fn clearWorkUndo(self: *App) void {
+        if (self.work_undo) |receipt| receipt.deinit(self.allocator);
+        self.work_undo = null;
     }
 
-    pub fn isTypingPaused(self: *const App, now_ms: i64) bool {
-        return self.last_typing_ms > 0 and now_ms - self.last_typing_ms < 2500;
+    pub fn workUndoDeadline(self: *const App) ?i64 {
+        return if (self.work_undo) |receipt| receipt.deadline_ms else null;
     }
 
-    pub fn tickWorkBar(self: *App, now_ms: i64) bool {
-        const store = self.delegation_store orelse return false;
+    pub fn expireWorkUndo(self: *App, now_ms: i64) bool {
         self.work_now_ms = now_ms;
-        var changed = false;
-        if (store.currentVersion() != self.work_row_store_version) {
-            changed = true;
+        const deadline = self.workUndoDeadline() orelse return false;
+        if (now_ms < deadline) return false;
+        self.clearWorkUndo();
+        if (self.overlay == .work_list) {
+            self.overlay_revision += 1;
+            return true;
         }
-        if (!self.isTypingPaused(now_ms) and now_ms - self.last_ticker_advance_ms >= 3500) {
-            self.work_ticker_index +%= 1;
-            self.last_ticker_advance_ms = now_ms;
-            self.work_row_store_version = 0;
-            changed = true;
+        return false;
+    }
+
+    fn clearWorkProjection(self: *App) void {
+        self.allocator.free(self.work_roots);
+        self.work_roots = &.{};
+        if (self.work_projection) |*projection| projection.deinit();
+        self.work_projection = null;
+    }
+
+    fn refreshWorkProjection(self: *App) error{OutOfMemory}!void {
+        const store = self.delegation_store orelse return;
+        if (self.work_projection) |projection| {
+            if (projection.version == store.currentVersion()) return;
         }
-        if (changed) {
-            const w = if (self.last_window) |win| win.cols else 80;
-            self.refreshWorkRow(w) catch {};
-            if (self.overlay.isActive()) self.overlay_revision += 1;
-        }
-        return changed;
+        var projection = try store.workProjection();
+        errdefer projection.deinit();
+        const roots = try delegation_ui.buildProjectRoots(self.allocator, projection);
+        self.clearWorkProjection();
+        self.work_projection = projection;
+        self.work_roots = roots;
     }
 
     pub fn refreshDelegations(self: *App, now_ms: i64) bool {
-        const store = self.delegation_store orelse return false;
-        self.work_now_ms = now_ms;
-        const cur_ver = store.currentVersion();
-        if (cur_ver == self.work_row_store_version and !self.overlay.isActive()) return false;
-        const w = if (self.last_window) |win| win.cols else 80;
-        self.refreshWorkRow(w) catch {};
-        if (self.overlay.isActive()) {
-            self.overlay_revision += 1;
-        }
-        return true;
+        const expired = self.expireWorkUndo(now_ms);
+        const previous = self.work_row_store_version;
+        const width = if (self.last_window) |window| window.cols else 80;
+        const changed = self.updateWorkCue(width) catch return expired;
+        const tasks_changed = self.collectProjectRead();
+        const overlay_changed = self.overlay.isActive() and previous != self.work_row_store_version;
+        if (overlay_changed) self.overlay_revision += 1;
+        return expired or changed or overlay_changed or tasks_changed;
     }
 
     fn refreshWorkRow(self: *App, width: usize) error{OutOfMemory}!void {
-        const store = self.delegation_store orelse {
-            if (self.work_row_text) |old| {
-                self.allocator.free(old);
-                self.work_row_text = null;
-            }
-            return;
-        };
-        const ver = store.currentVersion();
-        if (self.work_row_store_version == ver and self.work_row_width == width) return;
+        _ = try self.updateWorkCue(width);
+    }
 
-        const snap = try store.summarySnapshot();
-        defer snap.deinit(self.allocator);
-
-        const next_row = try delegation_ui.formatWorkRow(
-            self.allocator,
-            snap,
-            width,
-            self.color,
-            self.work_now_ms,
-            self.work_ticker_index,
-            self.isTypingPaused(self.work_now_ms),
-        );
-        if (self.work_row_text) |old| self.allocator.free(old);
-        self.work_row_text = next_row;
+    fn updateWorkCue(self: *App, width: usize) error{OutOfMemory}!bool {
+        try self.refreshWorkProjection();
+        const version = if (self.work_projection) |projection| projection.version else 0;
+        if (self.work_row_store_version == version and self.work_row_width == width) return false;
+        const next = if (self.work_projection) |projection| try delegation_ui.formatWorkCue(self.allocator, projection, width, self.color) else null;
         self.work_row_width = width;
-        self.work_row_store_version = ver;
+        self.work_row_store_version = version;
+        if (std.mem.eql(u8, self.work_row_text orelse "", next orelse "")) {
+            if (next) |row| self.allocator.free(row);
+            return false;
+        }
+        if (self.work_row_text) |old| self.allocator.free(old);
+        self.work_row_text = next;
+        self.work_cue_revision += 1;
+        return true;
+    }
+
+    fn clearProjectTask(self: *App) void {
+        if (self.task_cache_root) |root| self.allocator.free(root);
+        if (self.task_cache_text) |text| self.allocator.free(text);
+        self.task_cache_root = null;
+        self.task_cache_text = null;
+        self.task_cache = null;
+    }
+
+    pub fn setProjectWakeFd(self: *App, fd: std.posix.fd_t) void {
+        self.project_wake_fd = fd;
+    }
+
+    fn finishProjectRead(self: *App) void {
+        const reader = self.project_reader orelse return;
+        reader.thread.join();
+        if (reader.read.result) |text| reader.read.allocator.free(text);
+        reader.read.allocator.free(reader.read.root);
+        reader.read.allocator.destroy(reader.read);
+        self.project_reader = null;
+    }
+
+    fn collectProjectRead(self: *App) bool {
+        const reader = self.project_reader orelse return false;
+        if (!reader.read.done.load(.acquire)) return false;
+        defer self.finishProjectRead();
+        if (self.task_cache_root) |root| {
+            if (std.mem.eql(u8, root, reader.read.root) and self.localProjectAuthorized(root)) {
+                if (reader.read.result) |text| {
+                    self.task_cache_text = self.allocator.dupe(u8, text) catch return false;
+                    self.task_cache = delegation_ui.ProjectTask.scan(self.task_cache_text.?);
+                } else self.task_cache = .{ .title = if (reader.read.missing) "No TASKS.md in this project." else "TASKS.md unavailable." };
+            } else self.clearProjectTask();
+        }
+        self.overlay_revision += 1;
+        return self.overlay.isActive();
+    }
+
+    fn localProjectAuthorized(self: *const App, root: []const u8) bool {
+        const projection = self.work_projection orelse return false;
+        for (projection.entries) |entry| {
+            if (!entry.recent and entry.location == .local and std.mem.eql(u8, entry.target_root, root)) return true;
+        }
+        return false;
+    }
+
+    fn projectTask(self: *App, root: []const u8) error{OutOfMemory}!delegation_ui.ProjectTask {
+        const unavailable: delegation_ui.ProjectTask = .{ .title = "TASKS.md unavailable." };
+        const loading: delegation_ui.ProjectTask = .{ .title = "Reading TASKS.md…" };
+        if (!std.fs.path.isAbsolute(root) or !self.localProjectAuthorized(root)) return unavailable;
+        if (self.task_cache_root) |cached| {
+            if (std.mem.eql(u8, cached, root)) return self.task_cache orelse loading;
+        }
+        if (self.project_reader != null) return loading;
+        self.clearProjectTask();
+        self.task_cache_root = try self.allocator.dupe(u8, root);
+        const allocator = std.heap.page_allocator;
+        const read = try allocator.create(ProjectRead);
+        errdefer allocator.destroy(read);
+        const owned_root = try allocator.dupe(u8, root);
+        errdefer allocator.free(owned_root);
+        read.* = .{ .allocator = allocator, .io = self.delegation_store.?.io, .root = owned_root, .wake_fd = self.project_wake_fd };
+        const thread = std.Thread.spawn(.{}, ProjectRead.run, .{read}) catch {
+            allocator.free(owned_root);
+            allocator.destroy(read);
+            self.task_cache = unavailable;
+            return unavailable;
+        };
+        self.project_reader = .{ .thread = thread, .read = read };
+        return loading;
     }
 
     fn prepareOverlay(self: *App, window: Window) error{OutOfMemory}!void {
         if (!self.overlay.isActive()) return;
         const store = self.delegation_store orelse return;
+        _ = self.collectProjectRead();
+        if (self.work_overlay_geometry) |cache| {
+            if (std.meta.eql(cache.window, window) and cache.revision == self.overlay_revision and cache.color == self.color) return;
+        }
+        try self.refreshWorkProjection();
         if (self.rendered_overlay) |old| {
             old.deinit(self.allocator);
             self.rendered_overlay = null;
@@ -2825,19 +2970,23 @@ pub const App = struct {
         switch (self.overlay) {
             .none => {},
             .work_list => |*wl| {
-                const snap = try store.summarySnapshot();
-                defer snap.deinit(self.allocator);
-                self.rendered_overlay = try delegation_ui.renderWorkListOverlay(
+                const projection = self.work_projection orelse return;
+                const root = if (wl.tab == .projects and !wl.jumping) delegation_ui.activeProject(wl, self.work_roots) else null;
+                const task = if (root) |path| try self.projectTask(path) else null;
+                self.rendered_overlay = try delegation_ui.renderWorkLenses(
                     self.allocator,
-                    snap,
+                    projection,
                     wl,
+                    self.work_roots,
+                    task,
                     window.rows,
                     window.cols,
                     self.color,
-                    self.work_now_ms,
+                    self.work_undo != null,
                 );
             },
             .transcript_peek => |*tp| {
+                tp.work_entry = if (self.work_projection) |projection| projection.find(tp.delegation_id) else null;
                 const maybe_tr = try store.snapshotTranscript(tp.delegation_id);
                 defer if (maybe_tr) |tr| tr.deinit(self.allocator);
                 self.rendered_overlay = try delegation_ui.renderTranscriptPeekOverlay(
@@ -2850,6 +2999,7 @@ pub const App = struct {
                 );
             },
         }
+        self.work_overlay_geometry = .{ .window = window, .revision = self.overlay_revision, .color = self.color };
     }
 
     fn captureChatReturnAnchorForLink(
@@ -2886,12 +3036,16 @@ pub const App = struct {
 
     pub fn openWorkList(self: *App, window: Window) error{OutOfMemory}!void {
         _ = self.dismissSlashMenu();
-        const anchor = switch (self.overlay) {
-            .none => self.captureChatReturnAnchorGeneral(window),
-            .work_list => return,
-            .transcript_peek => |tp| tp.return_anchor,
-        };
-        self.overlay.deinit(self.allocator);
+        if (self.overlay.isActive()) {
+            if (self.overlay == .work_list and !self.overlayAcceptsText()) {
+                _ = self.closeOverlay(window);
+                return;
+            }
+            _ = try self.handleOverlayKey(window, .escape);
+            return;
+        }
+        const anchor = self.captureChatReturnAnchorGeneral(window);
+        self.clearProjectTask();
         self.overlay = .{ .work_list = .{ .return_anchor = anchor } };
         self.overlay_revision += 1;
         try self.prepareOverlay(window);
@@ -2917,13 +3071,18 @@ pub const App = struct {
         anchor.from_work_list = from_work_list;
 
         const canonical_id = if (maybe_tr) |tr| blk: {
-            _ = store.markSeen(tr.id) catch {};
+            if (!from_work_list) _ = store.markSeen(tr.id) catch {};
             break :blk try self.allocator.dupe(u8, tr.id);
         } else try self.allocator.dupe(u8, id_or_handle);
 
-        self.overlay.deinit(self.allocator);
+        if (from_work_list and self.overlay == .work_list) {
+            self.work_return = self.overlay.work_list;
+        } else {
+            self.overlay.deinit(self.allocator);
+        }
         self.overlay = .{ .transcript_peek = .{
             .delegation_id = canonical_id,
+            .work_read_only = if (self.work_return) |state| state.tab == .recent else false,
             .return_anchor = anchor,
         } };
         self.overlay_revision += 1;
@@ -2950,12 +3109,13 @@ pub const App = struct {
         }
 
         if (return_to_work_list) {
-            var wl_anchor = return_anchor;
-            wl_anchor.from_work_list = false;
-            self.overlay = .{ .work_list = .{ .return_anchor = wl_anchor } };
-            self.overlay_revision += 1;
-            self.prepareOverlay(window) catch {};
-            return true;
+            if (self.work_return) |state| {
+                self.work_return = null;
+                self.overlay = .{ .work_list = state };
+                self.overlay_revision += 1;
+                self.prepareOverlay(window) catch {};
+                return true;
+            }
         }
 
         self.overlay_revision += 1;
@@ -3099,11 +3259,16 @@ pub const App = struct {
                 switch (self.overlay) {
                     .work_list => |*wl| {
                         if (wl.input_mode != .none) return false;
-                        if (wl.selected_index == idx) {
+                        const projection = self.work_projection orelse return false;
+                        const choices = delegation_ui.buildWorkChoices(self.allocator, projection, wl, self.work_roots) catch return false;
+                        defer self.allocator.free(choices);
+                        if (idx >= choices.len) return false;
+                        const mark = wl.mark(delegation_ui.isRepoIndex(wl, self.work_roots));
+                        if (delegation_ui.selectedChoice(choices, mark.*) == idx) {
                             const res = self.handleOverlayKey(window, .enter) catch return false;
                             return res.dirty;
                         }
-                        wl.selected_index = idx;
+                        mark.select(self.allocator, choices[idx].key) catch return false;
                         self.overlay_revision += 1;
                         return true;
                     },
@@ -3139,16 +3304,9 @@ pub const App = struct {
 
         switch (self.overlay) {
             .none => return false,
-            .work_list => |*wl| {
-                if (delta < 0) {
-                    const step: usize = @intCast(-delta);
-                    wl.scroll_top = wl.scroll_top -| step;
-                } else {
-                    const step: usize = @intCast(delta);
-                    wl.scroll_top = @min(wl.scroll_top + step, max_scroll);
-                }
-                self.overlay_revision += 1;
-                return true;
+            .work_list => {
+                const result = self.handleOverlayKey(window, if (delta < 0) .page_up else .page_down) catch return false;
+                return result.dirty;
             },
             .transcript_peek => |*tp| {
                 if (delta < 0) {
@@ -3166,152 +3324,244 @@ pub const App = struct {
         }
     }
 
+    fn removeWorkCharacter(buffer: *std.ArrayList(u8)) bool {
+        if (buffer.items.len == 0) return false;
+        var start = buffer.items.len - 1;
+        while (start > 0 and buffer.items[start] & 0xc0 == 0x80) start -= 1;
+        buffer.shrinkRetainingCapacity(start);
+        return true;
+    }
+
+    fn workDirty(self: *App, mutated: bool) OverlayActionResult {
+        self.overlay_revision += 1;
+        return .{ .dirty = true, .mutated_store = mutated };
+    }
+
+    fn advanceWork(self: *App, wl: *delegation_ui.WorkListState, old: []const delegation_ui.WorkChoice, selected: usize) error{OutOfMemory}!void {
+        const allocator = self.allocator;
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const tmp = scratch.allocator();
+        var ordered: std.ArrayList([]const u8) = .empty;
+        for (old[selected + 1 ..]) |item| if (item.entry) |entry| {
+            try ordered.append(tmp, try tmp.dupe(u8, entry.id));
+        };
+        var previous = selected;
+        while (previous > 0) {
+            previous -= 1;
+            if (old[previous].entry) |entry| try ordered.append(tmp, try tmp.dupe(u8, entry.id));
+        }
+        try self.refreshWorkProjection();
+        const choices = try delegation_ui.buildWorkChoices(tmp, self.work_projection.?, wl, self.work_roots);
+        const mark = wl.mark(delegation_ui.isRepoIndex(wl, self.work_roots));
+        for (ordered.items) |id| for (choices) |choice| {
+            if (choice.entry != null and std.mem.eql(u8, id, choice.entry.?.id)) return mark.select(allocator, choice.key);
+        };
+        try mark.select(allocator, if (choices.len != 0) choices[0].key else null);
+    }
+
+    fn returnAfterInspectorMutation(self: *App, window: Window, id: []const u8, message: []const u8) error{OutOfMemory}!void {
+        if (self.work_return) |*wl| {
+            if (self.work_projection) |projection| {
+                const choices = try delegation_ui.buildWorkChoices(self.allocator, projection, wl, self.work_roots);
+                defer self.allocator.free(choices);
+                for (choices, 0..) |item, index| {
+                    if (item.entry != null and std.mem.eql(u8, item.entry.?.id, id)) {
+                        try self.advanceWork(wl, choices, index);
+                        break;
+                    }
+                }
+            }
+            try wl.setStatusBanner(self.allocator, message);
+            _ = self.closeOverlay(window);
+        } else try self.overlay.transcript_peek.setStatusBanner(self.allocator, message);
+    }
+
+    fn handleWorkKey(self: *App, window: Window, store: *orchestrator_store.Store, wl: *delegation_ui.WorkListState, key: OverlayKey) error{OutOfMemory}!OverlayActionResult {
+        const allocator = self.allocator;
+        if (wl.input_mode != .none) {
+            switch (key) {
+                .escape => {
+                    wl.cancelInput(allocator);
+                    try wl.setStatusBanner(allocator, "");
+                    return self.workDirty(false);
+                },
+                .backspace => return if (removeWorkCharacter(&wl.input_buf)) self.workDirty(false) else .{},
+                .char => |byte| {
+                    if (byte < 32 or byte == 127 or wl.input_buf.items.len >= 8192) return .{};
+                    try wl.input_buf.append(allocator, byte);
+                    return self.workDirty(false);
+                },
+                .enter => {},
+                else => return .{},
+            }
+            if (wl.stale_input or std.mem.trim(u8, wl.input_buf.items, " \t\r\n").len == 0) return .{};
+        } else if (wl.jumping) {
+            switch (key) {
+                .escape => {
+                    wl.resetJump(allocator);
+                    return self.workDirty(false);
+                },
+                .backspace => {
+                    if (!removeWorkCharacter(&wl.query)) return .{};
+                    try wl.jump_mark.select(allocator, null);
+                    wl.jump_mark.top = 0;
+                    try wl.jump_mark.anchor(allocator, null);
+                    return self.workDirty(false);
+                },
+                .char => |byte| {
+                    if (byte < 32 or byte == 127 or wl.query.items.len >= 256) return .{};
+                    try wl.query.append(allocator, byte);
+                    try wl.jump_mark.select(allocator, null);
+                    wl.jump_mark.top = 0;
+                    try wl.jump_mark.anchor(allocator, null);
+                    return self.workDirty(false);
+                },
+                else => {},
+            }
+        }
+        if (self.work_projection == null) try self.refreshWorkProjection();
+        const projection = self.work_projection orelse return .{};
+        const choices = try delegation_ui.buildWorkChoices(allocator, projection, wl, self.work_roots);
+        defer allocator.free(choices);
+        const repo_index = delegation_ui.isRepoIndex(wl, self.work_roots);
+        const mark = wl.mark(repo_index);
+        const selected = delegation_ui.selectedChoice(choices, mark.*);
+        if (wl.input_mode != .none) {
+            const target = wl.target_id.?;
+            const guard = wl.guard.?;
+            const answering = wl.input_mode == .answer;
+            const receipt = (if (answering) store.answerDecision(target, guard, wl.input_buf.items) else store.steerAtRevision(target, guard, wl.input_buf.items)) catch |err| {
+                wl.stale_input = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
+                try wl.setStatusBanner(allocator, if (wl.stale_input) "Target changed. Nothing sent. Esc to reread." else "Not sent. Draft kept.");
+                return self.workDirty(false);
+            };
+            defer receipt.deinit(allocator);
+            for (choices, 0..) |item, index| {
+                if (item.entry != null and std.mem.eql(u8, item.entry.?.id, target)) {
+                    try self.advanceWork(wl, choices, index);
+                    break;
+                }
+            }
+            const message = try std.fmt.allocPrint(allocator, "{s} #{d}", .{ if (answering) "Answered" else "Steered", receipt.numeric_id });
+            defer allocator.free(message);
+            try wl.setStatusBanner(allocator, message);
+            wl.cancelInput(allocator);
+            return self.workDirty(true);
+        }
+        switch (key) {
+            .escape => {
+                if (wl.tab == .projects and !repo_index and self.work_roots.len > 1) {
+                    wl.closeRepo(allocator);
+                    return self.workDirty(false);
+                }
+                return .{ .dirty = self.closeOverlay(window) };
+            },
+            .up, .down, .page_up, .page_down, .top, .bottom => {
+                const index = selected orelse return .{};
+                const next = switch (key) {
+                    .up => index -| 1,
+                    .down => @min(index + 1, choices.len - 1),
+                    .page_up => index -| 5,
+                    .page_down => @min(index + 5, choices.len - 1),
+                    .top => 0,
+                    .bottom => choices.len - 1,
+                    else => unreachable,
+                };
+                if (index == next) return .{};
+                try mark.select(allocator, choices[next].key);
+                return self.workDirty(false);
+            },
+            .enter => {
+                const item = choices[selected orelse return .{}];
+                const jumping = wl.jumping;
+                wl.resetJump(allocator);
+                if (item.key == .repo) {
+                    wl.tab = .projects;
+                    try wl.openRepo(allocator, item.key.repo);
+                    self.clearProjectTask();
+                    return self.workDirty(false);
+                }
+                const entry = item.entry.?;
+                if (jumping) {
+                    wl.tab = if (entry.obligation != null) .now else if (entry.recent) .recent else .projects;
+                    if (wl.tab == .projects) {
+                        try wl.openRepo(allocator, entry.target_root);
+                        self.clearProjectTask();
+                    }
+                    try wl.mark(false).select(allocator, item.key);
+                    return self.workDirty(false);
+                }
+                _ = try self.openTranscriptPeek(window, entry.id, true, wl.return_anchor);
+                return .{ .dirty = true };
+            },
+            .char => |byte| switch (byte) {
+                'q' => return self.handleWorkKey(window, store, wl, .escape),
+                'j' => return self.handleWorkKey(window, store, wl, .down),
+                'k' => return self.handleWorkKey(window, store, wl, .up),
+                'p' => {
+                    wl.tab = wl.tab.next();
+                    if (wl.tab == .projects) self.clearProjectTask();
+                    return self.workDirty(false);
+                },
+                'r' => {
+                    wl.jumping = true;
+                    return self.workDirty(false);
+                },
+                'u' => {
+                    if (wl.tab == .recent) return .{};
+                    const receipt = self.work_undo orelse return .{};
+                    store.undoHandle(receipt, self.work_now_ms) catch {
+                        self.clearWorkUndo();
+                        try wl.setStatusBanner(allocator, "Nothing restored: Undo expired or the target changed.");
+                        return self.workDirty(false);
+                    };
+                    try mark.select(allocator, .{ .job = receipt.id });
+                    self.clearWorkUndo();
+                    try wl.setStatusBanner(allocator, "Restored. No worker restarted.");
+                    return self.workDirty(true);
+                },
+                'a', 's', 'd' => {
+                    if (wl.tab == .recent) return .{};
+                    const index = selected orelse return .{};
+                    const entry = choices[index].entry orelse return .{};
+                    if (byte == 'd' and entry.actions.handle) {
+                        const receipt = store.handleAtRevision(entry.id, entry.guard, self.work_now_ms) catch {
+                            try wl.setStatusBanner(allocator, "Could not handle. Nothing changed.");
+                            return self.workDirty(false);
+                        };
+                        self.clearWorkUndo();
+                        self.work_undo = receipt;
+                        try self.advanceWork(wl, choices, index);
+                        try wl.setStatusBanner(allocator, "Handled. No changes applied.");
+                        return self.workDirty(true);
+                    }
+                    if ((byte == 'a' and entry.actions.answer) or (byte == 's' and entry.actions.steer)) {
+                        wl.cancelInput(allocator);
+                        wl.target_id = try allocator.dupe(u8, entry.id);
+                        const root = try orchestrator_store.sanitizePublicText(allocator, delegation_ui.repoLabel(entry.target_root, self.work_roots));
+                        defer allocator.free(root);
+                        wl.target_label = try std.fmt.allocPrint(allocator, "#{d} · {s}", .{ entry.numeric_id, root });
+                        wl.guard = entry.guard;
+                        wl.input_mode = if (byte == 'a') .answer else .steer;
+                        try wl.setStatusBanner(allocator, "Enter sends · Esc cancels");
+                        return self.workDirty(false);
+                    }
+                },
+                else => {},
+            },
+            else => {},
+        }
+        return .{};
+    }
+
     pub fn handleOverlayKey(self: *App, window: Window, key_event: OverlayKey) error{OutOfMemory}!OverlayActionResult {
         if (!self.overlay.isActive()) return .{};
         const store = self.delegation_store orelse return .{};
 
         switch (self.overlay) {
             .none => return .{},
-            .work_list => |*wl| {
-                if (wl.input_mode != .none) {
-                    switch (key_event) {
-                        .escape => {
-                            wl.cancelInput(self.allocator);
-                            self.overlay_revision += 1;
-                            return .{ .dirty = true };
-                        },
-                        .backspace => {
-                            if (wl.input_buf.items.len > 0) {
-                                _ = wl.input_buf.pop();
-                                self.overlay_revision += 1;
-                                return .{ .dirty = true };
-                            }
-                            return .{};
-                        },
-                        .char => |b| {
-                            if (b >= 32 or b >= 0x80) {
-                                try wl.input_buf.append(self.allocator, b);
-                                self.overlay_revision += 1;
-                                return .{ .dirty = true };
-                            }
-                            return .{};
-                        },
-                        .enter => {
-                            const text = std.mem.trim(u8, wl.input_buf.items, " \t\r\n");
-                            const tid = wl.target_id orelse {
-                                wl.cancelInput(self.allocator);
-                                self.overlay_revision += 1;
-                                return .{ .dirty = true };
-                            };
-                            if (text.len == 0) {
-                                wl.cancelInput(self.allocator);
-                                self.overlay_revision += 1;
-                                return .{ .dirty = true };
-                            }
-                            const is_answer = wl.input_mode == .answer;
-                            const res = if (is_answer) store.answer(tid, text) else store.steer(tid, text);
-                            if (res) |receipt| {
-                                defer receipt.deinit(self.allocator);
-                                const formatted = try receipt.formatAlloc(self.allocator);
-                                defer self.allocator.free(formatted);
-                                try wl.setStatusBanner(self.allocator, formatted);
-                                wl.cancelInput(self.allocator);
-                                self.overlay_revision += 1;
-                                return .{ .dirty = true, .mutated_store = true };
-                            } else |err| {
-                                const msg = try std.fmt.allocPrint(self.allocator, "Action failed: {s}", .{@errorName(err)});
-                                defer self.allocator.free(msg);
-                                try wl.setStatusBanner(self.allocator, msg);
-                                wl.cancelInput(self.allocator);
-                                self.overlay_revision += 1;
-                                return .{ .dirty = true };
-                            }
-                        },
-                        else => return .{},
-                    }
-                }
-
-                const snap = try store.summarySnapshot();
-                defer snap.deinit(self.allocator);
-                const items = try delegation_ui.buildWorkListItems(self.allocator, snap, wl);
-                defer {
-                    for (items) |it| it.deinit(self.allocator);
-                    self.allocator.free(items);
-                }
-
-                switch (key_event) {
-                    .escape => return .{ .dirty = self.closeOverlay(window) },
-                    .up => {
-                        if (wl.selected_index > 0) {
-                            wl.selected_index -= 1;
-                            self.overlay_revision += 1;
-                            return .{ .dirty = true };
-                        }
-                        return .{};
-                    },
-                    .down => {
-                        if (items.len > 0 and wl.selected_index + 1 < items.len) {
-                            wl.selected_index += 1;
-                            self.overlay_revision += 1;
-                            return .{ .dirty = true };
-                        }
-                        return .{};
-                    },
-                    .page_up => return .{ .dirty = self.handleOverlayScroll(window, -5) },
-                    .page_down => return .{ .dirty = self.handleOverlayScroll(window, 5) },
-                    .enter => {
-                        if (items.len == 0) return .{};
-                        const sel = items[@min(wl.selected_index, items.len - 1)];
-                        const id_copy = try self.allocator.dupe(u8, sel.id);
-                        defer self.allocator.free(id_copy);
-                        _ = try self.openTranscriptPeek(window, id_copy, true, wl.return_anchor);
-                        return .{ .dirty = true };
-                    },
-                    .char => |b| {
-                        if (b == 'q') return .{ .dirty = self.closeOverlay(window) };
-                        if (b == 'j') return self.handleOverlayKey(window, .down);
-                        if (b == 'k') return self.handleOverlayKey(window, .up);
-                        if (items.len == 0) return .{};
-                        const sel = items[@min(wl.selected_index, items.len - 1)];
-                        if (b == ' ' and sel.expandable) {
-                            try wl.toggleExpanded(self.allocator, sel.id);
-                            self.overlay_revision += 1;
-                            return .{ .dirty = true };
-                        }
-                        if (b == 's' and !sel.state.isTerminalOrClosed()) {
-                            wl.cancelInput(self.allocator);
-                            wl.input_mode = .steer;
-                            wl.target_id = try self.allocator.dupe(u8, sel.id);
-                            wl.target_label = try std.fmt.allocPrint(self.allocator, "#{d}", .{sel.numeric_id});
-                            self.overlay_revision += 1;
-                            return .{ .dirty = true };
-                        }
-                        if (b == 'a' and sel.state == .needs_you) {
-                            wl.cancelInput(self.allocator);
-                            wl.input_mode = .answer;
-                            wl.target_id = try self.allocator.dupe(u8, sel.id);
-                            wl.target_label = try std.fmt.allocPrint(self.allocator, "#{d}", .{sel.numeric_id});
-                            self.overlay_revision += 1;
-                            return .{ .dirty = true };
-                        }
-                        if (b == 'd') {
-                            if (store.markHandled(sel.id)) |_| {
-                                const msg = try std.fmt.allocPrint(self.allocator, "Marked #{d} handled", .{sel.numeric_id});
-                                defer self.allocator.free(msg);
-                                try wl.setStatusBanner(self.allocator, msg);
-                                self.overlay_revision += 1;
-                                return .{ .dirty = true, .mutated_store = true };
-                            } else |_| {
-                                try wl.setStatusBanner(self.allocator, "Only ready or stopped top-level delegations can be marked handled");
-                                self.overlay_revision += 1;
-                                return .{ .dirty = true };
-                            }
-                        }
-                        return .{};
-                    },
-                    else => return .{},
-                }
-            },
+            .work_list => |*wl| return self.handleWorkKey(window, store, wl, key_event),
             .transcript_peek => |*tp| {
                 if (tp.input_mode != .none) {
                     switch (key_event) {
@@ -3321,15 +3571,14 @@ pub const App = struct {
                             return .{ .dirty = true };
                         },
                         .backspace => {
-                            if (tp.input_buf.items.len > 0) {
-                                _ = tp.input_buf.pop();
+                            if (removeWorkCharacter(&tp.input_buf)) {
                                 self.overlay_revision += 1;
                                 return .{ .dirty = true };
                             }
                             return .{};
                         },
                         .char => |b| {
-                            if (b >= 32 or b >= 0x80) {
+                            if (b >= 32 and b != 127 and tp.input_buf.items.len < 8192) {
                                 try tp.input_buf.append(self.allocator, b);
                                 self.overlay_revision += 1;
                                 return .{ .dirty = true };
@@ -3338,26 +3587,20 @@ pub const App = struct {
                         },
                         .enter => {
                             const text = std.mem.trim(u8, tp.input_buf.items, " \t\r\n");
-                            if (text.len == 0) {
-                                tp.cancelInput();
-                                self.overlay_revision += 1;
-                                return .{ .dirty = true };
-                            }
-                            const is_answer = tp.input_mode == .answer;
-                            const res = if (is_answer) store.answer(tp.delegation_id, text) else store.steer(tp.delegation_id, text);
+                            if (text.len == 0 or tp.stale_input) return .{};
+                            const guard = tp.guard.?;
+                            const res = if (tp.input_mode == .answer) store.answerDecision(tp.delegation_id, guard, text) else store.steerAtRevision(tp.delegation_id, guard, text);
                             if (res) |receipt| {
                                 defer receipt.deinit(self.allocator);
                                 const formatted = try receipt.formatAlloc(self.allocator);
                                 defer self.allocator.free(formatted);
-                                try tp.setStatusBanner(self.allocator, formatted);
                                 tp.cancelInput();
+                                try self.returnAfterInspectorMutation(window, receipt.id, formatted);
                                 self.overlay_revision += 1;
                                 return .{ .dirty = true, .mutated_store = true };
                             } else |err| {
-                                const msg = try std.fmt.allocPrint(self.allocator, "Could not send: {s}", .{@errorName(err)});
-                                defer self.allocator.free(msg);
-                                try tp.setStatusBanner(self.allocator, msg);
-                                tp.cancelInput();
+                                tp.stale_input = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
+                                try tp.setStatusBanner(self.allocator, if (tp.stale_input) "Target changed. Nothing sent. Esc to reread." else "Not sent. Draft kept.");
                                 self.overlay_revision += 1;
                                 return .{ .dirty = true };
                             }
@@ -3387,27 +3630,45 @@ pub const App = struct {
                         if (b == 'q') return .{ .dirty = self.closeOverlay(window) };
                         if (b == 'k') return .{ .dirty = self.handleOverlayScroll(window, -1) };
                         if (b == 'j') return .{ .dirty = self.handleOverlayScroll(window, 1) };
-                        const maybe_tr = try store.snapshotTranscript(tp.delegation_id);
-                        defer if (maybe_tr) |tr| tr.deinit(self.allocator);
-                        const tr = maybe_tr orelse return .{};
-                        if (b == 's' and !tr.state.isTerminalOrClosed()) {
-                            tp.input_mode = .steer;
-                            tp.input_buf.clearRetainingCapacity();
-                            self.overlay_revision += 1;
-                            return .{ .dirty = true };
+                        if (b == 'v') {
+                            if (tp.evidence_view) {
+                                if (tp.transcript_scroll) |saved| {
+                                    tp.scroll_top = saved.top;
+                                    tp.follow_bottom = saved.follow;
+                                }
+                            } else {
+                                tp.transcript_scroll = .{ .top = tp.scroll_top, .follow = tp.follow_bottom };
+                                tp.scroll_top = 0;
+                                tp.follow_bottom = false;
+                            }
+                            tp.evidence_view = !tp.evidence_view;
+                            return self.workDirty(false);
                         }
-                        if (b == 'a' and tr.state == .needs_you) {
-                            tp.input_mode = .answer;
-                            tp.input_buf.clearRetainingCapacity();
-                            self.overlay_revision += 1;
-                            return .{ .dirty = true };
+                        if (tp.work_read_only) return .{};
+                        try self.refreshWorkProjection();
+                        const projection = self.work_projection orelse return .{};
+                        const entry = projection.find(tp.delegation_id) orelse return .{};
+                        if ((b == 's' and entry.actions.steer) or (b == 'a' and entry.actions.answer)) {
+                            tp.cancelInput();
+                            const root = try orchestrator_store.sanitizePublicText(self.allocator, delegation_ui.repoLabel(entry.target_root, self.work_roots));
+                            defer self.allocator.free(root);
+                            const label = try std.fmt.allocPrint(self.allocator, "#{d} · {s}", .{ entry.numeric_id, root });
+                            if (tp.target_label) |old| self.allocator.free(old);
+                            tp.target_label = label;
+                            tp.guard = entry.guard;
+                            tp.input_mode = if (b == 's') .steer else .answer;
+                            try tp.setStatusBanner(self.allocator, "Enter sends · Esc cancels");
+                            return self.workDirty(false);
                         }
-                        if (b == 'd' and tr.state == .ready and tr.parent_id == null) {
-                            if (store.markHandled(tr.id)) |_| {
-                                try tp.setStatusBanner(self.allocator, "Marked handled");
-                                self.overlay_revision += 1;
-                                return .{ .dirty = true, .mutated_store = true };
-                            } else |_| {}
+                        if (b == 'd' and entry.actions.handle) {
+                            const receipt = store.handleAtRevision(entry.id, entry.guard, self.work_now_ms) catch {
+                                try tp.setStatusBanner(self.allocator, "Could not handle. Nothing changed.");
+                                return self.workDirty(false);
+                            };
+                            self.clearWorkUndo();
+                            self.work_undo = receipt;
+                            try self.returnAfterInspectorMutation(window, receipt.id, "Handled. No changes applied.");
+                            return self.workDirty(true);
                         }
                         return .{};
                     },
@@ -4932,4 +5193,156 @@ test "delegation suggestions require orchestrator mode and stay closed after lea
     try std.testing.expect(app.closeOverlay(window));
     try std.testing.expect(!app.hasVisibleSlashMenu(window));
     try std.testing.expectEqualStrings("/work", app.pendingText());
+}
+
+test "Now stays on the selected review after a new blocker arrives and advances in prior order" {
+    const allocator = std.testing.allocator;
+    var store = orchestrator_store.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    for ([_][]const u8{ "First review", "Second review", "Third review" }) |title| {
+        const job = try store.createJob(.{ .goal = title, .recipient_kind = .user });
+        defer job.deinit(allocator);
+        const claimed = (try store.claimNextQueued()).?;
+        defer claimed.deinit(allocator);
+        _ = try store.applyStepOutcome(job.id, claimed.rev, .{ .finish = title });
+    }
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.attachDelegationStore(&store);
+    const window: Window = .{ .cols = 56, .rows = 26 };
+    try app.openWorkList(window);
+    _ = try app.handleOverlayKey(window, .down);
+    const question = try store.createJob(.{ .goal = "New blocker" });
+    defer question.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(question.id, claimed.rev, .{ .question = "Proceed?" });
+    _ = app.refreshDelegations(1000);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 5), "› Review #2") != null);
+    try std.testing.expect((try app.handleOverlayKey(window, .{ .char = 'd' })).mutated_store);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 5), "› Review #3") != null);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 24), "u Undo") != null);
+    try std.testing.expect((try app.handleOverlayKey(window, .{ .char = 'u' })).mutated_store);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 5), "› Review #2") != null);
+    try std.testing.expect((try app.handleOverlayKey(window, .{ .char = 'd' })).mutated_store);
+    try std.testing.expect(!app.expireWorkUndo(8999));
+    try std.testing.expect(app.expireWorkUndo(9000));
+    try std.testing.expect(!(try app.handleOverlayKey(window, .{ .char = 'u' })).mutated_store);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 24), "Undo") == null);
+    _ = try app.handleOverlayKey(window, .{ .char = 'd' });
+    _ = try app.handleOverlayKey(window, .{ .char = 'd' });
+    _ = try app.handleOverlayKey(window, .{ .char = 'a' });
+    _ = try app.handleOverlayKey(window, .{ .char = 'y' });
+    try std.testing.expect((try app.handleOverlayKey(window, .enter)).mutated_store);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 1), "Nothing needs you.") != null);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 3), "All clear") != null);
+}
+
+test "a replacement child question keeps an unsent answer draft and never retargets it" {
+    const allocator = std.testing.allocator;
+    var store = orchestrator_store.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    const parent = try store.createJob(.{ .goal = "Parent" });
+    defer parent.deinit(allocator);
+    const child = try store.createJob(.{ .goal = "Child", .parent_id = parent.id, .recipient_kind = .delegation, .recipient_job_id = parent.id });
+    defer child.deinit(allocator);
+    const first = (try store.claimNextQueued()).?;
+    defer first.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(child.id, claimed.rev, .{ .question = "Old question?" });
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.attachDelegationStore(&store);
+    const window: Window = .{ .cols = 56, .rows = 26 };
+    _ = app.addPendingSlice("chat draft");
+    _ = app.moveCursorLeft();
+    const caret = app.composer.cursor;
+    try app.openWorkList(window);
+    _ = try app.handleOverlayKey(window, .{ .char = 'a' });
+    for ("old answer") |byte| _ = try app.handleOverlayKey(window, .{ .char = byte });
+    _ = try store.appendEvent(child.id, .question, "New question?");
+    _ = app.refreshDelegations(1000);
+    try std.testing.expect(!(try app.handleOverlayKey(window, .enter)).mutated_store);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 25), "Answer #2") != null);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 25), "old answer") != null);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 24), "Nothing sent") != null);
+    _ = try app.handleOverlayKey(window, .escape);
+    _ = try app.handleOverlayKey(window, .{ .char = 'a' });
+    for ("new answer") |byte| _ = try app.handleOverlayKey(window, .{ .char = byte });
+    try std.testing.expect((try app.handleOverlayKey(window, .enter)).mutated_store);
+    _ = try app.handleOverlayKey(window, .escape);
+    try std.testing.expectEqualStrings("chat draft", app.pendingText());
+    try std.testing.expectEqual(caret, app.composer.cursor);
+    const transcript = (try store.snapshotTranscript(child.id)).?;
+    defer transcript.deinit(allocator);
+    var answers: usize = 0;
+    for (transcript.events) |event| {
+        if (event.kind != .answer) continue;
+        answers += 1;
+        try std.testing.expectEqualStrings("new answer", event.text);
+    }
+    try std.testing.expectEqual(@as(usize, 1), answers);
+}
+
+test "Quick-Jump opens a canonical project with TASKS verification and Recent remains read only" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.createDirPath(io, "nested");
+    try tmp.dir.writeFile(io, .{ .sub_path = "TASKS.md", .data = "# Release\n- [ ] Ship API. **Check:** Run the API fixture.\n" });
+    const nested = try tmp.dir.openDir(io, "nested", .{});
+    defer nested.close(io);
+    try tmp.dir.createDirPath(io, "assistant-state");
+    const control_dir = try tmp.dir.openDir(io, "assistant-state", .{});
+    defer control_dir.close(io);
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const repo_root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const cwd = cwd_buffer[0..try nested.realPath(io, &cwd_buffer)];
+    var store = try orchestrator_store.Store.open(allocator, io, control_dir);
+    defer store.deinit();
+    const active = try store.createJob(.{ .goal = "API work", .cwd = cwd, .repo_root = repo_root });
+    defer active.deinit(allocator);
+    const other = try store.createJob(.{ .goal = "Frontend work", .repo_root = "/example/web", .location = .remote });
+    defer other.deinit(allocator);
+    const done = try store.createJob(.{ .goal = "Historical result", .repo_root = "/example/web" });
+    defer done.deinit(allocator);
+    for (0..3) |_| {
+        const claimed = (try store.claimNextQueued()).?;
+        defer claimed.deinit(allocator);
+    }
+    _ = try store.applyStepOutcome(done.id, 0, .{ .finish = "Complete" });
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.attachDelegationStore(&store);
+    const window: Window = .{ .cols = 104, .rows = 26 };
+    try app.openWorkList(window);
+    _ = try app.handleOverlayKey(window, .{ .char = 'r' });
+    for ("API work") |byte| _ = try app.handleOverlayKey(window, .{ .char = byte });
+    _ = try app.handleOverlayKey(window, .enter);
+    _ = app.frameGeometry(window);
+    const reader = app.project_reader.?;
+    var remaining: usize = 2000;
+    while (!reader.read.done.load(.acquire) and remaining != 0) : (remaining -= 1) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(reader.read.done.load(.acquire));
+    _ = app.refreshDelegations(1000);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 4), "Ship API.") != null);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 5), "Run the API fixture.") != null);
+    _ = try app.handleOverlayKey(window, .{ .char = 'p' });
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 3), "Completed #3") != null);
+    _ = try app.handleOverlayKey(window, .enter);
+    _ = try app.handleOverlayKey(window, .{ .char = 'v' });
+    try std.testing.expect(!app.overlayAcceptsText());
+    try std.testing.expect(!(try app.handleOverlayKey(window, .{ .char = 's' })).dirty);
+    try std.testing.expect(!(try app.handleOverlayKey(window, .{ .char = 'd' })).mutated_store);
+    _ = try app.handleOverlayKey(window, .escape);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 3), "› Completed #3") != null);
 }

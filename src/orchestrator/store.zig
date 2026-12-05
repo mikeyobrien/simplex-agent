@@ -152,6 +152,9 @@ pub const EventKind = enum {
     status,
     failed,
     accepted,
+    reported,
+    handled_by_user,
+    handle_undone,
 
     pub fn label(self: EventKind) []const u8 {
         return switch (self) {
@@ -167,6 +170,9 @@ pub const EventKind = enum {
             .status => "Status",
             .failed => "Failed",
             .accepted => "Accepted",
+            .reported => "Reported to you",
+            .handled_by_user => "Handled",
+            .handle_undone => "Restored",
         };
     }
 };
@@ -292,6 +298,70 @@ pub const WorkSnapshot = struct {
         allocator.free(self.events);
         for (self.child_outcomes) |co| allocator.free(co);
         allocator.free(self.child_outcomes);
+    }
+};
+
+pub const WorkObligation = enum { answer, review, failure };
+pub const WorkGuard = struct {
+    rev: u64,
+    state: JobState,
+    decision_seq: usize,
+    disposition_seq: usize = 0,
+};
+
+pub const WorkActions = struct {
+    answer: bool = false,
+    steer: bool = false,
+    handle: bool = false,
+};
+
+pub const WorkEntry = struct {
+    id: []const u8,
+    numeric_id: u64,
+    parent_id: ?[]const u8,
+    title: []const u8,
+    target_root: []const u8,
+    location: ExecutionLocation,
+    isolation: IsolationMode,
+    guard: WorkGuard,
+    actions: WorkActions,
+    obligation: ?WorkObligation,
+    opened_ms: i64,
+    recent: bool,
+    reported: bool,
+    recent_ms: i64,
+    context: []const u8,
+    evidence: []const u8,
+    next_action: []const u8,
+};
+
+pub const WorkProjection = struct {
+    arena: std.heap.ArenaAllocator,
+    version: u64,
+    entries: []WorkEntry,
+    need_you: usize,
+    ambient: usize,
+
+    pub fn deinit(self: *WorkProjection) void {
+        self.arena.deinit();
+    }
+
+    pub fn find(self: WorkProjection, id: []const u8) ?WorkEntry {
+        for (self.entries) |entry| if (std.mem.eql(u8, entry.id, id)) return entry;
+        return null;
+    }
+};
+
+pub const undo_window_ms = 8000;
+pub const HandleReceipt = struct {
+    id: []u8,
+    rev: u64,
+    marker: usize,
+    prior: JobState,
+    deadline_ms: i64,
+
+    pub fn deinit(self: HandleReceipt, allocator: Allocator) void {
+        allocator.free(self.id);
     }
 };
 
@@ -530,6 +600,7 @@ const JobRecord = struct {
     finished_at_ms: ?i64 = null,
     seen_at_ms: ?i64 = null,
     handled_at_ms: ?i64 = null,
+    disposition_seq: usize = 0,
     announced: bool = false,
     authorized: bool = true,
     waiting_reason: []u8,
@@ -738,6 +809,7 @@ pub const Store = struct {
     jobs: std.ArrayList(JobRecord) = .empty,
     next_numeric_id: u64 = 1,
     version: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
+    journal_write_failed: bool = false,
     had_clean_shutdown: bool = false,
     reconciled_on_open: bool = false,
     now_ms_override: ?i64 = null,
@@ -1483,6 +1555,10 @@ pub const Store = struct {
     }
 
     pub fn steer(self: *Store, id_or_handle: []const u8, raw_instruction: []const u8) !SteerReceipt {
+        return self.steerAtRevision(id_or_handle, null, raw_instruction);
+    }
+
+    pub fn steerAtRevision(self: *Store, id_or_handle: []const u8, guard: ?WorkGuard, raw_instruction: []const u8) !SteerReceipt {
         if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -1490,6 +1566,9 @@ pub const Store = struct {
         const idx = self.findJobIndexLocked(id_or_handle) orelse return error.DelegationUnavailable;
         const j = &self.jobs.items[idx];
         if (!j.authorized) return error.DelegationUnavailable;
+        if (guard) |expected| {
+            if (!std.meta.eql(expected, workGuard(j)) or !workActions(j).steer) return error.StaleWorkTarget;
+        }
         if (j.state.isTerminalOrClosed()) return error.JobClosed;
 
         const clean = try sanitizePublicText(self.allocator, raw_instruction);
@@ -1500,6 +1579,8 @@ pub const Store = struct {
         if (j.parent_id != null and j.recipient_kind == .delegation and j.state == .ready) {
             return error.AlreadyDeliveredToParent;
         }
+
+        if (guard != null) return self.applyWorkInstructionLocked(j, .steer_sent, trimmed);
 
         const now_ms = self.nowMs();
         j.rev += 1;
@@ -1535,6 +1616,14 @@ pub const Store = struct {
     }
 
     pub fn answerAtRevision(self: *Store, id_or_handle: []const u8, expected_rev: ?u64, raw_answer: []const u8) !SteerReceipt {
+        return self.answerLockedPath(id_or_handle, expected_rev, null, raw_answer);
+    }
+
+    pub fn answerDecision(self: *Store, id: []const u8, guard: WorkGuard, raw_answer: []const u8) !SteerReceipt {
+        return self.answerLockedPath(id, guard.rev, guard, raw_answer);
+    }
+
+    fn answerLockedPath(self: *Store, id_or_handle: []const u8, expected_rev: ?u64, guard: ?WorkGuard, raw_answer: []const u8) !SteerReceipt {
         if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -1542,6 +1631,9 @@ pub const Store = struct {
         const idx = self.findJobIndexLocked(id_or_handle) orelse return error.DelegationUnavailable;
         const j = &self.jobs.items[idx];
         if (!j.authorized) return error.DelegationUnavailable;
+        if (guard) |expected| {
+            if (!std.meta.eql(expected, workGuard(j)) or !workActions(j).answer) return error.StaleWorkTarget;
+        }
         if (j.state != .needs_you) return error.NoPendingDecision;
         if (expected_rev) |rev| if (j.rev != rev) return error.NoPendingDecision;
 
@@ -1549,6 +1641,8 @@ pub const Store = struct {
         defer self.allocator.free(clean);
         const trimmed = std.mem.trim(u8, clean, " \t\r\n");
         if (trimmed.len == 0) return error.EmptyInstruction;
+
+        if (guard != null) return self.applyWorkInstructionLocked(j, .answer, trimmed);
 
         const now_ms = self.nowMs();
         j.rev += 1;
@@ -1572,6 +1666,56 @@ pub const Store = struct {
             .rev = j.rev,
             .ack_rev = j.ack_rev,
         };
+    }
+
+    fn applyWorkInstructionLocked(self: *Store, j: *JobRecord, kind: EventKind, text: []const u8) !SteerReceipt {
+        const now_ms = self.nowMs();
+        const receipt: SteerReceipt = .{
+            .id = try self.allocator.dupe(u8, j.id),
+            .numeric_id = j.numeric_id,
+            .rev = j.rev + 1,
+            .ack_rev = j.ack_rev,
+        };
+        errdefer receipt.deinit(self.allocator);
+        const event_text = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(event_text);
+        const instruction = if (kind == .steer_sent) try self.allocator.dupe(u8, text) else null;
+        errdefer if (instruction) |owned| self.allocator.free(owned);
+        try j.events.ensureUnusedCapacity(self.allocator, 1);
+        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+            .record = "work_instruction",
+            .id = j.id,
+            .kind = @tagName(kind),
+            .timestamp_ms = now_ms,
+            .rev = receipt.rev,
+            .text = text,
+        }, .{});
+        defer self.allocator.free(payload);
+        try self.appendChecksummedJsonLocked(payload);
+        self.publishWorkInstruction(j, kind, now_ms, event_text, instruction);
+        self.bumpVersion();
+        return receipt;
+    }
+
+    fn publishWorkInstruction(self: *Store, j: *JobRecord, kind: EventKind, timestamp: i64, text: []u8, steering: ?[]u8) void {
+        j.rev += 1;
+        j.updated_at_ms = timestamp;
+        j.announced = false;
+        if (kind == .answer) {
+            self.allocator.free(j.blocker_text);
+            j.blocker_text = &.{};
+            j.state = .queued;
+        } else {
+            self.allocator.free(j.last_steer_text);
+            j.last_steer_text = steering.?;
+            if (j.state == .ready or j.state == .paused or j.state == .contact_lost or j.state == .failed) {
+                self.allocator.free(j.waiting_reason);
+                j.waiting_reason = &.{};
+                j.state = .queued;
+                j.finished_at_ms = null;
+            }
+        }
+        j.events.appendAssumeCapacity(.{ .kind = kind, .timestamp_ms = timestamp, .rev = j.rev, .text = text });
     }
 
     pub fn markSeen(self: *Store, id_or_handle: []const u8) !bool {
@@ -1795,7 +1939,8 @@ pub const Store = struct {
         const idx = self.findJobIndexLocked(event.id) orelse return false;
         const j = &self.jobs.items[idx];
         if (!j.authorized or j.rev != event.rev or !j.announced or j.state != .ready) return false;
-        return self.markHandledLocked(j);
+        try self.transitionHandleLocked(j, .handled, .reported);
+        return true;
     }
 
     pub fn pendingQuestions(self: *Store) Allocator.Error![]PendingQuestion {
@@ -1857,6 +2002,189 @@ pub const Store = struct {
 
         if (out.items.len > 0) self.bumpVersion();
         return out.toOwnedSlice(self.allocator);
+    }
+
+    fn workObligation(j: *const JobRecord) ?WorkObligation {
+        return switch (j.state) {
+            .needs_you => if (j.blocker_text.len != 0) .answer else null,
+            .ready => if (j.recipient_kind == .user) .review else null,
+            .failed => if (j.recipient_kind != .delegation and !std.mem.eql(u8, j.outcome, "Cancelled.")) .failure else null,
+            else => null,
+        };
+    }
+
+    fn workActions(j: *const JobRecord) WorkActions {
+        const obligation = workObligation(j);
+        return .{
+            .answer = obligation == .answer,
+            .steer = j.state.isActive() or
+                obligation == .review or (obligation == .failure and !pendingReadyJob(j)),
+            .handle = obligation == .review or (obligation == .failure and !pendingReadyJob(j)),
+        };
+    }
+
+    fn workGuard(j: *const JobRecord) WorkGuard {
+        const kind: ?EventKind = switch (j.state) {
+            .needs_you => .question,
+            .ready => .outcome,
+            .failed => .failed,
+            else => null,
+        };
+        var seq: usize = 0;
+        if (kind) |wanted| {
+            var index = j.events.items.len;
+            while (index > 0) {
+                index -= 1;
+                if (j.events.items[index].kind == wanted) {
+                    seq = index + 1;
+                    break;
+                }
+            }
+        }
+        return .{ .rev = j.rev, .state = j.state, .decision_seq = seq, .disposition_seq = j.disposition_seq };
+    }
+
+    fn copyWorkText(allocator: Allocator, text: []const u8) Allocator.Error![]const u8 {
+        var end = @min(text.len, 2048);
+        while (end < text.len and end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
+        return allocator.dupe(u8, text[0..end]);
+    }
+
+    pub fn workProjection(self: *Store) Allocator.Error!WorkProjection {
+        var projection: WorkProjection = .{
+            .arena = std.heap.ArenaAllocator.init(self.allocator),
+            .version = undefined,
+            .entries = undefined,
+            .need_you = 0,
+            .ambient = 0,
+        };
+        errdefer projection.deinit();
+        const allocator = projection.arena.allocator();
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            projection.version = self.currentVersion();
+            var entries: std.ArrayList(WorkEntry) = .empty;
+            for (self.jobs.items) |*j| {
+                if (!j.authorized) continue;
+                const obligation = workObligation(j);
+                const guard = workGuard(j);
+                const recent = j.state == .handled or (obligation == null and !j.state.isActive());
+                if (obligation != null) {
+                    projection.need_you += 1;
+                } else if (!recent) {
+                    projection.ambient += 1;
+                }
+                var evidence: []const u8 = "";
+                var event_index = j.events.items.len;
+                while (event_index > 0) {
+                    event_index -= 1;
+                    const event = j.events.items[event_index];
+                    if (event.kind == .evidence and event.rev == j.rev) {
+                        evidence = event.text;
+                        break;
+                    }
+                }
+                try entries.append(allocator, .{
+                    .id = try allocator.dupe(u8, j.id),
+                    .numeric_id = j.numeric_id,
+                    .parent_id = if (j.parent_id) |id| try allocator.dupe(u8, id) else null,
+                    .title = try copyWorkText(allocator, j.title),
+                    .target_root = try allocator.dupe(u8, j.repo_root orelse j.cwd orelse ""),
+                    .location = j.location,
+                    .isolation = j.isolation,
+                    .guard = guard,
+                    .actions = if (self.is_scheduler_owner) workActions(j) else .{},
+                    .obligation = obligation,
+                    .opened_ms = if (guard.decision_seq > 0) j.events.items[guard.decision_seq - 1].timestamp_ms else j.created_at_ms,
+                    .recent = recent,
+                    .reported = j.state == .handled and j.events.items.len > 0 and j.events.items[j.events.items.len - 1].kind == .reported,
+                    .recent_ms = j.handled_at_ms orelse j.finished_at_ms orelse j.updated_at_ms,
+                    .context = try copyWorkText(allocator, if (obligation == .answer and guard.decision_seq != 0) j.events.items[guard.decision_seq - 1].text else if (j.outcome.len != 0 and !j.state.isActive()) j.outcome else j.last_progress),
+                    .evidence = try copyWorkText(allocator, evidence),
+                    .next_action = try copyWorkText(allocator, j.next_action),
+                });
+            }
+            projection.entries = try entries.toOwnedSlice(allocator);
+        }
+        std.mem.sort(WorkEntry, projection.entries, {}, struct {
+            fn lessThan(_: void, a: WorkEntry, b: WorkEntry) bool {
+                const a_rank: u8 = if (a.obligation) |kind| @backingInt(kind) else if (a.recent) 4 else 3;
+                const b_rank: u8 = if (b.obligation) |kind| @backingInt(kind) else if (b.recent) 4 else 3;
+                if (a_rank != b_rank) return a_rank < b_rank;
+                if (a.recent and a.recent_ms != b.recent_ms) return a.recent_ms > b.recent_ms;
+                if (a.obligation != null and a.opened_ms != b.opened_ms) return a.opened_ms < b.opened_ms;
+                return a.numeric_id < b.numeric_id;
+            }
+        }.lessThan);
+        return projection;
+    }
+
+    pub fn handleAtRevision(self: *Store, id: []const u8, guard: WorkGuard, now_ms: i64) !HandleReceipt {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const idx = self.findJobIndexLocked(id) orelse return error.DelegationUnavailable;
+        const j = &self.jobs.items[idx];
+        if (!j.authorized or !self.is_scheduler_owner) return error.DelegationUnavailable;
+        if (!std.meta.eql(guard, workGuard(j)) or !workActions(j).handle) return error.StaleWorkTarget;
+        const receipt: HandleReceipt = .{
+            .id = try self.allocator.dupe(u8, j.id),
+            .rev = j.rev,
+            .marker = j.events.items.len + 1,
+            .prior = j.state,
+            .deadline_ms = now_ms + undo_window_ms,
+        };
+        errdefer receipt.deinit(self.allocator);
+        try self.transitionHandleLocked(j, .handled, .handled_by_user);
+        return receipt;
+    }
+
+    pub fn undoHandle(self: *Store, receipt: HandleReceipt, now_ms: i64) !void {
+        if (now_ms >= receipt.deadline_ms) return error.UndoExpired;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const idx = self.findJobIndexLocked(receipt.id) orelse return error.DelegationUnavailable;
+        const j = &self.jobs.items[idx];
+        if (!j.authorized or !self.is_scheduler_owner) return error.DelegationUnavailable;
+        if (j.rev != receipt.rev or j.state != .handled or j.events.items.len != receipt.marker or
+            j.events.items.len == 0 or j.events.items[j.events.items.len - 1].kind != .handled_by_user)
+            return error.StaleWorkTarget;
+        try self.transitionHandleLocked(j, receipt.prior, .handle_undone);
+    }
+
+    fn transitionHandleLocked(self: *Store, j: *JobRecord, state: JobState, kind: EventKind) !void {
+        const timestamp = self.nowMs();
+        const text = switch (kind) {
+            .handled_by_user => "Acknowledged by you. No changes applied.",
+            .handle_undone => "Handle undone. No worker restarted.",
+            .reported => "Assistant reported the outcome to the user.",
+            else => unreachable,
+        };
+        const owned = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(owned);
+        try j.events.ensureUnusedCapacity(self.allocator, 1);
+        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+            .record = "work_disposition",
+            .id = j.id,
+            .state = @tagName(state),
+            .kind = @tagName(kind),
+            .timestamp_ms = timestamp,
+            .marker = j.events.items.len + 1,
+            .text = text,
+        }, .{});
+        defer self.allocator.free(payload);
+        try self.appendChecksummedJsonLocked(payload);
+        applyHandleTransition(j, state, kind, timestamp, owned);
+        self.bumpVersion();
+    }
+
+    fn applyHandleTransition(j: *JobRecord, state: JobState, kind: EventKind, timestamp: i64, text: []u8) void {
+        j.events.appendAssumeCapacity(.{ .kind = kind, .timestamp_ms = timestamp, .rev = j.rev, .text = text });
+        j.state = state;
+        j.disposition_seq = j.events.items.len;
+        j.handled_at_ms = if (state == .handled) timestamp else null;
+        j.updated_at_ms = timestamp;
+        if (kind == .reported) j.announced = true;
     }
 
     pub fn summarySnapshot(self: *Store) Allocator.Error!SummarySnapshot {
@@ -2079,11 +2407,20 @@ pub const Store = struct {
 
     fn appendChecksummedJsonLocked(self: *Store, payload_json: []const u8) !void {
         const file = self.file orelse return;
+        if (self.journal_write_failed) return error.JournalUnavailable;
         const crc = computeLineCrc(payload_json);
         const line = try std.fmt.allocPrint(self.allocator, "{{\"crc32\":{d},\"data\":{s}}}\n", .{ crc, payload_json });
         defer self.allocator.free(line);
 
         const end_pos = try file.length(self.io);
+        errdefer {
+            file.setLength(self.io, end_pos) catch {
+                self.journal_write_failed = true;
+            };
+            if (!self.journal_write_failed) file.sync(self.io) catch {
+                self.journal_write_failed = true;
+            };
+        }
         try file.writePositionalAll(self.io, line, end_pos);
         try file.sync(self.io);
     }
@@ -2283,6 +2620,35 @@ pub const Store = struct {
             });
             try self.jobs.append(self.allocator, rec);
             if (numeric_id >= self.next_numeric_id) self.next_numeric_id = numeric_id + 1;
+            return;
+        }
+
+        if (std.mem.eql(u8, rec_kind, "work_instruction")) {
+            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
+            const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
+            const j = &self.jobs.items[idx];
+            const kind = std.meta.stringToEnum(EventKind, getString(obj, "kind") orelse "") orelse return error.CorruptDelegationStore;
+            if (kind != .answer and kind != .steer_sent) return error.CorruptDelegationStore;
+            if (getInt(obj, "rev") != @as(i64, @intCast(j.rev + 1))) return error.CorruptDelegationStore;
+            const text = getString(obj, "text") orelse return error.CorruptDelegationStore;
+            try j.events.ensureUnusedCapacity(self.allocator, 1);
+            const event_text = try self.allocator.dupe(u8, text);
+            errdefer self.allocator.free(event_text);
+            const steering = if (kind == .steer_sent) try self.allocator.dupe(u8, text) else null;
+            self.publishWorkInstruction(j, kind, getInt(obj, "timestamp_ms") orelse 0, event_text, steering);
+            return;
+        }
+
+        if (std.mem.eql(u8, rec_kind, "work_disposition")) {
+            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
+            const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
+            const j = &self.jobs.items[idx];
+            const state = std.meta.stringToEnum(JobState, getString(obj, "state") orelse "") orelse return error.CorruptDelegationStore;
+            const kind = std.meta.stringToEnum(EventKind, getString(obj, "kind") orelse "") orelse return error.CorruptDelegationStore;
+            if (kind != .handled_by_user and kind != .handle_undone and kind != .reported) return error.CorruptDelegationStore;
+            if (getInt(obj, "marker") != @as(i64, @intCast(j.events.items.len + 1))) return error.CorruptDelegationStore;
+            try j.events.ensureUnusedCapacity(self.allocator, 1);
+            applyHandleTransition(j, state, kind, getInt(obj, "timestamp_ms") orelse 0, try self.allocator.dupe(u8, getString(obj, "text") orelse ""));
             return;
         }
 
@@ -2611,7 +2977,7 @@ test "scheduler lock prevents second Store instance from clobbering running jobs
 
     var owner = try Store.open(allocator, io, tmp.dir);
     try std.testing.expect(owner.is_scheduler_owner);
-    const ref = try owner.createJob(.{ .title = "Active task", .goal = "Stay running" });
+    const ref = try owner.createJob(.{ .title = "Active task", .goal = "Stay running", .cwd = "/repos/app/nested", .repo_root = "/repos/app" });
     defer ref.deinit(allocator);
     const claimed = (try owner.claimNextQueued()).?;
     defer claimed.deinit(allocator);
@@ -2630,6 +2996,13 @@ test "scheduler lock prevents second Store instance from clobbering running jobs
         const updated = (try observer.snapshotTranscript(ref.id)).?;
         defer updated.deinit(allocator);
         try std.testing.expectEqualStrings("Update from scheduler", updated.last_progress);
+        var projection = try observer.workProjection();
+        defer projection.deinit();
+        const entry = projection.find(ref.id).?;
+        try std.testing.expectEqualStrings("/repos/app", entry.target_root);
+        try std.testing.expect(!entry.actions.steer);
+        try std.testing.expectError(error.OrchestratorReadOnly, observer.steerAtRevision(ref.id, entry.guard, "Do not steer"));
+        try std.testing.expectError(error.OrchestratorReadOnly, observer.answerDecision(ref.id, entry.guard, "Do not answer"));
         observer.closeCleanly();
     }
 
@@ -2740,4 +3113,104 @@ test "stale-contact watchdog marks hung running jobs contact_lost and failed mai
     const evidence = handoff.evidence;
     try std.testing.expect(std.mem.indexOf(u8, evidence, "\"kind\":\"delegation_failed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, evidence, "delegate.steer") != null);
+}
+
+test "Work answers the blocked child and rejects a replacement question at the same revision" {
+    const allocator = std.testing.allocator;
+    var store = Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    const parent = try store.createJob(.{ .goal = "Parent", .cwd = "/repo/subdir", .repo_root = "/repo" });
+    defer parent.deinit(allocator);
+    const child = try store.createJob(.{ .goal = "Child", .parent_id = parent.id, .recipient_kind = .delegation, .recipient_job_id = parent.id, .cwd = "/repo/subdir", .repo_root = "/repo" });
+    defer child.deinit(allocator);
+    const first = (try store.claimNextQueued()).?;
+    defer first.deinit(allocator);
+    const second = (try store.claimNextQueued()).?;
+    defer second.deinit(allocator);
+    _ = try store.applyStepOutcome(child.id, 0, .{ .question = "First choice?" });
+    var projection = try store.workProjection();
+    defer projection.deinit();
+    try std.testing.expectEqual(@as(usize, 1), projection.need_you);
+    const item = projection.entries[0];
+    try std.testing.expectEqualStrings(child.id, item.id);
+    try std.testing.expectEqualStrings("/repo", item.target_root);
+    _ = try store.appendEvent(child.id, .question, "Replacement choice?");
+    try std.testing.expectError(error.StaleWorkTarget, store.answerDecision(item.id, item.guard, "old draft"));
+    var refreshed = try store.workProjection();
+    defer refreshed.deinit();
+    const receipt = try store.answerDecision(item.id, refreshed.entries[0].guard, "new answer");
+    defer receipt.deinit(allocator);
+    try std.testing.expectEqualStrings(child.id, receipt.id);
+    var after = try store.workProjection();
+    defer after.deinit();
+    try std.testing.expectEqual(@as(usize, 0), after.need_you);
+    try std.testing.expectEqual(JobState.running, after.find(parent.id).?.guard.state);
+}
+
+test "Work acknowledges a review, restores it once, and replays expired handles" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.open(allocator, io, tmp.dir);
+    defer store.deinit();
+    const job = try store.createJob(.{ .goal = "Review", .recipient_kind = .user });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(job.id, claimed.rev, .{ .finish = "Recorded result" });
+    var before = try store.workProjection();
+    defer before.deinit();
+    const original = before.find(job.id).?;
+    const handle = try store.handleAtRevision(job.id, original.guard, 100);
+    defer handle.deinit(allocator);
+    var handled = try store.workProjection();
+    defer handled.deinit();
+    try std.testing.expect(handled.find(job.id).?.recent);
+    try store.undoHandle(handle, 8099);
+    try std.testing.expectError(error.StaleWorkTarget, store.undoHandle(handle, 8099));
+    var restored = try store.workProjection();
+    defer restored.deinit();
+    try std.testing.expectEqual(WorkObligation.review, restored.find(job.id).?.obligation.?);
+    const again = try store.handleAtRevision(job.id, restored.find(job.id).?.guard, 10000);
+    defer again.deinit(allocator);
+    try std.testing.expectError(error.UndoExpired, store.undoHandle(again, 18000));
+    store.closeCleanly();
+    var replay = try Store.open(allocator, io, tmp.dir);
+    defer replay.deinit();
+    var history = try replay.workProjection();
+    defer history.deinit();
+    try std.testing.expectEqual(JobState.handled, history.find(job.id).?.guard.state);
+    try std.testing.expectEqualStrings("Recorded result", history.find(job.id).?.context);
+}
+
+test "failed journal writes publish neither a handle nor an answer" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.open(allocator, io, tmp.dir);
+    defer store.deinit();
+    const review = try store.createJob(.{ .goal = "Review", .recipient_kind = .user });
+    defer review.deinit(allocator);
+    const question = try store.createJob(.{ .goal = "Question" });
+    defer question.deinit(allocator);
+    for (0..2) |_| {
+        const claimed = (try store.claimNextQueued()).?;
+        defer claimed.deinit(allocator);
+    }
+    _ = try store.applyStepOutcome(review.id, 0, .{ .finish = "Review this." });
+    _ = try store.applyStepOutcome(question.id, 0, .{ .question = "Proceed?" });
+    var before = try store.workProjection();
+    defer before.deinit();
+    store.journal_write_failed = true;
+    try std.testing.expectError(error.JournalUnavailable, store.handleAtRevision(review.id, before.find(review.id).?.guard, 1000));
+    try std.testing.expectError(error.JournalUnavailable, store.answerDecision(question.id, before.find(question.id).?.guard, "yes"));
+    try std.testing.expect((try store.claimNextQueued()) == null);
+    var after = try store.workProjection();
+    defer after.deinit();
+    try std.testing.expectEqual(@as(usize, 2), after.need_you);
+    const transcript = (try store.snapshotTranscript(question.id)).?;
+    defer transcript.deinit(allocator);
+    for (transcript.events) |event| try std.testing.expect(event.kind != .answer);
 }

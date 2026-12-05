@@ -107,6 +107,7 @@ const Runtime = struct {
     last_spinner_ms: i64,
     exit_armed_until_ms: ?i64 = null,
     now_ms_override: ?i64 = null,
+    overlay_paste: bool = false,
     shown_questions: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     question_snapshot_version: ?u64 = null,
 
@@ -149,10 +150,10 @@ const Runtime = struct {
         } else if (self.worker.isBusy()) {
             timeout_ms = @intCast(spinner_tick_ms);
         } else if (self.orchestrator) |orch| {
-            if (self.app.work_row_text != null or !orch.isSchedulerOwner())
-                timeout_ms = 500;
+            if (!orch.isSchedulerOwner()) timeout_ms = 500;
         }
-        if (self.exit_armed_until_ms) |deadline_ms| {
+        for ([_]?i64{ self.exit_armed_until_ms, self.app.workUndoDeadline() }) |deadline| {
+            const deadline_ms = deadline orelse continue;
             const remaining = deadline_ms - self.nowMs();
             const wait_ms: i32 = if (remaining <= 0)
                 0
@@ -300,20 +301,16 @@ const Runtime = struct {
                 }
             },
             .backspace => {
-                self.app.noteUserTyping(self.nowMs());
                 self.app.backspace();
                 outcome.dirty = true;
             },
             .delete_forward => {
-                self.app.noteUserTyping(self.nowMs());
                 if (self.app.deleteForward()) outcome.dirty = true;
             },
             .delete_word => {
-                self.app.noteUserTyping(self.nowMs());
                 if (self.app.deleteWordBackward()) outcome.dirty = true;
             },
             .kill_line => {
-                self.app.noteUserTyping(self.nowMs());
                 if (self.app.killToLineStart()) outcome.dirty = true;
             },
             .cursor_up => {
@@ -334,19 +331,22 @@ const Runtime = struct {
             .cursor_end => {
                 if (self.app.moveCursorLineEnd()) outcome.dirty = true;
             },
-            .char, .tab => {
+            .char, .tab, .repeated_work_key => {
                 if (event == .tab and self.app.completeSlashCommand(self.window)) {
-                    self.app.noteUserTyping(self.nowMs());
                     outcome.dirty = true;
                     return outcome;
                 }
-                const byte = if (event == .tab) ' ' else event.char;
+                const byte = switch (event) {
+                    .tab => ' ',
+                    .char => |value| value,
+                    .repeated_work_key => |value| value,
+                    else => unreachable,
+                };
                 if (self.app.hasFocusedLink()) {
                     self.app.focused_link = null;
                     self.app.needs_full_layout = true;
                     self.app.version += 1;
                 }
-                self.app.noteUserTyping(self.nowMs());
                 self.app.addPendingByte(byte);
                 outcome.dirty = true;
             },
@@ -356,8 +356,17 @@ const Runtime = struct {
     }
 
     fn handleOverlayEvent(self: *Runtime, event: terminal_mod.Event, outcome: *LoopOutcome) !bool {
+        if (self.app.expireWorkUndo(self.nowMs())) outcome.dirty = true;
         switch (event) {
-            .wake, .tick, .resized, .ctrl_c, .mouse => return false,
+            .paste_start => {
+                self.overlay_paste = true;
+                return true;
+            },
+            .paste_end => {
+                self.overlay_paste = false;
+                return true;
+            },
+            .wake, .tick, .resized, .mouse => return false,
             .scroll => |direction| {
                 const delta: isize = switch (direction) {
                     .up_line => -1,
@@ -408,8 +417,14 @@ const Runtime = struct {
                 if (res.dirty) outcome.dirty = true;
                 return true;
             },
-            .char, .tab => {
-                const byte = if (event == .tab) ' ' else event.char;
+            .char, .tab, .repeated_work_key => {
+                const byte: u8 = switch (event) {
+                    .tab => ' ',
+                    .char => |value| value,
+                    .repeated_work_key => |value| value,
+                    else => unreachable,
+                };
+                if ((self.overlay_paste or event == .repeated_work_key) and !self.app.overlayAcceptsText()) return true;
                 const res = try self.app.handleOverlayKey(self.window, .{ .char = byte });
                 if (res.mutated_store) {
                     if (self.orchestrator) |orch| orch.signalWake();
@@ -468,18 +483,22 @@ const Runtime = struct {
         if (self.app.stepScroll(self.window)) {
             outcome.dirty = true;
         }
-        if (self.orchestrator) |orch| _ = orch.store.refreshObserver() catch {};
-        if (self.app.tickWorkBar(now_ms)) {
+        if (self.orchestrator) |orch| {
+            if (orch.store.refreshObserver() catch false) {
+                if (self.app.refreshDelegations(now_ms)) outcome.dirty = true;
+            }
+        }
+        if (self.app.expireWorkUndo(now_ms)) {
             outcome.dirty = true;
         }
         if (self.worker.isBusy()) {
-            if (self.app.tickBusyClock(now_ms)) {
+            if (self.app.tickBusyClock(now_ms) and !self.app.isAssistant()) {
                 outcome.dirty = true;
             }
             if (self.app.tickToolCards(now_ms)) {
                 outcome.dirty = true;
             }
-            if (now_ms - self.last_spinner_ms >= spinner_tick_ms) {
+            if (!self.app.isAssistant() and now_ms - self.last_spinner_ms >= spinner_tick_ms) {
                 self.app.advanceSpinner();
                 self.last_spinner_ms = now_ms;
                 outcome.dirty = true;
@@ -716,7 +735,7 @@ const Runtime = struct {
         }
         for (events) |event| {
             if (self.worker.isBusy()) {
-                _ = try self.worker.enqueueHandoff(&orch.store, event);
+                if (try self.worker.enqueueHandoff(&orch.store, event)) outcome.dirty = true;
             } else if (try self.worker.startHandoff(self.io, self.session, self.app, self.provider, &orch.store, event)) {
                 const now_ms = self.nowMs();
                 self.app.startBusyClock(now_ms);
@@ -837,9 +856,13 @@ const Runtime = struct {
     }
 
     fn processBatch(self: *Runtime, terminal: *Terminal, first_event: terminal_mod.Event) !LoopOutcome {
+        var previous = first_event;
         var outcome = try self.handleEvent(first_event);
         while (!outcome.quit) {
             const queued = terminal.tryNextBufferedEvent() orelse break;
+            if (self.app.hasOverlay() and !self.app.overlayAcceptsText() and previous == .char and queued == .char and
+                previous.char == queued.char and (queued.char == 'd' or queued.char == 'u')) continue;
+            previous = queued;
             const next = try self.handleEvent(queued);
             outcome.dirty = outcome.dirty or next.dirty;
             outcome.quit = outcome.quit or next.quit;
@@ -1369,6 +1392,7 @@ pub fn main(init: std.process.Init) !u8 {
     session.use_acp = wants_agy;
     if (maybe_orchestrator) |*orch| {
         app.attachDelegationStore(&orch.store);
+        app.setProjectWakeFd(orch.wake_pipe.write_fd);
         if (!orch.isSchedulerOwner()) {
             try app.appendNotice("Another orchestrator owns this assistant directory; this session can view but not modify delegations.");
         }
@@ -2386,6 +2410,12 @@ test "Ready wake sends one native handoff and shows it before the reply without 
     try std.testing.expect(open_wl.dirty);
     try std.testing.expect(app.hasOverlay());
 
+    _ = try runtime.handleEvent(.{ .char = 'p' });
+    _ = try runtime.handleEvent(.{ .char = 'p' });
+    _ = try runtime.handleEvent(.paste_start);
+    const pasted = try runtime.handleEvent(.{ .char = 'p' });
+    try std.testing.expect(!pasted.dirty);
+    _ = try runtime.handleEvent(.paste_end);
     const open_tp = try runtime.handleEvent(.submit);
     try std.testing.expect(open_tp.dirty);
     try std.testing.expect(app.overlay == .transcript_peek);

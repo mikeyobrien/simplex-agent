@@ -60,6 +60,7 @@ pub const Event = union(enum) {
     mouse: MouseEvent,
     scroll: ScrollDirection,
     char: u8,
+    repeated_work_key: u8,
     backspace,
     delete_forward,
     delete_word,
@@ -553,11 +554,13 @@ fn parseCsiUEvent(params: []const u8) ?Event {
     const codepoint = std.fmt.parseInt(u32, code_field[0..code_end], 10) catch return null;
 
     var modifier: u32 = 1;
+    var repeat = false;
     if (mod_field) |raw_mod| {
         if (std.mem.indexOfScalar(u8, raw_mod, ':')) |colon| {
             modifier = std.fmt.parseInt(u32, raw_mod[0..colon], 10) catch return null;
             const event_type = std.fmt.parseInt(u32, raw_mod[colon + 1 ..], 10) catch return null;
             if (event_type == 3) return null;
+            repeat = event_type == 2;
         } else {
             modifier = std.fmt.parseInt(u32, raw_mod, 10) catch return null;
         }
@@ -565,6 +568,7 @@ fn parseCsiUEvent(params: []const u8) ?Event {
     const mods = modifier -| 1;
     const has_ctrl = (mods & 4) != 0;
     const has_super = (mods & 8) != 0;
+    if (mods == 0 and repeat and (codepoint == 'd' or codepoint == 'u')) return .{ .repeated_work_key = @intCast(codepoint) };
 
     if (has_ctrl and (codepoint == 'a' or codepoint == 'A')) return .cursor_home;
     if (has_ctrl and (codepoint == 'c' or codepoint == 'C')) return .ctrl_c;
@@ -764,6 +768,7 @@ test "parses SGR mouse wheel and keyboard navigation into scroll events" {
     try std.testing.expectEqual(Event{ .scroll = .top }, parseCsiEvent("1", '~').?);
     try std.testing.expectEqual(Event{ .scroll = .bottom }, parseCsiEvent("4", '~').?);
     try std.testing.expectEqual(Event.ctrl_c, parseCsiEvent("99;5", 'u').?);
+    try std.testing.expectEqual(Event{ .repeated_work_key = 'd' }, parseCsiEvent("100;1:2", 'u').?);
     try std.testing.expectEqual(Event.ctrl_c, parseCsiEvent("67;5:1", 'u').?);
     try std.testing.expectEqual(@as(?Event, null), parseCsiEvent("99;5:3", 'u'));
     try std.testing.expectEqual(@as(?Event, null), parseCsiEvent("67;5:3", 'u'));

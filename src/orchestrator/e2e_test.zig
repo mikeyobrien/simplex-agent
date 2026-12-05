@@ -193,7 +193,7 @@ test "interaction check 2: slow background investigation never blocks inline ans
     orch.stopWorkers();
 }
 
-test "interaction check 3 & 5: 100-worker fan-out stays one expandable request, phone resize drops ticker without wrapping, and open/close restores exact draft and cursor" {
+test "100-worker fan-out stays quiet in chat and Work inspector restores exact draft and cursor" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -240,14 +240,12 @@ test "interaction check 3 & 5: 100-worker fan-out stays one expandable request, 
     const wide_geom = app.frameGeometry(wide_win);
     try std.testing.expect(wide_geom.layout.work_row != null);
     const wide_work = app.rowTextInFrame(wide_geom, wide_geom.layout.work_row.?);
-    try std.testing.expect(std.mem.indexOf(u8, wide_work, "│") != null);
-    try std.testing.expect(std.mem.indexOf(u8, wide_work, "74/100") != null);
+    try std.testing.expectEqualStrings(" Work ›", wide_work);
     try std.testing.expect(codeshape.displayWidth(wide_work) <= wide_win.cols);
 
     _ = app.addPendingSlice("keep this exact draft");
     for (0..6) |_| _ = app.moveCursorLeft();
     const saved_cursor = app.composer.cursor;
-    app.noteUserTyping(1000);
 
     for (0..28) |_| {
         _ = try orch.stepOnce();
@@ -273,20 +271,18 @@ test "interaction check 3 & 5: 100-worker fan-out stays one expandable request, 
     try std.testing.expect(app.hasOverlay());
 
     const wl_geom = app.frameGeometry(phone_win);
-    var saw_packages = false;
-    var saw_recipient = false;
+    var saw_deploy = false;
     for (0..phone_win.rows) |r| {
         const line = app.rowTextInFrame(wl_geom, r);
         try std.testing.expect(codeshape.displayWidth(line) <= phone_win.cols);
-        if (std.mem.indexOf(u8, line, "Packages") != null) saw_packages = true;
-        if (std.mem.indexOf(u8, line, "For:") != null) saw_recipient = true;
+        if (std.mem.indexOf(u8, line, "Deploy plan") != null) saw_deploy = true;
+        try std.testing.expect(std.mem.indexOf(u8, line, "Packages") == null);
     }
-    try std.testing.expect(saw_packages);
-    try std.testing.expect(saw_recipient);
-
-    _ = try app.handleOverlayKey(phone_win, .down);
-    _ = try app.handleOverlayKey(phone_win, .{ .char = ' ' });
-    _ = app.frameGeometry(phone_win);
+    try std.testing.expect(saw_deploy);
+    _ = try app.handleOverlayKey(phone_win, .enter);
+    try std.testing.expect(app.overlay == .transcript_peek);
+    _ = try app.handleOverlayKey(phone_win, .escape);
+    try std.testing.expect(app.overlay == .work_list);
 
     const esc_res = try app.handleOverlayKey(phone_win, .escape);
     try std.testing.expect(esc_res.dirty);
@@ -1015,18 +1011,28 @@ test "assistant state unifies parallel worktrees and foreground sessions across 
         const steer = try restarted.store.steer(req.id, "Verify the isolated commit");
         steer.deinit(allocator);
     }
-    const queued = try restarted.store.summarySnapshot();
-    defer queued.deinit(allocator);
-    const bar = (try delegation_ui.formatWorkRow(allocator, queued, 100, false, 0, 0, false)).?;
+    var projection = try restarted.store.workProjection();
+    defer projection.deinit();
+    try std.testing.expectEqual(@as(usize, 2), projection.ambient);
+    const bar = (try delegation_ui.formatWorkCue(allocator, projection, 100, false)).?;
     defer allocator.free(bar);
-    try std.testing.expect(std.mem.indexOf(u8, bar, "2 queued") != null);
-    var list = delegation_ui.WorkListState{};
+    try std.testing.expectEqualStrings(" Work ›", bar);
+    const roots = try delegation_ui.buildProjectRoots(allocator, projection);
+    defer allocator.free(roots);
+    try std.testing.expectEqual(@as(usize, 2), roots.len);
+    var list = delegation_ui.WorkListState{ .tab = .projects };
     defer list.deinit(allocator);
-    const overlay = try delegation_ui.renderWorkListOverlay(allocator, queued, &list, 16, 100, false, 0);
-    defer overlay.deinit(allocator);
-    for ([_][]const u8{ "[alpha-repo] Alpha job", "[beta-repo] Beta job" }) |label| {
-        for (overlay.rows) |row| {
-            if (std.mem.indexOf(u8, row, label) != null) break;
-        } else return error.MissingRepositoryLabel;
+    const index = try delegation_ui.renderWorkLenses(allocator, projection, &list, roots, null, 16, 100, false, false);
+    defer index.deinit(allocator);
+    for ([_]std.Io.Dir{ alpha, beta }, [_][]const u8{ "alpha-repo", "beta-repo" }, [_][]const u8{ "Alpha job", "Beta job" }, 0..) |repo, label, title, i| {
+        var repo_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const canonical = repo_buf[0..try repo.realPath(io, &repo_buf)];
+        try std.testing.expectEqualStrings(canonical, roots[i]);
+        try std.testing.expect(std.mem.indexOf(u8, index.rows[3 + i], label) != null);
+        try list.openRepo(allocator, roots[i]);
+        const choices = try delegation_ui.buildWorkChoices(allocator, projection, &list, roots);
+        defer allocator.free(choices);
+        try std.testing.expectEqual(@as(usize, 1), choices.len);
+        try std.testing.expectEqualStrings(title, choices[0].entry.?.title);
     }
 }
