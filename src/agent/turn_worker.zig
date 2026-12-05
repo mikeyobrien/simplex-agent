@@ -3229,6 +3229,15 @@ test "codemode displays script reasoning and live nested bash and recall cards w
     try waitForTestTurn(&worker, &session, &app);
 
     try app.prepareLayout(52);
+    var saw_parent_while_hidden = false;
+    for (app.rendered_rows.items) |row| {
+        try std.testing.expect(!std.mem.startsWith(u8, row.plain, "  ● "));
+        if (std.mem.startsWith(u8, row.plain, "λ Check workspace")) saw_parent_while_hidden = true;
+    }
+    try std.testing.expect(saw_parent_while_hidden);
+
+    app.setShowTools(true);
+    try app.prepareLayout(52);
     var saw_parent = false;
     var saw_nested_bash = false;
     var saw_nested_recall = false;
@@ -3854,6 +3863,20 @@ test "ACP codemode streams live nested bash and mcp sub-tool cards under the par
     try std.testing.expect(bash_idx != null);
     try std.testing.expect(mcp_idx != null);
     try std.testing.expect(cm_idx.? < bash_idx.? and bash_idx.? < mcp_idx.?);
+
+    try app.prepareLayout(80);
+    for (app.rendered_rows.items) |row| {
+        try std.testing.expect(row.entry_index != bash_idx and row.entry_index != mcp_idx);
+    }
+    app.setShowTools(true);
+    try app.prepareLayout(80);
+    var saw_bash = false;
+    var saw_mcp = false;
+    for (app.rendered_rows.items) |row| {
+        if (row.entry_index == bash_idx) saw_bash = true;
+        if (row.entry_index == mcp_idx) saw_mcp = true;
+    }
+    try std.testing.expect(saw_bash and saw_mcp);
 }
 
 fn runWorkerToCompletion(

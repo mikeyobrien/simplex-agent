@@ -850,6 +850,7 @@ test "foreground delegate.steer and delegate.done emit visible nested ⋔ tool c
     }
     try std.testing.expect(saw_delegate_card);
 
+    app.setShowTools(true);
     var screen = Screen.init(allocator);
     defer screen.deinit();
     const frame = try screen.renderFrame(&app, .{ .rows = 20, .cols = 70 });

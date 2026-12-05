@@ -101,6 +101,10 @@ pub const ToolCard = struct {
         };
     }
 
+    pub fn isNested(self: ToolCard) bool {
+        return self.depth > 0;
+    }
+
     pub fn effectiveElapsedMs(self: ToolCard, now_ms: i64) u64 {
         if (self.state != .running) return self.elapsed_ms;
         if (now_ms <= self.started_at_ms) return 0;
@@ -140,7 +144,7 @@ pub fn toolGlyph(name: []const u8) []const u8 {
 }
 
 fn usesNestedStatusDot(card: ToolCard) bool {
-    return card.depth > 0 and !std.mem.eql(u8, card.tool_name, "delegate");
+    return card.isNested() and !std.mem.eql(u8, card.tool_name, "delegate");
 }
 
 pub fn cardGlyph(card: ToolCard) []const u8 {

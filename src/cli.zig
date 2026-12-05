@@ -223,6 +223,7 @@ pub const EffectiveOptions = struct {
     tool_reasoning: tool_card_mod.ToolReasoningMode,
     tool_reasoning_lines: ?usize,
     show_reasoning: bool,
+    show_tools: bool,
     effort: provider_mod.ReasoningEffort,
     max_steps: ?usize = null,
     orchestrator: bool = false,
@@ -422,6 +423,7 @@ pub fn resolveEffectiveOptions(
         .tool_reasoning = tool_reasoning,
         .tool_reasoning_lines = tool_reasoning_lines,
         .show_reasoning = show_reasoning,
+        .show_tools = cfg.show_tools orelse false,
         .effort = effort,
         .max_steps = max_steps,
         .orchestrator = orchestrator,
@@ -896,10 +898,11 @@ pub fn runConfigCommand(
         defer out.deinit(allocator);
         const header = try std.fmt.allocPrint(
             allocator,
-            "layout = {s}\nthinking = {s}\ntool_cards = {s}\ntool_card_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\nregion = {s}\napi_key = {s}\n",
+            "layout = {s}\nthinking = {s}\nshow_tools = {s}\ntool_cards = {s}\ntool_card_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\nregion = {s}\napi_key = {s}\n",
             .{
                 opts.layout.name(),
                 if (opts.show_reasoning) "on" else "off",
+                if (opts.show_tools) "true" else "false",
                 opts.tool_reasoning.name(),
                 lines_label,
                 opts.effort.name(),
@@ -955,7 +958,7 @@ pub fn runConfigCommand(
 
         config_mod.setKeyInFile(allocator, io, target_path, key, maybe_val) catch |err| switch (err) {
             error.UnknownKey => {
-                const msg = try std.fmt.allocPrint(allocator, "Unknown config key \"{s}\". Known keys: layout, thinking, tool_cards, tool_card_lines, effort, provider, model, base_url, region, api_key.\n", .{key});
+                const msg = try std.fmt.allocPrint(allocator, "Unknown config key \"{s}\". Known keys: layout, thinking, show_tools, tool_cards, tool_card_lines, effort, provider, model, base_url, region, api_key.\n", .{key});
                 defer allocator.free(msg);
                 try printStderr(io, msg);
                 return err;

@@ -471,11 +471,15 @@ const Runtime = struct {
             }
             return;
         }
-        try self.handleSubmitIdle(outcome);
+        try self.handleSubmitWithCommands(outcome);
     }
 
     fn handleSubmitWhileBusy(self: *Runtime, outcome: *LoopOutcome) !void {
         const pending = std.mem.trim(u8, self.app.pendingText(), " \t\r\n");
+        if (commands_mod.parse(pending)) |command| switch (command) {
+            .show_tools, .invalid_show_tools => return self.handleSubmitWithCommands(outcome),
+            else => {},
+        };
         const is_skill_invoke = if (skills_mod.parseSkillCommand(pending)) |cmd| cmd == .invoke else false;
         if (pending.len == 0 or (pending[0] == '/' and !is_skill_invoke)) return;
 
@@ -524,7 +528,7 @@ const Runtime = struct {
         }
     }
 
-    fn handleSubmitIdle(self: *Runtime, outcome: *LoopOutcome) !void {
+    fn handleSubmitWithCommands(self: *Runtime, outcome: *LoopOutcome) !void {
         const submitted_snapshot = try self.app.expandPendingText(self.allocator);
         defer self.allocator.free(submitted_snapshot);
         switch (try commands_mod.tryExecute(self.buildCommandContext(), submitted_snapshot)) {
@@ -1299,6 +1303,7 @@ pub fn main(init: std.process.Init) !u8 {
     app.setToolReasoningMode(opts.tool_reasoning);
     app.setToolReasoningLines(opts.tool_reasoning_lines);
     app.setShowReasoning(opts.show_reasoning);
+    app.setShowTools(opts.show_tools);
     app.setOrchestratorMode(opts.orchestrator);
     try app.setModelLabel(initial_model_name);
     app.setEffortLabel(initial_effort_name);
@@ -1834,6 +1839,42 @@ test "Ctrl-C during an active turn cancels work without clearing composer draft 
     const quit_out = try runtime.handleEvent(.ctrl_c);
     try std.testing.expect(quit_out.quit);
     try std.testing.expect(!app.isExitArmed());
+}
+
+test "Runtime handles /show_tools locally without interrupting or steering an active turn" {
+    const allocator = std.testing.allocator;
+    const steps: []const provider_mod.ScriptedChatProvider.Step = &.{.{ .reply = "Done." }};
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "test", steps);
+    defer provider.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .provider = provider.chatProvider(),
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 12, .cols = 60 },
+        .last_spinner_ms = 0,
+    };
+
+    _ = app.addPendingSlice("Start a turn");
+    try std.testing.expect(try worker.start(runtime.io, &session, &app, runtime.provider));
+    try std.testing.expect(worker.isBusy());
+    _ = app.addPendingSlice("/show_tools true");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try std.testing.expectEqualStrings("Nested tool cards: on", app.copyLatest().?);
+    try std.testing.expectEqualStrings("", app.pendingText());
+    try std.testing.expect(worker.isBusy());
+    try std.testing.expectEqual(@as(usize, 0), worker.pendingInboxCount());
 }
 
 test "Runtime Up and Down arrows recall submitted prompts and slash commands without hijacking scroll and persist to disk" {

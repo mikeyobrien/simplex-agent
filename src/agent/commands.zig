@@ -65,6 +65,8 @@ pub const Command = union(enum) {
     invalid_tool_reasoning: []const u8,
     reasoning: ReasoningArg,
     invalid_reasoning: []const u8,
+    show_tools: ReasoningArg,
+    invalid_show_tools: []const u8,
     effort: EffortArg,
     invalid_effort: []const u8,
     config: ConfigAction,
@@ -209,6 +211,7 @@ pub const help_text =
     \\  /clear, /new                             Clear transcript and start a fresh conversation
     \\  /layout [mode]                           Show or switch layout (plain, clauses, codeshape, calm)
     \\  /thinking [on|off]                       Toggle or set model thinking display
+    \\  /show_tools [true|false]                 Toggle or set nested codemode tool cards (default: hidden)
     \\  /tool-cards [mode]                       Show or switch tool cards (compact, codeshape)
     \\  /effort [level]                          Show or switch reasoning effort (none, minimal, low, medium, high, max)
     \\  /config [set|unset] [--project] <k> [v]  Show or edit .simplex/config.json
@@ -280,11 +283,13 @@ pub fn parse(input: []const u8) ?Command {
     if (std.ascii.eqlIgnoreCase(name, "thinking") or
         std.ascii.eqlIgnoreCase(name, "reasoning"))
     {
-        if (arg.len == 0 or std.ascii.eqlIgnoreCase(arg, "toggle")) return .{ .reasoning = .toggle };
-        if (config_mod.parseBoolSetting(arg)) |enabled| {
-            return .{ .reasoning = if (enabled) .on else .off };
-        }
+        if (parseToggleArg(arg)) |setting| return .{ .reasoning = setting };
         return .{ .invalid_reasoning = arg };
+    }
+
+    if (std.ascii.eqlIgnoreCase(name, "show_tools")) {
+        if (parseToggleArg(arg)) |setting| return .{ .show_tools = setting };
+        return .{ .invalid_show_tools = arg };
     }
 
     if (std.ascii.eqlIgnoreCase(name, "effort")) {
@@ -355,7 +360,13 @@ fn parseMcpAction(arg: []const u8) McpAction {
     return .usage;
 }
 
-const known_keys_hint = "layout, thinking, tool_cards, tool_card_lines, effort, provider, model, base_url, region, api_key";
+fn parseToggleArg(arg: []const u8) ?ReasoningArg {
+    if (arg.len == 0 or std.ascii.eqlIgnoreCase(arg, "toggle")) return .toggle;
+    const enabled = config_mod.parseBoolSetting(arg) orelse return null;
+    return if (enabled) .on else .off;
+}
+
+const known_keys_hint = "layout, thinking, show_tools, tool_cards, tool_card_lines, effort, provider, model, base_url, region, api_key";
 
 fn consumeConfigScope(tokens: []const []const u8, idx: *usize) config_mod.Scope {
     if (idx.* < tokens.len) {
@@ -494,6 +505,20 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
             try appendFormatted(ctx, "Unknown thinking setting \"{s}\". Choose: on, off, toggle", .{raw});
             return .handled;
         },
+        .show_tools => |arg| {
+            const next = switch (arg) {
+                .toggle => !ctx.app.show_tools,
+                .on => true,
+                .off => false,
+            };
+            ctx.app.setShowTools(next);
+            try appendFormatted(ctx, "Nested tool cards: {s}", .{if (ctx.app.show_tools) "on" else "off"});
+            return .handled;
+        },
+        .invalid_show_tools => |raw| {
+            try appendFormatted(ctx, "Unknown show_tools setting \"{s}\". Choose: true, false, on, off, toggle", .{raw});
+            return .handled;
+        },
         .effort => |arg| {
             try executeEffortCommand(ctx, arg);
             return .handled;
@@ -591,7 +616,7 @@ fn executeStatusCommand(ctx: Context) error{OutOfMemory}!void {
 
     try out.print(
         ctx.allocator,
-        "Provider: {s} · Model: {s} · Effort: {s} · Thinking: {s} · Layout: {s} · Tool cards: {s} · Messages: {d} · Pending notes: {d}",
+        "Provider: {s} · Model: {s} · Effort: {s} · Thinking: {s} · Layout: {s} · Tool cards: {s} · Nested tool cards: {s} · Messages: {d} · Pending notes: {d}",
         .{
             ctx.provider_name,
             ctx.model_name,
@@ -599,6 +624,7 @@ fn executeStatusCommand(ctx: Context) error{OutOfMemory}!void {
             if (ctx.app.show_reasoning) "on" else "off",
             ctx.app.layout_mode.name(),
             ctx.app.tool_reasoning_mode.name(),
+            if (ctx.app.show_tools) "on" else "off",
             ctx.session.history.items.len,
             ctx.app.pendingAnnotationCount(),
         },
@@ -1334,10 +1360,11 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
 
             const body = try std.fmt.allocPrint(
                 ctx.allocator,
-                "Config:\n  layout = {s}\n  thinking = {s}\n  tool_cards = {s}\n  tool_card_lines = {s}\n  effort = {s}\n  provider = {s}\n  model = {s}",
+                "Config:\n  layout = {s}\n  thinking = {s}\n  show_tools = {s}\n  tool_cards = {s}\n  tool_card_lines = {s}\n  effort = {s}\n  provider = {s}\n  model = {s}",
                 .{
                     ctx.app.layout_mode.name(),
                     if (ctx.app.show_reasoning) "on" else "off",
+                    if (ctx.app.show_tools) "true" else "false",
                     ctx.app.tool_reasoning_mode.name(),
                     lines_label,
                     effort_label,
@@ -1471,6 +1498,7 @@ fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) e
         },
         .tool_card_lines => ctx.app.setToolReasoningLines(if (maybe_value) |val| config_mod.parseToolCardLines(val) else null),
         .thinking => ctx.app.setShowReasoning(if (maybe_value) |val| (config_mod.parseBoolSetting(val) orelse false) else false),
+        .show_tools => ctx.app.setShowTools(if (maybe_value) |val| (config_mod.parseBoolSetting(val) orelse false) else false),
         .effort => {
             ctx.session.reasoning_effort = if (maybe_value) |val| switch (config_mod.parseEffortSetting(val)) {
                 .level => |effort| effort,
@@ -1546,6 +1574,47 @@ test "parses slash commands case-insensitively and leaves regular prompts untouc
 
     const unknown = parse("/foo bar").?;
     try std.testing.expectEqualStrings("foo", unknown.unknown);
+}
+
+test "/show_tools parses boolean aliases and toggles without an argument" {
+    try std.testing.expectEqual(Command{ .show_tools = .on }, parse("/show_tools true").?);
+    try std.testing.expectEqual(Command{ .show_tools = .off }, parse("/show_tools false").?);
+    try std.testing.expectEqual(Command{ .show_tools = .on }, parse(" /SHOW_TOOLS On ").?);
+    try std.testing.expectEqual(Command{ .show_tools = .off }, parse("/show_tools off").?);
+    try std.testing.expectEqual(Command{ .show_tools = .toggle }, parse("/show_tools").?);
+    try std.testing.expectEqual(Command{ .show_tools = .toggle }, parse("/show_tools toggle").?);
+    try std.testing.expectEqualStrings("true false", parse("/show_tools true false").?.invalid_show_tools);
+}
+
+test "/show_tools reports changes and rejects invalid values without changing the live setting" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    const ctx: Context = .{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "test",
+        .model_name = "test",
+    };
+
+    try std.testing.expect((try tryExecute(ctx, "/status")) == .handled);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Nested tool cards: off") != null);
+    try std.testing.expect((try tryExecute(ctx, "/show_tools true")) == .handled);
+    try std.testing.expectEqualStrings("Nested tool cards: on", app.copyLatest().?);
+    try std.testing.expect((try tryExecute(ctx, "/show_tools maybe")) == .handled);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Choose: true, false") != null);
+    try std.testing.expect((try tryExecute(ctx, "/config")) == .handled);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "show_tools = true") != null);
+    try std.testing.expect((try tryExecute(ctx, "/show_tools false")) == .handled);
+    try std.testing.expectEqualStrings("Nested tool cards: off", app.copyLatest().?);
+    try std.testing.expect((try tryExecute(ctx, "/show_tools")) == .handled);
+    try std.testing.expectEqualStrings("Nested tool cards: on", app.copyLatest().?);
+    try std.testing.expect((try tryExecute(ctx, "/help")) == .handled);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "/show_tools [true|false]") != null);
+    try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
 }
 
 test "executes /layout, /model, /status, /clear, /quit, and rejects unknown commands without sending to model" {

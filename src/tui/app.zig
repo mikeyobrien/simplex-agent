@@ -268,6 +268,7 @@ pub const App = struct {
     tool_reasoning_mode: ToolReasoningMode = .compact,
     tool_reasoning_lines: ?usize = null,
     show_reasoning: bool = false,
+    show_tools: bool = false,
     tools_expanded: bool = false,
     tool_clock_ms: i64 = 0,
     last_tool_tick_sec: ?u64 = null,
@@ -394,6 +395,18 @@ pub const App = struct {
         if (self.show_reasoning != show) {
             const anchor = self.captureLastViewportAnchor();
             self.show_reasoning = show;
+            self.needs_full_layout = true;
+            self.version += 1;
+            self.restoreLastViewportAnchor(anchor);
+        }
+    }
+
+    pub fn setShowTools(self: *App, show: bool) void {
+        if (self.show_tools != show) {
+            const anchor = self.captureLastViewportAnchor();
+            self.show_tools = show;
+            self.selection = null;
+            self.last_tool_tick_sec = null;
             self.needs_full_layout = true;
             self.version += 1;
             self.restoreLastViewportAnchor(anchor);
@@ -765,6 +778,14 @@ pub const App = struct {
         return try out.toOwnedSlice(allocator);
     }
 
+    fn entryVisible(self: *const App, entry: *const Entry) bool {
+        return switch (entry.kind) {
+            .assistant_reasoning => self.show_reasoning,
+            .tool_card => if (entry.tool_card) |*card| self.show_tools or !card.isNested() else true,
+            else => true,
+        };
+    }
+
     pub fn prepareLayout(self: *App, width: usize) error{OutOfMemory}!void {
         const safe_width = @max(width, 1);
         try self.refreshWorkRow(safe_width);
@@ -792,7 +813,7 @@ pub const App = struct {
         var entry_index = self.rendered_entry_count;
         while (entry_index < self.entries.items.len) : (entry_index += 1) {
             const entry = &self.entries.items[entry_index];
-            if (entry.kind == .assistant_reasoning and !self.show_reasoning) continue;
+            if (!self.entryVisible(entry)) continue;
 
             const prev_is_tool = self.rendered_rows.items.len > 0 and blk: {
                 const last_entry_idx = self.rendered_rows.items[self.rendered_rows.items.len - 1].entry_index orelse break :blk false;
@@ -1934,7 +1955,7 @@ pub const App = struct {
         self.tools_expanded = !self.tools_expanded;
         var has_tool_card = false;
         for (self.entries.items) |*entry| {
-            if (entry.kind == .tool_card) {
+            if (entry.kind == .tool_card and self.entryVisible(entry)) {
                 has_tool_card = true;
                 break;
             }
@@ -1959,33 +1980,36 @@ pub const App = struct {
         const summary = try owned_card.plainSummary(self.allocator);
         errdefer self.allocator.free(summary);
 
-        if (owned_card.state == .running) {
-            self.tool_clock_ms = owned_card.started_at_ms;
-            self.last_tool_tick_sec = 0;
-        } else {
-            self.last_tool_tick_sec = null;
+        const entry: Entry = .{ .kind = .tool_card, .text = summary, .tool_card = owned_card };
+        const visible = self.entryVisible(&entry);
+        if (visible) {
+            if (owned_card.state == .running) {
+                self.tool_clock_ms = owned_card.started_at_ms;
+                self.last_tool_tick_sec = 0;
+            } else {
+                self.last_tool_tick_sec = null;
+            }
         }
 
         if (existing_index) |index| {
             if (index < self.entries.items.len) {
+                const was_visible = self.entryVisible(&self.entries.items[index]);
                 self.entries.items[index].deinit(self.allocator);
-                self.entries.items[index] = .{
-                    .kind = .tool_card,
-                    .text = summary,
-                    .tool_card = owned_card,
-                };
-                self.version += 1;
-                self.invalidateEntryLayout(index);
+                self.entries.items[index] = entry;
+                if (visible or was_visible) {
+                    self.version += 1;
+                    self.invalidateEntryLayout(index);
+                }
                 return index;
             }
         }
 
-        try self.entries.append(self.allocator, .{
-            .kind = .tool_card,
-            .text = summary,
-            .tool_card = owned_card,
-        });
-        self.version += 1;
+        try self.entries.append(self.allocator, entry);
+        if (visible) {
+            self.version += 1;
+        } else if (!self.needs_full_layout and self.rendered_entry_count + 1 == self.entries.items.len) {
+            self.rendered_entry_count = self.entries.items.len;
+        }
         return self.entries.items.len - 1;
     }
 
@@ -2013,7 +2037,7 @@ pub const App = struct {
                 if (card.state != .running) continue;
                 card.state = if (failed) .failed else .success;
                 card.elapsed_ms = card.effectiveElapsedMs(self.tool_clock_ms);
-                if (first_changed == null) first_changed = idx;
+                if (first_changed == null and self.entryVisible(entry)) first_changed = idx;
             }
         }
         self.last_tool_tick_sec = null;
@@ -2030,7 +2054,7 @@ pub const App = struct {
         while (idx > 0) {
             idx -= 1;
             const entry = &self.entries.items[idx];
-            if (entry.kind == .tool_card) {
+            if (entry.kind == .tool_card and self.entryVisible(entry)) {
                 if (entry.tool_card) |*card| {
                     if (card.state == .running) {
                         running_index = idx;
@@ -2039,12 +2063,12 @@ pub const App = struct {
                 }
             }
         }
+        self.tool_clock_ms = now_ms;
         const active_idx = running_index orelse return false;
         const card = &self.entries.items[active_idx].tool_card.?;
         const elapsed_sec = card.effectiveElapsedMs(now_ms) / 1000;
         if (self.last_tool_tick_sec == elapsed_sec) return false;
 
-        self.tool_clock_ms = now_ms;
         self.last_tool_tick_sec = elapsed_sec;
         self.version += 1;
         self.invalidateEntryLayout(active_idx);
@@ -3886,6 +3910,78 @@ test "updating a non-last tool card truncates layout from that entry instead of 
     try std.testing.expectEqual(parent_idx, app.rendered_entry_count);
     try app.prepareLayout(60);
     try std.testing.expectEqual(preserved_first_ptr, app.rendered_rows.items[0].text.ptr);
+}
+
+test "nested cards stream through visibility toggles without changing top-level or standalone rows" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    const parent: ToolCard = .{
+        .tool_name = @constCast("codemode"),
+        .reasoning = @constCast("Run checks"),
+        .command = @constCast("Run workspace checks"),
+        .output = @constCast(""),
+        .state = .running,
+        .started_at_ms = 1000,
+    };
+    const standalone: ToolCard = .{
+        .tool_name = @constCast("bash"),
+        .reasoning = @constCast("Standalone check"),
+        .command = @constCast("echo standalone"),
+        .output = @constCast("standalone"),
+        .state = .success,
+    };
+    var child: ToolCard = .{
+        .tool_name = @constCast("bash"),
+        .reasoning = @constCast(""),
+        .command = @constCast("echo nested"),
+        .output = @constCast(""),
+        .state = .running,
+        .started_at_ms = 1500,
+        .depth = 1,
+    };
+
+    _ = try app.upsertToolCard(null, try parent.clone(allocator));
+    try app.prepareLayout(80);
+    const child_idx = try app.upsertToolCard(null, try child.clone(allocator));
+    _ = try app.upsertToolCard(null, try standalone.clone(allocator));
+    try app.prepareLayout(80);
+    try std.testing.expectEqual(@as(usize, 2), app.rendered_rows.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, app.rendered_rows.items[0].plain, "λ Run checks"));
+    try std.testing.expect(std.mem.startsWith(u8, app.rendered_rows.items[1].plain, "$ Standalone check"));
+
+    app.setBusy(true);
+    app.setShowTools(true);
+    try app.prepareLayout(80);
+    try std.testing.expectEqual(@as(usize, 3), app.rendered_rows.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, app.rendered_rows.items[1].plain, "  ○ echo nested"));
+
+    app.setShowTools(false);
+    try app.prepareLayout(80);
+    const hidden_version = app.version;
+    child.state = .failed;
+    child.exit_code = 3;
+    _ = try app.upsertToolCard(child_idx, try child.clone(allocator));
+    try std.testing.expectEqual(hidden_version, app.version);
+    try app.prepareLayout(80);
+    try std.testing.expectEqual(@as(usize, 2), app.rendered_rows.items.len);
+
+    app.setShowTools(true);
+    try app.prepareLayout(80);
+    try std.testing.expectEqual(@as(usize, 3), app.rendered_rows.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, app.rendered_rows.items[1].plain, "  ● echo nested"));
+    try std.testing.expect(std.mem.indexOf(u8, app.rendered_rows.items[1].plain, "exit 3") != null);
+    try std.testing.expect(std.mem.startsWith(u8, app.rendered_rows.items[0].plain, "λ Run checks"));
+    try std.testing.expect(std.mem.startsWith(u8, app.rendered_rows.items[2].plain, "$ Standalone check"));
+
+    child.state = .running;
+    child.exit_code = null;
+    child.command = @constCast("echo another nested call");
+    _ = try app.upsertToolCard(null, try child.clone(allocator));
+    try app.prepareLayout(80);
+    try std.testing.expectEqual(@as(usize, 4), app.rendered_rows.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, app.rendered_rows.items[3].plain, "  ○ echo another nested call"));
 }
 
 test "hidden reasoning updates and unchanged model/effort labels do not invalidate layout or meta_revision" {

@@ -18,6 +18,7 @@ pub const Key = enum {
     tool_cards,
     tool_card_lines,
     thinking,
+    show_tools,
     effort,
     provider,
     model,
@@ -46,6 +47,7 @@ pub const RawConfig = struct {
     tool_cards: ?[]const u8 = null,
     tool_card_lines: ?usize = null,
     thinking: ?bool = null,
+    show_tools: ?bool = null,
     tool_reasoning: ?[]const u8 = null,
     tool_reasoning_lines: ?usize = null,
     reasoning: ?bool = null,
@@ -62,6 +64,7 @@ pub const LoadedConfig = struct {
     tool_cards: ?ToolReasoningMode = null,
     tool_card_lines: ?usize = null,
     thinking: ?bool = null,
+    show_tools: ?bool = null,
     effort: ?ReasoningEffort = null,
     provider: ?[]u8 = null,
     model: ?[]u8 = null,
@@ -240,7 +243,7 @@ pub fn validateKeyValue(key: []const u8, value: []const u8) UpdateError!void {
         .layout => LayoutMode.parse(value) != null,
         .tool_cards => ToolReasoningMode.parse(value) != null,
         .tool_card_lines => parseToolCardLines(value) != null,
-        .thinking => parseBoolSetting(value) != null,
+        .thinking, .show_tools => parseBoolSetting(value) != null,
         .effort => parseEffortSetting(value) != .invalid,
         .provider => std.ascii.eqlIgnoreCase(value, "chatgpt") or
             std.ascii.eqlIgnoreCase(value, "openai") or
@@ -286,6 +289,7 @@ pub fn setKeyInFile(
         .tool_cards => current.tool_cards = if (maybe_value) |v| ToolReasoningMode.parse(v) else null,
         .tool_card_lines => current.tool_card_lines = if (maybe_value) |v| parseToolCardLines(v) else null,
         .thinking => current.thinking = if (maybe_value) |v| parseBoolSetting(v) else null,
+        .show_tools => current.show_tools = if (maybe_value) |v| parseBoolSetting(v) else null,
         .effort => current.effort = if (maybe_value) |v| switch (parseEffortSetting(v)) {
             .level => |effort| effort,
             .default, .invalid => null,
@@ -317,6 +321,7 @@ fn writeConfigFile(
         .tool_cards = if (cfg.tool_cards) |m| m.name() else null,
         .tool_card_lines = cfg.tool_card_lines,
         .thinking = cfg.thinking,
+        .show_tools = cfg.show_tools,
         .effort = if (cfg.effort) |e| e.name() else null,
         .provider = cfg.provider,
         .model = cfg.model,
@@ -370,6 +375,9 @@ fn mergeLayer(
     }
     if (src.thinking) |show| {
         dst.thinking = show;
+    }
+    if (src.show_tools) |show| {
+        dst.show_tools = show;
     }
     if (src.effort) |raw| {
         switch (parseEffortSetting(raw)) {
@@ -532,6 +540,7 @@ test "setKeyInFile persists valid keys, preserves sibling keys, unsets cleanly, 
     try setKeyInFile(allocator, io, cfg_path, "tool_cards", "codeshape");
     try setKeyInFile(allocator, io, cfg_path, "tool_card_lines", "3");
     try setKeyInFile(allocator, io, cfg_path, "thinking", "on");
+    try setKeyInFile(allocator, io, cfg_path, "show_tools", "true");
     try setKeyInFile(allocator, io, cfg_path, "effort", "max");
     try setKeyInFile(allocator, io, cfg_path, "model", "gpt-6.2-sol");
     try std.testing.expectError(error.InvalidValue, setKeyInFile(allocator, io, cfg_path, "tool_cards", "bogus"));
@@ -545,18 +554,26 @@ test "setKeyInFile persists valid keys, preserves sibling keys, unsets cleanly, 
     try std.testing.expectEqual(ToolReasoningMode.codeshape, after_set.tool_cards.?);
     try std.testing.expectEqual(@as(usize, 3), after_set.tool_card_lines.?);
     try std.testing.expectEqual(true, after_set.thinking.?);
+    try std.testing.expectEqual(true, after_set.show_tools.?);
     try std.testing.expectEqual(ReasoningEffort.max, after_set.effort.?);
     try std.testing.expectEqualStrings("gpt-6.2-sol", after_set.model.?);
 
     try setKeyInFile(allocator, io, cfg_path, "model", null);
     try setKeyInFile(allocator, io, cfg_path, "tool_card_lines", null);
     try setKeyInFile(allocator, io, cfg_path, "thinking", null);
+    try setKeyInFile(allocator, io, cfg_path, "show_tools", "off");
     try setKeyInFile(allocator, io, cfg_path, "effort", "default");
     const after_unset = try load(allocator, io, .{ .cwd = root_buf[0..root_len] });
     defer after_unset.deinit(allocator);
     try std.testing.expectEqual(ToolReasoningMode.codeshape, after_unset.tool_cards.?);
     try std.testing.expect(after_unset.tool_card_lines == null);
     try std.testing.expect(after_unset.thinking == null);
+    try std.testing.expectEqual(false, after_unset.show_tools.?);
+    try std.testing.expectError(error.InvalidValue, setKeyInFile(allocator, io, cfg_path, "show_tools", "maybe"));
+    try setKeyInFile(allocator, io, cfg_path, "show_tools", null);
+    const after_unset_show_tools = try load(allocator, io, .{ .cwd = root_buf[0..root_len] });
+    defer after_unset_show_tools.deinit(allocator);
+    try std.testing.expect(after_unset_show_tools.show_tools == null);
     try std.testing.expect(after_unset.effort == null);
     try std.testing.expect(after_unset.model == null);
 }

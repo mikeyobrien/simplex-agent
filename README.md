@@ -128,10 +128,13 @@ Configure external MCP servers in `~/.simplex/mcp.json`, `.mcp.json`, or `.simpl
 | `/provider`, `/models`, `/model <id>` | Switch provider, browse catalogs, and select a model |
 | `/effort <level>`, `/thinking [on\|off]` | Adjust reasoning effort and model thinking visibility |
 | `/layout <mode>`, `/tool-cards <mode>` | Switch prose (`codeshape`, `calm`, `clauses`, `plain`) and tool-card (`compact`, `codeshape`) layouts |
+| `/show_tools [true\|false]` | Show or hide nested codemode tool cards (hidden by default); omit the value to toggle |
 | `/mcp` | Inspect, refresh, list tools on, or stop lazy MCP servers |
 | `/recall <query>` | Search past workspace sessions from the local journal |
 | `/hotspots`, `/stats [session\|project\|global]` | View workspace activity and read-only session telemetry |
 | `/config`, `/status`, `/clear`, `/help` | Manage settings, inspect session state, start fresh, or list commands |
+
+Use `/config set show_tools true` to keep nested cards visible across restarts.
 
 ## Further reading
 
