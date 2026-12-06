@@ -5,6 +5,7 @@ const annotations_mod = @import("annotations.zig");
 const codeshape = @import("../codeshape/codeshape.zig");
 const composer_mod = @import("composer.zig");
 const DelegationQueued = @import("../orchestrator/queued.zig").Queued;
+const side_rail = @import("side_rail.zig");
 const delegation_ui = @import("delegation_ui.zig");
 const orchestrator_store = @import("../orchestrator/store.zig");
 const scroll_mod = @import("scroll.zig");
@@ -137,6 +138,7 @@ pub const Layout = struct {
     history_rows: usize,
     first_message_row: usize,
     work_row: ?usize = null,
+    drawer_start: ?usize = null,
     slash_rows: usize = 0,
     separator_row: ?usize,
     prompt_start_row: usize,
@@ -172,6 +174,7 @@ pub const FrameStateKey = struct {
 pub const FrameGeometry = struct {
     window: Window,
     layout: Layout,
+    dock: side_rail.Dock = .{},
     first_visible_row: usize,
     rows_below_viewport: usize,
     composer_layout: ?composer_mod.FrameLayout = null,
@@ -242,6 +245,7 @@ pub const OverlayActionResult = struct {
 const StreamBlockCache = struct {
     entry_index: usize = 0,
     width: usize = 0,
+    prose_measure: ?usize = null,
     color: bool = true,
     layout_mode: LayoutMode = .codeshape,
     stable_text: []u8 = &.{},
@@ -325,6 +329,7 @@ pub const App = struct {
     selection: ?DragSelection = null,
     rendered_rows: std.ArrayList(RenderedRow) = .empty,
     rendered_width: usize = 0,
+    rendered_prose_measure: ?usize = null,
     rendered_version: u64 = 0,
     rendered_entry_count: usize = 0,
     needs_full_layout: bool = true,
@@ -366,6 +371,8 @@ pub const App = struct {
     focused_link: ?delegation_ui.LinkAnchor = null,
     overlay: delegation_ui.Overlay = .none,
     rendered_overlay: ?delegation_ui.RenderedOverlay = null,
+    rail: side_rail.State = .{},
+    drawer_open: bool = false,
     work_row_text: ?[]u8 = null,
     work_row_width: usize = 0,
     work_cue_revision: u64 = 0,
@@ -723,9 +730,29 @@ pub const App = struct {
             return self.handleOverlayClick(window, row, col);
         }
 
+        const dock = self.workDock(window.cols);
+        const offset = dock.chatOffset();
+        if (action == .press and col < offset) {
+            if (col >= dock.cols) return self.clearSelection();
+            const view = side_rail.View.init(dock.mode, window.rows, self.work_projection);
+            return switch (view.rowAt(self.rail, row)) {
+                .job => |job| self.selectRailJob(window, dock.mode, job.entry) catch false,
+                else => self.clearSelection(),
+            };
+        }
+        if (col < offset and action != .release) return false;
+        const chat_col = col -| offset;
         switch (action) {
             .press => {
                 const layout = self.layoutFor(window);
+                if (layout.drawer_start) |start| {
+                    if (row >= start and row < start + side_rail.drawer_rows) {
+                        if (row == start + side_rail.drawer_rows - 1) {
+                            return self.handleDrawerClick(window, chat_col) catch false;
+                        }
+                        return false;
+                    }
+                }
                 if (layout.work_row) |wr| {
                     if (row == wr) {
                         self.openWorkList(window) catch return false;
@@ -741,7 +768,7 @@ pub const App = struct {
                 }
                 if (self.renderedIndexAt(window, row)) |rendered_index| {
                     for (self.rendered_links.items) |span| {
-                        if (span.contains(rendered_index, col)) {
+                        if (span.contains(rendered_index, chat_col)) {
                             const id_copy = self.allocator.dupe(u8, span.delegation_id) catch return false;
                             defer self.allocator.free(id_copy);
                             const anchor = self.captureChatReturnAnchorForLink(window, span.entry_index, span.occurrence_index, rendered_index);
@@ -762,7 +789,7 @@ pub const App = struct {
                 const entry_index = target.entry_index orelse return self.clearSelection();
                 const plain_cols = displayWidth(target.plain);
                 if (plain_cols == 0) return self.clearSelection();
-                const clamped_col = @min(col, plain_cols - 1);
+                const clamped_col = @min(chat_col, plain_cols - 1);
 
                 _ = self.dismissSlashMenu();
                 self.selection = .{
@@ -783,7 +810,7 @@ pub const App = struct {
                 if (target.entry_index != sel.entry_index) return false;
 
                 const plain_cols = displayWidth(target.plain);
-                const clamped_col = if (plain_cols > 0) @min(col, plain_cols - 1) else 0;
+                const clamped_col = if (plain_cols > 0) @min(chat_col, plain_cols - 1) else 0;
                 if (sel.focus_row == rendered_index and sel.focus_col == clamped_col) return false;
 
                 sel.focus_row = rendered_index;
@@ -799,7 +826,7 @@ pub const App = struct {
                     if (target.entry_index == sel.entry_index) {
                         const plain_cols = displayWidth(target.plain);
                         sel.focus_row = rendered_index;
-                        sel.focus_col = if (plain_cols > 0) @min(col, plain_cols - 1) else 0;
+                        sel.focus_col = if (plain_cols > 0) @min(chat_col, plain_cols - 1) else 0;
                     }
                 }
                 sel.dragging = false;
@@ -918,18 +945,20 @@ pub const App = struct {
     }
 
     pub fn prepareLayout(self: *App, width: usize) error{OutOfMemory}!void {
-        const safe_width = @max(width, 1);
-        try self.refreshWorkRow(safe_width);
-        if (self.rendered_width == safe_width and self.rendered_version == self.version and !self.needs_full_layout) {
+        _ = try self.updateWorkCue(@max(width, 1));
+        const safe_width = self.chatWindow(.{ .cols = width }).cols;
+        const prose_measure: ?usize = if (self.assistant_mode and width >= side_rail.compact_min) side_rail.prose_measure else null;
+        const measure_changed = self.rendered_prose_measure != prose_measure;
+        if (self.rendered_width == safe_width and !measure_changed and self.rendered_version == self.version and !self.needs_full_layout) {
             return;
         }
 
-        const full_rebuild = self.needs_full_layout or
+        const full_rebuild = self.needs_full_layout or measure_changed or
             self.rendered_width != safe_width or
             self.rendered_entry_count > self.entries.items.len;
 
         if (full_rebuild) {
-            if (self.rendered_width != safe_width) {
+            if (self.rendered_width != safe_width or measure_changed) {
                 self.selection = null;
             }
             self.clearRenderedRows();
@@ -937,6 +966,8 @@ pub const App = struct {
             self.auto_anchor_row = null;
             self.auto_anchor_end = null;
         }
+
+        self.rendered_prose_measure = prose_measure;
 
         var entry_notes: std.ArrayList(Annotation) = .empty;
         defer entry_notes.deinit(self.allocator);
@@ -973,10 +1004,11 @@ pub const App = struct {
             const base_rows = if (entry.kind == .delegation_queued)
                 try self.formatDelegationQueued(entry_index, entry.text, queued_link, safe_width)
             else if (entry.kind == .assistant_prose and std.mem.indexOf(u8, entry.text, "[[delegation:") != null) blk: {
-                maybe_prep = try delegation_ui.preprocessAssistantProse(self.allocator, entry.text, self.delegation_store, safe_width);
+                maybe_prep = try delegation_ui.preprocessAssistantProse(self.allocator, entry.text, self.delegation_store, @min(safe_width, prose_measure orelse safe_width));
                 break :blk try codeshape.formatProseStyled(self.allocator, maybe_prep.?.text, safe_width, .{
                     .color = self.color,
                     .layout = self.layout_mode,
+                    .prose_measure = prose_measure,
                 });
             } else try self.formatEntry(entry_index, &self.entries.items[entry_index], safe_width);
             defer codeshape.freeRows(self.allocator, base_rows);
@@ -1131,12 +1163,14 @@ pub const App = struct {
             return codeshape.formatProseStyled(self.allocator, text, width, .{
                 .color = self.color,
                 .layout = self.layout_mode,
+                .prose_measure = self.rendered_prose_measure,
             });
         }
 
         const cache_matches = self.stream_cache.active and
             self.stream_cache.entry_index == entry_index and
             self.stream_cache.width == width and
+            self.stream_cache.prose_measure == self.rendered_prose_measure and
             self.stream_cache.color == self.color and
             self.stream_cache.layout_mode == self.layout_mode and
             self.stream_cache.stable_text.len <= stable_end and
@@ -1146,6 +1180,7 @@ pub const App = struct {
             self.stream_cache.reset(self.allocator);
             self.stream_cache.entry_index = entry_index;
             self.stream_cache.width = width;
+            self.stream_cache.prose_measure = self.rendered_prose_measure;
             self.stream_cache.color = self.color;
             self.stream_cache.layout_mode = self.layout_mode;
             self.stream_cache.active = true;
@@ -1157,6 +1192,7 @@ pub const App = struct {
             const delta_rows = try codeshape.formatProseStyled(self.allocator, delta_text, width, .{
                 .color = self.color,
                 .layout = self.layout_mode,
+                .prose_measure = self.rendered_prose_measure,
             });
             errdefer codeshape.freeRows(self.allocator, delta_rows);
 
@@ -1183,6 +1219,7 @@ pub const App = struct {
             try codeshape.formatProseStyled(self.allocator, tail_text, width, .{
                 .color = self.color,
                 .layout = self.layout_mode,
+                .prose_measure = self.rendered_prose_measure,
             })
         else
             try self.allocator.alloc([]u8, 0);
@@ -1217,6 +1254,7 @@ pub const App = struct {
         const rows = try codeshape.formatProseStyled(self.allocator, text, width, .{
             .color = self.color,
             .layout = self.layout_mode,
+            .prose_measure = self.rendered_prose_measure,
         });
         if (!self.color) return rows;
         errdefer codeshape.freeRows(self.allocator, rows);
@@ -1278,6 +1316,7 @@ pub const App = struct {
         const plain_rows = try codeshape.formatProseStyled(self.allocator, text, width, .{
             .color = self.color,
             .layout = self.layout_mode,
+            .prose_measure = self.rendered_prose_measure,
             .first_prefix = user_gutter,
             .rest_prefix = user_gutter,
         });
@@ -1319,6 +1358,10 @@ pub const App = struct {
 
     fn captureViewportAnchor(self: *App, window: Window) ViewportAnchor {
         self.prepareLayout(window.cols) catch {};
+        return self.capturePreparedViewportAnchor(window);
+    }
+
+    fn capturePreparedViewportAnchor(self: *const App, window: Window) ViewportAnchor {
         const layout = self.layoutFor(window);
         const total = self.rendered_rows.items.len;
         const first = self.firstVisibleRow(layout.history_rows);
@@ -1401,6 +1444,10 @@ pub const App = struct {
 
     pub fn resize(self: *App, old_window: Window, new_window: Window) void {
         const anchor = self.captureViewportAnchor(old_window);
+        if (self.drawer_open and self.layoutFor(new_window).drawer_start == null) {
+            self.drawer_open = false;
+            self.rail.selected = null;
+        }
         self.restoreViewportAnchor(new_window, anchor);
     }
 
@@ -1483,11 +1530,19 @@ pub const App = struct {
         return self.firstVisibleRow(layout.history_rows);
     }
 
-    pub fn frameGeometry(self: *App, window: Window) FrameGeometry {
-        self.last_window = window;
+    pub fn frameGeometry(self: *App, terminal: Window) FrameGeometry {
+        self.last_window = terminal;
         if (self.overlay.isActive()) {
-            self.prepareOverlay(window) catch {};
+            self.prepareOverlay(terminal) catch {};
+            return .{
+                .window = terminal,
+                .layout = self.layoutFor(terminal),
+                .first_visible_row = 0,
+                .rows_below_viewport = 0,
+            };
         }
+        const dock = self.workDock(terminal.cols);
+        const window = self.chatWindow(terminal);
         var composer_layout: ?composer_mod.FrameLayout = null;
         const prompt_rows: usize = if (window.rows <= 3 or self.hasSelection() or self.composer.isEmpty())
             1
@@ -1500,13 +1555,14 @@ pub const App = struct {
         };
 
         const attachment_rows: usize = @intFromBool(window.rows >= 4 and !self.hasSelection() and self.pendingImages().len != 0);
-        const layout = self.layoutForWithPromptRows(window, prompt_rows + attachment_rows);
+        const layout = self.layoutForWithPromptRows(window, dock, prompt_rows + attachment_rows);
         const first_visible = self.firstVisibleRow(layout.history_rows);
         const total = self.rendered_rows.items.len;
         const rows_below = total -| (first_visible + layout.history_rows);
         return .{
             .window = window,
             .layout = layout,
+            .dock = dock,
             .first_visible_row = first_visible,
             .rows_below_viewport = rows_below,
             .composer_layout = composer_layout,
@@ -1553,8 +1609,19 @@ pub const App = struct {
         if (layout.work_row) |work_row| {
             if (row == work_row) return self.work_row_text orelse "";
         }
+        if (layout.drawer_start) |start| {
+            if (row >= start and row < start + side_rail.drawer_rows) {
+                var arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer arena.deinit();
+                const entry = self.selectedRailEntry() orelse return "";
+                const line = side_rail.drawerRow(arena.allocator(), entry, row - start, @min(window.cols, max_line / 4), self.color) catch return "";
+                var scratch = FixedLine{ .buf = &self.scratch };
+                scratch.append(line);
+                return scratch.written();
+            }
+        }
         if (layout.slash_rows > 0) {
-            const end = layout.work_row orelse layout.separator_row.?;
+            const end = layout.drawer_start orelse layout.work_row orelse layout.separator_row.?;
             const start = end - layout.slash_rows;
             if (row >= start) return self.slashMenuRow(window.cols, layout.slash_rows, row - start);
         }
@@ -1939,7 +2006,7 @@ pub const App = struct {
 
     pub fn isChatMultiline(self: *const App, window: Window) bool {
         if (self.hasSelection() or self.composer.isEmpty()) return false;
-        return self.composer.visualLineCount(chatPromptAvailableCols(window.cols)) > 1;
+        return self.composer.visualLineCount(chatPromptAvailableCols(self.chatWindow(window).cols)) > 1;
     }
 
     fn promptRowCount(self: *const App, window: Window) usize {
@@ -1952,7 +2019,10 @@ pub const App = struct {
 
     pub fn promptCursorPos(self: *App, window: Window) CursorPos {
         if (window.rows == 0) return .{ .row = 1, .col = 1 };
-        return self.promptCursorPosInFrame(self.frameGeometry(window));
+        const geom = self.frameGeometry(window);
+        var cursor = self.promptCursorPosInFrame(geom);
+        cursor.col += geom.dock.chatOffset();
+        return cursor;
     }
 
     fn activePromptPrefix(self: *const App) []const u8 {
@@ -2192,7 +2262,7 @@ pub const App = struct {
 
     pub fn moveCursorVertical(self: *App, window: Window, delta: isize) bool {
         if (self.hasSelection()) return false;
-        return self.composer.moveVertical(chatPromptAvailableCols(window.cols), delta);
+        return self.composer.moveVertical(chatPromptAvailableCols(self.chatWindow(window).cols), delta);
     }
 
     pub fn recordPromptHistory(self: *App, text: []const u8) error{OutOfMemory}!bool {
@@ -2686,9 +2756,10 @@ pub const App = struct {
         return index;
     }
 
-    fn layoutFor(self: *const App, window: Window) Layout {
+    fn layoutFor(self: *const App, terminal: Window) Layout {
+        const window = self.chatWindow(terminal);
         const attachment_rows: usize = @intFromBool(window.rows >= 4 and !self.hasSelection() and self.pendingImages().len != 0);
-        return self.layoutForWithPromptRows(window, self.promptRowCount(window) + attachment_rows);
+        return self.layoutForWithPromptRows(window, self.workDock(terminal.cols), self.promptRowCount(window) + attachment_rows);
     }
 
     fn menuRowCount(matches: usize, available: usize) usize {
@@ -2697,7 +2768,7 @@ pub const App = struct {
         return @min(available, visible + 1);
     }
 
-    fn layoutForWithPromptRows(self: *const App, window: Window, desired_prompt_rows: usize) Layout {
+    fn layoutForWithPromptRows(self: *const App, window: Window, dock: side_rail.Dock, desired_prompt_rows: usize) Layout {
         const bottom_separator_row: ?usize = if (window.rows >= 3) window.rows - 1 else null;
         const prompt_end_row = bottom_separator_row orelse window.rows;
         const prompt_rows = @min(desired_prompt_rows, prompt_end_row);
@@ -2715,8 +2786,12 @@ pub const App = struct {
         }
 
         const separator_row = prompt_start_row - 1;
-        const work_row: ?usize = if (self.work_row_text != null and separator_row >= 1) separator_row - 1 else null;
-        const menu_end = work_row orelse separator_row;
+        const work_row: ?usize = if (dock.mode == .hidden and self.work_row_text != null and separator_row >= 1) separator_row - 1 else null;
+        const drawer_start: ?usize = if (dock.mode == .wide and self.drawer_open and self.selectedRailEntry() != null and separator_row > side_rail.drawer_rows)
+            separator_row - side_rail.drawer_rows
+        else
+            null;
+        const menu_end = drawer_start orelse work_row orelse separator_row;
         const menu_rows = if (self.hasCurrentSlashMenu()) menuRowCount(self.slash_commands.len, menu_end -| 1) else 0;
         const content_rows = menu_end - menu_rows;
         const total_visual_rows = self.rendered_rows.items.len;
@@ -2735,6 +2810,7 @@ pub const App = struct {
             .history_rows = history_rows,
             .first_message_row = header_rows + history_rows - visible_rows,
             .work_row = work_row,
+            .drawer_start = drawer_start,
             .slash_rows = menu_rows,
             .separator_row = separator_row,
             .prompt_start_row = prompt_start_row,
@@ -2781,6 +2857,7 @@ pub const App = struct {
         if (self.assistant_mode != enabled) {
             _ = self.dismissSlashMenu();
             self.assistant_mode = enabled;
+            self.drawer_open = false;
             self.meta_revision += 1;
         }
     }
@@ -2791,6 +2868,8 @@ pub const App = struct {
         self.clearWorkUndo();
         self.clearProjectTask();
         self.delegation_store = store;
+        self.rail.selected = null;
+        self.drawer_open = false;
         self.work_row_store_version = 0;
         self.needs_full_layout = true;
         self.version += 1;
@@ -2819,6 +2898,105 @@ pub const App = struct {
     fn clearWorkUndo(self: *App) void {
         if (self.work_undo) |receipt| receipt.deinit(self.allocator);
         self.work_undo = null;
+    }
+
+    pub fn workDock(self: *const App, cols: usize) side_rail.Dock {
+        return side_rail.dock(cols, self.assistant_mode, self.rail.visibility, self.work_projection);
+    }
+
+    pub fn workProjectionCurrent(self: *const App) bool {
+        const store = self.delegation_store orelse return true;
+        const projection = self.work_projection orelse return false;
+        return projection.version == store.currentVersion();
+    }
+
+    fn chatWindow(self: *const App, terminal: Window) Window {
+        return .{ .rows = terminal.rows, .cols = @max(1, terminal.cols -| self.workDock(terminal.cols).chatOffset()) };
+    }
+
+    pub fn toggleWorkRail(self: *App, window: Window) bool {
+        if (!self.assistant_mode) return false;
+        const anchor = self.captureViewportAnchor(window);
+        const dock = self.workDock(window.cols);
+        self.rail.visibility = if (dock.mode != .hidden or self.rail.visibility == .pinned) .collapsed else .pinned;
+        self.drawer_open = false;
+        self.rail.selected = null;
+        self.work_cue_revision += 1;
+        self.restoreViewportAnchor(window, anchor);
+        return true;
+    }
+
+    pub fn scrollWorkRail(self: *App, window: Window, row: usize, col: usize, delta: isize) ?bool {
+        if (self.hasOverlay()) return null;
+        const dock = self.workDock(window.cols);
+        if (col >= dock.chatOffset()) return null;
+        if (col == dock.cols) return false;
+        const view = side_rail.View.init(dock.mode, window.rows, self.work_projection);
+        if (!view.scroll(&self.rail, row, delta)) return false;
+        self.work_cue_revision += 1;
+        return true;
+    }
+
+    fn selectedRailEntry(self: *const App) ?orchestrator_store.WorkEntry {
+        const selected = self.rail.selected orelse return null;
+        const work = self.work_projection orelse return null;
+        for (work.entries) |entry| {
+            if (entry.numeric_id == selected) return entry;
+        }
+        return null;
+    }
+
+    fn selectRailJob(self: *App, window: Window, mode: side_rail.Mode, entry: orchestrator_store.WorkEntry) error{OutOfMemory}!bool {
+        _ = self.clearSelection();
+        _ = self.dismissSlashMenu();
+        const anchor = self.capturePreparedViewportAnchor(window);
+        self.rail.selected = entry.numeric_id;
+        self.drawer_open = mode == .wide;
+        self.work_cue_revision += 1;
+        if (self.layoutFor(window).drawer_start != null) {
+            self.restoreViewportAnchor(window, anchor);
+            return true;
+        }
+        self.drawer_open = false;
+        var state = delegation_ui.WorkListState{ .return_anchor = .{
+            .entry_index = anchor.entry_index,
+            .relative_row_offset = anchor.row_offset,
+            .was_at_bottom = anchor.was_at_bottom,
+            .was_auto = anchor.was_auto,
+            .from_work_list = false,
+        } };
+        errdefer state.deinit(self.allocator);
+        state.tab = if (entry.obligation != null) .now else if (entry.recent) .recent else .projects;
+        if (state.tab == .projects) try state.openRepo(self.allocator, entry.target_root);
+        try state.mark(false).select(self.allocator, .{ .job = entry.id });
+        self.clearProjectTask();
+        self.overlay = .{ .work_list = state };
+        self.overlay_revision += 1;
+        return true;
+    }
+
+    pub fn closeWorkDrawer(self: *App, window: Window) bool {
+        if (!self.drawer_open) return false;
+        const anchor = self.capturePreparedViewportAnchor(window);
+        self.drawer_open = false;
+        self.rail.selected = null;
+        self.work_cue_revision += 1;
+        self.restoreViewportAnchor(window, anchor);
+        return true;
+    }
+
+    fn handleDrawerClick(self: *App, window: Window, col: usize) error{OutOfMemory}!bool {
+        const entry = self.selectedRailEntry() orelse return false;
+        const action = side_rail.actionAt(entry, col) orelse return false;
+        const id = try self.allocator.dupe(u8, entry.id);
+        defer self.allocator.free(id);
+        _ = try self.openTranscriptPeek(window, id, false, null);
+        switch (action) {
+            .steer => _ = try self.handleOverlayKey(window, .{ .char = 's' }),
+            .answer => _ = try self.handleOverlayKey(window, .{ .char = 'a' }),
+            .transcript => {},
+        }
+        return true;
     }
 
     pub fn workUndoDeadline(self: *const App) ?i64 {
@@ -2859,29 +3037,37 @@ pub const App = struct {
 
     pub fn refreshDelegations(self: *App, now_ms: i64) bool {
         const expired = self.expireWorkUndo(now_ms);
-        const previous = self.work_row_store_version;
-        const width = if (self.last_window) |window| window.cols else 80;
-        const changed = self.updateWorkCue(width) catch return expired;
+        const window = self.last_window orelse Window{};
+        const prior_offset = self.workDock(window.cols).chatOffset();
+        const prior_drawer = self.layoutFor(window).drawer_start;
+        const anchor = self.capturePreparedViewportAnchor(window);
+        const changed = self.updateWorkCue(window.cols) catch return expired;
+        if (prior_offset != self.workDock(window.cols).chatOffset() or prior_drawer != self.layoutFor(window).drawer_start) {
+            if (self.layoutFor(window).drawer_start == null) {
+                self.drawer_open = false;
+                self.rail.selected = null;
+            }
+            self.restoreViewportAnchor(window, anchor);
+        }
         const tasks_changed = self.collectProjectRead();
-        const overlay_changed = self.overlay.isActive() and previous != self.work_row_store_version;
-        if (overlay_changed) self.overlay_revision += 1;
-        return expired or changed or overlay_changed or tasks_changed;
-    }
-
-    fn refreshWorkRow(self: *App, width: usize) error{OutOfMemory}!void {
-        _ = try self.updateWorkCue(width);
+        return expired or changed or tasks_changed;
     }
 
     fn updateWorkCue(self: *App, width: usize) error{OutOfMemory}!bool {
         try self.refreshWorkProjection();
         const version = if (self.work_projection) |projection| projection.version else 0;
         if (self.work_row_store_version == version and self.work_row_width == width) return false;
+        const version_changed = self.work_row_store_version != version;
+        const rail_changed = version_changed and self.workDock(width).mode != .hidden;
+        const overlay_changed = version_changed and self.hasOverlay();
         const next = if (self.work_projection) |projection| try delegation_ui.formatWorkCue(self.allocator, projection, width, self.color) else null;
         self.work_row_width = width;
         self.work_row_store_version = version;
+        if (overlay_changed) self.overlay_revision += 1;
         if (std.mem.eql(u8, self.work_row_text orelse "", next orelse "")) {
             if (next) |row| self.allocator.free(row);
-            return false;
+            if (rail_changed) self.work_cue_revision += 1;
+            return rail_changed or overlay_changed;
         }
         if (self.work_row_text) |old| self.allocator.free(old);
         self.work_row_text = next;
@@ -2964,10 +3150,10 @@ pub const App = struct {
         if (!self.overlay.isActive()) return;
         const store = self.delegation_store orelse return;
         _ = self.collectProjectRead();
+        _ = try self.updateWorkCue(window.cols);
         if (self.work_overlay_geometry) |cache| {
             if (std.meta.eql(cache.window, window) and cache.revision == self.overlay_revision and cache.color == self.color) return;
         }
-        try self.refreshWorkProjection();
         if (self.rendered_overlay) |old| {
             old.deinit(self.allocator);
             self.rendered_overlay = null;
@@ -3041,6 +3227,7 @@ pub const App = struct {
 
     pub fn openWorkList(self: *App, window: Window) error{OutOfMemory}!void {
         _ = self.dismissSlashMenu();
+        _ = self.closeWorkDrawer(window);
         if (self.overlay.isActive()) {
             if (self.overlay == .work_list and !self.overlayAcceptsText()) {
                 _ = self.closeOverlay(window);
@@ -3068,6 +3255,7 @@ pub const App = struct {
         defer if (maybe_tr) |tr| tr.deinit(self.allocator);
 
         _ = self.dismissSlashMenu();
+        _ = self.closeWorkDrawer(window);
         var anchor = anchor_override orelse switch (self.overlay) {
             .none => self.captureChatReturnAnchorGeneral(window),
             .work_list => |wl| wl.return_anchor,
@@ -5350,4 +5538,32 @@ test "Quick-Jump opens a canonical project with TASKS verification and Recent re
     try std.testing.expect(!(try app.handleOverlayKey(window, .{ .char = 'd' })).mutated_store);
     _ = try app.handleOverlayKey(window, .escape);
     try std.testing.expect(std.mem.find(u8, app.rowText(window, 3), "› Completed #3") != null);
+}
+
+test "Assistant caps prose without narrowing code and diffs in docked and idle wide chat" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    app.setColor(false);
+    app.setLayoutMode(.plain);
+    const prose = "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMN";
+    const code = "987654321098765432109876543210987654321098765432109876543210987654321098765432109876543210";
+    try app.appendEntry(.assistant_prose, prose ++ "\n\n\x60\x60\x60zig\n" ++ code ++ "\n\x60\x60\x60\n\n\x60\x60\x60diff\n+" ++ code ++ "\n\x60\x60\x60");
+    const window: Window = .{ .cols = 132, .rows = 20 };
+    for (0..2) |index| {
+        if (index == 1) try std.testing.expect(app.toggleWorkRail(window));
+        try app.prepareLayout(window.cols);
+        var fenced_lines: usize = 0;
+        var prose_lines: usize = 0;
+        for (app.rendered_rows.items) |row| {
+            if (std.mem.find(u8, row.plain, code) != null) fenced_lines += 1;
+            if (row.plain.len > 0 and std.ascii.isUpper(row.plain[0])) {
+                prose_lines += 1;
+                try std.testing.expect(displayWidth(row.plain) <= 76);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), fenced_lines);
+        try std.testing.expectEqual(@as(usize, 2), prose_lines);
+    }
 }

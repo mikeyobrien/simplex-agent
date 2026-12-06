@@ -1,3 +1,4 @@
+const side_rail = @import("side_rail.zig");
 const kitty = @import("kitty.zig");
 const std = @import("std");
 const app_mod = @import("app.zig");
@@ -65,6 +66,7 @@ const Placement = struct {
     entry_revision: u64,
     image_index: usize,
     row: usize,
+    col: usize,
     size: kitty.Size,
 };
 
@@ -139,7 +141,8 @@ pub const Screen = struct {
             self.last_state_key != null and std.meta.eql(self.last_state_key.?, current_key) and
             self.last_geom != null and
             app.rendered_entry_count == app.entries.items.len and
-            app.rendered_width == @max(window.cols, 1) and
+            app.workProjectionCurrent() and
+            app.rendered_width == @max(window.cols -| app.workDock(window.cols).chatOffset(), 1) and
             !app.needs_full_layout)
         {
             if (app.spinner_revision == self.last_spinner_revision) {
@@ -150,13 +153,17 @@ pub const Screen = struct {
             const sep_row = geom.layout.separator_row orelse return self.frame_buffer.items;
             if (sep_row < self.cached_rows.items.len) {
                 metrics.recordRowVisited();
-                const text = app.separatorLineInFrame(geom);
+                var arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer arena.deinit();
+                const rail = side_rail.View.init(geom.dock.mode, window.rows, app.work_projection);
+                const text = if (app.hasOverlay()) app.rowTextInFrame(geom, sep_row) else app.separatorLineInFrame(geom);
+                const composed = try compositeRow(arena.allocator(), app, geom, rail, sep_row, text);
                 const cached = &self.cached_rows.items[sep_row];
-                if (!cached.matches(text)) {
+                if (!cached.matches(composed)) {
                     var frame_started = false;
                     try self.beginFrame(&frame_started);
-                    try appendRow(self.allocator, &self.frame_buffer, sep_row, text, window.cols);
-                    try cached.store(self.allocator, text);
+                    try appendRow(self.allocator, &self.frame_buffer, sep_row, composed, window.cols);
+                    try cached.store(self.allocator, composed);
                     try appendCursorMove(self.allocator, &self.frame_buffer, self.cursor.?);
                     try self.frame_buffer.appendSlice(self.allocator, ansi.show_cursor ++ ansi.end_sync_update);
                 }
@@ -181,9 +188,13 @@ pub const Screen = struct {
             }
         }
 
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const rail = side_rail.View.init(geom.dock.mode, window.rows, app.work_projection);
         for (0..window.rows) |row_index| {
+            _ = arena.reset(.retain_capacity);
             metrics.recordRowVisited();
-            const text = app.rowTextInFrame(geom, row_index);
+            const text = try compositeRow(arena.allocator(), app, geom, rail, row_index, app.rowTextInFrame(geom, row_index));
             const cached = &self.cached_rows.items[row_index];
             const should_write = if (cleared_screen)
                 text.len > 0
@@ -225,11 +236,17 @@ pub const Screen = struct {
         defer next.deinit(self.allocator);
         for (0..geom.window.rows) |row| {
             const preview = app.inlineImageAt(geom, row) orelse continue;
-            var placement = Placement{ .entry_revision = preview.entry_revision, .image_index = preview.index, .row = row, .size = preview.size };
+            var placement = Placement{
+                .entry_revision = preview.entry_revision,
+                .image_index = preview.index,
+                .row = row,
+                .col = kitty.inlineImageColumn(geom.dock.chatOffset()),
+                .size = preview.size,
+            };
             if (!redraw_all) {
                 for (self.placements.items) |old| {
                     if (old.entry_revision == placement.entry_revision and old.image_index == placement.image_index and
-                        old.row == placement.row and std.meta.eql(old.size, placement.size))
+                        old.row == placement.row and old.col == placement.col and std.meta.eql(old.size, placement.size))
                     {
                         placement.id = old.id;
                         break;
@@ -250,7 +267,7 @@ pub const Screen = struct {
             if (placement.id != 0) continue;
             const preview = app.inlineImageAt(geom, placement.row).?;
             try self.beginFrame(frame_started);
-            try appendCursorMove(self.allocator, &self.frame_buffer, .{ .row = placement.row + 1, .col = 2 });
+            try appendCursorMove(self.allocator, &self.frame_buffer, .{ .row = placement.row + 1, .col = placement.col });
             placement.id = self.next_image_id;
             self.next_image_id = @max(self.next_image_id +% 1, 1);
             try kitty.appendPng(&self.frame_buffer, self.allocator, placement.id, placement.size, preview.attachment.bytes);
@@ -299,8 +316,14 @@ pub fn resumeAltScreen(io: std.Io) !void {
 pub fn leaveAltScreenAndPrintViewport(io: std.Io, app: *App, window: Window) !void {
     try writeStdout(io, ansi.disable_in_band_resize ++ ansi.disable_bracketed_paste ++ ansi.disable_mouse ++ ansi.show_cursor ++ ansi.leave_alt_screen);
 
+    try app.prepareLayout(window.cols);
+    const geom = app.frameGeometry(window);
+    const rail = side_rail.View.init(geom.dock.mode, window.rows, app.work_projection);
+    var arena = std.heap.ArenaAllocator.init(app.allocator);
+    defer arena.deinit();
     for (0..window.rows) |row| {
-        const line = app.rowText(window, row);
+        _ = arena.reset(.retain_capacity);
+        const line = try compositeRow(arena.allocator(), app, geom, rail, row, app.rowTextInFrame(geom, row));
         try writeStdout(io, line);
         if (codeshape.hasUnclosedHyperlink(line)) {
             try writeStdout(io, "\x1b]8;;\x1b\\");
@@ -323,7 +346,7 @@ fn promptCursorPositionInFrame(app: *App, geom: app_mod.FrameGeometry) CursorPos
     const pos = app.promptCursorPosInFrame(geom);
     return .{
         .row = pos.row,
-        .col = pos.col,
+        .col = pos.col + geom.dock.chatOffset(),
     };
 }
 
@@ -331,6 +354,75 @@ fn appendCursorMove(allocator: std.mem.Allocator, out: *std.ArrayList(u8), pos: 
     var buf: [32]u8 = undefined;
     const seq = try std.fmt.bufPrint(&buf, "\x1b[{d};{d}H", .{ pos.row, pos.col });
     try out.appendSlice(allocator, seq);
+}
+
+fn compositeRow(allocator: std.mem.Allocator, app: *const App, geom: app_mod.FrameGeometry, rail: side_rail.View, row: usize, chat: []const u8) ![]const u8 {
+    if (geom.dock.cols == 0) return chat;
+    const left = try side_rail.renderRow(allocator, rail.rowAt(app.rail, row), geom.dock.cols, app.rail.selected, app.color);
+    var out: std.ArrayList(u8) = .empty;
+    const used = try appendPaneCells(allocator, &out, left, geom.dock.cols);
+    try out.appendNTimes(allocator, ' ', geom.dock.cols - used);
+    try out.appendSlice(allocator, if (app.color) codeshape.palette.muted ++ "│\x1b[0m" else "│");
+    _ = try appendPaneCells(allocator, &out, chat, geom.window.cols);
+    return out.items;
+}
+
+fn appendPaneCells(allocator: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, cols: usize) !usize {
+    var index: usize = 0;
+    var used: usize = 0;
+    var styled = false;
+    var hyperlink = false;
+    while (index < text.len) {
+        const esc_len = codeshape.escapeSequenceLen(text, index);
+        if (esc_len != 0) {
+            const seq = text[index .. index + esc_len];
+            index += esc_len;
+            const osc = paneHyperlink(seq);
+            if (osc != .none) {
+                hyperlink = osc == .open;
+                try out.appendSlice(allocator, seq);
+            } else if (paneSgr(seq)) {
+                styled = !std.mem.eql(u8, seq, "\x1b[0m");
+                try out.appendSlice(allocator, seq);
+            }
+            continue;
+        }
+        if (text[index] < 0x20 or text[index] == 0x7f) {
+            index += 1;
+            continue;
+        }
+        const grapheme = codeshape.nextGrapheme(text, index);
+        if (grapheme.width > cols - used) break;
+        const bytes = text[index .. index + grapheme.len];
+        index += grapheme.len;
+        if (grapheme.width == 0) continue;
+        if (!std.unicode.utf8ValidateSlice(bytes)) {
+            try out.append(allocator, '?');
+        } else if (bytes.len == 2 and bytes[0] == 0xc2 and bytes[1] < 0xa0) {
+            try out.append(allocator, ' ');
+        } else {
+            try out.appendSlice(allocator, bytes);
+        }
+        used += grapheme.width;
+    }
+    if (hyperlink) try out.appendSlice(allocator, "\x1b]8;;\x1b\\");
+    if (styled) try out.appendSlice(allocator, "\x1b[0m");
+    return used;
+}
+
+fn paneSgr(seq: []const u8) bool {
+    if (!std.mem.startsWith(u8, seq, "\x1b[") or !std.mem.endsWith(u8, seq, "m")) return false;
+    for (seq[2 .. seq.len - 1]) |byte| {
+        if (!std.ascii.isDigit(byte) and byte != ';' and byte != ':') return false;
+    }
+    return true;
+}
+
+fn paneHyperlink(seq: []const u8) codeshape.Osc8Kind {
+    if (!std.mem.startsWith(u8, seq, "\x1b]8;")) return .none;
+    const end = if (std.mem.endsWith(u8, seq, "\x1b\\")) seq.len - 2 else if (std.mem.endsWith(u8, seq, "\x07")) seq.len - 1 else return .none;
+    for (seq[4..end]) |byte| if (byte < 0x20 or byte == 0x7f) return .none;
+    return codeshape.classifyOsc8(seq);
 }
 
 fn appendRow(allocator: std.mem.Allocator, out: *std.ArrayList(u8), row: usize, line: []const u8, cols: usize) !void {
@@ -769,4 +861,114 @@ test "inline image placements are reused, deleted off-screen, and rebuilt when v
     const cleared = try screen.renderFrame(&app, window);
     try std.testing.expect(std.mem.indexOf(u8, cleared, "\x1b_Ga=d,d=I,") != null);
     try std.testing.expect(std.mem.indexOf(u8, cleared, "\x1b_Ga=T,") == null);
+}
+
+test "Assistant Work composes three breakpoints without leaking text past either pane" {
+    const allocator = std.testing.allocator;
+    const store_mod = @import("../orchestrator/store.zig");
+    var store = store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    const job = try store.createJob(.{ .goal = "Trace startup", .title = "Wide 字界👋🏽 emoji title that does not fit the rail" });
+    defer job.deinit(allocator);
+    const running = (try store.claimNextQueued()).?;
+    defer running.deinit(allocator);
+    _ = try store.appendEvent(job.id, .progress, "Checking startup events");
+    const question = try store.createJob(.{ .goal = "Choose one" });
+    defer question.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(question.id, claimed.rev, .{ .question = "Which test should run?" });
+    const done = try store.createJob(.{ .goal = "Previous outcome" });
+    defer done.deinit(allocator);
+    const result = try store.cancelJob(done.id);
+    defer allocator.free(result);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+    const code = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ";
+    try app.appendEntry(.assistant_prose, "Chat begins here.\n\n\x60\x60\x60diff\n+" ++ code ++ "\n\x60\x60\x60");
+    _ = app.addPendingSlice("Composer draft");
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    for ([_]usize{ 84, 104, 132 }, [_]usize{ 0, 21, 33 }) |cols, rail_cols| {
+        const window = Window{ .rows = 24, .cols = cols };
+        const frame = try screen.renderFrame(&app, window);
+        const geom = screen.last_geom.?;
+        try std.testing.expectEqual(rail_cols, geom.dock.cols);
+        try std.testing.expectEqual(rail_cols == 0, geom.layout.work_row != null);
+        try std.testing.expectEqual(rail_cols == 33, std.mem.find(u8, frame, "Needs You") != null);
+        try std.testing.expectEqual(rail_cols == 33, std.mem.find(u8, frame, "Checking startup events") != null);
+        try std.testing.expectEqual(rail_cols == 33, std.mem.find(u8, frame, "Recent") != null);
+        for (screen.cached_rows.items[0..window.rows]) |row| {
+            const plain = try codeshape.stripAnsi(allocator, row.bytes.items);
+            defer allocator.free(plain);
+            try std.testing.expect(codeshape.displayWidth(plain) <= cols);
+            if (rail_cols != 0) {
+                const divider = std.mem.find(u8, plain, "│") orelse return error.MissingDivider;
+                try std.testing.expectEqual(rail_cols, codeshape.displayWidth(plain[0..divider]));
+                if (std.mem.find(u8, plain, "Chat begins here.")) |start| {
+                    try std.testing.expectEqual(rail_cols + 1, codeshape.displayWidth(plain[0..start]));
+                }
+            }
+        }
+        const prompt = screen.cached_rows.items[geom.layout.prompt_start_row].bytes.items;
+        try std.testing.expect(std.mem.find(u8, prompt, "Composer draft") != null);
+        try std.testing.expectEqual(@as(usize, if (rail_cols == 0) 17 else rail_cols + 18), screen.cursor.?.col);
+        try std.testing.expectEqualStrings("", try screen.renderFrame(&app, window));
+    }
+    _ = try store.appendEvent(job.id, .progress, "Startup trace verified");
+    try std.testing.expect(app.refreshDelegations(1000));
+    const updated = try screen.renderFrame(&app, .{ .cols = 132, .rows = 24 });
+    try std.testing.expect(std.mem.find(u8, updated, "Startup trace verified") != null);
+
+    const cancelled_active = try store.cancelJob(job.id);
+    defer allocator.free(cancelled_active);
+    const cancelled_question = try store.cancelJob(question.id);
+    defer allocator.free(cancelled_question);
+    try std.testing.expect(app.refreshDelegations(1001));
+    const idle = try screen.renderFrame(&app, .{ .cols = 132, .rows = 24 });
+    try std.testing.expect(std.mem.find(u8, idle, "│") == null);
+    try std.testing.expect(std.mem.find(u8, idle, "Chat begins here.") != null);
+}
+
+test "docked panes reject cursor motion and clip a wide grapheme before the divider" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    const allocator = std.testing.allocator;
+    const used = try appendPaneCells(allocator, &out, "\x1b[31mabc\x1b[1D界!", 4);
+    try out.appendNTimes(allocator, ' ', 4 - used);
+    try out.appendSlice(allocator, "│");
+    _ = try appendPaneCells(allocator, &out, "\u{0301}\r\t\x1b[2Dchat!", 4);
+    try std.testing.expectEqualStrings("\x1b[31mabc\x1b[0m │chat", out.items);
+}
+
+test "pinning and collapsing the Assistant rail rebuilds Kitty images at the new column" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    app.inline_images = true;
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    const window: Window = .{ .rows = 20, .cols = 132 };
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x20\x00\x00\x00\x20";
+    try app.appendUserWithImages("first", &.{.{ .format = .png, .bytes = png }});
+    _ = try screen.renderFrame(&app, window);
+    const start = screen.placements.items[0];
+    try std.testing.expectEqual(@as(usize, 2), start.col);
+    try std.testing.expect(app.toggleWorkRail(window));
+    const pinned = try screen.renderFrame(&app, window);
+    const moved = screen.placements.items[0];
+    try std.testing.expectEqual(start.row, moved.row);
+    try std.testing.expectEqual(@as(usize, 36), moved.col);
+    var command: [64]u8 = undefined;
+    const placement = try std.fmt.bufPrint(&command, "\x1b[{d};36H\x1b_Ga=T,", .{moved.row + 1});
+    try std.testing.expect(std.mem.find(u8, pinned, placement) != null);
+    try std.testing.expect(std.mem.find(u8, pinned, "\x1b_Ga=d,d=I,") != null);
+    try std.testing.expect(app.toggleWorkRail(window));
+    _ = try screen.renderFrame(&app, window);
+    try std.testing.expectEqual(@as(usize, 2), screen.placements.items[0].col);
 }

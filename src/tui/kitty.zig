@@ -11,6 +11,10 @@ pub fn supported(env: *const std.process.Environ.Map) bool {
 
 pub const Size = struct { cols: usize, rows: usize };
 
+pub fn inlineImageColumn(chat_offset: usize) usize {
+    return chat_offset + 2;
+}
+
 pub fn thumbnail(attachment: image.Attachment, available_cols: usize) ?Size {
     const dimensions = image.pngDimensions(attachment) orelse return null;
     if (@as(u64, dimensions.width) * dimensions.height > 16_000_000 or available_cols < 12) return null;

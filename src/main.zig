@@ -175,6 +175,16 @@ const Runtime = struct {
             outcome.dirty = true;
         }
 
+        if (event == .toggle_work_rail) {
+            outcome.dirty = self.app.toggleWorkRail(self.window) or outcome.dirty;
+            return outcome;
+        }
+
+        if (event == .escape and !self.app.hasOverlay() and self.app.closeWorkDrawer(self.window)) {
+            outcome.dirty = true;
+            return outcome;
+        }
+
         if (event == .escape and self.app.hasVisibleSlashMenu(self.window)) {
             _ = self.app.dismissSlashMenu();
             outcome.dirty = true;
@@ -208,6 +218,11 @@ const Runtime = struct {
                 if (self.app.handleMouse(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col)) {
                     outcome.dirty = true;
                 }
+            },
+            .wheel => |wheel| {
+                const delta = if (wheel.direction == .up_wheel) -wheel_scroll_lines else wheel_scroll_lines;
+                const changed = self.app.scrollWorkRail(self.window, wheel.row, wheel.col, delta) orelse self.handleScroll(wheel.direction);
+                if (changed) outcome.dirty = true;
             },
             .scroll => |direction| {
                 if (self.handleScroll(direction)) outcome.dirty = true;
@@ -309,7 +324,10 @@ const Runtime = struct {
                 if (self.app.deleteForward()) outcome.dirty = true;
             },
             .delete_word => {
-                if (self.app.deleteWordBackward()) outcome.dirty = true;
+                if (self.app.isAssistant()) {
+                    try self.app.openWorkList(self.window);
+                    outcome.dirty = true;
+                } else if (self.app.deleteWordBackward()) outcome.dirty = true;
             },
             .kill_line => {
                 if (self.app.killToLineStart()) outcome.dirty = true;
@@ -351,7 +369,7 @@ const Runtime = struct {
                 self.app.addPendingByte(byte);
                 outcome.dirty = true;
             },
-            .ignored => {},
+            .ignored, .toggle_work_rail => {},
         }
         return outcome;
     }
@@ -368,6 +386,11 @@ const Runtime = struct {
                 return true;
             },
             .wake, .tick, .resized, .mouse => return false,
+            .wheel => |wheel| {
+                const delta = if (wheel.direction == .up_wheel) -wheel_scroll_lines else wheel_scroll_lines;
+                if (self.app.handleOverlayScroll(self.window, delta)) outcome.dirty = true;
+                return true;
+            },
             .scroll => |direction| {
                 const delta: isize = switch (direction) {
                     .up_line => -1,
@@ -433,7 +456,7 @@ const Runtime = struct {
                 if (res.dirty) outcome.dirty = true;
                 return true;
             },
-            .open_work_list => {
+            .open_work_list, .delete_word => {
                 try self.app.openWorkList(self.window);
                 outcome.dirty = true;
                 return true;
@@ -3190,4 +3213,115 @@ test "image paste preserves normal text and submits clipboard and path attachmen
     const restored = fork.entries[0].user_with_images;
     try std.testing.expectEqualStrings(FakeClipboard.png, restored.attachments[0].bytes);
     try std.testing.expectEqualStrings(jpeg, restored.attachments[1].bytes);
+}
+
+test "Assistant rail clicks preserve the composer, select Work, and open guarded actions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = orchestrator_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "foreground", &.{});
+    defer provider.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    const wide: app_mod.Window = .{ .cols = 132, .rows = 18 };
+    var runtime: Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider.chatProvider(),
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = wide,
+        .last_spinner_ms = 0,
+    };
+    _ = app.addPendingSlice("draft stays put");
+    _ = app.moveCursorLeft();
+    const draft_cursor = app.composer.cursor;
+    const no_work = try screen.renderFrame(&app, wide);
+    try std.testing.expect(std.mem.find(u8, no_work, "│") == null);
+    try std.testing.expect((try runtime.handleEvent(.toggle_work_rail)).dirty);
+    const idle_pinned = try screen.renderFrame(&app, wide);
+    try std.testing.expect(std.mem.find(u8, idle_pinned, "All clear") != null);
+    try std.testing.expect((try runtime.handleEvent(.toggle_work_rail)).dirty);
+    _ = try screen.renderFrame(&app, wide);
+
+    const job = try store.createJob(.{ .goal = "Choose a platform" });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(job.id, claimed.rev, .{ .question = "Which platform?" });
+    for (0..20) |_| {
+        const queued = try store.createJob(.{ .goal = "A queued worker" });
+        queued.deinit(allocator);
+        try app.appendEntry(.assistant_prose, "A chat row to scroll past");
+    }
+    try app.appendEntry(.assistant_prose, "Target [[delegation:dlg_1]]");
+    _ = app.scrollToBottom(wide);
+    const busy_collapsed = try screen.renderFrame(&app, wide);
+    try std.testing.expect(std.mem.find(u8, busy_collapsed, "│") == null);
+    try std.testing.expect((try runtime.handleEvent(.toggle_work_rail)).dirty);
+    _ = try screen.renderFrame(&app, wide);
+    const scroll_before = app.scroll;
+    try std.testing.expect((try runtime.handleEvent(.{ .wheel = .{ .direction = .down_wheel, .row = 5, .col = 3 } })).dirty);
+    const scrolled = try screen.renderFrame(&app, wide);
+    try std.testing.expect(std.mem.find(u8, scrolled, "#5 A queued worker") != null);
+    try std.testing.expectEqual(scroll_before, app.scroll);
+
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 2, .col = 3 } })).dirty);
+    const opened = try screen.renderFrame(&app, wide);
+    try std.testing.expect(!app.hasOverlay());
+    try std.testing.expect(std.mem.find(u8, opened, "Work #1 · Needs an answer") != null);
+    try std.testing.expect(std.mem.find(u8, opened, "Which platform?") != null);
+    try std.testing.expect(std.mem.find(u8, opened, "[Answer]") != null);
+    try std.testing.expect(std.mem.find(u8, opened, "[Steer]") != null);
+    try std.testing.expect(std.mem.find(u8, opened, "[Peek transcript]") != null);
+    try std.testing.expect((try runtime.handleEvent(.escape)).dirty);
+    _ = try screen.renderFrame(&app, wide);
+    try std.testing.expect(app.frameGeometry(wide).layout.drawer_start == null);
+    try std.testing.expectEqualStrings("draft stays put", app.pendingText());
+    try std.testing.expectEqual(draft_cursor, app.composer.cursor);
+
+    _ = try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 2, .col = 3 } });
+    _ = try screen.renderFrame(&app, wide);
+    const action_row = app.frameGeometry(wide).layout.drawer_start.? + 2;
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = action_row, .col = 45 } })).dirty);
+    try std.testing.expect(app.overlayAcceptsText());
+    try std.testing.expectEqual(.answer, app.overlay.transcript_peek.input_mode);
+    try std.testing.expectEqualStrings(job.id, app.overlay.transcript_peek.delegation_id);
+    _ = try runtime.handleEvent(.escape);
+    _ = try runtime.handleEvent(.escape);
+    try std.testing.expectEqualStrings("draft stays put", app.pendingText());
+    _ = try screen.renderFrame(&app, wide);
+
+    const geom = app.frameGeometry(wide);
+    const link = app.rendered_links.items[0];
+    const link_row = geom.layout.first_message_row + link.rendered_row - geom.first_visible_row;
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = link_row, .col = 34 + link.start_col } })).dirty);
+    try std.testing.expectEqualStrings(job.id, app.overlay.transcript_peek.delegation_id);
+    _ = try runtime.handleEvent(.escape);
+
+    const compact: app_mod.Window = .{ .cols = 104, .rows = 18 };
+    _ = try runtime.handleEvent(.{ .resized = compact });
+    _ = try screen.renderFrame(&app, compact);
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 2, .col = 2 } })).dirty);
+    _ = try screen.renderFrame(&app, compact);
+    try std.testing.expectEqual(.projects, app.overlay.work_list.tab);
+    try std.testing.expectEqualStrings("dlg_2", app.overlay.work_list.mark(false).selected.?.job);
+    _ = try runtime.handleEvent(.escape);
+    const narrow: app_mod.Window = .{ .cols = 84, .rows = 18 };
+    _ = try runtime.handleEvent(.{ .resized = narrow });
+    _ = try screen.renderFrame(&app, narrow);
+    try std.testing.expect((try runtime.handleEvent(.delete_word)).dirty);
+    try std.testing.expect(app.hasOverlay());
+    try std.testing.expectEqualStrings("draft stays put", app.pendingText());
 }

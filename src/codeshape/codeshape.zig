@@ -86,6 +86,7 @@ pub const FormatOptions = struct {
     layout: LayoutMode = .codeshape,
     first_prefix: []const u8 = "",
     rest_prefix: []const u8 = "",
+    prose_measure: ?usize = null,
 };
 
 pub fn freeRows(allocator: std.mem.Allocator, rows: [][]u8) void {
@@ -189,7 +190,9 @@ pub fn formatProseStyled(
     const safe_viewport = @max(viewport_width, 1);
     const prefix_cols = @max(displayWidth(options.first_prefix), displayWidth(options.rest_prefix));
     const inner_viewport = if (safe_viewport > prefix_cols) safe_viewport - prefix_cols else 1;
-    const target_width = @min(default_target_width, inner_viewport);
+    const prose_viewport = @max(1, @min(safe_viewport, options.prose_measure orelse safe_viewport));
+    const prose_width = @max(1, prose_viewport -| prefix_cols);
+    const target_width = @min(default_target_width, prose_width);
 
     var shaped_rows: std.ArrayList(ShapedRow) = .empty;
     defer {
@@ -205,7 +208,7 @@ pub fn formatProseStyled(
         try raw_lines.append(allocator, std.mem.trimEnd(u8, raw, "\r"));
     }
 
-    try shapeLines(allocator, &shaped_rows, raw_lines.items, inner_viewport, target_width, options.layout, 0);
+    try shapeLines(allocator, &shaped_rows, raw_lines.items, inner_viewport, prose_width, target_width, options.layout, 0);
 
     if (shaped_rows.items.len == 0) {
         if (options.first_prefix.len == 0) return try allocator.alloc([]u8, 0);
@@ -244,7 +247,10 @@ pub fn formatProseStyled(
             body,
             if (has_prefix) options.first_prefix else "",
             if (has_prefix) options.rest_prefix else "",
-            safe_viewport,
+            switch (row.kind) {
+                .prose, .heading, .list, .parenthetical => prose_viewport,
+                else => safe_viewport,
+            },
             &emitted_index,
         );
     }
@@ -447,6 +453,7 @@ fn shapeLines(
     out: *std.ArrayList(ShapedRow),
     lines: []const []const u8,
     viewport_width: usize,
+    prose_width: usize,
     target_width: usize,
     layout: LayoutMode,
     quote_depth: usize,
@@ -525,12 +532,14 @@ fn shapeLines(
             }
             const next_quote_depth = if (viewport_width > 2) quote_depth + 1 else quote_depth;
             const inner_viewport = if (viewport_width > 2) viewport_width - 2 else viewport_width;
-            const inner_target = @min(target_width, inner_viewport);
+            const inner_prose_width = if (viewport_width > 2) @max(1, prose_width -| 2) else prose_width;
+            const inner_target = @min(target_width, inner_prose_width);
             try shapeLines(
                 allocator,
                 out,
                 quote_lines.items,
                 inner_viewport,
+                inner_prose_width,
                 inner_target,
                 .plain,
                 next_quote_depth,
@@ -570,7 +579,7 @@ fn shapeLines(
             index += 1;
         }
 
-        try shapeBlock(allocator, out, start_len, block_lines.items, viewport_width, target_width, layout, quote_depth);
+        try shapeBlock(allocator, out, start_len, block_lines.items, prose_width, target_width, layout, quote_depth);
     }
 }
 

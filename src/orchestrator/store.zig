@@ -2355,7 +2355,7 @@ pub const Store = struct {
                 try out.print(self.allocator, "\n  #{d} {s}", .{ req.numeric_id, req.title });
             }
         }
-        try out.appendSlice(self.allocator, "\nReply with /answer #<number> <decision>, or press Ctrl+T to inspect.");
+        try out.appendSlice(self.allocator, "\nReply with /answer #<number> <decision>, or press Ctrl+W to inspect.");
         digest.text = try out.toOwnedSlice(self.allocator);
         return digest;
     }

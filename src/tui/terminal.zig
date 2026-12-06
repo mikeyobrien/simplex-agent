@@ -7,6 +7,7 @@ const Window = app_mod.Window;
 
 const key = struct {
     const ctrl_a: u8 = 1;
+    const ctrl_b: u8 = 2;
     const ctrl_c: u8 = 3;
     const ctrl_e: u8 = 5;
     const ctrl_g: u8 = 7;
@@ -58,6 +59,7 @@ pub const Event = union(enum) {
     wake,
     tick,
     mouse: MouseEvent,
+    wheel: struct { direction: ScrollDirection, row: usize, col: usize },
     scroll: ScrollDirection,
     char: u8,
     repeated_work_key: u8,
@@ -76,6 +78,7 @@ pub const Event = union(enum) {
     toggle_tools,
     open_editor,
     open_work_list,
+    toggle_work_rail,
     focus_next_link,
     focus_prev_link,
     paste_start,
@@ -302,6 +305,7 @@ pub const Terminal = struct {
 
         return switch (byte) {
             key.ctrl_a => .cursor_home,
+            key.ctrl_b => .toggle_work_rail,
             key.ctrl_c => .ctrl_c,
             key.ctrl_e => .cursor_end,
             key.ctrl_g => .open_editor,
@@ -468,6 +472,8 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         if (std.mem.eql(u8, params, "5")) return .{ .scroll = .up_page };
         if (std.mem.eql(u8, params, "6")) return .{ .scroll = .down_page };
         if (std.mem.eql(u8, params, "27;2;13") or std.mem.eql(u8, params, "27;3;13")) return .{ .char = '\n' };
+        if (std.mem.eql(u8, params, "27;5;98") or std.mem.eql(u8, params, "27;5;66")) return .toggle_work_rail;
+        if (std.mem.eql(u8, params, "27;5;119") or std.mem.eql(u8, params, "27;5;87")) return .delete_word;
         if (std.mem.eql(u8, params, "27;5;99") or std.mem.eql(u8, params, "27;5;67")) return .ctrl_c;
         if (std.mem.eql(u8, params, "27;5;103") or std.mem.eql(u8, params, "27;5;71")) return .open_editor;
         if (std.mem.eql(u8, params, "27;5;111") or std.mem.eql(u8, params, "27;5;79")) return .toggle_tools;
@@ -483,7 +489,7 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
     }
 
     if (parseSgrPacket(params, final_byte)) |packet| {
-        if (decodeSgrWheel(packet)) |direction| return .{ .scroll = direction };
+        if (decodeSgrWheel(packet)) |direction| return .{ .wheel = .{ .direction = direction, .row = packet.row, .col = packet.col } };
         if (decodeSgrMouse(packet)) |mouse| return .{ .mouse = mouse };
     }
 
@@ -571,6 +577,7 @@ fn parseCsiUEvent(params: []const u8) ?Event {
     if (mods == 0 and repeat and (codepoint == 'd' or codepoint == 'u')) return .{ .repeated_work_key = @intCast(codepoint) };
 
     if (has_ctrl and (codepoint == 'a' or codepoint == 'A')) return .cursor_home;
+    if (has_ctrl and (codepoint == 'b' or codepoint == 'B')) return if (repeat) null else .toggle_work_rail;
     if (has_ctrl and (codepoint == 'c' or codepoint == 'C')) return .ctrl_c;
     if (has_ctrl and (codepoint == 'e' or codepoint == 'E')) return .cursor_end;
     if (has_ctrl and (codepoint == 'g' or codepoint == 'G')) return .open_editor;
@@ -747,8 +754,8 @@ test "parses SGR mouse press, drag, and release coordinates and ignores wheel or
 }
 
 test "parses SGR mouse wheel and keyboard navigation into scroll events" {
-    try std.testing.expectEqual(Event{ .scroll = .up_wheel }, parseCsiEvent("<64;10;5", 'M').?);
-    try std.testing.expectEqual(Event{ .scroll = .down_wheel }, parseCsiEvent("<65;10;5", 'M').?);
+    try std.testing.expectEqual(Event{ .wheel = .{ .direction = .up_wheel, .row = 4, .col = 9 } }, parseCsiEvent("<64;10;5", 'M').?);
+    try std.testing.expectEqual(Event{ .wheel = .{ .direction = .down_wheel, .row = 4, .col = 9 } }, parseCsiEvent("<65;10;5", 'M').?);
     try std.testing.expectEqual(Event.cursor_up, parseCsiEvent("", 'A').?);
     try std.testing.expectEqual(Event.cursor_down, parseCsiEvent("", 'B').?);
     try std.testing.expectEqual(Event.cursor_up, parseCsiEvent("1;1:1", 'A').?);
@@ -767,6 +774,8 @@ test "parses SGR mouse wheel and keyboard navigation into scroll events" {
     try std.testing.expectEqual(Event{ .scroll = .bottom }, parseCsiEvent("", 'F').?);
     try std.testing.expectEqual(Event{ .scroll = .top }, parseCsiEvent("1", '~').?);
     try std.testing.expectEqual(Event{ .scroll = .bottom }, parseCsiEvent("4", '~').?);
+    try std.testing.expectEqual(Event.toggle_work_rail, parseCsiEvent("98;5", 'u').?);
+    try std.testing.expectEqual(Event.toggle_work_rail, parseCsiEvent("27;5;98", '~').?);
     try std.testing.expectEqual(Event.ctrl_c, parseCsiEvent("99;5", 'u').?);
     try std.testing.expectEqual(Event{ .repeated_work_key = 'd' }, parseCsiEvent("100;1:2", 'u').?);
     try std.testing.expectEqual(Event.ctrl_c, parseCsiEvent("67;5:1", 'u').?);
@@ -791,9 +800,9 @@ test "decodes burst of buffered SGR scroll events without extra reads" {
     @memcpy(terminal.input.data[0..burst.len], burst);
     terminal.input.end = burst.len;
 
-    try std.testing.expectEqual(Event{ .scroll = .down_wheel }, terminal.tryNextBufferedEvent().?);
-    try std.testing.expectEqual(Event{ .scroll = .down_wheel }, terminal.tryNextBufferedEvent().?);
-    try std.testing.expectEqual(Event{ .scroll = .up_wheel }, terminal.tryNextBufferedEvent().?);
+    try std.testing.expectEqual(Event{ .wheel = .{ .direction = .down_wheel, .row = 4, .col = 9 } }, terminal.tryNextBufferedEvent().?);
+    try std.testing.expectEqual(Event{ .wheel = .{ .direction = .down_wheel, .row = 4, .col = 9 } }, terminal.tryNextBufferedEvent().?);
+    try std.testing.expectEqual(Event{ .wheel = .{ .direction = .up_wheel, .row = 4, .col = 9 } }, terminal.tryNextBufferedEvent().?);
     try std.testing.expect(terminal.tryNextBufferedEvent() == null);
 }
 

@@ -273,7 +273,7 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .skill, .args = "<name> [prompt]", .description = "Invoke a SKILL.md skill directly (also /skill:<name>)" },
     .{ .name = .learn, .args = "[prompt]", .description = "Create or update a SKILL.md skill (no prompt: distill this session)" },
     .{ .name = .delegate, .args = "<goal>", .description = "Start a background delegation", .assistant_only = true },
-    .{ .name = .work, .description = "Open the grouped delegation work list (Ctrl+T)", .assistant_only = true },
+    .{ .name = .work, .description = "Open the grouped delegation work list (Ctrl+W)", .assistant_only = true },
     .{ .name = .open, .args = "<#N|id>", .description = "Peek at a delegation's read-only public transcript", .assistant_only = true },
     .{ .name = .steer, .args = "<#N|id> <instruction>", .description = "Send a one-shot steering instruction to a delegation", .assistant_only = true },
     .{ .name = .answer, .args = "<#N|id> <response>", .description = "Answer a pending decision/approval on a delegation", .assistant_only = true },
@@ -313,7 +313,8 @@ fn commandHelp(comptime assistant: bool) []const u8 {
         \\  / at start, Up / Down, Tab / Enter       Pick a command; Tab completes, Enter runs it
         \\  Up / Down, Ctrl+P / Ctrl+N               Browse prompt history (or move across prompt lines)
         \\  End / Option+Down / click separator      Jump to bottom and follow live output
-        \\  Ctrl+T / click Work row                  Open delegation work list (Assistant mode)
+        \\  Ctrl+W / click Work row                  Open delegation work list (Assistant mode)
+        \\  Ctrl+B                                   Pin or collapse the Work rail (Assistant mode)
         \\  Alt+N / Alt+P, Enter                     Focus and open inline delegation links
         \\  Ctrl+G                                   Edit current prompt in $VISUAL / $EDITOR
         \\  Ctrl+O                                   Expand or collapse tool outputs
