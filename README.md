@@ -106,6 +106,12 @@ Runs Simplex as a TUI frontend for an external ACP agent while routing execution
 simplex-agent --provider agy   # override binary via SIMPLEX_AGY_BIN
 ```
 
+### Background shell jobs
+
+In either Native or ACP mode, `await bash(command, { background: true })` starts a job and returns its `jobId` without waiting. `waitMs` waits up to that many milliseconds before yielding an ID; if the command finishes first it returns the normal Bash result. `timeoutMs` and `idleTimeoutMs` still govern the command after it yields.
+
+Use `jobs.list()` and `jobs.status(jobId)` to inspect jobs. `jobs.tail(jobId, bytes = 4096)` returns the latest stdout and stderr (up to 16 KiB per stream). `jobs.send(jobId, text, close = false)` queues exact stdin bytes and optionally closes the pipe after writing; passing `stdin` when starting Bash instead closes it after that initial input. `jobs.kill(jobId)` terminates the process group. Jobs remain available across codemode calls in the same turn, post a completion in the transcript, and are cleaned up at turn end or cancellation. Cleanup covers descendants in the shell process group, not processes that explicitly create their own session or process group. Run services that must outlive the turn separately.
+
 ## Usage
 
 ```sh

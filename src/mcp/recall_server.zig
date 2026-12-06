@@ -22,6 +22,7 @@ pub const ServerContext = struct {
     parking_lot: ?*tools_mod.ParkingLot = null,
     event_sender: ?*event_bus.EventSender = null,
     delegation: ?codemode_mod.DelegationBridge = null,
+    job_bridge: ?codemode_mod.DelegationBridge = null,
     cancelled: ?*const std.atomic.Value(bool) = null,
 };
 
@@ -349,12 +350,16 @@ pub fn runStdio(
     var delegation_client = try event_bus.DelegationClient.initFromEnv(allocator, io, environ_map);
     defer if (delegation_client) |*client| client.deinit();
 
+    var job_client = try event_bus.DelegationClient.initFromEnvKey(allocator, io, environ_map, event_bus.shell_job_env_var_name);
+    defer if (job_client) |*client| client.deinit();
+
     const ctx: ServerContext = .{
         .workspace = workspace,
         .mcp_manager = &mcp_mgr,
         .parking_lot = &parking_lot,
         .event_sender = if (event_sender != null) &event_sender.? else null,
         .delegation = if (delegation_client) |*client| client.bridge() else null,
+        .job_bridge = if (job_client) |*client| client.bridge() else null,
     };
 
     const stdout_fd = Io.File.stdout().handle;
@@ -559,6 +564,7 @@ fn handleCodemodeTool(
         .mcp = ctx.mcp_manager,
         .observer = host_obs,
         .delegation = ctx.delegation,
+        .job_bridge = ctx.job_bridge,
     });
     return .{
         .text = exec_res.value,
@@ -771,6 +777,8 @@ const park_tool_schema_json =
 const codemode_tool_description =
     "Run an async JavaScript function body in Simplex's QuickJS sandbox (supports top-level await, Promise.all, and Promise.allSettled) with async host functions: " ++
     "await bash(command, opts?) -> {exitCode, timedOut, timeoutReason, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob}, " ++
+    "bash opts.background returns a turn-owned jobId immediately; opts.waitMs yields only if the command is still running. " ++
+    "Use jobs.list(), jobs.status(id), jobs.tail(id, bytes?), jobs.send(id, text, close?), and jobs.kill(id) in the same turn. " ++
     "await recall(query, limit = 5) -> [{sessionId, offset, seq, turnId, timestampMs, kind, score, text, stdoutBlob, stderrBlob}], " ++
     "and await mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)} for Simplex's proxied MCP servers, plus synchronous readFile(path) and writeFile(path, content). " ++
     "Return a value to pass back as the tool result.";
@@ -1169,4 +1177,49 @@ test "mcp serve codemode bridges delegate.start and delegate.done over SIMPLEX_D
     const snap = try orch.store.summarySnapshot();
     defer snap.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), snap.counts.contact_lost);
+}
+
+test "ACP-owned shell jobs survive MCP requests and are reaped when the ACP turn ends" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const AcpClient = @import("../acp/client.zig").AcpClient;
+    const bash_mod = @import("../agent/bash.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
+    var client = try AcpClient.init(allocator, io, .{ .cwd = cwd });
+    defer client.deinit();
+    const path = try client.ensureShellJobEndpoint();
+    var remote = try event_bus.DelegationClient.initFromPath(allocator, io, path);
+    defer remote.deinit();
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var scope: bash_mod.JobScope = .{ .allocator = allocator, .io = io, .cancelled = &cancelled };
+    client.beginShellTurn(&scope);
+    var closed = false;
+    defer if (!closed) client.endShellTurn(&scope);
+    const ctx: ServerContext = .{ .workspace = tmp.dir, .job_bridge = remote.bridge() };
+    const start =
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"codemode","arguments":{"code":"return await bash('echo $$; exec sleep 30', {waitMs: 70});"}}}
+    ;
+    const reply = (try handleRequestLineWithContext(allocator, io, ctx, start)).?;
+    defer allocator.free(reply);
+    try std.testing.expect(std.mem.indexOf(u8, reply, "\"isError\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reply, "jobId") != null);
+    const inspect =
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"codemode","arguments":{"code":"const [job] = jobs.list(); for(let i=0; i<40 && !jobs.tail(job.jobId).stdout.trim(); i++) await bash('sleep 0.02'); return jobs.tail(job.jobId).stdout.trim();"}}}
+    ;
+    const tail = (try handleRequestLineWithContext(allocator, io, ctx, inspect)).?;
+    defer allocator.free(tail);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, tail, .{});
+    defer parsed.deinit();
+    const content = parsed.value.object.get("result").?.object.get("content").?.array.items;
+    const pid = try std.fmt.parseInt(std.posix.pid_t, content[0].object.get("text").?.string, 10);
+    try std.posix.kill(pid, @fromBackingInt(@intCast(0)));
+    client.endShellTurn(&scope);
+    closed = true;
+    try std.testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+    const after = (try handleRequestLineWithContext(allocator, io, ctx, inspect)).?;
+    defer allocator.free(after);
+    try std.testing.expect(std.mem.indexOf(u8, after, "No active shell job turn") != null);
 }

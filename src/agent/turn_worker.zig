@@ -1,3 +1,4 @@
+const bash_mod = @import("bash.zig");
 const image = @import("../image.zig");
 const delegation_store = @import("../orchestrator/store.zig");
 const std = @import("std");
@@ -427,6 +428,8 @@ const ActiveTurn = struct {
     mcp: ?*mcp_manager.Manager = null,
     delegation: ?codemode_mod.DelegationBridge = null,
     acp: ?*acp_client.AcpClient = null,
+    jobs: bash_mod.JobScope = undefined,
+    job_log_failed: std.atomic.Value(bool) = .init(false),
     request_offset: ?event_log.Offset = null,
     inbox: std.ArrayList(InboxInput) = .empty,
     accepted_handoffs: std.ArrayList(ReadyInput) = .empty,
@@ -736,6 +739,36 @@ const ActiveTurn = struct {
         } }) catch {};
     }
 
+    fn onJobFinished(ctx: *anyopaque, info: bash_mod.JobInfo, result: ?bash_mod.BashResult, call: ?event_log.Offset, elapsed_ms: u64, yielded: bool) void {
+        const self: *ActiveTurn = @ptrCast(@alignCast(ctx));
+        if (self.journal) |journal| {
+            if (call) |offset| {
+                const stdout = if (result) |res| event_log.sanitizeUtf8Alloc(self.allocator, res.stdout) catch return else "";
+                defer if (result != null) self.allocator.free(stdout);
+                const stderr = if (result) |res| event_log.sanitizeUtf8Alloc(self.allocator, res.stderr) catch return else "";
+                defer if (result != null) self.allocator.free(stderr);
+                _ = journal.append(.{ .bash_result = .{
+                    .call = offset,
+                    .exit_code = info.exitCode orelse if (info.state == .killed) 143 else 1,
+                    .stdout = stdout,
+                    .stderr = stderr,
+                    .stdout_bytes = info.stdoutBytes,
+                    .stderr_bytes = info.stderrBytes,
+                    .stdout_blob = if (result) |res| res.stdout_blob else null,
+                    .stderr_blob = if (result) |res| res.stderr_blob else null,
+                    .stdout_truncated = if (result) |res| res.stdout_truncated else info.stdoutBytes > 0,
+                    .stderr_truncated = if (result) |res| res.stderr_truncated else info.stderrBytes > 0,
+                    .elapsed_ms = elapsed_ms,
+                } }) catch {
+                    self.job_log_failed.store(true, .release);
+                };
+            }
+        }
+        if (!yielded or self.cancelled.load(.acquire)) return;
+        const card = codemode_mod.makeJobCompletionCard(self.allocator, info, result, elapsed_ms) catch return;
+        _ = self.pushUiUpdate(.{ .nested_tool_finished = card });
+    }
+
     fn run(self: *ActiveTurn) void {
         const turn_started = std.Io.Clock.awake.now(self.io);
         defer {
@@ -743,7 +776,20 @@ const ActiveTurn = struct {
             WakePipe.notifyFd(self.notify_write_fd);
         }
         var model_calls: usize = 0;
-        const res = self.runLoop(&model_calls);
+        self.jobs = .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .cancelled = &self.cancelled,
+            .completion = .{ .ctx = self, .onFinish = onJobFinished },
+        };
+        var res = self.runLoop(&model_calls);
+        if (self.acp) |acp| acp.endShellTurn(&self.jobs) else self.jobs.deinit();
+        if (self.job_log_failed.load(.acquire)) {
+            if (res) |response| {
+                response.deinit(self.allocator);
+                res = error.EventLogWriteFailed;
+            } else |_| {}
+        }
         const signed = turn_started.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds();
         const turn_elapsed_ms: u64 = if (signed > 0) @intCast(signed) else 0;
         self.turn_elapsed_ms = turn_elapsed_ms;
@@ -916,6 +962,7 @@ const ActiveTurn = struct {
             .environ_map = self.environ_map,
             .journal = self.journal,
             .execution_offset = exec_off,
+            .jobs = &self.jobs,
             .call_id = call.id,
             .cancelled = &self.cancelled,
             .mcp = self.mcp,
@@ -982,6 +1029,7 @@ const ActiveTurn = struct {
 
     fn runLoop(self: *ActiveTurn, model_calls: *usize) TurnError!ChatResponse {
         if (self.acp) |acp| {
+            acp.beginShellTurn(&self.jobs);
             return acp_turn.run(self, acp, model_calls);
         }
         var parking_lot = tools_mod.ParkingLot{};

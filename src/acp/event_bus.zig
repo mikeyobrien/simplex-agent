@@ -10,6 +10,7 @@ const ToolState = tool_card_mod.ToolState;
 
 pub const env_var_name = "SIMPLEX_EVENT_SOCKET";
 pub const delegate_env_var_name = "SIMPLEX_DELEGATE_SOCKET";
+pub const shell_job_env_var_name = "SIMPLEX_SHELL_JOB_SOCKET";
 
 pub const EventKind = enum {
     started,
@@ -780,8 +781,12 @@ pub const DelegationClient = struct {
     }
 
     pub fn initFromEnv(allocator: Allocator, io: Io, env_map: ?*const std.process.Environ.Map) error{OutOfMemory}!?DelegationClient {
+        return initFromEnvKey(allocator, io, env_map, delegate_env_var_name);
+    }
+
+    pub fn initFromEnvKey(allocator: Allocator, io: Io, env_map: ?*const std.process.Environ.Map, key: []const u8) error{OutOfMemory}!?DelegationClient {
         const map = env_map orelse return null;
-        const path = map.get(delegate_env_var_name) orelse return null;
+        const path = map.get(key) orelse return null;
         if (path.len == 0) return null;
         return try initFromPath(allocator, io, path);
     }

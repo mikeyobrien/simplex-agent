@@ -1,3 +1,4 @@
+const bash_mod = @import("../agent/bash.zig");
 const std = @import("std");
 const codemode_mod = @import("../agent/codemode.zig");
 const event_bus = @import("event_bus.zig");
@@ -87,6 +88,10 @@ pub const AcpClient = struct {
     event_server: ?event_bus.EventServer = null,
     delegation_bridge: ?codemode_mod.DelegationBridge = null,
     delegation_server: ?*event_bus.DelegationServer = null,
+    shell_job_server: ?*event_bus.DelegationServer = null,
+    shell_turn_mutex: Io.Mutex = .init,
+    shell_scope_mutex: Io.Mutex = .init,
+    shell_scope: ?*bash_mod.JobScope = null,
     next_id: u64 = 1,
     session_id: ?[]u8 = null,
     prompt_images_supported: bool = false,
@@ -289,6 +294,43 @@ pub const AcpClient = struct {
         self.closeProcessLocked();
     }
 
+    pub fn ensureShellJobEndpoint(self: *AcpClient) ![]const u8 {
+        if (self.shell_job_server == null) {
+            self.shell_job_server = try event_bus.DelegationServer.init(self.allocator, self.io, .{ .ctx = self, .onCall = onShellJobCall });
+        }
+        return self.shell_job_server.?.socketPath();
+    }
+
+    pub fn beginShellTurn(self: *AcpClient, scope: *bash_mod.JobScope) void {
+        self.shell_turn_mutex.lockUncancelable(self.io);
+        self.shell_scope_mutex.lockUncancelable(self.io);
+        defer self.shell_scope_mutex.unlock(self.io);
+        self.shell_scope = scope;
+    }
+
+    pub fn endShellTurn(self: *AcpClient, scope: *bash_mod.JobScope) void {
+        self.shell_scope_mutex.lockUncancelable(self.io);
+        self.shell_scope = null;
+        self.shell_scope_mutex.unlock(self.io);
+        scope.deinit();
+        self.shell_turn_mutex.unlock(self.io);
+    }
+
+    fn onShellJobCall(ctx: *anyopaque, allocator: Allocator, method: []const u8, args: []const std.json.Value) error{OutOfMemory}!codemode_mod.DelegationCallResult {
+        const self: *AcpClient = @ptrCast(@alignCast(ctx));
+        self.shell_scope_mutex.lockUncancelable(self.io);
+        defer self.shell_scope_mutex.unlock(self.io);
+        const scope = self.shell_scope orelse return .{ .err = .{ .message = try allocator.dupe(u8, "No active shell job turn") } };
+        const response = if (std.mem.eql(u8, method, "start"))
+            codemode_mod.startJobRpc(allocator, scope, .{ .workspace_path = self.cwd, .environ_map = self.host_environ }, args)
+        else
+            codemode_mod.jobOperation(allocator, scope, method, args);
+        return if (response) |json| .{ .json = json } else |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => .{ .err = .{ .message = try allocator.dupe(u8, @errorName(err)) } },
+        };
+    }
+
     pub fn prompt(
         self: *AcpClient,
         allocator: Allocator,
@@ -383,7 +425,7 @@ pub const AcpClient = struct {
         }
 
         var mcp_specs: [1]protocol.McpServerSpec = undefined;
-        var mcp_env: [2]protocol.McpEnvVar = undefined;
+        var mcp_env: [3]protocol.McpEnvVar = undefined;
         const recall_args = [_][]const u8{ "mcp", "serve" };
         const mcp_slice = self.buildMcpServerSpecsLocked(&mcp_specs, &mcp_env, &recall_args);
 
@@ -429,7 +471,7 @@ pub const AcpClient = struct {
     fn buildMcpServerSpecsLocked(
         self: *AcpClient,
         specs_buf: *[1]protocol.McpServerSpec,
-        env_buf: *[2]protocol.McpEnvVar,
+        env_buf: *[3]protocol.McpEnvVar,
         recall_args: []const []const u8,
     ) []const protocol.McpServerSpec {
         const exe_path = self.mcp_recall_exe orelse return &.{};
@@ -447,6 +489,10 @@ pub const AcpClient = struct {
                 .name = event_bus.delegate_env_var_name,
                 .value = dlg_srv.socketPath(),
             };
+            env_len += 1;
+        }
+        if (self.shell_job_server) |job_server| {
+            env_buf[env_len] = .{ .name = event_bus.shell_job_env_var_name, .value = job_server.socketPath() };
             env_len += 1;
         }
         specs_buf[0] = .{
@@ -530,10 +576,12 @@ pub const AcpClient = struct {
             }
         }
 
+        if (self.mcp_recall_exe != null) _ = self.ensureShellJobEndpoint() catch return error.SpawnFailed;
+
         var spawn_env_opt: ?std.process.Environ.Map = null;
         defer if (spawn_env_opt) |*env| env.deinit();
         var effective_env = self.host_environ;
-        if (self.event_server != null or self.delegation_server != null) {
+        if (self.event_server != null or self.delegation_server != null or self.shell_job_server != null) {
             var cloned = if (self.host_environ) |host|
                 try host.clone(self.allocator)
             else
@@ -545,6 +593,7 @@ pub const AcpClient = struct {
             if (self.delegation_server) |dlg_srv| {
                 try cloned.put(event_bus.delegate_env_var_name, dlg_srv.socketPath());
             }
+            if (self.shell_job_server) |srv| try cloned.put(event_bus.shell_job_env_var_name, srv.socketPath());
             spawn_env_opt = cloned;
             effective_env = &spawn_env_opt.?;
         }
@@ -612,6 +661,10 @@ pub const AcpClient = struct {
     }
 
     fn closeProcessLocked(self: *AcpClient) void {
+        if (self.shell_job_server) |server| {
+            server.deinit();
+            self.shell_job_server = null;
+        }
         self.stdio.close(self.io);
         self.prompt_images_supported = false;
         if (self.event_server) |*ev_srv| {
@@ -937,6 +990,7 @@ pub fn renderSimplexAgentProfile(allocator: Allocator, exe_path: []const u8) err
         \\You are Simplex running via ACP. All execution runs through the `simplex` MCP server via `call_mcp_tool` (`ServerName: "simplex"`), matching Simplex's native execution loop:
         \\- `codemode`: `{{"code": "<JS function body>", "reasoning": "<concise imperative Markdown summary>"}}` — executes an async JavaScript function body in a fresh QuickJS sandbox (supporting top-level `await`, `Promise.all`, and `Promise.allSettled`):
         \\  - `await bash(command, opts?)` -> `{{ exitCode, timedOut, timeoutReason, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob }}`. Large or binary outputs spill losslessly under `.simplex/blobs/`.
+        \\  - Set `background: true` to start a turn-owned shell job, or set `waitMs` to yield a job ID only if the command is still running after waiting. Use `jobs.list()`, `jobs.status(jobId)`, `jobs.tail(jobId, bytes?)`, `jobs.send(jobId, text, close?)`, or `jobs.kill(jobId)`. Jobs persist across codemode calls in this turn, not after turn end or cancel.
         \\  - `readFile(path)` / `writeFile(path, content)` -> synchronous file helpers returning a string / `{{ bytesWritten }}`.
         \\  - `await recall(query, limit = 5)` -> searches earlier workspace session logs under `.simplex/sessions/*.jsonl`. It is fast and local—reach for it early and often (bundled with `Promise.all` alongside file/shell inspection) whenever prior decisions, preferences, bugs, commands, or unfinished work might exist, then verify against current files.
         \\  - `await mcp.{{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}}` -> lazily discovers and invokes configured MCP servers.

@@ -24,6 +24,7 @@ pub const TimeoutReason = enum {
 
 pub const BashOptions = struct {
     workspace: ?std.Io.Dir = null,
+    workspace_path: ?[]const u8 = null,
     blob_workspace: ?std.Io.Dir = null,
     environ_map: ?*const std.process.Environ.Map = null,
     stdin_data: ?[]const u8 = null,
@@ -42,6 +43,7 @@ pub const BashResult = struct {
     stdout_truncated: bool = false,
     stderr_truncated: bool = false,
     timed_out: bool = false,
+    killed: bool = false,
     timeout_reason: ?TimeoutReason = null,
 
     pub fn deinit(self: BashResult, allocator: std.mem.Allocator) void {
@@ -61,6 +63,7 @@ const FinishedStream = struct {
 
 const StreamCapture = struct {
     inline_buf: std.ArrayList(u8) = .empty,
+    memory_limit: usize = max_memory_capture_bytes,
     total_bytes: u64 = 0,
     truncated: bool = false,
     spilled: bool = false,
@@ -117,8 +120,8 @@ const StreamCapture = struct {
             return;
         }
 
-        if (self.inline_buf.items.len < max_memory_capture_bytes) {
-            const room = max_memory_capture_bytes - self.inline_buf.items.len;
+        if (self.inline_buf.items.len < self.memory_limit) {
+            const room = self.memory_limit - self.inline_buf.items.len;
             const keep = @min(room, chunk.len);
             try self.inline_buf.appendSlice(allocator, chunk[0..keep]);
             if (keep < chunk.len) self.truncated = true;
@@ -343,18 +346,17 @@ fn setNonBlocking(fd: std.posix.fd_t) void {
     }
 }
 
-pub fn runBashWithOptions(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    command: []const u8,
-    cancelled: *const std.atomic.Value(bool),
-    opts: BashOptions,
-) !BashResult {
-    if (cancelled.load(.acquire)) return error.Cancelled;
+const RunningBash = struct {
+    child: std.process.Child,
+    timeout_ms: u64,
+    idle_ms: u64,
+};
 
+fn spawnBash(allocator: std.mem.Allocator, io: std.Io, command: []const u8, opts: BashOptions, interactive: bool) !RunningBash {
     const workspace = opts.workspace;
-    const blob_workspace = opts.blob_workspace orelse workspace;
-    const spawn_cwd: std.process.Child.Cwd = if (workspace) |ws|
+    const spawn_cwd: std.process.Child.Cwd = if (opts.workspace_path) |path|
+        .{ .path = path }
+    else if (workspace) |ws|
         (if (ws.handle != std.Io.Dir.cwd().handle) .{ .dir = ws } else .inherit)
     else
         .inherit;
@@ -365,155 +367,148 @@ pub fn runBashWithOptions(
     const effective_timeout_ms = resolveTimeoutMs(opts.timeout_ms, &child_env, "SIMPLEX_BASH_TIMEOUT_MS", default_timeout_ms);
     const effective_idle_ms = resolveTimeoutMs(opts.idle_timeout_ms, &child_env, "SIMPLEX_BASH_IDLE_TIMEOUT_MS", default_idle_timeout_ms);
 
-    const has_stdin = opts.stdin_data != null;
-    var child = try std.process.spawn(io, .{
+    const child = try std.process.spawn(io, .{
         .argv = &.{ "/bin/bash", "-c", command },
         .cwd = spawn_cwd,
         .environ_map = &child_env,
-        .stdin = if (has_stdin) .pipe else .ignore,
+        .stdin = if (interactive or opts.stdin_data != null) .pipe else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = 0,
     });
-    errdefer terminateProcessGroup(&child, io);
+    return .{ .child = child, .timeout_ms = effective_timeout_ms, .idle_ms = effective_idle_ms };
+}
 
-    var stdin_bytes: []const u8 = opts.stdin_data orelse "";
+pub fn runBashWithOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    command: []const u8,
+    cancelled: *const std.atomic.Value(bool),
+    opts: BashOptions,
+) !BashResult {
+    if (cancelled.load(.acquire)) return error.Cancelled;
+    return collectBash(allocator, io, try spawnBash(allocator, io, command, opts, false), cancelled, opts, null);
+}
+
+fn collectBash(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    running: RunningBash,
+    cancelled: *const std.atomic.Value(bool),
+    opts: BashOptions,
+    job: ?*Job,
+) !BashResult {
+    var child = running.child;
+    errdefer terminateProcessGroup(&child, io);
+    const blob_workspace = opts.blob_workspace orelse opts.workspace;
+    const stdin_bytes = opts.stdin_data orelse "";
     var stdin_offset: usize = 0;
-    var stdin_open = child.stdin != null;
-    if (stdin_open) {
-        if (stdin_bytes.len == 0) {
-            child.stdin.?.close(io);
+    if (child.stdin) |file| {
+        if (job == null and stdin_bytes.len == 0) {
+            file.close(io);
             child.stdin = null;
-            stdin_open = false;
         } else {
-            setNonBlocking(child.stdin.?.handle);
+            setNonBlocking(file.handle);
         }
     }
 
-    var stdout_cap: StreamCapture = .{};
-    errdefer stdout_cap.deinit(allocator, io);
-    var stderr_cap: StreamCapture = .{};
-    errdefer stderr_cap.deinit(allocator, io);
-
+    const memory_limit = if (job == null) max_memory_capture_bytes else inline_stream_bytes;
+    var stdout_cap: StreamCapture = .{ .memory_limit = memory_limit };
+    defer stdout_cap.deinit(allocator, io);
+    var stderr_cap: StreamCapture = .{ .memory_limit = memory_limit };
+    defer stderr_cap.deinit(allocator, io);
     var stdout_open = child.stdout != null;
     var stderr_open = child.stderr != null;
-
     const started = std.Io.Clock.awake.now(io);
     var last_activity = started;
-    var timed_out = false;
     var timeout_reason: ?TimeoutReason = null;
+    var stopped = false;
+    var finishing = false;
+    var drain_deadline: ?std.Io.Timestamp = null;
 
-    while (stdout_open or stderr_open or stdin_open) {
-        if (cancelled.load(.acquire)) return error.Cancelled;
-
-        if (effective_timeout_ms > 0 and elapsedMsSince(io, started) >= effective_timeout_ms) {
-            timed_out = true;
-            timeout_reason = .wall;
-            terminateProcessGroup(&child, io);
-            break;
-        }
-        if (effective_idle_ms > 0 and elapsedMsSince(io, last_activity) >= effective_idle_ms) {
-            timed_out = true;
-            timeout_reason = .idle;
-            terminateProcessGroup(&child, io);
-            break;
-        }
+    while (true) {
+        const was_cancelled = cancelled.load(.acquire);
+        if (job == null and was_cancelled) return error.Cancelled;
+        if (!finishing) {
+            stopped = if (job) |j| was_cancelled or j.stop.load(.acquire) else false;
+            const leader_exited = try childExited(child.id.?);
+            if (!stopped and (!leader_exited or (job == null and (stdout_open or stderr_open)))) {
+                if (running.timeout_ms > 0 and elapsedMsSince(io, started) >= running.timeout_ms) {
+                    timeout_reason = .wall;
+                } else if (running.idle_ms > 0 and elapsedMsSince(io, last_activity) >= running.idle_ms) {
+                    timeout_reason = .idle;
+                }
+            }
+            finishing = stopped or timeout_reason != null or (job != null and leader_exited);
+            if (finishing) {
+                signalProcessGroup(&child, io, !leader_exited);
+                drain_deadline = std.Io.Clock.awake.now(io);
+            }
+            if (leader_exited or finishing) {
+                if (child.stdin) |file| file.close(io);
+                child.stdin = null;
+                if (job) |j| j.noteStdinClosed();
+            }
+            if (leader_exited and !stdout_open and !stderr_open) break;
+        } else if ((!stdout_open and !stderr_open) or elapsedMsSince(io, drain_deadline.?) >= 100) break;
 
         var poll_fds: [3]std.posix.pollfd = undefined;
         var poll_len: usize = 0;
-        var stdout_slot: ?usize = null;
-        var stderr_slot: ?usize = null;
-        var stdin_slot: ?usize = null;
+        const stdout_slot = addPollFd(&poll_fds, &poll_len, if (stdout_open) child.stdout else null, std.posix.POLL.IN);
+        const stderr_slot = addPollFd(&poll_fds, &poll_len, if (stderr_open) child.stderr else null, std.posix.POLL.IN);
+        const poll_stdin = if (job) |j| j.hasInput() else stdin_offset < stdin_bytes.len;
+        const stdin_slot = addPollFd(&poll_fds, &poll_len, child.stdin, if (poll_stdin) std.posix.POLL.OUT else 0);
 
-        if (stdout_open) {
-            stdout_slot = poll_len;
-            poll_fds[poll_len] = .{
-                .fd = child.stdout.?.handle,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            };
-            poll_len += 1;
-        }
-        if (stderr_open) {
-            stderr_slot = poll_len;
-            poll_fds[poll_len] = .{
-                .fd = child.stderr.?.handle,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            };
-            poll_len += 1;
-        }
-        if (stdin_open) {
-            stdin_slot = poll_len;
-            poll_fds[poll_len] = .{
-                .fd = child.stdin.?.handle,
-                .events = std.posix.POLL.OUT,
-                .revents = 0,
-            };
-            poll_len += 1;
-        }
-
-        const ready = std.posix.poll(poll_fds[0..poll_len], 25) catch 0;
-        if (ready == 0) continue;
-
+        const ready = std.posix.poll(poll_fds[0..poll_len], if (finishing) 0 else 25) catch 0;
+        if (ready == 0 and finishing) break;
         var had_activity = false;
         if (stdin_slot) |slot| {
             const rev = poll_fds[slot].revents;
-            if ((rev & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
-                child.stdin.?.close(io);
-                child.stdin = null;
-                stdin_open = false;
-            } else if ((rev & std.posix.POLL.OUT) != 0) {
-                const remaining = stdin_bytes[stdin_offset..];
-                const rc = std.c.write(child.stdin.?.handle, remaining.ptr, remaining.len);
-                if (rc > 0) {
-                    stdin_offset += @intCast(rc);
-                    had_activity = true;
-                    if (stdin_offset >= stdin_bytes.len and stdin_open) {
-                        child.stdin.?.close(io);
-                        child.stdin = null;
-                        stdin_open = false;
-                    }
-                } else if (rc < 0) {
-                    const err = std.posix.errno(rc);
-                    if (err != .AGAIN and err != .INTR) {
-                        child.stdin.?.close(io);
-                        child.stdin = null;
-                        stdin_open = false;
+            const fd = child.stdin.?.handle;
+            var close_stdin = (rev & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0;
+            if (!close_stdin and (rev & std.posix.POLL.OUT) != 0) {
+                if (job) |j| {
+                    had_activity = j.writeInput(fd, &close_stdin);
+                } else {
+                    const rc = writeStdin(fd, stdin_bytes[stdin_offset..]);
+                    if (rc > 0) {
+                        stdin_offset += @intCast(rc);
+                        had_activity = true;
+                        close_stdin = stdin_offset == stdin_bytes.len;
+                    } else if (rc < 0) {
+                        const err = std.posix.errno(rc);
+                        close_stdin = err != .AGAIN and err != .INTR;
                     }
                 }
             }
+            if (close_stdin) {
+                child.stdin.?.close(io);
+                child.stdin = null;
+                if (job) |j| j.noteStdinClosed();
+            }
         }
         if (stdout_slot) |slot| {
-            if ((poll_fds[slot].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+            if (pipeReady(poll_fds[slot])) {
                 const prev_bytes = stdout_cap.total_bytes;
-                stdout_open = try drainPipe(allocator, io, blob_workspace, child.stdout.?.handle, &stdout_cap);
-                if (stdout_cap.total_bytes > prev_bytes) had_activity = true;
+                stdout_open = try drainPipe(allocator, io, blob_workspace, child.stdout.?.handle, &stdout_cap, job, false);
+                had_activity = had_activity or stdout_cap.total_bytes > prev_bytes;
             }
         }
         if (stderr_slot) |slot| {
-            if ((poll_fds[slot].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+            if (pipeReady(poll_fds[slot])) {
                 const prev_bytes = stderr_cap.total_bytes;
-                stderr_open = try drainPipe(allocator, io, blob_workspace, child.stderr.?.handle, &stderr_cap);
-                if (stderr_cap.total_bytes > prev_bytes) had_activity = true;
+                stderr_open = try drainPipe(allocator, io, blob_workspace, child.stderr.?.handle, &stderr_cap, job, true);
+                had_activity = had_activity or stderr_cap.total_bytes > prev_bytes;
             }
         }
-        if (had_activity) {
-            last_activity = std.Io.Clock.awake.now(io);
-        }
+        if (had_activity) last_activity = std.Io.Clock.awake.now(io);
     }
 
-    if (cancelled.load(.acquire)) return error.Cancelled;
-
-    const exit_code: i32 = if (timed_out)
-        124
-    else blk: {
-        const term = try child.wait(io);
-        break :blk switch (term) {
-            .exited => |code| @intCast(code),
-            .signal => |sig| 128 + @as(i32, @intCast(@backingInt(sig))),
-            else => 1,
-        };
+    const term = try child.wait(io);
+    const exit_code: i32 = if (timeout_reason != null) 124 else if (stopped) 143 else switch (term) {
+        .exited => |code| @intCast(code),
+        .signal => |sig| 128 + @as(i32, @intCast(@backingInt(sig))),
+        else => 1,
     };
 
     const stdout_done = try stdout_cap.finish(allocator, io, blob_workspace);
@@ -537,7 +532,8 @@ pub fn runBashWithOptions(
         .stderr_blob = stderr_done.blob_path,
         .stdout_truncated = stdout_done.truncated,
         .stderr_truncated = stderr_done.truncated,
-        .timed_out = timed_out,
+        .timed_out = timeout_reason != null,
+        .killed = stopped,
         .timeout_reason = timeout_reason,
     };
 }
@@ -548,24 +544,395 @@ fn drainPipe(
     workspace: ?std.Io.Dir,
     fd: std.posix.fd_t,
     dest: *StreamCapture,
+    job: ?*Job,
+    is_stderr: bool,
 ) !bool {
     var chunk: [4096]u8 = undefined;
     const count = std.posix.read(fd, &chunk) catch return false;
     if (count == 0) return false;
+    if (job) |j| j.appendTail(chunk[0..count], is_stderr);
     try dest.appendChunk(allocator, io, workspace, chunk[0..count]);
     return true;
 }
 
-fn terminateProcessGroup(child: *std.process.Child, io: std.Io) void {
+fn addPollFd(fds: *[3]std.posix.pollfd, len: *usize, file: ?std.Io.File, events: i16) ?usize {
+    const f = file orelse return null;
+    const idx = len.*;
+    fds[idx] = .{ .fd = f.handle, .events = events, .revents = 0 };
+    len.* += 1;
+    return idx;
+}
+
+fn pipeReady(fd: std.posix.pollfd) bool {
+    return (fd.revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0;
+}
+
+extern "c" fn waitid(id_type: c_int, id: std.posix.pid_t, info: *std.posix.siginfo_t, flags: c_int) c_int;
+
+fn childExited(pid: std.posix.pid_t) !bool {
+    const exited = if (builtin.os.tag == .macos) 0x4 else std.posix.W.EXITED;
+    const nowait = if (builtin.os.tag == .macos) 0x20 else std.posix.W.NOWAIT;
+    var info: std.posix.siginfo_t = std.mem.zeroes(std.posix.siginfo_t);
+    while (true) {
+        const rc = waitid(1, pid, &info, std.posix.W.NOHANG | exited | nowait);
+        if (rc == 0) return @backingInt(info.signo) != 0;
+        if (std.posix.errno(rc) != .INTR) return error.BashOutcomeUnknown;
+    }
+}
+
+extern "c" fn sigpending(set: *std.posix.sigset_t) c_int;
+
+fn writeStdin(fd: std.posix.fd_t, data: []const u8) isize {
+    const how_block = if (builtin.os.tag == .linux) 0 else 1;
+    const how_setmask = if (builtin.os.tag == .linux) 2 else 3;
+    var pipe_mask = std.posix.sigemptyset();
+    std.posix.sigaddset(&pipe_mask, .PIPE);
+    var old_mask: std.posix.sigset_t = undefined;
+    if (std.c.pthread_sigmask(how_block, &pipe_mask, &old_mask) != 0) return 0;
+    var pending: std.posix.sigset_t = undefined;
+    const already_pending = sigpending(&pending) == 0 and std.posix.sigismember(&pending, .PIPE);
+    const rc = std.c.write(fd, data.ptr, data.len);
+    const saved_errno = std.c._errno().*;
+    if (rc < 0 and std.posix.errno(rc) == .PIPE and !already_pending and
+        sigpending(&pending) == 0 and std.posix.sigismember(&pending, .PIPE))
+    {
+        var signal: c_int = undefined;
+        _ = std.c.sigwait(&pipe_mask, &signal);
+    }
+    _ = std.c.pthread_sigmask(how_setmask, &old_mask, &pending);
+    std.c._errno().* = saved_errno;
+    return rc;
+}
+
+fn signalProcessGroup(child: *std.process.Child, io: std.Io, grace: bool) void {
     if (child.id) |pid| {
         if (pid > 0) {
-            std.posix.kill(-pid, std.posix.SIG.TERM) catch {};
-            io.sleep(.fromMilliseconds(40), .awake) catch {};
+            if (grace) {
+                std.posix.kill(-pid, std.posix.SIG.TERM) catch {};
+                io.sleep(.fromMilliseconds(40), .awake) catch {};
+            }
             std.posix.kill(-pid, std.posix.SIG.KILL) catch {};
         }
     }
+}
+
+fn terminateProcessGroup(child: *std.process.Child, io: std.Io) void {
+    signalProcessGroup(child, io, true);
     child.kill(io);
 }
+
+pub const JobState = enum { running, exited, killed, timed_out, failed };
+const tail_bytes = 16 * 1024;
+const max_jobs = 128;
+var next_job_ids: std.atomic.Value(u32) = .init(1);
+const max_input_bytes = 1024 * 1024;
+
+pub const JobInfo = struct {
+    jobId: u32,
+    state: JobState,
+    command: []const u8,
+    stdinOpen: bool,
+    exitCode: ?i32,
+    timedOut: bool,
+    timeoutReason: ?TimeoutReason,
+    stdoutBytes: u64,
+    stderrBytes: u64,
+};
+
+pub const JobCompletion = struct {
+    ctx: *anyopaque,
+    onFinish: *const fn (*anyopaque, JobInfo, ?BashResult, ?event_log.Offset, u64, bool) void,
+};
+
+pub const JobScope = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cancelled: *const std.atomic.Value(bool),
+    completion: ?JobCompletion = null,
+    mutex: std.Io.Mutex = .init,
+    first_id: ?u32 = null,
+    jobs: std.ArrayList(*Job) = .empty,
+
+    pub fn deinit(self: *JobScope) void {
+        for (self.jobs.items) |job| {
+            job.stop.store(true, .release);
+            job.markYielded(false);
+        }
+        for (self.jobs.items) |job| {
+            job.thread.join();
+            if (job.result) |result| result.deinit(self.allocator);
+            job.input.deinit(self.allocator);
+            if (job.owns_blob_workspace) job.opts.blob_workspace.?.close(self.io);
+            self.allocator.free(job.command);
+            self.allocator.destroy(job);
+        }
+        self.jobs.deinit(self.allocator);
+    }
+
+    pub fn start(self: *JobScope, command: []const u8, opts: BashOptions, journal_call: ?event_log.Offset) !*Job {
+        if (self.cancelled.load(.acquire)) return error.Cancelled;
+        if (opts.stdin_data) |data| {
+            if (data.len > max_input_bytes) return error.StdinQueueFull;
+        }
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.jobs.items.len >= max_jobs) return error.TooManyJobs;
+        var active: usize = 0;
+        for (self.jobs.items) |existing| {
+            if (!existing.done.load(.acquire)) active += 1;
+        }
+        if (active >= 16) return error.TooManyJobs;
+        try self.jobs.ensureUnusedCapacity(self.allocator, 1);
+        if (self.first_id == null) self.first_id = next_job_ids.fetchAdd(max_jobs, .monotonic);
+        const job = try self.allocator.create(Job);
+        errdefer self.allocator.destroy(job);
+        const copied_command = try self.allocator.dupe(u8, command);
+        errdefer self.allocator.free(copied_command);
+        job.* = .{
+            .scope = self,
+            .command = copied_command,
+            .id = self.first_id.? + @as(u32, @intCast(self.jobs.items.len)),
+            .opts = opts,
+            .journal_call = journal_call,
+        };
+        if (opts.workspace_path != null and opts.blob_workspace == null) {
+            job.opts.blob_workspace = try std.Io.Dir.cwd().openDir(self.io, opts.workspace_path.?, .{});
+            job.owns_blob_workspace = true;
+        }
+        errdefer if (job.owns_blob_workspace) job.opts.blob_workspace.?.close(self.io);
+        job.opts.workspace_path = null;
+        job.opts.stdin_data = null;
+        job.opts.environ_map = null;
+        errdefer job.input.deinit(self.allocator);
+        if (opts.stdin_data) |data| {
+            try job.input.appendSlice(self.allocator, data);
+            job.close_requested = true;
+        }
+        job.running = try spawnBash(self.allocator, self.io, command, opts, true);
+        errdefer terminateProcessGroup(&job.running.child, self.io);
+        job.thread = try std.Thread.spawn(.{}, Job.run, .{job});
+        self.jobs.appendAssumeCapacity(job);
+        return job;
+    }
+
+    pub fn getPending(self: *JobScope, id: u32) !*Job {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const first = self.first_id orelse return error.UnknownJob;
+        const index = id -% first;
+        if (index >= self.jobs.items.len) return error.UnknownJob;
+        return self.jobs.items[index];
+    }
+
+    pub fn get(self: *JobScope, id: u32) !*Job {
+        const job = try self.getPending(id);
+        if (!job.isVisible()) return error.UnknownJob;
+        return job;
+    }
+
+    pub fn listJson(self: *JobScope, allocator: std.mem.Allocator) ![]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var infos: [max_jobs]JobInfo = undefined;
+        var count: usize = 0;
+        for (self.jobs.items) |job| {
+            if (job.isVisible()) {
+                infos[count] = job.info();
+                count += 1;
+            }
+        }
+        return std.json.Stringify.valueAlloc(allocator, infos[0..count], .{});
+    }
+};
+
+const Tail = struct {
+    bytes: [tail_bytes]u8 = undefined,
+    cursor: usize = 0,
+    total: u64 = 0,
+
+    fn append(self: *Tail, chunk: []const u8) void {
+        const first = @min(self.bytes.len - self.cursor, chunk.len);
+        @memcpy(self.bytes[self.cursor..][0..first], chunk[0..first]);
+        @memcpy(self.bytes[0 .. chunk.len - first], chunk[first..]);
+        self.cursor = (self.cursor + chunk.len) % self.bytes.len;
+        self.total += chunk.len;
+    }
+
+    fn copy(self: *const Tail, buffer: *[tail_bytes]u8, limit: usize) []const u8 {
+        const len: usize = @intCast(@min(self.total, @min(self.bytes.len, limit)));
+        const start = (self.bytes.len + self.cursor - len) % self.bytes.len;
+        const first = @min(len, self.bytes.len - start);
+        @memcpy(buffer[0..first], self.bytes[start..][0..first]);
+        @memcpy(buffer[first..len], self.bytes[0 .. len - first]);
+        return trimTrailingPartialUtf8(buffer[0..len]);
+    }
+};
+
+pub const Job = struct {
+    scope: *JobScope,
+    command: []u8,
+    id: u32,
+    journal_call: ?event_log.Offset,
+    opts: BashOptions,
+    owns_blob_workspace: bool = false,
+    running: RunningBash = undefined,
+    thread: std.Thread = undefined,
+    stop: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    state: JobState = .running,
+    result: ?BashResult = null,
+    initial_decision: ?bool = null,
+    stdin_open: bool = true,
+    close_requested: bool = false,
+    input: std.ArrayList(u8) = .empty,
+    input_offset: usize = 0,
+    stdout: Tail = .{},
+    stderr: Tail = .{},
+
+    fn run(self: *Job) void {
+        const io = self.scope.io;
+        const started = std.Io.Clock.awake.now(io);
+        const result = collectBash(self.scope.allocator, io, self.running, self.scope.cancelled, self.opts, self);
+        self.noteStdinClosed();
+        self.mutex.lockUncancelable(io);
+        self.result = result catch null;
+        self.state = if (result) |res|
+            (if (res.timed_out) .timed_out else if (res.killed) .killed else .exited)
+        else |err|
+            (if (err == error.Cancelled) .killed else .failed);
+        const snapshot = self.infoLocked();
+        if (self.scope.completion) |completion| {
+            while (self.initial_decision == null) self.cond.waitUncancelable(io, &self.mutex);
+            const yielded = self.initial_decision.?;
+            self.mutex.unlock(io);
+            completion.onFinish(completion.ctx, snapshot, self.result, self.journal_call, elapsedMsSince(io, started), yielded);
+        } else self.mutex.unlock(io);
+        self.done.store(true, .release);
+    }
+
+    pub fn markYielded(self: *Job, background: bool) void {
+        self.mutex.lockUncancelable(self.scope.io);
+        defer self.mutex.unlock(self.scope.io);
+        if (self.initial_decision == null) self.initial_decision = background;
+        self.cond.signal(self.scope.io);
+    }
+
+    fn isVisible(self: *Job) bool {
+        self.mutex.lockUncancelable(self.scope.io);
+        defer self.mutex.unlock(self.scope.io);
+        return self.initial_decision orelse false;
+    }
+
+    pub fn info(self: *Job) JobInfo {
+        self.mutex.lockUncancelable(self.scope.io);
+        defer self.mutex.unlock(self.scope.io);
+        return self.infoLocked();
+    }
+
+    fn infoLocked(self: *Job) JobInfo {
+        const result = self.result;
+        return .{
+            .jobId = self.id,
+            .state = self.state,
+            .command = self.command,
+            .stdinOpen = self.stdin_open and !self.close_requested,
+            .exitCode = if (result) |res| res.exit_code else null,
+            .timedOut = if (result) |res| res.timed_out else false,
+            .timeoutReason = if (result) |res| res.timeout_reason else null,
+            .stdoutBytes = self.stdout.total,
+            .stderrBytes = self.stderr.total,
+        };
+    }
+
+    pub fn completedResult(self: *Job) ?BashResult {
+        self.mutex.lockUncancelable(self.scope.io);
+        defer self.mutex.unlock(self.scope.io);
+        return self.result;
+    }
+
+    pub fn tailJson(self: *Job, allocator: std.mem.Allocator, limit: usize) ![]u8 {
+        var stdout: [tail_bytes]u8 = undefined;
+        var stderr: [tail_bytes]u8 = undefined;
+        self.mutex.lockUncancelable(self.scope.io);
+        const out = self.stdout.copy(&stdout, limit);
+        const err_out = self.stderr.copy(&stderr, limit);
+        const snapshot = self.infoLocked();
+        const result = self.result;
+        self.mutex.unlock(self.scope.io);
+        const clean_out = try event_log.sanitizeUtf8Alloc(allocator, out);
+        defer allocator.free(clean_out);
+        const clean_err = try event_log.sanitizeUtf8Alloc(allocator, err_out);
+        defer allocator.free(clean_err);
+        return std.json.Stringify.valueAlloc(allocator, .{
+            .jobId = self.id,
+            .state = snapshot.state,
+            .stdout = clean_out,
+            .stderr = clean_err,
+            .stdoutBytes = snapshot.stdoutBytes,
+            .stderrBytes = snapshot.stderrBytes,
+            .stdoutBlob = if (result) |res| res.stdout_blob else null,
+            .stderrBlob = if (result) |res| res.stderr_blob else null,
+        }, .{});
+    }
+
+    pub fn send(self: *Job, data: []const u8, close: bool) !void {
+        self.mutex.lockUncancelable(self.scope.io);
+        defer self.mutex.unlock(self.scope.io);
+        if (!self.stdin_open or self.close_requested or self.stop.load(.acquire)) return error.StdinClosed;
+        const pending = self.input.items[self.input_offset..];
+        if (data.len > max_input_bytes - pending.len) return error.StdinQueueFull;
+        std.mem.copyForwards(u8, self.input.items[0..pending.len], pending);
+        self.input.items.len = pending.len;
+        self.input_offset = 0;
+        try self.input.appendSlice(self.scope.allocator, data);
+        self.close_requested = close;
+    }
+
+    fn hasInput(self: *Job) bool {
+        self.mutex.lockUncancelable(self.scope.io);
+        defer self.mutex.unlock(self.scope.io);
+        return self.close_requested or self.input_offset < self.input.items.len;
+    }
+
+    fn writeInput(self: *Job, fd: std.posix.fd_t, close: *bool) bool {
+        self.mutex.lockUncancelable(self.scope.io);
+        defer self.mutex.unlock(self.scope.io);
+        const pending = self.input.items[self.input_offset..];
+        if (pending.len == 0) {
+            close.* = self.close_requested;
+            return false;
+        }
+        const rc = writeStdin(fd, pending);
+        if (rc > 0) {
+            self.input_offset += @intCast(rc);
+            close.* = self.close_requested and self.input_offset == self.input.items.len;
+            return true;
+        }
+        if (rc < 0) {
+            const err = std.posix.errno(rc);
+            close.* = err != .AGAIN and err != .INTR;
+        }
+        return false;
+    }
+
+    fn noteStdinClosed(self: *Job) void {
+        self.mutex.lockUncancelable(self.scope.io);
+        defer self.mutex.unlock(self.scope.io);
+        self.stdin_open = false;
+        self.input.deinit(self.scope.allocator);
+        self.input = .empty;
+        self.input_offset = 0;
+    }
+
+    fn appendTail(self: *Job, chunk: []const u8, is_stderr: bool) void {
+        self.mutex.lockUncancelable(self.scope.io);
+        defer self.mutex.unlock(self.scope.io);
+        const tail = if (is_stderr) &self.stderr else &self.stdout;
+        tail.append(chunk);
+    }
+};
 
 test "cancelling a running bash command terminates its process group promptly" {
     const allocator = std.testing.allocator;

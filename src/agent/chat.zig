@@ -453,6 +453,10 @@ pub const Session = struct {
                 self.active_nested_tool_entry_index = try app.upsertToolCard(null, try card.clone(app.allocator));
             },
             .nested_tool_finished => |card| {
+                if (std.mem.startsWith(u8, card.tool_name, codemode_mod.job_card_prefix)) {
+                    _ = try app.upsertToolCard(null, try card.clone(app.allocator));
+                    return;
+                }
                 _ = try app.upsertToolCard(self.active_nested_tool_entry_index, try card.clone(app.allocator));
                 self.active_nested_tool_entry_index = null;
             },

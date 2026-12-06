@@ -1,3 +1,4 @@
+const bash_mod = @import("bash.zig");
 const std = @import("std");
 const event_log = @import("../journal/event_log.zig");
 const mcp_manager = @import("../mcp/manager.zig");
@@ -99,6 +100,8 @@ pub const HostOptions = struct {
     blob_workspace: ?std.Io.Dir = null,
     environ_map: ?*const std.process.Environ.Map = null,
     journal: ?*event_log.SessionWriter = null,
+    jobs: ?*bash_mod.JobScope = null,
+    job_bridge: ?DelegationBridge = null,
     execution_offset: ?event_log.Offset = null,
     call_id: []const u8 = "",
     cancelled: *const std.atomic.Value(bool),
@@ -358,6 +361,8 @@ const HostContext = struct {
 
         if (std.mem.eql(u8, name, "bash")) {
             self.handleBash(args, out);
+        } else if (std.mem.startsWith(u8, name, "jobs.")) {
+            self.handleJobs(name["jobs.".len..], args, out);
         } else if (std.mem.eql(u8, name, "readFile")) {
             self.handleReadFile(args, out);
         } else if (std.mem.eql(u8, name, "writeFile")) {
@@ -500,7 +505,7 @@ const HostContext = struct {
     fn parseNonNegativeMs(val: std.json.Value) ?u64 {
         return switch (val) {
             .integer => |n| if (n >= 0) @intCast(n) else null,
-            .float => |f| if (f >= 0 and std.math.isFinite(f)) @intFromFloat(f) else null,
+            .float => |f| if (f >= 0 and f < 0x1p64) @intFromFloat(f) else null,
             else => null,
         };
     }
@@ -515,6 +520,8 @@ const HostContext = struct {
         var stdin_data: ?[]const u8 = null;
         var timeout_ms: ?u64 = null;
         var idle_timeout_ms: ?u64 = null;
+        var wait_ms: ?u64 = null;
+        var background = false;
 
         if (args.len >= 2) {
             switch (args[1]) {
@@ -523,6 +530,21 @@ const HostContext = struct {
                 .object => |obj| {
                     if (obj.get("reasoning")) |r| {
                         if (r == .string) reasoning_raw = r.string;
+                    }
+                    if (obj.get("background")) |value| {
+                        if (value != .bool) {
+                            self.setCallError(out, "bash opts.background must be boolean", true);
+                            return;
+                        }
+                        background = value.bool;
+                    }
+                    if (obj.get("waitMs")) |value| {
+                        if (value != .null) {
+                            wait_ms = parseNonNegativeMs(value) orelse {
+                                self.setCallError(out, "bash opts.waitMs must be a non-negative number", true);
+                                return;
+                            };
+                        }
                     }
                     if (obj.get("stdin")) |s| {
                         switch (s) {
@@ -577,21 +599,26 @@ const HostContext = struct {
             }).?;
         } else null;
 
-        self.emitNestedBashStart(command, started.toMilliseconds());
+        const opts: bash_mod.BashOptions = .{
+            .workspace = self.effectiveWorkspace(),
+            .blob_workspace = if (self.opts.journal) |journal| journal.workspace else self.opts.blob_workspace,
+            .environ_map = self.opts.environ_map,
+            .stdin_data = stdin_data,
+            .timeout_ms = timeout_ms,
+            .idle_timeout_ms = idle_timeout_ms,
+        };
+        if (background or wait_ms != null) {
+            self.handleManagedBash(command, opts, call_offset, if (background) 0 else wait_ms.?, out);
+            return;
+        }
 
+        self.emitNestedBashStart(command, started.toMilliseconds());
         const bash_result = tools_mod.runBashWithOptions(
             self.allocator,
             self.io,
             command,
             &self.local_cancelled,
-            .{
-                .workspace = self.effectiveWorkspace(),
-                .blob_workspace = if (self.opts.journal) |journal| journal.workspace else self.opts.blob_workspace,
-                .environ_map = self.opts.environ_map,
-                .stdin_data = stdin_data,
-                .timeout_ms = timeout_ms,
-                .idle_timeout_ms = idle_timeout_ms,
-            },
+            opts,
         ) catch |err| switch (err) {
             error.Cancelled => {
                 out.*.fatal_error = fatal_cancelled;
@@ -636,6 +663,157 @@ const HostContext = struct {
             return;
         };
         self.setCallJson(out, encoded);
+    }
+
+    fn handleManagedBash(
+        self: *HostContext,
+        command: []const u8,
+        opts: bash_mod.BashOptions,
+        call_offset: ?event_log.Offset,
+        wait_ms: u64,
+        out: *c.SimplexQjsCallOut,
+    ) void {
+        if (self.opts.job_bridge != null) {
+            self.handleRemoteBash(command, opts, wait_ms, out);
+            return;
+        }
+        const scope = self.opts.jobs.?;
+        const started = std.Io.Clock.awake.now(self.io);
+        const job = scope.start(command, opts, call_offset) catch |err| {
+            self.setJobError(out, err);
+            return;
+        };
+        defer job.markYielded(false);
+        _ = self.bash_calls.fetchAdd(1, .acq_rel);
+        while (wait_ms > 0) {
+            if (self.isCancelled()) {
+                job.stop.store(true, .release);
+                out.*.fatal_error = fatal_cancelled;
+                return;
+            }
+            if (job.info().state != .running) {
+                const result = job.completedResult() orelse {
+                    self.setCallError(out, "managed shell job failed", false);
+                    return;
+                };
+                self.setJobJson(out, encodeBashResultJson(self.allocator, result));
+                return;
+            }
+            const elapsed = elapsedSince(self.io, started);
+            if (elapsed >= wait_ms) break;
+            self.io.sleep(.fromMilliseconds(@intCast(@min(10, wait_ms - elapsed))), .awake) catch {};
+        }
+        job.markYielded(true);
+        self.setJobJson(out, std.json.Stringify.valueAlloc(self.allocator, job.info(), .{}));
+    }
+
+    fn handleRemoteBash(self: *HostContext, command: []const u8, opts: bash_mod.BashOptions, wait_ms: u64, out: *c.SimplexQjsCallOut) void {
+        const request = std.json.Stringify.valueAlloc(self.allocator, .{
+            .command = command,
+            .stdin = opts.stdin_data,
+            .timeout_ms = opts.timeout_ms,
+            .idle_timeout_ms = opts.idle_timeout_ms,
+            .background = wait_ms == 0,
+        }, .{}) catch {
+            out.fatal_error = fatal_oom;
+            return;
+        };
+        defer self.allocator.free(request);
+        const started = std.Io.Clock.awake.now(self.io);
+        const reply = self.callJob("start", &.{.{ .string = request }}) catch |err| {
+            self.setJobError(out, err);
+            return;
+        };
+        _ = self.bash_calls.fetchAdd(1, .acq_rel);
+        if (wait_ms == 0) {
+            self.setCallJson(out, reply);
+            return;
+        }
+        defer self.allocator.free(reply);
+        const id = std.fmt.parseInt(u32, reply, 10) catch {
+            self.setJobError(out, error.InvalidJobResponse);
+            return;
+        };
+        const args = [_]std.json.Value{.{ .integer = id }};
+        var resolved = false;
+        defer if (!resolved) {
+            if (self.callJob("abortPending", &args)) |response| self.allocator.free(response) else |_| {}
+        };
+        while (true) {
+            if (self.isCancelled()) {
+                out.fatal_error = fatal_cancelled;
+                return;
+            }
+            const response = self.callJob("result", &args) catch |err| {
+                self.setJobError(out, err);
+                return;
+            };
+            if (!std.mem.eql(u8, response, "null")) {
+                resolved = true;
+                self.setCallJson(out, response);
+                return;
+            }
+            self.allocator.free(response);
+            const elapsed = elapsedSince(self.io, started);
+            if (elapsed >= wait_ms) break;
+            self.io.sleep(.fromMilliseconds(@intCast(@min(15, wait_ms - elapsed))), .awake) catch {};
+        }
+        const response = self.callJob("yield", &args) catch |err| {
+            self.setJobError(out, err);
+            return;
+        };
+        resolved = true;
+        self.setCallJson(out, response);
+    }
+
+    fn setJobError(self: *HostContext, out: *c.SimplexQjsCallOut, err: anyerror) void {
+        switch (err) {
+            error.OutOfMemory => out.fatal_error = fatal_oom,
+            error.Cancelled => out.fatal_error = fatal_cancelled,
+            else => self.setCallError(out, @errorName(err), false),
+        }
+    }
+
+    fn setJobJson(self: *HostContext, out: *c.SimplexQjsCallOut, result: anyerror![]u8) void {
+        const json = result catch |err| {
+            self.setJobError(out, err);
+            return;
+        };
+        self.setCallJson(out, json);
+    }
+
+    fn handleJobs(self: *HostContext, method: []const u8, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
+        if (self.opts.job_bridge) |bridge| {
+            const reply = bridge.onCall(bridge.ctx, self.allocator, method, args) catch {
+                out.fatal_error = fatal_oom;
+                return;
+            };
+            switch (reply) {
+                .json => |json| self.setCallJson(out, json),
+                .err => |err| {
+                    defer self.allocator.free(err.message);
+                    self.setCallError(out, err.message, err.is_type_error);
+                },
+                .started => unreachable,
+            }
+            return;
+        }
+        self.setJobJson(out, jobOperation(self.allocator, self.opts.jobs.?, method, args));
+    }
+
+    fn callJob(self: *HostContext, method: []const u8, args: []const std.json.Value) ![]u8 {
+        if (self.opts.job_bridge) |bridge| {
+            const result = try bridge.onCall(bridge.ctx, self.allocator, method, args);
+            return switch (result) {
+                .json => |json| json,
+                .err => |err| {
+                    defer self.allocator.free(err.message);
+                    return error.JobBridgeFailed;
+                },
+                .started => unreachable,
+            };
+        }
+        unreachable;
     }
 
     fn handleReadFile(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
@@ -1148,6 +1326,91 @@ const HostContext = struct {
     }
 };
 
+pub fn startJobRpc(allocator: std.mem.Allocator, scope: *bash_mod.JobScope, base_opts: bash_mod.BashOptions, args: []const std.json.Value) ![]u8 {
+    if (args.len != 1 or args[0] != .string) return error.InvalidJobArguments;
+    const Request = struct { command: []const u8, stdin: ?[]const u8, timeout_ms: ?u64, idle_timeout_ms: ?u64, background: bool };
+    const request = try std.json.parseFromSlice(Request, allocator, args[0].string, .{});
+    defer request.deinit();
+    var opts = base_opts;
+    opts.stdin_data = request.value.stdin;
+    opts.timeout_ms = request.value.timeout_ms;
+    opts.idle_timeout_ms = request.value.idle_timeout_ms;
+    const job = try scope.start(request.value.command, opts, null);
+    errdefer {
+        job.stop.store(true, .release);
+        job.markYielded(false);
+    }
+    if (request.value.background) {
+        job.markYielded(true);
+        return std.json.Stringify.valueAlloc(allocator, job.info(), .{});
+    }
+    return std.json.Stringify.valueAlloc(allocator, job.id, .{});
+}
+
+pub fn jobOperation(allocator: std.mem.Allocator, scope: *bash_mod.JobScope, method: []const u8, args: []const std.json.Value) ![]u8 {
+    if (std.mem.eql(u8, method, "list")) return scope.listJson(allocator);
+    if (args.len == 0 or args[0] != .integer or args[0].integer <= 0 or args[0].integer > std.math.maxInt(u32)) return error.InvalidJobId;
+    const id: u32 = @intCast(args[0].integer);
+    if (std.mem.eql(u8, method, "result")) {
+        const job = try scope.getPending(id);
+        const info = job.info();
+        if (info.state == .running) return allocator.dupe(u8, "null");
+        job.markYielded(false);
+        const result = job.completedResult() orelse return error.JobFailed;
+        return encodeBashResultJson(allocator, result);
+    }
+    if (std.mem.eql(u8, method, "yield")) {
+        const job = try scope.getPending(id);
+        job.markYielded(true);
+        return std.json.Stringify.valueAlloc(allocator, job.info(), .{});
+    }
+    if (std.mem.eql(u8, method, "abortPending")) {
+        const job = try scope.getPending(id);
+        job.stop.store(true, .release);
+        job.markYielded(false);
+        return allocator.dupe(u8, "null");
+    }
+    const job = try scope.get(id);
+    if (std.mem.eql(u8, method, "tail")) {
+        var limit: usize = 4096;
+        if (args.len > 1) {
+            if (args[1] != .integer or args[1].integer < 0 or args[1].integer > 16 * 1024) return error.InvalidJobTailLimit;
+            limit = @intCast(args[1].integer);
+        }
+        return job.tailJson(allocator, limit);
+    }
+    if (std.mem.eql(u8, method, "send")) {
+        if (args.len < 2 or args[1] != .string or (args.len > 2 and args[2] != .bool)) return error.InvalidJobInput;
+        try job.send(args[1].string, args.len > 2 and args[2].bool);
+    } else if (std.mem.eql(u8, method, "kill")) {
+        job.stop.store(true, .release);
+        while (job.info().state == .running) {
+            scope.io.sleep(.fromMilliseconds(5), .awake) catch {};
+        }
+    } else if (!std.mem.eql(u8, method, "status")) return error.UnknownJobOperation;
+    return std.json.Stringify.valueAlloc(allocator, job.info(), .{});
+}
+
+pub const job_card_prefix = "bash job #";
+
+pub fn makeJobCompletionCard(allocator: std.mem.Allocator, info: bash_mod.JobInfo, result: ?bash_mod.BashResult, elapsed_ms: u64) !tools_mod.ToolCard {
+    const name = try std.fmt.allocPrint(allocator, job_card_prefix ++ "{d}", .{info.jobId});
+    errdefer allocator.free(name);
+    const command = try std.fmt.allocPrint(allocator, "Job #{d} {s}: {s}", .{ info.jobId, @tagName(info.state), info.command });
+    errdefer allocator.free(command);
+    const output = if (result) |res| try formatBashPreview(allocator, res.stdout, res.stderr) else try allocator.dupe(u8, "");
+    return .{
+        .tool_name = name,
+        .reasoning = "",
+        .command = command,
+        .output = output,
+        .state = if (info.exitCode == 0) .success else .failed,
+        .exit_code = info.exitCode,
+        .started_at_ms = 0,
+        .elapsed_ms = elapsed_ms,
+    };
+}
+
 fn encodeBashResultJson(allocator: std.mem.Allocator, res: tools_mod.BashResult) error{OutOfMemory}![]u8 {
     const clean_out = try event_log.sanitizeUtf8Alloc(allocator, res.stdout);
     defer allocator.free(clean_out);
@@ -1368,8 +1631,12 @@ pub fn execute(
     allocator: std.mem.Allocator,
     io: std.Io,
     code: []const u8,
-    opts: HostOptions,
+    host_opts: HostOptions,
 ) Error!ExecutionResult {
+    var opts = host_opts;
+    var local_jobs: bash_mod.JobScope = .{ .allocator = allocator, .io = io, .cancelled = opts.cancelled };
+    defer local_jobs.deinit();
+    if (opts.jobs == null) opts.jobs = &local_jobs;
     if (opts.cancelled.load(.acquire)) return error.Cancelled;
 
     const started = std.Io.Clock.awake.now(io);
@@ -1932,4 +2199,105 @@ test "async codemode detects stalled Promises and cancels all in-flight child ca
     });
     try std.testing.expectError(error.Cancelled, err);
     try std.testing.expect(elapsedSince(io, started) < 2000);
+}
+
+test "background Bash survives codemode calls, tails live output, and completes after stdin EOF" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Notice = struct {
+        completed: std.atomic.Value(bool) = .init(false),
+        fn finish(ctx: *anyopaque, info: bash_mod.JobInfo, result: ?bash_mod.BashResult, _: ?event_log.Offset, _: u64, yielded: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (yielded and info.state == .exited and std.mem.eql(u8, result.?.stdout, "ready\nhello\n")) self.completed.store(true, .release);
+        }
+    };
+    var notice: Notice = .{};
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var scope: bash_mod.JobScope = .{ .allocator = allocator, .io = io, .cancelled = &cancelled, .completion = .{ .ctx = &notice, .onFinish = Notice.finish } };
+    defer scope.deinit();
+    const opts: HostOptions = .{ .cancelled = &cancelled, .jobs = &scope };
+    const start = try execute(allocator, io, "return await bash('echo ready; cat; echo diagnostics >&2', { waitMs: 30 });", opts);
+    defer start.deinit(allocator);
+    try std.testing.expect(!start.failed);
+    const started = try std.json.parseFromSlice(std.json.Value, allocator, start.value, .{});
+    defer started.deinit();
+    try std.testing.expectEqualStrings("running", started.value.object.get("state").?.string);
+
+    const input = try execute(allocator, io,
+        \\ const [job] = jobs.list();
+        \\ for (let i = 0; i < 50 && !jobs.tail(job.jobId).stdout.includes('ready'); i++) await bash('sleep 0.02');
+        \\ const before = jobs.tail(job.jobId, 6);
+        \\ jobs.send(job.jobId, 'hello\n', true);
+        \\ return before;
+    , opts);
+    defer input.deinit(allocator);
+    try std.testing.expect(!input.failed);
+    try std.testing.expect(std.mem.indexOf(u8, input.value, "\"stdout\":\"ready\\n\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, input.value, "\"state\":\"running\"") != null);
+
+    const start_wait = std.Io.Clock.awake.now(io);
+    while (!notice.completed.load(.acquire) and elapsedSince(io, start_wait) < 2000) try io.sleep(.fromMilliseconds(10), .awake);
+    try std.testing.expect(notice.completed.load(.acquire));
+    const done = try execute(allocator, io, "const id = jobs.list()[0].jobId; return { status: jobs.status(id), tail: jobs.tail(id) };", opts);
+    defer done.deinit(allocator);
+    try std.testing.expect(!done.failed);
+    try std.testing.expect(std.mem.indexOf(u8, done.value, "\"exitCode\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done.value, "diagnostics\\n") != null);
+    const fast = try execute(allocator, io, "return await bash('printf fast', {waitMs: 1000});", opts);
+    defer fast.deinit(allocator);
+    try std.testing.expect(!fast.failed);
+    try std.testing.expect(std.mem.indexOf(u8, fast.value, "\"stdout\":\"fast\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fast.value, "jobId") == null);
+}
+
+test "background Bash process groups are gone after kill, turn exit, or cancel even with stdio closed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const shell = "trap 'wait \"$kid\"; exit' TERM; sleep 30 </dev/null >/dev/null 2>&1 & kid=$!; echo $$ $kid; exec >/dev/null 2>&1; wait \"$kid\"";
+    const encoded = try std.json.Stringify.valueAlloc(allocator, shell, .{});
+    defer allocator.free(encoded);
+    const code = try std.fmt.allocPrint(allocator, "return await bash({s}, {{background: true, timeoutMs: 0, idleTimeoutMs: 0}});", .{encoded});
+    defer allocator.free(code);
+    for ([_]enum { kill, exit, cancel }{ .kill, .exit, .cancel }) |action| {
+        var cancelled: std.atomic.Value(bool) = .init(false);
+        var scope: bash_mod.JobScope = .{ .allocator = allocator, .io = io, .cancelled = &cancelled };
+        var closed = false;
+        defer if (!closed) scope.deinit();
+        const opts: HostOptions = .{ .cancelled = &cancelled, .jobs = &scope };
+        const started = try execute(allocator, io, code, opts);
+        defer started.deinit(allocator);
+        try std.testing.expect(!started.failed);
+        const pids = try execute(allocator, io,
+            \\ const {jobId} = jobs.list()[0];
+            \\ for (let i = 0; i < 50 && !jobs.tail(jobId).stdout.endsWith('\n'); i++) await bash('sleep 0.02');
+            \\ return jobs.tail(jobId).stdout.trim();
+        , opts);
+        defer pids.deinit(allocator);
+        try std.testing.expect(!pids.failed);
+        var ids = std.mem.tokenizeScalar(u8, std.mem.trim(u8, pids.value, "\""), ' ');
+        const leader = try std.fmt.parseInt(std.posix.pid_t, ids.next() orelse return error.NoLeader, 10);
+        const child = try std.fmt.parseInt(std.posix.pid_t, ids.next() orelse return error.NoChild, 10);
+        try std.posix.kill(leader, @fromBackingInt(@intCast(0)));
+        try std.posix.kill(child, @fromBackingInt(@intCast(0)));
+        if (action == .kill) {
+            const killed = try execute(allocator, io, "return jobs.kill(jobs.list()[0].jobId);", opts);
+            defer killed.deinit(allocator);
+            try std.testing.expect(!killed.failed);
+            try std.testing.expect(std.mem.indexOf(u8, killed.value, "\"state\":\"killed\"") != null);
+        } else if (action == .cancel) {
+            cancelled.store(true, .release);
+            const job = try scope.get(scope.first_id.?);
+            const wait_started = std.Io.Clock.awake.now(io);
+            while (job.info().state == .running and elapsedSince(io, wait_started) < 2000) try io.sleep(.fromMilliseconds(10), .awake);
+            try std.testing.expectEqual(bash_mod.JobState.killed, job.info().state);
+        }
+        if (action != .exit) {
+            try std.testing.expectError(error.ProcessNotFound, std.posix.kill(leader, @fromBackingInt(@intCast(0))));
+            try std.testing.expectError(error.ProcessNotFound, std.posix.kill(child, @fromBackingInt(@intCast(0))));
+        }
+        scope.deinit();
+        closed = true;
+        try std.testing.expectError(error.ProcessNotFound, std.posix.kill(leader, @fromBackingInt(@intCast(0))));
+        try std.testing.expectError(error.ProcessNotFound, std.posix.kill(child, @fromBackingInt(@intCast(0))));
+    }
 }
