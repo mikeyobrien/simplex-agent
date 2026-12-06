@@ -20,6 +20,7 @@ pub const StdioTransport = struct {
     allocator: Allocator,
     stdio: stdio_rpc.Transport = .{},
     next_id: u64 = 1,
+    supports_resources: bool = false,
     last_error_msg: ?[]u8 = null,
 
     pub fn connect(
@@ -73,7 +74,10 @@ pub const StdioTransport = struct {
         const init_req = try protocol.buildInitializeRequest(allocator, init_id);
         defer allocator.free(init_req);
         const init_res = try transport.exchange(allocator, io, init_req, init_id, default_handshake_timeout_ms, cancelled);
-        allocator.free(init_res);
+        defer allocator.free(init_res);
+        const initialized = try protocol.parseInitializeResult(allocator, init_res);
+        defer initialized.deinit();
+        transport.supports_resources = initialized.value.supportsResources();
 
         const notif = try protocol.buildInitializedNotification(allocator);
         defer allocator.free(notif);

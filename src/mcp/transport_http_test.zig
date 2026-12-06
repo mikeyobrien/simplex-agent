@@ -4,7 +4,7 @@ const Manager = @import("manager.zig").Manager;
 const Io = std.Io;
 const testing = std.testing;
 
-const Step = enum { initialize, initialized, tools, next_tools, call, timeout, expired, reconnect, reinitialized, recovered, cancelled };
+const Step = enum { initialize, initialized, tools, next_tools, call, resource_list, resource_read, timeout, expired, reconnect, reinitialized, recovered, cancelled };
 
 test "McpManager uses Streamable HTTP with auth, paginated discovery, SSE and session recovery" {
     const io = testing.io;
@@ -46,6 +46,16 @@ test "McpManager uses Streamable HTTP with auth, paginated discovery, SSE and se
     try testing.expectEqualStrings("hello", echo.text);
     try testing.expectEqualStrings("{\"echoed\":\"hello\"}", echo.structured_json.?);
 
+    const listed = try manager.runOperation(allocator, "fixture", .list_resources, &cancelled);
+    defer listed.deinit(allocator);
+    try testing.expect(listed.ok);
+    try testing.expectEqualStrings("[{\"uri\":\"fixture://public\",\"name\":\"Public guide\"}]", listed.content_json);
+
+    const read = try manager.runOperation(allocator, "fixture", .{ .read_resource = "fixture://public" }, &cancelled);
+    defer read.deinit(allocator);
+    try testing.expect(read.ok);
+    try testing.expectEqualStrings("Guide via HTTP", read.text);
+
     const timed_out = try manager.call(allocator, "fixture", "slow", "{}", &cancelled);
     defer timed_out.deinit(allocator);
     try testing.expect(!timed_out.ok);
@@ -72,6 +82,8 @@ fn serve(listener: *Io.net.Server, cancelled: *std.atomic.Value(bool)) anyerror!
         &.{ .initialized, .tools },
         &.{.next_tools},
         &.{.call},
+        &.{.resource_list},
+        &.{.resource_read},
         &.{.timeout},
         &.{.expired},
         &.{.reconnect},
@@ -138,6 +150,8 @@ fn respondStep(server: *std.http.Server, step: Step, keep_alive: bool, cancelled
         .initialize, .reconnect => "initialize",
         .initialized, .reinitialized => "notifications/initialized",
         .tools, .next_tools => "tools/list",
+        .resource_list => "resources/list",
+        .resource_read => "resources/read",
         else => "tools/call",
     };
     try testing.expectEqualStrings(method, rpc.get("method").?.string);
@@ -150,7 +164,7 @@ fn respondStep(server: *std.http.Server, step: Step, keep_alive: bool, cancelled
         .initialize, .reconnect => {
             try testing.expectEqualStrings("2025-03-26", rpc.get("params").?.object.get("protocolVersion").?.string);
             const session_id = if (step == .initialize) "session-one" else "session-two";
-            return sendResult(&request, id, "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}", &.{.{ .name = "mCP-SeSSion-ID", .value = session_id }});
+            return sendResult(&request, id, "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}", &.{.{ .name = "mCP-SeSSion-ID", .value = session_id }});
         },
         .tools => return sendResult(&request, id, "{\"tools\":[],\"nextCursor\":\"page-2\"}", &.{}),
         .next_tools => {
@@ -169,6 +183,11 @@ fn respondStep(server: *std.http.Server, step: Step, keep_alive: bool, cancelled
             try body.writer.writeAll("data: \"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"structuredContent\":{\"echoed\":\"hello\"}}}\r\n\r\n");
             try body.flush();
             try testing.expectError(error.EndOfStream, server.reader.in.takeByte());
+        },
+        .resource_list => return sendResult(&request, id, "{\"resources\":[{\"uri\":\"fixture://public\",\"name\":\"Public guide\"}]}", &.{}),
+        .resource_read => {
+            try testing.expectEqualStrings("fixture://public", rpc.get("params").?.object.get("uri").?.string);
+            return sendResult(&request, id, "{\"contents\":[{\"uri\":\"fixture://public\",\"text\":\"Guide via HTTP\"}]}", &.{});
         },
         .timeout, .cancelled => {
             const name = if (step == .timeout) "slow" else "cancel";

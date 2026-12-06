@@ -19,6 +19,7 @@ pub const HttpTransport = struct {
     session_id: ?[]u8 = null,
     protocol_version: ?[]const u8 = null,
     next_id: u64 = 1,
+    supports_resources: bool = false,
     last_error_msg: ?[]u8 = null,
 
     pub fn connect(
@@ -59,7 +60,10 @@ pub const HttpTransport = struct {
         defer allocator.free(init);
         const result = try transport.exchange(allocator, io, init, id, handshake_timeout_ms, cancelled);
         defer allocator.free(result);
-        transport.protocol_version = try negotiatedVersion(allocator, result);
+        const initialization = try protocol.parseInitializeResult(allocator, result);
+        defer initialization.deinit();
+        transport.protocol_version = try negotiatedVersion(initialization.value.protocolVersion);
+        transport.supports_resources = initialization.value.supportsResources();
 
         const initialized = try protocol.buildInitializedNotification(allocator);
         defer allocator.free(initialized);
@@ -292,11 +296,9 @@ fn validHeader(name: []const u8, value: []const u8) bool {
     return true;
 }
 
-fn negotiatedVersion(allocator: Allocator, json: []const u8) ![]const u8 {
-    const parsed = try std.json.parseFromSlice(struct { protocolVersion: []const u8 }, allocator, json, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
+fn negotiatedVersion(advertised: []const u8) ![]const u8 {
     for ([_][]const u8{ protocol.protocol_version, "2025-06-18", "2025-11-25" }) |version| {
-        if (std.mem.eql(u8, parsed.value.protocolVersion, version)) return version;
+        if (std.mem.eql(u8, advertised, version)) return version;
     }
     return error.UnsupportedMcpProtocolVersion;
 }

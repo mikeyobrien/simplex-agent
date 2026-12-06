@@ -594,6 +594,7 @@ pub fn mirrorAcpToolsToJournal(
                 .call = call_off,
                 .ok = !tool.failed,
                 .is_error = tool.failed,
+                .failure_kind = if (tool.failed) .tool_error else null,
                 .text = inline_out,
                 .text_bytes = tool.output.len,
                 .text_blob = blob_path,

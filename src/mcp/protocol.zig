@@ -7,6 +7,20 @@ const CachedTool = cache_mod.CachedTool;
 
 pub const protocol_version = "2025-03-26";
 
+const InitializeResult = struct {
+    protocolVersion: []const u8 = "",
+    capabilities: struct { resources: ?std.json.Value = null } = .{},
+
+    pub fn supportsResources(self: InitializeResult) bool {
+        const resources = self.capabilities.resources orelse return false;
+        return resources == .object;
+    }
+};
+
+pub fn parseInitializeResult(allocator: Allocator, json: []const u8) error{ OutOfMemory, InvalidResponse }!std.json.Parsed(InitializeResult) {
+    return parseResult(InitializeResult, allocator, json);
+}
+
 pub const ToolsListPage = struct {
     tools: []CachedTool,
     next_cursor: ?[]u8 = null,
@@ -92,6 +106,29 @@ pub fn buildToolsListRequest(allocator: Allocator, id: u64, cursor: ?[]const u8)
         .params = .{
             .cursor = cursor,
         },
+    });
+}
+
+pub fn buildResourcesListRequest(allocator: Allocator, id: u64, cursor: ?[]const u8) error{OutOfMemory}![]u8 {
+    if (cursor) |value| return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "resources/list",
+        .params = .{ .cursor = value },
+    });
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "resources/list",
+    });
+}
+
+pub fn buildResourcesReadRequest(allocator: Allocator, id: u64, uri: []const u8) error{OutOfMemory}![]u8 {
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "resources/read",
+        .params = .{ .uri = uri },
     });
 }
 
@@ -216,6 +253,54 @@ pub fn parseToolsListResult(allocator: Allocator, result_json: []const u8) !Tool
         .tools = try tools.toOwnedSlice(allocator),
         .next_cursor = next_cursor,
     };
+}
+
+const ResourcesListPage = struct {
+    resources: []const std.json.Value,
+    nextCursor: ?[]const u8 = null,
+};
+
+pub fn parseResourcesListResult(allocator: Allocator, json: []const u8) !std.json.Parsed(ResourcesListPage) {
+    const parsed = try parseResult(ResourcesListPage, allocator, json);
+    errdefer parsed.deinit();
+    for (parsed.value.resources) |item| {
+        if (stringField(item, "uri") == null or stringField(item, "name") == null) return error.InvalidResponse;
+    }
+    return parsed;
+}
+
+pub fn parseResourcesReadResult(allocator: Allocator, json: []const u8) !ParsedCallResult {
+    const parsed = try parseResult(struct { contents: []const std.json.Value }, allocator, json);
+    defer parsed.deinit();
+
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(allocator);
+    for (parsed.value.contents) |item| {
+        if (stringField(item, "uri") == null) return error.InvalidResponse;
+        const part = stringField(item, "text");
+        const blob = stringField(item, "blob");
+        if ((part == null) == (blob == null)) return error.InvalidResponse;
+        if (part) |value| {
+            if (text.items.len > 0) try text.append(allocator, '\n');
+            try text.appendSlice(allocator, value);
+        }
+    }
+    const contents = try std.json.Stringify.valueAlloc(allocator, parsed.value.contents, .{});
+    errdefer allocator.free(contents);
+    return .{ .is_error = false, .text = try text.toOwnedSlice(allocator), .content_json = contents };
+}
+
+fn parseResult(comptime T: type, allocator: Allocator, json: []const u8) error{ OutOfMemory, InvalidResponse }!std.json.Parsed(T) {
+    return std.json.parseFromSlice(T, allocator, json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidResponse,
+    };
+}
+
+fn stringField(value: std.json.Value, key: []const u8) ?[]const u8 {
+    if (value != .object) return null;
+    const field = value.object.get(key) orelse return null;
+    return if (field == .string) field.string else null;
 }
 
 pub fn parseToolsCallResult(allocator: Allocator, result_json: []const u8) !ParsedCallResult {

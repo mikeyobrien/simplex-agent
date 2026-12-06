@@ -96,7 +96,81 @@ pub const Transport = union(config.TransportKind) {
         defer allocator.free(request);
         const result = try self.exchange(allocator, io, request, id, timeout_ms, cancelled);
         defer allocator.free(result);
-        return protocol.parseToolsCallResult(allocator, result) catch return error.InvalidResponse;
+        return protocol.parseToolsCallResult(allocator, result) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidResponse,
+        };
+    }
+
+    const max_resource_pages = 32;
+    const max_resource_list_bytes = 16 * 1024 * 1024;
+
+    pub fn listResources(
+        self: *Transport,
+        allocator: Allocator,
+        io: Io,
+        timeout_ms: i64,
+        cancelled: *const CancelFlag,
+    ) !protocol.ParsedCallResult {
+        if (!self.supportsResources()) return .{
+            .is_error = false,
+            .text = &.{},
+            .content_json = try allocator.dupe(u8, "[]"),
+        };
+        var output: Io.Writer.Allocating = .init(allocator);
+        errdefer output.deinit();
+        var writer: std.json.Stringify = .{ .writer = &output.writer };
+        writer.beginArray() catch return error.OutOfMemory;
+        var cursor: ?[]u8 = null;
+        defer if (cursor) |value| allocator.free(value);
+
+        const deadline = Io.Clock.awake.now(io).toMilliseconds() +| timeout_ms;
+        for (0..max_resource_pages) |_| {
+            const remaining = deadline - Io.Clock.awake.now(io).toMilliseconds();
+            if (remaining <= 0) return error.Timeout;
+            const id = self.allocId();
+            const request = try protocol.buildResourcesListRequest(allocator, id, cursor);
+            defer allocator.free(request);
+            const result = try self.exchange(allocator, io, request, id, remaining, cancelled);
+            defer allocator.free(result);
+            const page = try protocol.parseResourcesListResult(allocator, result);
+            defer page.deinit();
+            for (page.value.resources) |item| {
+                writer.write(item) catch return error.OutOfMemory;
+                if (output.written().len > max_resource_list_bytes) return error.ResourceListLimitExceeded;
+            }
+            const next = page.value.nextCursor orelse {
+                writer.endArray() catch return error.OutOfMemory;
+                return .{ .is_error = false, .text = &.{}, .content_json = try output.toOwnedSlice() };
+            };
+            const next_cursor = try allocator.dupe(u8, next);
+            if (cursor) |old| allocator.free(old);
+            cursor = next_cursor;
+        }
+        return error.ResourceListLimitExceeded;
+    }
+
+    pub fn readResource(
+        self: *Transport,
+        allocator: Allocator,
+        io: Io,
+        uri: []const u8,
+        timeout_ms: i64,
+        cancelled: *const CancelFlag,
+    ) !protocol.ParsedCallResult {
+        if (!self.supportsResources()) return error.ResourcesUnsupported;
+        const id = self.allocId();
+        const request = try protocol.buildResourcesReadRequest(allocator, id, uri);
+        defer allocator.free(request);
+        const result = try self.exchange(allocator, io, request, id, timeout_ms, cancelled);
+        defer allocator.free(result);
+        return protocol.parseResourcesReadResult(allocator, result);
+    }
+
+    fn supportsResources(self: *const Transport) bool {
+        return switch (self.*) {
+            inline else => |*transport| transport.supports_resources,
+        };
     }
 
     fn allocId(self: *Transport) u64 {

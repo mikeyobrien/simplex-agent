@@ -1871,7 +1871,7 @@ test "MCP hotspots render and seed both skill commands with citations but no pay
         var writer = try event_log.SessionWriter.open(allocator, io, tmp.dir);
         defer writer.close();
         const req = try writer.append(.{ .user_request = .{ .text = "Read documentation" } });
-        const reply = try writer.append(.{ .model_reply = .{ .model = "m", .kind = .tool_calls, .text = "", .request = req } });
+        const reply = try writer.append(.{ .model_reply = .{ .model = "m", .kind = .codemode, .text = "private-codemode-source", .request = req } });
         const exec = try writer.append(.{ .execution = .{ .reply = reply } });
         const call = try writer.append(.{ .mcp_call = .{
             .execution = exec,
@@ -1894,7 +1894,7 @@ test "MCP hotspots render and seed both skill commands with citations but no pay
         const legacy_result = try writer.append(.{ .mcp_result = .{ .call = legacy_call, .ok = true, .text = "private-legacy-success" } });
         const exec_result = try writer.append(.{ .execution_result = .{ .execution = exec, .value = "private-codemode-echo", .failed = false } });
         const recall = try writer.append(.{ .recall_call = .{ .execution = exec, .query = query } });
-        _ = try writer.append(.{ .recall_result = .{ .call = recall, .hit_offsets = &.{ call, failure, legacy_result, exec_result } } });
+        _ = try writer.append(.{ .recall_result = .{ .call = recall, .hit_offsets = &.{ reply, call, failure, legacy_result, exec_result } } });
     }
 
     var journal = try event_log.SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{});
@@ -1921,7 +1921,7 @@ test "MCP hotspots render and seed both skill commands with citations but no pay
     for ([_][]const u8{ card.output, promote.prompt.model_text, learn.prompt.model_text }) |text| {
         try std.testing.expect(std.mem.indexOf(u8, text, "MCP error: \"docs\" / \"resources/read\" [rpc_error] (2 sessions, 2 occurrences)") != null);
         for (expected_sources) |source| try std.testing.expect(std.mem.indexOf(u8, text, source) != null);
-        for ([_][]const u8{ "private://resource-uri", "private-rpc-payload", "private-legacy-success", "private-codemode-echo", "private-rpc-blob", event_log.blob_path_prefix }) |secret| {
+        for ([_][]const u8{ "private://resource-uri", "private-rpc-payload", "private-legacy-success", "private-codemode-echo", "private-codemode-source", "private-rpc-blob", event_log.blob_path_prefix }) |secret| {
             try std.testing.expect(std.mem.indexOf(u8, text, secret) == null);
         }
     }

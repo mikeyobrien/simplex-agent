@@ -5,13 +5,13 @@ Simplex integrates Model Context Protocol (MCP) servers through its QuickJS `cod
 ## Design Goals
 
 1. **Zero upfront schema tax.** Simplex keeps `codemode` as the single model-facing tool. Configured MCP servers are summarized in a single line of the system prompt (`MCP servers: postgres (12 tools), linear (18 tools).`) rather than dumping thousands of tokens of JSON schemas into every request.
-2. **Lazy lifecycle and offline discovery.** Servers default to `lifecycle = "lazy"` (dormant at startup, spun up only on first `mcp.call()` or cold `mcp.describe()`, disconnected after `idleTimeoutSec`). A local metadata cache (`~/.simplex/mcp-cache.json`) lets `mcp.servers()`, `mcp.search()`, and `mcp.describe()` run instantly without launching subprocesses.
+2. **Lazy lifecycle and offline discovery.** Servers default to `lifecycle = "lazy"` (dormant at startup, spun up only on a tool call, a cold tool description, or a resource operation, disconnected after `idleTimeoutSec`). A local metadata cache (`~/.simplex/mcp-cache.json`) lets `mcp.servers()`, `mcp.search()`, and `mcp.describe()` run instantly without launching subprocesses.
 3. **Programmatic orchestration and filtering.** Scripts inside QuickJS can search tools, inspect schemas, chain multiple MCP calls with `bash()` and `recall()`, filter large payloads in JS, and return only the condensed answer to the model.
-4. **Crash-safe journaling and lossless blobs.** Every `mcp.call()` writes a durable `mcp_call` event before dispatching JSON-RPC `tools/call` and a linked `mcp_result` event before returning to JS. Payloads larger than 32 KiB spill losslessly to `.simplex/blobs/` while keeping inline previews bounded.
+4. **Crash-safe journaling and lossless blobs.** Tool calls and resource operations write a durable `mcp_call` event before dispatch and a linked `mcp_result` event before returning to JS. Response text larger than 32 KiB spills losslessly to `.simplex/blobs/` while keeping inline previews bounded.
 
 ## QuickJS Host API
 
-Inside a `codemode` script, `mcp` is a synchronous host object alongside `bash()` and `recall()`:
+Inside a `codemode` script, `mcp` provides async host methods alongside `bash()` and `recall()`:
 
 - `mcp.servers()` → `[{ name, status, lifecycle, toolCount, transport }]`
   - Reads configuration and cached metadata only; never starts dormant servers.
@@ -22,6 +22,10 @@ Inside a `codemode` script, `mcp` is a synchronous host object alongside `bash()
   - Returns cached schema when available; connects lazily and populates the cache if the server has no warm cache entry.
 - `mcp.call(server, tool, args?)` → `{ ok, isError, text, structuredContent, content, textBytes, textTruncated, textBlob, elapsedMs }`
   - Lazily connects if dormant, validates `allowTools` / `denyTools`, journals `mcp_call`, sends JSON-RPC `tools/call`, spills >32 KiB or non-UTF-8 text to `.simplex/blobs/`, journals `mcp_result`, and returns the result object.
+- `mcp.resources(server?)` → `[{ server, uri, name, description?, mimeType?, ... }]`
+  - Lists resources from one configured server or, if omitted, all configured servers. Connects on demand, skips servers that don't advertise resources, and follows pagination. Listing rejects on server errors or if the per-server limit (32 pages or 16 MiB) is exceeded; use a server name to isolate a failing catalog.
+- `mcp.readResource(server, uri)` → `{ ok, isError, contents, text, textBytes, textTruncated, textBlob, elapsedMs }`
+  - Sends the URI to the named server; Simplex does not open the URI locally. `contents` preserves MCP text and base64 `blob` entries. `text` is a joined text preview, with the same spill behavior as tool calls. Resource access uses the server's permissions; `allowTools` and `denyTools` apply only to tool calls.
 
 ## Configuration
 
@@ -70,7 +74,7 @@ Simplex loads and merges MCP server definitions in precedence order (later overr
 src/mcp/
 ├── config.zig            # Layered mcp.json loading, ${ENV} interpolation, config fingerprint
 ├── cache.zig             # mcp-cache.json persistence and lexical search
-├── protocol.zig          # JSON-RPC 2.0 framing, initialize, tools/list, tools/call, cancelled
+├── protocol.zig          # JSON-RPC 2.0 framing, initialize, tools/list, tools/call, resources/list, resources/read
 ├── transport_stdio.zig   # pgid=0 subprocess, NDJSON stdio, stderr ring buffer, cancel/timeout
 ├── transport_http.zig    # (M2) Streamable HTTP (POST + SSE + Mcp-Session-Id)
 └── manager.zig           # Mutex-protected session pool, lazy connect, idle reaper, blob spill
@@ -80,9 +84,11 @@ src/mcp/
 
 - **Journal (`src/journal/event_log.zig`):** `mcp_call` and `mcp_result` mirror `bash_call` and `bash_result`. An interrupted `mcp_call` without a matching `mcp_result` is reported on startup and never automatically retried.
 - **Cancellation:** `Ctrl+C` sends JSON-RPC `notifications/cancelled` for the in-flight request and terminates a non-responsive stdio server's process group (`-pid`, `SIGTERM` → `SIGKILL`) so control returns immediately.
-- **TUI (`src/tui/tool_card.zig`):** Nested `mcp.call` renders live under the parent `λ` card with the `◇` glyph (`◇ server.tool  {...}  42ms`), expandable with `Ctrl+O`.
+- **TUI (`src/tui/tool_card.zig`):** Nested MCP operations render live under the parent `λ` card with the `◇` glyph (`◇ server.tool  {...}  42ms`), expandable with `Ctrl+O`.
 - **Slash commands (`src/agent/commands.zig`):**
   - `/mcp` or `/mcp status` — show configured servers, lifecycle, state, and cached tool counts.
   - `/mcp tools [server]` — list cached tools without waking dormant servers.
   - `/mcp refresh [server]` — connect, refresh `tools/list` into cache, disconnect if `lazy`.
   - `/mcp stop [server]` — stop running server process(es).
+  - `/stats [session|project|global]` — show overall MCP reliability and per-server successes, failures, and unresolved calls for the lifetime, 30-day, and 7-day windows.
+  - `/hotspots` — show MCP errors recurring across sessions, grouped by server, operation, and failure kind. Citations identify the session, sequence, and result offset without rendering request arguments, resource URIs, or response payloads.

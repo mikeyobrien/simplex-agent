@@ -77,6 +77,18 @@ pub const ParkAction = enum {
     list,
 };
 
+pub const McpFailureKind = enum {
+    unknown_server,
+    denied,
+    unsupported,
+    timeout,
+    rpc_error,
+    tool_error,
+    invalid_response,
+    session_expired,
+    transport_error,
+};
+
 pub const Event = union(enum) {
     session_start: SessionStart,
     user_request: UserRequest,
@@ -145,6 +157,7 @@ pub const Event = union(enum) {
         call: Offset,
         ok: bool,
         is_error: bool = false,
+        failure_kind: ?McpFailureKind = null,
         text: []const u8,
         text_bytes: ?u64 = null,
         text_blob: ?[]const u8 = null,

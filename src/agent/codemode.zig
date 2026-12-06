@@ -377,6 +377,10 @@ const HostContext = struct {
             self.handleMcpDescribe(args, out);
         } else if (std.mem.eql(u8, name, "mcp.call")) {
             self.handleMcpCall(args, out);
+        } else if (std.mem.eql(u8, name, "mcp.resources")) {
+            self.handleMcpResourceOperation(args, out, false);
+        } else if (std.mem.eql(u8, name, "mcp.readResource")) {
+            self.handleMcpResourceOperation(args, out, true);
         } else if (std.mem.startsWith(u8, name, "delegate.")) {
             self.handleDelegate(name["delegate.".len..], args, out);
         } else {
@@ -1030,17 +1034,17 @@ const HostContext = struct {
         obs.onToolStarted(obs.ctx, card);
     }
 
-    fn emitNestedMcpFinish(self: *HostContext, server: []const u8, tool: []const u8, args_json: []const u8, outcome: mcp_manager.CallOutcome) void {
+    fn emitNestedMcpFinish(self: *HostContext, server: []const u8, tool: []const u8, args_json: []const u8, ok: bool, text: []const u8, elapsed_ms: u64) void {
         const obs = self.opts.observer orelse return;
         const cmd = formatMcpCommandLabel(self.allocator, server, tool, args_json) catch return;
         defer self.allocator.free(cmd);
-        const out_copy = self.allocator.dupe(u8, std.mem.trimEnd(u8, outcome.text, "\r\n")) catch return;
+        const out_copy = self.allocator.dupe(u8, std.mem.trimEnd(u8, text, "\r\n")) catch return;
         const card = self.buildNestedCard(.{
             .tool_name = "mcp",
             .command = cmd,
             .owned_output = out_copy,
-            .state = if (outcome.ok) .success else .failed,
-            .elapsed_ms = outcome.elapsed_ms,
+            .state = if (ok) .success else .failed,
+            .elapsed_ms = elapsed_ms,
         }) catch {
             self.allocator.free(out_copy);
             return;
@@ -1235,10 +1239,6 @@ const HostContext = struct {
             self.setCallError(out, "mcp.call(server, tool, args?) requires string server and tool names", true);
             return;
         }
-        const mgr = self.opts.mcp orelse {
-            self.setCallError(out, "No MCP servers configured", false);
-            return;
-        };
         const server = args[0].string;
         const tool = args[1].string;
         var owned_args: ?[]u8 = null;
@@ -1252,6 +1252,31 @@ const HostContext = struct {
             break :blk owned_args.?;
         } else "{}";
 
+        self.runMcpOperation(server, .{ .tool = .{ .name = tool, .arguments_json = args_json } }, out);
+    }
+
+    fn handleMcpResourceOperation(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut, read: bool) void {
+        const expected_args: usize = if (read) 2 else 1;
+        if (args.len != expected_args or args[0] != .string or args[0].string.len == 0 or
+            (read and (args[1] != .string or args[1].string.len == 0)))
+        {
+            const message = if (read)
+                "mcp.readResource(server, uri) requires non-empty server and URI strings"
+            else
+                "mcp.resources(server?) requires a non-empty server string when specified";
+            self.setCallError(out, message, true);
+            return;
+        }
+        self.runMcpOperation(args[0].string, if (read) .{ .read_resource = args[1].string } else .list_resources, out);
+    }
+
+    fn runMcpOperation(self: *HostContext, server: []const u8, operation: mcp_manager.Operation, out: *c.SimplexQjsCallOut) void {
+        const mgr = self.opts.mcp orelse {
+            self.setCallError(out, "No MCP servers configured", false);
+            return;
+        };
+        const label = operation.label();
+        const args_json = if (operation == .tool) operation.tool.arguments_json else "{}";
         const started = std.Io.Clock.awake.now(self.io);
         const call_offset: ?event_log.Offset = if (self.opts.journal != null) blk: {
             const exec_off = self.opts.execution_offset orelse {
@@ -1261,7 +1286,7 @@ const HostContext = struct {
             break :blk (self.appendJournal(.{ .mcp_call = .{
                 .execution = exec_off,
                 .server = server,
-                .tool = tool,
+                .tool = label,
                 .arguments_json = args_json,
                 .call_id = self.opts.call_id,
             } }) catch {
@@ -1270,9 +1295,9 @@ const HostContext = struct {
             }).?;
         } else null;
 
-        self.emitNestedMcpStart(server, tool, args_json, started.toMilliseconds());
+        self.emitNestedMcpStart(server, label, args_json, started.toMilliseconds());
 
-        const outcome = mgr.call(self.allocator, server, tool, args_json, &self.local_cancelled) catch |err| switch (err) {
+        const outcome = mgr.runOperation(self.allocator, server, operation, &self.local_cancelled) catch |err| switch (err) {
             error.Cancelled => {
                 out.*.fatal_error = fatal_cancelled;
                 return;
@@ -1283,28 +1308,35 @@ const HostContext = struct {
             },
             else => {
                 var buf: [192]u8 = undefined;
-                const msg = std.fmt.bufPrint(&buf, "mcp.call({s}.{s}) failed: {s}", .{ server, tool, @errorName(err) }) catch "mcp.call failed";
-                if (self.opts.journal != null) {
+                const msg = std.fmt.bufPrint(&buf, "MCP {s}.{s} failed: {s}", .{ server, label, @errorName(err) }) catch @errorName(err);
+                const elapsed_ms = elapsedSince(self.io, started);
+                if (call_offset) |offset| {
                     _ = self.appendJournal(.{ .mcp_result = .{
-                        .call = call_offset.?,
+                        .call = offset,
                         .ok = false,
                         .is_error = true,
                         .text = msg,
                         .text_bytes = msg.len,
-                        .elapsed_ms = elapsedSince(self.io, started),
-                    } }) catch {};
+                        .elapsed_ms = elapsed_ms,
+                        .failure_kind = mcp_manager.failureKind(err),
+                    } }) catch {
+                        out.*.fatal_error = fatal_log_write;
+                        return;
+                    };
                 }
+                self.emitNestedMcpFinish(server, label, args_json, false, msg, elapsed_ms);
                 self.setCallError(out, msg, false);
                 return;
             },
         };
         defer outcome.deinit(self.allocator);
 
-        if (self.opts.journal != null) {
+        if (call_offset) |offset| {
             _ = self.appendJournal(.{ .mcp_result = .{
-                .call = call_offset.?,
+                .call = offset,
                 .ok = outcome.ok,
                 .is_error = outcome.is_error,
+                .failure_kind = outcome.failure_kind,
                 .text = outcome.text,
                 .text_bytes = outcome.text_bytes,
                 .text_blob = outcome.text_blob,
@@ -1316,9 +1348,22 @@ const HostContext = struct {
             };
         }
 
-        self.emitNestedMcpFinish(server, tool, args_json, outcome);
+        self.emitNestedMcpFinish(server, label, args_json, outcome.ok, outcome.text, outcome.elapsed_ms);
 
-        const encoded = encodeMcpCallJson(self.allocator, outcome) catch {
+        if (operation == .list_resources) {
+            if (!outcome.ok) {
+                self.setCallError(out, outcome.text, false);
+                return;
+            }
+            const list = self.allocator.dupe(u8, outcome.content_json) catch {
+                out.*.fatal_error = fatal_oom;
+                return;
+            };
+            self.setCallJson(out, list);
+            return;
+        }
+
+        const encoded = encodeMcpCallJson(self.allocator, outcome, operation == .read_resource) catch {
             out.*.fatal_error = fatal_oom;
             return;
         };
@@ -1519,7 +1564,7 @@ fn encodeMcpDescribeJson(allocator: std.mem.Allocator, desc: mcp_manager.Describ
     return out.toOwnedSlice();
 }
 
-fn encodeMcpCallJson(allocator: std.mem.Allocator, outcome: mcp_manager.CallOutcome) error{OutOfMemory}![]u8 {
+fn encodeMcpCallJson(allocator: std.mem.Allocator, outcome: mcp_manager.CallOutcome, resource_read: bool) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     var jw: std.json.Stringify = .{ .writer = &out.writer };
@@ -1530,15 +1575,17 @@ fn encodeMcpCallJson(allocator: std.mem.Allocator, outcome: mcp_manager.CallOutc
     jw.write(outcome.is_error) catch return error.OutOfMemory;
     jw.objectField("text") catch return error.OutOfMemory;
     jw.write(outcome.text) catch return error.OutOfMemory;
-    jw.objectField("structuredContent") catch return error.OutOfMemory;
-    if (outcome.structured_json) |sc| {
-        jw.beginWriteRaw() catch return error.OutOfMemory;
-        out.writer.writeAll(sc) catch return error.OutOfMemory;
-        jw.endWriteRaw();
-    } else {
-        jw.write(null) catch return error.OutOfMemory;
+    if (!resource_read) {
+        jw.objectField("structuredContent") catch return error.OutOfMemory;
+        if (outcome.structured_json) |sc| {
+            jw.beginWriteRaw() catch return error.OutOfMemory;
+            out.writer.writeAll(sc) catch return error.OutOfMemory;
+            jw.endWriteRaw();
+        } else {
+            jw.write(null) catch return error.OutOfMemory;
+        }
     }
-    jw.objectField("content") catch return error.OutOfMemory;
+    jw.objectField(if (resource_read) "contents" else "content") catch return error.OutOfMemory;
     jw.beginWriteRaw() catch return error.OutOfMemory;
     out.writer.writeAll(outcome.content_json) catch return error.OutOfMemory;
     jw.endWriteRaw();
@@ -1856,7 +1903,7 @@ test "codemode enforces sandbox isolation, supports recall(), validates argument
     }));
 }
 
-test "codemode script discovers, describes, calls, and filters MCP tools while persisting linked mcp_call and mcp_result records" {
+test "codemode script discovers tools and paginated resources, reads text and blobs, and journals linked MCP outcomes" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const mcp_config = @import("../mcp/config.zig");
@@ -1898,6 +1945,11 @@ test "codemode script discovers, describes, calls, and filters MCP tools while p
     var never_cancel = std.atomic.Value(bool).init(false);
     const js =
         \\const srvs = await mcp.servers();
+        \\const listed = await mcp.resources();
+        \\const filtered = await mcp.resources("demo");
+        \\const read = await mcp.readResource(listed[0].server, listed[0].uri);
+        \\const binary = await mcp.readResource(listed[1].server, listed[1].uri);
+        \\const missing = await mcp.readResource("demo", "demo://private-uri");
         \\const spec = await mcp.describe("demo", "echo");
         \\const found = await mcp.search("echo", { server: "demo" });
         \\const res = await mcp.call("demo", found[0].tool, { msg: "from_js" });
@@ -1905,7 +1957,13 @@ test "codemode script discovers, describes, calls, and filters MCP tools while p
         \\  servers: srvs.map(s => s.name),
         \\  required: spec.inputSchema.required,
         \\  echoed: res.structuredContent.echoed,
-        \\  ok: res.ok
+        \\  ok: res.ok,
+        \\  resources: listed.map(({server, name}) => [server, name]),
+        \\  filtered: filtered[1].mimeType,
+        \\  text: read.ok && read.text,
+        \\  textUri: read.contents[0].uri,
+        \\  base64: binary.ok && binary.contents[0].blob,
+        \\  missing: missing.isError && !missing.ok && missing.text
         \\};
     ;
 
@@ -1927,15 +1985,54 @@ test "codemode script discovers, describes, calls, and filters MCP tools while p
     try std.testing.expectEqualStrings("ok:from_js", parsed.value.object.get("echoed").?.string);
     try std.testing.expect(parsed.value.object.get("ok").?.bool);
 
+    const value = parsed.value.object;
+    const resources = value.get("resources").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), resources.len);
+    try std.testing.expectEqualStrings("demo", resources[0].array.items[0].string);
+    try std.testing.expectEqualStrings("Guide", resources[0].array.items[1].string);
+    try std.testing.expectEqualStrings("Logo", resources[1].array.items[1].string);
+    try std.testing.expectEqualStrings("image/png", value.get("filtered").?.string);
+    try std.testing.expectEqualStrings("Fixture documentation", value.get("text").?.string);
+    try std.testing.expectEqualStrings("demo://guide", value.get("textUri").?.string);
+    try std.testing.expectEqualStrings("AAEC", value.get("base64").?.string);
+    try std.testing.expectEqualStrings("RpcError", value.get("missing").?.string);
+
     const entries = try journal.entriesSnapshot(allocator);
     defer allocator.free(entries);
-    var saw_call = false;
-    var saw_result = false;
-    for (entries) |e| {
-        if (e.kind == .mcp_call) saw_call = true;
-        if (e.kind == .mcp_result) saw_result = true;
+    var tools: usize = 0;
+    var listings: usize = 0;
+    var reads: usize = 0;
+    var errors: usize = 0;
+    for (entries) |entry| {
+        if (entry.kind != .mcp_call) continue;
+        const call = try journal.readRecord(allocator, entry.offset);
+        defer call.deinit();
+        const label = call.value.event.mcp_call.tool;
+        const result_record = try journal.readRecord(allocator, entry.result orelse return error.MissingMcpResult);
+        defer result_record.deinit();
+        const outcome = result_record.value.event.mcp_result;
+        try std.testing.expectEqual(entry.offset, outcome.call);
+        if (std.mem.eql(u8, label, "resources/list")) {
+            listings += 1;
+            try std.testing.expect(outcome.ok);
+            try std.testing.expectEqualStrings("{}", call.value.event.mcp_call.arguments_json);
+        } else if (std.mem.eql(u8, label, "resources/read")) {
+            reads += 1;
+            try std.testing.expectEqualStrings("{}", call.value.event.mcp_call.arguments_json);
+            if (!outcome.ok) {
+                errors += 1;
+                try std.testing.expectEqual(event_log.McpFailureKind.rpc_error, outcome.failure_kind.?);
+                try std.testing.expectEqualStrings("RpcError", outcome.text);
+            }
+        } else if (std.mem.eql(u8, label, "echo")) {
+            tools += 1;
+            try std.testing.expect(outcome.ok);
+        }
     }
-    try std.testing.expect(saw_call and saw_result);
+    try std.testing.expectEqual(@as(usize, 1), tools);
+    try std.testing.expectEqual(@as(usize, 2), listings);
+    try std.testing.expectEqual(@as(usize, 3), reads);
+    try std.testing.expectEqual(@as(usize, 1), errors);
 }
 
 test "codemode returns completion values for expression, trailing identifier, IIFE, and bare host call scripts without explicit return" {

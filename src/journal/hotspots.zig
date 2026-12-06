@@ -305,12 +305,19 @@ const HotspotAccumulator = struct {
             pending_failures.deinit(allocator);
         }
 
-        var mcp_executions: std.AutoHashMapUnmanaged(event_log.Offset, void) = .empty;
-        defer mcp_executions.deinit(allocator);
+        var mcp_events: std.AutoHashMapUnmanaged(event_log.Offset, void) = .empty;
+        defer mcp_events.deinit(allocator);
         for (log.entries.items) |entry| {
-            if (entry.kind == .mcp_call) {
-                if (entry.parent) |execution| try mcp_executions.put(allocator, execution, {});
-            }
+            if (entry.kind != .mcp_call) continue;
+            const execution = entry.parent orelse continue;
+            const added = try mcp_events.getOrPut(allocator, execution);
+            if (added.found_existing) continue;
+            const record = log.read(allocator, execution) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            defer record.deinit();
+            if (record.value.event == .execution) try mcp_events.put(allocator, record.value.event.execution.reply, {});
         }
 
         for (log.entries.items) |entry| {
@@ -336,7 +343,7 @@ const HotspotAccumulator = struct {
                     try self.recordRecallCall(allocator, sid, session_git_head, entry, rc.query);
                 },
                 .recall_result => |rr| {
-                    try self.recordRecallResult(allocator, log, sid, session_git_head, rr.hit_offsets, &mcp_executions);
+                    try self.recordRecallResult(allocator, log, sid, session_git_head, rr.hit_offsets, &mcp_events);
                 },
                 .bash_call => |bc| {
                     const cmd_copy = try allocator.dupe(u8, std.mem.trim(u8, bc.command, " \t\r\n"));
@@ -425,7 +432,7 @@ const HotspotAccumulator = struct {
         sid: []const u8,
         git_head: ?[]const u8,
         hit_offsets: []const event_log.Offset,
-        mcp_executions: *const std.AutoHashMapUnmanaged(event_log.Offset, void),
+        mcp_events: *const std.AutoHashMapUnmanaged(event_log.Offset, void),
     ) !void {
         for (hit_offsets) |hit_off| {
             const target_rec = log.read(allocator, hit_off) catch |err| switch (err) {
@@ -435,7 +442,8 @@ const HotspotAccumulator = struct {
             defer target_rec.deinit();
             switch (target_rec.value.event) {
                 .mcp_call, .mcp_result => continue,
-                .execution_result => |result| if (mcp_executions.contains(result.execution)) continue,
+                .model_reply => if (mcp_events.contains(hit_off)) continue,
+                .execution_result => |result| if (mcp_events.contains(result.execution)) continue,
                 else => {},
             }
             const disp = try recall_mod.extractDisplayText(allocator, target_rec.value.event);

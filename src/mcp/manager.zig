@@ -57,6 +57,7 @@ pub const DescribeResult = struct {
 pub const CallOutcome = struct {
     ok: bool,
     is_error: bool,
+    failure_kind: ?event_log.McpFailureKind = null,
     text: []u8,
     structured_json: ?[]u8 = null,
     content_json: []u8,
@@ -72,6 +73,33 @@ pub const CallOutcome = struct {
         if (self.text_blob) |b| allocator.free(b);
     }
 };
+
+pub const Operation = union(enum) {
+    tool: struct { name: []const u8, arguments_json: []const u8 },
+    list_resources,
+    read_resource: []const u8,
+
+    pub fn label(self: Operation) []const u8 {
+        return switch (self) {
+            .tool => |tool| tool.name,
+            .list_resources => "resources/list",
+            .read_resource => "resources/read",
+        };
+    }
+};
+
+pub fn failureKind(err: anyerror) event_log.McpFailureKind {
+    return switch (err) {
+        error.UnknownServer => .unknown_server,
+        error.ToolNotAllowed => .denied,
+        error.ResourcesUnsupported, error.UnsupportedMcpProtocolVersion => .unsupported,
+        error.Timeout => .timeout,
+        error.RpcError => .rpc_error,
+        error.InvalidResponse, error.StreamTooLong, error.ResourceListLimitExceeded => .invalid_response,
+        error.SessionExpired => .session_expired,
+        else => .transport_error,
+    };
+}
 
 pub const RefreshSummary = struct {
     refreshed: usize = 0,
@@ -291,25 +319,34 @@ pub const Manager = struct {
         arguments_json: []const u8,
         cancelled: *const std.atomic.Value(bool),
     ) !CallOutcome {
+        return self.runOperation(allocator, server_name, .{ .tool = .{ .name = tool_name, .arguments_json = arguments_json } }, cancelled);
+    }
+
+    pub fn runOperation(
+        self: *Manager,
+        allocator: Allocator,
+        server_name: []const u8,
+        operation: Operation,
+        cancelled: *const std.atomic.Value(bool),
+    ) !CallOutcome {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
         const started = std.Io.Clock.awake.now(self.io);
         const srv = self.config.findServer(server_name) orelse return error.UnknownServer;
-        if (!srv.isToolAllowed(tool_name)) return error.ToolNotAllowed;
+        if (cancelled.load(.acquire)) return error.Cancelled;
+        if (operation == .tool and !srv.isToolAllowed(operation.tool.name)) return error.ToolNotAllowed;
 
-        const was_connected = if (self.findSlotLocked(srv.name)) |slot| slot.transport != null else false;
         const slot = try self.ensureConnectedLocked(srv, cancelled);
-        if (!was_connected) try self.warmSlotCatalogLocked(srv, slot, cancelled);
+        if (operation == .tool) try self.warmSlotCatalogLocked(srv, slot, cancelled);
         const timeout_ms = timeoutMillis(srv.call_timeout_sec);
-        const parsed = slot.transport.?.callTool(
-            allocator,
-            self.io,
-            tool_name,
-            arguments_json,
-            timeout_ms,
-            cancelled,
-        ) catch |err| {
+        const transport = &slot.transport.?;
+        const response = switch (operation) {
+            .tool => |tool| transport.callTool(allocator, self.io, tool.name, tool.arguments_json, timeout_ms, cancelled),
+            .list_resources => transport.listResources(allocator, self.io, timeout_ms, cancelled),
+            .read_resource => |uri| transport.readResource(allocator, self.io, uri, timeout_ms, cancelled),
+        };
+        const parsed = response catch |err| {
             const elapsed_ms = elapsedSince(self.io, started);
             if (err == error.Cancelled) {
                 if (srv.lifecycle == .lazy) {
@@ -318,7 +355,11 @@ pub const Manager = struct {
                 }
                 return error.Cancelled;
             }
-            const err_text = try formatTransportError(allocator, srv.name, err, &slot.transport.?);
+            if (err == error.OutOfMemory) return err;
+            const err_text = if (operation == .tool)
+                try formatTransportError(allocator, srv.name, err, transport)
+            else
+                try allocator.dupe(u8, @errorName(err));
             errdefer allocator.free(err_text);
             self.setSlotErrorLocked(slot, err_text);
             const stdio_failed = srv.transportKind() == .stdio and
@@ -330,6 +371,7 @@ pub const Manager = struct {
             return .{
                 .ok = false,
                 .is_error = true,
+                .failure_kind = failureKind(err),
                 .text = err_text,
                 .structured_json = null,
                 .content_json = try allocator.dupe(u8, "[]"),
@@ -357,6 +399,7 @@ pub const Manager = struct {
         return .{
             .ok = !parsed.is_error,
             .is_error = parsed.is_error,
+            .failure_kind = if (parsed.is_error) .tool_error else null,
             .text = spilled.text,
             .structured_json = sc_copy,
             .content_json = content_copy,
@@ -626,7 +669,7 @@ pub const fake_stdio_server_py =
     \\    mid = msg.get("id")
     \\    method = msg.get("method")
     \\    if method == "initialize":
-    \\        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "1.0"}}}
+    \\        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}, "resources": {}}, "serverInfo": {"name": "fake", "version": "1.0"}}}
     \\        print(json.dumps(resp), flush=True)
     \\    elif method == "tools/list":
     \\        tools = [
@@ -636,6 +679,25 @@ pub const fake_stdio_server_py =
     \\            {"name": "blocked", "description": "Denied tool", "inputSchema": {"type": "object"}},
     \\        ]
     \\        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}), flush=True)
+    \\    elif method == "resources/list":
+    \\        cursor = msg.get("params", {}).get("cursor")
+    \\        if cursor is None:
+    \\            result = {"resources": [{"uri": "demo://guide", "name": "Guide", "mimeType": "text/plain"}], "nextCursor": "page-two"}
+    \\        elif cursor == "page-two":
+    \\            result = {"resources": [{"uri": "demo://logo", "name": "Logo", "mimeType": "image/png"}]}
+    \\        else:
+    \\            sys.exit("wrong resource cursor")
+    \\        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+    \\    elif method == "resources/read":
+    \\        uri = msg["params"]["uri"]
+    \\        if uri == "demo://guide":
+    \\            contents = [{"uri": uri, "mimeType": "text/plain", "text": "Fixture documentation"}]
+    \\        elif uri == "demo://logo":
+    \\            contents = [{"uri": uri, "mimeType": "image/png", "blob": "AAEC"}]
+    \\        else:
+    \\            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": f"Private details for {uri}"}}), flush=True)
+    \\            continue
+    \\        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"contents": contents}}), flush=True)
     \\    elif method == "tools/call":
     \\        params = msg.get("params", {})
     \\        name = params.get("name")
