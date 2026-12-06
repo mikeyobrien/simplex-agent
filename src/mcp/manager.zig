@@ -3,8 +3,7 @@ const bash_mod = @import("../agent/bash.zig");
 const cache_mod = @import("cache.zig");
 const config_mod = @import("config.zig");
 const event_log = @import("../journal/event_log.zig");
-const protocol = @import("protocol.zig");
-const transport_stdio = @import("transport_stdio.zig");
+const Transport = @import("transport.zig").Transport;
 
 const Allocator = std.mem.Allocator;
 const CachedTool = cache_mod.CachedTool;
@@ -12,7 +11,6 @@ const Io = std.Io;
 const MetadataCache = cache_mod.MetadataCache;
 const SearchHit = cache_mod.SearchHit;
 const ServerConfig = config_mod.ServerConfig;
-const StdioTransport = transport_stdio.StdioTransport;
 
 pub const ServerStatus = enum {
     dormant,
@@ -83,7 +81,7 @@ pub const RefreshSummary = struct {
 
 const LiveSlot = struct {
     server_name: []u8,
-    transport: ?StdioTransport = null,
+    transport: ?Transport = null,
     last_used_ms: i64 = 0,
     last_error: ?[]u8 = null,
 
@@ -139,8 +137,9 @@ pub const Manager = struct {
 
         var never_cancel = std.atomic.Value(bool).init(false);
         for (mgr.config.servers) |*srv| {
-            if (srv.lifecycle == .eager and srv.transportKind() == .stdio) {
-                _ = mgr.ensureConnectedLocked(srv, &never_cancel) catch {};
+            if (srv.lifecycle == .eager) {
+                const slot = mgr.ensureConnectedLocked(srv, &never_cancel) catch continue;
+                mgr.warmSlotCatalogLocked(srv, slot, &never_cancel) catch {};
             }
         }
 
@@ -298,10 +297,11 @@ pub const Manager = struct {
         const started = std.Io.Clock.awake.now(self.io);
         const srv = self.config.findServer(server_name) orelse return error.UnknownServer;
         if (!srv.isToolAllowed(tool_name)) return error.ToolNotAllowed;
-        if (srv.transportKind() != .stdio) return error.UnsupportedTransport;
 
+        const was_connected = if (self.findSlotLocked(srv.name)) |slot| slot.transport != null else false;
         const slot = try self.ensureConnectedLocked(srv, cancelled);
-        const timeout_ms: i64 = @intCast(srv.call_timeout_sec * 1000);
+        if (!was_connected) try self.warmSlotCatalogLocked(srv, slot, cancelled);
+        const timeout_ms = timeoutMillis(srv.call_timeout_sec);
         const parsed = slot.transport.?.callTool(
             allocator,
             self.io,
@@ -319,8 +319,11 @@ pub const Manager = struct {
                 return error.Cancelled;
             }
             const err_text = try formatTransportError(allocator, srv.name, err, &slot.transport.?);
+            errdefer allocator.free(err_text);
             self.setSlotErrorLocked(slot, err_text);
-            if (err == error.ServerExited or err == error.WriteFailed or err == error.Timeout) {
+            const stdio_failed = srv.transportKind() == .stdio and
+                (err == error.ServerExited or err == error.WriteFailed or err == error.Timeout);
+            if (stdio_failed or err == error.SessionExpired) {
                 slot.transport.?.close(self.allocator, self.io);
                 slot.transport = null;
             }
@@ -377,10 +380,6 @@ pub const Manager = struct {
             if (server_filter) |sf| {
                 if (sf.len > 0 and !std.mem.eql(u8, srv.name, sf)) continue;
             }
-            if (srv.transportKind() != .stdio) {
-                summary.failed += 1;
-                continue;
-            }
             const was_connected = if (self.findSlotLocked(srv.name)) |s| s.transport != null else false;
             const slot = self.ensureConnectedLocked(srv, cancelled) catch {
                 summary.failed += 1;
@@ -433,7 +432,7 @@ pub const Manager = struct {
             if (slot.transport == null) continue;
             const srv = self.config.findServer(slot.server_name) orelse continue;
             if (srv.lifecycle != .lazy or srv.idle_timeout_sec == 0) continue;
-            const idle_ms: i64 = @intCast(srv.idle_timeout_sec * 1000);
+            const idle_ms = timeoutMillis(srv.idle_timeout_sec);
             if (now_ms - slot.last_used_ms >= idle_ms) {
                 slot.transport.?.close(self.allocator, self.io);
                 slot.transport = null;
@@ -471,7 +470,7 @@ pub const Manager = struct {
         const slot = try self.getOrCreateSlotLocked(srv.name);
         if (slot.transport != null) return slot;
 
-        const transport = StdioTransport.connect(
+        const transport = Transport.connect(
             self.allocator,
             self.io,
             srv,
@@ -489,11 +488,19 @@ pub const Manager = struct {
             slot.last_error = null;
         }
 
-        if (self.cache.getTools(srv.name, &srv.fingerprint) == null) {
-            self.refreshSlotCatalogLocked(srv, slot, cancelled) catch {};
-        }
-
         return slot;
+    }
+
+    fn warmSlotCatalogLocked(
+        self: *Manager,
+        srv: *const ServerConfig,
+        slot: *LiveSlot,
+        cancelled: *const std.atomic.Value(bool),
+    ) !void {
+        if (self.cache.getTools(srv.name, &srv.fingerprint) != null) return;
+        self.refreshSlotCatalogLocked(srv, slot, cancelled) catch |err| {
+            if (err == error.SessionExpired or err == error.Cancelled) return err;
+        };
     }
 
     fn refreshSlotCatalogLocked(
@@ -502,8 +509,16 @@ pub const Manager = struct {
         slot: *LiveSlot,
         cancelled: *const std.atomic.Value(bool),
     ) !void {
-        const timeout_ms: i64 = @intCast(srv.call_timeout_sec * 1000);
-        const tools = try slot.transport.?.listTools(self.allocator, self.io, timeout_ms, cancelled);
+        const timeout_ms = timeoutMillis(srv.call_timeout_sec);
+        const tools = slot.transport.?.listTools(self.allocator, self.io, timeout_ms, cancelled) catch |err| {
+            if (err == error.SessionExpired) {
+                self.setSlotErrorLocked(slot, "HTTP 404: MCP session expired");
+                slot.transport.?.close(self.allocator, self.io);
+                slot.transport = null;
+            }
+            return err;
+        };
+        slot.last_used_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
         defer {
             for (tools) |t| t.deinit(self.allocator);
             if (tools.len > 0) self.allocator.free(tools);
@@ -576,18 +591,20 @@ fn formatTransportError(
     allocator: Allocator,
     server_name: []const u8,
     err: anyerror,
-    transport: *const StdioTransport,
+    transport: *const Transport,
 ) error{OutOfMemory}![]u8 {
-    if (err == error.RpcError) {
-        if (transport.last_error_msg) |m| {
-            return std.fmt.allocPrint(allocator, "MCP server '{s}' error: {s}", .{ server_name, m });
-        }
+    if (transport.errorDetail(err)) |message| {
+        return std.fmt.allocPrint(allocator, "MCP server '{s}' error: {s}", .{ server_name, message });
     }
     const tail = transport.stderrTail();
     if (tail.len > 0) {
         return std.fmt.allocPrint(allocator, "MCP server '{s}' failed ({s}): {s}", .{ server_name, @errorName(err), tail });
     }
     return std.fmt.allocPrint(allocator, "MCP server '{s}' failed: {s}", .{ server_name, @errorName(err) });
+}
+
+fn timeoutMillis(seconds: u64) i64 {
+    return @intCast(@min(seconds *| 1000, std.math.maxInt(i64)));
 }
 
 fn elapsedSince(io: Io, started: std.Io.Timestamp) u64 {
@@ -769,4 +786,8 @@ test "McpManager spawns stdio server cleanly when workspace is Dir.cwd()" {
     const summary = try mgr.refresh("demo", &never_cancel);
     try std.testing.expectEqual(@as(usize, 1), summary.refreshed);
     try std.testing.expectEqual(@as(usize, 4), summary.total_tools);
+}
+
+test {
+    _ = @import("transport_http_test.zig");
 }

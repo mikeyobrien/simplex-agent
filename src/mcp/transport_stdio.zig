@@ -1,11 +1,9 @@
 const std = @import("std");
-const cache_mod = @import("cache.zig");
 const config_mod = @import("config.zig");
 const protocol = @import("protocol.zig");
 const stdio_rpc = @import("../stdio_rpc.zig");
 
 const Allocator = std.mem.Allocator;
-const CachedTool = cache_mod.CachedTool;
 const Io = std.Io;
 const ServerConfig = config_mod.ServerConfig;
 
@@ -19,6 +17,7 @@ pub const TransportError = stdio_rpc.Error || error{
 };
 
 pub const StdioTransport = struct {
+    allocator: Allocator,
     stdio: stdio_rpc.Transport = .{},
     next_id: u64 = 1,
     last_error_msg: ?[]u8 = null,
@@ -62,7 +61,7 @@ pub const StdioTransport = struct {
         else
             .inherit;
 
-        var transport: StdioTransport = .{};
+        var transport: StdioTransport = .{ .allocator = allocator };
         try transport.stdio.spawn(io, .{
             .argv = argv.items,
             .cwd = spawn_cwd,
@@ -95,79 +94,18 @@ pub const StdioTransport = struct {
         return self.stdio.stderrTail();
     }
 
-    pub fn listTools(
-        self: *StdioTransport,
-        allocator: Allocator,
-        io: Io,
-        timeout_ms: i64,
-        cancelled: *const std.atomic.Value(bool),
-    ) TransportError![]CachedTool {
-        var all: std.ArrayList(CachedTool) = .empty;
-        errdefer {
-            for (all.items) |t| t.deinit(allocator);
-            all.deinit(allocator);
-        }
-
-        var cursor: ?[]u8 = null;
-        defer if (cursor) |c| allocator.free(c);
-
-        for (0..32) |_| {
-            const req_id = self.allocId();
-            const req = try protocol.buildToolsListRequest(allocator, req_id, cursor);
-            defer allocator.free(req);
-
-            const result_json = try self.exchange(allocator, io, req, req_id, timeout_ms, cancelled);
-            defer allocator.free(result_json);
-
-            const page = protocol.parseToolsListResult(allocator, result_json) catch return error.InvalidResponse;
-            defer {
-                if (page.tools.len > 0) allocator.free(page.tools);
-                if (page.next_cursor) |nc| allocator.free(nc);
-            }
-
-            for (page.tools) |tool| {
-                try all.append(allocator, tool);
-            }
-
-            if (cursor) |old| allocator.free(old);
-            cursor = if (page.next_cursor) |nc| try allocator.dupe(u8, nc) else null;
-            if (cursor == null) break;
-        }
-
-        return all.toOwnedSlice(allocator);
-    }
-
-    pub fn callTool(
-        self: *StdioTransport,
-        allocator: Allocator,
-        io: Io,
-        tool_name: []const u8,
-        arguments_json: []const u8,
-        timeout_ms: i64,
-        cancelled: *const std.atomic.Value(bool),
-    ) TransportError!protocol.ParsedCallResult {
-        const req_id = self.allocId();
-        const req = try protocol.buildToolsCallRequest(allocator, req_id, tool_name, arguments_json);
-        defer allocator.free(req);
-
-        const result_json = try self.exchange(allocator, io, req, req_id, timeout_ms, cancelled);
-        defer allocator.free(result_json);
-
-        return protocol.parseToolsCallResult(allocator, result_json) catch return error.InvalidResponse;
-    }
-
-    fn allocId(self: *StdioTransport) u64 {
+    pub fn allocId(self: *StdioTransport) u64 {
         const id = self.next_id;
         self.next_id += 1;
         return id;
     }
 
-    fn setLastError(self: *StdioTransport, allocator: Allocator, msg: []const u8) void {
-        if (self.last_error_msg) |old| allocator.free(old);
-        self.last_error_msg = allocator.dupe(u8, msg) catch null;
+    fn setLastError(self: *StdioTransport, msg: []const u8) void {
+        if (self.last_error_msg) |old| self.allocator.free(old);
+        self.last_error_msg = self.allocator.dupe(u8, msg) catch null;
     }
 
-    fn exchange(
+    pub fn exchange(
         self: *StdioTransport,
         allocator: Allocator,
         io: Io,
@@ -182,7 +120,7 @@ pub const StdioTransport = struct {
         try self.stdio.writeAll(io, payload);
 
         const start_ms = std.Io.Clock.awake.now(io).toMilliseconds();
-        const deadline_ms = start_ms + @max(timeout_ms, 100);
+        const deadline_ms = start_ms +| @max(timeout_ms, 100);
 
         while (true) {
             if (try self.stdio.popLine(allocator)) |line| {
@@ -201,7 +139,7 @@ pub const StdioTransport = struct {
                     .rpc_error => |rpc_err| {
                         defer rpc_err.err.deinit(allocator);
                         if (rpc_err.id == null or rpc_err.id.? == expected_id) {
-                            self.setLastError(allocator, rpc_err.err.message);
+                            self.setLastError(rpc_err.err.message);
                             return error.RpcError;
                         }
                         continue;
