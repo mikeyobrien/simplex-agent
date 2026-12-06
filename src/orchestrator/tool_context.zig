@@ -1,4 +1,7 @@
 const std = @import("std");
+const Container = @import("container_boundary.zig");
+const container_tools = @import("container_tools.zig");
+const config = @import("../config.zig");
 const codemode = @import("../agent/codemode.zig");
 const instructions = @import("../instructions.zig");
 const journal = @import("../journal/event_log.zig");
@@ -17,7 +20,7 @@ const evidence_limit = 16 * 1024 * 1024;
 
 pub const GenerationKey = struct { id: []const u8, generation: u64 };
 pub const CleanupStatus = enum { released, retained };
-pub const Liveness = enum { attachable, missing, unknown };
+pub const Liveness = enum { attachable, stopped, missing, unknown };
 
 pub const Backend = struct {
     allocator: Allocator,
@@ -27,23 +30,39 @@ pub const Backend = struct {
     environ_map: ?*const std.process.Environ.Map,
     mcp: ?*mcp_manager.Manager,
 
-    pub fn checkAvailable(spec: Boundary.Spec) !void {
+    fn containerHost(self: Backend) Container.Host {
+        return .{ .allocator = self.allocator, .io = self.io, .state_dir = self.state_dir, .environ_map = self.environ_map };
+    }
+
+    pub fn checkAvailable(self: Backend, spec: Boundary.Spec) !void {
         if (!spec.valid()) return error.InvalidBoundarySpec;
         switch (spec.kind) {
             .shared, .readonly, .worktree => {},
-            .container, .remote => return error.BoundaryUnavailable,
+            .container => {
+                const loaded = try self.containerHost().profile(spec.profile.?);
+                loaded.deinit(self.allocator);
+            },
+            .remote => return error.BoundaryUnavailable,
         }
     }
 
     pub fn prepare(self: Backend, target: ?Target, spec: Boundary.Spec, key: ?GenerationKey) !Boundary {
-        try checkAvailable(spec);
+        if (!spec.valid()) return error.InvalidBoundarySpec;
         var prepared = try Boundary.init(spec, self.allocator);
         errdefer prepared.deinit(self.allocator);
-        if (spec.kind == .worktree) {
+        if (spec.kind == .container) {
+            const generation_key = key orelse return error.MissingPrepareIntent;
+            const host = self.containerHost();
+            const loaded = try host.profile(spec.profile.?);
+            defer loaded.deinit(self.allocator);
+            prepared.runtime = try Container.prepare(host, try Container.findProfile(loaded, spec.profile.?), target orelse return error.ContainerBaseUnavailable, generation_key.id, generation_key.generation);
+            prepared.generation = generation_key.generation;
+        } else if (spec.kind == .worktree) {
             const generation_key = key orelse return error.MissingPrepareIntent;
             prepared.runtime = try self.prepareWorktree(target, generation_key);
             prepared.generation = generation_key.generation;
         }
+        if (spec.kind == .remote) return error.BoundaryUnavailable;
         prepared.status = .prepared;
         return prepared;
     }
@@ -102,7 +121,7 @@ pub const Backend = struct {
     }
 
     pub fn attach(self: Backend, target: ?Target, prepared: Boundary) !ToolContext {
-        try checkAvailable(prepared.spec());
+        if (!prepared.spec().valid()) return error.InvalidBoundarySpec;
         if (prepared.status != .prepared) return error.BoundaryNotPrepared;
         var ctx: ToolContext = .{ .backend = self, .boundary = prepared, .base_commit = if (target) |t| t.baseCommit else null };
         errdefer _ = ctx.teardown();
@@ -114,7 +133,16 @@ pub const Backend = struct {
             .shared, .readonly => {
                 if (target) |t| ctx.checkout = try Dir.cwd().openDir(self.io, t.repo, .{});
             },
-            .container, .remote => return error.BoundaryUnavailable,
+            .container => {
+                const host = self.containerHost();
+                const id = containerId(prepared) orelse return error.InvalidContainerHandle;
+                const profile_name = prepared.profile.?;
+                ctx.container_config = try host.profile(profile_name);
+                ctx.container = try Container.init(host, try Container.findProfile(ctx.container_config.?, profile_name), id, target orelse return error.ContainerBaseUnavailable);
+                if (ctx.container) |*container| try container.attach();
+                return ctx;
+            },
+            .remote => return error.BoundaryUnavailable,
         }
         if (target) |t| {
             if (t.subdir.len != 0) ctx.subdir = ctx.checkout.?.openDir(self.io, t.subdir, .{}) catch return error.TargetSubdirectoryUnavailable;
@@ -125,7 +153,21 @@ pub const Backend = struct {
     pub fn probe(self: Backend, prepared: Boundary) Liveness {
         switch (prepared.kind) {
             .shared, .readonly => return .attachable,
-            .container, .remote => return .unknown,
+            .container => {
+                const id = containerId(prepared) orelse return .unknown;
+                const name = prepared.profile orelse return .unknown;
+                const host = self.containerHost();
+                const loaded = host.profile(name) catch return .unknown;
+                defer loaded.deinit(self.allocator);
+                const profile = Container.findProfile(loaded, name) catch return .unknown;
+                return switch (Container.probe(host, profile, id, 1500)) {
+                    .attachable => .attachable,
+                    .stopped => .stopped,
+                    .missing => .missing,
+                    .unknown => .unknown,
+                };
+            },
+            .remote => return .unknown,
             .worktree => {
                 const dir = openWorktree(self.io, prepared) catch |err| return switch (err) {
                     error.FileNotFound => .missing,
@@ -165,6 +207,17 @@ checkout: ?Dir = null,
 subdir: ?Dir = null,
 recall_root: ?Dir = null,
 job_mcp: ?mcp_manager.Manager = null,
+container_config: ?config.LoadedConfig = null,
+container: ?Container = null,
+
+fn containerId(prepared: Boundary) ?[]const u8 {
+    const runtime = prepared.runtime orelse return null;
+    return if (runtime.handle == .container) runtime.handle.container else null;
+}
+
+pub fn disconnect(self: *const ToolContext) bool {
+    return if (self.container) |container| container.stop() else true;
+}
 
 fn openWorktree(io: Io, prepared: Boundary) !Dir {
     if (prepared.status != .prepared or prepared.worktreePath().len == 0) return error.BoundaryNotPrepared;
@@ -184,6 +237,10 @@ fn workspace(self: *const ToolContext) ?Dir {
 }
 
 pub fn loadInstructions(self: *ToolContext, base_prompt: []const u8) !instructions.LoadedInstructions {
+    if (self.boundary.kind == .container) {
+        const container = self.container orelse return error.BoundaryNotPrepared;
+        return container.loadInstructions(base_prompt);
+    }
     const backend = self.backend;
     const global_dir = if (backend.environ_map) |env| try instructions.resolveGlobalDir(backend.allocator, env) else null;
     defer if (global_dir) |path| backend.allocator.free(path);
@@ -209,6 +266,7 @@ pub fn loadInstructions(self: *ToolContext, base_prompt: []const u8) !instructio
 }
 
 fn manager(self: *ToolContext) ?*mcp_manager.Manager {
+    if (self.boundary.kind == .container) return null;
     return if (self.job_mcp) |*mcp| mcp else self.backend.mcp;
 }
 
@@ -216,14 +274,10 @@ pub fn formatPromptInventory(self: *ToolContext) !?[]u8 {
     return if (self.manager()) |mcp| try mcp.formatPromptInventory(self.backend.allocator) else null;
 }
 
-pub const Execution = struct {
-    call_id: []const u8,
-    cancelled: *const std.atomic.Value(bool),
-    observer: codemode.HostObserver,
-    delegation: codemode.DelegationBridge,
-};
+pub const Execution = container_tools.Execution;
 
 pub fn execute(self: *ToolContext, code: []const u8, call: Execution) codemode.Error!codemode.ExecutionResult {
+    if (self.boundary.kind == .container) return container_tools.execute(self.container orelse return error.BashOutcomeUnknown, code, call);
     return codemode.execute(self.backend.allocator, self.backend.io, code, .{
         .workspace = self.workspace(),
         .recall_workspace = self.recall_root orelse self.checkout orelse self.workspace(),
@@ -241,6 +295,10 @@ pub fn inspectChanges(self: *const ToolContext, arena: Allocator, artifacts: []c
     var evidence: std.ArrayList(Evidence) = .empty;
     if (self.boundary.kind == .worktree) {
         if (self.base_commit) |base| try self.inspectWorktree(arena, &evidence, base);
+    }
+    if (self.boundary.kind == .container) {
+        const container = self.container orelse return error.BoundaryNotPrepared;
+        try container.inspectChanges(arena, &evidence);
     }
     for (artifacts) |path| {
         if (!journal.isValidBlobPath(path)) return error.InvalidArtifactReference;
@@ -300,11 +358,13 @@ fn inspectWorktree(self: *const ToolContext, arena: Allocator, evidence: *std.Ar
 }
 
 pub fn teardown(self: *ToolContext) CleanupStatus {
+    if (self.container) |container| container.deinit();
+    if (self.container_config) |loaded| loaded.deinit(self.backend.allocator);
     if (self.job_mcp) |*mgr| mgr.deinit();
     if (self.subdir) |dir| dir.close(self.backend.io);
     if (self.checkout) |dir| dir.close(self.backend.io);
     if (self.recall_root) |dir| dir.close(self.backend.io);
-    return if (self.boundary.kind == .worktree) .retained else .released;
+    return if (self.boundary.kind == .worktree or self.boundary.kind == .container) .retained else .released;
 }
 
 test "ToolContext rejects a worktree without prepare intent and an unsupported saved runtime" {

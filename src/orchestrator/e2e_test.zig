@@ -1061,3 +1061,265 @@ test "assistant state unifies parallel worktrees and foreground sessions across 
         try std.testing.expectEqualStrings(title, choices[0].entry.?.title);
     }
 }
+
+const ContainerFixture = struct {
+    tmp: std.testing.TmpDir,
+    repo: std.Io.Dir,
+    state: std.Io.Dir,
+    env: std.process.Environ.Map,
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    fn init() !ContainerFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const repo = try tmp.dir.createDirPathOpen(io, "repo/sub", .{});
+        repo.close(io);
+        const root = try tmp.dir.openDir(io, "repo", .{});
+        errdefer root.close(io);
+        const state = try tmp.dir.createDirPathOpen(io, "state", .{});
+        errdefer state.close(io);
+        try tmp.dir.writeFile(io, .{ .sub_path = "runtime", .data = @embedFile("fake_container_runtime.sh"), .flags = .{ .permissions = .fromMode(0o700) } });
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = buf[0..try tmp.dir.realPath(io, &buf)];
+        const runtime = try std.fs.path.join(allocator, &.{ path, "runtime" });
+        defer allocator.free(runtime);
+        const cfg = try std.json.Stringify.valueAlloc(allocator, .{ .assistant = .{ .container_profiles = .{
+            .{ .name = "test", .runtime = runtime, .image = "fake:image" },
+        } } }, .{});
+        defer allocator.free(cfg);
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
+        var env = std.process.Environ.Map.init(allocator);
+        errdefer env.deinit();
+        try env.put("PATH", "/usr/bin:/bin");
+        try env.put("SIMPLEX_HOME", path);
+        try env.put("SIMPLEX_WORKER_AGENTS_FILE", "extra.md");
+        try root.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "pinned root instructions" });
+        try root.writeFile(io, .{ .sub_path = "sub/AGENTS.md", .data = "shadowed worker instructions" });
+        try root.writeFile(io, .{ .sub_path = "sub/AGENTS.override.md", .data = "pinned nested instructions" });
+        try root.writeFile(io, .{ .sub_path = "sub/extra.md", .data = "pinned extra instructions" });
+        try root.writeFile(io, .{ .sub_path = "sub/base.txt", .data = "tracked base\n" });
+        try state.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "personal host instructions" });
+        for ([_][]const []const u8{
+            &.{ "git", "init", "-q" },
+            &.{ "git", "add", "." },
+            &.{ "git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base" },
+        }) |args| allocator.free(try testGit(root, args));
+        try root.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "uncommitted host instructions" });
+        try root.writeFile(io, .{ .sub_path = "sub/host-only.txt", .data = "host secret sentinel" });
+        return .{ .tmp = tmp, .repo = root, .state = state, .env = env };
+    }
+
+    fn deinit(self: *ContainerFixture) void {
+        self.env.deinit();
+        self.state.close(io);
+        self.repo.close(io);
+        self.tmp.cleanup();
+    }
+
+    fn orchestrator(self: *ContainerFixture, provider: provider_mod.ChatProvider) !Orchestrator {
+        return Orchestrator.init(allocator, io, self.state, .{ .provider = provider, .workspace = self.repo, .environ_map = &self.env, .max_workers = 1 });
+    }
+
+    fn delegate(self: *ContainerFixture, orch: *Orchestrator) !store_mod.AuthorizedRef {
+        const codemode = @import("../agent/codemode.zig");
+        const cancel = std.atomic.Value(bool).init(false);
+        const result = try codemode.execute(allocator, io,
+            \\const result = delegate.start({ title: 'Container test', goal: 'Export isolated evidence', cwd: 'sub', isolation: { kind: 'container', profile: 'test' } });
+            \\return result.id;
+        , .{ .workspace = self.repo, .cancelled = &cancel, .delegation = orch.foregroundBridge() });
+        defer result.deinit(allocator);
+        if (result.failed) {
+            std.debug.print("delegate.start: {s}\n", .{result.value});
+            return error.DelegationFailed;
+        }
+        return (try orch.store.lookupAuthorized(result.value)) orelse error.DelegationUnavailable;
+    }
+};
+
+const ContainerProvider = struct {
+    code: []const u8,
+
+    fn complete(raw: *anyopaque, allocator: std.mem.Allocator, _: std.Io, request: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+        const self: *ContainerProvider = @ptrCast(@alignCast(raw));
+        const prompt = request.messages[0].content;
+        for ([_][]const u8{ "pinned root instructions", "pinned nested instructions", "pinned extra instructions" }) |expected| {
+            if (std.mem.indexOf(u8, prompt, expected) == null) return error.InvalidResponse;
+        }
+        for ([_][]const u8{ "shadowed worker instructions", "uncommitted host instructions", "personal host instructions" }) |unexpected| {
+            if (std.mem.indexOf(u8, prompt, unexpected) != null) return error.InvalidResponse;
+        }
+        if (request.messages[request.messages.len - 1].role == .tool) {
+            return .{ .model = try allocator.dupe(u8, "worker"), .text = try allocator.dupe(u8, "NEEDS_YOU: Unexpected extra turn") };
+        }
+        const args = try std.json.Stringify.valueAlloc(allocator, .{ .code = self.code }, .{});
+        errdefer allocator.free(args);
+        const id = try allocator.dupe(u8, "container_call");
+        errdefer allocator.free(id);
+        const tool_name = try allocator.dupe(u8, "codemode");
+        errdefer allocator.free(tool_name);
+        const model = try allocator.dupe(u8, "worker");
+        errdefer allocator.free(model);
+        const calls = try allocator.alloc(provider_mod.ToolCall, 1);
+        calls[0] = .{ .id = id, .name = tool_name, .arguments = args };
+        return .{ .model = model, .text = &.{}, .tool_calls = calls };
+    }
+
+    fn provider(self: *ContainerProvider) provider_mod.ChatProvider {
+        const vtable: provider_mod.ChatProvider.VTable = .{ .complete = complete };
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+};
+
+const container_edit =
+    \\if (readFile('base.txt') !== 'tracked base\n') throw new Error('not the pinned checkout');
+    \\try { readFile('host-only.txt'); throw new Error('host read'); } catch (e) { if (e.message === 'host read') throw e; }
+    \\try { await recall('sentinel'); throw new Error('host recall'); } catch (e) { if (!String(e).includes('fallback is disabled')) throw e; }
+    \\try { await mcp.servers(); throw new Error('host MCP'); } catch (e) { if (!String(e).includes('fallback is disabled')) throw e; }
+    \\const r = await bash('printf "%s:" "$FAKE_CONTAINER"; cat', { stdin: 'stdin\n' });
+    \\if (r.stdout !== 'inside:stdin\n') throw new Error('host bash');
+    \\const bytes = 'quotes: " and \'\n';
+    \\if (writeFile('nested/committed.txt', bytes).bytesWritten !== bytes.length) throw new Error('write failed');
+    \\if (readFile('nested/committed.txt') !== bytes) throw new Error('write happened outside the checkout');
+    \\const commit = await bash('git add nested/committed.txt && git -c user.name=Test -c user.email=test@example.invalid commit -qm evidence');
+    \\if (commit.exitCode !== 0) throw new Error(commit.stderr);
+    \\writeFile('dirty.txt', 'uncommitted patch\n');
+    \\return delegate.finish('verified container evidence');
+;
+
+test "container delegation routes worker tools and instructions only through runtime and exports applicable evidence" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try ContainerFixture.init();
+    defer fixture.deinit();
+    var worker: ContainerProvider = .{ .code = container_edit };
+    var orch = try fixture.orchestrator(worker.provider());
+    defer orch.deinit();
+    const ref = try fixture.delegate(&orch);
+    defer ref.deinit(allocator);
+    try std.testing.expect(try orch.stepOnce());
+    const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    if (tr.state != .ready) std.debug.print("container outcome: {s} / {s}\n", .{ tr.outcome, tr.last_progress });
+    try std.testing.expectEqual(.ready, tr.state);
+    try std.testing.expectEqualStrings("verified container evidence", tr.outcome);
+    try std.testing.expectEqual(.enforced, tr.boundary.enforcement());
+    try std.testing.expectEqual(store_mod.isolation.Boundary.Capabilities{ .exec = true, .read_files = true, .write_files = true, .reattach = true }, tr.boundary.capabilities());
+    const evidence = tr.result.?.evidence;
+    try std.testing.expectEqual(@as(usize, 3), evidence.len);
+    const checked_out = try fixture.tmp.dir.openDir(io, "fake-runtime/workspace", .{});
+    defer checked_out.close(io);
+    const commit = try testGit(checked_out, &.{ "git", "rev-parse", "HEAD" });
+    defer allocator.free(commit);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, commit, "\n"), evidence[0].git_commit);
+    const base = try testGit(fixture.repo, &.{ "git", "rev-parse", "HEAD" });
+    defer allocator.free(base);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, base, "\n"), evidence[2].patch.baseCommit);
+    const journal = @import("../journal/event_log.zig");
+    const pack_path = try std.fmt.allocPrint(allocator, "{s}{s}", .{ journal.blob_path_prefix, evidence[1].artifact });
+    defer allocator.free(pack_path);
+    const pack = try journal.readBlob(allocator, io, fixture.state, pack_path, 1024 * 1024);
+    defer allocator.free(pack);
+    try std.testing.expect(std.mem.startsWith(u8, pack, "PACK"));
+    const patch_path = try std.fmt.allocPrint(allocator, "{s}{s}", .{ journal.blob_path_prefix, evidence[2].patch.digest });
+    defer allocator.free(patch_path);
+    const patch = try journal.readBlob(allocator, io, fixture.state, patch_path, 1024 * 1024);
+    defer allocator.free(patch);
+    try std.testing.expect(std.mem.indexOf(u8, patch, "+uncommitted patch") != null);
+    try std.testing.expect(std.mem.indexOf(u8, patch, "sub/nested/committed.txt") != null);
+    try std.testing.expectError(error.FileNotFound, fixture.repo.access(io, "sub/dirty.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, fixture.repo.access(io, "sub/nested/committed.txt", .{}));
+    const execs = try fixture.tmp.dir.readFileAlloc(io, "fake-runtime/execs", allocator, .limited(1024 * 1024));
+    defer allocator.free(execs);
+    for ([_][]const u8{ "/workspace/sub /bin/bash -c", "readFile base.txt", "writeFile dirty.txt", "instructions AGENTS.override.md" }) |expected| {
+        try std.testing.expect(std.mem.indexOf(u8, execs, expected) != null);
+    }
+}
+
+fn exerciseContainerDisconnect(lose_contact: bool) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try ContainerFixture.init();
+    defer fixture.deinit();
+    var ref: store_mod.AuthorizedRef = undefined;
+    var generation: u64 = undefined;
+    var saved_handle: [64]u8 = undefined;
+    {
+        var worker: ContainerProvider = .{ .code = "writeFile('resume.txt', 'retained'); await bash('hang-for-disconnect'); throw new Error('should be cancelled');" };
+        var orch = try fixture.orchestrator(worker.provider());
+        defer orch.deinit();
+        ref = try fixture.delegate(&orch);
+        errdefer ref.deinit(allocator);
+        try orch.startWorkers();
+        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5000;
+        while (true) {
+            if (fixture.tmp.dir.access(io, "fake-runtime/hanging", .{})) break else |err| {
+                if (err != error.FileNotFound) return err;
+            }
+            if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.WorkerDidNotStart;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        const running = (try orch.store.snapshotTranscript(ref.id)).?;
+        defer running.deinit(allocator);
+        generation = running.boundary.generation;
+        saved_handle = running.boundary.runtime.?.handle.container[0..64].*;
+        if (lose_contact) try fixture.tmp.dir.writeFile(io, .{ .sub_path = "fake-runtime/offline", .data = "offline" });
+        try std.testing.expect(!orch.shutdownForExit(2500));
+    }
+    defer ref.deinit(allocator);
+
+    var worker: ContainerProvider = .{ .code = "if (readFile('resume.txt') !== 'retained') throw new Error('container state was lost'); return delegate.finish('reattached to retained container');" };
+    var restarted = try fixture.orchestrator(worker.provider());
+    defer restarted.deinit();
+    const disconnected = (try restarted.store.snapshotTranscript(ref.id)).?;
+    defer disconnected.deinit(allocator);
+    try std.testing.expectEqual(if (lose_contact) store_mod.JobState.contact_lost else .paused, disconnected.state);
+    try std.testing.expectEqual(generation, disconnected.boundary.generation);
+    try std.testing.expectEqualStrings(&saved_handle, disconnected.boundary.runtime.?.handle.container);
+    const ToolContext = @import("tool_context.zig");
+    const backend: ToolContext.Backend = .{ .allocator = allocator, .io = io, .state_dir = fixture.state, .workspace = fixture.repo, .environ_map = &fixture.env, .mcp = null };
+    try std.testing.expectEqual(if (lose_contact) ToolContext.Liveness.unknown else .stopped, backend.probe(disconnected.boundary));
+    try std.testing.expect(!try restarted.stepOnce());
+    if (lose_contact) try fixture.tmp.dir.deleteFile(io, "fake-runtime/offline");
+    const steer = try restarted.store.steer(ref.id, "Resume in the recorded container");
+    defer steer.deinit(allocator);
+    try std.testing.expect(try restarted.stepOnce());
+    const resumed = (try restarted.store.snapshotTranscript(ref.id)).?;
+    defer resumed.deinit(allocator);
+    if (resumed.state != .ready) std.debug.print("resumed outcome: {s}\n", .{resumed.outcome});
+    try std.testing.expectEqual(.ready, resumed.state);
+    try std.testing.expectEqualStrings("reattached to retained container", resumed.outcome);
+    try std.testing.expectEqual(generation, resumed.boundary.generation);
+    try std.testing.expectEqualStrings(&saved_handle, resumed.boundary.runtime.?.handle.container);
+}
+
+test "container clean shutdown confirms stop before replay marks paused and steer reattaches" {
+    try exerciseContainerDisconnect(false);
+}
+
+test "container shutdown without runtime contact replays contact lost and steer reattaches after recovery" {
+    try exerciseContainerDisconnect(true);
+}
+
+test "container evidence verification refuses a corrupt patch without deleting the checkout" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try ContainerFixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(io, "fake-runtime");
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "fake-runtime/corrupt-patch", .data = "bad patch" });
+    var worker: ContainerProvider = .{ .code = "writeFile('dirty.txt', 'unexported'); return delegate.finish('must not be ready');" };
+    var orch = try fixture.orchestrator(worker.provider());
+    defer orch.deinit();
+    const ref = try fixture.delegate(&orch);
+    defer ref.deinit(allocator);
+    try std.testing.expect(try orch.stepOnce());
+    const failed = (try orch.store.snapshotTranscript(ref.id)).?;
+    defer failed.deinit(allocator);
+    try std.testing.expectEqual(.failed, failed.state);
+    try std.testing.expect(failed.result == null);
+    try std.testing.expect(std.mem.indexOf(u8, failed.outcome, "Could not record result evidence") != null);
+    const dirty = try fixture.tmp.dir.readFileAlloc(io, "fake-runtime/workspace/sub/dirty.txt", allocator, .limited(64));
+    defer allocator.free(dirty);
+    try std.testing.expectEqualStrings("unexported", dirty);
+}

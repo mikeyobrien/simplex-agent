@@ -348,6 +348,7 @@ static bool drain_microtasks(JSRuntime *rt, ShimState *st) {
 
 static const char *host_prelude =
     "(function(h,ha){"
+    "if(!ha)ha=async function(name,args){return h(name,args);};"
     "var _logs=[],_logBytes=0,_maxLog=65536;"
     "function _fmt(a){if(typeof a==='string')return a;try{var j=JSON.stringify(a);if(j!==undefined)return j;}catch(_){}return String(a);}"
     "function _emit(args){if(_logBytes>=_maxLog)return;var s=Array.prototype.map.call(args,_fmt).join(' ');_logs.push(s);_logBytes+=s.length+1;}"
@@ -433,7 +434,9 @@ void simplex_qjs_exec(
 
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "__simplex_host", JS_NewCFunction(ctx, js_host_call, "__simplex_host", 2));
-    JS_SetPropertyStr(ctx, global, "__simplex_host_async", JS_NewCFunction(ctx, js_host_call_async, "__simplex_host_async", 2));
+    if (host && host->on_call_start && host->on_call_poll) {
+        JS_SetPropertyStr(ctx, global, "__simplex_host_async", JS_NewCFunction(ctx, js_host_call_async, "__simplex_host_async", 2));
+    }
     JS_FreeValue(ctx, global);
 
     JSValue prelude_res = JS_Eval(ctx, host_prelude, strlen(host_prelude), "<prelude>", JS_EVAL_TYPE_GLOBAL);

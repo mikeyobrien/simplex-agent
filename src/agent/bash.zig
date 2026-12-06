@@ -352,7 +352,7 @@ const RunningBash = struct {
     idle_ms: u64,
 };
 
-fn spawnBash(allocator: std.mem.Allocator, io: std.Io, command: []const u8, opts: BashOptions, interactive: bool) !RunningBash {
+fn spawnArgv(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, opts: BashOptions, interactive: bool) !RunningBash {
     const workspace = opts.workspace;
     const spawn_cwd: std.process.Child.Cwd = if (opts.workspace_path) |path|
         .{ .path = path }
@@ -368,7 +368,7 @@ fn spawnBash(allocator: std.mem.Allocator, io: std.Io, command: []const u8, opts
     const effective_idle_ms = resolveTimeoutMs(opts.idle_timeout_ms, &child_env, "SIMPLEX_BASH_IDLE_TIMEOUT_MS", default_idle_timeout_ms);
 
     const child = try std.process.spawn(io, .{
-        .argv = &.{ "/bin/bash", "-c", command },
+        .argv = argv,
         .cwd = spawn_cwd,
         .environ_map = &child_env,
         .stdin = if (interactive or opts.stdin_data != null) .pipe else .ignore,
@@ -377,6 +377,21 @@ fn spawnBash(allocator: std.mem.Allocator, io: std.Io, command: []const u8, opts
         .pgid = 0,
     });
     return .{ .child = child, .timeout_ms = effective_timeout_ms, .idle_ms = effective_idle_ms };
+}
+
+fn spawnBash(allocator: std.mem.Allocator, io: std.Io, command: []const u8, opts: BashOptions, interactive: bool) !RunningBash {
+    return spawnArgv(allocator, io, &.{ "/bin/bash", "-c", command }, opts, interactive);
+}
+
+pub fn runArgv(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    cancelled: *const std.atomic.Value(bool),
+    opts: BashOptions,
+) !BashResult {
+    if (cancelled.load(.acquire)) return error.Cancelled;
+    return collectBash(allocator, io, try spawnArgv(allocator, io, argv, opts, false), cancelled, opts, null);
 }
 
 pub fn runBashWithOptions(

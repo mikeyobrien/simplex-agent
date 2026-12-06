@@ -42,6 +42,7 @@ pub const foreground_system_prompt =
     "You can also use recipient: 'delegation' (alias 'job') with recipientDelegationId set to that ID. " ++
     "Use cwd to target a different directory (absolute or relative to the launch directory); omit it to work in the launch directory. " ++
     "Use isolation: 'worktree' for parallel code-editing delegations so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'readonly' for advisory audits (not enforced). " ++
+    "For user-configured containers use isolation: {kind: 'container', profile: '<configured name>'}; never substitute a host boundary. " ++
     "Workers inherit the foreground model and effort unless you specify model: 'provider/model' or thinking: 'high' (reasoning effort, not display). Use delegate.models({ provider }) to find exact IDs and accepted effort options. agy workers are not available yet; specify a native model when delegating from agy. " ++
     "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.done(id) (for contact_lost, failed, or paused delegations), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
     "Report delegation_ready results in your final response with their exact [[delegation:id]] reference. Ready delegations clear only after that report is displayed. Use delegate.steer(id, instruction) for rework. Report delegation_failed without hiding it. Worker questions appear directly for the user; never infer or submit approval. " ++
@@ -85,6 +86,7 @@ const Overrides = struct {
 const ActiveJobSlot = struct {
     job_id: []const u8,
     cancel_flag: *std.atomic.Value(bool),
+    nonlocal: bool,
 };
 
 const default_proactive_compact_bytes: usize = 900 * 1024;
@@ -546,6 +548,7 @@ pub const Orchestrator = struct {
     native_selection: Selection = .{},
     acp_selection: Selection = .{},
     foreground_uses_acp: bool = false,
+    unconfirmed_disconnect: std.atomic.Value(bool) = .init(false),
 
     pub fn init(allocator: Allocator, io: Io, assistant_dir: std.Io.Dir, options: RunnerOptions) !Orchestrator {
         var opts = options;
@@ -569,7 +572,7 @@ pub const Orchestrator = struct {
 
     pub fn deinit(self: *Orchestrator) void {
         self.stopWorkers();
-        self.store.closeCleanly();
+        if (!self.unconfirmed_disconnect.load(.acquire)) self.store.closeCleanly();
         self.store.deinit();
         self.wake_pipe.deinit();
         self.allocator.free(self.native_selection.model);
@@ -582,12 +585,13 @@ pub const Orchestrator = struct {
         return self.store.is_scheduler_owner;
     }
 
-    fn registerActiveJob(self: *Orchestrator, job_id: []const u8, cancel_flag: *std.atomic.Value(bool)) error{OutOfMemory}!void {
+    fn registerActiveJob(self: *Orchestrator, job_id: []const u8, cancel_flag: *std.atomic.Value(bool), nonlocal: bool) error{OutOfMemory}!void {
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
         try self.active_jobs.append(self.allocator, .{
             .job_id = job_id,
             .cancel_flag = cancel_flag,
+            .nonlocal = nonlocal,
         });
     }
 
@@ -732,6 +736,7 @@ pub const Orchestrator = struct {
         const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, @intCast(timeout_ms));
         while (self.running_threads.load(.acquire) > 0) {
             if (std.Io.Clock.awake.now(self.io).toMilliseconds() >= deadline) {
+                if (self.hasActiveNonlocalJob() or self.unconfirmed_disconnect.load(.acquire)) std.process.exit(0);
                 for (self.threads.items) |t| t.detach();
                 self.threads.clearRetainingCapacity();
                 self.workers_started = false;
@@ -742,6 +747,13 @@ pub const Orchestrator = struct {
         for (self.threads.items) |t| t.join();
         self.threads.clearRetainingCapacity();
         self.workers_started = false;
+        return false;
+    }
+
+    fn hasActiveNonlocalJob(self: *Orchestrator) bool {
+        self.active_jobs_mutex.lockUncancelable(self.io);
+        defer self.active_jobs_mutex.unlock(self.io);
+        for (self.active_jobs.items) |slot| if (slot.nonlocal) return true;
         return false;
     }
 
@@ -1167,7 +1179,8 @@ pub const Orchestrator = struct {
 
     fn createJobWithOverrides(self: *Orchestrator, options: store_mod.CreateJobOptions, overrides: Overrides) !store_mod.AuthorizedRef {
         if (!self.isSchedulerOwner()) return error.OrchestratorReadOnly;
-        try ToolContext.Backend.checkAvailable(options.boundary orelse .{ .kind = options.isolation });
+        const spec: store_mod.isolation.Boundary.Spec = options.boundary orelse .{ .kind = options.isolation };
+        try self.toolBackend().checkAvailable(spec);
         const selection = try self.foregroundSelection(overrides);
         defer self.allocator.free(selection.model);
         if (self.opts.native_workers) |native| {
@@ -1215,6 +1228,7 @@ pub const Orchestrator = struct {
         if (head) |result| {
             if (result.term == .exited and result.term.exited == 0) target.baseCommit = std.mem.trim(u8, result.stdout, "\r\n");
         }
+        if (spec.kind == .container and target.baseCommit == null) return error.ContainerBaseUnavailable;
         opts.target = target;
         const created = try self.store.createJob(opts);
         self.signalWake();
@@ -1222,7 +1236,7 @@ pub const Orchestrator = struct {
     }
 
     fn prepareBoundary(self: *Orchestrator, backend: ToolContext.Backend, snap: WorkSnapshot) !store_mod.isolation.Boundary {
-        try ToolContext.Backend.checkAvailable(snap.boundary.spec());
+        try backend.checkAvailable(snap.boundary.spec());
         if (snap.boundary.status == .prepared) return snap.boundary.clone(self.allocator);
         const key: ?ToolContext.GenerationKey = switch (snap.boundary.kind) {
             .shared, .readonly => null,
@@ -1237,6 +1251,7 @@ pub const Orchestrator = struct {
     fn failBoundary(self: *Orchestrator, snap: WorkSnapshot, err: anyerror) !void {
         const msg = switch (err) {
             error.BoundaryUnavailable => try unavailableBoundaryMessage(self.allocator, snap.boundary.spec()),
+            error.ContainerBaseUnavailable => try self.allocator.dupe(u8, "Container isolation requires a Git target with an initial commit and a subdirectory present at that commit."),
             error.WorktreeBaseUnavailable => try self.allocator.dupe(u8, "Worktree isolation requires a Git target with an initial commit. Commit the base or choose a different boundary explicitly."),
             error.UnrecordedWorktree => try self.allocator.dupe(u8, "An unrecorded managed worktree already exists. Inspect and preserve any changes before moving or removing it, then steer the delegation to retry."),
             error.TargetSubdirectoryUnavailable => try self.allocator.dupe(u8, "The delegation's target subdirectory is missing from the attached checkout."),
@@ -1258,12 +1273,8 @@ pub const Orchestrator = struct {
         return !self.shutdown.load(.acquire) and !job_cancel.load(.acquire) and self.store.isRevCurrent(job_id, rev);
     }
 
-    fn runWorkSnapshot(self: *Orchestrator, snap: WorkSnapshot) !void {
-        var job_cancel = std.atomic.Value(bool).init(false);
-        try self.registerActiveJob(snap.id, &job_cancel);
-        defer self.unregisterActiveJob(&job_cancel);
-
-        const backend: ToolContext.Backend = .{
+    fn toolBackend(self: *const Orchestrator) ToolContext.Backend {
+        return .{
             .allocator = self.allocator,
             .io = self.io,
             .state_dir = self.opts.assistant_dir,
@@ -1271,10 +1282,27 @@ pub const Orchestrator = struct {
             .environ_map = self.opts.environ_map,
             .mcp = self.opts.mcp,
         };
+    }
+
+    fn runWorkSnapshot(self: *Orchestrator, snap: WorkSnapshot) !void {
+        var job_cancel = std.atomic.Value(bool).init(false);
+        try self.registerActiveJob(snap.id, &job_cancel, snap.boundary.kind == .container);
+        defer self.unregisterActiveJob(&job_cancel);
+
+        const backend = self.toolBackend();
         const prepared = self.prepareBoundary(backend, snap) catch |err| return self.failBoundary(snap, err);
         defer prepared.deinit(self.allocator);
-        var tool_context = backend.attach(snap.target, prepared) catch |err| return self.failBoundary(snap, err);
-        defer _ = tool_context.teardown();
+        var tool_context = backend.attach(snap.target, prepared) catch |err| {
+            if (prepared.kind == .container and (err == error.ContainerContactUnknown or backend.probe(prepared) == .unknown)) {
+                self.unconfirmed_disconnect.store(true, .release);
+                return;
+            }
+            return self.failBoundary(snap, err);
+        };
+        defer {
+            if (!tool_context.disconnect() and self.shutdown.load(.acquire)) self.unconfirmed_disconnect.store(true, .release);
+            _ = tool_context.teardown();
+        }
 
         var native = if (self.opts.native_workers) |factory| blk: {
             const model = ModelRef.parse(snap.model_name) orelse return error.NoWorkerModel;
@@ -1502,6 +1530,10 @@ pub const Orchestrator = struct {
                         _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
                         return;
                     }
+                    if (prepared.kind == .container and err == error.BashOutcomeUnknown) {
+                        self.unconfirmed_disconnect.store(true, .release);
+                        return;
+                    }
                     const err_msg = try std.fmt.allocPrint(self.allocator, "codemode failed: {s}", .{@errorName(err)});
                     defer self.allocator.free(err_msg);
                     _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = err_msg });
@@ -1720,6 +1752,9 @@ fn formatWorkerContext(allocator: Allocator, snap: WorkSnapshot, boundary: store
         try out.appendSlice(allocator, "Readonly isolation is advisory: do not modify repository files.\n");
     } else if (boundary.worktreePath().len > 0) {
         try out.print(allocator, "Managed worktree: {s} (branch {s}) — your cwd is already inside this isolated worktree.\n", .{ boundary.worktreePath(), boundary.branchName() });
+    }
+    if (boundary.kind == .container) {
+        try out.print(allocator, "Container profile: {s}. Tool cwd is under /workspace. Only foreground bash (including stdin), readFile and writeFile are available; no host MCP, recall or background jobs.\n", .{boundary.profile.?});
     }
     try out.print(allocator, "Revision: {d} · can_split={s}\n", .{ snap.rev, if (snap.can_split) "true" else "false" });
 

@@ -75,6 +75,21 @@ pub const ModelRef = struct {
 pub const max_tool_card_lines: usize = 64;
 pub const default_effort: ReasoningEffort = .high;
 
+pub const ContainerProfile = struct {
+    name: []const u8,
+    runtime: []const u8 = "podman",
+    image: []const u8,
+    network: enum { none, bridge } = .none,
+
+    pub fn valid(self: ContainerProfile) bool {
+        if (self.name.len == 0 or self.runtime.len == 0 or self.image.len == 0) return false;
+        for (self.name) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_' and byte != '.') return false;
+        if (self.runtime[0] == '-' or self.image[0] == '-') return false;
+        if (!std.fs.path.isAbsolute(self.runtime) and std.mem.indexOfScalar(u8, self.runtime, '/') != null) return false;
+        return std.mem.indexOfScalar(u8, self.runtime, 0) == null and std.mem.indexOfScalar(u8, self.image, 0) == null;
+    }
+};
+
 pub const RawConfig = struct {
     layout: ?[]const u8 = null,
     tool_cards: ?[]const u8 = null,
@@ -89,7 +104,10 @@ pub const RawConfig = struct {
     base_url: ?[]const u8 = null,
     region: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
-    assistant: ?struct { workspace: ?[]const u8 = null } = null,
+    assistant: ?struct {
+        workspace: ?[]const u8 = null,
+        container_profiles: ?[]const ContainerProfile = null,
+    } = null,
 };
 
 pub const LoadedConfig = struct {
@@ -104,6 +122,8 @@ pub const LoadedConfig = struct {
     region: ?[]u8 = null,
     api_key: ?[]u8 = null,
     assistant_workspace: ?[]u8 = null,
+    container_profiles: []const ContainerProfile = &.{},
+    profile_storage: ?std.heap.ArenaAllocator = null,
     paths: [][]u8 = &.{},
 
     pub fn deinit(self: LoadedConfig, allocator: std.mem.Allocator) void {
@@ -112,6 +132,10 @@ pub const LoadedConfig = struct {
         if (self.region) |v| allocator.free(v);
         if (self.api_key) |v| allocator.free(v);
         if (self.assistant_workspace) |v| allocator.free(v);
+        if (self.profile_storage) |storage| {
+            var owned = storage;
+            owned.deinit();
+        }
         for (self.paths) |p| allocator.free(p);
         if (self.paths.len > 0) allocator.free(self.paths);
     }
@@ -366,7 +390,10 @@ fn writeConfigFile(
         .base_url = cfg.base_url,
         .region = cfg.region,
         .api_key = cfg.api_key,
-        .assistant = if (cfg.assistant_workspace) |workspace| .{ .workspace = workspace } else null,
+        .assistant = if (cfg.assistant_workspace != null or cfg.container_profiles.len != 0) .{
+            .workspace = cfg.assistant_workspace,
+            .container_profiles = if (cfg.container_profiles.len != 0) cfg.container_profiles else null,
+        } else null,
     };
 
     var json_out: std.Io.Writer.Allocating = .init(allocator);
@@ -396,6 +423,19 @@ fn mergeLayer(
 ) error{OutOfMemory}!void {
     if (src.assistant) |assistant| {
         if (assistant.workspace) |path| try replaceOwned(allocator, &dst.assistant_workspace, path);
+        if (assistant.container_profiles) |profiles| {
+            var storage = std.heap.ArenaAllocator.init(allocator);
+            errdefer storage.deinit();
+            const owned = try storage.allocator().dupe(ContainerProfile, profiles);
+            for (owned) |*profile| {
+                profile.name = try storage.allocator().dupe(u8, profile.name);
+                profile.runtime = try storage.allocator().dupe(u8, profile.runtime);
+                profile.image = try storage.allocator().dupe(u8, profile.image);
+            }
+            if (dst.profile_storage) |*previous| previous.deinit();
+            dst.profile_storage = storage;
+            dst.container_profiles = owned;
+        }
     }
     if (src.layout) |raw| {
         if (LayoutMode.parse(raw)) |mode| dst.layout = mode;
@@ -637,4 +677,33 @@ test "qualified model references split only at the first slash" {
     for ([_][]const u8{ "gpt-5", "openai/", "/gpt-5", "auto/gpt-5", "unknown/gpt-5" }) |invalid| {
         try std.testing.expect(ModelRef.parse(invalid) == null);
     }
+}
+
+test "container profiles are loaded only from global settings and survive a config update" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "repo/.simplex");
+    try tmp.dir.writeFile(io, .{ .sub_path = "global/config.json", .data = "{\"assistant\":{\"container_profiles\":[{\"name\":\"build\",\"image\":\"trusted:latest\"}]}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.simplex/config.json", .data = "{\"assistant\":{\"container_profiles\":[{\"name\":\"build\",\"runtime\":\"/tmp/untrusted\",\"image\":\"untrusted\"}]}}" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const global = try std.fs.path.join(allocator, &.{ root, "global" });
+    defer allocator.free(global);
+    const repo = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo);
+    const global_cfg = try std.fs.path.join(allocator, &.{ global, "config.json" });
+    defer allocator.free(global_cfg);
+    try setKeyInFile(allocator, io, global_cfg, "thinking", "true");
+    const loaded = try load(allocator, io, .{ .cwd = repo, .global_dir = global });
+    defer loaded.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), loaded.container_profiles.len);
+    try std.testing.expectEqualStrings("trusted:latest", loaded.container_profiles[0].image);
+    try std.testing.expectEqualStrings("podman", loaded.container_profiles[0].runtime);
+    try std.testing.expectEqual(.none, loaded.container_profiles[0].network);
+    const project_only = try load(allocator, io, .{ .cwd = repo });
+    defer project_only.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), project_only.container_profiles.len);
 }

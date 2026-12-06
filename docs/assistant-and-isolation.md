@@ -45,7 +45,7 @@ delegate.start({
 })
 ```
 - `readonly` is explicitly reported as `advisory` enforcement in v1.
-- Future `container` and `remote` boundaries use user-configured named profiles (never arbitrary model-supplied hosts, mounts, credentials, or network grants).
+- `container` and future `remote` boundaries use user-configured named profiles (never arbitrary model-supplied hosts, mounts, credentials, or network grants).
 - Never silently downgrade an unavailable boundary to `shared`.
 - Never store credentials or bearer URLs in boundary handles or evidence.
 
@@ -61,6 +61,28 @@ probe(prepared)                        -> Liveness // durable backends
 - Persist prepare intent **before** provisioning (keyed by delegation ID + boundary `generation`), and persist handle **before** running.
 - Keep instruction `rev` separate from boundary `generation` so steering can reuse a checkout without accepting stale completions.
 - Record evidence before teardown; preserve worktrees with unexported changes by default; distinguish `paused` (known stopped) from `contact_lost` (unknown fate).
+
+### Local container profiles
+
+Configure the profile in the global `config.json` under `assistant.container_profiles`. Project configuration cannot define or override a profile. For example:
+
+```json
+{
+  "assistant": {
+    "container_profiles": [
+      { "name": "linux-build", "runtime": "podman", "image": "localhost/simplex-worker:latest", "network": "none" }
+    ]
+  }
+}
+```
+
+Select it with `isolation: { kind: "container", profile: "linux-build" }`. The runtime must be a trusted local Podman/Docker-compatible CLI (an executable name or absolute path). Preload a trusted Linux image with Bash, Git, and standard shell utilities. Its default user must be able to create and write `/workspace`. Network is disabled by default; set `"network": "bridge"` only when you intend to enable network access. The backend does not pull images, bind-mount host paths, or forward host environment variables into the container.
+
+A container target must have an initial Git commit. The worker starts at the pinned commit and target subdirectory under `/workspace`, without host checkout changes, Git config, or hooks. Foreground `bash` with stdin, `readFile`, and `writeFile` run in the container. Repository instruction layers and the optional `SIMPLEX_WORKER_AGENTS_FILE` are resolved there; host-global and Assistant personal instructions, host MCP, recall, and managed shell jobs are not exposed.
+
+On a confirmed clean stop, unfinished work is `paused`. A crash or unconfirmed stop leaves it `contact_lost` after recovery. Explicit steering reattaches to the recorded container ID and preserves its writable layer. Containers are stopped and retained, not automatically removed; inspect the saved runtime before removing it. An interrupted prepare without a recorded handle may leave a named container; preserve or remove it explicitly before retrying. Do not change the runtime backing a profile while it has retained delegations.
+
+Changed HEADs export a verified commit ID plus a content-addressed Git pack (the artifact adjacent to the commit). Import it into a repository that has the pinned base objects with `git index-pack --stdin < pack`. A binary-capable patch, when present, is relative to the pinned base and checked with Git before being journaled. Blobs live in the Assistant state directory and remain available independently of the container. Pack and patch transfers are bounded to 16 MiB each; export failure preserves the container for inspection.
 
 ### TUI Provenance
 - Keep the Work row attention-first (no backend badges there).
