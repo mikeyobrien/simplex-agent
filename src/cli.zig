@@ -643,16 +643,28 @@ pub const NativeWorkers = struct {
     }
 
     pub fn preflight(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, model: ModelRef, explicit_model: bool, explicit_effort: bool) !void {
+        const needs_catalog = explicit_model or (explicit_effort and model.provider == .bedrock);
+        try self.checkSelection(allocator, io, model, needs_catalog, explicit_effort, null);
+    }
+
+    pub fn preflightHat(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, model: ModelRef, effort: ?provider_mod.ReasoningEffort) !void {
+        try self.checkSelection(allocator, io, model, true, effort != null, effort);
+    }
+
+    fn checkSelection(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, model: ModelRef, needs_catalog: bool, needs_effort: bool, effort: ?provider_mod.ReasoningEffort) !void {
         var active = try self.initProvider(allocator, io, model);
         defer active.deinit();
         if (!active.isReady()) return error.NoWorkerModel;
-        const needs_catalog = explicit_model or (explicit_effort and model.provider == .bedrock);
         if (!needs_catalog) return;
         const ids = try ActiveProvider.listModelsErased(&active, allocator) orelse return error.WorkerCatalogUnavailable;
         defer freeModelIds(allocator, ids);
         for (ids) |id| {
             if (!std.mem.eql(u8, model.model, id)) continue;
-            if (explicit_effort and supportedEfforts(&active, model.model).len == 0) return error.WorkerEffortUnavailable;
+            if (needs_effort) {
+                const supported = supportedEfforts(&active, model.model);
+                if (supported.len == 0) return error.WorkerEffortUnavailable;
+                if (effort) |value| if (std.mem.indexOfScalar(provider_mod.ReasoningEffort, supported, value) == null) return error.WorkerEffortUnavailable;
+            }
             return;
         }
         return error.WorkerModelNotAdvertised;

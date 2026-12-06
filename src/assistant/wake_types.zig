@@ -52,6 +52,15 @@ pub const GateSpec = struct {
     required: bool = true,
 };
 
+pub fn validateGates(specs: []const GateSpec) !void {
+    if (specs.len > 16) return error.InvalidGateSpec;
+    for (specs) |gate| {
+        if (gate.name.len == 0 or gate.name.len > 128 or std.mem.trim(u8, gate.cmd, " \t\r\n").len == 0 or
+            gate.cmd.len > 4096 or std.mem.indexOfScalar(u8, gate.cmd, 0) != null or gate.timeout_ms == 0 or
+            gate.timeout_ms > 86_400_000 or gate.on_fail.len > 4096) return error.InvalidGateSpec;
+    }
+}
+
 pub const SoakLadder = struct {
     rungs: []const Rung,
 
@@ -116,6 +125,15 @@ pub const HatSpec = struct {
     gates: []const GateSpec = &.{},
     fresh_context: bool = true,
     max_iterations: u32 = 4,
+
+    pub fn canPublish(self: HatSpec, event: []const u8) bool {
+        for (self.publishes) |allowed| if (std.mem.eql(u8, allowed, event)) return true;
+        return false;
+    }
+
+    pub fn defaultEvent(self: HatSpec) ?[]const u8 {
+        return self.default_publishes orelse if (self.publishes.len == 1) self.publishes[0] else null;
+    }
 };
 
 pub const LoopSpec = struct {
@@ -127,6 +145,71 @@ pub const LoopSpec = struct {
     max_iterations: u32 = 12,
     max_runtime_ms: i64 = 7_200_000,
     soft_deadline_ms: ?i64 = null,
+
+    pub fn route(self: LoopSpec, event: []const u8) ?HatSpec {
+        for (self.hats) |hat| {
+            for (hat.triggers) |trigger| if (std.mem.eql(u8, trigger, event)) return hat;
+        }
+        return null;
+    }
+
+    pub fn findHat(self: LoopSpec, id: []const u8) ?HatSpec {
+        for (self.hats) |hat| if (std.mem.eql(u8, hat.id, id)) return hat;
+        return null;
+    }
+
+    pub fn mutableBoundary(self: LoopSpec) isolation.Boundary.Spec {
+        for (self.hats) |hat| if (hat.isolation.kind != .readonly) return hat.isolation;
+        return .{ .kind = .readonly };
+    }
+
+    pub fn validate(self: LoopSpec) !void {
+        if (self.hats.len == 0 or self.hats.len > 32 or self.max_iterations == 0 or self.max_iterations > 50 or
+            self.max_runtime_ms <= 0 or self.max_runtime_ms > 86_400_000) return error.InvalidLoopLimits;
+        if (!validEvent(self.start_event) or !validEvent(self.completion_event) or
+            std.mem.eql(u8, self.start_event, self.completion_event) or self.route(self.start_event) == null or
+            self.route(self.completion_event) != null) return error.InvalidLoopRouting;
+        if (self.state_file.len != 0) {
+            if (self.state_file.len > 1024 or std.fs.path.isAbsolute(self.state_file)) return error.InvalidLoopStateFile;
+            var path = std.mem.splitScalar(u8, self.state_file, '/');
+            while (path.next()) |part| {
+                if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidLoopStateFile;
+                for (part) |byte| if (std.ascii.isControl(byte) or byte == '\\') return error.InvalidLoopStateFile;
+            }
+        }
+        const boundary = self.mutableBoundary();
+        var can_complete = false;
+        for (self.hats, 0..) |hat, index| {
+            if (!validEvent(hat.id) or hat.name.len == 0 or hat.name.len > 80 or hat.max_iterations == 0 or
+                hat.triggers.len == 0 or hat.triggers.len > 32 or hat.publishes.len == 0 or hat.publishes.len > 32) return error.InvalidHat;
+            for (hat.name) |byte| if (std.ascii.isControl(byte)) return error.InvalidHat;
+            if (hat.isolation.kind != .readonly and hat.isolation.kind != .worktree and hat.isolation.kind != .container) return error.InvalidLoopBoundary;
+            if (!hat.isolation.valid() or (hat.isolation.kind != .readonly and
+                (hat.isolation.kind != boundary.kind or !std.mem.eql(u8, hat.isolation.profile orelse "", boundary.profile orelse "")))) return error.ConflictingLoopBoundaries;
+            for (self.hats[0..index]) |previous| if (std.mem.eql(u8, hat.id, previous.id)) return error.DuplicateHat;
+            for (hat.triggers, 0..) |event, trigger_index| {
+                if (!validEvent(event) or !std.mem.eql(u8, self.route(event).?.id, hat.id)) return error.InvalidLoopRouting;
+                for (hat.triggers[0..trigger_index]) |previous| if (std.mem.eql(u8, previous, event)) return error.InvalidLoopRouting;
+            }
+            for (hat.publishes, 0..) |event, event_index| {
+                if (!validEvent(event)) return error.InvalidLoopRouting;
+                if (std.mem.eql(u8, self.completion_event, event)) {
+                    can_complete = true;
+                } else if (self.route(event) == null) return error.InvalidLoopRouting;
+                for (hat.publishes[0..event_index]) |previous| if (std.mem.eql(u8, previous, event)) return error.InvalidLoopRouting;
+            }
+            if (hat.default_publishes) |event| if (!hat.canPublish(event)) return error.InvalidLoopRouting;
+            try validateGates(hat.gates);
+            if (hat.isolation.kind == .readonly and hat.gates.len != 0) return error.ReadonlyLoopGates;
+        }
+        if (!can_complete) return error.InvalidLoopRouting;
+    }
+
+    fn validEvent(event: []const u8) bool {
+        if (event.len == 0 or event.len > 96) return false;
+        for (event) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-' and byte != '.' and byte != ':') return false;
+        return true;
+    }
 };
 
 pub const RunawayCaps = struct {
@@ -229,6 +312,9 @@ pub const WorkflowEvent = union(enum) {
         event: []const u8,
         iteration: u32,
         child_job_id: ?[]const u8 = null,
+        summary: ?[]const u8 = null,
+        artifacts: []const []const u8 = &.{},
+        result: ?isolation.Result = null,
     },
     soft_budget_warned: struct { elapsed_ms: u64, soft_deadline_ms: u64 },
 

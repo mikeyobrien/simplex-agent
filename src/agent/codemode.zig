@@ -139,6 +139,7 @@ pub fn parseDelegationIsolation(value: std.json.Value) error{InvalidIsolation}!B
 }
 
 pub const HostOptions = struct {
+    readonly: bool = false,
     workspace: ?std.Io.Dir = null,
     recall_workspace: ?std.Io.Dir = null,
     blob_workspace: ?std.Io.Dir = null,
@@ -466,6 +467,13 @@ const HostContext = struct {
     fn dispatchCall(self: *HostContext, name: []const u8, args_json: []const u8, out: *c.SimplexQjsCallOut) void {
         if (self.isCancelled()) {
             out.*.fatal_error = fatal_cancelled;
+            return;
+        }
+
+        if (self.opts.readonly and (std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "writeFile") or
+            std.mem.startsWith(u8, name, "jobs.") or std.mem.startsWith(u8, name, "mcp.")))
+        {
+            self.setCallError(out, "Readonly hats cannot run shell commands or mutate the workspace", false);
             return;
         }
 

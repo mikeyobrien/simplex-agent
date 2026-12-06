@@ -22,6 +22,30 @@ pub fn checkBoundary(kind: Boundary.Kind) error{AcpWorkerBoundaryUnavailable}!vo
     }
 }
 
+pub fn preflight(backend: Backend, allocator: Allocator, io: Io, cwd: []const u8, env: ?*const std.process.Environ.Map, model: []const u8, effort: ?[]const u8) !void {
+    var token: u8 = 0;
+    var client = try acp.AcpClient.init(allocator, io, .{
+        .binary = backend.binary,
+        .extra_args = backend.args,
+        .cwd = cwd,
+        .host_environ = env,
+        .mcp_recall_exe = backend.executable,
+        .ensure_agent_profile = backend.ensure_profile,
+        .worker = .{
+            .bridge = .{ .ctx = &token, .onCall = rejectPreflightCall },
+            .deadline_ms = Io.Clock.awake.now(io).toMilliseconds() + 30_000,
+            .advisory_only = true,
+        },
+    });
+    defer client.deinit();
+    try client.pinWorkerSelection(model, effort);
+    try client.connect();
+}
+
+fn rejectPreflightCall(_: *anyopaque, allocator: Allocator, _: []const u8, _: []const std.json.Value) Allocator.Error!codemode.DelegationCallResult {
+    return .{ .err = .{ .message = try allocator.dupe(u8, "Tools are unavailable during loop preflight") } };
+}
+
 pub const Attempt = struct {
     backend: Backend,
     io: Io,

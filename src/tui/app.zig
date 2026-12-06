@@ -5712,10 +5712,22 @@ test "armed timers, watches, barriers and loops stay visible at all rail breakpo
     const loop = try store.createJob(.{ .goal = "Loop", .workflow = .{ .loop_spec = .{
         .state_file = "loop.md",
         .max_iterations = 5,
-        .hats = &.{.{ .id = "build", .name = "Builder", .triggers = &.{}, .publishes = &.{} }},
+        .hats = &.{
+            .{ .id = "plan", .name = "Planner", .triggers = &.{"loop.start"}, .publishes = &.{"plan.ready"} },
+            .{ .id = "build", .name = "Builder", .triggers = &.{"plan.ready"}, .publishes = &.{"LOOP_COMPLETE"} },
+        },
     } } });
     defer loop.deinit(allocator);
-    try std.testing.expect(try store.recordWorkflowEvent(loop.id, 0, .{ .hat_transition = .{ .to_hat = "build", .event = "build", .iteration = 2 } }));
+    const planner = (try store.claimNextQueued()).?;
+    defer planner.deinit(allocator);
+    try std.testing.expectEqualStrings(loop.id, planner.id);
+    try std.testing.expectEqual(.applied, try store.applyStepOutcome(loop.id, planner.rev, .{ .publish_hat = .{
+        .event = "plan.ready",
+        .summary = "Plan ready",
+        .generation = 0,
+        .artifacts = &.{},
+        .evidence = &.{},
+    } }));
 
     var app = App.init(allocator);
     defer app.deinit();

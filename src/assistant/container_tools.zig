@@ -38,6 +38,7 @@ extern "c" fn simplex_qjs_exec([*]const u8, usize, *const Host, *RawResult) void
 extern "c" fn simplex_qjs_free_result(*RawResult) void;
 
 pub const Execution = struct {
+    readonly: bool = false,
     call_id: []const u8,
     cancelled: *const Cancel,
     observer: codemode.HostObserver,
@@ -122,7 +123,7 @@ const Context = struct {
         const args = parsed.value;
         if (std.mem.startsWith(u8, name, "delegate.")) {
             const method = name["delegate.".len..];
-            if (std.meta.stringToEnum(enum { progress, split, question, finish }, method) == null) {
+            if (std.meta.stringToEnum(enum { progress, split, question, finish, emit }, method) == null) {
                 self.setError(out, "Only worker-scoped delegation actions are available in container isolation", false);
                 return;
             }
@@ -187,6 +188,7 @@ const Context = struct {
     }
 
     fn dispatch(self: *Context, name: []const u8, args: []const std.json.Value) ![]u8 {
+        if (self.execution.readonly and !std.mem.eql(u8, name, "readFile")) return error.UnsupportedTool;
         if (std.mem.eql(u8, name, "bash")) return self.runBash(args);
         const read = std.mem.eql(u8, name, "readFile");
         const write = std.mem.eql(u8, name, "writeFile");

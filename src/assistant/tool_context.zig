@@ -210,6 +210,7 @@ recall_root: ?Dir = null,
 job_mcp: ?mcp_manager.Manager = null,
 container_config: ?config.LoadedConfig = null,
 container: ?Container = null,
+readonly_hat: bool = false,
 
 fn containerId(prepared: Boundary) ?[]const u8 {
     const runtime = prepared.runtime orelse return null;
@@ -250,7 +251,8 @@ pub fn loadInstructions(self: *ToolContext, base_prompt: []const u8) !instructio
     const loaded = try instructions.loadForWorker(backend.allocator, backend.io, base_prompt, cwd, global_dir, backend.state_dir, backend.environ_map);
     errdefer loaded.deinit(backend.allocator);
 
-    if (self.checkout) |dir| {
+    if (self.checkout != null and !self.readonly_hat) {
+        const dir = self.checkout.?;
         var root_buf: [std.fs.max_path_bytes]u8 = undefined;
         const root = root_buf[0..try dir.realPath(backend.io, &root_buf)];
         self.job_mcp = try mcp_manager.Manager.init(
@@ -267,7 +269,7 @@ pub fn loadInstructions(self: *ToolContext, base_prompt: []const u8) !instructio
 }
 
 fn manager(self: *ToolContext) ?*mcp_manager.Manager {
-    if (self.boundary.kind == .container) return null;
+    if (self.boundary.kind == .container or self.readonly_hat) return null;
     return if (self.job_mcp) |*mcp| mcp else self.backend.mcp;
 }
 
@@ -278,6 +280,7 @@ pub fn formatPromptInventory(self: *ToolContext) !?[]u8 {
 pub const CommandResult = bash.BashResult;
 
 pub fn runCommand(self: *const ToolContext, command: []const u8, cancelled: *const std.atomic.Value(bool), timeout_ms: u64) !CommandResult {
+    if (self.readonly_hat) return error.ReadonlyHat;
     if (command.len == 0 or std.mem.indexOfScalar(u8, command, 0) != null or timeout_ms == 0) return error.InvalidCommand;
     if (self.boundary.status != .prepared) return error.BoundaryNotPrepared;
     switch (self.boundary.kind) {
@@ -322,9 +325,12 @@ pub fn readCommandLogTail(self: *const ToolContext, path: []const u8, buffer: []
 
 pub const Execution = container_tools.Execution;
 
-pub fn execute(self: *ToolContext, code: []const u8, call: Execution) codemode.Error!codemode.ExecutionResult {
+pub fn execute(self: *ToolContext, code: []const u8, execution: Execution) codemode.Error!codemode.ExecutionResult {
+    var call = execution;
+    call.readonly = self.readonly_hat;
     if (self.boundary.kind == .container) return container_tools.execute(self.container orelse return error.BashOutcomeUnknown, code, call);
     return codemode.execute(self.backend.allocator, self.backend.io, code, .{
+        .readonly = self.readonly_hat,
         .workspace = self.workspace(),
         .recall_workspace = self.recall_root orelse self.checkout orelse self.workspace(),
         .blob_workspace = self.backend.state_dir,
@@ -338,11 +344,15 @@ pub fn execute(self: *ToolContext, code: []const u8, call: Execution) codemode.E
 }
 
 pub fn inspectChanges(self: *const ToolContext, arena: Allocator, artifacts: []const []const u8) ![]const Evidence {
+    return self.inspectEvidence(arena, artifacts, true);
+}
+
+pub fn inspectEvidence(self: *const ToolContext, arena: Allocator, artifacts: []const []const u8, collect_changes: bool) ![]const Evidence {
     var evidence: std.ArrayList(Evidence) = .empty;
-    if (self.boundary.kind == .worktree) {
+    if (collect_changes and self.boundary.kind == .worktree) {
         if (self.base_commit) |base| try self.inspectWorktree(arena, &evidence, base);
     }
-    if (self.boundary.kind == .container) {
+    if (collect_changes and self.boundary.kind == .container) {
         const container = self.container orelse return error.BoundaryNotPrepared;
         try container.inspectChanges(arena, &evidence);
     }

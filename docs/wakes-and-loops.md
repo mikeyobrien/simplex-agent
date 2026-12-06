@@ -402,7 +402,7 @@ loop.start
    │
    ▼
 ┌─────────────────────┐  isolation: readonly · model: high-thinking
-│ 1. Planner          │  reads repo, writes .simplex/loops/<id>-plan.md
+│ 1. Planner          │  reads repo, publishes a plan summary
 └─────────┬───────────┘  publishes: plan.ready
           │
           ▼
@@ -442,16 +442,22 @@ Ship four small, inspectable presets in `src/assistant/loop_presets.zig` (overri
 
 | Preset | Hat Flow | Default Isolation | Default Gates | Intended Use |
 |---|---|---|---|---|
-| `code-assist` | `Planner` → `Builder` → `Validator` → `Committer` | `readonly` → `worktree` → `readonly` → `worktree` | Auto-detected or user-supplied build/test/lint | End-to-end feature or bugfix with fresh-context review |
+| `code-assist` | `Planner` → `Builder` → `Validator` → `Committer` | `readonly` → `worktree` → `readonly` → `worktree` | Zig build/test/lint when detected, or user-supplied | End-to-end feature or bugfix with fresh-context review |
 | `review` | `Explorer` → `Critic` → `Synthesizer` | `readonly` throughout | None (advisory) | Deep PR/diff audit with independent second-model critique |
-| `research` | `Scout` (parallel split) → `Verifier` → `Brief Writer` | `readonly` throughout | None | Multi-repo or codebase investigation producing a clean brief |
+| `research` | `Scout` → `Verifier` → `Brief Writer` | `readonly` throughout | None | Multi-repo or codebase investigation producing a clean brief |
 | `soak` | Tiered canary ladder (`+5m` → `+30m` → `+2h`) | `readonly` | Watch probe + health check gates | Post-deploy monitoring with auto-cancel & escalation on alert |
 
 **Optional `ralph.yml` import path:**
 - Provide `/loop import <path>` (and `simplex-agent loop import <path>`) to translate standard `ralph.yml` specifications (`event_loop.starting_event`, `event_loop.completion_promise`, `event_loop.max_iterations`, `hats.<id>.{triggers, publishes, default_publishes, instructions}`, and `backpressure`/`gates`) into Simplex's native `LoopSpec`.
 - **Import safety rules:**
-  - Imported specs default every hat to `worktree` (or `readonly` when marked read-only) and never select host-privileged or undefined container profiles.
-  - Project-local `ralph.yml` gate commands are displayed to the user for confirmation before the loop is armed, preventing untrusted repos from executing arbitrary shell commands on import.
+  - Imported hats default to `worktree`; the importer also accepts `readonly`. It rejects shared host execution, remote and container profiles. Native loop specs can select an available user-configured container profile.
+  - `ralph_import.parse` and `ralph_import.read` return an owned preview, not an armed loop. The supported YAML subset includes nested maps, block and inline lists, quoted scalars, and block instructions; unsupported fields, YAML aliases, tags and duplicate keys are rejected.
+  - Imported gates are restricted to simple allowlisted build/test/lint invocations. Shell operators, substitutions, and arbitrary executables are rejected; this is not an OS sandbox. Build tools can still execute repository-controlled code. Show the exact `gate_previews` and obtain explicit user confirmation before calling `AssistantRunner.createImportedLoop(..., confirmed_gates)` with that same preview.
+
+**Runner API for W7:**
+- `loop_presets.list()` and `lookup(name)` return built-in metadata. `AssistantRunner.createPresetLoop(options, name, preset_options)` resolves preset overrides and arms a native loop or the existing soak ladder. Project overrides take precedence over user overrides; gate-bearing overrides require confirmation. `preset_options.gates` supplies explicit gates; an empty slice disables auto-detection. Soak uses a caller-supplied probe and/or health gates when provided; without them it schedules advisory check-ins.
+- `AssistantRunner.createLoop(options, spec)` validates the whole graph and pins model/effort and skill content before storing a single job. New hats get the previous event summary and verified artifact references. A configured `state_file` is relative to each hat's checkout; an unspecified path defaults to `.simplex/loops/<id>.md`. Readonly hats cannot write it, so they put handoff content in the event summary.
+- The worker bridge accepts `delegate.emit(event, {summary, stateFile, artifacts})`. A supplied `stateFile` must match the configured path. `delegate.finish()` uses the declared default (or the sole allowed event). Every publication runs the current hat's gates before a revision-checked Store transition; final publication records result evidence in the same journal record.
 
 ### 5.3 How Simplex Compares to & Complements `ralph-orchestrator`
 

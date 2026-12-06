@@ -343,6 +343,15 @@ pub fn formatSkillList(
     return try out.toOwnedSlice(allocator);
 }
 
+pub fn loadNamed(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, environ_map: ?*const std.process.Environ.Map, name: []const u8) ![]u8 {
+    const catalog = if (environ_map) |env|
+        try discoverForPath(allocator, io, cwd, env)
+    else
+        try discover(allocator, io, .{ .cwd = cwd });
+    defer catalog.deinit(allocator);
+    return expandInvocation(allocator, io, catalog.find(name) orelse return error.UnknownHatSkill, "");
+}
+
 pub fn expandInvocation(
     allocator: std.mem.Allocator,
     io: std.Io,

@@ -395,6 +395,7 @@ static const char *host_prelude =
     "progress:function(){return h('delegate.progress',Array.prototype.slice.call(arguments));},"
     "split:function(){return h('delegate.split',Array.prototype.slice.call(arguments));},"
     "question:function(){return h('delegate.question',Array.prototype.slice.call(arguments));},"
+    "emit:function(){return h('delegate.emit',Array.prototype.slice.call(arguments));},"
     "finish:function(){return h('delegate.finish',Array.prototype.slice.call(arguments));}"
     "};"
     "})(globalThis.__simplex_host,globalThis.__simplex_host_async);"
