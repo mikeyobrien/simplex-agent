@@ -362,7 +362,13 @@ fn compositeRow(allocator: std.mem.Allocator, app: *const App, geom: app_mod.Fra
     var out: std.ArrayList(u8) = .empty;
     const used = try appendPaneCells(allocator, &out, left, geom.dock.cols);
     try out.appendNTimes(allocator, ' ', geom.dock.cols - used);
-    try out.appendSlice(allocator, if (app.color) codeshape.palette.muted ++ "│\x1b[0m" else "│");
+    const divider = if (!app.color)
+        "│"
+    else if (app.rail.resizing)
+        codeshape.palette.entity ++ "│\x1b[0m"
+    else
+        codeshape.palette.muted ++ "│\x1b[0m";
+    try out.appendSlice(allocator, divider);
     _ = try appendPaneCells(allocator, &out, chat, geom.window.cols);
     return out.items;
 }
@@ -971,4 +977,65 @@ test "pinning and collapsing the Assistant rail rebuilds Kitty images at the new
     try std.testing.expect(app.toggleWorkRail(window));
     _ = try screen.renderFrame(&app, window);
     try std.testing.expectEqual(@as(usize, 2), screen.placements.items[0].col);
+}
+
+test "dragging the Work rail divider highlights the divider, expands rail titles, and shifts chat and cursor columns" {
+    const allocator = std.testing.allocator;
+    const store_mod = @import("../assistant/store.zig");
+    var store = store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    const long_title = "Verify live sidebar resize reveals complete worker title";
+    const job = try store.createJob(.{ .goal = "Resize test", .title = long_title });
+    defer job.deinit(allocator);
+    const running = (try store.claimNextQueued()).?;
+    defer running.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(true);
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+    try app.appendEntry(.assistant_prose, "Chat stays right of the divider.");
+    _ = app.addPendingSlice("Draft");
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    const window: Window = .{ .rows = 20, .cols = 132 };
+
+    const initial = try screen.renderFrame(&app, window);
+    try std.testing.expect(std.mem.find(u8, initial, codeshape.palette.muted ++ "│\x1b[0m") != null);
+    try std.testing.expect(std.mem.find(u8, initial, long_title) == null);
+    try std.testing.expectEqual(@as(usize, 33 + 9), screen.cursor.?.col);
+
+    try std.testing.expect(app.handleMouseAt(window, .press, 4, 33, 1000));
+    const highlighted = try screen.renderFrame(&app, window);
+    try std.testing.expect(std.mem.find(u8, highlighted, codeshape.palette.entity ++ "│\x1b[0m") != null);
+
+    try std.testing.expect(app.handleMouseAt(window, .drag, 4, 64, 1020));
+    const widened = try screen.renderFrame(&app, window);
+    try std.testing.expect(std.mem.find(u8, widened, long_title) != null);
+    try std.testing.expectEqual(@as(usize, 64), screen.last_geom.?.dock.cols);
+    try std.testing.expectEqual(@as(usize, 64 + 9), screen.cursor.?.col);
+    for (screen.cached_rows.items[0..window.rows]) |row| {
+        const plain = try codeshape.stripAnsi(allocator, row.bytes.items);
+        defer allocator.free(plain);
+        try std.testing.expect(codeshape.displayWidth(plain) <= window.cols);
+        const divider = std.mem.find(u8, plain, "│") orelse return error.MissingDivider;
+        try std.testing.expectEqual(@as(usize, 64), codeshape.displayWidth(plain[0..divider]));
+        if (std.mem.find(u8, plain, "Chat stays right of the divider.")) |start| {
+            try std.testing.expectEqual(@as(usize, 65), codeshape.displayWidth(plain[0..start]));
+        }
+    }
+
+    try std.testing.expect(app.handleMouseAt(window, .release, 4, 64, 1050));
+    const released = try screen.renderFrame(&app, window);
+    try std.testing.expect(std.mem.find(u8, released, codeshape.palette.muted ++ "│\x1b[0m") != null);
+    try std.testing.expect(std.mem.find(u8, released, codeshape.palette.entity ++ "│\x1b[0m") == null);
+
+    try std.testing.expect(app.handleMouseAt(window, .press, 4, 64, 1200));
+    try std.testing.expect(app.handleMouseAt(window, .release, 4, 64, 1230));
+    try std.testing.expect(app.handleMouseAt(window, .press, 4, 64, 1350));
+    _ = try screen.renderFrame(&app, window);
+    try std.testing.expectEqual(@as(usize, 33), screen.last_geom.?.dock.cols);
+    try std.testing.expectEqual(@as(usize, 33 + 9), screen.cursor.?.col);
 }

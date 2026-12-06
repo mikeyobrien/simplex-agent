@@ -752,25 +752,93 @@ pub const App = struct {
     }
 
     pub fn handleMouse(self: *App, window: Window, action: MouseAction, row: usize, col: usize) bool {
+        return self.handleMouseAt(window, action, row, col, self.work_wall_ms);
+    }
+
+    pub fn handleMouseAt(self: *App, window: Window, action: MouseAction, row: usize, col: usize, now_ms: i64) bool {
         self.last_window = window;
         const stale_controls = action == .press and (self.drawer_open or self.overlay == .transcript_peek) and !self.workProjectionCurrent();
         self.prepareLayout(window.cols) catch {};
         if (stale_controls) return true;
 
         if (self.overlay.isActive()) {
+            self.rail.resizing = false;
+            self.rail.resize_dragged = false;
             if (action != .press) return false;
             return self.handleOverlayClick(window, row, col);
         }
 
         const dock = self.workDock(window.cols);
+        if (self.rail.resizing) {
+            if (dock.cols == 0) {
+                self.rail.resizing = false;
+                self.rail.resize_dragged = false;
+                self.work_cue_revision += 1;
+                return true;
+            }
+            switch (action) {
+                .drag => {
+                    const clamped = side_rail.clampWidth(col, window.cols);
+                    if (clamped == dock.cols) return false;
+                    self.rail.resize_dragged = true;
+                    self.rail.last_divider_click = null;
+                    return self.setWorkRailPreferredWidth(window, clamped);
+                },
+                .release => {
+                    const clamped = side_rail.clampWidth(col, window.cols);
+                    if (clamped != dock.cols) {
+                        self.rail.resize_dragged = true;
+                        self.rail.last_divider_click = null;
+                        _ = self.setWorkRailPreferredWidth(window, clamped);
+                    }
+                    self.rail.resizing = false;
+                    if (!self.rail.resize_dragged) {
+                        self.rail.last_divider_click = .{
+                            .at_ms = self.rail.resize_press_ms,
+                            .row = self.rail.resize_press_row,
+                        };
+                    }
+                    self.rail.resize_dragged = false;
+                    self.work_cue_revision += 1;
+                    return true;
+                },
+                .press => {
+                    self.rail.resizing = false;
+                    self.rail.resize_dragged = false;
+                    self.work_cue_revision += 1;
+                },
+            }
+        }
+
         const offset = dock.chatOffset();
-        if (action == .press and col < offset) {
-            if (col >= dock.cols) return self.clearSelection();
-            const view = side_rail.View.init(dock.mode, window.rows, self.work_projection);
-            return switch (view.rowAt(self.rail, row)) {
-                .job => |job| self.selectRailJob(window, dock.mode, job.entry) catch false,
-                else => self.clearSelection(),
-            };
+        if (action == .press) {
+            if (dock.cols > 0 and col == dock.cols) {
+                const cleared_sel = self.clearSelection();
+                if (self.rail.last_divider_click) |prev| {
+                    const elapsed = now_ms -| prev.at_ms;
+                    const row_delta = @max(row, prev.row) - @min(row, prev.row);
+                    if (now_ms >= prev.at_ms and elapsed <= side_rail.double_click_ms and row_delta <= 1) {
+                        self.rail.last_divider_click = null;
+                        const reset_changed = self.setWorkRailPreferredWidth(window, null);
+                        return reset_changed or cleared_sel;
+                    }
+                }
+                self.rail.last_divider_click = null;
+                self.rail.resizing = true;
+                self.rail.resize_dragged = false;
+                self.rail.resize_press_ms = now_ms;
+                self.rail.resize_press_row = row;
+                self.work_cue_revision += 1;
+                return true;
+            }
+            self.rail.last_divider_click = null;
+            if (col < offset) {
+                const view = side_rail.View.init(dock.mode, window.rows, self.work_projection);
+                return switch (view.rowAt(self.rail, row)) {
+                    .job => |job| self.selectRailJob(window, dock.mode, job.entry) catch false,
+                    else => self.clearSelection(),
+                };
+            }
         }
         if (col < offset and action != .release) return false;
         const chat_col = col -| offset;
@@ -1478,6 +1546,11 @@ pub const App = struct {
         if (self.drawer_open and self.layoutFor(new_window).drawer_start == null) {
             self.drawer_open = false;
             self.rail.selected = null;
+        }
+        if (self.workDock(new_window.cols).cols == 0) {
+            self.rail.resizing = false;
+            self.rail.resize_dragged = false;
+            self.rail.last_divider_click = null;
         }
         self.restoreViewportAnchor(new_window, anchor);
     }
@@ -2912,7 +2985,21 @@ pub const App = struct {
     }
 
     pub fn workDock(self: *const App, cols: usize) side_rail.Dock {
-        return side_rail.dock(cols, self.assistant_mode, self.rail.visibility, self.work_projection);
+        return side_rail.dock(cols, self.assistant_mode, self.rail.visibility, self.work_projection, self.rail.preferred_width);
+    }
+
+    fn setWorkRailPreferredWidth(self: *App, window: Window, preferred: ?usize) bool {
+        const before_cols = self.workDock(window.cols).cols;
+        if (self.rail.preferred_width == preferred) return false;
+        const anchor = self.captureViewportAnchor(window);
+        self.rail.preferred_width = preferred;
+        const after_cols = self.workDock(window.cols).cols;
+        if (after_cols != before_cols) {
+            self.needs_full_layout = true;
+        }
+        self.work_cue_revision += 1;
+        self.restoreViewportAnchor(window, anchor);
+        return after_cols != before_cols;
     }
 
     pub fn workProjectionCurrent(self: *const App) bool {
@@ -2934,6 +3021,9 @@ pub const App = struct {
         const anchor = self.captureViewportAnchor(window);
         const dock = self.workDock(window.cols);
         self.rail.visibility = if (dock.mode != .hidden or self.rail.visibility == .pinned) .collapsed else .pinned;
+        self.rail.resizing = false;
+        self.rail.resize_dragged = false;
+        self.rail.last_divider_click = null;
         self.drawer_open = false;
         self.rail.selected = null;
         self.work_cue_revision += 1;
@@ -3115,6 +3205,11 @@ pub const App = struct {
         const anchor = self.capturePreparedViewportAnchor(window);
         const changed = self.updateWorkCue(window.cols) catch return expired;
         if (prior_offset != self.workDock(window.cols).chatOffset() or prior_drawer != self.layoutFor(window).drawer_start) {
+            if (self.workDock(window.cols).cols == 0) {
+                self.rail.resizing = false;
+                self.rail.resize_dragged = false;
+                self.rail.last_divider_click = null;
+            }
             if (self.layoutFor(window).drawer_start == null) {
                 self.drawer_open = false;
                 self.rail.selected = null;
@@ -5857,4 +5952,93 @@ test "opening a wake shows its packet and follows the recorded parent and root" 
         } else return error.MissingLineageLink;
         try std.testing.expectEqualStrings(target, app.overlay.transcript_peek.delegation_id);
     }
+}
+
+test {
+    std.testing.refAllDecls(side_rail);
+}
+
+test "dragging the Work rail divider resizes rail and chat width, enforces bounds, preserves width across resize, and double-click resets to auto" {
+    const allocator = std.testing.allocator;
+    var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    const job = try store.createJob(.{ .goal = "Trace layout", .title = "Long worker title that reveals more text when widened" });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+    try app.appendEntry(
+        .assistant_prose,
+        \\A detailed paragraph that wraps smoothly whenever the chat pane narrows or widens during a live sidebar drag.
+        \\
+        \\```zig
+        \\const very_long_identifier_for_wrapping_check = "012345678901234567890123456789012345678901234567890123456789";
+        \\```
+        ,
+    );
+
+    const wide: Window = .{ .rows = 24, .cols = 132 };
+    try app.prepareLayout(wide.cols);
+    try std.testing.expectEqual(@as(usize, 33), app.workDock(wide.cols).cols);
+    try std.testing.expectEqual(@as(usize, 98), app.rendered_width);
+
+    try std.testing.expect(app.handleMouseAt(wide, .press, 4, 33, 1000));
+    try std.testing.expect(app.rail.resizing);
+    try std.testing.expect(app.rail.selected == null);
+    try std.testing.expect(!app.hasSelection());
+
+    try std.testing.expect(app.handleMouseAt(wide, .drag, 4, 58, 1020));
+    try std.testing.expectEqual(@as(?usize, 58), app.rail.preferred_width);
+    try std.testing.expectEqual(@as(usize, 58), app.workDock(wide.cols).cols);
+    try std.testing.expectEqual(@as(usize, 73), app.rendered_width);
+    for (app.rendered_rows.items) |row| {
+        try std.testing.expect(displayWidth(row.plain) <= 73);
+    }
+
+    try std.testing.expect(app.handleMouseAt(wide, .drag, 4, 120, 1040));
+    try std.testing.expectEqual(@as(usize, 66), app.workDock(wide.cols).cols);
+    try std.testing.expectEqual(@as(usize, 65), app.rendered_width);
+    try std.testing.expect(!app.handleMouseAt(wide, .drag, 4, 125, 1050));
+
+    try std.testing.expect(app.handleMouseAt(wide, .drag, 4, 4, 1060));
+    try std.testing.expectEqual(side_rail.min_width, app.workDock(wide.cols).cols);
+    try std.testing.expectEqual(side_rail.Mode.compact, app.workDock(wide.cols).mode);
+    try std.testing.expectEqual(@as(usize, 132 - side_rail.min_width - 1), app.rendered_width);
+
+    try std.testing.expect(app.handleMouseAt(wide, .drag, 4, 58, 1080));
+    try std.testing.expect(app.handleMouseAt(wide, .release, 4, 58, 1100));
+    try std.testing.expect(!app.rail.resizing);
+    try std.testing.expectEqual(@as(?usize, 58), app.rail.preferred_width);
+
+    const compact: Window = .{ .rows = 24, .cols = 104 };
+    app.resize(wide, compact);
+    try std.testing.expectEqual(@as(usize, 52), app.workDock(compact.cols).cols);
+    try std.testing.expectEqual(@as(?usize, 58), app.rail.preferred_width);
+
+    const narrow: Window = .{ .rows = 24, .cols = 84 };
+    app.resize(compact, narrow);
+    try std.testing.expectEqual(@as(usize, 0), app.workDock(narrow.cols).cols);
+    try std.testing.expectEqual(@as(?usize, 58), app.rail.preferred_width);
+
+    app.resize(narrow, wide);
+    try std.testing.expectEqual(@as(usize, 58), app.workDock(wide.cols).cols);
+    try std.testing.expectEqual(@as(usize, 73), app.rendered_width);
+
+    try std.testing.expect(app.handleMouseAt(wide, .press, 5, 58, 2000));
+    try std.testing.expect(app.handleMouseAt(wide, .release, 5, 58, 2040));
+    try std.testing.expect(app.handleMouseAt(wide, .press, 5, 58, 2600));
+    try std.testing.expect(app.handleMouseAt(wide, .release, 5, 58, 2640));
+    try std.testing.expectEqual(@as(?usize, 58), app.rail.preferred_width);
+
+    try std.testing.expect(app.handleMouseAt(wide, .press, 5, 58, 2800));
+    try std.testing.expect(!app.rail.resizing);
+    try std.testing.expectEqual(@as(?usize, null), app.rail.preferred_width);
+    try std.testing.expectEqual(@as(usize, 33), app.workDock(wide.cols).cols);
+    try std.testing.expectEqual(@as(usize, 98), app.rendered_width);
+    try std.testing.expect(!app.handleMouseAt(wide, .release, 5, 58, 2840));
 }

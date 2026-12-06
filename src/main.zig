@@ -430,7 +430,7 @@ const Runtime = struct {
 
     fn handleMouse(self: *Runtime, mouse: terminal_mod.MouseEvent, outcome: *LoopOutcome) void {
         const before = if (self.assistant_runner) |runner| runner.store.currentVersion() else 0;
-        if (!self.app.handleMouse(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col)) return;
+        if (!self.app.handleMouseAt(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col, self.nowMs())) return;
         outcome.dirty = true;
         if (self.assistant_runner) |runner| {
             if (runner.store.currentVersion() != before) runner.signalWake();
@@ -4213,4 +4213,61 @@ test "healthy ambient wakes settle in Recent silently; escalation emits one atte
     try std.testing.expect(std.mem.indexOf(u8, app.entryText(2), "Metrics unavailable") != null);
     try std.testing.expectEqualStrings("", (try runtime.handleEvent(.wake)).terminalCue());
     try std.testing.expectEqualStrings("My unsent draft", app.pendingText());
+}
+
+test "Runtime routes divider mouse drag and double-click reset through handleMouse" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+    const job = try store.createJob(.{ .goal = "Keep sidebar visible" });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "test", &.{});
+    defer provider.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    const wide: app_mod.Window = .{ .cols = 132, .rows = 20 };
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider.chatProvider(),
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = wide,
+        .last_spinner_ms = 0,
+        .now_ms_override = 1000,
+    };
+
+    _ = try screen.renderFrame(&app, wide);
+    try std.testing.expectEqual(@as(usize, 33), app.workDock(wide.cols).cols);
+
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 3, .col = 33 } })).dirty);
+    runtime.now_ms_override = 1020;
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .drag, .row = 3, .col = 48 } })).dirty);
+    runtime.now_ms_override = 1040;
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .release, .row = 3, .col = 48 } })).dirty);
+    try std.testing.expectEqual(@as(usize, 48), app.workDock(wide.cols).cols);
+    try std.testing.expect(!app.rail.resizing);
+
+    runtime.now_ms_override = 2000;
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 3, .col = 48 } })).dirty);
+    runtime.now_ms_override = 2030;
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .release, .row = 3, .col = 48 } })).dirty);
+    runtime.now_ms_override = 2200;
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 3, .col = 48 } })).dirty);
+    try std.testing.expectEqual(@as(?usize, null), app.rail.preferred_width);
+    try std.testing.expectEqual(@as(usize, 33), app.workDock(wide.cols).cols);
 }

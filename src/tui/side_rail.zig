@@ -8,6 +8,13 @@ const pal = codeshape.palette;
 
 pub const compact_min = 98;
 pub const wide_min = 118;
+pub const min_width: usize = 18;
+pub const min_chat_cols: usize = 50;
+pub const wide_width_min: usize = 26;
+pub const compact_default_width: usize = 21;
+pub const wide_default_min: usize = 30;
+pub const wide_default_max: usize = 34;
+pub const double_click_ms: i64 = 400;
 pub const prose_measure = 76;
 pub const drawer_rows = 3;
 
@@ -23,14 +30,32 @@ pub const Dock = struct {
     }
 };
 
-pub fn dock(cols: usize, assistant: bool, visibility: Override, projection: ?store.WorkProjection) Dock {
+pub fn maxWidth(cols: usize) usize {
+    const by_chat = cols -| (min_chat_cols + 1);
+    const by_half = cols / 2;
+    return @max(min_width, @min(by_chat, by_half));
+}
+
+pub fn clampWidth(width: usize, cols: usize) usize {
+    return std.math.clamp(width, min_width, maxWidth(cols));
+}
+
+pub fn dock(cols: usize, assistant: bool, visibility: Override, projection: ?store.WorkProjection, preferred_width: ?usize) Dock {
     if (!assistant or cols < compact_min) return .{};
     const armed = if (projection) |work| work.armed_count != 0 else false;
     if (visibility == .collapsed and !armed) return .{};
     const busy = if (projection) |work| work.need_you != 0 or work.ambient != 0 else false;
     if (!busy and visibility != .pinned) return .{};
-    if (cols < wide_min) return .{ .mode = .compact, .cols = 21 };
-    return .{ .mode = .wide, .cols = std.math.clamp(cols / 4, 30, 34) };
+    const width = if (preferred_width) |preferred|
+        clampWidth(preferred, cols)
+    else if (cols < wide_min)
+        compact_default_width
+    else
+        std.math.clamp(cols / 4, wide_default_min, wide_default_max);
+    return .{
+        .mode = if (width >= wide_width_min) .wide else .compact,
+        .cols = width,
+    };
 }
 
 fn maxScrollTop(entry_count: usize, usable_rows: usize, stride: usize) usize {
@@ -58,8 +83,19 @@ const Band = struct {
     }
 };
 
+pub const DividerClick = struct {
+    at_ms: i64,
+    row: usize,
+};
+
 pub const State = struct {
     visibility: Override = .auto,
+    preferred_width: ?usize = null,
+    resizing: bool = false,
+    resize_dragged: bool = false,
+    resize_press_ms: i64 = 0,
+    resize_press_row: usize = 0,
+    last_divider_click: ?DividerClick = null,
     compact_top: usize = 0,
     group_top: [3]usize = @splat(0),
     selected: ?u64 = null,
@@ -373,4 +409,45 @@ pub fn drawerRow(allocator: Allocator, entry: WorkEntry, row: usize, cols: usize
     }
     try line.appendSlice(allocator, "Esc close");
     return styled(allocator, line.items, cols, if (color) pal.number else "");
+}
+
+test "dock clamps preferred rail width within min and max bounds and renders to actual width" {
+    const allocator = std.testing.allocator;
+    var work_store = store.Store.initInMemory(allocator, std.testing.io);
+    defer work_store.deinit();
+    const title = "Investigate sidebar resizing across long job titles cleanly";
+    const job = try work_store.createJob(.{ .goal = "Resize rail", .title = title });
+    defer job.deinit(allocator);
+    const claimed = (try work_store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    var projection = try work_store.workProjection();
+    defer projection.deinit();
+
+    const narrow_clamped = dock(132, true, .auto, projection, 5);
+    try std.testing.expectEqual(min_width, narrow_clamped.cols);
+    try std.testing.expectEqual(Mode.compact, narrow_clamped.mode);
+
+    const wide_clamped = dock(132, true, .auto, projection, 120);
+    try std.testing.expectEqual(@as(usize, 66), wide_clamped.cols);
+    try std.testing.expectEqual(Mode.wide, wide_clamped.mode);
+    try std.testing.expect(132 - wide_clamped.chatOffset() >= min_chat_cols);
+
+    const compact_edge = dock(compact_min, true, .auto, projection, 100);
+    try std.testing.expectEqual(@as(usize, 47), compact_edge.cols);
+    try std.testing.expectEqual(min_chat_cols, compact_min - compact_edge.chatOffset());
+
+    try std.testing.expectEqual(@as(usize, 56), dock(132, true, .auto, projection, 56).cols);
+    try std.testing.expectEqual(@as(usize, 52), dock(104, true, .auto, projection, 56).cols);
+    try std.testing.expectEqual(@as(usize, 0), dock(84, true, .auto, projection, 56).cols);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const row = Row{ .job = .{ .entry = projection.entries[0] } };
+    const clipped = try renderRow(arena.allocator(), row, min_width, null, false, 1000);
+    try std.testing.expectEqual(min_width, codeshape.displayWidth(clipped));
+    try std.testing.expect(std.mem.endsWith(u8, clipped, "…"));
+
+    const expanded = try renderRow(arena.allocator(), row, 66, null, false, 1000);
+    try std.testing.expect(std.mem.indexOf(u8, expanded, title) != null);
+    try std.testing.expect(!std.mem.endsWith(u8, expanded, "…"));
 }
