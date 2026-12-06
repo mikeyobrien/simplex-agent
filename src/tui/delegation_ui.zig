@@ -1096,6 +1096,40 @@ fn inputLine(allocator: Allocator, label: []const u8, text: []const u8, cols: us
     return std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, text[start..] });
 }
 
+fn inspectorProvenance(allocator: Allocator, tr: TranscriptSnapshot, cols: usize) Allocator.Error![]u8 {
+    const kind = switch (tr.boundary.kind) {
+        .worktree => "Worktree",
+        .readonly => "Read-only (advisory)",
+        .shared => "Shared",
+        .container => "Container",
+        .remote => "Remote",
+    };
+    const boundary = if (tr.boundary.profile) |profile|
+        try std.fmt.allocPrint(allocator, "{s} / {s}", .{ kind, profile })
+    else
+        try allocator.dupe(u8, kind);
+    defer allocator.free(boundary);
+
+    const target = tr.target orelse return allocator.dupe(u8, boundary);
+    const basename = std.fs.path.basename(target.repo);
+    const repo = try store_mod.sanitizePublicText(allocator, if (basename.len == 0) target.repo else basename);
+    defer allocator.free(repo);
+    std.mem.replaceScalar(u8, repo, '\n', ' ');
+
+    const repo_cols = cols -| (codeshape.displayWidth(boundary) + 3);
+    if (repo.len == 0 or repo_cols == 0) return allocator.dupe(u8, boundary);
+    const short_repo = try truncateToCols(allocator, repo, repo_cols);
+    defer allocator.free(short_repo);
+    return std.fmt.allocPrint(allocator, "{s} · {s}", .{ short_repo, boundary });
+}
+
+fn appendInspectorLiteral(allocator: Allocator, lines: *std.ArrayList([]u8), text: []const u8, cols: usize) Allocator.Error!void {
+    const wrapped = try codeshape.formatLiteral(allocator, text, cols);
+    errdefer codeshape.freeRows(allocator, wrapped);
+    try lines.appendSlice(allocator, wrapped);
+    allocator.free(wrapped);
+}
+
 pub fn renderTranscriptPeekOverlay(
     allocator: Allocator,
     maybe_tr: ?TranscriptSnapshot,
@@ -1160,10 +1194,7 @@ pub fn renderTranscriptPeekOverlay(
             if (mt.len > 0) {
                 try meta.print(allocator, " · {s}", .{mt});
             }
-            try meta.print(allocator, " · For: {s} · {s} / {s}", .{ tr.recipient_label, tr.location.describe(), tr.isolation.name() });
-            if (tr.branch_name.len > 0) {
-                try meta.print(allocator, " · {s}", .{tr.branch_name});
-            }
+            try meta.print(allocator, " · For: {s}", .{tr.recipient_label});
             if (color) try meta.appendSlice(allocator, ansi_reset);
             out_rows[1] = try padOrClipRow(allocator, meta.items, safe_cols);
         } else {
@@ -1172,14 +1203,36 @@ pub fn renderTranscriptPeekOverlay(
         }
     }
 
-    if (safe_rows >= 3) {
-        allocator.free(out_rows[2]);
-        out_rows[2] = try makeRuleRow(allocator, safe_cols, color);
+    const result = if (maybe_tr) |tr| tr.result else null;
+    const recorded_result = if (result != null and result.?.evidence.len > 0) result else null;
+    var body_start: usize = @min(2, safe_rows);
+    if (maybe_tr) |tr| {
+        if (body_start < safe_rows) {
+            const provenance = try inspectorProvenance(allocator, tr, safe_cols);
+            defer allocator.free(provenance);
+            try writeWorkRow(allocator, out_rows, body_start, provenance, safe_cols, if (color) pal.muted else "");
+            body_start += 1;
+        }
+    }
+    const footer_rows: usize = if (safe_rows >= 6) 2 else if (safe_rows >= 5) 1 else 0;
+    const body_end: usize = safe_rows -| footer_rows;
+    if (!tp.evidence_view and body_end -| body_start >= 3) {
+        if (recorded_result) |r| {
+            const summary = try std.fmt.allocPrint(allocator, "Evidence · rev {d} · gen {d} · {d} ref{s}", .{
+                r.rev, r.generation, r.evidence.len, if (r.evidence.len == 1) "" else "s",
+            });
+            defer allocator.free(summary);
+            try writeWorkRow(allocator, out_rows, body_start, summary, safe_cols, if (color) pal.muted else "");
+            body_start += 1;
+        }
+    }
+    if (body_end -| body_start >= 2) {
+        const rule = try makeRuleRow(allocator, safe_cols, color);
+        allocator.free(out_rows[body_start]);
+        out_rows[body_start] = rule;
+        body_start += 1;
     }
 
-    const footer_rows: usize = if (safe_rows >= 6) 2 else if (safe_rows >= 5) 1 else 0;
-    const body_start: usize = @min(3, safe_rows);
-    const body_end: usize = safe_rows -| footer_rows;
     const body_height: usize = body_end -| body_start;
 
     var lines: std.ArrayList([]u8) = .empty;
@@ -1189,24 +1242,31 @@ pub fn renderTranscriptPeekOverlay(
     }
 
     if (maybe_tr) |tr| {
-        if (tp.work_entry) |entry| {
-            const root = try store_mod.sanitizePublicText(allocator, entry.target_root);
-            defer allocator.free(root);
-            if (root.len != 0) try lines.append(allocator, try padOrClipRow(allocator, root, safe_cols));
-        }
         if (tp.evidence_view) {
-            try lines.append(allocator, try allocator.dupe(u8, "Recorded evidence · no landing inferred"));
-            var found = false;
+            try appendInspectorLiteral(allocator, &lines, "Recorded evidence · no landing inferred", safe_cols);
+            if (recorded_result) |r| {
+                const stamp = try std.fmt.allocPrint(allocator, "Result · rev {d} · gen {d}", .{ r.rev, r.generation });
+                defer allocator.free(stamp);
+                try appendInspectorLiteral(allocator, &lines, stamp, safe_cols);
+                for (r.evidence) |reference| {
+                    const label = switch (reference) {
+                        .git_commit => |commit| try std.fmt.allocPrint(allocator, "Commit: {s}", .{commit}),
+                        .patch => |patch| try std.fmt.allocPrint(allocator, "Patch: {s} · base {s}", .{ patch.digest, patch.baseCommit }),
+                        .artifact => |id| try std.fmt.allocPrint(allocator, "Artifact: {s}", .{id}),
+                    };
+                    defer allocator.free(label);
+                    try appendInspectorLiteral(allocator, &lines, label, safe_cols);
+                }
+            }
+            var found = recorded_result != null;
             for (tr.events) |event| {
                 if (event.kind != .evidence and event.kind != .child_delivered) continue;
                 found = true;
                 const label = try std.fmt.allocPrint(allocator, "[rev {d}] {s}", .{ event.rev, event.text });
                 defer allocator.free(label);
-                const wrapped = try codeshape.formatLiteral(allocator, label, safe_cols);
-                defer codeshape.freeRows(allocator, wrapped);
-                for (wrapped) |line| try lines.append(allocator, try allocator.dupe(u8, line));
+                try appendInspectorLiteral(allocator, &lines, label, safe_cols);
             }
-            if (!found) try lines.append(allocator, try allocator.dupe(u8, "No separate evidence recorded."));
+            if (!found) try appendInspectorLiteral(allocator, &lines, "No separate evidence recorded.", safe_cols);
         } else {
             if (tr.next_action.len > 0) {
                 const next_line = try std.fmt.allocPrint(allocator, "Next action: {s}", .{tr.next_action});
@@ -1442,6 +1502,135 @@ test "Transcript Peek formats Markdown with CodeShape" {
     try std.testing.expect(saw_done);
     try std.testing.expect(saw_ansi_bold);
     try std.testing.expect(!saw_raw_bold);
+}
+
+test "Work inspector pins the target and recorded boundary above a scrolling transcript" {
+    const allocator = std.testing.allocator;
+    const isolation = @import("../orchestrator/isolation.zig");
+    const cases = [_]struct { boundary: isolation.Boundary.Spec, label: []const u8 }{
+        .{ .boundary = .{ .kind = .worktree }, .label = "api · Worktree" },
+        .{ .boundary = .{ .kind = .shared }, .label = "api · Shared" },
+        .{ .boundary = .{ .kind = .readonly }, .label = "api · Read-only (advisory)" },
+        .{ .boundary = .{ .kind = .container, .profile = "linux-build" }, .label = "api · Container / linux-build" },
+        .{ .boundary = .{ .kind = .remote, .profile = "team-dev" }, .label = "api · Remote / team-dev" },
+    };
+    for (cases) |case| {
+        var store = Store.initInMemory(allocator, std.testing.io);
+        defer store.deinit();
+        const job = try store.createJob(.{
+            .goal = "Review the public API",
+            .target = .{ .repo = "/repos/api", .subdir = "packages/server" },
+            .boundary = case.boundary,
+        });
+        defer job.deinit(allocator);
+        const claimed = (try store.claimNextQueued()).?;
+        defer claimed.deinit(allocator);
+        for (0..8) |_| _ = try store.heartbeat(job.id, "Inspecting public endpoints");
+        const tr = (try store.snapshotTranscript(job.id)).?;
+        defer tr.deinit(allocator);
+        for ([_]usize{ 32, 120 }) |cols| {
+            for ([_]bool{ false, true }) |color| {
+                var tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, job.id), .return_anchor = .{ .from_work_list = true } };
+                defer tp.deinit(allocator);
+                const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 10, cols, color);
+                defer overlay.deinit(allocator);
+                try std.testing.expect(tp.scroll_top > 0);
+                const provenance = try codeshape.stripAnsi(allocator, overlay.rows[2]);
+                defer allocator.free(provenance);
+                try std.testing.expectEqualStrings(case.label, provenance);
+                if (color) try std.testing.expect(std.mem.startsWith(u8, overlay.rows[2], pal.muted));
+                for (overlay.rows) |row| {
+                    try std.testing.expect(codeshape.displayWidth(row) <= cols);
+                    try std.testing.expect(std.mem.indexOf(u8, row, "Evidence · rev") == null);
+                }
+            }
+        }
+    }
+}
+
+test "Work inspector preserves the boundary when clipping a long Unicode repo name" {
+    const allocator = std.testing.allocator;
+    var store = Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    const job = try store.createJob(.{
+        .goal = "Review the public API",
+        .target = .{ .repo = "/repos/長長長長長長長長長長長長長長長長長長長長" },
+        .boundary = .{ .kind = .readonly },
+    });
+    defer job.deinit(allocator);
+    const tr = (try store.snapshotTranscript(job.id)).?;
+    defer tr.deinit(allocator);
+    var tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, job.id) };
+    defer tp.deinit(allocator);
+    const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 10, 28, false);
+    defer overlay.deinit(allocator);
+    try std.testing.expectEqualStrings("長長… · Read-only (advisory)", overlay.rows[2]);
+    try std.testing.expect(codeshape.displayWidth(overlay.rows[2]) <= 28);
+}
+
+test "Work inspector summarizes result evidence and details exported references after release" {
+    const allocator = std.testing.allocator;
+    var store = Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    const job = try store.createJob(.{
+        .goal = "Export API changes",
+        .target = .{ .repo = "/repos/api" },
+        .boundary = .{ .kind = .remote, .profile = "team-dev" },
+    });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    const generation = try store.beginBoundaryPrepare(job.id, claimed.rev);
+    try store.finishBoundaryPrepare(job.id, generation, .{
+        .handle = .{ .remote = "worker-lease-1" },
+        .capabilities = .{ .exec = true },
+        .enforcement = .enforced,
+    });
+    _ = try store.applyStepOutcome(job.id, claimed.rev, .{ .finish_with_evidence = .{
+        .generation = generation,
+        .summary = "Export complete",
+        .evidence = &.{
+            .{ .git_commit = "1234567890abcdef1234567890abcdef12345678" },
+            .{ .patch = .{ .baseCommit = "abcdef1234567890abcdef1234567890abcdef12", .digest = "sha256-a1b2" } },
+            .{ .artifact = "build-log" },
+        },
+    } });
+    try store.releaseBoundary(job.id, generation);
+    const tr = (try store.snapshotTranscript(job.id)).?;
+    defer tr.deinit(allocator);
+
+    for ([_]usize{ 40, 120 }) |cols| {
+        var tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, job.id) };
+        defer tp.deinit(allocator);
+        const transcript = try renderTranscriptPeekOverlay(allocator, tr, &tp, 22, cols, false);
+        defer transcript.deinit(allocator);
+        try std.testing.expectEqualStrings("Evidence · rev 0 · gen 1 · 3 refs", transcript.rows[3]);
+
+        tp.evidence_view = true;
+        tp.scroll_top = 0;
+        tp.follow_bottom = false;
+        const evidence = try renderTranscriptPeekOverlay(allocator, tr, &tp, 22, cols, false);
+        defer evidence.deinit(allocator);
+        try std.testing.expectEqualStrings("api · Remote / team-dev", evidence.rows[2]);
+        try std.testing.expectEqualStrings("Recorded evidence · no landing inferred", evidence.rows[4]);
+        try std.testing.expectEqualStrings("Result · rev 0 · gen 1", evidence.rows[5]);
+        const expected_refs: []const []const u8 = if (cols == 40) &.{
+            "Commit:",
+            "1234567890abcdef1234567890abcdef12345678",
+            "Patch: sha256-a1b2 · base",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "Artifact: build-log",
+        } else &.{
+            "Commit: 1234567890abcdef1234567890abcdef12345678",
+            "Patch: sha256-a1b2 · base abcdef1234567890abcdef1234567890abcdef12",
+            "Artifact: build-log",
+        };
+        try std.testing.expectEqual(2 + expected_refs.len, evidence.total_content_lines);
+        for (expected_refs, evidence.rows[6 .. 6 + expected_refs.len]) |expected, actual| {
+            try std.testing.expectEqualStrings(expected, actual);
+        }
+        for (evidence.rows) |row| try std.testing.expect(codeshape.displayWidth(row) <= cols);
+    }
 }
 
 test "Work docks the selected decision below at 56 columns and beside it at 88 without clipping cells" {
