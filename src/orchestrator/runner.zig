@@ -31,7 +31,10 @@ const WorkSnapshot = store_mod.WorkSnapshot;
 pub const default_foreground_budget_ms: u64 = 15_000;
 pub const default_max_transient_retries: usize = 3;
 pub const default_transient_retry_base_ms: u64 = 1_000;
-pub const default_provider_request_timeout_ms: i64 = 8 * 60 * 1000;
+pub const default_provider_idle_timeout_ms: i64 = 120 * 1000;
+pub const default_provider_turn_cap_ms: i64 = 20 * 60 * 1000;
+const provider_heartbeat_interval_ms: i64 = 2 * 1000;
+const default_acp_timeout_ms: i64 = 8 * 60 * 1000;
 pub const default_stale_contact_ms: i64 = 10 * 60 * 1000;
 
 pub const foreground_system_prompt =
@@ -74,7 +77,8 @@ pub const RunnerOptions = struct {
     max_transient_retries: usize = default_max_transient_retries,
     transient_retry_base_ms: u64 = default_transient_retry_base_ms,
     stale_contact_ms: i64 = default_stale_contact_ms,
-    provider_request_timeout_ms: i64 = default_provider_request_timeout_ms,
+    provider_idle_timeout_ms: i64 = default_provider_idle_timeout_ms,
+    provider_request_timeout_ms: ?i64 = null,
 };
 
 const Selection = struct {
@@ -1397,6 +1401,9 @@ pub const Orchestrator = struct {
         var loop_guard = WorkerLoopGuard{};
         var overflow_compactions: usize = 0;
         var transient_retries: usize = 0;
+        var retried_idle_timeout = false;
+        var tool_execution_started = false;
+        var turn_deadline_ms: ?i64 = null;
 
         while (true) {
             if (self.shutdown.load(.acquire)) return;
@@ -1436,7 +1443,11 @@ pub const Orchestrator = struct {
             self.signalWake();
 
             var err_detail = provider_mod.ErrorDetail{};
-            const resp = self.completeProviderBounded(provider, snap, job_cancel, .{
+            if (turn_deadline_ms == null) {
+                const turn_cap_ms = self.opts.provider_request_timeout_ms orelse default_provider_turn_cap_ms;
+                turn_deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + turn_cap_ms;
+            }
+            const resp = self.completeProviderBounded(provider, snap, job_cancel, turn_deadline_ms.?, .{
                 .messages = wire,
                 .tools = tools_mod.toolsForMode(.compact),
                 .reasoning_effort = step_effort,
@@ -1448,8 +1459,18 @@ pub const Orchestrator = struct {
                     return;
                 }
                 if (err == error.WorkerInterrupted) return;
-                if (err == error.WorkerProviderTimeout) {
-                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Provider request timed out." });
+                if (err == error.WorkerProviderIdleTimeout) {
+                    if (!retried_idle_timeout and !tool_execution_started) {
+                        retried_idle_timeout = true;
+                        _ = self.store.appendEvent(snap.id, .status, "Provider stream went idle; retrying once.") catch {};
+                        self.signalWake();
+                        continue;
+                    }
+                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Provider request timed out waiting for stream activity." });
+                    return;
+                }
+                if (err == error.WorkerProviderTurnCap) {
+                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Provider request reached the total turn time limit." });
                     return;
                 }
                 if ((err == error.Unavailable or err == error.RateLimited) and transient_retries < self.opts.max_transient_retries) {
@@ -1496,6 +1517,7 @@ pub const Orchestrator = struct {
                 return;
             }
             transient_retries = 0;
+            turn_deadline_ms = null;
 
             if (resp.tool_calls.len == 0) {
                 try self.applyPlainReply(snap, &tool_context, resp.text);
@@ -1581,6 +1603,7 @@ pub const Orchestrator = struct {
                     _ = self.store.heartbeat(snap.id, null) catch {};
                 }
 
+                tool_execution_started = true;
                 const exec_res = tool_context.execute(code, .{
                     .call_id = tc.id,
                     .cancelled = job_cancel,
@@ -1692,7 +1715,7 @@ pub const Orchestrator = struct {
             .system_prompt = system_prompt,
             .prompt = prompt,
             .job_cancel = cancelled,
-            .deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + self.opts.provider_request_timeout_ms,
+            .deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + (self.opts.provider_request_timeout_ms orelse default_acp_timeout_ms),
             .observer = host_obs.observer(),
             .delegation = state.bridge(),
             .hooks = .{
@@ -1716,29 +1739,72 @@ pub const Orchestrator = struct {
         try self.applyPlainReply(snap, tools, reply.text);
     }
 
+    const ProviderProgress = struct {
+        io: Io,
+        last_activity_ms: std.atomic.Value(i64) = .init(std.math.minInt(i64)),
+
+        fn onBytes(ctx: *anyopaque) void {
+            const self: *ProviderProgress = @ptrCast(@alignCast(ctx));
+            self.last_activity_ms.store(Io.Clock.awake.now(self.io).toMilliseconds(), .release);
+        }
+
+        fn onDelta(ctx: *anyopaque, chunk: []const u8) bool {
+            if (chunk.len > 0) onBytes(ctx);
+            return true;
+        }
+    };
+
     fn completeProviderBounded(
         self: *Orchestrator,
         provider: ChatProvider,
         snap: WorkSnapshot,
         job_cancel: *const std.atomic.Value(bool),
+        turn_deadline_ms: i64,
         request: provider_mod.ChatRequest,
-    ) (provider_mod.ChatProvider.Error || error{ WorkerInterrupted, WorkerProviderTimeout, ConcurrencyUnavailable })!provider_mod.ChatResponse {
-        const deadline = Io.Clock.awake.now(self.io).toMilliseconds() + self.opts.provider_request_timeout_ms;
+    ) (provider_mod.ChatProvider.Error || error{ WorkerInterrupted, WorkerProviderIdleTimeout, WorkerProviderTurnCap, ConcurrencyUnavailable })!provider_mod.ChatResponse {
+        const started_ms = Io.Clock.awake.now(self.io).toMilliseconds();
+        if (started_ms >= turn_deadline_ms) return error.WorkerProviderTurnCap;
+
+        var progress = ProviderProgress{ .io = self.io };
+        const sink: provider_mod.StreamSink = .{ .ctx = &progress, .onDelta = ProviderProgress.onDelta };
+        var streaming_request = request;
+        streaming_request.stream_sink = sink;
+        streaming_request.reasoning_sink = sink;
+        streaming_request.stream_activity = .{ .ctx = &progress, .onBytes = ProviderProgress.onBytes };
+
         var done: Io.Event = .unset;
-        var future = try self.io.concurrent(completeProvider, .{ self, provider, request, &done });
-        errdefer if (future.cancel(self.io)) |resp| resp.deinit(self.allocator) else |_| {};
+        var future = try self.io.concurrent(completeProvider, .{ self, provider, streaming_request, &done });
+        var joined = false;
+        defer if (!joined) {
+            if (future.cancel(self.io)) |resp| resp.deinit(self.allocator) else |_| {}
+        };
+        var heartbeat_at_ms: ?i64 = null;
         while (true) {
             if (self.shutdown.load(.acquire) or job_cancel.load(.acquire) or !self.store.isRevCurrent(snap.id, snap.rev)) {
                 return error.WorkerInterrupted;
             }
-            const left_ms = deadline - Io.Clock.awake.now(self.io).toMilliseconds();
-            if (left_ms <= 0) return error.WorkerProviderTimeout;
-            done.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@min(left_ms, 25)) } }) catch |err| switch (err) {
+            const now_ms = Io.Clock.awake.now(self.io).toMilliseconds();
+            const turn_left_ms = turn_deadline_ms - now_ms;
+            if (turn_left_ms <= 0) return error.WorkerProviderTurnCap;
+            if (done.isSet()) break;
+            const activity_ms = progress.last_activity_ms.load(.acquire);
+            const idle_left_ms = self.opts.provider_idle_timeout_ms - (now_ms - @max(started_ms, activity_ms));
+            if (idle_left_ms <= 0) return error.WorkerProviderIdleTimeout;
+
+            if (activity_ms != std.math.minInt(i64) and (heartbeat_at_ms == null or
+                (activity_ms > heartbeat_at_ms.? and now_ms - heartbeat_at_ms.? >= provider_heartbeat_interval_ms)))
+            {
+                _ = self.store.heartbeat(snap.id, "Streaming provider response…") catch {};
+                self.signalWake();
+                heartbeat_at_ms = now_ms;
+            }
+            done.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@min(turn_left_ms, idle_left_ms, 25)) } }) catch |err| switch (err) {
                 error.Timeout => continue,
                 error.Canceled => return error.WorkerInterrupted,
             };
-            return future.await(self.io);
         }
+        joined = true;
+        return future.await(self.io);
     }
 
     fn completeProvider(self: *Orchestrator, provider: ChatProvider, request: provider_mod.ChatRequest, done: *Io.Event) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
@@ -2531,106 +2597,166 @@ test "worker retries transient Unavailable and RateLimited provider errors befor
     try std.testing.expectEqual(@as(usize, 2), retry_notes);
 }
 
-test "silent provider stream reports a timeout and frees the worker before contact goes stale" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    const chatgpt_mod = @import("../providers/chatgpt_provider.zig");
+const TestSseProvider = struct {
+    mode: enum { silent_then_ready, slow },
+    disconnected: std.atomic.Value(usize) = .init(0),
 
-    const Backend = struct {
-        saw_request: std.atomic.Value(bool) = .init(false),
-        saw_eof: std.atomic.Value(bool) = .init(false),
-
-        fn serve(self: *@This(), server: *Io.net.Server, io_: Io) Io.Cancelable!void {
-            const stream = server.accept(io_) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => return,
-            };
-            defer stream.close(io_);
+    fn serve(self: *TestSseProvider, server: *Io.net.Server, io: Io) !void {
+        const attempts: usize = if (self.mode == .silent_then_ready) 3 else 1;
+        for (0..attempts) |attempt| {
+            const stream = try server.accept(io);
+            defer stream.close(io);
             var read_buf: [4096]u8 = undefined;
             var write_buf: [256]u8 = undefined;
-            var reader = stream.reader(io_, &read_buf);
-            var writer = stream.writer(io_, &write_buf);
+            var reader = stream.reader(io, &read_buf);
+            var writer = stream.writer(io, &write_buf);
             var http = std.http.Server.init(&reader.interface, &writer.interface);
-            var request = http.receiveHead() catch return;
+            var request = try http.receiveHead();
             var body_buf: [1024]u8 = undefined;
-            _ = request.readerExpectNone(&body_buf).discardRemaining() catch return;
+            _ = try request.readerExpectNone(&body_buf).discardRemaining();
 
-            writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n") catch return;
-            writer.interface.flush() catch return;
-            self.saw_request.store(true, .release);
-            if (reader.interface.takeByte()) |_| {} else |err| {
-                if (err == error.EndOfStream) self.saw_eof.store(true, .release);
+            try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+            try writer.interface.flush();
+            if (self.mode == .silent_then_ready and attempt < 2) {
+                try std.testing.expectError(error.EndOfStream, reader.interface.takeByte());
+                _ = self.disconnected.fetchAdd(1, .release);
+                continue;
             }
+            if (self.mode == .slow) {
+                try sendChunk(&writer.interface, "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"not public\"}\n\n");
+                try sendChunk(&writer.interface, ": keepalive");
+                for (0..12) |_| {
+                    try io.sleep(.fromMilliseconds(100), .awake);
+                    try sendChunk(&writer.interface, " ");
+                }
+                try sendChunk(&writer.interface, "\n\n");
+            }
+            try sendChunk(&writer.interface, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Provider completed.\"}\n\n");
+            try sendChunk(&writer.interface, "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"test\"}}\n\n");
+            try writer.interface.writeAll("0\r\n\r\n");
+            try writer.interface.flush();
         }
-    };
+    }
+
+    fn sendChunk(writer: *Io.Writer, bytes: []const u8) !void {
+        try writer.print("{x}\r\n{s}\r\n", .{ bytes.len, bytes });
+        try writer.flush();
+    }
+
+    fn client(allocator: Allocator, server: *const Io.net.Server, endpoint_buf: []u8) !@import("../providers/chatgpt_provider.zig").ChatGptProvider {
+        const endpoint = try std.fmt.bufPrint(endpoint_buf, "http://127.0.0.1:{d}/responses", .{server.socket.address.getPort()});
+        const token = try allocator.dupe(u8, "test-token");
+        errdefer allocator.free(token);
+        return .init(allocator, .{ .endpoint = endpoint, .model = "test" }, .{
+            .access_token = token,
+            .refresh_token = try allocator.dupe(u8, "test-refresh"),
+            .expires_at_ms = Io.Clock.real.now(std.testing.io).toMilliseconds() + 3_600_000,
+            .account_id = null,
+        });
+    }
+};
+
+test "silent SSE requests time out, retry once, and release the same worker slot" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
     var server = try (try Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{});
     defer server.deinit(io);
-    var backend = Backend{};
-
+    var backend = TestSseProvider{ .mode = .silent_then_ready };
     var endpoint_buf: [64]u8 = undefined;
-    const endpoint = try std.fmt.bufPrint(&endpoint_buf, "http://127.0.0.1:{d}/responses", .{server.socket.address.getPort()});
-    var provider = chatgpt_mod.ChatGptProvider.init(allocator, .{
-        .endpoint = endpoint,
-        .model = "test",
-    }, .{
-        .access_token = try allocator.dupe(u8, "test-token"),
-        .refresh_token = try allocator.dupe(u8, "test-refresh"),
-        .expires_at_ms = Io.Clock.real.now(io).toMilliseconds() + 3_600_000,
-        .account_id = null,
-    });
+    var provider = try TestSseProvider.client(allocator, &server, &endpoint_buf);
     defer provider.deinit();
-
-    const replies = [_]provider_mod.ScriptedChatProvider.Step{.{ .reply = "Next job succeeded." }};
-    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "test", &replies);
-    defer scripted.deinit();
     var orch = Orchestrator.initInMemory(allocator, io, .{
         .provider = provider.chatProvider(),
         .max_workers = 1,
         .stale_contact_ms = 3000,
-        .provider_request_timeout_ms = 750,
+        .provider_idle_timeout_ms = 250,
+        .provider_request_timeout_ms = 15_000,
     });
     defer orch.deinit();
-    var serving = try io.concurrent(Backend.serve, .{ &backend, &server, io });
+    var serving = try io.concurrent(TestSseProvider.serve, .{ &backend, &server, io });
     defer serving.cancel(io) catch {};
     const first = try orch.store.createJob(.{ .title = "Stalled", .goal = "Wait for provider" });
     defer first.deinit(allocator);
     try orch.startWorkers();
 
-    const deadline = Io.Clock.awake.now(io).toMilliseconds() + 5000;
+    const deadline = Io.Clock.awake.now(io).toMilliseconds() + 2500;
     while (true) {
         _ = try orch.sweepStaleJobs();
         const tr = (try orch.store.snapshotTranscript(first.id)).?;
         defer tr.deinit(allocator);
-        if (tr.state != .running and tr.state != .queued) {
-            try std.testing.expect(backend.saw_request.load(.acquire));
+        if (tr.state != .queued and tr.state != .running) {
             try std.testing.expectEqual(store_mod.JobState.failed, tr.state);
-            try std.testing.expectEqualStrings("Provider request timed out.", tr.outcome);
+            try std.testing.expectEqualStrings("Provider request timed out waiting for stream activity.", tr.outcome);
+            var retries: usize = 0;
+            for (tr.events) |event| {
+                if (std.mem.eql(u8, event.text, "Provider stream went idle; retrying once.")) retries += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 1), retries);
             break;
         }
         if (Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
         try io.sleep(.fromMilliseconds(10), .awake);
     }
 
-    while (!backend.saw_eof.load(.acquire)) {
-        if (Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
-        try io.sleep(.fromMilliseconds(10), .awake);
-    }
-    orch.stopWorkers();
-    orch.opts.provider = scripted.chatProvider();
-    try orch.startWorkers();
     const next = try orch.store.createJob(.{ .title = "Next job", .goal = "Use same worker" });
     defer next.deinit(allocator);
-    const next_deadline = Io.Clock.awake.now(io).toMilliseconds() + 5000;
     while (true) {
         const tr = (try orch.store.snapshotTranscript(next.id)).?;
         defer tr.deinit(allocator);
         if (tr.state == .ready) {
-            try std.testing.expectEqualStrings("Next job succeeded.", tr.outcome);
+            try std.testing.expectEqualStrings("Provider completed.", tr.outcome);
             break;
         }
-        if (Io.Clock.awake.now(io).toMilliseconds() >= next_deadline) return error.TimedOut;
+        if (Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
         try io.sleep(.fromMilliseconds(10), .awake);
     }
+    try std.testing.expectEqual(@as(usize, 2), backend.disconnected.load(.acquire));
+    try serving.await(io);
+}
+
+test "slow SSE with only partial-line bytes between deltas stays live past the idle timeout" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try (try Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{});
+    defer server.deinit(io);
+    var backend = TestSseProvider{ .mode = .slow };
+    var endpoint_buf: [64]u8 = undefined;
+    var provider = try TestSseProvider.client(allocator, &server, &endpoint_buf);
+    defer provider.deinit();
+    const idle_timeout_ms = 500;
+    var orch = Orchestrator.initInMemory(allocator, io, .{
+        .provider = provider.chatProvider(),
+        .max_workers = 1,
+        .provider_idle_timeout_ms = idle_timeout_ms,
+        .provider_request_timeout_ms = 4000,
+    });
+    defer orch.deinit();
+    var serving = try io.concurrent(TestSseProvider.serve, .{ &backend, &server, io });
+    defer serving.cancel(io) catch {};
+    const job = try orch.store.createJob(.{ .title = "Slow stream", .goal = "Wait for the completed response" });
+    defer job.deinit(allocator);
+    const started_ms = Io.Clock.awake.now(io).toMilliseconds();
+    try orch.startWorkers();
+
+    var saw_live_heartbeat = false;
+    while (true) {
+        const tr = (try orch.store.snapshotTranscript(job.id)).?;
+        defer tr.deinit(allocator);
+        const elapsed_ms = Io.Clock.awake.now(io).toMilliseconds() - started_ms;
+        if (tr.state == .running and std.mem.eql(u8, tr.last_progress, "Streaming provider response…")) {
+            saw_live_heartbeat = true;
+        }
+        if (tr.state != .queued and tr.state != .running) {
+            try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
+            try std.testing.expectEqualStrings("Provider completed.", tr.outcome);
+            try std.testing.expect(elapsed_ms > idle_timeout_ms);
+            try std.testing.expect(saw_live_heartbeat);
+            break;
+        }
+        if (elapsed_ms >= 5000) return error.TimedOut;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try serving.await(io);
 }
 
 test "per-job cancelJob aborts an in-flight bash command promptly without hanging" {

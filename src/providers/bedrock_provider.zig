@@ -243,7 +243,7 @@ pub const BedrockProvider = struct {
         const is_event_stream = http_stream.contentTypeStartsWith(http_response.head.content_type, "application/vnd.amazon.eventstream");
 
         var body_reader: http_stream.BodyReader = undefined;
-        const reader = try body_reader.init(allocator, &http_response);
+        const reader = try body_reader.initWithActivity(allocator, &http_response, request.stream_activity);
         defer body_reader.deinit(allocator);
 
         const event_sink = if (is_event_stream) request.stream_sink else null;
@@ -333,7 +333,7 @@ pub const BedrockProvider = struct {
         const is_sse = http_stream.contentTypeStartsWith(http_response.head.content_type, "text/event-stream");
 
         var body_reader: http_stream.BodyReader = undefined;
-        const reader = try body_reader.init(allocator, &http_response);
+        const reader = try body_reader.initWithActivity(allocator, &http_response, request.stream_activity);
         defer body_reader.deinit(allocator);
 
         const sse_sink = if (is_sse) request.stream_sink else null;

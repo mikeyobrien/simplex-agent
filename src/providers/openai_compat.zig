@@ -49,7 +49,7 @@ pub const OpenAiCompatProvider = struct {
         defer if (auth_header) |header| allocator.free(header);
 
         if (request.stream_sink) |sink| {
-            return self.completeStreaming(allocator, io, url, body, auth_header, sink, request.reasoning_sink, request.error_detail);
+            return self.completeStreaming(allocator, io, url, body, auth_header, sink, request);
         }
 
         var client: std.http.Client = .{
@@ -93,9 +93,9 @@ pub const OpenAiCompatProvider = struct {
         body: []const u8,
         auth_header: ?[]const u8,
         sink: provider_mod.StreamSink,
-        reasoning_sink: ?provider_mod.StreamSink,
-        error_detail: ?*provider_mod.ErrorDetail,
+        request: ChatRequest,
     ) ChatProvider.Error!ChatResponse {
+        const error_detail = request.error_detail;
         const uri = std.Uri.parse(url) catch return error.InvalidResponse;
 
         var client: std.http.Client = .{
@@ -131,7 +131,7 @@ pub const OpenAiCompatProvider = struct {
         const is_event_stream = http_stream.contentTypeStartsWith(http_response.head.content_type, "text/event-stream");
 
         var body_reader: http_stream.BodyReader = undefined;
-        const reader = try body_reader.init(allocator, &http_response);
+        const reader = try body_reader.initWithActivity(allocator, &http_response, request.stream_activity);
         defer body_reader.deinit(allocator);
 
         if (!is_event_stream) {
@@ -153,7 +153,7 @@ pub const OpenAiCompatProvider = struct {
         var sse = SseAccumulator.init(allocator);
         defer sse.deinit();
 
-        try http_stream.drainSseLines(allocator, reader, &sse, sink, reasoning_sink);
+        try http_stream.drainSseLines(allocator, reader, &sse, sink, request.reasoning_sink);
 
         var response = try sse.toResponse(allocator, self.config.model);
         response.duration_ms = provider_mod.elapsedMsSince(io, started_at);

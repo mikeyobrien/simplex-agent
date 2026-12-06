@@ -153,7 +153,7 @@ pub const ChatGptProvider = struct {
         try http_stream.checkHttpResponseStatus(allocator, &http_response, request.error_detail, "run `/login` or `simplex-agent login`");
 
         var body_reader: http_stream.BodyReader = undefined;
-        const reader = try body_reader.init(allocator, &http_response);
+        const reader = try body_reader.initWithActivity(allocator, &http_response, request.stream_activity);
         defer body_reader.deinit(allocator);
 
         var sse = ResponsesSseAccumulator.init(allocator);

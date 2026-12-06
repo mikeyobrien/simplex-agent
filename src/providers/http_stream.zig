@@ -151,14 +151,49 @@ fn allocDecompressBuffer(
     };
 }
 
+const ActivityReader = struct {
+    upstream: *std.Io.Reader,
+    activity: provider.StreamActivity,
+    interface: std.Io.Reader,
+    buffer: [256]u8,
+
+    fn init(self: *ActivityReader, upstream: *std.Io.Reader, activity: provider.StreamActivity) void {
+        self.upstream = upstream;
+        self.activity = activity;
+        self.interface = .{ .buffer = &self.buffer, .seek = 0, .end = 0, .vtable = &.{ .stream = stream } };
+    }
+
+    fn stream(reader: *std.Io.Reader, writer: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *ActivityReader = @alignCast(@fieldParentPtr("interface", reader));
+        const count = try self.upstream.stream(writer, limit);
+        if (count > 0) self.activity.onBytes(self.activity.ctx);
+        return count;
+    }
+};
+
 pub const BodyReader = struct {
     transfer_buffer: [256]u8,
     decompress: std.http.Decompress,
     decompress_buffer: []u8,
+    observed: ActivityReader,
 
     pub fn init(self: *BodyReader, allocator: std.mem.Allocator, response: *std.http.Client.Response) ChatProvider.Error!*std.Io.Reader {
         self.decompress_buffer = try allocDecompressBuffer(allocator, response.head.content_encoding);
         return response.readerDecompressing(&self.transfer_buffer, &self.decompress, self.decompress_buffer);
+    }
+
+    pub fn initWithActivity(
+        self: *BodyReader,
+        allocator: std.mem.Allocator,
+        response: *std.http.Client.Response,
+        activity: ?provider.StreamActivity,
+    ) ChatProvider.Error!*std.Io.Reader {
+        const observer = activity orelse return self.init(allocator, response);
+        const encoding = response.head.content_encoding;
+        self.decompress_buffer = try allocDecompressBuffer(allocator, encoding);
+
+        self.observed.init(response.reader(&self.transfer_buffer), observer);
+        return self.decompress.init(&self.observed.interface, self.decompress_buffer, encoding);
     }
 
     pub fn deinit(self: *BodyReader, allocator: std.mem.Allocator) void {

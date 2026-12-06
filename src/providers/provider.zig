@@ -161,6 +161,11 @@ pub const ErrorDetail = struct {
     }
 };
 
+pub const StreamActivity = struct {
+    ctx: *anyopaque,
+    onBytes: *const fn (ctx: *anyopaque) void,
+};
+
 pub const ChatRequest = struct {
     messages: []const Message,
     tools: []const ToolDefinition = &.{},
@@ -168,6 +173,7 @@ pub const ChatRequest = struct {
     include_reasoning_summary: bool = false,
     stream_sink: ?StreamSink = null,
     reasoning_sink: ?StreamSink = null,
+    stream_activity: ?StreamActivity = null,
     error_detail: ?*ErrorDetail = null,
 };
 
