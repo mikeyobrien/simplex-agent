@@ -2,6 +2,7 @@ const std = @import("std");
 const side_rail = @import("side_rail.zig");
 const codeshape = @import("../codeshape/codeshape.zig");
 const store_mod = @import("../assistant/store.zig");
+const places_mod = @import("../assistant/places.zig");
 
 const Allocator = std.mem.Allocator;
 const JobState = store_mod.JobState;
@@ -810,15 +811,61 @@ pub fn buildProjectRoots(allocator: Allocator, projection: store_mod.WorkProject
     return roots.toOwnedSlice(allocator);
 }
 
+pub const SpacesContext = struct {
+    catalog: places_mod.PlaceCatalog = .{},
+    active_focus_path: ?[]const u8 = null,
+};
+
+pub fn buildSpaceRoots(
+    allocator: Allocator,
+    projection: store_mod.WorkProjection,
+    catalog: places_mod.PlaceCatalog,
+) Allocator.Error![]const []const u8 {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(allocator);
+    var roots: std.ArrayList([]const u8) = .empty;
+    errdefer roots.deinit(allocator);
+
+    for (catalog.places) |place| {
+        const slot = try seen.getOrPut(allocator, place.path);
+        if (!slot.found_existing) try roots.append(allocator, place.path);
+    }
+
+    var extra: std.ArrayList([]const u8) = .empty;
+    defer extra.deinit(allocator);
+    for (projection.entries) |entry| {
+        if (entry.recent) continue;
+        const slot = try seen.getOrPut(allocator, entry.target_root);
+        if (!slot.found_existing) try extra.append(allocator, entry.target_root);
+    }
+    std.mem.sort([]const u8, extra.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    try roots.appendSlice(allocator, extra.items);
+    return roots.toOwnedSlice(allocator);
+}
+
 pub fn activeProject(wl: *const WorkListState, roots: []const []const u8) ?[]const u8 {
-    if (roots.len == 1) return roots[0];
+    return activeProjectWithSpaces(wl, roots, .{});
+}
+
+pub fn activeProjectWithSpaces(wl: *const WorkListState, roots: []const []const u8, spaces: SpacesContext) ?[]const u8 {
+    if (spaces.catalog.places.len == 0 and roots.len == 1) return roots[0];
     const selected = wl.project_root orelse return null;
     for (roots) |root| if (std.mem.eql(u8, root, selected)) return root;
     return null;
 }
 
 pub fn isRepoIndex(wl: *const WorkListState, roots: []const []const u8) bool {
-    return wl.tab == .projects and roots.len > 1 and activeProject(wl, roots) == null and !wl.jumping;
+    return isRepoIndexWithSpaces(wl, roots, .{});
+}
+
+pub fn isRepoIndexWithSpaces(wl: *const WorkListState, roots: []const []const u8, spaces: SpacesContext) bool {
+    if (wl.tab != .projects or wl.jumping) return false;
+    if (activeProjectWithSpaces(wl, roots, spaces) != null) return false;
+    return spaces.catalog.places.len > 0 or roots.len > 1;
 }
 
 pub fn repoLabel(root: []const u8, roots: []const []const u8) []const u8 {
@@ -851,14 +898,28 @@ fn matchesQuery(entry: store_mod.WorkEntry, query: []const u8) bool {
 }
 
 pub fn buildWorkChoices(allocator: Allocator, projection: store_mod.WorkProjection, wl: *const WorkListState, roots: []const []const u8) Allocator.Error![]WorkChoice {
+    return buildWorkChoicesWithSpaces(allocator, projection, wl, roots, .{});
+}
+
+pub fn buildWorkChoicesWithSpaces(
+    allocator: Allocator,
+    projection: store_mod.WorkProjection,
+    wl: *const WorkListState,
+    roots: []const []const u8,
+    spaces: SpacesContext,
+) Allocator.Error![]WorkChoice {
     var choices: std.ArrayList(WorkChoice) = .empty;
     errdefer choices.deinit(allocator);
-    const index = isRepoIndex(wl, roots);
-    const project = activeProject(wl, roots);
+    const index = isRepoIndexWithSpaces(wl, roots, spaces);
+    const project = activeProjectWithSpaces(wl, roots, spaces);
     if (index or wl.jumping) {
         for (roots) |root| {
-            if (wl.jumping and std.ascii.findIgnoreCase(repoLabel(root, roots), wl.query.items) == null and
-                std.ascii.findIgnoreCase(root, wl.query.items) == null) continue;
+            if (wl.jumping) {
+                const place = spaces.catalog.findByPath(root);
+                const matches_slug = if (place) |p| std.ascii.findIgnoreCase(p.slug, wl.query.items) != null or std.ascii.findIgnoreCase(p.summary, wl.query.items) != null else false;
+                if (!matches_slug and std.ascii.findIgnoreCase(repoLabel(root, roots), wl.query.items) == null and
+                    std.ascii.findIgnoreCase(root, wl.query.items) == null) continue;
+            }
             try choices.append(allocator, .{ .key = .{ .repo = root } });
         }
     }
@@ -933,11 +994,153 @@ pub fn renderWorkLenses(
     color: bool,
     can_undo: bool,
 ) Allocator.Error!RenderedOverlay {
+    return renderWorkLensesWithSpaces(allocator, projection, wl, roots, task, rows, cols, color, can_undo, .{});
+}
+
+const SpaceActivity = struct {
+    needs_you: usize = 0,
+    running: usize = 0,
+    scheduled: usize = 0,
+};
+
+fn spaceActivity(projection: store_mod.WorkProjection, root: []const u8) SpaceActivity {
+    var counts: SpaceActivity = .{};
+    for (projection.entries) |entry| {
+        if (entry.recent) continue;
+        if (!std.mem.eql(u8, entry.target_root, root)) continue;
+        if (entry.obligation != null) {
+            counts.needs_you += 1;
+        } else if (entry.armed()) {
+            counts.scheduled += 1;
+        } else {
+            counts.running += 1;
+        }
+    }
+    return counts;
+}
+
+fn isFocusedPath(active_focus_path: ?[]const u8, root: []const u8) bool {
+    const focus = active_focus_path orelse return false;
+    return std.mem.eql(u8, std.mem.trimEnd(u8, focus, "/"), std.mem.trimEnd(u8, root, "/"));
+}
+
+fn formatSpaceRowLabel(
+    allocator: Allocator,
+    indicator: []const u8,
+    root: []const u8,
+    roots: []const []const u8,
+    projection: store_mod.WorkProjection,
+    spaces: SpacesContext,
+) Allocator.Error![]u8 {
+    const place_opt = spaces.catalog.findByPath(root);
+    const focused_marker = if (isFocusedPath(spaces.active_focus_path, root)) "* " else "";
+    if (place_opt) |place| {
+        const tag = if (place.kind == .area) "[area]" else "[proj]";
+        const act = spaceActivity(projection, root);
+        const safe_slug = try store_mod.sanitizePublicText(allocator, place.slug);
+        if (act.needs_you > 0) {
+            return std.fmt.allocPrint(allocator, " {s} {s} {s}{s} · {d} need you", .{ indicator, tag, focused_marker, safe_slug, act.needs_you });
+        }
+        if (act.running > 0 and act.scheduled > 0) {
+            return std.fmt.allocPrint(allocator, " {s} {s} {s}{s} · {d} running · {d} wakes", .{ indicator, tag, focused_marker, safe_slug, act.running, act.scheduled });
+        }
+        if (act.running > 0) {
+            return std.fmt.allocPrint(allocator, " {s} {s} {s}{s} · {d} running", .{ indicator, tag, focused_marker, safe_slug, act.running });
+        }
+        if (act.scheduled > 0) {
+            return std.fmt.allocPrint(allocator, " {s} {s} {s}{s} · {d} wakes", .{ indicator, tag, focused_marker, safe_slug, act.scheduled });
+        }
+        if (place.skills.len > 0) {
+            return std.fmt.allocPrint(allocator, " {s} {s} {s}{s} · {d} {s}", .{
+                indicator,
+                tag,
+                focused_marker,
+                safe_slug,
+                place.skills.len,
+                if (place.skills.len == 1) "skill" else "skills",
+            });
+        }
+        return std.fmt.allocPrint(allocator, " {s} {s} {s}{s}", .{ indicator, tag, focused_marker, safe_slug });
+    }
+    return std.fmt.allocPrint(allocator, " {s} {s}{s}", .{ indicator, focused_marker, try store_mod.sanitizePublicText(allocator, repoLabel(root, roots)) });
+}
+
+fn appendPlaceInspector(
+    allocator: Allocator,
+    preview: *std.ArrayList([]const u8),
+    root: []const u8,
+    projection: store_mod.WorkProjection,
+    spaces: SpacesContext,
+    width: usize,
+) Allocator.Error!void {
+    const place = spaces.catalog.findByPath(root) orelse {
+        try appendContext(allocator, preview, try store_mod.sanitizePublicText(allocator, root), width);
+        try appendContext(allocator, preview, "Enter to open space · f to toggle focus lens", width);
+        return;
+    };
+
+    const focused = isFocusedPath(spaces.active_focus_path, place.path);
+    const title = try std.fmt.allocPrint(allocator, "{s} · {s}{s}", .{
+        try store_mod.sanitizePublicText(allocator, place.slug),
+        place.kind.label(),
+        if (focused) " · focus lens" else "",
+    });
+    try appendContext(allocator, preview, title, width);
+    try appendContext(allocator, preview, try store_mod.sanitizePublicText(allocator, place.path), width);
+
+    const act = spaceActivity(projection, place.path);
+    if (act.needs_you > 0 or act.running > 0 or act.scheduled > 0) {
+        try appendContext(allocator, preview, try std.fmt.allocPrint(
+            allocator,
+            "Activity: {d} need you · {d} running · {d} scheduled",
+            .{ act.needs_you, act.running, act.scheduled },
+        ), width);
+    } else {
+        try appendContext(allocator, preview, "Activity: idle", width);
+    }
+
+    if (place.skills.len > 0) {
+        var names: std.ArrayList(u8) = .empty;
+        for (place.skills, 0..) |skill, i| {
+            if (i > 0) try names.appendSlice(allocator, ", ");
+            try names.appendSlice(allocator, try store_mod.sanitizePublicText(allocator, skill.name));
+        }
+        try appendContext(allocator, preview, try std.fmt.allocPrint(allocator, "Skills (lazy): {s}", .{names.items}), width);
+    } else {
+        try appendContext(allocator, preview, "Skills: none yet (/learn to add)", width);
+    }
+
+    try preview.append(allocator, "");
+    if (place.has_agents_md and place.briefing_preview.len > 0) {
+        try appendContext(allocator, preview, "Briefing (AGENTS.md)", width);
+        try appendContext(allocator, preview, try store_mod.sanitizePublicText(allocator, place.briefing_preview), width);
+    } else if (place.has_agents_md) {
+        try appendContext(allocator, preview, "Briefing: AGENTS.md present", width);
+    } else {
+        try appendContext(allocator, preview, "Briefing: no AGENTS.md yet", width);
+    }
+
+    try preview.append(allocator, "");
+    try appendContext(allocator, preview, if (focused) "Enter open work · f clear focus lens" else "Enter open work · f set focus lens", width);
+}
+
+pub fn renderWorkLensesWithSpaces(
+    allocator: Allocator,
+    projection: store_mod.WorkProjection,
+    wl: *WorkListState,
+    roots: []const []const u8,
+    task: ?ProjectTask,
+    rows: usize,
+    cols: usize,
+    color: bool,
+    can_undo: bool,
+    spaces: SpacesContext,
+) Allocator.Error!RenderedOverlay {
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const choices = try buildWorkChoices(tmp, projection, wl, roots);
-    const mark = wl.mark(isRepoIndex(wl, roots));
+    const choices = try buildWorkChoicesWithSpaces(tmp, projection, wl, roots, spaces);
+    const mark = wl.mark(isRepoIndexWithSpaces(wl, roots, spaces));
     const selected = selectedChoice(choices, mark.*);
     if (selected) |index| {
         if (mark.selected == null or !mark.selected.?.eql(choices[index].key)) try mark.select(allocator, choices[index].key);
@@ -978,7 +1181,12 @@ pub fn renderWorkLenses(
     var hits: std.ArrayList(OverlayHitRegion) = .empty;
     errdefer hits.deinit(allocator);
     if (rows > 0) {
-        const title = if (wl.jumping) " Work  /  Quick-Jump" else switch (wl.tab) {
+        const has_spaces = spaces.catalog.places.len > 0;
+        const title = if (wl.jumping) " Work  /  Quick-Jump" else if (has_spaces) switch (wl.tab) {
+            .now => " Work   [Now]   Spaces   Recent",
+            .projects => " Work    Now   [Spaces]  Recent",
+            .recent => " Work    Now    Spaces  [Recent]",
+        } else switch (wl.tab) {
             .now => " Work   [Now]   Projects   Recent",
             .projects => " Work    Now   [Projects]  Recent",
             .recent => " Work    Now    Projects  [Recent]",
@@ -992,7 +1200,24 @@ pub fn renderWorkLenses(
             try inputLine(tmp, " Find: ", wl.query.items, cols)
         else switch (wl.tab) {
             .now => if (projection.need_you == 0) " Nothing needs you." else try std.fmt.allocPrint(tmp, " {d} need you", .{projection.need_you}),
-            .projects => if (activeProject(wl, roots)) |root| try std.fmt.allocPrint(tmp, " {s}", .{try store_mod.sanitizePublicText(tmp, repoLabel(root, roots))}) else " Projects by target",
+            .projects => if (activeProjectWithSpaces(wl, roots, spaces)) |root| blk: {
+                if (spaces.catalog.findByPath(root)) |place| {
+                    break :blk try std.fmt.allocPrint(tmp, " {s} ({s})", .{
+                        try store_mod.sanitizePublicText(tmp, place.slug),
+                        place.kind.label(),
+                    });
+                }
+                break :blk try std.fmt.allocPrint(tmp, " {s}", .{try store_mod.sanitizePublicText(tmp, repoLabel(root, roots))});
+            } else if (spaces.catalog.places.len > 0) blk: {
+                const area_count = spaces.catalog.countKind(.area);
+                const proj_count = spaces.catalog.countKind(.project);
+                break :blk try std.fmt.allocPrint(tmp, " Spaces ({d} {s} · {d} {s}) · /area new to add", .{
+                    area_count,
+                    if (area_count == 1) "area" else "areas",
+                    proj_count,
+                    if (proj_count == 1) "project" else "projects",
+                });
+            } else " Projects by target",
             .recent => " Outcomes · read only",
         };
         try writeWorkRow(allocator, output, 1, subhead, cols, if (color) pal.muted else "");
@@ -1030,8 +1255,11 @@ pub fn renderWorkLenses(
             const root = try store_mod.sanitizePublicText(tmp, repoLabel(entry.target_root, roots));
             try appendContext(tmp, &preview, try std.fmt.allocPrint(tmp, "{s} · {s} / {s}", .{ root, entry.location.describe(), entry.isolation.name() }), preview_width);
         } else if (choice != null and choice.?.key == .repo) {
-            try appendContext(tmp, &preview, try store_mod.sanitizePublicText(tmp, choice.?.key.repo), preview_width);
-            try appendContext(tmp, &preview, "Enter to open project", preview_width);
+            try appendPlaceInspector(tmp, &preview, choice.?.key.repo, projection, spaces, preview_width);
+        } else if (wl.tab == .projects and !wl.jumping) {
+            if (activeProjectWithSpaces(wl, roots, spaces)) |active_root| {
+                try appendPlaceInspector(tmp, &preview, active_root, projection, spaces, preview_width);
+            }
         }
     }
 
@@ -1051,10 +1279,10 @@ pub fn renderWorkLenses(
                 }
                 break :blk try std.fmt.allocPrint(tmp, " {s} {s} #{d} {s}{s}{s}", .{ indicator, workStatus(entry), entry.numeric_id, repo, if (repo.len > 0) " · " else "", entry.title });
             }
-            break :blk try std.fmt.allocPrint(tmp, " {s} {s}", .{ indicator, try store_mod.sanitizePublicText(tmp, repoLabel(value.key.repo, roots)) });
+            break :blk try formatSpaceRowLabel(tmp, indicator, value.key.repo, roots, projection, spaces);
         } else if (offset == 0 and choices.len == 0) (if (wl.jumping) " No matches." else switch (wl.tab) {
             .now => " All clear",
-            .projects => " No active projects.",
+            .projects => if (spaces.catalog.places.len > 0) " No active work in this space." else " No active projects.",
             .recent => " No recorded outcomes yet.",
         }) else "";
         const style = if (!color) "" else if (focused) selected_row_bg else if (item != null and item.?.entry != null and item.?.entry.?.obligation == .answer) pal.number else "";
@@ -1099,7 +1327,13 @@ pub fn renderWorkLenses(
             cursor_col = @min(cols, codeshape.displayWidth(line) + 1);
         } else {
             const actions = if (wl.tab != .recent and !wl.jumping and choice != null and choice.?.entry != null) choice.?.entry.?.actions else store_mod.WorkActions{};
-            const footer = try workActionLine(tmp, actions, if (wl.jumping) "Enter jump · Esc cancel" else "Enter open · p lens · r jump · Esc");
+            const tail = if (wl.jumping)
+                "Enter jump · Esc cancel"
+            else if (spaces.catalog.places.len > 0 and wl.tab != .recent and choice != null)
+                "Enter open · f focus · p lens · r jump · Esc"
+            else
+                "Enter open · p lens · r jump · Esc";
+            const footer = try workActionLine(tmp, actions, tail);
             try writeWorkRow(allocator, output, rows - 1, footer, cols, if (color) pal.inline_code else "");
         }
         const toast = try std.fmt.allocPrint(tmp, " {s}{s}", .{ wl.status_banner orelse "", if (can_undo and wl.tab != .recent and !wl.jumping and wl.input_mode == .none) " · u Undo" else "" });
@@ -1835,4 +2069,73 @@ test "Projects finds the next unchecked item and its own verification criterion"
     try std.testing.expectEqualStrings("Release", task.heading);
     try std.testing.expectEqualStrings("Ship API.", task.title);
     try std.testing.expectEqualStrings("Run the fixture.", task.check);
+}
+
+test "Spaces view renders Areas and Projects with Zero-Hop Place Inspector and focus marker" {
+    const allocator = std.testing.allocator;
+    var skill = places_mod.PlaceSkill{
+        .name = try allocator.dupe(u8, "backup-check"),
+        .description = try allocator.dupe(u8, "Verify nightly PBS snapshots"),
+    };
+    const skills_slice = try allocator.alloc(places_mod.PlaceSkill, 1);
+    skills_slice[0] = skill;
+    skill = undefined;
+
+    const places = try allocator.alloc(places_mod.Place, 2);
+    places[0] = .{
+        .slug = try allocator.dupe(u8, "homelab"),
+        .kind = .area,
+        .path = try allocator.dupe(u8, "/tmp/assistant/areas/homelab"),
+        .summary = try allocator.dupe(u8, "Proxmox cluster and backups"),
+        .briefing_preview = try allocator.dupe(u8, "Proxmox 3-node cluster and Tailscale mesh."),
+        .skills = skills_slice,
+        .has_agents_md = true,
+        .has_tasks_md = false,
+    };
+    places[1] = .{
+        .slug = try allocator.dupe(u8, "simple-agent"),
+        .kind = .project,
+        .path = try allocator.dupe(u8, "/tmp/repos/simple-agent"),
+        .summary = try allocator.dupe(u8, "Zig coding agent"),
+        .briefing_preview = try allocator.dupe(u8, "Lean Zig terminal agent."),
+        .has_agents_md = true,
+        .has_tasks_md = true,
+    };
+    const catalog: places_mod.PlaceCatalog = .{ .places = places };
+    defer catalog.deinit(allocator);
+
+    var store = store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    var projection = try store.workProjection();
+    defer projection.deinit();
+
+    const roots = try buildSpaceRoots(allocator, projection, catalog);
+    defer allocator.free(roots);
+
+    var wl = WorkListState{ .tab = .projects };
+    defer wl.deinit(allocator);
+
+    const rendered = try renderWorkLensesWithSpaces(
+        allocator,
+        projection,
+        &wl,
+        roots,
+        null,
+        24,
+        110,
+        false,
+        false,
+        .{ .catalog = catalog, .active_focus_path = "/tmp/assistant/areas/homelab" },
+    );
+    defer rendered.deinit(allocator);
+
+    const joined = try std.mem.join(allocator, "\n", rendered.rows);
+    defer allocator.free(joined);
+
+    try std.testing.expect(std.mem.indexOf(u8, joined, "[Spaces]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "[area] * homelab") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "[proj] simple-agent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "homelab · area · focus lens") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "Briefing (AGENTS.md)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "backup-check") != null);
 }

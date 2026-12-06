@@ -8,6 +8,7 @@ const DelegationQueued = @import("../assistant/queued.zig").Queued;
 const side_rail = @import("side_rail.zig");
 const delegation_ui = @import("delegation_ui.zig");
 const assistant_store_mod = @import("../assistant/store.zig");
+const places_mod = @import("../assistant/places.zig");
 const scroll_mod = @import("scroll.zig");
 const slash_menu = @import("slash_menu.zig");
 const tool_card_mod = @import("tool_card.zig");
@@ -384,7 +385,10 @@ pub const App = struct {
     work_cue_revision: u64 = 0,
     work_row_store_version: u64 = 0,
     work_projection: ?assistant_store_mod.WorkProjection = null,
-    work_roots: [][]const u8 = &.{},
+    work_roots: []const []const u8 = &.{},
+    places_catalog: places_mod.PlaceCatalog = .{},
+    focus_place_slug: ?[]u8 = null,
+    focus_place_path: ?[]u8 = null,
     work_return: ?delegation_ui.WorkListState = null,
     work_undo: ?assistant_store_mod.HandleReceipt = null,
     work_overlay_geometry: ?struct { window: Window, revision: u64, color: bool } = null,
@@ -415,6 +419,9 @@ pub const App = struct {
         if (self.work_return) |*state| state.deinit(self.allocator);
         self.clearWorkUndo();
         self.clearWorkProjection();
+        self.places_catalog.deinit(self.allocator);
+        if (self.focus_place_slug) |s| self.allocator.free(s);
+        if (self.focus_place_path) |p| self.allocator.free(p);
         self.finishProjectRead();
         self.clearProjectTask();
         if (self.work_row_text) |wr| self.allocator.free(wr);
@@ -578,6 +585,58 @@ pub const App = struct {
         }
         self.cwd_label = next;
         self.meta_revision += 1;
+    }
+
+    pub fn setPlacesCatalog(self: *App, catalog: places_mod.PlaceCatalog) error{OutOfMemory}!void {
+        self.allocator.free(self.work_roots);
+        self.work_roots = &.{};
+        self.places_catalog.deinit(self.allocator);
+        self.places_catalog = catalog;
+        if (self.work_projection) |projection| {
+            self.work_roots = try delegation_ui.buildSpaceRoots(self.allocator, projection, self.places_catalog);
+        }
+        self.work_overlay_geometry = null;
+        self.overlay_revision += 1;
+    }
+
+    pub fn setFocusPlace(self: *App, slug: []const u8, place_path: []const u8) error{OutOfMemory}!void {
+        const next_slug = try self.allocator.dupe(u8, slug);
+        errdefer self.allocator.free(next_slug);
+        const next_path = try self.allocator.dupe(u8, place_path);
+        if (self.focus_place_slug) |old| self.allocator.free(old);
+        if (self.focus_place_path) |old| self.allocator.free(old);
+        self.focus_place_slug = next_slug;
+        self.focus_place_path = next_path;
+        self.meta_revision += 1;
+        self.overlay_revision += 1;
+    }
+
+    pub fn clearFocusPlace(self: *App) bool {
+        const had = self.focus_place_slug != null or self.focus_place_path != null;
+        if (self.focus_place_slug) |old| self.allocator.free(old);
+        if (self.focus_place_path) |old| self.allocator.free(old);
+        self.focus_place_slug = null;
+        self.focus_place_path = null;
+        if (had) {
+            self.meta_revision += 1;
+            self.overlay_revision += 1;
+        }
+        return had;
+    }
+
+    pub fn activeFocusSlug(self: *const App) ?[]const u8 {
+        return self.focus_place_slug;
+    }
+
+    pub fn activeFocusPath(self: *const App) ?[]const u8 {
+        return self.focus_place_path;
+    }
+
+    fn spacesContext(self: *const App) delegation_ui.SpacesContext {
+        return .{
+            .catalog = self.places_catalog,
+            .active_focus_path = self.focus_place_path,
+        };
     }
 
     fn homeRelativeSuffix(path: []const u8, home: ?[]const u8) ?[]const u8 {
@@ -1804,10 +1863,33 @@ pub const App = struct {
         return null;
     }
 
-    fn selectCwdBadge(self: *const App, available_cols: usize) ?RightBadge {
-        var text = self.cwd_label orelse return null;
+    fn selectCwdBadge(self: *const App, buf: []u8, available_cols: usize) ?RightBadge {
         const max_cols = available_cols -| right_badge_min_overhead;
-        if (max_cols == 0 or text.len == 0) return null;
+        if (max_cols == 0) return null;
+
+        if (self.focus_place_slug) |slug| {
+            if (slug.len > 0) {
+                if (self.cwd_label) |cwd| {
+                    if (cwd.len > 0) {
+                        if (std.fmt.bufPrint(buf, "lens:{s} · {s}", .{ slug, cwd })) |combined| {
+                            const combined_cols = displayWidth(combined);
+                            if (combined_cols <= max_cols and combined.len <= buf.len) {
+                                return .{ .text = combined, .cols = combined_cols };
+                            }
+                        } else |_| {}
+                    }
+                }
+                if (std.fmt.bufPrint(buf, "lens:{s}", .{slug})) |lens_only| {
+                    const lens_cols = displayWidth(lens_only);
+                    if (lens_cols <= max_cols) {
+                        return .{ .text = lens_only, .cols = lens_cols };
+                    }
+                } else |_| {}
+            }
+        }
+
+        var text = self.cwd_label orelse return null;
+        if (text.len == 0) return null;
 
         var cols = displayWidth(text);
         if (cols <= max_cols and text.len <= cwd_badge_max_bytes) return .{ .text = text, .cols = cols };
@@ -1874,7 +1956,8 @@ pub const App = struct {
         line.append(label);
         if (use_color) line.append(border_style);
         line.append(" ");
-        appendRightBadge(&line, remaining, self.selectCwdBadge(remaining), false);
+        var badge_buf: [192]u8 = undefined;
+        appendRightBadge(&line, remaining, self.selectCwdBadge(&badge_buf, remaining), false);
         if (use_color) line.append(ansi_reset);
         return line.written();
     }
@@ -1889,7 +1972,8 @@ pub const App = struct {
     fn plainSeparatorLine(self: *App, cols: usize, border_style: ?[]const u8) []const u8 {
         var line = FixedLine{ .buf = &self.separator };
         if (border_style) |style| line.append(style);
-        appendRightBadge(&line, cols, self.selectCwdBadge(cols), self.color and border_style == null);
+        var badge_buf: [192]u8 = undefined;
+        appendRightBadge(&line, cols, self.selectCwdBadge(&badge_buf, cols), self.color and border_style == null);
         if (border_style != null) line.append(ansi_reset);
         return line.written();
     }
@@ -3079,7 +3163,7 @@ pub const App = struct {
         }
         var projection = try store.workProjection();
         errdefer projection.deinit();
-        const roots = try delegation_ui.buildProjectRoots(self.allocator, projection);
+        const roots = try delegation_ui.buildSpaceRoots(self.allocator, projection, self.places_catalog);
         self.clearWorkProjection();
         if (self.work_wall_ms == 0) self.work_wall_ms = projection.captured_at_ms;
         self.work_projection = projection;
@@ -3164,6 +3248,9 @@ pub const App = struct {
     }
 
     fn localProjectAuthorized(self: *const App, root: []const u8) bool {
+        if (self.places_catalog.findByPath(root)) |place| {
+            if (place.has_tasks_md) return true;
+        }
         const projection = self.work_projection orelse return false;
         for (projection.entries) |entry| {
             if (!entry.recent and entry.location == .local and std.mem.eql(u8, entry.target_root, root)) return true;
@@ -3213,10 +3300,17 @@ pub const App = struct {
             .none => {},
             .work_list => |*wl| {
                 const projection = self.work_projection orelse return;
-                const root = if (wl.tab == .projects and !wl.jumping) delegation_ui.activeProject(wl, self.work_roots) else null;
-                const task = if (root) |path| try self.projectTask(path) else null;
+                const spaces = self.spacesContext();
+                const root = if (wl.tab == .projects and !wl.jumping) delegation_ui.activeProjectWithSpaces(wl, self.work_roots, spaces) else null;
+                const is_area_without_tasks = if (root) |path| blk: {
+                    if (self.places_catalog.findByPath(path)) |place| {
+                        break :blk place.kind == .area and !place.has_tasks_md;
+                    }
+                    break :blk false;
+                } else false;
+                const task = if (root != null and !is_area_without_tasks) try self.projectTask(root.?) else null;
                 wl.wall_ms = self.work_wall_ms;
-                self.rendered_overlay = try delegation_ui.renderWorkLenses(
+                self.rendered_overlay = try delegation_ui.renderWorkLensesWithSpaces(
                     self.allocator,
                     projection,
                     wl,
@@ -3226,6 +3320,7 @@ pub const App = struct {
                     window.cols,
                     self.color,
                     self.work_undo != null,
+                    spaces,
                 );
             },
             .transcript_peek => |*tp| {
@@ -3669,9 +3764,10 @@ pub const App = struct {
         }
         if (self.work_projection == null) try self.refreshWorkProjection();
         const projection = self.work_projection orelse return .{};
-        const choices = try delegation_ui.buildWorkChoices(allocator, projection, wl, self.work_roots);
+        const spaces = self.spacesContext();
+        const choices = try delegation_ui.buildWorkChoicesWithSpaces(allocator, projection, wl, self.work_roots, spaces);
         defer allocator.free(choices);
-        const repo_index = delegation_ui.isRepoIndex(wl, self.work_roots);
+        const repo_index = delegation_ui.isRepoIndexWithSpaces(wl, self.work_roots, spaces);
         const mark = wl.mark(repo_index);
         const selected = delegation_ui.selectedChoice(choices, mark.*);
         if (wl.input_mode != .none) {
@@ -3698,7 +3794,7 @@ pub const App = struct {
         }
         switch (key) {
             .escape => {
-                if (wl.tab == .projects and !repo_index and self.work_roots.len > 1) {
+                if (wl.tab == .projects and !repo_index and (self.places_catalog.places.len > 0 or self.work_roots.len > 1)) {
                     wl.closeRepo(allocator);
                     return self.workDirty(false);
                 }
@@ -3751,8 +3847,32 @@ pub const App = struct {
                     if (wl.tab == .projects) self.clearProjectTask();
                     return self.workDirty(false);
                 },
-                'r' => {
+                'r', '/' => {
                     wl.jumping = true;
+                    return self.workDirty(false);
+                },
+                'f' => {
+                    if (wl.tab == .recent) return .{};
+                    const index = selected orelse return .{};
+                    const target_path: []const u8 = switch (choices[index].key) {
+                        .repo => |r| r,
+                        .job => if (choices[index].entry) |e| e.target_root else return .{},
+                    };
+                    if (self.focus_place_path) |cur| {
+                        if (std.mem.eql(u8, std.mem.trimEnd(u8, cur, "/"), std.mem.trimEnd(u8, target_path, "/"))) {
+                            _ = self.clearFocusPlace();
+                            try wl.setStatusBanner(allocator, "Cleared focus lens.");
+                            return self.workDirty(false);
+                        }
+                    }
+                    const slug = if (self.places_catalog.findByPath(target_path)) |p|
+                        p.slug
+                    else
+                        delegation_ui.repoLabel(target_path, self.work_roots);
+                    try self.setFocusPlace(slug, target_path);
+                    const msg = try std.fmt.allocPrint(allocator, "Soft focus lens: {s} (press f again to clear)", .{slug});
+                    defer allocator.free(msg);
+                    try wl.setStatusBanner(allocator, msg);
                     return self.workDirty(false);
                 },
                 'u' => {

@@ -8,12 +8,14 @@ const max_description_preview_bytes: usize = 240;
 
 pub const Scope = enum {
     global,
+    area,
     project,
     extra,
 
     pub fn label(self: Scope) []const u8 {
         return switch (self) {
             .global => "global",
+            .area => "area",
             .project => "project",
             .extra => "extra",
         };
@@ -23,6 +25,7 @@ pub const Scope = enum {
 pub const Source = enum {
     user_agents,
     user_simplex,
+    area_skills,
     project_agents,
     project_simplex,
     extra,
@@ -30,6 +33,7 @@ pub const Source = enum {
     pub fn scope(self: Source) Scope {
         return switch (self) {
             .user_agents, .user_simplex => .global,
+            .area_skills => .area,
             .project_agents, .project_simplex => .project,
             .extra => .extra,
         };
@@ -39,6 +43,7 @@ pub const Source = enum {
         return switch (self) {
             .user_agents => "global/.agents",
             .user_simplex => "global/.simplex",
+            .area_skills => "area/skills",
             .project_agents => "project/.agents",
             .project_simplex => "project/.simplex",
             .extra => "extra",
@@ -224,6 +229,10 @@ pub fn discover(
         const proj_simplex = try std.fs.path.join(allocator, &.{ dir, ".simplex", "skills" });
         defer allocator.free(proj_simplex);
         try scanSkillsRoot(allocator, io, proj_simplex, .project_simplex, &by_name);
+
+        const direct_skills = try std.fs.path.join(allocator, &.{ dir, "skills" });
+        defer allocator.free(direct_skills);
+        try scanSkillsRoot(allocator, io, direct_skills, .area_skills, &by_name);
     }
 
     for (options.extra_dirs) |extra_dir| {
@@ -234,6 +243,50 @@ pub fn discover(
                 try scanSkillsRoot(allocator, io, dir_path, .extra, &by_name);
             }
         }
+    }
+
+    const count = by_name.count();
+    if (count == 0) return .{};
+
+    const out = try allocator.alloc(Skill, count);
+    for (by_name.values(), 0..) |skill, idx| {
+        out[idx] = skill;
+    }
+    by_name.clearRetainingCapacity();
+
+    std.mem.sort(Skill, out, {}, struct {
+        fn lessThan(_: void, a: Skill, b: Skill) bool {
+            return std.ascii.orderIgnoreCase(a.name, b.name) == .lt;
+        }
+    }.lessThan);
+
+    return .{ .items = out };
+}
+
+pub fn discoverInPlaceDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    place_dir: []const u8,
+    is_area: bool,
+) !Catalog {
+    var by_name: std.StringArrayHashMapUnmanaged(Skill) = .empty;
+    defer {
+        for (by_name.values()) |skill| skill.deinit(allocator);
+        by_name.deinit(allocator);
+    }
+
+    const agents_skills = try std.fs.path.join(allocator, &.{ place_dir, ".agents", "skills" });
+    defer allocator.free(agents_skills);
+    try scanSkillsRoot(allocator, io, agents_skills, .project_agents, &by_name);
+
+    const simplex_skills = try std.fs.path.join(allocator, &.{ place_dir, ".simplex", "skills" });
+    defer allocator.free(simplex_skills);
+    try scanSkillsRoot(allocator, io, simplex_skills, .project_simplex, &by_name);
+
+    if (is_area) {
+        const direct_skills = try std.fs.path.join(allocator, &.{ place_dir, "skills" });
+        defer allocator.free(direct_skills);
+        try scanSkillsRoot(allocator, io, direct_skills, .area_skills, &by_name);
     }
 
     const count = by_name.count();

@@ -6,6 +6,7 @@ const hotspots_mod = @import("../journal/hotspots.zig");
 const mcp_cache = @import("../mcp/cache.zig");
 const mcp_manager = @import("../mcp/manager.zig");
 const assistant_runner_mod = @import("../assistant/runner.zig");
+const places_mod = @import("../assistant/places.zig");
 const assistant_store_mod = @import("../assistant/store.zig");
 const workflow_options = @import("../assistant/workflow_options.zig");
 const side_rail_mod = @import("../tui/side_rail.zig");
@@ -91,6 +92,9 @@ pub const Command = union(enum) {
     mcp: McpAction,
     skills: skills_mod.SkillCommand,
     learn: ?[]const u8,
+    area: []const u8,
+    areas,
+    focus: ?[]const u8,
     delegate: []const u8,
     wake: []const u8,
     handoff: []const u8,
@@ -208,6 +212,8 @@ pub const Context = struct {
     environ_map: ?*const std.process.Environ.Map = null,
     skills_override: ?skills_mod.DiscoverOptions = null,
     foreground_path: ?[]const u8 = null,
+    assistant_dir_path: ?[]const u8 = null,
+    launch_cwd: ?[]const u8 = null,
 };
 
 const CommandName = enum {
@@ -230,6 +236,9 @@ const CommandName = enum {
     skills,
     skill,
     learn,
+    area,
+    areas,
+    focus,
     delegate,
     wake,
     handoff,
@@ -277,6 +286,9 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .skill, .args = "<name> [prompt]", .description = "Invoke a SKILL.md skill directly (also /skill:<name>)" },
     .{ .name = .learn, .args = "[prompt]", .description = "Create or update a SKILL.md skill (no prompt: distill this session)" },
     .{ .name = .delegate, .args = "<goal>", .description = "Start a background delegation", .assistant_only = true },
+    .{ .name = .area, .args = "new <slug> [summary] | list", .description = "Create or list ongoing Assistant areas", .assistant_only = true },
+    .{ .name = .areas, .description = "List all Assistant areas and projects (Spaces)", .aliases = &.{"spaces"}, .assistant_only = true },
+    .{ .name = .focus, .args = "[place | clear]", .description = "Set or clear the soft focus lens on an area or project", .assistant_only = true },
     .{ .name = .wake, .args = "<duration|time> <goal> | list | now | snooze | watch | drop", .description = "Schedule or manage wakes", .assistant_only = true },
     .{ .name = .handoff, .args = "<goal>", .description = "Schedule an immediate fresh-context handoff", .assistant_only = true },
     .{ .name = .loop, .args = "<preset> <goal> | presets | import <path> [--confirm-gates]", .description = "Inspect or start a hat loop", .assistant_only = true },
@@ -379,6 +391,9 @@ pub fn parse(input: []const u8) ?Command {
         .mcp => .{ .mcp = parseMcpAction(arg) },
         .skill, .skills => unreachable,
         .learn => .{ .learn = optional_arg },
+        .area => .{ .area = arg },
+        .areas => .areas,
+        .focus => .{ .focus = optional_arg },
         .delegate => .{ .delegate = arg },
         .wake => .{ .wake = arg },
         .handoff => .{ .handoff = arg },
@@ -536,6 +551,9 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
         .mcp => |action| try executeMcpCommand(ctx, action),
         .skills => |skill_cmd| return executeSkillCommand(ctx, skill_cmd, raw_input),
         .learn => |request| return executeLearnCommand(ctx, raw_input, request),
+        .area => |arg| try executeAreaCommand(ctx, arg),
+        .areas => try executeAreasCommand(ctx),
+        .focus => |arg| try executeFocusCommand(ctx, arg),
         .delegate => |goal| try executeDelegateCommand(ctx, goal),
         .wake => |arg| try executeWakeCommand(ctx, arg),
         .handoff => |goal| try executeHandoffCommand(ctx, goal),
@@ -897,7 +915,7 @@ fn executeHotspotsCommand(ctx: Context, raw_input: []const u8, action: HotspotsA
             try appendFormatted(ctx, "No recurring patterns found across {d} sessions; no skill was written.", .{report.sessions_scanned});
             return .handled;
         }
-        return .{ .prompt = try formatSkillAuthoringPrompt(ctx.allocator, raw_input, .{ .promote = name }, report) };
+        return .{ .prompt = try formatSkillAuthoringPrompt(ctx.allocator, raw_input, .{ .promote = name }, report, null) };
     }
 
     var out = try formatHotspotsList(ctx.allocator, report);
@@ -996,7 +1014,11 @@ fn executeLearnCommand(ctx: Context, raw_input: []const u8, request: ?[]const u8
         null;
     defer if (report) |r| r.deinit(ctx.allocator);
     const intent: SkillAuthoringIntent = if (request) |text| .{ .request = text } else .distill_session;
-    return .{ .prompt = try formatSkillAuthoringPrompt(ctx.allocator, raw_input, intent, report) };
+    const focus_target: ?LearnFocusTarget = if (ctx.app.activeFocusSlug()) |slug| blk: {
+        const p = ctx.app.activeFocusPath() orelse break :blk null;
+        break :blk .{ .slug = slug, .path = p };
+    } else null;
+    return .{ .prompt = try formatSkillAuthoringPrompt(ctx.allocator, raw_input, intent, report, focus_target) };
 }
 
 const SkillAuthoringIntent = union(enum) {
@@ -1005,11 +1027,17 @@ const SkillAuthoringIntent = union(enum) {
     promote: []const u8,
 };
 
+const LearnFocusTarget = struct {
+    slug: []const u8,
+    path: []const u8,
+};
+
 fn formatSkillAuthoringPrompt(
     allocator: std.mem.Allocator,
     raw_input: []const u8,
     intent: SkillAuthoringIntent,
     report: ?hotspots_mod.HotspotReport,
+    focus_target: ?LearnFocusTarget,
 ) error{OutOfMemory}!ExpandedPrompt {
     const instructions =
         \\Create or update one reusable Simplex SKILL.md. Use relevant conversation context and recall() when useful and available.
@@ -1024,6 +1052,13 @@ fn formatSkillAuthoringPrompt(
     var model_text: std.ArrayList(u8) = .empty;
     errdefer model_text.deinit(allocator);
     try model_text.appendSlice(allocator, instructions);
+    if (focus_target) |target| {
+        try model_text.print(
+            allocator,
+            "\n\nActive soft focus lens: \"{s}\" at {s}. Unless the request specifies another scope, prefer writing a reusable workflow to {s}/skills/<name>/SKILL.md (or updating {s}/AGENTS.md for standing domain facts).",
+            .{ target.slug, target.path, target.path, target.path },
+        );
+    }
     switch (intent) {
         .distill_session => try model_text.appendSlice(allocator, "\n\nDistill a repeatable workflow from this session or recent work. If none is clear, ask what to capture instead of writing a skill."),
         .request => |text| try model_text.print(allocator, "\n\nSkill request:\n{s}", .{text}),
@@ -1123,6 +1158,146 @@ fn requireAssistant(ctx: Context) error{OutOfMemory}!?*assistant_runner_mod.Assi
     if (ctx.assistant_runner) |runner| return runner;
     try ctx.app.appendEntry(.literal, "Launch with `simplex-agent assistant` to use delegations.");
     return null;
+}
+
+fn refreshPlacesCatalog(ctx: Context) error{OutOfMemory}!?places_mod.PlaceCatalog {
+    const io = ctx.io orelse return null;
+    const home = if (ctx.environ_map) |env| env.get("HOME") else null;
+    return try places_mod.discover(ctx.allocator, io, .{
+        .assistant_dir = ctx.assistant_dir_path,
+        .launch_cwd = ctx.launch_cwd orelse ctx.foreground_path,
+        .home_dir = home,
+    });
+}
+
+fn executeAreasCommand(ctx: Context) error{OutOfMemory}!void {
+    if (!ctx.app.assistant_mode) {
+        try ctx.app.appendNotice("Areas and Spaces are available in Assistant mode (run simplex-agent assistant).");
+        return;
+    }
+    const catalog = (try refreshPlacesCatalog(ctx)) orelse {
+        try ctx.app.appendNotice("Unable to inspect Assistant places in this session.");
+        return;
+    };
+    const card = try places_mod.formatCatalogCard(ctx.allocator, catalog, ctx.app.activeFocusSlug());
+    defer ctx.allocator.free(card);
+    try ctx.app.setPlacesCatalog(catalog);
+    try ctx.app.appendNotice(card);
+}
+
+fn executeAreaCommand(ctx: Context, raw_arg: []const u8) error{OutOfMemory}!void {
+    if (!ctx.app.assistant_mode) {
+        try ctx.app.appendNotice("Areas are available in Assistant mode (run simplex-agent assistant).");
+        return;
+    }
+    const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
+    if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "list")) {
+        try executeAreasCommand(ctx);
+        return;
+    }
+
+    var it = std.mem.tokenizeAny(u8, trimmed, " \t");
+    const sub = it.next() orelse {
+        try executeAreasCommand(ctx);
+        return;
+    };
+    if (!std.ascii.eqlIgnoreCase(sub, "new")) {
+        try ctx.app.appendNotice("Usage: /area new <slug> [summary]  or  /area list");
+        return;
+    }
+
+    const slug = it.next() orelse {
+        try ctx.app.appendNotice("Usage: /area new <slug> [summary]  (example: /area new homelab Proxmox cluster and backups)");
+        return;
+    };
+    const rest_start = it.index;
+    const summary: ?[]const u8 = if (rest_start < trimmed.len) blk: {
+        const s = std.mem.trim(u8, trimmed[rest_start..], " \t\r\n");
+        break :blk if (s.len > 0) s else null;
+    } else null;
+
+    const io = ctx.io orelse {
+        try ctx.app.appendNotice("Cannot create area: filesystem I/O unavailable.");
+        return;
+    };
+    const asst_dir = ctx.assistant_dir_path orelse {
+        try ctx.app.appendNotice("Cannot create area: Assistant state directory unavailable.");
+        return;
+    };
+
+    const created_path = places_mod.createArea(ctx.allocator, io, asst_dir, slug, summary) catch |err| switch (err) {
+        error.InvalidSlug => {
+            try appendFormatted(ctx, "Invalid area slug \"{s}\". Use letters, numbers, '-' or '_' (starting with alphanumeric).", .{slug});
+            return;
+        },
+        error.AreaAlreadyExists => {
+            try appendFormatted(ctx, "Area \"{s}\" already exists under {s}/areas/{s}.", .{ slug, asst_dir, slug });
+            return;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try appendFormatted(ctx, "Could not create area \"{s}\": {s}", .{ slug, @errorName(err) });
+            return;
+        },
+    };
+    defer ctx.allocator.free(created_path);
+
+    if (try refreshPlacesCatalog(ctx)) |catalog| {
+        try ctx.app.setPlacesCatalog(catalog);
+    }
+    try appendFormatted(
+        ctx,
+        "Created area \"{s}\" at {s}\n- Briefing: {s}/AGENTS.md\n- Skills:   {s}/skills/\n\nUse /focus {s} or Ctrl+T -> Spaces to inspect.",
+        .{ slug, created_path, created_path, created_path, slug },
+    );
+}
+
+fn executeFocusCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!void {
+    if (!ctx.app.assistant_mode) {
+        try ctx.app.appendNotice("Soft focus lens is available in Assistant mode (run simplex-agent assistant).");
+        return;
+    }
+    const raw = maybe_arg orelse {
+        if (ctx.app.activeFocusSlug()) |slug| {
+            const p = ctx.app.activeFocusPath() orelse "";
+            try appendFormatted(ctx, "Active focus lens: {s} ({s}). Run /focus clear to remove.", .{ slug, p });
+        } else {
+            try ctx.app.appendNotice("No active focus lens. Run /focus <slug> (see /areas) or press f in Ctrl+T -> Spaces.");
+        }
+        return;
+    };
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(trimmed, "clear") or std.ascii.eqlIgnoreCase(trimmed, "none") or std.ascii.eqlIgnoreCase(trimmed, "off")) {
+        if (ctx.app.clearFocusPlace()) {
+            try ctx.app.appendNotice("Cleared soft focus lens.");
+        } else {
+            try ctx.app.appendNotice("No active focus lens.");
+        }
+        return;
+    }
+
+    const catalog = (try refreshPlacesCatalog(ctx)) orelse {
+        try ctx.app.appendNotice("Unable to discover Assistant places.");
+        return;
+    };
+    const found = catalog.find(trimmed) orelse {
+        try ctx.app.setPlacesCatalog(catalog);
+        try appendFormatted(ctx, "Unknown area or project \"{s}\". Run /areas to see available Spaces or /area new {s}.", .{ trimmed, trimmed });
+        return;
+    };
+    const slug_copy = try ctx.allocator.dupe(u8, found.slug);
+    defer ctx.allocator.free(slug_copy);
+    const path_copy = try ctx.allocator.dupe(u8, found.path);
+    defer ctx.allocator.free(path_copy);
+    const kind_label = found.kind.label();
+
+    try ctx.app.setPlacesCatalog(catalog);
+    try ctx.app.setFocusPlace(slug_copy, path_copy);
+    try appendFormatted(
+        ctx,
+        "Soft focus lens set to {s} ({s} at {s}). Other areas and projects remain accessible.",
+        .{ slug_copy, kind_label, path_copy },
+    );
 }
 
 fn executeDelegateCommand(ctx: Context, goal: []const u8) error{OutOfMemory}!void {
@@ -3126,4 +3301,51 @@ test "Assistant slash loops preview shell gates before arming and share inspect 
     try expectCommandOutput(ctx, "/loop soak Bake the release", "[[delegation:dlg_3]]");
     try expectCommandOutput(ctx, "/cancel #4", "Cancelled #4");
     try expectCommandOutput(ctx, "/wake list", "No armed or overdue wakes");
+}
+
+test "/area new, /areas, /focus, and area-scoped /learn manage ongoing areas without extra bots" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const asst_dir = try std.fs.path.join(allocator, &.{ root, "assistant" });
+    defer allocator.free(asst_dir);
+    try std.Io.Dir.cwd().createDirPath(io, asst_dir);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.assistant_mode = true;
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    const ctx: Context = .{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "test",
+        .model_name = "test",
+        .io = io,
+        .assistant_dir_path = asst_dir,
+        .launch_cwd = root,
+    };
+
+    try expectCommandOutput(ctx, "/area new homelab Proxmox cluster and backups", "Created area \"homelab\"");
+    try expectCommandOutput(ctx, "/areas", "homelab");
+    try expectCommandOutput(ctx, "/focus homelab", "Soft focus lens set to homelab");
+    try std.testing.expectEqualStrings("homelab", app.activeFocusSlug().?);
+
+    const learn_res = try tryExecute(ctx, "/learn Capture Proxmox backup check");
+    try std.testing.expect(learn_res == .prompt);
+    defer learn_res.prompt.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, learn_res.prompt.model_text, "homelab/skills/<name>/SKILL.md") != null);
+
+    try expectCommandOutput(ctx, "/focus clear", "Cleared soft focus lens.");
+    try std.testing.expect(app.activeFocusSlug() == null);
 }

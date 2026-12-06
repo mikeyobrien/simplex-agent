@@ -40,6 +40,7 @@ const assistant_e2e_mod = @import("assistant/e2e_test.zig");
 const os_timer = @import("assistant/os_timer.zig");
 const assistant_runner_mod = @import("assistant/runner.zig");
 const assistant_store_mod = @import("assistant/store.zig");
+const places_mod = @import("assistant/places.zig");
 const provider_mod = @import("providers/provider.zig");
 const screen_mod = @import("tui/screen.zig");
 const scroll_mod = @import("tui/scroll.zig");
@@ -204,6 +205,8 @@ const Runtime = struct {
     environ_map: ?*const std.process.Environ.Map = null,
     skills_override: ?skills_mod.DiscoverOptions = null,
     foreground_path: ?[]const u8 = null,
+    assistant_dir_path: ?[]const u8 = null,
+    launch_cwd: ?[]const u8 = null,
     terminal: ?*Terminal = null,
     editor_cmd_override: ?[]const u8 = null,
     app: *App,
@@ -698,7 +701,21 @@ const Runtime = struct {
             return;
         }
 
-        const model_payload = skill_expanded orelse raw_expanded;
+        const base_model_payload = skill_expanded orelse raw_expanded;
+        const focus_wrapped: ?[]u8 = if (self.app.assistant_mode) blk: {
+            const slug = self.app.activeFocusSlug() orelse break :blk null;
+            const place_path = self.app.activeFocusPath() orelse break :blk null;
+            const kind: places_mod.PlaceKind = if (self.app.places_catalog.findByPath(place_path)) |p| p.kind else .area;
+            const preamble = try std.fmt.allocPrint(
+                self.allocator,
+                "[Soft focus lens: {s} \"{s}\" at {s}. Read its AGENTS.md or skills on demand via readFile() when helpful; all other Places remain accessible.]\n\n{s}",
+                .{ kind.label(), slug, place_path, base_model_payload },
+            );
+            break :blk preamble;
+        } else null;
+        defer if (focus_wrapped) |buf| self.allocator.free(buf);
+
+        const model_payload = focus_wrapped orelse base_model_payload;
         const enqueued = self.worker.enqueueUserMessageWithImages(model_payload, self.app.pendingImages()) catch |err| switch (err) {
             error.EventLogWriteFailed => {
                 try self.app.appendNotice(chat_mod.log_write_message);
@@ -717,8 +734,8 @@ const Runtime = struct {
         }
 
         _ = try self.worker.pollCompletion(self.session, self.app);
-        const started = if (skill_expanded) |model_text|
-            try self.worker.startWithPrompt(self.io, self.session, self.app, self.provider, raw_expanded, model_text)
+        const started = if (focus_wrapped != null or skill_expanded != null)
+            try self.worker.startWithPrompt(self.io, self.session, self.app, self.provider, raw_expanded, model_payload)
         else
             try self.worker.start(self.io, self.session, self.app, self.provider);
         if (started) {
@@ -895,6 +912,8 @@ const Runtime = struct {
             .environ_map = self.environ_map,
             .skills_override = self.skills_override,
             .foreground_path = self.foreground_path,
+            .assistant_dir_path = self.assistant_dir_path,
+            .launch_cwd = self.launch_cwd,
         };
     }
 
@@ -1263,8 +1282,9 @@ fn composeSystemPrompt(
     base_prompt: []const u8,
     mcp_inventory: ?[]const u8,
     skills_inventory: ?[]const u8,
+    places_inventory: ?[]const u8,
 ) error{OutOfMemory}!?[]u8 {
-    if (mcp_inventory == null and skills_inventory == null) return null;
+    if (mcp_inventory == null and skills_inventory == null and places_inventory == null) return null;
     var prompt_buf: std.ArrayList(u8) = .empty;
     errdefer prompt_buf.deinit(allocator);
     try prompt_buf.appendSlice(allocator, base_prompt);
@@ -1273,6 +1293,10 @@ fn composeSystemPrompt(
         try prompt_buf.appendSlice(allocator, inv);
     }
     if (skills_inventory) |inv| {
+        try prompt_buf.appendSlice(allocator, "\n\n");
+        try prompt_buf.appendSlice(allocator, inv);
+    }
+    if (places_inventory) |inv| {
         try prompt_buf.appendSlice(allocator, "\n\n");
         try prompt_buf.appendSlice(allocator, inv);
     }
@@ -1541,6 +1565,11 @@ pub fn main(init: std.process.Init) !u8 {
     else
         null;
     defer if (assistant_dir) |dir| dir.close(io);
+    var assistant_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const assistant_dir_path: ?[]const u8 = if (assistant_dir) |dir|
+        assistant_dir_buf[0..try dir.realPath(io, &assistant_dir_buf)]
+    else
+        null;
     const foreground_dir = configured_workspace_dir orelse assistant_dir orelse std.Io.Dir.cwd();
     var foreground_buf: [std.fs.max_path_bytes]u8 = undefined;
     const foreground_path = if (assistant_mode)
@@ -1607,7 +1636,34 @@ pub fn main(init: std.process.Init) !u8 {
     const skills_inventory = try skills_mod.formatPromptInventory(allocator, discovered_skills);
     defer if (skills_inventory) |inv| allocator.free(inv);
 
-    const system_prompt_owned = try composeSystemPrompt(allocator, loaded_instructions.system_prompt, mcp_inventory, skills_inventory);
+    var initial_places: places_mod.PlaceCatalog = .{};
+    var initial_places_owned = true;
+    defer if (initial_places_owned) initial_places.deinit(allocator);
+    if (assistant_mode) {
+        var active_roots: []const []const u8 = &.{};
+        defer allocator.free(active_roots);
+        var initial_projection: ?assistant_store_mod.WorkProjection = if (maybe_assistant_runner) |*runner|
+            runner.store.workProjection() catch null
+        else
+            null;
+        defer if (initial_projection) |*proj| proj.deinit();
+        if (initial_projection) |proj| {
+            active_roots = delegation_ui_mod.buildProjectRoots(allocator, proj) catch &.{};
+        }
+        initial_places = try places_mod.discover(allocator, io, .{
+            .assistant_dir = assistant_dir_path,
+            .extra_project_roots = active_roots,
+            .launch_cwd = cwd_path,
+            .home_dir = init.environ_map.get("HOME"),
+        });
+    }
+    const places_inventory = if (assistant_mode)
+        try places_mod.formatPromptInventory(allocator, initial_places, null)
+    else
+        null;
+    defer if (places_inventory) |inv| allocator.free(inv);
+
+    const system_prompt_owned = try composeSystemPrompt(allocator, loaded_instructions.system_prompt, mcp_inventory, skills_inventory, places_inventory);
     defer if (system_prompt_owned) |p| allocator.free(p);
     const instruction_prompt = system_prompt_owned orelse loaded_instructions.system_prompt;
     const native_prompt = if (assistant_mode)
@@ -1682,6 +1738,10 @@ pub fn main(init: std.process.Init) !u8 {
     if (maybe_fork) |fork| {
         try session.attachFork(&app, fork);
     }
+    if (assistant_mode) {
+        try app.setPlacesCatalog(initial_places);
+        initial_places_owned = false;
+    }
     try session.attachJournal(&app, &journal);
 
     var worker = TurnWorker.init(allocator);
@@ -1729,6 +1789,8 @@ pub fn main(init: std.process.Init) !u8 {
             .auth_path = auth_path,
             .instruction_paths = loaded_instructions.paths,
             .foreground_path = foreground_path,
+            .assistant_dir_path = assistant_dir_path,
+            .launch_cwd = cwd_path,
             .config_paths = loaded_config.paths,
             .config_store = &config_store,
             .stats_registry_path = stats_registry_path,
@@ -3413,6 +3475,7 @@ test {
     std.testing.refAllDecls(codeshape_table_mod);
     std.testing.refAllDecls(codemode_mod);
     _ = @import("agent/workspace_diff.zig");
+    _ = @import("assistant/places.zig");
     std.testing.refAllDecls(commands_mod);
     std.testing.refAllDecls(composer_mod);
     std.testing.refAllDecls(config_mod);

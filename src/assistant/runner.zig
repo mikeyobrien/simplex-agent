@@ -6,6 +6,7 @@ const skills = @import("../skills.zig");
 pub const loop_presets = @import("loop_presets.zig");
 pub const ralph_import = @import("ralph_import.zig");
 const instructions = @import("../instructions.zig");
+const places_mod = @import("places.zig");
 const acp_worker = @import("acp_worker.zig");
 const concurrency = @import("concurrency.zig");
 const gates = @import("gates.zig");
@@ -49,7 +50,7 @@ pub const foreground_system_prompt =
     "and immediately acknowledge the handoff using the returned [[delegation:<id>]] reference token so control returns to the composer. " ++
     "Omit recipient or use 'main_thread' (alias 'main') to report in this conversation. Use 'user' for direct user review, or an existing delegation ID to send evidence to that delegation. " ++
     "You can also use recipient: 'delegation' (alias 'job') with recipientDelegationId set to that ID. " ++
-    "Use cwd to target a different directory (absolute or relative to the launch directory); omit it to work in the launch directory. " ++
+    "Use place (area or project slug from Places) or cwd to target a specific Place directory; omit both to work in the launch directory. " ++
     "Use isolation: 'worktree' for parallel code-editing delegations so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'readonly' for advisory audits (not enforced). " ++
     "For user-configured containers use isolation: {kind: 'container', profile: '<configured name>'}; never substitute a host boundary. " ++
     "Workers inherit the foreground model and effort unless you specify model: 'provider/model' or thinking: 'high' (reasoning effort, not display). Use delegate.models({ provider }) to find exact IDs and accepted effort options. agy worker selections are verified in a fresh ACP session before execution. " ++
@@ -1146,6 +1147,8 @@ pub const AssistantRunner = struct {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         var opts: store_mod.CreateJobOptions = .{ .goal = "" };
+        var resolved_place_cwd: ?[]u8 = null;
+        defer if (resolved_place_cwd) |p| allocator.free(p);
         var overrides: Overrides = .{};
         switch (args[0]) {
             .string => |s| opts.goal = s,
@@ -1186,6 +1189,22 @@ pub const AssistantRunner = struct {
                         return delegateStartTypeError(allocator, "cwd must be a non-empty directory path string");
                     }
                     opts.cwd = cv.string;
+                }
+                if (obj.get("place")) |pv| {
+                    if (pv != .string or std.mem.trim(u8, pv.string, " \t\r\n").len == 0 or std.mem.indexOfScalar(u8, pv.string, 0) != null) {
+                        return delegateStartTypeError(allocator, "place must be a non-empty area or project slug");
+                    }
+                    if (opts.cwd != null) {
+                        return delegateStartTypeError(allocator, "specify either place or cwd, not both");
+                    }
+                    resolved_place_cwd = try self.resolvePlacePath(allocator, pv.string);
+                    if (resolved_place_cwd == null) {
+                        return .{ .err = .{
+                            .message = try std.fmt.allocPrint(allocator, "unknown place '{s}': check Places in the prompt or run /areas", .{pv.string}),
+                            .is_type_error = true,
+                        } };
+                    }
+                    opts.cwd = resolved_place_cwd.?;
                 }
                 const recipient = obj.get("recipient");
                 if (recipient) |rv| {
@@ -1689,6 +1708,23 @@ pub const AssistantRunner = struct {
             error.NotLoggedIn => "ChatGPT workers require authentication. Run /login first.",
             else => null,
         };
+    }
+
+    fn resolvePlacePath(self: *AssistantRunner, allocator: Allocator, query: []const u8) error{OutOfMemory}!?[]u8 {
+        var asst_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const asst_path: ?[]const u8 = if (self.opts.assistant_dir) |dir| blk: {
+            const n = dir.realPath(self.io, &asst_buf) catch break :blk null;
+            break :blk asst_buf[0..n];
+        } else null;
+        const home = if (self.opts.environ_map) |env| env.get("HOME") else null;
+        const catalog = try places_mod.discover(allocator, self.io, .{
+            .assistant_dir = asst_path,
+            .launch_cwd = self.opts.default_cwd,
+            .home_dir = home,
+        });
+        defer catalog.deinit(allocator);
+        const found = catalog.find(query) orelse return null;
+        return try allocator.dupe(u8, found.path);
     }
 
     fn createJobWithOverrides(self: *AssistantRunner, options: store_mod.CreateJobOptions, overrides: Overrides) !store_mod.AuthorizedRef {
