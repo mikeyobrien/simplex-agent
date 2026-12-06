@@ -223,6 +223,20 @@ const proactive_compact_bytes: usize = 512 * 1024;
 const tool_trim_threshold_bytes: usize = 512;
 const tool_trim_preview_bytes: usize = 240;
 
+const NativeReplyKind = enum {
+    tool_calls,
+    retry_empty,
+    prose,
+    empty,
+
+    fn classify(response: ChatResponse, has_parked_items: bool, empty_reply_retries: usize) NativeReplyKind {
+        if (response.tool_calls.len > 0) return .tool_calls;
+        if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) return .prose;
+        if (!has_parked_items and empty_reply_retries < max_empty_reply_retries) return .retry_empty;
+        return .empty;
+    }
+};
+
 fn totalWorkingBytes(working: []const OwnedMessage) usize {
     var total: usize = 0;
     for (working) |msg| {
@@ -472,13 +486,15 @@ const ActiveTurn = struct {
         self.mutex.lockUncancelable(self.io);
         {
             defer self.mutex.unlock(self.io);
-            self.ui_updates.append(self.allocator, update) catch {
-                update.deinit(self.allocator);
-                return false;
-            };
+            self.appendUiUpdateLocked(update) catch return false;
         }
         WakePipe.notifyFd(self.notify_write_fd);
         return true;
+    }
+
+    fn appendUiUpdateLocked(self: *ActiveTurn, update: UiUpdate) error{OutOfMemory}!void {
+        errdefer update.deinit(self.allocator);
+        try self.ui_updates.append(self.allocator, update);
     }
 
     fn noteFirstTokenLocked(self: *ActiveTurn, chunk_len: usize) void {
@@ -498,17 +514,14 @@ const ActiveTurn = struct {
             defer self.mutex.unlock(self.io);
             self.noteFirstTokenLocked(chunk.len);
             if (!self.notified_thinking) {
-                self.ui_updates.append(self.allocator, .thinking_started) catch return false;
+                self.appendUiUpdateLocked(.thinking_started) catch return false;
                 self.notified_thinking = true;
                 should_notify = true;
             }
             if (chunk.len > 0) {
                 const maybe_prefix = self.reasoning_stream.appendAndTakePrefix(self.allocator, chunk) catch return false;
-                if (maybe_prefix) |copy| {
-                    self.ui_updates.append(self.allocator, .{ .reasoning_prefix = copy }) catch {
-                        self.allocator.free(copy);
-                        return false;
-                    };
+                if (maybe_prefix) |prefix| {
+                    self.appendUiUpdateLocked(.{ .reasoning_prefix = prefix }) catch return false;
                     should_notify = true;
                 }
             }
@@ -523,37 +536,39 @@ const ActiveTurn = struct {
         const self: *ActiveTurn = @ptrCast(@alignCast(ctx));
         if (self.cancelled.load(.acquire)) return false;
 
+        self.publishTextDelta(chunk, self.journal == null) catch return false;
+        return !self.cancelled.load(.acquire);
+    }
+
+    pub fn onAcpMessageDelta(self: *ActiveTurn, chunk: []const u8) void {
+        if (self.cancelled.load(.acquire) or chunk.len == 0) return;
+
+        self.publishTextDelta(chunk, true) catch return;
+    }
+
+    fn publishTextDelta(self: *ActiveTurn, chunk: []const u8, stream_prose: bool) error{OutOfMemory}!void {
         var should_notify = false;
         self.mutex.lockUncancelable(self.io);
         {
             defer self.mutex.unlock(self.io);
             self.noteFirstTokenLocked(chunk.len);
             if (self.notified_thinking or self.reasoning_stream.bytes.items.len > 0) {
-                const reasoning_copy = self.allocator.dupe(u8, self.reasoning_stream.bytes.items) catch return false;
-                self.ui_updates.append(self.allocator, .{ .finish_reasoning = reasoning_copy }) catch {
-                    self.allocator.free(reasoning_copy);
-                    return false;
-                };
+                const reasoning = try self.allocator.dupe(u8, self.reasoning_stream.bytes.items);
+                try self.appendUiUpdateLocked(.{ .finish_reasoning = reasoning });
                 self.reasoning_stream.reset();
                 self.notified_thinking = false;
                 should_notify = true;
             }
-            const maybe_prefix = if (self.journal == null)
-                self.text_stream.appendAndTakePrefix(self.allocator, chunk) catch return false
-            else
-                null;
-            if (maybe_prefix) |copy| {
-                self.ui_updates.append(self.allocator, .{ .stream_prefix = copy }) catch {
-                    self.allocator.free(copy);
-                    return false;
-                };
-                should_notify = true;
+            if (stream_prose) {
+                if (try self.text_stream.appendAndTakePrefix(self.allocator, chunk)) |prefix| {
+                    try self.appendUiUpdateLocked(.{ .stream_prefix = prefix });
+                    should_notify = true;
+                }
             }
         }
         if (should_notify) {
             WakePipe.notifyFd(self.notify_write_fd);
         }
-        return !self.cancelled.load(.acquire);
     }
 
     fn takeUiUpdates(self: *ActiveTurn, allocator: std.mem.Allocator) error{OutOfMemory}![]UiUpdate {
@@ -836,6 +851,46 @@ const ActiveTurn = struct {
         if (!self.pushUiUpdate(.{ .finish_stream = prose })) return error.OutOfMemory;
     }
 
+    fn startToolExecution(self: *ActiveTurn, call: ToolCall, reply: ?event_log.Offset) TurnError!?tools_mod.ToolJournal {
+        const journal: ?tools_mod.ToolJournal = if (self.journal) |writer| .{
+            .writer = writer,
+            .execution = try writer.append(.{ .execution = .{ .reply = reply.? } }),
+        } else null;
+
+        const start_card = try tools_mod.makeRunningCard(self.allocator, self.io, call);
+        if (!self.pushUiUpdate(.{ .tool_started = start_card })) return error.OutOfMemory;
+        return journal;
+    }
+
+    fn appendAssistantReply(
+        self: *ActiveTurn,
+        working: *std.ArrayList(OwnedMessage),
+        response: ChatResponse,
+    ) error{OutOfMemory}!void {
+        const message = blk: {
+            const content = try self.allocator.dupe(u8, response.text);
+            errdefer self.allocator.free(content);
+            const reasoning = if (response.reasoning) |text|
+                (if (text.len > 0) try self.allocator.dupe(u8, text) else null)
+            else
+                null;
+            errdefer if (reasoning) |text| self.allocator.free(text);
+            const calls = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls);
+            break :blk OwnedMessage.createWithReasoning(self.allocator, .assistant, content, reasoning, calls, null, null);
+        };
+        try self.appendTurnMessage(working, try message);
+    }
+
+    fn appendWorkingPrompt(
+        self: *ActiveTurn,
+        working: *std.ArrayList(OwnedMessage),
+        prompt: []u8,
+    ) error{OutOfMemory}!void {
+        const message = try OwnedMessage.create(self.allocator, .user, prompt, &.{}, null, null);
+        errdefer message.deinit(self.allocator);
+        try working.append(self.allocator, message);
+    }
+
     fn executeParkCall(
         self: *ActiveTurn,
         working: *std.ArrayList(OwnedMessage),
@@ -845,13 +900,7 @@ const ActiveTurn = struct {
     ) TurnError!void {
         if (self.cancelled.load(.acquire)) return error.Cancelled;
 
-        const journal: ?tools_mod.ToolJournal = if (self.journal) |writer| .{
-            .writer = writer,
-            .execution = try writer.append(.{ .execution = .{ .reply = reply.? } }),
-        } else null;
-
-        const start_card = try tools_mod.makeRunningCard(self.allocator, self.io, call);
-        if (!self.pushUiUpdate(.{ .tool_started = start_card })) return error.OutOfMemory;
+        const journal = try self.startToolExecution(call, reply);
 
         const exec = try tools_mod.executeParkToolCall(
             self.allocator,
@@ -949,19 +998,13 @@ const ActiveTurn = struct {
         const code = (try codemode_mod.extractCodemodeCode(self.allocator, call.arguments)).?;
         defer self.allocator.free(code);
 
-        const exec_off: ?event_log.Offset = if (self.journal) |writer|
-            try writer.append(.{ .execution = .{ .reply = reply.? } })
-        else
-            null;
-
-        const start_card = try tools_mod.makeRunningCard(self.allocator, self.io, call);
-        if (!self.pushUiUpdate(.{ .tool_started = start_card })) return error.OutOfMemory;
+        const journal = try self.startToolExecution(call, reply);
 
         const exec_res = try codemode_mod.execute(self.allocator, self.io, code, .{
             .workspace = if (self.journal) |writer| writer.execution_workspace else null,
             .environ_map = self.environ_map,
             .journal = self.journal,
-            .execution_offset = exec_off,
+            .execution_offset = if (journal) |entry| entry.execution else null,
             .jobs = &self.jobs,
             .call_id = call.id,
             .cancelled = &self.cancelled,
@@ -976,9 +1019,9 @@ const ActiveTurn = struct {
         });
         defer exec_res.deinit(self.allocator);
 
-        if (self.journal) |writer| {
-            _ = try writer.append(.{ .execution_result = .{
-                .execution = exec_off.?,
+        if (journal) |entry| {
+            _ = try entry.writer.append(.{ .execution_result = .{
+                .execution = entry.execution,
                 .value = exec_res.value,
                 .failed = exec_res.failed,
                 .invoked_recall = exec_res.invoked_recall,
@@ -1003,14 +1046,55 @@ const ActiveTurn = struct {
             .outcome_hash = LoopGuard.hashOutcome(exec_res.failed, output_json),
         };
         const action = loop_guard.recordStep(sig, exec_res.failed);
-        if (action.nudgeText()) |nudge| {
+        try self.appendToolResultWithNudge(working, call, output_json, action.nudgeText());
+        return action;
+    }
+
+    fn appendToolResultWithNudge(
+        self: *ActiveTurn,
+        working: *std.ArrayList(OwnedMessage),
+        call: ToolCall,
+        output_json: []const u8,
+        maybe_nudge: ?[]const u8,
+    ) TurnError!void {
+        if (maybe_nudge) |nudge| {
             const combined = try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ output_json, nudge });
             defer self.allocator.free(combined);
             try self.appendToolResultMessage(working, call, combined);
         } else {
             try self.appendToolResultMessage(working, call, output_json);
         }
-        return action;
+    }
+
+    fn dispatchToolReply(
+        self: *ActiveTurn,
+        working: *std.ArrayList(OwnedMessage),
+        calls: []const ToolCall,
+        reply: ?event_log.Offset,
+        parking_lot: *tools_mod.ParkingLot,
+        loop_guard: *LoopGuard,
+    ) TurnError!GuardAction {
+        const first_call = calls[0];
+        if (try codemodeValidationError(self.allocator, calls)) |err_json| {
+            defer self.allocator.free(err_json);
+            const sig = StepSig{
+                .call_hash = LoopGuard.hashCall(first_call.name, first_call.arguments),
+                .outcome_hash = LoopGuard.hashOutcome(true, err_json),
+            };
+            const action = loop_guard.recordStep(sig, true);
+            try self.appendToolResultWithNudge(working, first_call, err_json, action.nudgeText());
+            for (calls[1..]) |call| {
+                try self.appendToolResultMessage(working, call, err_json);
+            }
+            return action;
+        }
+
+        if (std.mem.eql(u8, first_call.name, "codemode")) {
+            return self.executeCodemodeCall(working, first_call, reply, loop_guard);
+        }
+
+        try self.executeParkCall(working, parking_lot, first_call, reply);
+        return .none;
     }
 
     fn makeNoticeResponse(self: *const ActiveTurn, model_name: []const u8, text: []const u8) error{OutOfMemory}!ChatResponse {
@@ -1025,6 +1109,27 @@ const ActiveTurn = struct {
 
     pub fn makeParkingLimitResponse(self: *const ActiveTurn, model_name: []const u8) error{OutOfMemory}!ChatResponse {
         return self.makeNoticeResponse(model_name, parking_limit_message);
+    }
+
+    fn requestNativeReply(self: *ActiveTurn, wire: []const Message) ChatProvider.Error!ChatResponse {
+        if (self.cancelled.load(.acquire)) return error.Cancelled;
+        self.last_error_detail.clear();
+        self.publishHandoffNotices();
+        return self.provider.complete(self.allocator, self.io, .{
+            .messages = wire,
+            .tools = self.tools,
+            .reasoning_effort = self.reasoning_effort,
+            .include_reasoning_summary = true,
+            .stream_sink = .{
+                .ctx = self,
+                .onDelta = ActiveTurn.onStreamDelta,
+            },
+            .reasoning_sink = .{
+                .ctx = self,
+                .onDelta = ActiveTurn.onReasoningDelta,
+            },
+            .error_detail = &self.last_error_detail,
+        });
     }
 
     fn runLoop(self: *ActiveTurn, model_calls: *usize) TurnError!ChatResponse {
@@ -1076,24 +1181,7 @@ const ActiveTurn = struct {
             const wire = try toWireMessages(self.allocator, self.system_prompt, working.items);
             defer self.allocator.free(wire);
 
-            if (self.cancelled.load(.acquire)) return error.Cancelled;
-            self.last_error_detail.clear();
-            self.publishHandoffNotices();
-            const response = self.provider.complete(self.allocator, self.io, .{
-                .messages = wire,
-                .tools = self.tools,
-                .reasoning_effort = self.reasoning_effort,
-                .include_reasoning_summary = true,
-                .stream_sink = .{
-                    .ctx = self,
-                    .onDelta = ActiveTurn.onStreamDelta,
-                },
-                .reasoning_sink = .{
-                    .ctx = self,
-                    .onDelta = ActiveTurn.onReasoningDelta,
-                },
-                .error_detail = &self.last_error_detail,
-            }) catch |err| {
+            const response = self.requestNativeReply(wire) catch |err| {
                 if (err == error.InvalidResponse and
                     overflow_compactions < max_overflow_compactions and
                     provider_mod.isContextOverflowError(self.last_error_detail.slice()))
@@ -1113,153 +1201,58 @@ const ActiveTurn = struct {
             var keep_response = false;
             defer if (!keep_response) response.deinit(self.allocator);
             if (self.cancelled.load(.acquire)) return error.Cancelled;
-            if (response.tool_calls.len > 0) {
+            const has_parked_items = parking_lot.count() > 0;
+            const kind = NativeReplyKind.classify(response, has_parked_items, empty_reply_retries);
+            if (kind == .tool_calls) {
                 try validateAndRecordCallIds(self.allocator, &used_call_ids, response.tool_calls);
             }
-            const lot_non_empty = parking_lot.count() > 0;
-            const trimmed_text = std.mem.trim(u8, response.text, " \t\r\n");
-            const is_empty_reply = response.tool_calls.len == 0 and trimmed_text.len == 0;
-            const retry_empty = is_empty_reply and !lot_non_empty and empty_reply_retries < max_empty_reply_retries;
-            const is_final = if (response.tool_calls.len == 0 and !lot_non_empty and !retry_empty)
-                self.tryBeginCloseIfInboxEmpty()
-            else
-                false;
+            const is_final = switch (kind) {
+                .prose, .empty => !has_parked_items and self.tryBeginCloseIfInboxEmpty(),
+                .tool_calls, .retry_empty => false,
+            };
             const inbox_waiting = !is_final and self.hasPendingInbox();
             const reply = try self.recordReply(response, reply_elapsed_ms, reply_ttft_ms, is_final);
-
-            if (response.tool_calls.len == 0) {
-                if (is_final) {
-                    keep_response = true;
-                    return response;
-                }
-
-                try self.flushInterimReasoning(response.reasoning);
-                if (retry_empty) {
-                    empty_reply_retries += 1;
-                    if (inbox_waiting) {
-                        if (try self.drainInboxInto(&working)) {
-                            loop_guard.reset();
-                            empty_reply_retries = 0;
-                        }
-                    } else if (empty_reply_retries == 2) {
-                        const nudge = try self.allocator.dupe(u8, empty_reply_nudge_text);
-                        errdefer self.allocator.free(nudge);
-                        const msg = try OwnedMessage.create(self.allocator, .user, nudge, &.{}, null, null);
-                        errdefer msg.deinit(self.allocator);
-                        try working.append(self.allocator, msg);
-                    }
-                    continue;
-                }
-                if (trimmed_text.len > 0) {
-                    try self.flushInterimProse(response.text);
-                    const content = try self.allocator.dupe(u8, response.text);
-                    errdefer self.allocator.free(content);
-                    const reasoning_copy = if (response.reasoning) |r|
-                        (if (r.len > 0) try self.allocator.dupe(u8, r) else null)
-                    else
-                        null;
-                    try self.appendTurnMessage(&working, try OwnedMessage.createWithReasoning(self.allocator, .assistant, content, reasoning_copy, &.{}, null, null));
-                }
-                if (inbox_waiting) {
-                    if (try self.drainInboxInto(&working)) {
-                        loop_guard.reset();
-                        empty_reply_retries = 0;
-                    }
-                }
-                if (lot_non_empty) {
-                    parking_nudges += 1;
-                    if (parking_nudges > max_parking_nudges) break;
-                    const reminder = try parking_lot.formatUnfinishedPrompt(self.allocator);
-                    const msg = try OwnedMessage.create(self.allocator, .user, reminder, &.{}, null, null);
-                    errdefer msg.deinit(self.allocator);
-                    try working.append(self.allocator, msg);
-                }
-                continue;
+            if (is_final) {
+                keep_response = true;
+                return response;
             }
-            parking_nudges = 0;
-            empty_reply_retries = 0;
 
+            if (kind == .tool_calls) {
+                parking_nudges = 0;
+                empty_reply_retries = 0;
+            }
             try self.flushInterimReasoning(response.reasoning);
-            try self.flushInterimProse(response.text);
+            if (kind == .tool_calls or kind == .prose) {
+                try self.flushInterimProse(response.text);
+                try self.appendAssistantReply(&working, response);
+            }
+            if (kind == .tool_calls) {
+                const action = try self.dispatchToolReply(&working, response.tool_calls, reply, &parking_lot, &loop_guard);
+                if (action.abortMessage()) |message| return self.makeNoticeResponse(response.model, message);
+                continue;
+            }
 
-            const assistant: OwnedMessage = blk: {
-                const content = try self.allocator.dupe(u8, response.text);
-                errdefer self.allocator.free(content);
-                const reasoning_copy = if (response.reasoning) |r|
-                    (if (r.len > 0) try self.allocator.dupe(u8, r) else null)
-                else
-                    null;
-                errdefer if (reasoning_copy) |r| self.allocator.free(r);
-                const calls_copy = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls);
-                break :blk try OwnedMessage.createWithReasoning(self.allocator, .assistant, content, reasoning_copy, calls_copy, null, null);
-            };
-            try self.appendTurnMessage(&working, assistant);
-
-            if (try codemodeValidationError(self.allocator, response.tool_calls)) |err_json| {
-                defer self.allocator.free(err_json);
-                const first_call = response.tool_calls[0];
-                const sig = StepSig{
-                    .call_hash = LoopGuard.hashCall(first_call.name, first_call.arguments),
-                    .outcome_hash = LoopGuard.hashOutcome(true, err_json),
-                };
-                const action = loop_guard.recordStep(sig, true);
-                const maybe_nudge = action.nudgeText();
-                for (response.tool_calls, 0..) |call, call_idx| {
-                    if (call_idx == 0 and maybe_nudge != null) {
-                        const combined = try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ err_json, maybe_nudge.? });
-                        defer self.allocator.free(combined);
-                        try self.appendToolResultMessage(&working, call, combined);
-                    } else {
-                        try self.appendToolResultMessage(&working, call, err_json);
-                    }
+            if (kind == .retry_empty) empty_reply_retries += 1;
+            if (inbox_waiting) {
+                if (try self.drainInboxInto(&working)) {
+                    loop_guard.reset();
+                    empty_reply_retries = 0;
                 }
-                if (action.abortMessage()) |message| return self.makeNoticeResponse(response.model, message);
-                continue;
             }
-
-            const call = response.tool_calls[0];
-            if (std.mem.eql(u8, call.name, "codemode")) {
-                const action = try self.executeCodemodeCall(&working, call, reply, &loop_guard);
-                if (action.abortMessage()) |message| return self.makeNoticeResponse(response.model, message);
-                continue;
+            if (kind == .retry_empty) {
+                if (!inbox_waiting and empty_reply_retries == 2) {
+                    const nudge = try self.allocator.dupe(u8, empty_reply_nudge_text);
+                    try self.appendWorkingPrompt(&working, nudge);
+                }
+            } else if (has_parked_items) {
+                parking_nudges += 1;
+                if (parking_nudges > max_parking_nudges) break;
+                const reminder = try parking_lot.formatUnfinishedPrompt(self.allocator);
+                try self.appendWorkingPrompt(&working, reminder);
             }
-
-            try self.executeParkCall(&working, &parking_lot, call, reply);
         }
 
         return self.makeParkingLimitResponse("simplex");
-    }
-
-    pub fn onAcpMessageDelta(self: *ActiveTurn, chunk: []const u8) void {
-        if (self.cancelled.load(.acquire) or chunk.len == 0) return;
-
-        var should_notify = false;
-        self.mutex.lockUncancelable(self.io);
-        {
-            defer self.mutex.unlock(self.io);
-            self.noteFirstTokenLocked(chunk.len);
-            if (self.notified_thinking or self.reasoning_stream.bytes.items.len > 0) {
-                const reasoning_copy = self.allocator.dupe(u8, self.reasoning_stream.bytes.items) catch return;
-                self.ui_updates.append(self.allocator, .{ .finish_reasoning = reasoning_copy }) catch {
-                    self.allocator.free(reasoning_copy);
-                    return;
-                };
-                self.reasoning_stream.reset();
-                self.notified_thinking = false;
-                should_notify = true;
-            }
-            const maybe_prefix = self.text_stream.appendAndTakePrefix(self.allocator, chunk) catch return;
-            if (maybe_prefix) |copy| {
-                self.ui_updates.append(self.allocator, .{ .stream_prefix = copy }) catch {
-                    self.allocator.free(copy);
-                    return;
-                };
-                should_notify = true;
-            }
-        }
-        if (should_notify) {
-            WakePipe.notifyFd(self.notify_write_fd);
-        }
     }
 
     fn freeAcceptedHandoffs(self: *ActiveTurn) void {
@@ -2430,6 +2423,19 @@ test "malformed, unknown, batched, and reused codemode calls never start a scrip
     try std.testing.expectEqual(@as(usize, 4), fake.recordedCount());
     try std.testing.expectEqualStrings("Recovered after validation errors.", app.copyLatest().?);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched", .{}));
+
+    const recovery_request = fake.recordedMessages(3);
+    const batch_results = recovery_request[recovery_request.len - 2 ..];
+    try std.testing.expectEqual(Role.tool, batch_results[0].role);
+    try std.testing.expectEqualStrings("batch_a", batch_results[0].tool_call_id.?);
+    try std.testing.expect(std.mem.indexOf(u8, batch_results[0].content, "batched tool calls are not allowed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, batch_results[0].content, "[loop-guard]") != null);
+    try std.testing.expectEqual(Role.tool, batch_results[1].role);
+    try std.testing.expectEqualStrings("batch_b", batch_results[1].tool_call_id.?);
+    try std.testing.expectEqualStrings(
+        "{\"error\":\"batched tool calls are not allowed; call codemode or park at most once per reply\"}",
+        batch_results[1].content,
+    );
 
     const reused_steps = [_]provider_mod.ScriptedChatProvider.Step{
         .{ .tool_calls = .{ .text = "", .tool_calls = &.{.{ .id = "dup_turn_id", .name = "codemode", .arguments = "{\"code\":\"return 1;\"}" }} } },
