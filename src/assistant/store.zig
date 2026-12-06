@@ -1359,31 +1359,7 @@ pub const Store = struct {
         if (reschedule or iteration or workflow_input.wake != null or workflow_input.loop_spec != null or
             workflow_input.caps != null or workflow_input.gates.len != 0)
         {
-            const ceilings: RunawayCaps = .{
-                .max_reschedules = 64,
-                .max_iterations = 50,
-                .max_runtime_ms = null,
-                .expires_at_ms = null,
-            };
-            const requested = workflow_input.caps orelse if (root != null) ceilings else if (activeLoop(workflow_input)) |loop| RunawayCaps{
-                .max_iterations = loop.max_iterations,
-                .max_runtime_ms = loop.max_runtime_ms,
-            } else RunawayCaps{};
-            var budget: LineageBudget = if (root) |job| self.lineageBudgetLocked(job, now_ms) else .{ .caps = ceilings };
-            budget.caps = budget.caps.tighten(requested);
-            if (workflow_input.loop_spec) |loop| {
-                budget.caps.max_iterations = @min(budget.caps.max_iterations, loop.max_iterations);
-                budget.caps.max_runtime_ms = RunawayCaps.tightenOpt(budget.caps.max_runtime_ms, loop.max_runtime_ms);
-            }
-            if (budget.caps.max_runtime_ms) |limit| if (limit < 0) return error.InvalidLineageCaps;
-            if (parent) |job| {
-                if (job.cap_blocker != null) return error.LineageCapReached;
-                if (budget.exceeded(now_ms, reschedule, iteration)) |cap| {
-                    if (persist) try self.escalateCapLocked(job.id, cap, budget, now_ms, "");
-                    return error.LineageCapReached;
-                }
-            }
-            workflow_input.caps = budget.caps;
+            try self.resolveLineageCapsLocked(parent, root, now_ms, reschedule, iteration, persist, &workflow_input);
         }
 
         const state_file = if (activeLoop(workflow_input)) |spec| if (spec.state_file.len == 0)
@@ -1407,22 +1383,7 @@ pub const Store = struct {
                 }
             }
         }
-        if (workflow_input.wake) |wake| {
-            const trigger = wake.trigger;
-            if (trigger.idle_for_ms) |idle| if (idle < 0) return error.InvalidIdlePolicy;
-            if (trigger.max_defer_ms) |limit| if (limit < 0) return error.InvalidIdlePolicy;
-            if (trigger.watch) |watch| {
-                if (watch.cmd.len == 0 or std.mem.indexOfScalar(u8, watch.cmd, 0) != null or
-                    watch.interval_ms <= 0 or watch.timeout_ms <= 0 or watch.probe_timeout_ms == 0) return error.InvalidWatchProbe;
-            }
-            if (trigger.barrier) |barrier| {
-                if (barrier.after.len == 0 or barrier.after.len > max_barrier_dependencies) return error.InvalidWakeBarrier;
-                for (barrier.after) |id| {
-                    const dep = self.findJobIndexLocked(id) orelse return error.UnknownWakeDependency;
-                    if (!self.jobs.items[dep].authorized) return error.UnknownWakeDependency;
-                }
-            }
-        }
+        if (workflow_input.wake) |wake| try self.validateWakeTriggerLocked(wake);
 
         const clean_goal = try sanitizePublicText(self.allocator, if (workflow_input.handoff_packet) |packet| packet.goal else opts.goal);
         errdefer self.allocator.free(clean_goal);
@@ -1464,18 +1425,7 @@ pub const Store = struct {
         const boundary_spec = if (loop) |spec| spec.mutableBoundary() else opts.boundary orelse isolation.Boundary.Spec{ .kind = opts.isolation };
         if (!boundary_spec.valid()) return error.InvalidBoundarySpec;
         if (opts.parent_rev != null) {
-            const job = parent.?;
-            const source = job.boundary.spec();
-            const same_boundary = source.kind == boundary_spec.kind and
-                std.mem.eql(u8, source.profile orelse "", boundary_spec.profile orelse "");
-            const local_readonly = boundary_spec.kind == .readonly and (source.kind == .shared or source.kind == .worktree);
-            if (!same_boundary and !local_readonly) return error.WakeBoundaryExpansion;
-            if ((job.target == null) != (target == null)) return error.WakeBoundaryExpansion;
-            if (job.target) |source_target| {
-                if (!std.mem.eql(u8, source_target.repo, target.?.repo) or
-                    !std.mem.eql(u8, source_target.subdir, target.?.subdir) or
-                    !std.mem.eql(u8, source_target.baseCommit orelse "", target.?.baseCommit orelse "")) return error.WakeBoundaryExpansion;
-            }
+            try validateWakeBoundaryInheritance(parent.?, target, boundary_spec);
         }
         const owned_target = if (target) |value| try value.clone(self.allocator) else null;
         errdefer if (owned_target) |value| value.deinit(self.allocator);
@@ -1540,6 +1490,79 @@ pub const Store = struct {
         if (persist) self.bumpVersion();
 
         return .{ .id = ref_id, .numeric_id = numeric_id, .title = ref_title, .state = rec.state, .run_after_ms = if (rec.workflow.wake) |wake| wake.trigger.run_after_ms else null };
+    }
+
+    fn resolveLineageCapsLocked(
+        self: *Store,
+        parent: ?*const JobRecord,
+        root: ?*const JobRecord,
+        now_ms: i64,
+        reschedule: bool,
+        iteration: bool,
+        persist: bool,
+        workflow_input: *WorkflowSpec,
+    ) !void {
+        const ceilings: RunawayCaps = .{
+            .max_reschedules = 64,
+            .max_iterations = 50,
+            .max_runtime_ms = null,
+            .expires_at_ms = null,
+        };
+        const requested = workflow_input.caps orelse if (root != null) ceilings else if (activeLoop(workflow_input.*)) |loop| RunawayCaps{
+            .max_iterations = loop.max_iterations,
+            .max_runtime_ms = loop.max_runtime_ms,
+        } else RunawayCaps{};
+
+        var budget: LineageBudget = if (root) |job| self.lineageBudgetLocked(job, now_ms) else .{ .caps = ceilings };
+        budget.caps = budget.caps.tighten(requested);
+        if (workflow_input.loop_spec) |loop| {
+            budget.caps.max_iterations = @min(budget.caps.max_iterations, loop.max_iterations);
+            budget.caps.max_runtime_ms = RunawayCaps.tightenOpt(budget.caps.max_runtime_ms, loop.max_runtime_ms);
+        }
+        if (budget.caps.max_runtime_ms) |limit| if (limit < 0) return error.InvalidLineageCaps;
+        if (parent) |job| {
+            if (job.cap_blocker != null) return error.LineageCapReached;
+            if (budget.exceeded(now_ms, reschedule, iteration)) |cap| {
+                if (persist) try self.escalateCapLocked(job.id, cap, budget, now_ms, "");
+                return error.LineageCapReached;
+            }
+        }
+        workflow_input.caps = budget.caps;
+    }
+
+    fn validateWakeTriggerLocked(self: *const Store, wake: WakeSpec) !void {
+        const trigger = wake.trigger;
+        if (trigger.idle_for_ms) |idle| if (idle < 0) return error.InvalidIdlePolicy;
+        if (trigger.max_defer_ms) |limit| if (limit < 0) return error.InvalidIdlePolicy;
+        if (trigger.watch) |watch| {
+            if (watch.cmd.len == 0 or std.mem.indexOfScalar(u8, watch.cmd, 0) != null or
+                watch.interval_ms <= 0 or watch.timeout_ms <= 0 or watch.probe_timeout_ms == 0) return error.InvalidWatchProbe;
+        }
+        if (trigger.barrier) |barrier| {
+            if (barrier.after.len == 0 or barrier.after.len > max_barrier_dependencies) return error.InvalidWakeBarrier;
+            for (barrier.after) |id| {
+                const dep = self.findJobIndexLocked(id) orelse return error.UnknownWakeDependency;
+                if (!self.jobs.items[dep].authorized) return error.UnknownWakeDependency;
+            }
+        }
+    }
+
+    fn validateWakeBoundaryInheritance(
+        parent: *const JobRecord,
+        target: ?isolation.Target,
+        boundary_spec: isolation.Boundary.Spec,
+    ) !void {
+        const source = parent.boundary.spec();
+        const same_boundary = source.kind == boundary_spec.kind and
+            std.mem.eql(u8, source.profile orelse "", boundary_spec.profile orelse "");
+        const local_readonly = boundary_spec.kind == .readonly and (source.kind == .shared or source.kind == .worktree);
+        if (!same_boundary and !local_readonly) return error.WakeBoundaryExpansion;
+        if ((parent.target == null) != (target == null)) return error.WakeBoundaryExpansion;
+        if (parent.target) |source_target| {
+            if (!std.mem.eql(u8, source_target.repo, target.?.repo) or
+                !std.mem.eql(u8, source_target.subdir, target.?.subdir) or
+                !std.mem.eql(u8, source_target.baseCommit orelse "", target.?.baseCommit orelse "")) return error.WakeBoundaryExpansion;
+        }
     }
 
     const max_barrier_dependencies = 32;
@@ -1718,9 +1741,50 @@ pub const Store = struct {
         return deadline;
     }
 
+    fn probeAt(job: *const JobRecord, index: ?usize) ?ProbeRecord {
+        const idx = index orelse return null;
+        return job.events.items[idx].workflow.?.wake_probe;
+    }
+
     fn lastProbe(job: *const JobRecord) ?ProbeRecord {
-        const index = job.last_probe_index orelse return null;
-        return job.events.items[index].workflow.?.wake_probe;
+        return probeAt(job, job.last_probe_index);
+    }
+
+    fn lastProbeEvidence(job: *const JobRecord) ?[]const u8 {
+        const probe = probeAt(job, job.last_probe_evidence_index) orelse return null;
+        return probe.evidence;
+    }
+
+    fn classifyWatchProbe(
+        spec: WatchProbeSpec,
+        result: ProbeRecord,
+        previous: ?ProbeRecord,
+        baseline: ?ProbeRecord,
+        last_evidence: ?ProbeRecord,
+        now_ms: i64,
+        deadline_ms: i64,
+    ) ProbeRecord {
+        var probe = result;
+        probe.probe_count = (if (previous) |last| last.probe_count else @as(u64, 0)) +| 1;
+        probe.next_probe_ms = now_ms +| @max(spec.interval_ms, WatchProbeSpec.min_interval_ms);
+        if (probe.timed_out or probe.execution_error != null) return probe;
+
+        const exit_changed = if (baseline) |last| probe.exit_code != last.exit_code else false;
+        const output_changed = if (baseline) |last| !std.mem.eql(u8, last.output_hash orelse "", probe.output_hash orelse "") else false;
+        probe.changed = exit_changed or output_changed;
+        if (now_ms < deadline_ms) {
+            if (spec.expect_exit != null and probe.exit_code == spec.expect_exit) {
+                probe.match = .watch_expect_exit;
+            } else if (spec.on_change_only and exit_changed) {
+                probe.match = .watch_exit_changed;
+            } else if (spec.on_change_only and output_changed) {
+                probe.match = .watch_output_changed;
+            }
+        }
+        if (last_evidence) |evidence| {
+            if (!evidence.timed_out and baseline != null and !probe.changed and probe.match == null) probe.evidence = null;
+        }
+        return probe;
     }
 
     pub fn claimDueWatch(self: *Store, last_activity_ms: ?i64, filter: ClaimFilter) !?WatchWork {
@@ -1775,28 +1839,15 @@ pub const Store = struct {
         if (job.state != .scheduled or !job.authorized or job.rev != work.rev) return false;
         const now_ms = self.nowMs();
         if (!try self.checkActiveBudgetLocked(job, now_ms, false)) return true;
-        var probe = result;
-        probe.probe_count = (if (lastProbe(job)) |last| last.probe_count else @as(u64, 0)) +| 1;
-        probe.next_probe_ms = now_ms +| @max(work.spec.interval_ms, WatchProbeSpec.min_interval_ms);
-        if (!probe.timed_out and probe.execution_error == null) {
-            const baseline = if (job.last_probe_baseline_index) |index| job.events.items[index].workflow.?.wake_probe else null;
-            const exit_changed = if (baseline) |last| probe.exit_code != last.exit_code else false;
-            const output_changed = if (baseline) |last| !std.mem.eql(u8, last.output_hash orelse "", probe.output_hash orelse "") else false;
-            probe.changed = exit_changed or output_changed;
-            if (now_ms < work.deadline_ms) {
-                if (work.spec.expect_exit != null and probe.exit_code == work.spec.expect_exit) {
-                    probe.match = .watch_expect_exit;
-                } else if (work.spec.on_change_only and exit_changed) {
-                    probe.match = .watch_exit_changed;
-                } else if (work.spec.on_change_only and output_changed) {
-                    probe.match = .watch_output_changed;
-                }
-            }
-            if (job.last_probe_evidence_index) |index| {
-                const last_evidence = job.events.items[index].workflow.?.wake_probe;
-                if (!last_evidence.timed_out and baseline != null and !probe.changed and probe.match == null) probe.evidence = null;
-            }
-        }
+        const probe = classifyWatchProbe(
+            work.spec,
+            result,
+            lastProbe(job),
+            probeAt(job, job.last_probe_baseline_index),
+            probeAt(job, job.last_probe_evidence_index),
+            now_ms,
+            work.deadline_ms,
+        );
         try self.publishWorkflowEventLocked(job, .{ .wake_probe = probe }, now_ms, true, null);
         self.bumpVersion();
         return true;
@@ -1804,7 +1855,7 @@ pub const Store = struct {
 
     fn fireWatchLocked(self: *Store, job: *JobRecord, now_ms: i64, reason: []const u8, dependency: ?*const JobRecord) !bool {
         if (!try self.checkActiveBudgetLocked(job, now_ms, false)) return true;
-        const evidence = if (job.last_probe_evidence_index) |index| job.events.items[index].workflow.?.wake_probe.evidence else null;
+        const evidence = lastProbeEvidence(job);
         return self.publishWakeLocked(job, now_ms, .{ .reason = reason, .watch_evidence = evidence }, dependency);
     }
 
@@ -1894,7 +1945,7 @@ pub const Store = struct {
                 }
                 break :blk .{ .wake_fired = .{
                     .reason = "Run now by request",
-                    .watch_evidence = if (job.last_probe_evidence_index) |index| job.events.items[index].workflow.?.wake_probe.evidence else null,
+                    .watch_evidence = lastProbeEvidence(job),
                 } };
             },
             .snooze => |duration_ms| blk: {
@@ -2128,10 +2179,8 @@ pub const Store = struct {
         }
     }
 
-    fn publishWorkflowEventLocked(self: *Store, job: *JobRecord, event: WorkflowEvent, now_ms: i64, persist: bool, replay_offset: ?u64) !void {
-        if (event == .wake_disposition and event.wake_disposition.ladder_alert)
-            return self.applyLadderAlertLocked(job, event, now_ms, persist, replay_offset);
-        const kind: EventKind = switch (event) {
+    fn workflowEventKind(event: WorkflowEvent) EventKind {
+        return switch (event) {
             .wake_fired => .wake_fired,
             .wake_probe => .wake_probe,
             .wake_disposition => .wake_disposition,
@@ -2142,56 +2191,32 @@ pub const Store = struct {
             .hat_transition => .hat_transition,
             .soft_budget_warned => .soft_deadline,
         };
-        var duration_buffer: [96]u8 = undefined;
-        const text = try sanitizePublicText(self.allocator, switch (event) {
-            .wake_disposition => |value| if (value.reason.len > 0) value.reason else kind.label(),
-            .wake_fired => |value| value.reason,
-            .wake_overdue => |value| try std.fmt.bufPrint(&duration_buffer, "Overdue by {f}", .{wakeDuration(value.overdue_ms)}),
-            .gate_evaluated => |value| value.summary,
-            .hat_transition => |value| value.summary orelse kind.label(),
-            else => kind.label(),
-        });
-        errdefer self.allocator.free(text);
-        const owned = try event.clone(self.allocator);
-        errdefer owned.deinit(self.allocator);
-        const blocker = switch (event) {
-            .wake_disposition => |value| if (value.cap != null) try self.allocator.dupe(u8, text) else null,
-            else => null,
-        };
-        errdefer if (blocker) |value| self.allocator.free(value);
-        const waiting_reason = if (event == .wake_overdue) try self.allocator.dupe(u8, text) else null;
-        errdefer if (waiting_reason) |value| self.allocator.free(value);
-        const result = if (event == .hat_transition) event.hat_transition.result else null;
-        if (event == .hat_transition and event.hat_transition.summary != null) {
-            const transition = event.hat_transition;
-            const loop = activeLoop(job.workflow) orelse return error.InvalidHatTransition;
-            const from = currentHat(loop, job.events.items) orelse return error.InvalidHatTransition;
-            if (job.state != .running or !std.mem.eql(u8, from.id, transition.from_hat orelse "") or
-                !from.canPublish(transition.event)) return error.InvalidHatTransition;
-            if (std.mem.eql(u8, loop.completion_event, transition.event)) {
-                const completed = result orelse return error.InvalidHatTransition;
-                if (transition.to_hat != null or transition.iteration != job.iterations or completed.rev != job.rev or
-                    completed.generation != job.boundary.generation) return error.InvalidHatTransition;
-            } else {
-                const next = loop.route(transition.event) orelse return error.InvalidHatTransition;
-                if (result != null or !std.mem.eql(u8, next.id, transition.to_hat orelse "") or
-                    transition.iteration != job.iterations + 1) return error.InvalidHatTransition;
-            }
-        }
-        const prepared_result = if (result) |value| try PreparedResult.init(self.allocator, value) else null;
-        errdefer if (prepared_result) |value| value.deinit(self.allocator);
-        try job.events.ensureUnusedCapacity(self.allocator, if (result == null) 1 else 2);
-        const offset = if (persist) switch (event) {
-            inline else => |payload, tag| try self.appendOffsetRecordLocked(.{
-                .schema = schema_version,
-                .record = @tagName(tag),
-                .id = job.id,
-                .timestamp_ms = now_ms,
-                .rev = job.rev,
-                .payload = payload,
-            }),
-        } else replay_offset;
+    }
 
+    fn validateHatTransition(job: *const JobRecord, transition: @FieldType(WorkflowEvent, "hat_transition")) !void {
+        const loop = activeLoop(job.workflow) orelse return error.InvalidHatTransition;
+        const from = currentHat(loop, job.events.items) orelse return error.InvalidHatTransition;
+        if (job.state != .running or !std.mem.eql(u8, from.id, transition.from_hat orelse "") or
+            !from.canPublish(transition.event)) return error.InvalidHatTransition;
+        if (std.mem.eql(u8, loop.completion_event, transition.event)) {
+            const completed = transition.result orelse return error.InvalidHatTransition;
+            if (transition.to_hat != null or transition.iteration != job.iterations or completed.rev != job.rev or
+                completed.generation != job.boundary.generation) return error.InvalidHatTransition;
+        } else {
+            const next = loop.route(transition.event) orelse return error.InvalidHatTransition;
+            if (transition.result != null or !std.mem.eql(u8, next.id, transition.to_hat orelse "") or
+                transition.iteration != job.iterations + 1) return error.InvalidHatTransition;
+        }
+    }
+
+    fn applyWorkflowEventStateLocked(
+        self: *Store,
+        job: *JobRecord,
+        event: WorkflowEvent,
+        now_ms: i64,
+        waiting_reason: ?[]u8,
+        blocker: ?[]u8,
+    ) void {
         switch (event) {
             .wake_fired => {
                 job.clearOverdue(self.allocator);
@@ -2258,6 +2283,50 @@ pub const Store = struct {
             },
             else => {},
         }
+    }
+
+    fn publishWorkflowEventLocked(self: *Store, job: *JobRecord, event: WorkflowEvent, now_ms: i64, persist: bool, replay_offset: ?u64) !void {
+        if (event == .wake_disposition and event.wake_disposition.ladder_alert)
+            return self.applyLadderAlertLocked(job, event, now_ms, persist, replay_offset);
+        const kind = workflowEventKind(event);
+        var duration_buffer: [96]u8 = undefined;
+        const text = try sanitizePublicText(self.allocator, switch (event) {
+            .wake_disposition => |value| if (value.reason.len > 0) value.reason else kind.label(),
+            .wake_fired => |value| value.reason,
+            .wake_overdue => |value| try std.fmt.bufPrint(&duration_buffer, "Overdue by {f}", .{wakeDuration(value.overdue_ms)}),
+            .gate_evaluated => |value| value.summary,
+            .hat_transition => |value| value.summary orelse kind.label(),
+            else => kind.label(),
+        });
+        errdefer self.allocator.free(text);
+        const owned = try event.clone(self.allocator);
+        errdefer owned.deinit(self.allocator);
+        const blocker = switch (event) {
+            .wake_disposition => |value| if (value.cap != null) try self.allocator.dupe(u8, text) else null,
+            else => null,
+        };
+        errdefer if (blocker) |value| self.allocator.free(value);
+        const waiting_reason = if (event == .wake_overdue) try self.allocator.dupe(u8, text) else null;
+        errdefer if (waiting_reason) |value| self.allocator.free(value);
+        const result = if (event == .hat_transition) event.hat_transition.result else null;
+        if (event == .hat_transition and event.hat_transition.summary != null) {
+            try validateHatTransition(job, event.hat_transition);
+        }
+        const prepared_result = if (result) |value| try PreparedResult.init(self.allocator, value) else null;
+        errdefer if (prepared_result) |value| value.deinit(self.allocator);
+        try job.events.ensureUnusedCapacity(self.allocator, if (result == null) 1 else 2);
+        const offset = if (persist) switch (event) {
+            inline else => |payload, tag| try self.appendOffsetRecordLocked(.{
+                .schema = schema_version,
+                .record = @tagName(tag),
+                .id = job.id,
+                .timestamp_ms = now_ms,
+                .rev = job.rev,
+                .payload = payload,
+            }),
+        } else replay_offset;
+
+        self.applyWorkflowEventStateLocked(job, event, now_ms, waiting_reason, blocker);
         job.updated_at_ms = now_ms;
         job.events.appendAssumeCapacity(.{ .kind = kind, .timestamp_ms = now_ms, .rev = job.rev, .text = text, .journal_offset = offset, .workflow = owned });
         if (prepared_result) |value| self.applyPreparedResult(job, value, now_ms);
@@ -2665,23 +2734,7 @@ pub const Store = struct {
         if (outcome != .gate_failure and !try self.checkActiveBudgetLocked(job, now_ms, false)) return .discarded;
         if (job.rev != captured_rev) {
             if (captured_rev < job.ack_rev or captured_rev > job.rev) return .discarded;
-            const j = job;
-            const msg = try std.fmt.allocPrint(
-                self.allocator,
-                "Scope changed during step (rev {d} -> {d}); discarding pre-steer result and reconsidering.",
-                .{ captured_rev, j.rev },
-            );
-            {
-                errdefer self.allocator.free(msg);
-                try j.events.ensureUnusedCapacity(self.allocator, 1);
-                try self.persistEventLocked(j.id, .status, now_ms, j.rev, msg);
-                j.events.appendAssumeCapacity(.{ .kind = .status, .timestamp_ms = now_ms, .rev = j.rev, .text = msg });
-            }
-            self.setJobStateLocked(j, .queued, now_ms);
-            j.updated_at_ms = now_ms;
-            j.last_contact_ms = now_ms;
-            try self.persistJobStateLocked(j);
-            self.bumpVersion();
+            try self.requeueStaleStepLocked(job, captured_rev, now_ms);
             return .stale_requeued;
         }
 
@@ -2695,30 +2748,7 @@ pub const Store = struct {
 
         switch (outcome) {
             .publish_hat => |publication| {
-                const loop = activeLoop(job.workflow) orelse return error.NotALoop;
-                if (publication.generation != job.boundary.generation) return .discarded;
-                const hat = currentHat(loop, job.events.items).?;
-                if (!hat.canPublish(publication.event)) return error.InvalidHatEvent;
-                const summary = try sanitizePublicText(self.allocator, publication.summary[0..@min(publication.summary.len, 16_384)]);
-                defer self.allocator.free(summary);
-                const completed = std.mem.eql(u8, publication.event, loop.completion_event);
-                const target_hat = if (completed) null else loop.route(publication.event) orelse return error.InvalidHatEvent;
-                if (target_hat) |next| {
-                    if (!try self.checkActiveBudgetWithEvidenceLocked(job, now_ms, true, summary)) return .discarded;
-                    if (!try self.checkHatBudgetLocked(job, loop, next, now_ms, summary)) return .discarded;
-                }
-                for (publication.evidence) |item| if (!item.valid()) return error.InvalidResultEvidence;
-                if (!job.boundary.canFinish() and hat.isolation.kind != .readonly) return .discarded;
-                try self.publishWorkflowEventLocked(job, .{ .hat_transition = .{
-                    .from_hat = hat.id,
-                    .to_hat = if (target_hat) |next| next.id else null,
-                    .event = publication.event,
-                    .iteration = job.iterations + @intFromBool(!completed),
-                    .summary = summary,
-                    .artifacts = publication.artifacts,
-                    .result = if (completed) .{ .rev = job.rev, .generation = job.boundary.generation, .summary = summary, .evidence = publication.evidence } else null,
-                } }, now_ms, true, null);
-                if (completed) try self.deliverToRecipientJobLocked(idx, now_ms);
+                if (try self.applyHatPublicationLocked(idx, publication, now_ms) == .discarded) return .discarded;
             },
             .gate_failure => |gate| {
                 try self.handleGateFailureLocked(job, gate.feedback, now_ms);
@@ -2737,51 +2767,7 @@ pub const Store = struct {
                 try self.askQuestionLocked(job, raw_text, now_ms);
             },
             .split => |specs| {
-                if (activeLoop(job.workflow) != null) return error.InvalidLoopJob;
-                if (specs.len == 0 or specs.len > max_children_per_split) return error.InvalidSplitBatch;
-                const parent_id_copy = try self.allocator.dupe(u8, self.jobs.items[idx].id);
-                defer self.allocator.free(parent_id_copy);
-
-                const target = job.target;
-                const boundary = job.boundary.spec();
-                const model_name = job.model_name;
-                const effort = job.reasoning_effort;
-                for (specs) |spec| {
-                    const child = try self.createJobLocked(.{
-                        .parent_id = parent_id_copy,
-                        .target = target,
-                        .boundary = boundary,
-                        .model_name = model_name,
-                        .reasoning_effort = effort,
-                        .title = spec.title,
-                        .goal = spec.goal,
-                        .recipient_kind = .delegation,
-                        .recipient_job_id = parent_id_copy,
-                        .next_action = spec.next_action,
-                        .now_ms = now_ms,
-                    }, true);
-                    child.deinit(self.allocator);
-                }
-
-                const parent_idx = self.findJobIndexLocked(parent_id_copy).?;
-                const j = &self.jobs.items[parent_idx];
-                const reason = try std.fmt.allocPrint(self.allocator, "0/{d} done", .{specs.len});
-                defer self.allocator.free(reason);
-                self.setJobStateLocked(j, .waiting, now_ms);
-                j.updated_at_ms = now_ms;
-                j.last_contact_ms = now_ms;
-                try replaceOwned(self.allocator, &j.waiting_reason, reason);
-                try replaceOwned(self.allocator, &j.last_progress, reason);
-                const note = try std.fmt.allocPrint(self.allocator, "Waiting for {d} child tasks", .{specs.len});
-                defer self.allocator.free(note);
-                try j.events.append(self.allocator, .{
-                    .kind = .status,
-                    .timestamp_ms = now_ms,
-                    .rev = j.rev,
-                    .text = try self.allocator.dupe(u8, note),
-                });
-                try self.persistEventLocked(j.id, .status, now_ms, j.rev, note);
-                try self.persistJobStateLocked(j);
+                try self.applySplitLocked(idx, specs, now_ms);
             },
             .progress => |raw_text| {
                 const clean = try sanitizePublicText(self.allocator, raw_text);
@@ -2829,6 +2815,108 @@ pub const Store = struct {
 
         self.bumpVersion();
         return .applied;
+    }
+
+    fn requeueStaleStepLocked(self: *Store, job: *JobRecord, captured_rev: u64, now_ms: i64) !void {
+        const msg = try std.fmt.allocPrint(
+            self.allocator,
+            "Scope changed during step (rev {d} -> {d}); discarding pre-steer result and reconsidering.",
+            .{ captured_rev, job.rev },
+        );
+        {
+            errdefer self.allocator.free(msg);
+            try job.events.ensureUnusedCapacity(self.allocator, 1);
+            try self.persistEventLocked(job.id, .status, now_ms, job.rev, msg);
+            job.events.appendAssumeCapacity(.{ .kind = .status, .timestamp_ms = now_ms, .rev = job.rev, .text = msg });
+        }
+        self.setJobStateLocked(job, .queued, now_ms);
+        job.updated_at_ms = now_ms;
+        job.last_contact_ms = now_ms;
+        try self.persistJobStateLocked(job);
+        self.bumpVersion();
+    }
+
+    fn applyHatPublicationLocked(
+        self: *Store,
+        idx: usize,
+        publication: @FieldType(StepOutcome, "publish_hat"),
+        now_ms: i64,
+    ) !StepApplyResult {
+        const job = &self.jobs.items[idx];
+        const loop = activeLoop(job.workflow) orelse return error.NotALoop;
+        if (publication.generation != job.boundary.generation) return .discarded;
+        const hat = currentHat(loop, job.events.items).?;
+        if (!hat.canPublish(publication.event)) return error.InvalidHatEvent;
+        const summary = try sanitizePublicText(self.allocator, publication.summary[0..@min(publication.summary.len, 16_384)]);
+        defer self.allocator.free(summary);
+        const completed = std.mem.eql(u8, publication.event, loop.completion_event);
+        const target_hat = if (completed) null else loop.route(publication.event) orelse return error.InvalidHatEvent;
+        if (target_hat) |next| {
+            if (!try self.checkActiveBudgetWithEvidenceLocked(job, now_ms, true, summary)) return .discarded;
+            if (!try self.checkHatBudgetLocked(job, loop, next, now_ms, summary)) return .discarded;
+        }
+        for (publication.evidence) |item| if (!item.valid()) return error.InvalidResultEvidence;
+        if (!job.boundary.canFinish() and hat.isolation.kind != .readonly) return .discarded;
+        try self.publishWorkflowEventLocked(job, .{ .hat_transition = .{
+            .from_hat = hat.id,
+            .to_hat = if (target_hat) |next| next.id else null,
+            .event = publication.event,
+            .iteration = job.iterations + @intFromBool(!completed),
+            .summary = summary,
+            .artifacts = publication.artifacts,
+            .result = if (completed) .{ .rev = job.rev, .generation = job.boundary.generation, .summary = summary, .evidence = publication.evidence } else null,
+        } }, now_ms, true, null);
+        if (completed) try self.deliverToRecipientJobLocked(idx, now_ms);
+        return .applied;
+    }
+
+    fn applySplitLocked(self: *Store, idx: usize, specs: []const ChildSpec, now_ms: i64) !void {
+        const job = &self.jobs.items[idx];
+        if (activeLoop(job.workflow) != null) return error.InvalidLoopJob;
+        if (specs.len == 0 or specs.len > max_children_per_split) return error.InvalidSplitBatch;
+        const parent_id_copy = try self.allocator.dupe(u8, job.id);
+        defer self.allocator.free(parent_id_copy);
+
+        const target = job.target;
+        const boundary = job.boundary.spec();
+        const model_name = job.model_name;
+        const effort = job.reasoning_effort;
+        for (specs) |spec| {
+            const child = try self.createJobLocked(.{
+                .parent_id = parent_id_copy,
+                .target = target,
+                .boundary = boundary,
+                .model_name = model_name,
+                .reasoning_effort = effort,
+                .title = spec.title,
+                .goal = spec.goal,
+                .recipient_kind = .delegation,
+                .recipient_job_id = parent_id_copy,
+                .next_action = spec.next_action,
+                .now_ms = now_ms,
+            }, true);
+            child.deinit(self.allocator);
+        }
+
+        const parent_idx = self.findJobIndexLocked(parent_id_copy).?;
+        const parent = &self.jobs.items[parent_idx];
+        const reason = try std.fmt.allocPrint(self.allocator, "0/{d} done", .{specs.len});
+        defer self.allocator.free(reason);
+        self.setJobStateLocked(parent, .waiting, now_ms);
+        parent.updated_at_ms = now_ms;
+        parent.last_contact_ms = now_ms;
+        try replaceOwned(self.allocator, &parent.waiting_reason, reason);
+        try replaceOwned(self.allocator, &parent.last_progress, reason);
+        const note = try std.fmt.allocPrint(self.allocator, "Waiting for {d} child tasks", .{specs.len});
+        defer self.allocator.free(note);
+        try parent.events.append(self.allocator, .{
+            .kind = .status,
+            .timestamp_ms = now_ms,
+            .rev = parent.rev,
+            .text = try self.allocator.dupe(u8, note),
+        });
+        try self.persistEventLocked(parent.id, .status, now_ms, parent.rev, note);
+        try self.persistJobStateLocked(parent);
     }
 
     fn handleGateFailureLocked(self: *Store, job: *JobRecord, feedback: []const u8, now_ms: i64) !void {
@@ -4174,12 +4262,16 @@ pub const Store = struct {
         return self.applyPersistedRecord(parsed.value.object, offset);
     }
 
+    fn findPersistedJobLocked(self: *Store, obj: std.json.ObjectMap) !*JobRecord {
+        const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
+        const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
+        return &self.jobs.items[idx];
+    }
+
     fn applyPersistedRecord(self: *Store, obj: std.json.ObjectMap, offset: u64) anyerror!void {
         const version = getInt(obj, "schema") orelse return error.UnsupportedDelegationSchema;
         if (version < min_supported_schema_version or version > schema_version) return error.UnsupportedDelegationSchema;
-        const rec_val = obj.get("record") orelse return error.CorruptDelegationStore;
-        if (rec_val != .string) return error.CorruptDelegationStore;
-        const rec_kind = rec_val.string;
+        const rec_kind = getString(obj, "record") orelse return error.CorruptDelegationStore;
 
         if (std.mem.eql(u8, rec_kind, "shutdown_clean")) {
             self.had_clean_shutdown = true;
@@ -4199,146 +4291,19 @@ pub const Store = struct {
 
         const scheduled = std.mem.eql(u8, rec_kind, "wake_scheduled");
         if (scheduled or std.mem.eql(u8, rec_kind, "job_created")) {
-            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
-            const numeric_id = std.math.cast(u64, getInt(obj, "numeric_id") orelse return error.CorruptDelegationStore) orelse return error.CorruptDelegationStore;
-            const title = getString(obj, "title") orelse "Delegated request";
-            const goal = getString(obj, "goal") orelse "";
-            const parent_id = getOptionalString(obj, "parent_id");
-            const recipient_kind = std.meta.stringToEnum(RecipientKind, getString(obj, "recipient_kind") orelse return error.CorruptDelegationStore) orelse return error.CorruptDelegationStore;
-            const recipient_job_id = getOptionalString(obj, "recipient_job_id");
-            const next_action = getString(obj, "next_action") orelse "";
-            const location = std.meta.stringToEnum(ExecutionLocation, getString(obj, "location") orelse return error.CorruptDelegationStore) orelse return error.CorruptDelegationStore;
-            const created_at_ms = getInt(obj, "created_at_ms") orelse 0;
-
-            const target = try parseField(?isolation.Target, self.allocator, obj, "target");
-            defer target.deinit();
-            if (target.value) |value| if (!value.valid()) return error.CorruptDelegationStore;
-            const boundary = try parseField(isolation.Boundary.Spec, self.allocator, obj, "boundary");
-            defer boundary.deinit();
-            if (!boundary.value.valid()) return error.CorruptDelegationStore;
-
-            const parsed_workflow = if (obj.contains("workflow")) try parseField(WorkflowSpec, self.allocator, obj, "workflow") else null;
-            defer if (parsed_workflow) |workflow| workflow.deinit();
-            const workflow = if (parsed_workflow) |parsed_spec| parsed_spec.value else WorkflowSpec{};
-            if (scheduled != (workflow.wake != null)) return error.CorruptDelegationStore;
-            if (activeLoop(workflow)) |loop| loop.validate() catch return error.CorruptDelegationStore;
-            const legacy_parent = if (version == 2 and parent_id != null)
-                if (self.findJobIndexLocked(parent_id.?)) |idx| &self.jobs.items[idx] else null
-            else
-                null;
-            const lineage = getOptionalString(obj, "lineage_root_id") orelse if (legacy_parent) |job| job.rootId() else null;
-            const depth = std.math.cast(u32, getInt(obj, "chain_depth") orelse
-                if (legacy_parent) |job| @as(i64, job.chain_depth) + 1 else 0) orelse return error.CorruptDelegationStore;
-            const reschedules = std.math.cast(u32, getInt(obj, "reschedules") orelse 0) orelse return error.CorruptDelegationStore;
-            const iterations = std.math.cast(u32, getInt(obj, "iterations") orelse 0) orelse return error.CorruptDelegationStore;
-
-            var rec = JobRecord{
-                .id = &.{},
-                .numeric_id = numeric_id,
-                .parent_id = null,
-                .title = &.{},
-                .goal = &.{},
-                .recipient_kind = recipient_kind,
-                .recipient_job_id = null,
-                .next_action = &.{},
-                .location = location,
-                .target = null,
-                .boundary = .{ .kind = boundary.value.kind, .profile = null },
-                .model_name = &.{},
-                .reasoning_effort = if (getString(obj, "reasoning_effort")) |effort| ReasoningEffort.parse(effort) else null,
-                .created_at_ms = created_at_ms,
-                .updated_at_ms = created_at_ms,
-                .last_contact_ms = created_at_ms,
-                .waiting_reason = &.{},
-                .blocker_text = &.{},
-                .last_progress = &.{},
-                .outcome = &.{},
-                .last_steer_text = &.{},
-            };
-            errdefer rec.deinit(self.allocator);
-            rec.id = try self.allocator.dupe(u8, id);
-            rec.title = try self.allocator.dupe(u8, title);
-            rec.goal = try self.allocator.dupe(u8, goal);
-            rec.next_action = try self.allocator.dupe(u8, next_action);
-            rec.model_name = try self.allocator.dupe(u8, getString(obj, "model_name") orelse "");
-            rec.parent_id = if (parent_id) |value| try self.allocator.dupe(u8, value) else null;
-            rec.recipient_job_id = if (recipient_job_id) |value| try self.allocator.dupe(u8, value) else null;
-            rec.state = if (scheduled) .scheduled else .queued;
-            rec.lineage_root_id = if (lineage) |root| try self.allocator.dupe(u8, root) else null;
-            rec.chain_depth = depth;
-            rec.workflow = try workflow.clone(self.allocator);
-            rec.reschedules = reschedules;
-            rec.iterations = iterations;
-            rec.target = if (target.value) |value| try value.clone(self.allocator) else null;
-            rec.boundary = try isolation.Boundary.init(boundary.value, self.allocator);
-            try rec.events.ensureUnusedCapacity(self.allocator, if (scheduled) 2 else 1);
-            rec.events.appendAssumeCapacity(.{
-                .kind = .request,
-                .timestamp_ms = created_at_ms,
-                .rev = 0,
-                .text = try self.allocator.dupe(u8, goal),
-            });
-            if (scheduled) {
-                rec.events.appendAssumeCapacity(.{
-                    .kind = .wake_scheduled,
-                    .timestamp_ms = created_at_ms,
-                    .text = try self.allocator.dupe(u8, EventKind.wake_scheduled.label()),
-                    .journal_offset = offset,
-                });
-            }
-            try self.jobs.append(self.allocator, rec);
-            if (numeric_id >= self.next_numeric_id) self.next_numeric_id = numeric_id + 1;
-            return;
+            return self.replayJobCreatedLocked(obj, version, scheduled, offset);
         }
 
         if (std.meta.stringToEnum(std.meta.Tag(WorkflowEvent), rec_kind)) |tag| {
-            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
-            const job = &self.jobs.items[self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore];
-            const timestamp = getInt(obj, "timestamp_ms") orelse return error.CorruptDelegationStore;
-            if (getInt(obj, "rev") != std.math.cast(i64, job.rev)) return error.CorruptDelegationStore;
-            switch (tag) {
-                inline else => |kind| {
-                    const payload = try parseField(@FieldType(WorkflowEvent, @tagName(kind)), self.allocator, obj, "payload");
-                    defer payload.deinit();
-                    if ((kind == .wake_fired or kind == .wake_snoozed or kind == .wake_overdue) and job.workflow.wake == null)
-                        return error.CorruptDelegationStore;
-                    try self.publishWorkflowEventLocked(job, @unionInit(WorkflowEvent, @tagName(kind), payload.value), timestamp, false, offset);
-                },
-            }
-            return;
+            return self.replayWorkflowEventLocked(obj, tag, offset);
         }
 
         if (std.mem.startsWith(u8, rec_kind, "boundary_")) {
-            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
-            const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
-            const job = &self.jobs.items[idx];
-            const generation = std.math.cast(u64, getInt(obj, "generation") orelse return error.CorruptDelegationStore) orelse return error.CorruptDelegationStore;
-            const parsed_runtime = try parseField(?isolation.Boundary.Runtime, self.allocator, obj, "runtime");
-            defer parsed_runtime.deinit();
-            if (std.mem.eql(u8, rec_kind, "boundary_prepare_intent")) {
-                if (!canPrepareBoundary(job) or job.boundary.kind == .shared or job.boundary.kind == .readonly or
-                    (job.boundary.status != .unprepared and job.boundary.status != .released) or
-                    generation == 0 or generation - 1 != job.boundary.generation or parsed_runtime.value != null) return error.CorruptDelegationStore;
-                job.boundary.generation = generation;
-                job.boundary.status = .preparing;
-            } else if (std.mem.eql(u8, rec_kind, "boundary_prepared")) {
-                const runtime = parsed_runtime.value orelse return error.CorruptDelegationStore;
-                if (generation != job.boundary.generation or job.boundary.status != .preparing or
-                    !runtime.handle.validFor(job.boundary.kind)) return error.CorruptDelegationStore;
-                job.boundary.runtime = try runtime.clone(self.allocator);
-                job.boundary.status = .prepared;
-            } else if (std.mem.eql(u8, rec_kind, "boundary_released")) {
-                if (generation != job.boundary.generation or job.boundary.status != .prepared or
-                    !job.canReleaseBoundary() or parsed_runtime.value != null) return error.CorruptDelegationStore;
-                self.publishBoundaryRelease(job);
-            } else return error.CorruptDelegationStore;
-            return;
+            return self.replayBoundaryRecordLocked(obj, rec_kind);
         }
 
         if (std.mem.eql(u8, rec_kind, "job_result")) {
-            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
-            const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
-            const job = &self.jobs.items[idx];
+            const job = try self.findPersistedJobLocked(obj);
             const timestamp = getInt(obj, "timestamp_ms") orelse return error.CorruptDelegationStore;
             const result = try parseField(isolation.Result, self.allocator, obj, "result");
             defer result.deinit();
@@ -4350,9 +4315,7 @@ pub const Store = struct {
         }
 
         if (std.mem.eql(u8, rec_kind, "work_instruction")) {
-            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
-            const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
-            const j = &self.jobs.items[idx];
+            const j = try self.findPersistedJobLocked(obj);
             const kind = std.meta.stringToEnum(EventKind, getString(obj, "kind") orelse "") orelse return error.CorruptDelegationStore;
             if (kind != .answer and kind != .steer_sent) return error.CorruptDelegationStore;
             if (getInt(obj, "rev") != @as(i64, @intCast(j.rev + 1))) return error.CorruptDelegationStore;
@@ -4366,9 +4329,7 @@ pub const Store = struct {
         }
 
         if (std.mem.eql(u8, rec_kind, "work_disposition")) {
-            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
-            const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
-            const j = &self.jobs.items[idx];
+            const j = try self.findPersistedJobLocked(obj);
             const state = std.meta.stringToEnum(JobState, getString(obj, "state") orelse "") orelse return error.CorruptDelegationStore;
             const kind = std.meta.stringToEnum(EventKind, getString(obj, "kind") orelse "") orelse return error.CorruptDelegationStore;
             if (kind != .handled_by_user and kind != .handle_undone and kind != .reported) return error.CorruptDelegationStore;
@@ -4379,57 +4340,30 @@ pub const Store = struct {
         }
 
         if (std.mem.eql(u8, rec_kind, "job_state")) {
-            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
-            const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
-            const j = &self.jobs.items[idx];
-            if (getString(obj, "state")) |s| {
-                self.setJobStateLocked(j, std.meta.stringToEnum(JobState, s) orelse return error.CorruptDelegationStore, getInt(obj, "updated_at_ms") orelse j.updated_at_ms);
-            }
-            if (getInt(obj, "rev")) |v| j.rev = @intCast(v);
-            if (getInt(obj, "ack_rev")) |v| j.ack_rev = @intCast(v);
-            if (getInt(obj, "turns")) |v| j.turns = @intCast(v);
-            if (getInt(obj, "runtime_ms")) |v| j.runtime_ms = v;
-            if (obj.contains("active_since_ms")) j.active_since_ms = getOptionalInt(obj, "active_since_ms");
-            if (getInt(obj, "updated_at_ms")) |v| j.updated_at_ms = v;
-            j.started_at_ms = getOptionalInt(obj, "started_at_ms");
-            if (getInt(obj, "last_contact_ms")) |v| j.last_contact_ms = v;
-            j.finished_at_ms = getOptionalInt(obj, "finished_at_ms");
-            j.seen_at_ms = getOptionalInt(obj, "seen_at_ms");
-            j.handled_at_ms = getOptionalInt(obj, "handled_at_ms");
-            if (getBool(obj, "announced")) |v| j.announced = v;
-            if (getBool(obj, "authorized")) |v| j.authorized = v;
-            if (getString(obj, "waiting_reason")) |v| try replaceOwned(self.allocator, &j.waiting_reason, v);
-            if (getString(obj, "blocker_text")) |v| try replaceOwned(self.allocator, &j.blocker_text, v);
-            if (getString(obj, "last_progress")) |v| try replaceOwned(self.allocator, &j.last_progress, v);
-            if (getString(obj, "outcome")) |v| try replaceOwned(self.allocator, &j.outcome, v);
-            if (getString(obj, "last_steer_text")) |v| try replaceOwned(self.allocator, &j.last_steer_text, v);
-            return;
+            return self.replayJobStateLocked(obj);
         }
 
         if (std.mem.eql(u8, rec_kind, "job_heartbeat")) {
-            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
-            const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
-            const j = &self.jobs.items[idx];
+            const j = try self.findPersistedJobLocked(obj);
             if (getInt(obj, "timestamp_ms")) |v| {
                 j.last_contact_ms = v;
                 j.updated_at_ms = v;
             }
-            if (getOptionalString(obj, "last_progress")) |v| {
+            if (getString(obj, "last_progress")) |v| {
                 try replaceOwned(self.allocator, &j.last_progress, v);
             }
             return;
         }
 
         if (std.mem.eql(u8, rec_kind, "job_event")) {
-            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
-            const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
+            const j = try self.findPersistedJobLocked(obj);
             const kind_str = getString(obj, "kind") orelse return error.CorruptDelegationStore;
             const kind = std.meta.stringToEnum(EventKind, kind_str) orelse return error.CorruptDelegationStore;
             const ts = getInt(obj, "timestamp_ms") orelse 0;
             const rev: u64 = @intCast(getInt(obj, "rev") orelse 0);
             const text = getString(obj, "text") orelse "";
-            try self.jobs.items[idx].events.ensureUnusedCapacity(self.allocator, 1);
-            self.jobs.items[idx].events.appendAssumeCapacity(.{
+            try j.events.ensureUnusedCapacity(self.allocator, 1);
+            j.events.appendAssumeCapacity(.{
                 .kind = kind,
                 .timestamp_ms = ts,
                 .rev = rev,
@@ -4439,6 +4373,162 @@ pub const Store = struct {
             return;
         }
         return error.CorruptDelegationStore;
+    }
+
+    fn replayJobCreatedLocked(self: *Store, obj: std.json.ObjectMap, version: i64, scheduled: bool, offset: u64) !void {
+        const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
+        const numeric_id = std.math.cast(u64, getInt(obj, "numeric_id") orelse return error.CorruptDelegationStore) orelse return error.CorruptDelegationStore;
+        const title = getString(obj, "title") orelse "Delegated request";
+        const goal = getString(obj, "goal") orelse "";
+        const parent_id = getString(obj, "parent_id");
+        const recipient_kind = std.meta.stringToEnum(RecipientKind, getString(obj, "recipient_kind") orelse return error.CorruptDelegationStore) orelse return error.CorruptDelegationStore;
+        const recipient_job_id = getString(obj, "recipient_job_id");
+        const next_action = getString(obj, "next_action") orelse "";
+        const location = std.meta.stringToEnum(ExecutionLocation, getString(obj, "location") orelse return error.CorruptDelegationStore) orelse return error.CorruptDelegationStore;
+        const created_at_ms = getInt(obj, "created_at_ms") orelse 0;
+
+        const target = try parseField(?isolation.Target, self.allocator, obj, "target");
+        defer target.deinit();
+        if (target.value) |value| if (!value.valid()) return error.CorruptDelegationStore;
+        const boundary = try parseField(isolation.Boundary.Spec, self.allocator, obj, "boundary");
+        defer boundary.deinit();
+        if (!boundary.value.valid()) return error.CorruptDelegationStore;
+
+        const parsed_workflow = if (obj.contains("workflow")) try parseField(WorkflowSpec, self.allocator, obj, "workflow") else null;
+        defer if (parsed_workflow) |workflow| workflow.deinit();
+        const workflow = if (parsed_workflow) |parsed_spec| parsed_spec.value else WorkflowSpec{};
+        if (scheduled != (workflow.wake != null)) return error.CorruptDelegationStore;
+        if (activeLoop(workflow)) |loop| loop.validate() catch return error.CorruptDelegationStore;
+        const legacy_parent = if (version == 2 and parent_id != null)
+            if (self.findJobIndexLocked(parent_id.?)) |idx| &self.jobs.items[idx] else null
+        else
+            null;
+        const lineage = getString(obj, "lineage_root_id") orelse if (legacy_parent) |job| job.rootId() else null;
+        const depth = std.math.cast(u32, getInt(obj, "chain_depth") orelse
+            if (legacy_parent) |job| @as(i64, job.chain_depth) + 1 else 0) orelse return error.CorruptDelegationStore;
+        const reschedules = std.math.cast(u32, getInt(obj, "reschedules") orelse 0) orelse return error.CorruptDelegationStore;
+        const iterations = std.math.cast(u32, getInt(obj, "iterations") orelse 0) orelse return error.CorruptDelegationStore;
+
+        var rec = JobRecord{
+            .id = &.{},
+            .numeric_id = numeric_id,
+            .parent_id = null,
+            .title = &.{},
+            .goal = &.{},
+            .recipient_kind = recipient_kind,
+            .recipient_job_id = null,
+            .next_action = &.{},
+            .location = location,
+            .target = null,
+            .boundary = .{ .kind = boundary.value.kind, .profile = null },
+            .model_name = &.{},
+            .reasoning_effort = if (getString(obj, "reasoning_effort")) |effort| ReasoningEffort.parse(effort) else null,
+            .created_at_ms = created_at_ms,
+            .updated_at_ms = created_at_ms,
+            .last_contact_ms = created_at_ms,
+            .waiting_reason = &.{},
+            .blocker_text = &.{},
+            .last_progress = &.{},
+            .outcome = &.{},
+            .last_steer_text = &.{},
+        };
+        errdefer rec.deinit(self.allocator);
+        rec.id = try self.allocator.dupe(u8, id);
+        rec.title = try self.allocator.dupe(u8, title);
+        rec.goal = try self.allocator.dupe(u8, goal);
+        rec.next_action = try self.allocator.dupe(u8, next_action);
+        rec.model_name = try self.allocator.dupe(u8, getString(obj, "model_name") orelse "");
+        rec.parent_id = if (parent_id) |value| try self.allocator.dupe(u8, value) else null;
+        rec.recipient_job_id = if (recipient_job_id) |value| try self.allocator.dupe(u8, value) else null;
+        rec.state = if (scheduled) .scheduled else .queued;
+        rec.lineage_root_id = if (lineage) |root| try self.allocator.dupe(u8, root) else null;
+        rec.chain_depth = depth;
+        rec.workflow = try workflow.clone(self.allocator);
+        rec.reschedules = reschedules;
+        rec.iterations = iterations;
+        rec.target = if (target.value) |value| try value.clone(self.allocator) else null;
+        rec.boundary = try isolation.Boundary.init(boundary.value, self.allocator);
+        try rec.events.ensureUnusedCapacity(self.allocator, if (scheduled) 2 else 1);
+        rec.events.appendAssumeCapacity(.{
+            .kind = .request,
+            .timestamp_ms = created_at_ms,
+            .rev = 0,
+            .text = try self.allocator.dupe(u8, goal),
+        });
+        if (scheduled) {
+            rec.events.appendAssumeCapacity(.{
+                .kind = .wake_scheduled,
+                .timestamp_ms = created_at_ms,
+                .text = try self.allocator.dupe(u8, EventKind.wake_scheduled.label()),
+                .journal_offset = offset,
+            });
+        }
+        try self.jobs.append(self.allocator, rec);
+        if (numeric_id >= self.next_numeric_id) self.next_numeric_id = numeric_id + 1;
+    }
+
+    fn replayWorkflowEventLocked(self: *Store, obj: std.json.ObjectMap, tag: std.meta.Tag(WorkflowEvent), offset: u64) !void {
+        const job = try self.findPersistedJobLocked(obj);
+        const timestamp = getInt(obj, "timestamp_ms") orelse return error.CorruptDelegationStore;
+        if (getInt(obj, "rev") != std.math.cast(i64, job.rev)) return error.CorruptDelegationStore;
+        switch (tag) {
+            inline else => |kind| {
+                const payload = try parseField(@FieldType(WorkflowEvent, @tagName(kind)), self.allocator, obj, "payload");
+                defer payload.deinit();
+                if ((kind == .wake_fired or kind == .wake_snoozed or kind == .wake_overdue) and job.workflow.wake == null)
+                    return error.CorruptDelegationStore;
+                try self.publishWorkflowEventLocked(job, @unionInit(WorkflowEvent, @tagName(kind), payload.value), timestamp, false, offset);
+            },
+        }
+    }
+
+    fn replayBoundaryRecordLocked(self: *Store, obj: std.json.ObjectMap, rec_kind: []const u8) !void {
+        const job = try self.findPersistedJobLocked(obj);
+        const generation = std.math.cast(u64, getInt(obj, "generation") orelse return error.CorruptDelegationStore) orelse return error.CorruptDelegationStore;
+        const parsed_runtime = try parseField(?isolation.Boundary.Runtime, self.allocator, obj, "runtime");
+        defer parsed_runtime.deinit();
+        if (std.mem.eql(u8, rec_kind, "boundary_prepare_intent")) {
+            if (!canPrepareBoundary(job) or job.boundary.kind == .shared or job.boundary.kind == .readonly or
+                (job.boundary.status != .unprepared and job.boundary.status != .released) or
+                generation == 0 or generation - 1 != job.boundary.generation or parsed_runtime.value != null) return error.CorruptDelegationStore;
+            job.boundary.generation = generation;
+            job.boundary.status = .preparing;
+        } else if (std.mem.eql(u8, rec_kind, "boundary_prepared")) {
+            const runtime = parsed_runtime.value orelse return error.CorruptDelegationStore;
+            if (generation != job.boundary.generation or job.boundary.status != .preparing or
+                !runtime.handle.validFor(job.boundary.kind)) return error.CorruptDelegationStore;
+            job.boundary.runtime = try runtime.clone(self.allocator);
+            job.boundary.status = .prepared;
+        } else if (std.mem.eql(u8, rec_kind, "boundary_released")) {
+            if (generation != job.boundary.generation or job.boundary.status != .prepared or
+                !job.canReleaseBoundary() or parsed_runtime.value != null) return error.CorruptDelegationStore;
+            self.publishBoundaryRelease(job);
+        } else return error.CorruptDelegationStore;
+    }
+
+    fn replayJobStateLocked(self: *Store, obj: std.json.ObjectMap) !void {
+        const j = try self.findPersistedJobLocked(obj);
+        if (getString(obj, "state")) |s| {
+            self.setJobStateLocked(j, std.meta.stringToEnum(JobState, s) orelse return error.CorruptDelegationStore, getInt(obj, "updated_at_ms") orelse j.updated_at_ms);
+        }
+        if (getInt(obj, "rev")) |v| j.rev = @intCast(v);
+        if (getInt(obj, "ack_rev")) |v| j.ack_rev = @intCast(v);
+        if (getInt(obj, "turns")) |v| j.turns = @intCast(v);
+        if (getInt(obj, "runtime_ms")) |v| j.runtime_ms = v;
+        if (obj.contains("active_since_ms")) j.active_since_ms = getInt(obj, "active_since_ms");
+        if (getInt(obj, "updated_at_ms")) |v| j.updated_at_ms = v;
+        j.started_at_ms = getInt(obj, "started_at_ms");
+        if (getInt(obj, "last_contact_ms")) |v| j.last_contact_ms = v;
+        j.finished_at_ms = getInt(obj, "finished_at_ms");
+        j.seen_at_ms = getInt(obj, "seen_at_ms");
+        j.handled_at_ms = getInt(obj, "handled_at_ms");
+        if (getBool(obj, "announced")) |v| j.announced = v;
+        if (getBool(obj, "authorized")) |v| j.authorized = v;
+        if (getString(obj, "waiting_reason")) |v| try replaceOwned(self.allocator, &j.waiting_reason, v);
+        if (getString(obj, "blocker_text")) |v| try replaceOwned(self.allocator, &j.blocker_text, v);
+        if (getString(obj, "last_progress")) |v| try replaceOwned(self.allocator, &j.last_progress, v);
+        if (getString(obj, "outcome")) |v| try replaceOwned(self.allocator, &j.outcome, v);
+        if (getString(obj, "last_steer_text")) |v| try replaceOwned(self.allocator, &j.last_steer_text, v);
     }
 };
 
@@ -4455,27 +4545,9 @@ fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return if (val == .string) val.string else null;
 }
 
-fn getOptionalString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
-        .string => |s| s,
-        .null => null,
-        else => null,
-    };
-}
-
 fn getInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
     const val = obj.get(key) orelse return null;
     return if (val == .integer) val.integer else null;
-}
-
-fn getOptionalInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
-        .integer => |n| n,
-        .null => null,
-        else => null,
-    };
 }
 
 fn getBool(obj: std.json.ObjectMap, key: []const u8) ?bool {

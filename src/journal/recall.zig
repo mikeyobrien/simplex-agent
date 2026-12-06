@@ -128,26 +128,10 @@ pub fn searchHybrid(
     var read_buf: std.ArrayList(u8) = .empty;
     defer read_buf.deinit(allocator);
 
-    var lineage: ?LineageScan = null;
-    if (opts.lineage_root_id) |root_id| {
-        lineage = .{ .allocator = ca, .root_id = root_id };
-        for (session_ids) |sid| {
-            lineage.?.sid = sid;
-            event_log.Log.scanSessionFile(allocator, io, sessions_dir, sid, &read_buf, &line_arena, &lineage.?, LineageScan.onRecord) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => _ = line_arena.reset(.retain_capacity),
-            };
-        }
-        for (lineage.?.turns.items) |*link| {
-            if (lineage.?.sessions.contains(link.sid)) continue;
-            const origin = readEvent(allocator, io, workspace, link.sid, link.offset) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => continue,
-            };
-            defer origin.deinit(allocator);
-            link.offset = origin.parsed.value.turn_id orelse link.offset;
-        }
-    }
+    const lineage: ?LineageScan = if (opts.lineage_root_id) |root_id|
+        try LineageScan.collect(allocator, ca, io, workspace, sessions_dir, session_ids, root_id, &read_buf, &line_arena)
+    else
+        null;
 
     const trimmed_query = std.mem.trim(u8, opts.query, " \t\r\n");
     const is_recent_only = trimmed_query.len == 0;
@@ -254,36 +238,78 @@ const LineageScan = struct {
 
     const Turn = struct { sid: []const u8, offset: event_log.Offset };
 
+    fn collect(
+        allocator: Allocator,
+        ca: Allocator,
+        io: Io,
+        workspace: Dir,
+        sessions_dir: Dir,
+        session_ids: []const []u8,
+        root_id: []const u8,
+        read_buf: *std.ArrayList(u8),
+        line_arena: *std.heap.ArenaAllocator,
+    ) !LineageScan {
+        var scan: LineageScan = .{ .allocator = ca, .root_id = root_id };
+        for (session_ids) |sid| {
+            scan.sid = sid;
+            event_log.Log.scanSessionFile(allocator, io, sessions_dir, sid, read_buf, line_arena, &scan, onRecord) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => _ = line_arena.reset(.retain_capacity),
+            };
+        }
+        for (scan.turns.items) |*link| {
+            if (scan.sessions.contains(link.sid)) continue;
+            const origin = readEvent(allocator, io, workspace, link.sid, link.offset) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            defer origin.deinit(allocator);
+            link.offset = origin.parsed.value.turn_id orelse link.offset;
+        }
+        return scan;
+    }
+
     fn onRecord(self: *LineageScan, offset: event_log.Offset, rec: event_log.Record) !void {
-        const lineage: event_log.Lineage = switch (rec.event) {
-            .session_start => |meta| meta.lineage orelse return,
-            .user_request => |req| req.lineage orelse return,
-            .delegation_queued => |event| event.lineage orelse {
-                if (std.mem.eql(u8, event.queued.id, self.root_id)) {
-                    try self.addTurn(self.sid, rec.turn_id orelse offset);
-                }
-                return;
-            },
-            .wake_fired => |event| event.lineage,
-            else => return,
-        };
-        if (!std.mem.eql(u8, lineage.lineage_root_id, self.root_id)) return;
         switch (rec.event) {
-            .session_start => try self.sessions.put(self.allocator, self.sid, {}),
-            .user_request => try self.addTurn(self.sid, offset),
-            .wake_fired => |wake| if (wake.request orelse rec.turn_id) |turn| {
-                try self.addTurn(self.sid, turn);
-            } else {
-                try self.addTurn(self.sid, offset);
+            .session_start => |meta| {
+                const lineage = meta.lineage orelse return;
+                if (!self.matchesRoot(lineage)) return;
+                try self.sessions.put(self.allocator, self.sid, {});
+                try self.recordOrigin(lineage);
             },
-            .delegation_queued => try self.addTurn(self.sid, rec.turn_id orelse offset),
-            else => unreachable,
+            .user_request => |req| {
+                const lineage = req.lineage orelse return;
+                if (!self.matchesRoot(lineage)) return;
+                try self.addTurn(self.sid, offset);
+                try self.recordOrigin(lineage);
+            },
+            .delegation_queued => |event| {
+                const turn_offset = rec.turn_id orelse offset;
+                if (event.lineage) |lineage| {
+                    if (!self.matchesRoot(lineage)) return;
+                    try self.addTurn(self.sid, turn_offset);
+                    try self.recordOrigin(lineage);
+                } else if (std.mem.eql(u8, event.queued.id, self.root_id)) {
+                    try self.addTurn(self.sid, turn_offset);
+                }
+            },
+            .wake_fired => |wake| {
+                if (!self.matchesRoot(wake.lineage)) return;
+                try self.addTurn(self.sid, wake.request orelse rec.turn_id orelse offset);
+                try self.recordOrigin(wake.lineage);
+            },
+            else => {},
         }
-        if (lineage.origin_session_id) |origin_sid| {
-            if (lineage.origin_event_offset) |origin| {
-                try self.addTurn(try self.allocator.dupe(u8, origin_sid), origin);
-            }
-        }
+    }
+
+    fn matchesRoot(self: *const LineageScan, lineage: event_log.Lineage) bool {
+        return std.mem.eql(u8, lineage.lineage_root_id, self.root_id);
+    }
+
+    fn recordOrigin(self: *LineageScan, lineage: event_log.Lineage) !void {
+        const origin_sid = lineage.origin_session_id orelse return;
+        const origin = lineage.origin_event_offset orelse return;
+        try self.addTurn(try self.allocator.dupe(u8, origin_sid), origin);
     }
 
     fn addTurn(self: *LineageScan, sid: []const u8, offset: event_log.Offset) !void {
