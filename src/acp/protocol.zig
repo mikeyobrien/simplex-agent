@@ -165,6 +165,25 @@ pub fn buildInitializeRequest(allocator: Allocator, id: u64) error{OutOfMemory}!
     });
 }
 
+pub fn parseWorkerCapability(allocator: Allocator, result_json: []const u8) !bool {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result_json, .{});
+    defer parsed.deinit();
+    var value = parsed.value;
+    for ([_][]const u8{ "agentCapabilities", "_meta", "antigravity", "systemPrompt", "append" }) |key| {
+        if (value != .object) return false;
+        value = value.object.get(key) orelse return false;
+    }
+    return value == .bool and value.bool;
+}
+
+pub fn buildUnsupportedClientRequest(allocator: Allocator, id_json: []const u8) Allocator.Error![]u8 {
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .jsonrpc = "2.0",
+        .id = stdio_rpc.RawJson{ .raw = id_json },
+        .@"error" = .{ .code = @as(i32, -32601), .message = "Client method unavailable to ACP workers" },
+    });
+}
+
 pub fn parsePromptImageCapability(allocator: Allocator, result_json: []const u8) !bool {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result_json, .{});
     defer parsed.deinit();
@@ -352,6 +371,31 @@ pub fn buildPermissionSelectedResponse(
             },
         },
     });
+}
+
+pub fn selectWorkerPermissionOption(allocator: Allocator, params_json: []const u8, session_id: []const u8) !?[]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, params_json, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const params = parsed.value.object;
+    if (!std.mem.eql(u8, getStringField(params, "sessionId") orelse return null, session_id)) return null;
+    const call = params.get("toolCall") orelse return null;
+    if (call != .object or !std.mem.eql(u8, getStringField(call.object, "name") orelse return null, "call_mcp_tool")) return null;
+    const input = call.object.get("rawInput") orelse return null;
+    if (input != .object) return null;
+    if (!std.mem.eql(u8, getStringField(input.object, "ServerName") orelse return null, "simplex")) return null;
+    if (!std.mem.eql(u8, getStringField(input.object, "ToolName") orelse return null, "codemode")) return null;
+    const options = params.get("options") orelse return null;
+    if (options != .array) return null;
+    for (options.array.items) |option| {
+        if (option != .object) continue;
+        const kind = getStringField(option.object, "kind") orelse continue;
+        if (!std.mem.eql(u8, kind, "allow_once")) continue;
+        const id = getStringField(option.object, "optionId") orelse continue;
+        if (id.len == 0) continue;
+        return try allocator.dupe(u8, id);
+    }
+    return null;
 }
 
 pub fn selectPermissionOptionId(allocator: Allocator, params_json: []const u8) error{OutOfMemory}!?[]u8 {
@@ -697,6 +741,10 @@ fn extractToolOutputText(allocator: Allocator, obj: std.json.ObjectMap) error{Ou
 }
 
 pub fn parseSessionNewResult(allocator: Allocator, result_json: []const u8) !SessionMeta {
+    return parseSessionNewResultWithDefault(allocator, result_json, "agy");
+}
+
+pub fn parseSessionNewResultWithDefault(allocator: Allocator, result_json: []const u8, default_model: []const u8) !SessionMeta {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result_json, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidResponse;
@@ -705,7 +753,7 @@ pub fn parseSessionNewResult(allocator: Allocator, result_json: []const u8) !Ses
     const sid_s = getStringField(obj, "sessionId") orelse return error.InvalidResponse;
     if (sid_s.len == 0) return error.InvalidResponse;
 
-    return parseSessionMeta(allocator, obj, sid_s, "agy");
+    return parseSessionMeta(allocator, obj, sid_s, default_model);
 }
 
 pub fn parseConfigResult(allocator: Allocator, result_json: []const u8) !SessionMeta {
@@ -996,4 +1044,38 @@ test "ACP prompt requests carry ordered inline images with MIME types and unchan
         "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"session-1\",\"prompt\":[{\"type\":\"text\",\"text\":\"plain text\"}]}}\n",
         text_only,
     );
+}
+
+test "worker ACP permission is limited to one-time approval of its own codemode tool" {
+    const allocator = std.testing.allocator;
+    const Request = struct {
+        sessionId: []const u8 = "worker-session",
+        toolCall: struct {
+            name: []const u8 = "call_mcp_tool",
+            rawInput: struct { ServerName: []const u8 = "simplex", ToolName: []const u8 = "codemode" } = .{},
+        } = .{},
+        options: []const struct { kind: []const u8, optionId: []const u8 } = &.{
+            .{ .kind = "allow_always", .optionId = "always" },
+            .{ .kind = "allow_once", .optionId = "once" },
+        },
+    };
+    const cases = [_]struct { request: Request, allowed: bool = false }{
+        .{ .request = .{}, .allowed = true },
+        .{ .request = .{ .sessionId = "other-session" } },
+        .{ .request = .{ .toolCall = .{ .name = "run_command" } } },
+        .{ .request = .{ .toolCall = .{ .rawInput = .{ .ServerName = "other" } } } },
+        .{ .request = .{ .toolCall = .{ .rawInput = .{ .ToolName = "recall_search" } } } },
+        .{ .request = .{ .options = &.{.{ .kind = "allow_always", .optionId = "always" }} } },
+    };
+    for (cases) |case| {
+        const params = try stdio_rpc.encodeJson(allocator, case.request);
+        defer allocator.free(params);
+        const choice = try selectWorkerPermissionOption(allocator, params, "worker-session");
+        defer if (choice) |id| allocator.free(id);
+        if (case.allowed) {
+            try std.testing.expectEqualStrings("once", choice orelse return error.MissingPermission);
+        } else {
+            try std.testing.expectEqual(@as(?[]u8, null), choice);
+        }
+    }
 }

@@ -1,0 +1,167 @@
+const std = @import("std");
+const acp = @import("../acp/client.zig");
+const codemode = @import("../agent/codemode.zig");
+const ToolContext = @import("tool_context.zig");
+const Boundary = @import("isolation.zig").Boundary;
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Flag = std.atomic.Value(bool);
+
+pub const Backend = struct {
+    executable: []const u8,
+    binary: []const u8 = "agy",
+    args: []const []const u8 = &acp.worker_agy_args,
+    ensure_profile: bool = true,
+};
+
+pub fn checkBoundary(kind: Boundary.Kind) error{AcpWorkerBoundaryUnavailable}!void {
+    switch (kind) {
+        .shared, .readonly, .worktree => {},
+        .container, .remote => return error.AcpWorkerBoundaryUnavailable,
+    }
+}
+
+pub const Attempt = struct {
+    backend: Backend,
+    io: Io,
+    tools: *ToolContext,
+    model: []const u8,
+    effort: ?[]const u8,
+    system_prompt: []const u8,
+    prompt: []const u8,
+    deadline_ms: i64,
+    job_cancel: *const Flag,
+    observer: codemode.HostObserver,
+    delegation: codemode.DelegationBridge,
+    hooks: Hooks,
+
+    pub const Hooks = struct {
+        ctx: *anyopaque,
+        is_current: *const fn (*anyopaque) bool,
+        report_tool: *const fn (*anyopaque, []const u8) void,
+        has_outcome: *const fn (*anyopaque) bool,
+    };
+
+    pub fn run(self: Attempt, allocator: Allocator) !acp.PromptOutcome {
+        try checkBoundary(self.tools.boundary.kind);
+        var directory_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const directory = self.tools.subdir orelse self.tools.checkout orelse self.tools.backend.workspace orelse Io.Dir.cwd();
+        const path_len = try directory.realPath(self.io, &directory_buf);
+
+        var bridge = Bridge{ .attempt = self };
+        const watchdog = try std.Thread.spawn(.{}, Bridge.watch, .{&bridge});
+        defer {
+            bridge.done.store(true, .release);
+            watchdog.join();
+        }
+        var client = try acp.AcpClient.init(allocator, self.io, .{
+            .binary = self.backend.binary,
+            .extra_args = self.backend.args,
+            .cwd = directory_buf[0..path_len],
+            .host_environ = self.tools.backend.environ_map,
+            .mcp_recall_exe = self.backend.executable,
+            .ensure_agent_profile = self.backend.ensure_profile,
+            .system_prompt_append = self.system_prompt,
+            .worker = .{
+                .bridge = .{ .ctx = &bridge, .onCall = Bridge.call },
+                .deadline_ms = self.deadline_ms,
+            },
+        });
+        defer client.deinit();
+        defer bridge.cancelled.store(true, .release);
+        try client.pinWorkerSelection(self.model, self.effort);
+        if (!bridge.isActive()) return if (bridge.expired()) error.Timeout else error.Cancelled;
+        const outcome = client.prompt(allocator, self.prompt, &bridge.cancelled, .{
+            .ctx = &bridge,
+            .onPromptSent = Bridge.openTools,
+        }) catch |err| {
+            return if (bridge.expired()) error.Timeout else err;
+        };
+        return outcome;
+    }
+};
+
+const Bridge = struct {
+    attempt: Attempt,
+    cancelled: Flag = .init(false),
+    done: Flag = .init(false),
+    outcome_ready: Flag = .init(false),
+    prompted: Flag = .init(false),
+    accepting_actions: bool = false,
+    calls: usize = 0,
+
+    fn openTools(raw: *anyopaque) void {
+        const self: *Bridge = @ptrCast(@alignCast(raw));
+        self.prompted.store(true, .release);
+    }
+
+    fn expired(self: *const Bridge) bool {
+        return Io.Clock.awake.now(self.attempt.io).toMilliseconds() >= self.attempt.deadline_ms;
+    }
+
+    fn isActive(self: *const Bridge) bool {
+        const attempt = self.attempt;
+        return !self.cancelled.load(.acquire) and !attempt.job_cancel.load(.acquire) and
+            !self.expired() and attempt.hooks.is_current(attempt.hooks.ctx);
+    }
+
+    fn watch(self: *Bridge) void {
+        while (!self.done.load(.acquire)) {
+            if (!self.isActive() or self.outcome_ready.load(.acquire)) {
+                self.cancelled.store(true, .release);
+                return;
+            }
+            self.attempt.io.sleep(.fromMilliseconds(25), .awake) catch {};
+        }
+    }
+
+    fn failure(allocator: Allocator, message: []const u8) Allocator.Error!codemode.DelegationCallResult {
+        return .{ .err = .{ .message = try allocator.dupe(u8, message) } };
+    }
+
+    fn call(raw: *anyopaque, allocator: Allocator, method: []const u8, args: []const std.json.Value) Allocator.Error!codemode.DelegationCallResult {
+        const self: *Bridge = @ptrCast(@alignCast(raw));
+        if (!self.isActive()) return failure(allocator, "The delegation attempt ended or its revision changed");
+        if (!self.prompted.load(.acquire)) return failure(allocator, "The delegation prompt has not been sent");
+        if (!std.mem.eql(u8, method, "codemode") or args.len != 2 or args[0] != .string or args[1] != .string) {
+            return failure(allocator, "Expected the job-scoped codemode tool");
+        }
+        const attempt = self.attempt;
+        if (attempt.hooks.has_outcome(attempt.hooks.ctx)) return failure(allocator, "The delegation already has an outcome");
+
+        self.calls += 1;
+        var call_buf: [64]u8 = undefined;
+        const call_id = std.fmt.bufPrint(&call_buf, "acp-worker-{d}", .{self.calls}) catch unreachable;
+        attempt.hooks.report_tool(attempt.hooks.ctx, args[1].string);
+        self.accepting_actions = true;
+        defer {
+            self.accepting_actions = false;
+            if (attempt.hooks.has_outcome(attempt.hooks.ctx)) self.outcome_ready.store(true, .release);
+        }
+        const result = attempt.tools.execute(args[0].string, .{
+            .call_id = call_id,
+            .cancelled = &self.cancelled,
+            .observer = attempt.observer,
+            .delegation = .{ .ctx = self, .onCall = delegate },
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return failure(allocator, @errorName(err)),
+        };
+        defer result.deinit(attempt.tools.backend.allocator);
+        if (!self.isActive()) return failure(allocator, "The delegation attempt ended or its revision changed");
+        if (result.failed) return failure(allocator, result.value);
+        return .{ .json = try allocator.dupe(u8, result.value) };
+    }
+
+    fn delegate(raw: *anyopaque, allocator: Allocator, method: []const u8, args: []const std.json.Value) Allocator.Error!codemode.DelegationCallResult {
+        const self: *Bridge = @ptrCast(@alignCast(raw));
+        const attempt = self.attempt;
+        if (!self.accepting_actions or !self.isActive()) return failure(allocator, "The delegation attempt ended or its revision changed");
+        if (attempt.hooks.has_outcome(attempt.hooks.ctx)) return failure(allocator, "The delegation already has an outcome");
+        for ([_][]const u8{ "progress", "question", "split", "finish" }) |allowed| {
+            if (std.mem.eql(u8, method, allowed)) return attempt.delegation.onCall(attempt.delegation.ctx, allocator, method, args);
+        }
+        return failure(allocator, "This delegation cannot call foreground delegation tools");
+    }
+};

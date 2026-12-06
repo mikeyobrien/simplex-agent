@@ -3,6 +3,7 @@ const cli_mod = @import("../cli.zig");
 const config_mod = @import("../config.zig");
 const codemode_mod = @import("../agent/codemode.zig");
 const instructions = @import("../instructions.zig");
+const acp_worker = @import("acp_worker.zig");
 const ToolContext = @import("tool_context.zig");
 const journal = @import("../journal/event_log.zig");
 const mcp_manager = @import("../mcp/manager.zig");
@@ -43,7 +44,7 @@ pub const foreground_system_prompt =
     "Use cwd to target a different directory (absolute or relative to the launch directory); omit it to work in the launch directory. " ++
     "Use isolation: 'worktree' for parallel code-editing delegations so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'readonly' for advisory audits (not enforced). " ++
     "For user-configured containers use isolation: {kind: 'container', profile: '<configured name>'}; never substitute a host boundary. " ++
-    "Workers inherit the foreground model and effort unless you specify model: 'provider/model' or thinking: 'high' (reasoning effort, not display). Use delegate.models({ provider }) to find exact IDs and accepted effort options. agy workers are not available yet; specify a native model when delegating from agy. " ++
+    "Workers inherit the foreground model and effort unless you specify model: 'provider/model' or thinking: 'high' (reasoning effort, not display). Use delegate.models({ provider }) to find exact IDs and accepted effort options. agy worker selections are verified in a fresh ACP session before execution. " ++
     "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.done(id) (for contact_lost, failed, or paused delegations), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
     "Report delegation_ready results in your final response with their exact [[delegation:id]] reference. Ready delegations clear only after that report is displayed. Use delegate.steer(id, instruction) for rework. Report delegation_failed without hiding it. Worker questions appear directly for the user; never infer or submit approval. " ++
     "Cite delegations in prose using exact [[delegation:<id>]] tokens (never inside code spans when linking, never fabricate IDs). " ++
@@ -60,6 +61,7 @@ pub const worker_system_prompt =
 pub const RunnerOptions = struct {
     provider: ?ChatProvider = null,
     native_workers: ?cli_mod.NativeWorkers = null,
+    acp_workers: ?acp_worker.Backend = null,
     workspace: ?std.Io.Dir = null,
     default_cwd: ?[]const u8 = null,
     assistant_dir: ?std.Io.Dir = null,
@@ -408,6 +410,31 @@ const WorkerActionState = struct {
             .ctx = self,
             .onCall = onWorkerDelegateCall,
         };
+    }
+
+    fn isCurrent(raw: *anyopaque) bool {
+        const self: *WorkerActionState = @ptrCast(@alignCast(raw));
+        return !self.orchestrator.shutdown.load(.acquire) and
+            self.orchestrator.store.isRevCurrent(self.job_id, self.captured_rev) and
+            !self.orchestrator.store.isJobCancelledOrClosed(self.job_id);
+    }
+
+    fn reportTool(raw: *anyopaque, reason: []const u8) void {
+        const self: *WorkerActionState = @ptrCast(@alignCast(raw));
+        const orch = self.orchestrator;
+        if (reason.len == 0) {
+            _ = orch.store.heartbeat(self.job_id, null) catch {};
+            return;
+        }
+        const note = std.fmt.allocPrint(self.allocator, "λ {s}", .{utf8SafePrefix(reason, 220)}) catch return;
+        defer self.allocator.free(note);
+        _ = orch.store.appendEvent(self.job_id, .progress, note) catch {};
+        orch.signalWake();
+    }
+
+    fn hasOutcome(raw: *anyopaque) bool {
+        const self: *WorkerActionState = @ptrCast(@alignCast(raw));
+        return self.terminal_outcome != null;
     }
 
     fn delegateFinishArtifactError(allocator: Allocator) error{OutOfMemory}!DelegationCallResult {
@@ -1166,7 +1193,12 @@ pub const Orchestrator = struct {
     pub fn workerSelectionError(err: anyerror) ?[]const u8 {
         return switch (err) {
             error.NoWorkerModel => "No foreground model is selected. Use /model <provider/model> or choose an explicit model from delegate.models().",
-            error.AcpWorkersUnavailable => "agy delegation workers are not available yet. Use delegate.models() to find a native model and pass it as model: 'provider/model'.",
+            error.AcpWorkerBoundaryUnavailable => "agy delegation workers require a local workspace boundary. Specify a native provider/model or a local boundary.",
+            error.AcpWorkersUnavailable => "This Assistant cannot launch agy delegation workers. Specify a native provider/model instead.",
+            error.WorkerCapabilityUnavailable => "agy did not advertise the ACP capabilities required for delegation. Update agy or specify a native provider/model.",
+            error.InvalidModel => "agy did not confirm the pinned worker model. Start a new delegation with a supported model.",
+            error.InvalidEffort => "agy did not confirm the pinned worker effort. Start a new delegation with a supported thinking level.",
+            error.WorkerAcpTimeout => "The agy ACP worker exceeded its deadline.",
             error.WorkerModelNotAdvertised => "The exact model ID is not advertised by this provider. Choose an ID from delegate.models({ provider }).",
             error.WorkerCatalogUnavailable => "Could not verify the model in the provider catalog. Check credentials and connectivity, then try delegate.models({ provider }).",
             error.WorkerEffortUnavailable => "This worker backend does not expose reasoning effort overrides for this model. Omit thinking or pick a model with thinking options in delegate.models().",
@@ -1179,13 +1211,16 @@ pub const Orchestrator = struct {
 
     fn createJobWithOverrides(self: *Orchestrator, options: store_mod.CreateJobOptions, overrides: Overrides) !store_mod.AuthorizedRef {
         if (!self.isSchedulerOwner()) return error.OrchestratorReadOnly;
-        const spec: store_mod.isolation.Boundary.Spec = options.boundary orelse .{ .kind = options.isolation };
-        try self.toolBackend().checkAvailable(spec);
+        const boundary: store_mod.isolation.Boundary.Spec = options.boundary orelse .{ .kind = options.isolation };
+        try self.toolBackend().checkAvailable(boundary);
         const selection = try self.foregroundSelection(overrides);
         defer self.allocator.free(selection.model);
-        if (self.opts.native_workers) |native| {
-            const model = ModelRef.parse(selection.model) orelse return error.NoWorkerModel;
-            if (model.provider == .agy) return error.AcpWorkersUnavailable;
+        const pinned_model = ModelRef.parse(selection.model);
+        if (pinned_model != null and pinned_model.?.provider == .agy) {
+            if (self.opts.acp_workers == null) return error.AcpWorkersUnavailable;
+            try acp_worker.checkBoundary(boundary.kind);
+        } else if (self.opts.native_workers) |native| {
+            const model = pinned_model orelse return error.NoWorkerModel;
             try native.preflight(self.allocator, self.io, model, overrides.model != null, overrides.effort != null);
         } else if (overrides.model != null) {
             return error.WorkerCatalogUnavailable;
@@ -1228,7 +1263,7 @@ pub const Orchestrator = struct {
         if (head) |result| {
             if (result.term == .exited and result.term.exited == 0) target.baseCommit = std.mem.trim(u8, result.stdout, "\r\n");
         }
-        if (spec.kind == .container and target.baseCommit == null) return error.ContainerBaseUnavailable;
+        if (boundary.kind == .container and target.baseCommit == null) return error.ContainerBaseUnavailable;
         opts.target = target;
         const created = try self.store.createJob(opts);
         self.signalWake();
@@ -1304,9 +1339,11 @@ pub const Orchestrator = struct {
             _ = tool_context.teardown();
         }
 
+        if (ModelRef.parse(snap.model_name)) |model| {
+            if (model.provider == .agy) return self.runAcpAttempt(snap, &tool_context, model.model, &job_cancel);
+        }
         var native = if (self.opts.native_workers) |factory| blk: {
             const model = ModelRef.parse(snap.model_name) orelse return error.NoWorkerModel;
-            if (model.provider == .agy) return error.AcpWorkersUnavailable;
             break :blk try factory.initProvider(self.allocator, self.io, model);
         } else null;
         defer if (native) |*active| active.deinit();
@@ -1596,6 +1633,62 @@ pub const Orchestrator = struct {
                 }
             }
         }
+    }
+
+    fn runAcpAttempt(self: *Orchestrator, snap: WorkSnapshot, tools: *ToolContext, model: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
+        const backend = self.opts.acp_workers orelse return error.AcpWorkersUnavailable;
+        const loaded = try tools.loadInstructions(worker_system_prompt);
+        defer loaded.deinit(self.allocator);
+        const inventory = try tools.formatPromptInventory();
+        defer if (inventory) |value| self.allocator.free(value);
+        const system_prompt = if (inventory) |value|
+            try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ loaded.system_prompt, value })
+        else
+            loaded.system_prompt;
+        defer if (inventory != null) self.allocator.free(system_prompt);
+        const prompt = try formatWorkerContext(self.allocator, snap, tools.boundary);
+        defer self.allocator.free(prompt);
+
+        var state = WorkerActionState{
+            .allocator = self.allocator,
+            .orchestrator = self,
+            .job_id = snap.id,
+            .captured_rev = snap.rev,
+            .can_split = snap.can_split,
+        };
+        defer state.deinit();
+        var host_obs = WorkerHostObserver{ .allocator = self.allocator, .orchestrator = self, .job_id = snap.id };
+        const attempt = acp_worker.Attempt{
+            .backend = backend,
+            .io = self.io,
+            .tools = tools,
+            .model = model,
+            .effort = if (snap.reasoning_effort) |effort| effort.name() else null,
+            .system_prompt = system_prompt,
+            .prompt = prompt,
+            .job_cancel = cancelled,
+            .deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + self.opts.provider_request_timeout_ms,
+            .observer = host_obs.observer(),
+            .delegation = state.bridge(),
+            .hooks = .{
+                .ctx = &state,
+                .is_current = WorkerActionState.isCurrent,
+                .report_tool = WorkerActionState.reportTool,
+                .has_outcome = WorkerActionState.hasOutcome,
+            },
+        };
+        const result = attempt.run(self.allocator);
+        defer if (result) |reply| reply.deinit(self.allocator) else |_| {};
+        if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
+        if (!self.store.isRevCurrent(snap.id, snap.rev)) {
+            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+            return;
+        }
+        if (cancelled.load(.acquire)) return;
+        if (state.terminal_outcome) |outcome| return self.applyOwnedWorkerOutcome(snap, tools, outcome);
+        const reply = result catch |err| return if (err == error.Timeout) error.WorkerAcpTimeout else err;
+        if (!std.mem.eql(u8, reply.stop_reason, "end_turn")) return error.WorkerAcpIncomplete;
+        try self.applyPlainReply(snap, tools, reply.text);
     }
 
     fn completeProviderBounded(
@@ -2765,4 +2858,124 @@ test "delegate.done clears contact_lost jobs while still refusing ready jobs" {
     defer snap.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), snap.counts.contact_lost);
     try std.testing.expectEqual(@as(usize, 1), snap.counts.ready);
+}
+
+test "ACP worker rebuilds fresh sessions from the journal after a user answer and steer" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var workspace = try tmp.dir.createDirPathOpen(io, "workspace", .{});
+    defer workspace.close(io);
+    var assistant_dir = try tmp.dir.createDirPathOpen(io, "assistant", .{});
+    defer assistant_dir.close(io);
+    try workspace.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "job instructions" });
+    try workspace.writeFile(io, .{ .sub_path = "evidence.txt", .data = "evidence from workspace" });
+    try workspace.writeFile(io, .{ .sub_path = "worker.py", .data =
+        \\import json, os, socket, sys, time
+        \\sid = str(os.getpid())
+        \\model = 'wrong-default'
+        \\effort = 'high'
+        \\phase = sys.argv[1]
+        \\def result(mid, value):
+        \\    print(json.dumps(dict(jsonrpc='2.0', id=mid, result=value)), flush=True)
+        \\def config():
+        \\    return [dict(id='model', currentValue=model), dict(id='thought_level', currentValue=effort)]
+        \\for line in sys.stdin:
+        \\    msg = json.loads(line)
+        \\    mid = msg.get('id')
+        \\    method = msg.get('method')
+        \\    params = msg.get('params', {})
+        \\    if method == 'initialize':
+        \\        result(mid, dict(protocolVersion=1, agentCapabilities=dict(_meta=dict(antigravity=dict(systemPrompt=dict(append=True))))))
+        \\    elif method == 'session/new':
+        \\        assert 'job instructions' in params['_meta']['antigravity']['systemPrompt']['append']
+        \\        assert params['cwd'] == os.getcwd()
+        \\        with socket.socket(socket.AF_UNIX) as bridge:
+        \\            bridge.connect(os.environ['SIMPLEX_ACP_WORKER_SOCKET'])
+        \\            bridge.sendall((json.dumps(dict(method='codemode', args=['delegate.finish("premature")', ''])) + chr(10)).encode())
+        \\            rejected = json.loads(bridge.makefile().readline())
+        \\            assert rejected['kind'] == 'err' and 'prompt has not been sent' in rejected['message']
+        \\        result(mid, dict(sessionId=sid, configOptions=config()))
+        \\    elif method == 'session/set_config_option':
+        \\        assert params['sessionId'] == sid
+        \\        if params['configId'] == 'model': model = params['value']
+        \\        if params['configId'] == 'thought_level': effort = params['value']
+        \\        result(mid, dict(configOptions=config()))
+        \\    elif method == 'session/prompt':
+        \\        assert params['sessionId'] == sid and model == 'fixed-model' and effort == 'low'
+        \\        prompt = params['prompt'][0]['text']
+        \\        assert 'Collect one evidence file' in prompt
+        \\        if phase == 'ask':
+        \\            assert 'Revision: 0' in prompt
+        \\            code = 'delegate.question("Read the evidence file?")'
+        \\        elif phase == 'resume':
+        \\            assert 'Revision: 1' in prompt and 'Yes, read the evidence' in prompt
+        \\            code = 'delegate.finish(readFile("evidence.txt").trim())'
+        \\        else:
+        \\            assert 'Revision: 2' in prompt and 'Report the evidence again' in prompt
+        \\            code = 'delegate.finish("Revised: " + readFile("evidence.txt").trim())'
+        \\        with open('attempts', 'a') as attempts:
+        \\            print(sid, file=attempts)
+        \\        with socket.socket(socket.AF_UNIX) as bridge:
+        \\            bridge.connect(os.environ['SIMPLEX_ACP_WORKER_SOCKET'])
+        \\            bridge.sendall((json.dumps(dict(method='codemode', args=[code, 'Read durable context'])) + chr(10)).encode())
+        \\            bridge.makefile().readline()
+        \\        time.sleep(30)
+        \\    else:
+        \\        raise AssertionError(method)
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try workspace.realPath(io, &path_buf)];
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+    var args = [_][]const u8{ "worker.py", "ask" };
+    const opts: RunnerOptions = .{
+        .acp_workers = .{ .executable = "/simplex-test", .binary = "python3", .args = &args, .ensure_profile = false },
+        .workspace = workspace,
+        .default_cwd = path,
+        .environ_map = &env,
+        .provider_request_timeout_ms = 5_000,
+    };
+    {
+        var orch = try Orchestrator.init(allocator, io, assistant_dir, opts);
+        defer orch.deinit();
+        orch.useAcpSelection();
+        try Orchestrator.publishAcpSelection(&orch, "fixed-model", "low");
+        const job = try orch.createForegroundJob(.{ .goal = "Collect one evidence file" });
+        defer job.deinit(allocator);
+        try std.testing.expect(try orch.stepOnce());
+        const transcript = (try orch.store.snapshotTranscript(job.id)).?;
+        defer transcript.deinit(allocator);
+        try std.testing.expectEqual(.needs_you, transcript.state);
+        const receipt = try orch.store.answer(job.id, "Yes, read the evidence");
+        defer receipt.deinit(allocator);
+    }
+    args[1] = "resume";
+    var resumed = try Orchestrator.init(allocator, io, assistant_dir, opts);
+    defer resumed.deinit();
+    try std.testing.expect(try resumed.stepOnce());
+    const completed = (try resumed.store.snapshotTranscript("dlg_1")).?;
+    defer completed.deinit(allocator);
+    try std.testing.expectEqual(.ready, completed.state);
+    try std.testing.expectEqualStrings("evidence from workspace", completed.outcome);
+    try std.testing.expectEqualStrings("agy/fixed-model", completed.model_name);
+    try std.testing.expectEqualStrings("low", completed.reasoning_effort);
+    const steer = try resumed.store.steer("dlg_1", "Report the evidence again");
+    defer steer.deinit(allocator);
+    args[1] = "steer";
+    try std.testing.expect(try resumed.stepOnce());
+    const revised = (try resumed.store.snapshotTranscript("dlg_1")).?;
+    defer revised.deinit(allocator);
+    try std.testing.expectEqual(.ready, revised.state);
+    try std.testing.expectEqualStrings("Revised: evidence from workspace", revised.outcome);
+    try std.testing.expectEqual(@as(u64, 2), revised.ack_rev);
+    const attempts = try workspace.readFileAlloc(io, "attempts", allocator, .limited(128));
+    defer allocator.free(attempts);
+    var sessions = std.mem.tokenizeScalar(u8, attempts, 10);
+    const a = sessions.next().?;
+    const b = sessions.next().?;
+    const c = sessions.next().?;
+    try std.testing.expect(!std.mem.eql(u8, a, b) and !std.mem.eql(u8, b, c) and !std.mem.eql(u8, a, c));
+    try std.testing.expect(sessions.next() == null);
 }

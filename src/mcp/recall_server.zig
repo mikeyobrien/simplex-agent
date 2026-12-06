@@ -23,6 +23,7 @@ pub const ServerContext = struct {
     event_sender: ?*event_bus.EventSender = null,
     delegation: ?codemode_mod.DelegationBridge = null,
     job_bridge: ?codemode_mod.DelegationBridge = null,
+    worker: ?codemode_mod.DelegationBridge = null,
     cancelled: ?*const std.atomic.Value(bool) = null,
 };
 
@@ -233,7 +234,7 @@ const StdioSession = struct {
                     return;
                 }
             }
-            _ = self.ctx.mcp_manager.?.reapIdle();
+            if (self.ctx.mcp_manager) |mgr| _ = mgr.reapIdle();
         }
     }
 
@@ -326,6 +327,13 @@ pub fn runStdio(
     const signals = ShutdownSignals.install(shutdown);
     defer signals.restore();
 
+    if (environ_map.get(event_bus.worker_env_var_name)) |path| {
+        if (path.len == 0) return error.WorkerBridgeUnavailable;
+        var client = try event_bus.DelegationClient.initFromPath(allocator, io, path);
+        defer client.deinit();
+        return serveStdioSession(allocator, io, shutdown, .{ .workspace = workspace, .worker = client.bridge() });
+    }
+
     var mcp_cfg = mcp_config_mod.loadForWorkspace(allocator, io, environ_map) catch mcp_config_mod.LoadedConfig{};
     try filterSelfProxyingServers(allocator, &mcp_cfg);
     const mcp_cache_path = mcp_config_mod.resolveCachePath(allocator, environ_map) catch null;
@@ -362,6 +370,10 @@ pub fn runStdio(
         .job_bridge = if (job_client) |*client| client.bridge() else null,
     };
 
+    return serveStdioSession(allocator, io, shutdown, ctx);
+}
+
+fn serveStdioSession(allocator: Allocator, io: Io, shutdown: WakePipe, ctx: ServerContext) !void {
     const stdout_fd = Io.File.stdout().handle;
     const stdout_flags = std.c.fcntl(stdout_fd, std.posix.F.GETFL);
     if (stdout_flags < 0) return error.WriteFailed;
@@ -441,7 +453,7 @@ fn handleRequestValue(
         });
     }
     if (std.mem.eql(u8, method, "tools/list")) {
-        return try buildToolsListResponse(allocator, id_json, ctx.mcp_manager);
+        return try buildToolsListResponse(allocator, id_json, ctx);
     }
     if (std.mem.eql(u8, method, "tools/call")) {
         const params = obj.get("params") orelse return try buildErrorResponse(allocator, id_json, -32602, "Missing params");
@@ -473,6 +485,9 @@ fn dispatchToolCall(
     tool_name: []const u8,
     args_obj: ?std.json.ObjectMap,
 ) !ToolCallOutput {
+    if (ctx.worker != null and !std.mem.eql(u8, tool_name, "codemode")) {
+        return errorToolOutput(allocator, "Only codemode is available to delegated ACP workers");
+    }
     if (std.mem.eql(u8, tool_name, "codemode")) {
         return handleCodemodeTool(allocator, io, ctx, args_obj);
     }
@@ -544,6 +559,22 @@ fn handleCodemodeTool(
     const code = jsonStringArg(args, "code") orelse "";
     if (std.mem.trim(u8, code, " \t\r\n").len == 0) {
         return errorToolOutput(allocator, "Expected non-empty string 'code' argument");
+    }
+
+    if (ctx.worker) |worker| {
+        const result = try worker.onCall(worker.ctx, allocator, "codemode", &.{
+            .{ .string = code },
+            .{ .string = jsonStringArg(args, "reasoning") orelse "" },
+        });
+        return switch (result) {
+            .json => |json| .{ .text = json },
+            .started => |started| unexpected: {
+                allocator.free(started.json);
+                started.queued.deinit(allocator);
+                break :unexpected try errorToolOutput(allocator, "Unexpected delegation result from ACP worker bridge");
+            },
+            .err => |err| .{ .text = err.message, .is_error = true },
+        };
     }
 
     var sock_obs: SocketObserver = undefined;
@@ -736,15 +767,15 @@ fn buildErrorResponse(allocator: Allocator, id_json: []const u8, code: i64, mess
 fn buildToolsListResponse(
     allocator: Allocator,
     id_json: []const u8,
-    mcp_mgr: ?*mcp_manager_mod.Manager,
+    ctx: ServerContext,
 ) error{OutOfMemory}![]u8 {
-    const inventory: ?[]u8 = if (mcp_mgr) |mgr| try mgr.formatPromptInventory(allocator) else null;
+    const inventory: ?[]u8 = if (ctx.mcp_manager) |mgr| try mgr.formatPromptInventory(allocator) else null;
     defer if (inventory) |inv| allocator.free(inv);
 
     const codemode_desc: []u8 = if (inventory) |inv|
         try std.fmt.allocPrint(allocator, "{s} {s}", .{ codemode_tool_description, inv })
     else
-        try allocator.dupe(u8, codemode_tool_description);
+        try allocator.dupe(u8, if (ctx.worker != null) worker_tool_description else codemode_tool_description);
     defer allocator.free(codemode_desc);
 
     const codemode_tool = try stdio_rpc.encodeJson(allocator, .{
@@ -754,7 +785,7 @@ fn buildToolsListResponse(
     });
     defer allocator.free(codemode_tool);
 
-    const tools_array = try std.fmt.allocPrint(
+    const tools_array = if (ctx.worker != null) try std.fmt.allocPrint(allocator, "[{s}]", .{codemode_tool}) else try std.fmt.allocPrint(
         allocator,
         "[{s},{s},{s}]",
         .{ codemode_tool, park_tool_schema_json, recall_tools_schema_json },
@@ -773,6 +804,9 @@ fn buildToolsListResponse(
 const park_tool_schema_json =
     \\{"name":"park","description":"Manage the turn's parking lot for follow-up user messages. When a new user message arrives mid-turn (or a secondary request should wait), either steer and address it right away or park it with action=\"add\". Clear each parked item with action=\"clear\" once addressed.","inputSchema":{"type":"object","properties":{"reasoning":{"type":"string","description":"Short Markdown phrase explaining why you are parking, listing, or clearing this item."},"action":{"type":"string","enum":["add","clear","list"],"description":"Action on the parking lot: add a message to hold for later in this turn, clear an addressed item (by id, or omit id to clear all), or list parked items. Defaults to add."},"message":{"type":"string","description":"The user message or follow-up item to park (required when action is add)."},"id":{"type":"integer","description":"Parked item ID to clear (optional when action is clear; omit to clear all)."}}}}
 ;
+
+const worker_tool_description =
+    "Run async JavaScript through the job's Simplex workspace tools: bash, readFile, writeFile, recall, mcp, and delegate.progress, delegate.question, delegate.split, and delegate.finish. Return a value to send it back as the tool result.";
 
 const codemode_tool_description =
     "Run an async JavaScript function body in Simplex's QuickJS sandbox (supports top-level await, Promise.all, and Promise.allSettled) with async host functions: " ++

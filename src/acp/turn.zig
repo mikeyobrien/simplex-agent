@@ -94,7 +94,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
                 error.Cancelled => error.Cancelled,
                 error.OutOfMemory => error.OutOfMemory,
                 error.InvalidResponse => error.InvalidResponse,
-                error.SpawnFailed, error.WriteFailed, error.ServerExited, error.Timeout, error.InvalidModel, error.RpcError => error.Unavailable,
+                error.SpawnFailed, error.WriteFailed, error.ServerExited, error.Timeout, error.InvalidModel, error.InvalidEffort, error.WorkerCapabilityUnavailable, error.RpcError => error.Unavailable,
             };
         };
         defer outcome.deinit(turn.allocator);

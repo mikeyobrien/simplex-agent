@@ -19,6 +19,8 @@ pub const ClientError = stdio_rpc.Error || error{
     Timeout,
     Cancelled,
     InvalidModel,
+    InvalidEffort,
+    WorkerCapabilityUnavailable,
     RpcError,
 };
 
@@ -61,9 +63,19 @@ pub const default_agy_args = [_][]const u8{
     "--dangerously-skip-permissions",
 };
 
+pub const worker_agent_name = "simplex-worker";
+pub const worker_agy_args = [_][]const u8{
+    "acp", "--agent", worker_agent_name, "--include-default-customizations=false",
+};
+
 pub const ConfigObserver = struct {
     ctx: *anyopaque,
     onApplied: *const fn (*anyopaque, []const u8, ?[]const u8) Allocator.Error!void,
+};
+
+pub const Worker = struct {
+    bridge: codemode_mod.DelegationBridge,
+    deadline_ms: i64,
 };
 
 pub const Config = struct {
@@ -77,6 +89,7 @@ pub const Config = struct {
     agent_profile_dir: ?[]const u8 = null,
     delegation_bridge: ?codemode_mod.DelegationBridge = null,
     config_observer: ?ConfigObserver = null,
+    worker: ?Worker = null,
 };
 
 pub const AcpClient = struct {
@@ -94,7 +107,9 @@ pub const AcpClient = struct {
     event_server: ?event_bus.EventServer = null,
     delegation_bridge: ?codemode_mod.DelegationBridge = null,
     config_observer: ?ConfigObserver = null,
+    worker: ?Worker = null,
     delegation_server: ?*event_bus.DelegationServer = null,
+    worker_server: ?*event_bus.DelegationServer = null,
     shell_job_server: ?*event_bus.DelegationServer = null,
     shell_turn_mutex: Io.Mutex = .init,
     shell_scope_mutex: Io.Mutex = .init,
@@ -146,6 +161,7 @@ pub const AcpClient = struct {
             .agent_profile_dir = profile_dir,
             .delegation_bridge = cfg.delegation_bridge,
             .config_observer = cfg.config_observer,
+            .worker = cfg.worker,
             .current_model = default_model,
         };
     }
@@ -336,6 +352,14 @@ pub const AcpClient = struct {
         };
     }
 
+    pub fn pinWorkerSelection(self: *AcpClient, model: []const u8, effort: ?[]const u8) Allocator.Error!void {
+        std.debug.assert(self.worker != null and self.session_id == null and self.desired_model == null);
+        const copy = try self.allocator.dupe(u8, model);
+        errdefer self.allocator.free(copy);
+        self.desired_effort = if (effort) |value| try self.allocator.dupe(u8, value) else null;
+        self.desired_model = copy;
+    }
+
     pub fn prompt(
         self: *AcpClient,
         allocator: Allocator,
@@ -365,6 +389,7 @@ pub const AcpClient = struct {
         const started = std.Io.Clock.awake.now(self.io);
         try self.ensureSessionLocked(cancelled);
         const sid = self.session_id orelse return error.InvalidResponse;
+        if (self.worker != null) try self.verifyWorkerSelectionLocked();
         if (images.len != 0 and !self.prompt_images_supported) {
             self.setLastErrorLocked("the ACP agent does not advertise support for image prompts");
             return error.RpcError;
@@ -392,9 +417,7 @@ pub const AcpClient = struct {
             &thought_buf,
             &ttft_ms,
         ) catch |err| {
-            if (err == error.Cancelled or err == error.ServerExited or err == error.WriteFailed) {
-                if (err != error.Cancelled) self.closeProcessLocked();
-            }
+            if (self.worker == null and (err == error.ServerExited or err == error.WriteFailed)) self.closeProcessLocked();
             return err;
         };
         defer self.allocator.free(result_json);
@@ -424,6 +447,7 @@ pub const AcpClient = struct {
 
     fn ensureSessionLocked(self: *AcpClient, cancelled: *const std.atomic.Value(bool)) ClientError!void {
         if (self.stdio.isOpen() and self.session_id != null) return;
+        if (self.worker != null and self.session_id != null) return error.ServerExited;
 
         if (!self.stdio.isOpen()) {
             try self.spawnAndInitializeLocked(cancelled);
@@ -466,7 +490,10 @@ pub const AcpClient = struct {
         const res_json = try self.exchangeSimpleLocked(new_req, new_id, handshake_timeout_ms, cancelled);
         defer self.allocator.free(res_json);
 
-        const meta = protocol.parseSessionNewResult(self.allocator, res_json) catch return error.InvalidResponse;
+        const meta = protocol.parseSessionNewResultWithDefault(self.allocator, res_json, if (self.worker == null) "agy" else "") catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidResponse,
+        };
         defer meta.deinit(self.allocator);
 
         try self.applySessionMetaLocked(meta);
@@ -482,6 +509,11 @@ pub const AcpClient = struct {
     ) []const protocol.McpServerSpec {
         const exe_path = self.mcp_recall_exe orelse return &.{};
         if (exe_path.len == 0) return &.{};
+        if (self.worker_server) |server| {
+            env_buf[0] = .{ .name = event_bus.worker_env_var_name, .value = server.socketPath() };
+            specs_buf[0] = .{ .name = "simplex", .command = exe_path, .args = recall_args, .env = env_buf[0..1] };
+            return specs_buf[0..1];
+        }
         var env_len: usize = 0;
         if (self.event_server) |*ev_srv| {
             env_buf[env_len] = .{
@@ -540,11 +572,33 @@ pub const AcpClient = struct {
             }
         }
         if (self.desired_effort) |de| {
+            if (self.worker != null) {
+                const requested = provider_mod.ReasoningEffort.parse(de) orelse return error.InvalidEffort;
+                if (!self.workerEffortMatchesLocked(requested)) {
+                    const wire_effort = self.resolveAdvertisedEffortLocked(de) orelse return error.InvalidEffort;
+                    try self.applyConfigOptionLocked("thought_level", wire_effort, cancelled);
+                }
+                return self.verifyWorkerSelectionLocked();
+            }
             if (self.resolveAdvertisedEffortLocked(de)) |wire_effort| {
                 self.applyConfigOptionLocked("thought_level", wire_effort, cancelled) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                 };
             }
+        }
+    }
+
+    fn workerEffortMatchesLocked(self: *const AcpClient, requested: provider_mod.ReasoningEffort) bool {
+        const applied = provider_mod.ReasoningEffort.parse(self.current_effort orelse return false) orelse return false;
+        return applied == requested;
+    }
+
+    fn verifyWorkerSelectionLocked(self: *AcpClient) ClientError!void {
+        const model = self.desired_model orelse return error.InvalidModel;
+        if (!std.mem.eql(u8, self.current_model, model)) return error.InvalidModel;
+        if (self.desired_effort) |name| {
+            const requested = provider_mod.ReasoningEffort.parse(name) orelse return error.InvalidEffort;
+            if (!self.workerEffortMatchesLocked(requested)) return error.InvalidEffort;
         }
     }
 
@@ -556,8 +610,9 @@ pub const AcpClient = struct {
                 if (p.len > 0) p else "simplex-agent"
             else
                 "simplex-agent";
-            ensureSimplexAgentProfile(self.allocator, self.io, self.host_environ, self.agent_profile_dir, exe) catch {
-                self.setLastErrorLocked("failed to write Simplex ACP agent profile (~/.gemini/config/agents/simplex/agent.md)");
+            const name = if (self.worker != null) worker_agent_name else simplex_agent_name;
+            ensureAgentProfile(self.allocator, self.io, self.host_environ, self.agent_profile_dir, name, exe) catch {
+                self.setLastErrorLocked("failed to write Simplex ACP agent profile under ~/.gemini/config/agents");
                 return error.SpawnFailed;
             };
         }
@@ -569,26 +624,34 @@ pub const AcpClient = struct {
 
         self.stdio.clearStderr();
 
-        if (self.event_server == null) {
+        if (self.worker) |worker| {
+            if (self.mcp_recall_exe == null or self.mcp_recall_exe.?.len == 0) return error.WorkerCapabilityUnavailable;
+            self.worker_server = event_bus.DelegationServer.initBounded(self.allocator, self.io, worker.bridge, worker.deadline_ms) catch return error.SpawnFailed;
+        } else if (self.event_server == null) {
             self.event_server = event_bus.EventServer.init(self.allocator, self.io) catch null;
         }
-        if (self.delegation_server == null) {
+        if (self.worker == null and self.delegation_server == null) {
             if (self.delegation_bridge) |dlg_bridge| {
                 self.delegation_server = event_bus.DelegationServer.init(self.allocator, self.io, dlg_bridge) catch null;
             }
         }
 
-        if (self.mcp_recall_exe != null) _ = self.ensureShellJobEndpoint() catch return error.SpawnFailed;
+        if (self.worker == null and self.mcp_recall_exe != null) _ = self.ensureShellJobEndpoint() catch return error.SpawnFailed;
 
         var spawn_env_opt: ?std.process.Environ.Map = null;
         defer if (spawn_env_opt) |*env| env.deinit();
         var effective_env = self.host_environ;
-        if (self.event_server != null or self.delegation_server != null or self.shell_job_server != null) {
+        if (self.worker_server != null or self.event_server != null or self.delegation_server != null or self.shell_job_server != null) {
             var cloned = if (self.host_environ) |host|
                 try host.clone(self.allocator)
             else
                 std.process.Environ.Map.init(self.allocator);
             errdefer cloned.deinit();
+            _ = cloned.swapRemove(event_bus.worker_env_var_name);
+            _ = cloned.swapRemove(event_bus.env_var_name);
+            _ = cloned.swapRemove(event_bus.delegate_env_var_name);
+            _ = cloned.swapRemove(event_bus.shell_job_env_var_name);
+            if (self.worker_server) |srv| try cloned.put(event_bus.worker_env_var_name, srv.socketPath());
             if (self.event_server) |*ev_srv| {
                 try cloned.put(event_bus.env_var_name, ev_srv.socketPath());
             }
@@ -602,6 +665,8 @@ pub const AcpClient = struct {
 
         self.stdio.spawn(self.io, .{
             .argv = argv.items,
+            .cwd = if (self.worker != null) .{ .path = self.cwd } else .inherit,
+            .bounded_writes = self.worker != null,
             .environ_map = effective_env,
         }) catch {
             self.setLastErrorLocked("failed to spawn agy acp (check PATH or run 'agy --version')");
@@ -615,6 +680,13 @@ pub const AcpClient = struct {
         defer self.allocator.free(init_req);
         const init_res = try self.exchangeSimpleLocked(init_req, init_id, handshake_timeout_ms, cancelled);
         defer self.allocator.free(init_res);
+        if (self.worker != null) {
+            const capable = protocol.parseWorkerCapability(self.allocator, init_res) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidResponse,
+            };
+            if (!capable) return error.WorkerCapabilityUnavailable;
+        }
         self.prompt_images_supported = protocol.parsePromptImageCapability(self.allocator, init_res) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidResponse,
@@ -638,6 +710,10 @@ pub const AcpClient = struct {
             else => return error.InvalidResponse,
         };
         defer meta.deinit(self.allocator);
+        if (self.worker != null) {
+            if (!std.mem.eql(u8, meta.current_model, self.desired_model orelse return error.InvalidModel)) return error.InvalidModel;
+            if (std.mem.eql(u8, config_id, "thought_level") and meta.current_effort == null) return error.InvalidEffort;
+        }
         try self.applyConfigMetaLocked(meta);
     }
 
@@ -702,6 +778,10 @@ pub const AcpClient = struct {
             self.shell_job_server = null;
         }
         self.stdio.close(self.io);
+        if (self.worker_server) |server| {
+            server.deinit();
+            self.worker_server = null;
+        }
         self.prompt_images_supported = false;
         if (self.event_server) |*ev_srv| {
             ev_srv.deinit();
@@ -724,15 +804,32 @@ pub const AcpClient = struct {
         self.last_error_msg = self.allocator.dupe(u8, msg) catch null;
     }
 
-    fn handleServerRequestLocked(self: *AcpClient, id_json: []const u8, method: []const u8, params_json: []const u8) void {
+    fn handleServerRequestLocked(self: *AcpClient, id_json: []const u8, method: []const u8, params_json: []const u8, cancelled: *const std.atomic.Value(bool)) void {
         if (std.mem.eql(u8, method, "session/request_permission")) {
-            const opt_id = protocol.selectPermissionOptionId(self.allocator, params_json) catch null;
+            const opt_id = if (self.worker == null)
+                protocol.selectPermissionOptionId(self.allocator, params_json) catch null
+            else if (self.session_id) |sid|
+                protocol.selectWorkerPermissionOption(self.allocator, params_json, sid) catch null
+            else
+                null;
             defer if (opt_id) |o| self.allocator.free(o);
             if (protocol.buildPermissionSelectedResponse(self.allocator, id_json, opt_id)) |reply| {
                 defer self.allocator.free(reply);
-                self.stdio.writeAll(self.io, reply) catch {};
+                self.writeLocked(reply, cancelled) catch {};
+            } else |_| {}
+        } else if (self.worker != null) {
+            if (protocol.buildUnsupportedClientRequest(self.allocator, id_json)) |reply| {
+                defer self.allocator.free(reply);
+                self.writeLocked(reply, cancelled) catch {};
             } else |_| {}
         }
+    }
+
+    fn writeLocked(self: *const AcpClient, bytes: []const u8, cancelled: *const std.atomic.Value(bool)) ClientError!void {
+        if (self.worker) |worker| {
+            return self.stdio.writeBefore(self.io, bytes, worker.deadline_ms, cancelled);
+        }
+        try self.stdio.writeAll(self.io, bytes);
     }
 
     fn exchangeSimpleLocked(
@@ -743,10 +840,13 @@ pub const AcpClient = struct {
         cancelled: *const std.atomic.Value(bool),
     ) ClientError![]u8 {
         if (cancelled.load(.acquire)) return error.Cancelled;
-        try self.stdio.writeAll(self.io, payload);
+        try self.writeLocked(payload, cancelled);
 
-        const deadline_ms = std.Io.Clock.awake.now(self.io).toMilliseconds() + @max(timeout_ms, 100);
+        const rpc_deadline_ms = std.Io.Clock.awake.now(self.io).toMilliseconds() + @max(timeout_ms, 100);
+        const deadline_ms = if (self.worker) |worker| @min(worker.deadline_ms, rpc_deadline_ms) else rpc_deadline_ms;
         while (true) {
+            if (cancelled.load(.acquire)) return error.Cancelled;
+            if (std.Io.Clock.awake.now(self.io).toMilliseconds() >= deadline_ms) return error.Timeout;
             if (try self.stdio.popLine(self.allocator)) |line| {
                 defer self.allocator.free(line);
                 const trimmed = std.mem.trim(u8, line, " \t\r\n");
@@ -771,11 +871,11 @@ pub const AcpClient = struct {
                             self.allocator.free(sr.method);
                             self.allocator.free(sr.params_json);
                         }
-                        self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json);
+                        self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json, cancelled);
                     },
                     .session_update => |u| {
                         defer u.deinit(self.allocator);
-                        if (u == .config_options_update) try self.applyConfigMetaLocked(u.config_options_update);
+                        if (self.worker == null and u == .config_options_update) try self.applyConfigMetaLocked(u.config_options_update);
                     },
                     .other_notification => {},
                 }
@@ -803,7 +903,7 @@ pub const AcpClient = struct {
         ttft_ms: *?u64,
     ) ClientError![]u8 {
         if (cancelled.load(.acquire)) return error.Cancelled;
-        try self.stdio.writeAll(self.io, payload);
+        try self.writeLocked(payload, cancelled);
         if (observer) |obs| {
             if (obs.onPromptSent) |on_sent| on_sent(obs.ctx);
         }
@@ -812,6 +912,16 @@ pub const AcpClient = struct {
         var active_id: u64 = expected_id;
 
         while (true) {
+            if (self.worker) |worker| {
+                if (std.Io.Clock.awake.now(self.io).toMilliseconds() >= worker.deadline_ms) return error.Timeout;
+                if (cancelled.load(.acquire)) {
+                    if (protocol.buildSessionCancelNotification(self.allocator, session_id)) |msg| {
+                        defer self.allocator.free(msg);
+                        self.stdio.writeBefore(self.io, msg, @min(worker.deadline_ms, std.Io.Clock.awake.now(self.io).toMilliseconds() + 25), null) catch {};
+                    } else |_| {}
+                    return error.Cancelled;
+                }
+            }
             if (try self.stdio.popLine(self.allocator)) |line| {
                 defer self.allocator.free(line);
                 const trimmed = std.mem.trim(u8, line, " \t\r\n");
@@ -846,15 +956,16 @@ pub const AcpClient = struct {
                         if (cancel_sent_ms != null) {
                             if (protocol.buildPermissionSelectedResponse(self.allocator, sr.id_json, null)) |reply| {
                                 defer self.allocator.free(reply);
-                                self.stdio.writeAll(self.io, reply) catch {};
+                                self.writeLocked(reply, cancelled) catch {};
                             } else |_| {}
                         } else {
-                            self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json);
+                            self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json, cancelled);
                         }
                     },
                     .session_update => |u| {
                         defer u.deinit(self.allocator);
                         if (cancel_sent_ms != null) continue;
+                        if (self.worker != null and u == .config_options_update) continue;
                         try self.applyPromptSessionUpdateLocked(
                             out_allocator,
                             u,
@@ -870,7 +981,7 @@ pub const AcpClient = struct {
                 continue;
             }
 
-            if (cancelled.load(.acquire)) {
+            if (self.worker == null and cancelled.load(.acquire)) {
                 const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
                 if (cancel_sent_ms == null) {
                     cancel_sent_ms = now_ms;
@@ -892,7 +1003,7 @@ pub const AcpClient = struct {
                             const next_id = self.allocId();
                             const steer_req = try protocol.buildSessionPromptRequest(self.allocator, next_id, session_id, steer_text);
                             defer self.allocator.free(steer_req);
-                            try self.stdio.writeAll(self.io, steer_req);
+                            try self.writeLocked(steer_req, cancelled);
                             active_id = next_id;
                             continue;
                         }
@@ -1049,11 +1160,44 @@ pub fn renderSimplexAgentProfile(allocator: Allocator, exe_path: []const u8) err
     );
 }
 
+fn renderWorkerAgentProfile(allocator: Allocator, exe_path: []const u8) Allocator.Error![]u8 {
+    const quoted_exe = try std.json.Stringify.valueAlloc(allocator, exe_path, .{});
+    defer allocator.free(quoted_exe);
+    return std.fmt.allocPrint(allocator,
+        \\---
+        \\name: {s}
+        \\description: Simplex delegation worker with only the job-scoped Simplex MCP tools.
+        \\tools: []
+        \\mcpServers:
+        \\  - name: simplex
+        \\    command: {s}
+        \\    args:
+        \\      - mcp
+        \\      - serve
+        \\mainAgent: true
+        \\subagent: false
+        \\---
+        \\All tools must go through the simplex MCP server. Use its codemode tool for the delegation workspace and approval workflow. Do not use agy built-in tools.
+        \\
+    , .{ worker_agent_name, quoted_exe });
+}
+
 pub fn ensureSimplexAgentProfile(
     allocator: Allocator,
     io: Io,
     host_environ: ?*const std.process.Environ.Map,
     override_agents_dir: ?[]const u8,
+    exe_path: []const u8,
+) !void {
+    return ensureAgentProfile(allocator, io, host_environ, override_agents_dir, simplex_agent_name, exe_path);
+}
+
+fn ensureAgentProfile(
+    allocator: Allocator,
+    io: Io,
+    host_environ: ?*const std.process.Environ.Map,
+    override_agents_dir: ?[]const u8,
+    name: []const u8,
     exe_path: []const u8,
 ) !void {
     const owned_agents_dir: ?[]u8 = if (override_agents_dir == null) blk: {
@@ -1065,14 +1209,17 @@ pub fn ensureSimplexAgentProfile(
     defer if (owned_agents_dir) |d| allocator.free(d);
 
     const agents_dir = override_agents_dir orelse owned_agents_dir.?;
-    const agent_dir = try std.fs.path.join(allocator, &.{ agents_dir, simplex_agent_name });
+    const agent_dir = try std.fs.path.join(allocator, &.{ agents_dir, name });
     defer allocator.free(agent_dir);
     const agent_file = try std.fs.path.join(allocator, &.{ agent_dir, "agent.md" });
     defer allocator.free(agent_file);
 
     try std.Io.Dir.cwd().createDirPath(io, agent_dir);
 
-    const desired = try renderSimplexAgentProfile(allocator, exe_path);
+    const desired = if (std.mem.eql(u8, name, worker_agent_name))
+        try renderWorkerAgentProfile(allocator, exe_path)
+    else
+        try renderSimplexAgentProfile(allocator, exe_path);
     defer allocator.free(desired);
 
     if (std.Io.Dir.cwd().readFileAlloc(io, agent_file, allocator, .limited(64 * 1024))) |existing| {
@@ -1080,10 +1227,10 @@ pub fn ensureSimplexAgentProfile(
         if (std.mem.eql(u8, existing, desired)) return;
     } else |_| {}
 
-    try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = agent_file,
-        .data = desired,
-    });
+    var file = try Io.Dir.cwd().createFileAtomic(io, agent_file, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, desired);
+    try file.replace(io);
 }
 
 pub const fake_acp_server_py =
@@ -1526,4 +1673,334 @@ test "AcpClient sends images only to agents that advertise image prompts and pre
         defer out.deinit(allocator);
         try std.testing.expectEqualStrings("Reply: plain text", out.text);
     }
+}
+
+const worker_test_server_py =
+    \\import json, os, sys, time
+    \\mode = sys.argv[1]
+    \\sid = str(os.getpid())
+    \\model = 'model-a'
+    \\effort = 'high'
+    \\def send(**fields):
+    \\    print(json.dumps(dict(jsonrpc='2.0', **fields)), flush=True)
+    \\def options():
+    \\    return [dict(id='model', currentValue=model, options=[dict(value='model-a'), dict(value='model-b')]),
+    \\            dict(id='thought_level', currentValue=effort, options=[dict(value='low'), dict(value='high')])]
+    \\for line in sys.stdin:
+    \\    msg = json.loads(line)
+    \\    mid = msg.get('id')
+    \\    method = msg.get('method')
+    \\    params = msg.get('params', {})
+    \\    if method == 'initialize':
+    \\        caps = dict(_meta=dict(antigravity=dict(systemPrompt=dict(append=mode != 'no-capability'))))
+    \\        send(id=mid, result=dict(protocolVersion=1, agentCapabilities=caps))
+    \\    elif method == 'session/new':
+    \\        if mode != 'foreground':
+    \\            assert params['cwd'] == os.getcwd()
+    \\            assert params['_meta']['antigravity']['systemPrompt']['append'] == 'durable context'
+    \\            bridges = params['mcpServers']
+    \\            assert len(bridges) == 1 and bridges[0]['name'] == 'simplex'
+    \\            key = 'SIMPLEX_ACP_WORKER_SOCKET'
+    \\            assert bridges[0]['env'] == [dict(name=key, value=os.environ[key])]
+    \\            assert os.path.exists(os.environ[key])
+    \\        send(id=mid, result=dict(sessionId=sid, configOptions=options()))
+    \\    elif method == 'session/set_config_option':
+    \\        assert params['sessionId'] == sid
+    \\        if params['configId'] == 'model' and mode != 'wrong-model':
+    \\            model = params['value']
+    \\        if params['configId'] == 'thought_level' and mode != 'wrong-effort':
+    \\            effort = params['value']
+    \\        reported = options()
+    \\        if mode == 'missing-effort' and params['configId'] == 'thought_level':
+    \\            reported.pop()
+    \\        send(id=mid, result=dict(configOptions=reported))
+    \\    elif method == 'session/prompt':
+    \\        assert params['sessionId'] == sid
+    \\        text = params['prompt'][0]['text']
+    \\        if text == 'hold':
+    \\            send(method='session/update', params=dict(sessionId=sid, update=dict(
+    \\                sessionUpdate='agent_message_chunk', content=dict(type='text', text='started'))))
+    \\            time.sleep(30)
+    \\        send(method='session/update', params=dict(sessionId=sid, update=dict(
+    \\            sessionUpdate='agent_message_chunk', content=dict(type='text', text=model + '/' + effort))))
+    \\        send(id=mid, result=dict(stopReason='end_turn'))
+;
+
+const WorkerTest = struct {
+    const Flag = std.atomic.Value(bool);
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var unused_bridge_ctx: u8 = 0;
+
+    fn unexpectedBridgeCall(_: *anyopaque, _: Allocator, _: []const u8, _: []const std.json.Value) Allocator.Error!codemode_mod.DelegationCallResult {
+        unreachable;
+    }
+
+    const LiveBridge = struct {
+        entered: Flag = .init(false),
+        release: Flag = .init(true),
+
+        fn call(raw: *anyopaque, alloc: Allocator, method: []const u8, args: []const std.json.Value) Allocator.Error!codemode_mod.DelegationCallResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!std.mem.eql(u8, method, "codemode") or args.len != 2 or args[0] != .string) {
+                return .{ .err = .{ .message = try alloc.dupe(u8, "Expected worker codemode") } };
+            }
+            self.entered.store(true, .release);
+            awaitReady(&self.release, 90_000) catch {
+                return .{ .err = .{ .message = try alloc.dupe(u8, "Timed out waiting for the live test") } };
+            };
+            return .{ .json = try alloc.dupe(u8, "BRIDGE_7D2B") };
+        }
+    };
+
+    fn initWorker(binary: []const u8, args: []const []const u8, cwd: []const u8, env: *const std.process.Environ.Map, timeout_ms: i64, live_exe: ?[]const u8, live_bridge: ?*LiveBridge) !AcpClient {
+        return AcpClient.init(allocator, io, .{
+            .binary = binary,
+            .extra_args = args,
+            .cwd = cwd,
+            .host_environ = env,
+            .mcp_recall_exe = live_exe orelse "/simplex-test",
+            .system_prompt_append = "durable context",
+            .ensure_agent_profile = live_exe != null,
+            .worker = .{
+                .bridge = if (live_bridge) |bridge|
+                    .{ .ctx = bridge, .onCall = LiveBridge.call }
+                else
+                    .{ .ctx = &unused_bridge_ctx, .onCall = unexpectedBridgeCall },
+                .deadline_ms = Io.Clock.awake.now(io).toMilliseconds() + timeout_ms,
+            },
+        });
+    }
+
+    fn awaitReady(flag: *const Flag, timeout_ms: i64) !void {
+        const deadline = Io.Clock.awake.now(io).toMilliseconds() + timeout_ms;
+        while (!flag.load(.acquire)) {
+            if (Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TestPromptNotStarted;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+
+    const PendingPrompt = struct {
+        client: *AcpClient,
+        text: []const u8,
+        cancel: Flag = .init(false),
+        sent: Flag = .init(false),
+        release: Flag = .init(false),
+        result: ClientError!PromptOutcome = error.Cancelled,
+
+        fn run(self: *@This()) void {
+            self.result = self.client.prompt(allocator, self.text, &self.cancel, .{
+                .ctx = self,
+                .onPromptSent = onSent,
+            });
+        }
+
+        fn onSent(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.sent.store(true, .release);
+            awaitReady(&self.release, 90_000) catch self.cancel.store(true, .release);
+        }
+
+        fn deinit(self: *@This()) void {
+            if (self.result) |result| result.deinit(allocator) else |_| {}
+        }
+    };
+};
+
+test "ACP worker never sends its prompt without capability and matching model and effort acknowledgments" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "worker.py", .data = worker_test_server_py });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+
+    const cases = .{
+        .{ "no-capability", error.WorkerCapabilityUnavailable },
+        .{ "wrong-model", error.InvalidModel },
+        .{ "wrong-effort", error.InvalidEffort },
+        .{ "missing-effort", error.InvalidEffort },
+    };
+    inline for (cases) |case| {
+        var client = try WorkerTest.initWorker("python3", &.{ "worker.py", case[0] }, path, &env, 5_000, null, null);
+        defer client.deinit();
+        try client.pinWorkerSelection("model-b", "low");
+        var pending = WorkerTest.PendingPrompt{ .client = &client, .text = "must not be sent", .release = .init(true) };
+        defer pending.deinit();
+        pending.run();
+        try std.testing.expectError(case[1], pending.result);
+        try std.testing.expect(!pending.sent.load(.acquire));
+    }
+}
+
+test "concurrent ACP worker processes keep different pins and cancelling A leaves foreground usable" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "worker.py", .data = worker_test_server_py });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const script = try std.fs.path.join(allocator, &.{ path, "worker.py" });
+    defer allocator.free(script);
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+
+    var foreground = try AcpClient.init(allocator, io, .{
+        .binary = "python3",
+        .extra_args = &.{ script, "foreground" },
+        .cwd = path,
+        .host_environ = &env,
+    });
+    defer foreground.deinit();
+    var worker_a = try WorkerTest.initWorker("python3", &.{ "worker.py", "worker" }, path, &env, 10_000, null, null);
+    defer worker_a.deinit();
+    var worker_b = try WorkerTest.initWorker("python3", &.{ "worker.py", "worker" }, path, &env, 10_000, null, null);
+    defer worker_b.deinit();
+    try worker_a.pinWorkerSelection("model-a", "low");
+    try worker_b.pinWorkerSelection("model-b", "high");
+    try worker_a.connect();
+    var foreground_prompt = WorkerTest.PendingPrompt{ .client = &foreground, .text = "foreground" };
+    defer foreground_prompt.deinit();
+    var cancelled = WorkerTest.Flag.init(false);
+    {
+        const foreground_thread = try std.Thread.spawn(.{}, WorkerTest.PendingPrompt.run, .{&foreground_prompt});
+        defer {
+            foreground_prompt.release.store(true, .release);
+            foreground_thread.join();
+        }
+        try WorkerTest.awaitReady(&foreground_prompt.sent, 5_000);
+        {
+            var worker_prompt = WorkerTest.PendingPrompt{ .client = &worker_a, .text = "hold" };
+            defer worker_prompt.deinit();
+            const worker_thread = try std.Thread.spawn(.{}, WorkerTest.PendingPrompt.run, .{&worker_prompt});
+            var joined = false;
+            defer if (!joined) {
+                worker_prompt.cancel.store(true, .release);
+                worker_prompt.release.store(true, .release);
+                worker_thread.join();
+            };
+            try WorkerTest.awaitReady(&worker_prompt.sent, 5_000);
+            const reply = try worker_b.prompt(allocator, "worker B", &cancelled, null);
+            defer reply.deinit(allocator);
+            try std.testing.expectEqualStrings("model-b/high", reply.text);
+            worker_prompt.cancel.store(true, .release);
+            worker_prompt.release.store(true, .release);
+            worker_thread.join();
+            joined = true;
+            try std.testing.expectError(error.Cancelled, worker_prompt.result);
+        }
+        try std.testing.expectEqualStrings("model-a", worker_a.modelName());
+        try std.testing.expectEqualStrings("low", worker_a.effortName().?);
+        try std.testing.expect(!std.mem.eql(u8, worker_a.sessionId().?, worker_b.sessionId().?));
+        try std.testing.expect(!std.mem.eql(u8, worker_a.sessionId().?, foreground.sessionId().?));
+        worker_a.closeProcessLocked();
+    }
+    try std.testing.expectEqualStrings("model-a/high", (try foreground_prompt.result).text);
+    const again = try foreground.prompt(allocator, "same session", &cancelled, null);
+    defer again.deinit(allocator);
+    try std.testing.expectEqualStrings("model-a/high", again.text);
+}
+
+test "live agy keeps concurrent foreground and worker selections isolated across worker cancellation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+    if (!std.mem.eql(u8, env.get("SIMPLEX_TEST_LIVE_AGY") orelse "", "1")) return error.SkipZigTest;
+    const version = std.process.run(allocator, io, .{
+        .argv = &.{ "agy", "--version" },
+        .environ_map = &env,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer allocator.free(version.stdout);
+    defer allocator.free(version.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, version.term);
+
+    var executable_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const length = try Io.Dir.cwd().realPathFile(io, "zig-out/bin/simplex-agent", &executable_buf);
+    const executable = executable_buf[0..length];
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    var foreground = try AcpClient.init(allocator, io, .{
+        .extra_args = &.{ "acp", "--include-default-customizations=false" },
+        .cwd = cwd,
+        .host_environ = &env,
+    });
+    defer foreground.deinit();
+    try foreground.connect();
+    const foreground_model = try allocator.dupe(u8, foreground.modelName());
+    defer allocator.free(foreground_model);
+    const foreground_session = try allocator.dupe(u8, foreground.sessionId().?);
+    defer allocator.free(foreground_session);
+    const models = (try foreground.listModels(allocator)) orelse return error.NoLiveModels;
+    defer {
+        for (models) |model| allocator.free(model);
+        allocator.free(models);
+    }
+    try std.testing.expect(models.len >= 2);
+    const model_a = models[0];
+    const model_b = models[1];
+    var bridge_a = WorkerTest.LiveBridge{ .release = .init(false) };
+    var bridge_b = WorkerTest.LiveBridge{};
+    var worker_a = try WorkerTest.initWorker("agy", &worker_agy_args, cwd, &env, 90_000, executable, &bridge_a);
+    defer worker_a.deinit();
+    defer bridge_a.release.store(true, .release);
+    var worker_b = try WorkerTest.initWorker("agy", &worker_agy_args, cwd, &env, 90_000, executable, &bridge_b);
+    defer worker_b.deinit();
+    try worker_a.pinWorkerSelection(model_a, "low");
+    try worker_b.pinWorkerSelection(model_b, "high");
+
+    const prompt = "Reply with exactly ACP_OK. Do not use tools.";
+    const bridge_prompt = "Call the simplex codemode tool with code `return 42;` and reply with exactly the token it returns. Do not guess the token.";
+    var foreground_prompt = WorkerTest.PendingPrompt{ .client = &foreground, .text = prompt };
+    defer foreground_prompt.deinit();
+    var worker_prompt = WorkerTest.PendingPrompt{ .client = &worker_a, .text = bridge_prompt, .release = .init(true) };
+    defer worker_prompt.deinit();
+    var never_cancel = WorkerTest.Flag.init(false);
+    {
+        const foreground_thread = try std.Thread.spawn(.{}, WorkerTest.PendingPrompt.run, .{&foreground_prompt});
+        defer {
+            foreground_prompt.release.store(true, .release);
+            foreground_thread.join();
+        }
+        try WorkerTest.awaitReady(&foreground_prompt.sent, 15_000);
+        {
+            const worker_thread = try std.Thread.spawn(.{}, WorkerTest.PendingPrompt.run, .{&worker_prompt});
+            defer {
+                worker_prompt.cancel.store(true, .release);
+                worker_prompt.release.store(true, .release);
+                worker_thread.join();
+            }
+            try WorkerTest.awaitReady(&bridge_a.entered, 45_000);
+            const reply = try worker_b.prompt(allocator, bridge_prompt, &never_cancel, null);
+            defer reply.deinit(allocator);
+            try std.testing.expectEqualStrings("end_turn", reply.stop_reason);
+            try std.testing.expectEqualStrings("BRIDGE_7D2B", std.mem.trim(u8, reply.text, " \t\r\n"));
+            try std.testing.expectEqualStrings(model_b, reply.model);
+            try std.testing.expectEqualStrings("high", worker_b.effortName().?);
+        }
+        try std.testing.expectError(error.Cancelled, worker_prompt.result);
+        try std.testing.expectEqualStrings(model_a, worker_a.modelName());
+        try std.testing.expectEqualStrings("low", worker_a.effortName().?);
+        try std.testing.expect(!std.mem.eql(u8, worker_a.sessionId().?, worker_b.sessionId().?));
+        try std.testing.expect(!std.mem.eql(u8, worker_a.sessionId().?, foreground_session));
+        try std.testing.expect(!std.mem.eql(u8, worker_b.sessionId().?, foreground_session));
+        bridge_a.release.store(true, .release);
+        worker_a.closeProcessLocked();
+    }
+    const reply = try foreground_prompt.result;
+    try std.testing.expectEqualStrings("end_turn", reply.stop_reason);
+    try std.testing.expect(std.mem.indexOf(u8, reply.text, "ACP_OK") != null);
+    try std.testing.expectEqualStrings(foreground_model, reply.model);
+    try std.testing.expectEqualStrings(foreground_session, foreground.sessionId().?);
 }

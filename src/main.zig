@@ -1338,6 +1338,10 @@ pub fn main(init: std.process.Init) !u8 {
 
     var maybe_orchestrator: ?orchestrator_runner_mod.Orchestrator = if (assistant_mode)
         try orchestrator_runner_mod.Orchestrator.init(allocator, io, assistant_dir.?, .{
+            .acp_workers = if (self_exe) |exe| .{
+                .executable = exe,
+                .binary = init.environ_map.get("SIMPLEX_AGY_BIN") orelse "agy",
+            } else null,
             .native_workers = .{
                 .environ_map = init.environ_map,
                 .global_dir = global_dir,
@@ -1689,7 +1693,7 @@ test "slash model and effort changes leave queued and steered workers pinned acr
         \\  [{ model: 'vendor/a' }, 'exact provider/model ID'],
         \\  [{ model: 'OPENAI/vendor/a' }, 'exact provider/model ID'],
         \\  [{ model: 'openai/vendor/unknown' }, 'not advertised'],
-        \\  [{ model: 'agy/gemini' }, 'not available yet'],
+        \\  [{ model: 'agy/gemini' }, 'cannot launch agy delegation workers'],
         \\  [{ thinking: false }, 'not a display toggle'],
         \\  [{ thinking: 'extreme' }, 'reasoning effort'],
         \\]) {

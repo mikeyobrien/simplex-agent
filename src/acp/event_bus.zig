@@ -8,6 +8,8 @@ const Io = std.Io;
 const ToolCard = tool_card_mod.ToolCard;
 const ToolState = tool_card_mod.ToolState;
 
+pub const worker_env_var_name = "SIMPLEX_ACP_WORKER_SOCKET";
+
 pub const env_var_name = "SIMPLEX_EVENT_SOCKET";
 pub const delegate_env_var_name = "SIMPLEX_DELEGATE_SOCKET";
 pub const shell_job_env_var_name = "SIMPLEX_SHELL_JOB_SOCKET";
@@ -477,13 +479,17 @@ fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 const max_delegate_rpc_bytes: usize = 2 * 1024 * 1024;
 const delegate_rpc_timeout_ms: i32 = 30_000;
 
-fn readLineWithTimeout(allocator: Allocator, io: Io, fd: std.posix.fd_t, timeout_ms: i64) !?[]u8 {
+fn readLineWithTimeout(allocator: Allocator, io: Io, fd: std.posix.fd_t, timeout_ms: i64, stopping: ?*const std.atomic.Value(bool)) !?[]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
     var chunk: [4096]u8 = undefined;
     const deadline_ms = std.Io.Clock.awake.now(io).toMilliseconds() + timeout_ms;
 
     while (true) {
+        if (stopping) |flag| if (flag.load(.acquire)) {
+            buf.deinit(allocator);
+            return null;
+        };
         if (std.mem.indexOfScalar(u8, buf.items, '\n')) |nl| {
             const line = try allocator.dupe(u8, std.mem.trim(u8, buf.items[0..nl], " \t\r\n"));
             buf.deinit(allocator);
@@ -640,8 +646,13 @@ pub const DelegationServer = struct {
     wake: WakePipe,
     stopping: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
+    deadline_ms: ?i64 = null,
 
     pub fn init(allocator: Allocator, io: Io, bridge: codemode_mod.DelegationBridge) !*DelegationServer {
+        return initBounded(allocator, io, bridge, null);
+    }
+
+    pub fn initBounded(allocator: Allocator, io: Io, bridge: codemode_mod.DelegationBridge, deadline_ms: ?i64) !*DelegationServer {
         const pid = std.c.getpid();
         const seq = next_socket_seq.fetchAdd(1, .monotonic);
         const path = try std.fmt.allocPrint(allocator, "/tmp/simplex-dlg-{d}-{d}.sock", .{ pid, seq });
@@ -665,6 +676,7 @@ pub const DelegationServer = struct {
             .allocator = allocator,
             .io = io,
             .bridge = bridge,
+            .deadline_ms = deadline_ms,
             .path = path,
             .listen_fd = server.socket.handle,
             .wake = WakePipe.init(),
@@ -726,12 +738,15 @@ pub const DelegationServer = struct {
     }
 
     fn handleClient(self: *DelegationServer, client_fd: std.posix.fd_t) void {
-        const line = (readLineWithTimeout(self.allocator, self.io, client_fd, delegate_rpc_timeout_ms) catch return) orelse return;
+        const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        const timeout = if (self.deadline_ms) |deadline| @min(delegate_rpc_timeout_ms, deadline - now) else delegate_rpc_timeout_ms;
+        const line = (readLineWithTimeout(self.allocator, self.io, client_fd, timeout, &self.stopping) catch return) orelse return;
         defer self.allocator.free(line);
 
         const resp_line = self.dispatchRequest(line) catch return;
         defer self.allocator.free(resp_line);
-        _ = EventSender.writeBytes(self.io, client_fd, resp_line, delegate_rpc_timeout_ms);
+        const write_timeout = if (self.deadline_ms != null) event_write_timeout_ms else delegate_rpc_timeout_ms;
+        _ = EventSender.writeBytes(self.io, client_fd, resp_line, write_timeout);
     }
 
     fn dispatchRequest(self: *DelegationServer, line: []const u8) error{OutOfMemory}![]u8 {
@@ -834,7 +849,7 @@ pub const DelegationClient = struct {
             return .{ .err = .{ .message = try allocator.dupe(u8, "failed to reach Assistant delegation bridge") } };
         }
 
-        const resp_line = (try readLineWithTimeout(allocator, self.io, fd, delegate_rpc_timeout_ms)) orelse {
+        const resp_line = (try readLineWithTimeout(allocator, self.io, fd, delegate_rpc_timeout_ms, null)) orelse {
             return .{ .err = .{ .message = try allocator.dupe(u8, "Assistant delegation bridge closed without response") } };
         };
         defer allocator.free(resp_line);
@@ -874,7 +889,7 @@ test "delegation bridge response larger than 64 KiB survives Unix socket backpre
     var pfds = [_]std.posix.pollfd{.{ .fd = sockets[1], .events = std.posix.POLL.IN, .revents = 0 }};
     const readable = std.posix.poll(&pfds, 1_000) catch 0;
     io.sleep(.fromMilliseconds(25), .awake) catch {};
-    const response_line = readLineWithTimeout(allocator, io, sockets[1], 2_000);
+    const response_line = readLineWithTimeout(allocator, io, sockets[1], 2_000, null);
     writer.join();
     const line = (try response_line) orelse return error.MissingDelegationResponse;
     defer allocator.free(line);

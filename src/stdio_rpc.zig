@@ -41,6 +41,7 @@ pub fn encodeJsonLine(allocator: Allocator, value: anytype) error{OutOfMemory}![
 pub const SpawnOptions = struct {
     argv: []const []const u8,
     cwd: std.process.Child.Cwd = .inherit,
+    bounded_writes: bool = false,
     environ_map: ?*const std.process.Environ.Map = null,
 };
 
@@ -67,6 +68,13 @@ pub const Transport = struct {
             .stderr = .pipe,
             .pgid = 0,
         }) catch return error.SpawnFailed;
+        errdefer self.close(io);
+        if (options.bounded_writes) {
+            const fd = self.child.?.stdin.?.handle;
+            const flags = std.c.fcntl(fd, posix.F.GETFL);
+            const nonblock: c_int = @bitCast(posix.O{ .NONBLOCK = true });
+            if (flags < 0 or std.c.fcntl(fd, posix.F.SETFL, flags | nonblock) < 0) return error.SpawnFailed;
+        }
     }
 
     pub fn isOpen(self: *const Transport) bool {
@@ -105,6 +113,27 @@ pub const Transport = struct {
             const n = stdin_file.writeStreaming(io, &.{}, &.{bytes[offset..]}, 1) catch return error.WriteFailed;
             if (n == 0) return error.WriteFailed;
             offset += n;
+        }
+    }
+
+    pub fn writeBefore(self: *const Transport, io: Io, bytes: []const u8, deadline_ms: i64, cancelled: ?*const std.atomic.Value(bool)) error{ ServerExited, WriteFailed, Timeout, Cancelled }!void {
+        const child = self.child orelse return error.ServerExited;
+        const fd = (child.stdin orelse return error.WriteFailed).handle;
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            if (cancelled) |flag| if (flag.load(.acquire)) return error.Cancelled;
+            const remaining = deadline_ms - Io.Clock.awake.now(io).toMilliseconds();
+            if (remaining <= 0) return error.Timeout;
+            var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+            if ((posix.poll(&fds, @intCast(@min(remaining, 25))) catch return error.WriteFailed) == 0) continue;
+            if ((fds[0].revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0) return error.WriteFailed;
+            const n = std.c.write(fd, bytes.ptr + offset, bytes.len - offset);
+            if (n < 0) switch (std.c.errno(n)) {
+                .AGAIN, .INTR => continue,
+                else => return error.WriteFailed,
+            };
+            if (n == 0) return error.WriteFailed;
+            offset += @intCast(n);
         }
     }
 
