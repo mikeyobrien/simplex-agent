@@ -1,6 +1,7 @@
 const bash_mod = @import("bash.zig");
 const std = @import("std");
 const event_log = @import("../journal/event_log.zig");
+const Boundary = @import("../orchestrator/isolation.zig").Boundary;
 const mcp_manager = @import("../mcp/manager.zig");
 const recall_mod = @import("../journal/recall.zig");
 const tool_card_mod = @import("../tui/tool_card.zig");
@@ -93,6 +94,27 @@ pub const DelegationBridge = struct {
         args: []const std.json.Value,
     ) error{OutOfMemory}!DelegationCallResult,
 };
+
+pub fn parseDelegationIsolation(value: std.json.Value) error{InvalidIsolation}!Boundary.Spec {
+    const spec: Boundary.Spec = switch (value) {
+        .string => |name| .{ .kind = Boundary.Kind.parse(name) orelse return error.InvalidIsolation },
+        .object => |object| blk: {
+            const name = object.get("kind") orelse return error.InvalidIsolation;
+            if (name != .string) return error.InvalidIsolation;
+            const kind = std.meta.stringToEnum(Boundary.Kind, name.string) orelse return error.InvalidIsolation;
+            const profile = object.get("profile");
+            if (object.count() != @as(usize, if (profile != null) 2 else 1)) return error.InvalidIsolation;
+            if (profile) |field| {
+                if (field != .string) return error.InvalidIsolation;
+                break :blk .{ .kind = kind, .profile = field.string };
+            }
+            break :blk .{ .kind = kind };
+        },
+        else => return error.InvalidIsolation,
+    };
+    if (!spec.valid()) return error.InvalidIsolation;
+    return spec;
+}
 
 pub const HostOptions = struct {
     workspace: ?std.Io.Dir = null,

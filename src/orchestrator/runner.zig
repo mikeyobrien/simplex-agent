@@ -1,7 +1,8 @@
 const std = @import("std");
 const codemode_mod = @import("../agent/codemode.zig");
 const instructions = @import("../instructions.zig");
-const mcp_config = @import("../mcp/config.zig");
+const ToolContext = @import("tool_context.zig");
+const journal = @import("../journal/event_log.zig");
 const mcp_manager = @import("../mcp/manager.zig");
 const provider_mod = @import("../providers/provider.zig");
 const store_mod = @import("store.zig");
@@ -36,7 +37,7 @@ pub const foreground_system_prompt =
     "Omit recipient or use 'main_thread' (alias 'main') to report in this conversation. Use 'user' for direct user review, or an existing delegation ID to send evidence to that delegation. " ++
     "You can also use recipient: 'delegation' (alias 'job') with recipientDelegationId set to that ID. " ++
     "Use cwd to target a different directory (absolute or relative to the launch directory); omit it to work in the launch directory. " ++
-    "Use isolation: 'worktree' for parallel code-editing delegations so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'read-only' for audits. " ++
+    "Use isolation: 'worktree' for parallel code-editing delegations so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'readonly' for advisory audits (not enforced). " ++
     "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.done(id) (for contact_lost, failed, or paused delegations), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
     "Report delegation_ready results in your final response with their exact [[delegation:id]] reference. Ready delegations clear only after that report is displayed. Use delegate.steer(id, instruction) for rework. Report delegation_failed without hiding it. Worker questions appear directly for the user; never infer or submit approval. " ++
     "Cite delegations in prose using exact [[delegation:<id>]] tokens (never inside code spans when linking, never fabricate IDs). " ++
@@ -46,7 +47,7 @@ pub const foreground_system_prompt =
 pub const worker_system_prompt =
     "You are a Simplex background delegation worker. Work strictly within the authorized goal and any steering instructions. " ++
     "Use codemode (bash, readFile, writeFile, recall, mcp) to gather real evidence when needed. " ++
-    "Inside codemode you may call delegate.progress(message) to report concise milestones, delegate.split(tasks) when can_split is true to fan out independent subtasks, delegate.question(prompt) if user approval or a missing decision blocks progress, or delegate.finish(summary) when done. " ++
+    "Inside codemode you may call delegate.progress(message) to report concise milestones, delegate.split(tasks) when can_split is true to fan out independent subtasks, delegate.question(prompt) if user approval or a missing decision blocks progress, or delegate.finish(summary) when done. Optionally attach tool output blobs with delegate.finish(summary, { artifacts: [blobPath] }). " ++
     "Without codemode, respond directly with a concise public outcome and evidence, or prefix with NEEDS_YOU: when user authorization is required. " ++
     "Never output private reasoning, raw provider payloads, or unfiltered terminal escapes; do not perform unauthorized edits.";
 
@@ -349,13 +350,17 @@ const WorkerActionState = struct {
     terminal_outcome: ?OwnedStepOutcome = null,
 
     const OwnedStepOutcome = union(enum) {
-        finish: []u8,
+        finish: struct { summary: []u8, artifacts: []const []const u8 },
         question: []u8,
         split: []OwnedChildSpec,
 
         fn deinit(self: OwnedStepOutcome, allocator: Allocator) void {
             switch (self) {
-                .finish => |s| allocator.free(s),
+                .finish => |result| {
+                    allocator.free(result.summary);
+                    for (result.artifacts) |artifact| allocator.free(artifact);
+                    allocator.free(result.artifacts);
+                },
                 .question => |s| allocator.free(s),
                 .split => |list| {
                     for (list) |item| item.deinit(allocator);
@@ -389,6 +394,10 @@ const WorkerActionState = struct {
         };
     }
 
+    fn delegateFinishArtifactError(allocator: Allocator) error{OutOfMemory}!DelegationCallResult {
+        return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.finish(summary, { artifacts }) expects up to 16 tool output blob paths"), .is_type_error = true } };
+    }
+
     fn onWorkerDelegateCall(
         raw_ctx: *anyopaque,
         allocator: Allocator,
@@ -410,9 +419,32 @@ const WorkerActionState = struct {
             if (args.len < 1 or args[0] != .string or std.mem.trim(u8, args[0].string, " \t\r\n").len == 0) {
                 return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.finish(summary) requires a non-empty string"), .is_type_error = true } };
             }
+            const paths = if (args.len > 1) paths: {
+                const options = args[1];
+                if (options != .object) return delegateFinishArtifactError(allocator);
+                const artifacts = options.object.get("artifacts") orelse break :paths &.{};
+                if (artifacts != .array or artifacts.array.items.len > 16) return delegateFinishArtifactError(allocator);
+                break :paths artifacts.array.items;
+            } else &.{};
+            for (paths) |path| {
+                if (path != .string or !journal.isValidBlobPath(path.string)) return delegateFinishArtifactError(allocator);
+            }
+            const copies = try self.allocator.alloc([]const u8, paths.len);
+            var copied: usize = 0;
+            errdefer {
+                for (copies[0..copied]) |path| self.allocator.free(path);
+                self.allocator.free(copies);
+            }
+            for (paths, copies) |path, *copy| {
+                copy.* = try self.allocator.dupe(u8, path.string);
+                copied += 1;
+            }
+            const summary = try self.allocator.dupe(u8, args[0].string);
+            errdefer self.allocator.free(summary);
+            const reply = try allocator.dupe(u8, "{\"ok\":true,\"action\":\"finish\"}");
             if (self.terminal_outcome) |prev| prev.deinit(self.allocator);
-            self.terminal_outcome = .{ .finish = try self.allocator.dupe(u8, args[0].string) };
-            return .{ .json = try allocator.dupe(u8, "{\"ok\":true,\"action\":\"finish\"}") };
+            self.terminal_outcome = .{ .finish = .{ .summary = summary, .artifacts = copies } };
+            return .{ .json = reply };
         }
         if (std.mem.eql(u8, method, "question")) {
             if (args.len < 1 or args[0] != .string or std.mem.trim(u8, args[0].string, " \t\r\n").len == 0) {
@@ -804,12 +836,10 @@ pub const Orchestrator = struct {
                     opts.recipient_kind = .delegation;
                     opts.recipient_job_id = rjv.string;
                 }
-                if (obj.get("isolation")) |iv| {
-                    if (iv == .string) {
-                        opts.isolation = store_mod.IsolationMode.parse(iv.string) orelse {
-                            return .{ .err = .{ .message = try allocator.dupe(u8, "isolation must be 'shared', 'read-only', or 'worktree'"), .is_type_error = true } };
-                        };
-                    }
+                if (obj.get("isolation")) |value| {
+                    opts.boundary = codemode_mod.parseDelegationIsolation(value) catch {
+                        return delegateStartTypeError(allocator, "isolation must be 'shared', 'readonly', or 'worktree' (string or { kind }), or { kind: 'container' | 'remote', profile: '<configured name>' }");
+                    };
                 }
             },
             else => {
@@ -820,6 +850,7 @@ pub const Orchestrator = struct {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start goal must not be empty"), .is_type_error = true } };
         }
         const created = self.createForegroundJob(opts) catch |err| switch (err) {
+            error.BoundaryUnavailable => return .{ .err = .{ .message = try unavailableBoundaryMessage(allocator, opts.boundary.?) } },
             error.DelegationTargetUnavailable => return delegateStartTypeError(allocator, "cwd must name an accessible directory"),
             error.DelegationTargetUnresolved => return delegateStartTypeError(allocator, "could not resolve cwd to an absolute path"),
             error.OutOfMemory => return error.OutOfMemory,
@@ -960,7 +991,11 @@ pub const Orchestrator = struct {
             .thinking = tr.reasoning_effort,
             .recipient = tr.recipient,
             .nextAction = tr.next_action,
-            .isolation = @tagName(tr.isolation),
+            .isolation = @tagName(tr.boundary.kind),
+            .profile = tr.boundary.profile,
+            .enforcement = tr.boundary.enforcement(),
+            .capabilities = tr.boundary.capabilities(),
+            .result = tr.result,
             .cwd = tr.cwd,
             .worktreePath = tr.worktree_path,
             .branchName = tr.branch_name,
@@ -1050,19 +1085,8 @@ pub const Orchestrator = struct {
         return true;
     }
 
-    const PreparedWorktree = struct {
-        dir: std.Io.Dir,
-        path: []u8,
-        branch: []u8,
-
-        fn deinit(self: *PreparedWorktree, allocator: Allocator, io: Io) void {
-            self.dir.close(io);
-            allocator.free(self.path);
-            allocator.free(self.branch);
-        }
-    };
-
     pub fn createForegroundJob(self: *Orchestrator, options: store_mod.CreateJobOptions) !store_mod.AuthorizedRef {
+        try ToolContext.Backend.checkAvailable(options.boundary orelse .{ .kind = options.isolation });
         var opts = options;
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const cwd = opts.cwd orelse self.opts.default_cwd orelse ".";
@@ -1105,93 +1129,29 @@ pub const Orchestrator = struct {
         return created;
     }
 
-    fn prepareJobWorktree(self: *Orchestrator, snap: WorkSnapshot, target: ?std.Io.Dir) !?PreparedWorktree {
-        switch (snap.isolation) {
-            .shared, .readonly => return null,
-            .container, .remote => return error.BoundaryUnavailable,
-            .worktree => {},
-        }
-        const ws = target orelse return error.WorkspaceRequiredForWorktree;
-        const state_dir = self.opts.assistant_dir orelse return error.AssistantDirectoryRequiredForWorktree;
-
-        if (snap.worktree_path.len > 0) {
-            const dir = try state_dir.openDir(self.io, snap.worktree_path, .{});
-            errdefer dir.close(self.io);
-            const path = try self.allocator.dupe(u8, snap.worktree_path);
-            errdefer self.allocator.free(path);
-            return .{
-                .dir = dir,
-                .path = path,
-                .branch = try self.allocator.dupe(u8, snap.branch_name),
-            };
-        }
-
-        const base_commit = if (snap.target) |value| value.baseCommit orelse return error.WorktreeBaseUnavailable else "HEAD";
-        const generation = try self.store.beginBoundaryPrepare(snap.id, snap.rev);
-        const worktrees = try state_dir.createDirPathOpen(self.io, "worktrees", .{ .permissions = .fromMode(0o700) });
-        defer worktrees.close(self.io);
-        var parent_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const parent_len = try worktrees.realPath(self.io, &parent_buf);
-        const path = try std.fs.path.join(self.allocator, &.{ parent_buf[0..parent_len], snap.id });
-        errdefer self.allocator.free(path);
-        const spawn_cwd: std.process.Child.Cwd = if (ws.handle != std.Io.Dir.cwd().handle) .{ .dir = ws } else .inherit;
-        const branch = try self.chooseWorktreeBranch(spawn_cwd, snap.id);
-        errdefer self.allocator.free(branch);
-
-        const missing_path = if (worktrees.access(self.io, snap.id, .{})) false else |err| switch (err) {
-            error.FileNotFound => true,
-            else => return err,
+    fn prepareBoundary(self: *Orchestrator, backend: ToolContext.Backend, snap: WorkSnapshot) !store_mod.isolation.Boundary {
+        try ToolContext.Backend.checkAvailable(snap.boundary.spec());
+        if (snap.boundary.status == .prepared) return snap.boundary.clone(self.allocator);
+        const key: ?ToolContext.GenerationKey = switch (snap.boundary.kind) {
+            .shared, .readonly => null,
+            else => .{ .id = snap.id, .generation = try self.store.beginBoundaryPrepare(snap.id, snap.rev) },
         };
-        var child = try std.process.spawn(self.io, .{
-            .argv = if (missing_path and !std.mem.eql(u8, branch["simplex/".len..], snap.id))
-                &.{ "git", "worktree", "add", "--force", "-b", branch, path, base_commit }
-            else
-                &.{ "git", "worktree", "add", "-b", branch, path, base_commit },
-            .cwd = spawn_cwd,
-            .environ_map = self.opts.environ_map,
-            .stdin = .ignore,
-            .stdout = .ignore,
-            .stderr = .ignore,
-        });
-        defer child.kill(self.io);
-        const term = try child.wait(self.io);
-        if (term != .exited or term.exited != 0) return error.WorktreeCreateFailed;
-
-        try self.store.setJobWorktree(snap.id, generation, path, branch);
-        return .{
-            .dir = try worktrees.openDir(self.io, snap.id, .{}),
-            .path = path,
-            .branch = branch,
-        };
+        const prepared = try backend.prepare(snap.target, snap.boundary.spec(), key);
+        errdefer prepared.deinit(self.allocator);
+        if (prepared.runtime) |runtime| try self.store.finishBoundaryPrepare(snap.id, prepared.generation, runtime);
+        return prepared;
     }
 
-    fn chooseWorktreeBranch(self: *Orchestrator, cwd: std.process.Child.Cwd, id: []const u8) ![]u8 {
-        var suffix: usize = 1;
-        while (true) : (suffix += 1) {
-            const branch = if (suffix == 1)
-                try std.fmt.allocPrint(self.allocator, "simplex/{s}", .{id})
-            else
-                try std.fmt.allocPrint(self.allocator, "simplex/{s}-{d}", .{ id, suffix });
-            errdefer self.allocator.free(branch);
-            const ref = try std.fmt.allocPrint(self.allocator, "refs/heads/{s}", .{branch});
-            defer self.allocator.free(ref);
-            var child = try std.process.spawn(self.io, .{
-                .argv = &.{ "git", "show-ref", "--verify", "--quiet", ref },
-                .cwd = cwd,
-                .environ_map = self.opts.environ_map,
-                .stdin = .ignore,
-                .stdout = .ignore,
-                .stderr = .ignore,
-            });
-            defer child.kill(self.io);
-            const term = try child.wait(self.io);
-            if (term != .exited) return error.WorktreeCreateFailed;
-            switch (term.exited) {
-                0 => self.allocator.free(branch),
-                1 => return branch,
-                else => return error.WorktreeCreateFailed,
-            }
-        }
+    fn failBoundary(self: *Orchestrator, snap: WorkSnapshot, err: anyerror) !void {
+        const msg = switch (err) {
+            error.BoundaryUnavailable => try unavailableBoundaryMessage(self.allocator, snap.boundary.spec()),
+            error.WorktreeBaseUnavailable => try self.allocator.dupe(u8, "Worktree isolation requires a Git target with an initial commit. Commit the base or choose a different boundary explicitly."),
+            error.UnrecordedWorktree => try self.allocator.dupe(u8, "An unrecorded managed worktree already exists. Inspect and preserve any changes before moving or removing it, then steer the delegation to retry."),
+            error.TargetSubdirectoryUnavailable => try self.allocator.dupe(u8, "The delegation's target subdirectory is missing from the attached checkout."),
+            else => try std.fmt.allocPrint(self.allocator, "Could not attach {s} isolation ({s}). Check the target directory and the managed runtime before retrying.", .{ @tagName(snap.boundary.kind), @errorName(err) }),
+        };
+        defer self.allocator.free(msg);
+        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
     }
 
     fn sleepInterruptible(self: *Orchestrator, total_ms: u64, job_cancel: *std.atomic.Value(bool), job_id: []const u8, rev: u64) bool {
@@ -1211,37 +1171,18 @@ pub const Orchestrator = struct {
         try self.registerActiveJob(snap.id, &job_cancel);
         defer self.unregisterActiveJob(&job_cancel);
 
-        const target_dir = if (snap.cwd) |path| std.Io.Dir.cwd().openDir(self.io, path, .{}) catch {
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "The delegation's target directory is no longer accessible." });
-            return;
-        } else null;
-        defer if (target_dir) |dir| dir.close(self.io);
-        const target = target_dir orelse self.opts.workspace;
-        const repo_dir = if (snap.repo_root) |root| std.Io.Dir.cwd().openDir(self.io, root, .{}) catch {
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "The delegation's repository is no longer accessible." });
-            return;
-        } else null;
-        defer if (repo_dir) |dir| dir.close(self.io);
-
-        var maybe_wt = self.prepareJobWorktree(snap, target) catch |err| {
-            const msg = try std.fmt.allocPrint(self.allocator, "Worktree isolation setup failed ({s}).", .{@errorName(err)});
-            defer self.allocator.free(msg);
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
-            return;
+        const backend: ToolContext.Backend = .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .state_dir = self.opts.assistant_dir,
+            .workspace = self.opts.workspace,
+            .environ_map = self.opts.environ_map,
+            .mcp = self.opts.mcp,
         };
-        defer if (maybe_wt) |*wt| wt.deinit(self.allocator, self.io);
-
-        const worktree_subdir = if (maybe_wt != null and snap.repo_root != null and snap.cwd != null and snap.cwd.?.len > snap.repo_root.?.len)
-            maybe_wt.?.dir.openDir(self.io, std.mem.trimStart(u8, snap.cwd.?[snap.repo_root.?.len..], "/"), .{}) catch {
-                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "The target subdirectory does not exist in the managed worktree." });
-                return;
-            }
-        else
-            null;
-        defer if (worktree_subdir) |dir| dir.close(self.io);
-        const worker_workspace: ?std.Io.Dir = if (worktree_subdir) |dir| dir else if (maybe_wt) |wt| wt.dir else target;
-        const effective_wt_path = if (maybe_wt) |wt| wt.path else snap.worktree_path;
-        const effective_branch = if (maybe_wt) |wt| wt.branch else snap.branch_name;
+        const prepared = self.prepareBoundary(backend, snap) catch |err| return self.failBoundary(snap, err);
+        defer prepared.deinit(self.allocator);
+        var tool_context = backend.attach(snap.target, prepared) catch |err| return self.failBoundary(snap, err);
+        defer _ = tool_context.teardown();
 
         var messages: std.ArrayList(OwnedWorkerMessage) = .empty;
         defer {
@@ -1249,36 +1190,9 @@ pub const Orchestrator = struct {
             messages.deinit(self.allocator);
         }
 
-        const global_dir = if (self.opts.environ_map) |env| try instructions.resolveGlobalDir(self.allocator, env) else null;
-        defer if (global_dir) |path| self.allocator.free(path);
-        var worker_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const worker_path = if (worker_workspace) |dir|
-            worker_path_buf[0..try dir.realPath(self.io, &worker_path_buf)]
-        else
-            snap.cwd;
-        const loaded = try instructions.loadForWorker(
-            self.allocator,
-            self.io,
-            worker_system_prompt,
-            worker_path,
-            global_dir,
-            self.opts.assistant_dir,
-            self.opts.environ_map,
-        );
+        const loaded = try tool_context.loadInstructions(worker_system_prompt);
         defer loaded.deinit(self.allocator);
-
-        var job_mcp = if (snap.cwd) |cwd| try mcp_manager.Manager.init(
-            self.allocator,
-            self.io,
-            try mcp_config.load(self.allocator, self.io, global_dir, snap.repo_root orelse cwd),
-            null,
-            self.opts.environ_map,
-            worker_workspace,
-        ) else null;
-        defer if (job_mcp) |*mgr| mgr.deinit();
-        if (job_mcp) |*m| m.blob_workspace = self.opts.assistant_dir;
-        const mgr = if (job_mcp) |*m| m else self.opts.mcp;
-        const inventory = if (mgr) |m| try m.formatPromptInventory(self.allocator) else null;
+        const inventory = try tool_context.formatPromptInventory();
         defer if (inventory) |inv| self.allocator.free(inv);
         const prompt = loaded.system_prompt;
         try messages.append(self.allocator, .{
@@ -1287,7 +1201,7 @@ pub const Orchestrator = struct {
         });
         try messages.append(self.allocator, .{
             .role = .user,
-            .content = try formatWorkerContext(self.allocator, snap, effective_wt_path, effective_branch),
+            .content = try formatWorkerContext(self.allocator, snap, prepared),
         });
 
         var loop_guard = WorkerLoopGuard{};
@@ -1401,7 +1315,7 @@ pub const Orchestrator = struct {
             }
 
             if (resp.tool_calls.len == 0) {
-                try self.applyPlainReply(snap, resp.text);
+                try self.applyPlainReply(snap, &tool_context, resp.text);
                 return;
             }
 
@@ -1484,15 +1398,10 @@ pub const Orchestrator = struct {
                     _ = self.store.heartbeat(snap.id, null) catch {};
                 }
 
-                const exec_res = codemode_mod.execute(self.allocator, self.io, code, .{
-                    .workspace = worker_workspace,
-                    .recall_workspace = repo_dir orelse target,
-                    .blob_workspace = self.opts.assistant_dir,
-                    .environ_map = self.opts.environ_map,
+                const exec_res = tool_context.execute(code, .{
                     .call_id = tc.id,
                     .cancelled = &job_cancel,
                     .observer = host_obs.observer(),
-                    .mcp = mgr,
                     .delegation = action_state.bridge(),
                 }) catch |err| {
                     if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
@@ -1516,7 +1425,7 @@ pub const Orchestrator = struct {
                 }
 
                 if (action_state.terminal_outcome) |term| {
-                    try self.applyOwnedWorkerOutcome(snap, term);
+                    try self.applyOwnedWorkerOutcome(snap, &tool_context, term);
                     return;
                 }
 
@@ -1607,11 +1516,9 @@ pub const Orchestrator = struct {
         return self.opts.reasoning_effort;
     }
 
-    fn applyOwnedWorkerOutcome(self: *Orchestrator, snap: WorkSnapshot, outcome: WorkerActionState.OwnedStepOutcome) !void {
+    fn applyOwnedWorkerOutcome(self: *Orchestrator, snap: WorkSnapshot, ctx: *ToolContext, outcome: WorkerActionState.OwnedStepOutcome) !void {
         switch (outcome) {
-            .finish => |text| {
-                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .finish = text });
-            },
+            .finish => |result| try self.finishWithEvidence(snap, ctx, result.summary, result.artifacts),
             .question => |text| {
                 _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .question = text });
             },
@@ -1630,7 +1537,7 @@ pub const Orchestrator = struct {
         }
     }
 
-    fn applyPlainReply(self: *Orchestrator, snap: WorkSnapshot, raw_text: []const u8) !void {
+    fn applyPlainReply(self: *Orchestrator, snap: WorkSnapshot, ctx: *ToolContext, raw_text: []const u8) !void {
         const trimmed = std.mem.trim(u8, raw_text, " \t\r\n");
         if (trimmed.len == 0) {
             _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Empty worker reply" });
@@ -1655,7 +1562,7 @@ pub const Orchestrator = struct {
                             const act = act_val.string;
                             if (std.mem.eql(u8, act, "finish")) {
                                 const text = if (obj.get("text")) |tv| if (tv == .string) tv.string else "" else "";
-                                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .finish = if (text.len > 0) text else trimmed });
+                                try self.finishWithEvidence(snap, ctx, if (text.len > 0) text else trimmed, &.{});
                                 return;
                             }
                             if (std.mem.eql(u8, act, "question")) {
@@ -1695,11 +1602,30 @@ pub const Orchestrator = struct {
             } else |_| {}
         }
 
-        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .finish = trimmed });
+        try self.finishWithEvidence(snap, ctx, trimmed, &.{});
+    }
+
+    fn finishWithEvidence(self: *Orchestrator, snap: WorkSnapshot, ctx: *const ToolContext, summary: []const u8, artifacts: []const []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const evidence = ctx.inspectChanges(arena.allocator(), artifacts) catch |err| {
+            const msg = try std.fmt.allocPrint(arena.allocator(), "Could not record result evidence ({s}). The runtime was not removed; inspect the changes or artifact references before retrying.", .{@errorName(err)});
+            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
+            return;
+        };
+        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .finish_with_evidence = .{
+            .generation = ctx.boundary.generation,
+            .summary = summary,
+            .evidence = evidence,
+        } });
     }
 };
 
-fn formatWorkerContext(allocator: Allocator, snap: WorkSnapshot, worktree_path: []const u8, branch_name: []const u8) Allocator.Error![]u8 {
+fn unavailableBoundaryMessage(allocator: Allocator, spec: store_mod.isolation.Boundary.Spec) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(allocator, "{s} isolation profile '{s}' is unavailable in this Assistant build. Use an Assistant with that backend/profile configured, or explicitly choose a local boundary if it meets the requirement.", .{ @tagName(spec.kind), spec.profile orelse "" });
+}
+
+fn formatWorkerContext(allocator: Allocator, snap: WorkSnapshot, boundary: store_mod.isolation.Boundary) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
@@ -1709,11 +1635,11 @@ fn formatWorkerContext(allocator: Allocator, snap: WorkSnapshot, worktree_path: 
     if (snap.recipient_job_id) |rid| try out.print(allocator, " ({s})", .{rid});
     try out.print(allocator, "\nNext action: {s}\n", .{snap.next_action});
     if (snap.cwd) |cwd| try out.print(allocator, "Target directory: {s}\n", .{cwd});
-    try out.print(allocator, "Isolation: {s}\n", .{@tagName(snap.isolation)});
-    if (snap.isolation == .readonly) {
+    try out.print(allocator, "Isolation: {s}\n", .{@tagName(boundary.kind)});
+    if (boundary.enforcement() == .advisory) {
         try out.appendSlice(allocator, "Readonly isolation is advisory: do not modify repository files.\n");
-    } else if (worktree_path.len > 0) {
-        try out.print(allocator, "Managed worktree: {s} (branch {s}) — your cwd is already inside this isolated worktree.\n", .{ worktree_path, branch_name });
+    } else if (boundary.worktreePath().len > 0) {
+        try out.print(allocator, "Managed worktree: {s} (branch {s}) — your cwd is already inside this isolated worktree.\n", .{ boundary.worktreePath(), boundary.branchName() });
     }
     try out.print(allocator, "Revision: {d} · can_split={s}\n", .{ snap.rev, if (snap.can_split) "true" else "false" });
 
@@ -1877,6 +1803,75 @@ test "delegate.start rejects invalid recipients and main-thread results queue fo
         try std.testing.expectEqual(case.state, follow_on.state);
         try std.testing.expectEqualStrings(case.summary, follow_on.summary_text);
     }
+}
+
+test "delegate.start rejects unsupported boundaries and reports readonly as advisory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{.{ .reply = "Audit complete" }};
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker", &steps);
+    defer scripted.deinit();
+    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = scripted.chatProvider(), .workspace = tmp.dir });
+    defer orch.deinit();
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    const started = try codemode_mod.execute(allocator, io,
+        \\for (const [kind, profile] of [['container', 'linux-build'], ['remote', 'team-dev']]) {
+        \\  try {
+        \\    delegate.start({ goal: 'Do not queue', isolation: { kind, profile } });
+        \\    throw new Error('unavailable boundary was accepted');
+        \\  } catch (e) {
+        \\    if (e instanceof TypeError || !e.message.includes(kind + " isolation profile '" + profile + "' is unavailable") ||
+        \\        !e.message.includes('backend/profile configured')) throw e;
+        \\  }
+        \\}
+        \\for (const isolation of [null, 42, 'container', { kind: 'remote' }, { kind: 'remote', profile: 'https://example.test' },
+        \\    { kind: 'container', profile: 'linux-build', host: 'example.test' }, { kind: 'shared', profile: 'linux-build' }]) {
+        \\  try {
+        \\    delegate.start({ goal: 'Do not queue', isolation });
+        \\    throw new Error('invalid boundary was accepted');
+        \\  } catch (e) {
+        \\    if (!(e instanceof TypeError) || !e.message.includes('isolation must be')) throw e;
+        \\  }
+        \\}
+        \\if (delegate.list().length !== 0) throw new Error('an invalid start queued work');
+        \\const { id } = delegate.start({ goal: 'Audit the target', isolation: 'readonly' });
+        \\const entry = delegate.open(id);
+        \\if (entry.isolation !== 'readonly' || entry.enforcement !== 'advisory') throw new Error('incorrect boundary label');
+        \\const { exec, read_files, write_files, reattach } = entry.capabilities;
+        \\if (!exec || !read_files || !write_files || reattach) throw new Error('incorrect advisory capabilities');
+        \\return id;
+    , .{ .cancelled = &cancelled, .delegation = orch.foregroundBridge() });
+    defer started.deinit(allocator);
+    if (started.failed) std.debug.print("{s}\n", .{started.value});
+    try std.testing.expect(!started.failed);
+    try std.testing.expect(try orch.stepOnce());
+    const audit = (try orch.store.snapshotTranscript("dlg_1")).?;
+    defer audit.deinit(allocator);
+    try std.testing.expectEqual(.ready, audit.state);
+    const worker_prompt = scripted.recorded_requests.items[0][1].content;
+    try std.testing.expect(std.mem.indexOf(u8, worker_prompt, "Readonly isolation is advisory: do not modify repository files.") != null);
+}
+
+test "runner fails an already queued remote boundary without calling the worker" {
+    const allocator = std.testing.allocator;
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker", &.{});
+    defer scripted.deinit();
+    var orch = Orchestrator.initInMemory(allocator, std.testing.io, .{ .provider = scripted.chatProvider() });
+    defer orch.deinit();
+    const job = try orch.store.createJob(.{ .goal = "Use remote only", .boundary = .{ .kind = .remote, .profile = "team-dev" } });
+    defer job.deinit(allocator);
+
+    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expectEqual(@as(usize, 0), scripted.recorded_requests.items.len);
+    const transcript = (try orch.store.snapshotTranscript(job.id)).?;
+    defer transcript.deinit(allocator);
+    try std.testing.expectEqual(.failed, transcript.state);
+    try std.testing.expectEqual(.remote, transcript.boundary.kind);
+    try std.testing.expectEqual(.unprepared, transcript.boundary.status);
+    try std.testing.expect(std.mem.indexOf(u8, transcript.outcome, "remote isolation profile 'team-dev' is unavailable") != null);
 }
 
 test "delegate.start routes to existing recipient IDs and list returns reusable recipient values" {
@@ -2393,7 +2388,15 @@ test "per-job cancelJob aborts an in-flight bash command promptly without hangin
     try std.testing.expectEqualStrings("Cancelled.", tr.outcome);
 }
 
-test "worktree isolation runs worker inside a dedicated git worktree without polluting parent checkout" {
+fn gitTestOutput(dir: std.Io.Dir, argv: []const []const u8) ![]u8 {
+    const output = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
+    defer std.testing.allocator.free(output.stderr);
+    errdefer std.testing.allocator.free(output.stdout);
+    try std.testing.expect(output.term == .exited and output.term.exited == 0);
+    return output.stdout;
+}
+
+test "worktree runner persists prepare intent and exports commit, patch, and artifact from the pinned checkout" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2432,24 +2435,34 @@ test "worktree isolation runs worker inside a dedicated git worktree without pol
         try std.testing.expect(term == .exited and term.exited == 0);
     }
 
-    const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
-        .id = "wt_call",
-        .name = "codemode",
-        .arguments = "{\"code\":\"writeFile('wt_only.txt', 'isolated'); delegate.finish('branch=' + (await bash('git rev-parse --abbrev-ref HEAD')).stdout.trim());\"}",
-    }};
-    const steps = [_]provider_mod.ScriptedChatProvider.Step{
-        .{ .tool_calls = .{ .tool_calls = &calls } },
-    };
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".git/hooks/post-checkout",
+        .data =
+        \\#!/bin/sh
+        \\grep -q 'boundary_prepare_intent' ../../delegations.jsonl || exit 1
+        \\! grep -q 'boundary_prepared' ../../delegations.jsonl
+        ,
+        .flags = .{ .permissions = .fromMode(0o700) },
+    });
+    const tool_args = try std.json.Stringify.valueAlloc(allocator, .{ .code =
+        \\writeFile('committed.txt', 'committed\n');
+        \\const commit = await bash('git add committed.txt && git commit -m evidence');
+        \\if (commit.exitCode !== 0) throw new Error(commit.stderr);
+        \\writeFile('wt_only.txt', 'isolated\n');
+        \\const artifact = await bash("printf '\\377'");
+        \\if (!artifact.stdoutBlob) throw new Error('missing binary output blob');
+        \\const branch = (await bash('git rev-parse --abbrev-ref HEAD')).stdout.trim();
+        \\delegate.finish('branch=' + branch, { artifacts: [artifact.stdoutBlob] });
+    }, .{});
+    defer allocator.free(tool_args);
+    const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{ .id = "wt_call", .name = "codemode", .arguments = tool_args }};
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{.{ .tool_calls = .{ .tool_calls = &calls } }};
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
     defer scripted.deinit();
 
     const state = try tmp.dir.createDirPathOpen(io, "assistant", .{});
     defer state.close(io);
-    var orch = Orchestrator.initInMemory(allocator, io, .{
-        .assistant_dir = state,
-        .provider = scripted.chatProvider(),
-        .workspace = tmp.dir,
-    });
+    var orch = try Orchestrator.init(allocator, io, state, .{ .provider = scripted.chatProvider(), .workspace = tmp.dir });
     defer orch.deinit();
 
     const ref = try orch.createForegroundJob(.{
@@ -2485,10 +2498,52 @@ test "worktree isolation runs worker inside a dedicated git worktree without pol
     try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, "wt_only.txt", .{}));
     const isolated_data = try tmp.dir.readFileAlloc(io, "assistant/worktrees/dlg_1/wt_only.txt", allocator, .limited(64));
     defer allocator.free(isolated_data);
-    try std.testing.expectEqualStrings("isolated", isolated_data);
+    try std.testing.expectEqualStrings("isolated\n", isolated_data);
     const original_readme = try tmp.dir.readFileAlloc(io, "assistant/worktrees/dlg_1/README.md", allocator, .limited(64));
     defer allocator.free(original_readme);
     try std.testing.expectEqualStrings("base\n", original_readme);
+
+    const backend: ToolContext.Backend = .{ .allocator = allocator, .io = io, .state_dir = state, .workspace = tmp.dir, .environ_map = null, .mcp = null };
+    try std.testing.expectEqual(.prepared, tr.boundary.status);
+    try std.testing.expectEqual(@as(u64, 1), tr.boundary.generation);
+    try std.testing.expectEqual(.attachable, backend.probe(tr.boundary));
+    var attached = try backend.attach(tr.target, tr.boundary);
+    try std.testing.expectEqual(.retained, attached.teardown());
+    try std.testing.expectEqual(.attachable, backend.probe(tr.boundary));
+
+    var replay = try Store.open(allocator, io, state);
+    defer replay.deinit();
+    const persisted = (try replay.snapshotTranscript(ref.id)).?;
+    defer persisted.deinit(allocator);
+    try std.testing.expectEqual(.ready, persisted.state);
+    const result = persisted.result.?;
+    try std.testing.expectEqual(@as(u64, 0), result.rev);
+    try std.testing.expectEqual(@as(u64, 1), result.generation);
+    try std.testing.expectEqual(@as(usize, 3), result.evidence.len);
+    const checkout = try state.openDir(io, "worktrees/dlg_1", .{});
+    defer checkout.close(io);
+    const index = try gitTestOutput(checkout, &.{ "git", "status", "--porcelain", "--untracked-files=all" });
+    defer allocator.free(index);
+    try std.testing.expectEqualStrings("?? wt_only.txt\n", index);
+    const oid = try gitTestOutput(checkout, &.{ "git", "rev-parse", "HEAD" });
+    defer allocator.free(oid);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, oid, "\n"), result.evidence[0].git_commit);
+
+    const patch = result.evidence[1].patch;
+    try std.testing.expectEqualStrings(tr.target.?.baseCommit.?, patch.baseCommit);
+    const patch_path = try std.fmt.allocPrint(allocator, "{s}{s}", .{ journal.blob_path_prefix, patch.digest });
+    defer allocator.free(patch_path);
+    const patch_data = try journal.readBlob(allocator, io, state, patch_path, 4096);
+    defer allocator.free(patch_data);
+    try std.testing.expect(std.mem.indexOf(u8, patch_data, "+++ b/committed.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, patch_data, "+++ b/wt_only.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, patch_data, "README.md") == null);
+
+    const artifact_path = try std.fmt.allocPrint(allocator, "{s}{s}", .{ journal.blob_path_prefix, result.evidence[2].artifact });
+    defer allocator.free(artifact_path);
+    const artifact_data = try journal.readBlob(allocator, io, state, artifact_path, 32);
+    defer allocator.free(artifact_data);
+    try std.testing.expectEqualStrings("\xff", artifact_data);
 }
 
 test "worktree setup after a state reset skips occupied branch names without moving old refs" {
@@ -2503,15 +2558,6 @@ test "worktree setup after a state reset skips occupied branch names without mov
     const old_path = try std.fs.path.join(allocator, &.{ root, "state", "worktrees", "dlg_1" });
     defer allocator.free(old_path);
 
-    const Git = struct {
-        fn run(dir: std.Io.Dir, argv: []const []const u8) ![]u8 {
-            const output = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
-            defer std.testing.allocator.free(output.stderr);
-            errdefer std.testing.allocator.free(output.stdout);
-            try std.testing.expect(output.term == .exited and output.term.exited == 0);
-            return output.stdout;
-        }
-    };
     const init_commands = [_][]const []const u8{
         &.{ "git", "init" },
         &.{ "git", "-c", "user.name=Simplex Test", "-c", "user.email=test@simplex.local", "commit", "--allow-empty", "-m", "old" },
@@ -2519,8 +2565,8 @@ test "worktree setup after a state reset skips occupied branch names without mov
         &.{ "git", "branch", "simplex/dlg_1-2" },
         &.{ "git", "-c", "user.name=Simplex Test", "-c", "user.email=test@simplex.local", "commit", "--allow-empty", "-m", "new" },
     };
-    for (init_commands) |argv| allocator.free(try Git.run(repo, argv));
-    const old_oid = try Git.run(repo, &.{ "git", "rev-parse", "refs/heads/simplex/dlg_1" });
+    for (init_commands) |argv| allocator.free(try gitTestOutput(repo, argv));
+    const old_oid = try gitTestOutput(repo, &.{ "git", "rev-parse", "refs/heads/simplex/dlg_1" });
     defer allocator.free(old_oid);
     try tmp.dir.deleteTree(io, "state");
 
@@ -2539,12 +2585,12 @@ test "worktree setup after a state reset skips occupied branch names without mov
     try std.testing.expectEqual(store_mod.JobState.ready, transcript.state);
     try std.testing.expectEqualStrings(old_path, transcript.worktree_path);
     try std.testing.expectEqualStrings("simplex/dlg_1-3", transcript.branch_name);
-    const preserved = try Git.run(repo, &.{ "git", "rev-parse", "refs/heads/simplex/dlg_1" });
+    const preserved = try gitTestOutput(repo, &.{ "git", "rev-parse", "refs/heads/simplex/dlg_1" });
     defer allocator.free(preserved);
     try std.testing.expectEqualStrings(old_oid, preserved);
     const checkout = try state.openDir(io, "worktrees/dlg_1", .{});
     defer checkout.close(io);
-    const checkout_branch = try Git.run(checkout, &.{ "git", "symbolic-ref", "HEAD" });
+    const checkout_branch = try gitTestOutput(checkout, &.{ "git", "symbolic-ref", "HEAD" });
     defer allocator.free(checkout_branch);
     try std.testing.expectEqualStrings("refs/heads/simplex/dlg_1-3\n", checkout_branch);
 }
