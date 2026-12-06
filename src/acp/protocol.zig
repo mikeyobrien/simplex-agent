@@ -410,13 +410,11 @@ pub fn selectPermissionOptionId(allocator: Allocator, params_json: []const u8) e
 
     var allow_once: ?[]const u8 = null;
     var allow_always: ?[]const u8 = null;
-    var fallback: ?[]const u8 = null;
 
     for (opts_val.array.items) |item| {
         if (item != .object) continue;
         const id_val = item.object.get("optionId") orelse continue;
         if (id_val != .string or id_val.string.len == 0) continue;
-        if (fallback == null) fallback = id_val.string;
         if (item.object.get("kind")) |k| {
             if (k == .string) {
                 if (std.mem.eql(u8, k.string, "allow_once") and allow_once == null) {
@@ -428,7 +426,7 @@ pub fn selectPermissionOptionId(allocator: Allocator, params_json: []const u8) e
         }
     }
 
-    const chosen = allow_once orelse allow_always orelse fallback orelse return null;
+    const chosen = allow_once orelse allow_always orelse return null;
     return try allocator.dupe(u8, chosen);
 }
 
@@ -1078,4 +1076,34 @@ test "worker ACP permission is limited to one-time approval of its own codemode 
             try std.testing.expectEqual(@as(?[]u8, null), choice);
         }
     }
+}
+
+test "selectPermissionOptionId returns null unless allow_once or allow_always is offered" {
+    const allocator = std.testing.allocator;
+
+    const reject_only = try selectPermissionOptionId(
+        allocator,
+        "{\"options\":[{\"optionId\":\"deny_once\",\"kind\":\"reject_once\"},{\"optionId\":\"deny_always\",\"kind\":\"reject_always\"}]}",
+    );
+    try std.testing.expectEqual(@as(?[]u8, null), reject_only);
+
+    const unknown_kind = try selectPermissionOptionId(
+        allocator,
+        "{\"options\":[{\"optionId\":\"opt0\",\"kind\":\"prompt_user\"},{\"optionId\":\"opt1\"}]}",
+    );
+    try std.testing.expectEqual(@as(?[]u8, null), unknown_kind);
+
+    const prefer_once = (try selectPermissionOptionId(
+        allocator,
+        "{\"options\":[{\"optionId\":\"always\",\"kind\":\"allow_always\"},{\"optionId\":\"once\",\"kind\":\"allow_once\"}]}",
+    )).?;
+    defer allocator.free(prefer_once);
+    try std.testing.expectEqualStrings("once", prefer_once);
+
+    const fallback_always = (try selectPermissionOptionId(
+        allocator,
+        "{\"options\":[{\"optionId\":\"deny\",\"kind\":\"reject_once\"},{\"optionId\":\"always\",\"kind\":\"allow_always\"}]}",
+    )).?;
+    defer allocator.free(fallback_always);
+    try std.testing.expectEqualStrings("always", fallback_always);
 }

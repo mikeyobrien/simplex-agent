@@ -71,6 +71,8 @@ pub const codemode_codeshape_tools = [_]provider_mod.ToolDefinition{
     },
 };
 
+pub const worker_tools = codemode_tools[0..1];
+
 pub const default_tools = codemode_tools;
 
 pub const codeshape_tools = codemode_codeshape_tools;

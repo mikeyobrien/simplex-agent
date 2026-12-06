@@ -261,33 +261,6 @@ fn compactWorkerMessages(allocator: Allocator, messages: *std.ArrayList(OwnedWor
     return compacted;
 }
 
-fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
-
-fn looksLikeContextOverflow(detail: []const u8) bool {
-    const needles = [_][]const u8{
-        "context length",
-        "context_length",
-        "maximum context",
-        "too many tokens",
-        "max_model_len",
-        "prompt is too long",
-        "token limit",
-        "exceeds the context",
-    };
-    for (needles) |needle| {
-        if (containsAsciiIgnoreCase(detail, needle)) return true;
-    }
-    return false;
-}
-
 fn extractCodemodeReasoning(allocator: Allocator, arguments_json: []const u8) Allocator.Error!?[]u8 {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1969,7 +1942,7 @@ pub const AssistantRunner = struct {
             }
             const resp = self.completeProviderBounded(provider, snap, job_cancel, turn_deadline_ms, .{
                 .messages = wire,
-                .tools = tools_mod.toolsForMode(.compact),
+                .tools = tools_mod.worker_tools,
                 .reasoning_effort = step_effort,
                 .error_detail = &err_detail,
             }) catch |err| {
@@ -2073,7 +2046,7 @@ pub const AssistantRunner = struct {
         }
         if (err == error.InvalidResponse and
             overflow_compactions.* < max_worker_overflow_compactions and
-            looksLikeContextOverflow(err_detail) and
+            provider_mod.isContextOverflowError(err_detail) and
             try compactWorkerMessages(self.allocator, messages))
         {
             overflow_compactions.* += 1;
@@ -5305,4 +5278,134 @@ test "delegations and wakes default to unbounded runtime and expiry while honori
     defer expired.deinit(allocator);
     try std.testing.expectEqual(.needs_you, expired.state);
     try std.testing.expectEqualStrings("Wake lineage expired", expired.blocker_text);
+}
+
+test "native background worker exposes only codemode and omits park" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ToolCaptureProvider = struct {
+        saw_request: bool = false,
+        tool_count: usize = 0,
+        saw_codemode: bool = false,
+        saw_park: bool = false,
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: Allocator,
+            _: Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.saw_request = true;
+            self.tool_count = request.tools.len;
+            for (request.tools) |tool| {
+                if (std.mem.eql(u8, tool.name, "codemode")) self.saw_codemode = true;
+                if (std.mem.eql(u8, tool.name, "park")) self.saw_park = true;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "cap"),
+                .text = try alloc.dupe(u8, "Done"),
+            };
+        }
+
+        const vtable = ChatProvider.VTable{ .complete = complete };
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var prov = ToolCaptureProvider{};
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .provider = prov.chatProvider(),
+    });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{ .title = "Tool surface", .goal = "Inspect worker tools" });
+    defer ref.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+
+    try std.testing.expect(prov.saw_request);
+    try std.testing.expectEqual(@as(usize, 1), prov.tool_count);
+    try std.testing.expect(prov.saw_codemode);
+    try std.testing.expect(!prov.saw_park);
+}
+
+test "runner compacts earlier tool outputs on Bedrock input is too long overflow error" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const BedrockOverflowProvider = struct {
+        calls: usize = 0,
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: Allocator,
+            _: Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (self.calls == 1) {
+                const args = "{\"code\":\"return 'b'.repeat(2048);\"}";
+                const tcs = try alloc.alloc(provider_mod.ToolCall, 1);
+                tcs[0] = .{
+                    .id = try alloc.dupe(u8, "b1"),
+                    .name = try alloc.dupe(u8, "codemode"),
+                    .arguments = try alloc.dupe(u8, args),
+                };
+                return .{
+                    .model = try alloc.dupe(u8, "bedrock"),
+                    .text = try alloc.dupe(u8, ""),
+                    .tool_calls = tcs,
+                };
+            }
+            if (self.calls == 2) {
+                const args = "{\"code\":\"return 'step2';\"}";
+                const tcs = try alloc.alloc(provider_mod.ToolCall, 1);
+                tcs[0] = .{
+                    .id = try alloc.dupe(u8, "b2"),
+                    .name = try alloc.dupe(u8, "codemode"),
+                    .arguments = try alloc.dupe(u8, args),
+                };
+                return .{
+                    .model = try alloc.dupe(u8, "bedrock"),
+                    .text = try alloc.dupe(u8, ""),
+                    .tool_calls = tcs,
+                };
+            }
+            if (self.calls == 3) {
+                if (request.error_detail) |ed| ed.set("ValidationException: Input is too long for requested model.");
+                return error.InvalidResponse;
+            }
+            var saw_compacted = false;
+            for (request.messages) |m| {
+                if (std.mem.indexOf(u8, m.content, "[compacted ") != null) saw_compacted = true;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "bedrock"),
+                .text = try alloc.dupe(u8, if (saw_compacted) "Recovered from Bedrock overflow" else "not compacted"),
+            };
+        }
+
+        const vtable = ChatProvider.VTable{ .complete = complete };
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var prov = BedrockOverflowProvider{};
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .provider = prov.chatProvider(),
+    });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{ .title = "Bedrock task", .goal = "Recover from Bedrock input overflow" });
+    defer ref.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
+    try std.testing.expectEqualStrings("Recovered from Bedrock overflow", tr.outcome);
 }

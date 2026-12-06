@@ -1319,6 +1319,43 @@ fn composeSystemPrompt(
     return try prompt_buf.toOwnedSlice(allocator);
 }
 
+const StartupPrompts = struct {
+    instruction_owned: ?[]u8,
+    instruction: []const u8,
+    native_owned: ?[]u8,
+    native: []const u8,
+    acp_append: []const u8,
+
+    fn deinit(self: StartupPrompts, allocator: std.mem.Allocator) void {
+        if (self.instruction_owned) |p| allocator.free(p);
+        if (self.native_owned) |p| allocator.free(p);
+    }
+};
+
+fn buildStartupPrompts(
+    allocator: std.mem.Allocator,
+    assistant_mode: bool,
+    base_prompt: []const u8,
+    mcp_inventory: ?[]const u8,
+    skills_inventory: ?[]const u8,
+    places_inventory: ?[]const u8,
+) error{OutOfMemory}!StartupPrompts {
+    const instruction_owned = try composeSystemPrompt(allocator, base_prompt, mcp_inventory, skills_inventory, places_inventory);
+    errdefer if (instruction_owned) |p| allocator.free(p);
+    const instruction = instruction_owned orelse base_prompt;
+    const native_owned = if (assistant_mode)
+        try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ instruction, tools_mod.codemode_system_prompt })
+    else
+        null;
+    return .{
+        .instruction_owned = instruction_owned,
+        .instruction = instruction,
+        .native_owned = native_owned,
+        .native = native_owned orelse instruction,
+        .acp_append = instruction,
+    };
+}
+
 fn runWakeCommand(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, flags: cli_mod.WakeFlags) !void {
     if (flags.action == .uninstall) return os_timer.uninstall(allocator, io, env, flags.unit_dir);
 
@@ -1941,21 +1978,22 @@ pub fn main(init: std.process.Init) !u8 {
         null;
     defer if (places_inventory) |inv| allocator.free(inv);
 
-    const system_prompt_owned = try composeSystemPrompt(allocator, loaded_instructions.system_prompt, mcp_inventory, skills_inventory, places_inventory);
-    defer if (system_prompt_owned) |p| allocator.free(p);
-    const instruction_prompt = system_prompt_owned orelse loaded_instructions.system_prompt;
-    const native_prompt = if (assistant_mode)
-        try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ instruction_prompt, tools_mod.codemode_system_prompt })
-    else
-        null;
-    defer if (native_prompt) |prompt| allocator.free(prompt);
+    const prompts = try buildStartupPrompts(
+        allocator,
+        assistant_mode,
+        loaded_instructions.system_prompt,
+        mcp_inventory,
+        skills_inventory,
+        places_inventory,
+    );
+    defer prompts.deinit(allocator);
 
     var acp_client = try acp_client_mod.AcpClient.init(allocator, io, .{
         .binary = init.environ_map.get("SIMPLEX_AGY_BIN") orelse "agy",
         .cwd = foreground_path,
         .host_environ = init.environ_map,
         .mcp_recall_exe = self_exe,
-        .system_prompt_append = if (assistant_mode) instruction_prompt else mcp_inventory,
+        .system_prompt_append = prompts.acp_append,
         .ensure_agent_profile = true,
         .delegation_bridge = if (maybe_assistant_runner) |*runner| runner.foregroundBridge() else null,
         .config_observer = if (maybe_assistant_runner) |*runner| .{ .ctx = runner, .onApplied = assistant_runner_mod.AssistantRunner.publishAcpSelection } else null,
@@ -1980,7 +2018,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var session = Session.init(allocator);
     defer session.deinit();
-    session.system_prompt = native_prompt orelse instruction_prompt;
+    session.system_prompt = prompts.native;
     session.provider_name = initial_provider_name;
     session.tools = tools_mod.toolsForMode(opts.tool_reasoning);
     session.reasoning_effort = opts.effort;
@@ -4270,4 +4308,35 @@ test "Runtime routes divider mouse drag and double-click reset through handleMou
     try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 3, .col = 48 } })).dirty);
     try std.testing.expectEqual(@as(?usize, null), app.rail.preferred_width);
     try std.testing.expectEqual(@as(usize, 33), app.workDock(wide.cols).cols);
+}
+
+test "non-assistant ACP startup prompts preserve AGENTS instructions, skills, places, and MCP inventory" {
+    const allocator = std.testing.allocator;
+    const base_with_agents = "Base prompt\n\n# Instructions from AGENTS.md\nFollow repo rules.";
+
+    const standard = try buildStartupPrompts(
+        allocator,
+        false,
+        base_with_agents,
+        "Configured MCP servers: demo",
+        "Available skills: refactor",
+        "Places: /repo",
+    );
+    defer standard.deinit(allocator);
+
+    try std.testing.expect(std.mem.indexOf(u8, standard.acp_append, "Follow repo rules.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, standard.acp_append, "Configured MCP servers: demo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, standard.acp_append, "Available skills: refactor") != null);
+    try std.testing.expect(std.mem.indexOf(u8, standard.acp_append, "Places: /repo") != null);
+    try std.testing.expectEqualStrings(standard.native, standard.acp_append);
+
+    const standard_without_mcp = try buildStartupPrompts(allocator, false, base_with_agents, null, null, null);
+    defer standard_without_mcp.deinit(allocator);
+    try std.testing.expectEqualStrings(base_with_agents, standard_without_mcp.acp_append);
+
+    const assistant = try buildStartupPrompts(allocator, true, base_with_agents, null, "Available skills: refactor", null);
+    defer assistant.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, assistant.acp_append, "Follow repo rules.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, assistant.acp_append, "Available skills: refactor") != null);
+    try std.testing.expect(std.mem.indexOf(u8, assistant.native, tools_mod.codemode_system_prompt) != null);
 }
