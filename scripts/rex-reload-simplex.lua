@@ -1,5 +1,5 @@
 -- rex do scripts/rex-reload-simplex.lua block=<id> bin=./zig-out/bin/simplex-agent
--- Optional: cwd=<dir> args="assistant" resume=true|false timeout_ms=5000
+-- Optional: cwd=<dir> args="assistant" resume=true|false timeout_ms=15000
 -- See docs/rex-reload.md for the init.lua action and safety requirements.
 local a = rex.args
 local block = tostring(a.block or rex.block_id or os.getenv("REX_BLOCK") or "")
@@ -11,7 +11,7 @@ local function terminal(method, fields)
   return assert(rex.block.call("com.superlogical.terminal", method, fields))
 end
 local function quote(s)
-  return "'" .. s:gsub("'", "'\\''") .. "'"
+  return "'" .. s:gsub("'", "'\''") .. "'"
 end
 local function single_line(value, name)
   if type(value) ~= "string" or value:find("%c") then fail("Invalid " .. name) end
@@ -44,8 +44,57 @@ if a.resume == true then
   end
   args = args .. " --resume"
 end
-local timeout = tonumber(a.timeout_ms or 5000)
+local timeout = tonumber(a.timeout_ms or 15000)
 if not timeout or timeout < 100 or timeout > 60000 then fail("timeout_ms must be 100–60000") end
+
+local function pid_alive(pid)
+  local r = assert(rex.exec{ "ps", "-p", tostring(pid), "-o", "pid=" })
+  return r.ok
+end
+local function has_ancestor(ancestors, target_pid)
+  if type(ancestors) ~= "table" then return false end
+  for _, anc in ipairs(ancestors) do
+    if anc.pid == target_pid then return true end
+  end
+  return false
+end
+local function screen_tail()
+  local ok, res = pcall(terminal, "format", { format = "text", trim = true, max_bytes = 65536 })
+  if not ok or type(res) ~= "table" then return nil end
+  local text = res.content or ""
+  if res.id and res.total and res.total > #text then
+    local offset = math.max(0, res.total - 8192)
+    local ok_tail, tail = pcall(terminal, "blob_read", { id = res.id, offset = offset, max_bytes = 8192 })
+    if ok_tail and type(tail) == "table" and type(tail.data) == "string" then
+      text = tail.data
+    end
+  end
+  local lines = {}
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    if line:match("%S") then lines[#lines + 1] = line end
+  end
+  local start = math.max(1, #lines - 9)
+  local tail_lines = {}
+  for i = start, #lines do tail_lines[#tail_lines + 1] = lines[i] end
+  return tail_lines
+end
+local function composer_state()
+  local lines = screen_tail()
+  if not lines then return { working = false, has_quit = false } end
+  local working = false
+  local composer_line = nil
+  for i = math.max(1, #lines - 5), #lines do
+    local line = lines[i]
+    local pane = line:match("│(.*)$") or line
+    if pane:find("Working", 1, true) and pane:find("─", 1, true) then
+      working = true
+    end
+    local after_prompt = pane:match("⋔(.*)$")
+    if after_prompt then composer_line = after_prompt end
+  end
+  local has_quit = composer_line ~= nil and composer_line:match("^%s*/quit%s*$") ~= nil
+  return { working = working, has_quit = has_quit }
+end
 
 local before = terminal("process")
 local foreground = before.foreground or {}
@@ -65,19 +114,50 @@ local cwd = a.cwd and absolute(single_line(a.cwd, "cwd")) or foreground.cwd
 if not cwd or not assert(rex.exec{ "test", "-d", cwd }).ok then fail("Invalid target cwd") end
 local command = "cd " .. quote(single_line(cwd, "cwd"))
   .. " && " .. quote(single_line(bin, "bin")) .. " " .. args
-terminal("write", { data = "/quit\r" })
-for _ = 1, math.ceil(timeout / 100) do
+
+local quit_sent = false
+local ticks_since_send = 0
+local max_ticks = math.ceil(timeout / 100)
+
+for _ = 1, max_ticks do
   local p = terminal("process")
   local pid = p.foreground and p.foreground.pid
   if pid == shell.pid then
-    -- The foreground may return to the shell during terminal teardown.
-    local alive = assert(rex.exec{ "ps", "-p", tostring(old), "-o", "pid=" })
-    if not alive.ok and alive.code == 1 then
-      terminal("write", { data = command .. "\r" })
-      return { block_id = block, old_pid = old, launch_sent = true }
+    -- The foreground may return to the shell during terminal teardown or before precmd settles.
+    if not pid_alive(old) then
+      rex.sleep(0.05)
+      local settle = terminal("process")
+      local settle_pid = settle.foreground and settle.foreground.pid
+      if settle_pid == shell.pid and not pid_alive(old) then
+        terminal("write", { data = command .. "\r" })
+        return { block_id = block, old_pid = old, launch_sent = true }
+      end
+    end
+  elseif pid == old then
+    local state = composer_state()
+    if not quit_sent then
+      if not state.working then
+        if state.has_quit then
+          terminal("write", { data = "\r" })
+        else
+          terminal("write", { data = "/quit\r" })
+        end
+        quit_sent = true
+        ticks_since_send = 0
+      end
+    else
+      ticks_since_send = ticks_since_send + 1
+      -- If /quit landed while a turn was finishing, submit it once idle.
+      if ticks_since_send >= 5 and not state.working and state.has_quit then
+        terminal("write", { data = "\r" })
+        ticks_since_send = 0
+      end
     end
   elseif pid and pid ~= old then
-    fail("Foreground job changed; nothing launched")
+    -- Allow transient shell prompt/precmd children after simplex-agent exits.
+    if not (not pid_alive(old) and has_ancestor(p.ancestors, shell.pid)) then
+      fail("Foreground job changed; nothing launched")
+    end
   end
   rex.sleep(0.1)
 end

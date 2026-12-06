@@ -27,8 +27,11 @@ rex do scripts/rex-reload-simplex.lua block=<id> bin=./zig-out/bin/simplex-agent
   checkout doesn't implement `--resume`; requesting `true` stops nothing unless
   the replacement advertises the flag. Simplex's normal journal/fork behavior
   still applies; reloading does not restore the old in-memory composer.
-- `timeout_ms=<n>`: defaults to 5000 (100–60000). The script sends `/quit` and
-  polls for the old PID to disappear and the same shell to regain the foreground.
+- `timeout_ms=<n>`: defaults to 15000 (100–60000). The script waits for any
+  in-flight turn to settle, sends `/quit` (resubmitting Enter if `/quit` was
+  left in the composer while busy), tolerates transient shell `precmd` hooks
+  after exit, and polls for the old PID to disappear and the same shell to
+  regain the foreground.
   On a timeout it does not force-kill or launch a second agent. There is no
   SIGTERM fallback: the normal quit path runs Simplex's shutdown/lock cleanup.
 
