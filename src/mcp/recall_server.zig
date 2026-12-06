@@ -643,6 +643,9 @@ fn handleRecallSearchTool(
         if (jsonStringArg(args, "session_id")) |sid| {
             if (sid.len > 0) opts.session_id = sid;
         }
+        if (jsonStringArg(args, "lineage_root_id")) |id| {
+            if (id.len > 0) opts.lineage_root_id = id;
+        }
         if (jsonStringArg(args, "git_branch")) |branch| {
             if (branch.len > 0) opts.git_branch = branch;
         }
@@ -822,7 +825,7 @@ const codemode_input_schema_json =
 ;
 
 const recall_tools_schema_json =
-    \\{"name":"recall_search","description":"Search past Simplex session logs in this workspace by lexical keywords or recency.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Search query (empty returns most recent events)."},"limit":{"type":"integer","description":"Maximum number of hits (1-25, default 5)."},"kind":{"type":"string","description":"Optional event kind filter (user_request, model_reply, bash_call, bash_result, mcp_call, mcp_result)."},"git_branch":{"type":"string","description":"Optional git branch filter."},"session_id":{"type":"string","description":"Optional session ID filter."}}}},{"name":"recall_read_event","description":"Read a specific Simplex journal event by session_id and byte offset.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"offset":{"type":"integer"}},"required":["session_id","offset"]}},{"name":"recall_read_turn","description":"Read all Simplex journal events belonging to a turn by session_id and turn_id offset.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"turn_id":{"type":"integer"}},"required":["session_id","turn_id"]}}
+    \\{"name":"recall_search","description":"Search past Simplex session logs in this workspace by lexical keywords or recency.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Search query (empty returns most recent events)."},"limit":{"type":"integer","description":"Maximum number of hits (1-25, default 5)."},"kind":{"type":"string","description":"Optional event kind filter (user_request, model_reply, bash_call, bash_result, mcp_call, mcp_result)."},"git_branch":{"type":"string","description":"Optional git branch filter."},"lineage_root_id":{"type":"string","description":"Optional delegation lineage root ID across handoffs."},"session_id":{"type":"string","description":"Optional session ID filter."}}}},{"name":"recall_read_event","description":"Read a specific Simplex journal event by session_id and byte offset.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"offset":{"type":"integer"}},"required":["session_id","offset"]}},{"name":"recall_read_turn","description":"Read all Simplex journal events belonging to a turn by session_id and turn_id offset.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"turn_id":{"type":"integer"}},"required":["session_id","turn_id"]}}
 ;
 
 test "mcp serve handles initialize, tools/list, recall_search, recall_read_event, and recall_read_turn" {

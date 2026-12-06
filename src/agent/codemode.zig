@@ -992,6 +992,12 @@ const HostContext = struct {
                 },
             }
         }
+        const lineage_root_id = if (args.len >= 3 and args[2] != .null) root: {
+            if (args[2] != .object) return self.setCallError(out, "recall options must be an object", true);
+            const root_id = args[2].object.get("lineage_root_id") orelse break :root null;
+            if (root_id != .string or root_id.string.len == 0) return self.setCallError(out, "recall lineage_root_id must be a non-empty string", true);
+            break :root root_id.string;
+        } else null;
         const started = std.Io.Clock.awake.now(self.io);
 
         const recall_workspace = if (self.opts.journal) |journal| journal.workspace else self.effectiveWorkspace();
@@ -1009,6 +1015,7 @@ const HostContext = struct {
                 .execution = exec_off,
                 .query = query,
                 .limit = limit,
+                .lineage_root_id = lineage_root_id,
             } }) catch {
                 out.*.fatal_error = fatal_log_write;
                 return;
@@ -1018,6 +1025,7 @@ const HostContext = struct {
         const hits = recall_mod.search(self.allocator, self.io, ws, .{
             .query = query,
             .limit = limit,
+            .lineage_root_id = lineage_root_id,
         }) catch |err| {
             if (err == error.OutOfMemory) {
                 out.*.fatal_error = fatal_oom;
@@ -1150,6 +1158,7 @@ const HostContext = struct {
                                 _ = self.appendJournal(.{ .delegation_queued = .{
                                     .execution = exec_off,
                                     .queued = started.queued,
+                                    .lineage = .{ .delegation_id = started.queued.id, .lineage_root_id = started.queued.id },
                                 } }) catch {
                                     self.allocator.free(started.json);
                                     out.*.fatal_error = fatal_log_write;
@@ -1866,11 +1875,17 @@ test "codemode enforces sandbox isolation, supports recall(), validates argument
     const reply = try writer.append(.{ .model_reply = .{ .model = "s", .kind = .codemode, .text = "", .request = req } });
     const exec_off = try writer.append(.{ .execution = .{ .reply = reply } });
 
+    var prior = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+        .lineage = .{ .delegation_id = "dlg_1", .lineage_root_id = "dlg_1" },
+    });
+    defer prior.close();
+    _ = try prior.appendUserRequest(allocator, "Prior handoff fact: UNIQUE_RECALL_NEEDLE_77", .scheduled_wake, &.{});
+
     var never_cancelled = std.atomic.Value(bool).init(false);
     const res = try execute(
         allocator,
         io,
-        "const hits = await recall('UNIQUE_RECALL_NEEDLE_77', 3); return { count: hits.length, text: hits[0].text, hasRequire: typeof require !== 'undefined', hasFetch: typeof fetch !== 'undefined' };",
+        "const hits = await recall('UNIQUE_RECALL_NEEDLE_77', 3, {lineage_root_id: 'dlg_1'}); return { count: hits.length, text: hits[0].text, hasRequire: typeof require !== 'undefined', hasFetch: typeof fetch !== 'undefined' };",
         .{
             .workspace = tmp.dir,
             .journal = &writer,
@@ -1884,6 +1899,7 @@ test "codemode enforces sandbox isolation, supports recall(), validates argument
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.value, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("count").?.integer);
+    try std.testing.expectEqualStrings("Prior handoff fact: UNIQUE_RECALL_NEEDLE_77", parsed.value.object.get("text").?.string);
     try std.testing.expect(!parsed.value.object.get("hasRequire").?.bool);
     try std.testing.expect(!parsed.value.object.get("hasFetch").?.bool);
 

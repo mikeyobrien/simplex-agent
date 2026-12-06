@@ -1148,7 +1148,7 @@ pub fn renderSimplexAgentProfile(allocator: Allocator, exe_path: []const u8) err
         \\  - `delegate.{{start(optsOrGoal), list(), status(), open(id), steer(id, instruction), done(id), cancel(id)}}` -> available when Simplex Assistant is active to start, inspect, steer, cancel, or clear (`contact_lost`/`failed`/`paused`) background delegations.
         \\  Return a value from the JS body to send it back as the tool result. Always include concise, imperative Markdown `reasoning` on every `codemode` call.
         \\- `park`: `{{"action": "add"|"clear"|"list", "message"?: string, "id"?: number, "reasoning"?: string}}` — manages the turn's parking lot for mid-turn follow-up messages.
-        \\- `recall_search`: `{{"query"?: string, "limit"?: number, "kind"?: string, "git_branch"?: string, "session_id"?: string}}` — searches past Simplex session logs in this workspace.
+        \\- `recall_search`: `{{"query"?: string, "limit"?: number, "kind"?: string, "git_branch"?: string, "session_id"?: string, "lineage_root_id"?: string}}` — searches past Simplex session logs in this workspace.
         \\- `recall_read_event`: `{{"session_id": string, "offset": number}}` — reads a specific journal event.
         \\- `recall_read_turn`: `{{"session_id": string, "turn_id": number}}` — reads all events in a turn.
         \\

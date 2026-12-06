@@ -591,6 +591,7 @@ fn executeStatusCommand(ctx: Context) error{OutOfMemory}!void {
             if (snap.counts.running > 0) try out.print(ctx.allocator, " · {d} running", .{snap.counts.running});
             if (snap.counts.waiting > 0) try out.print(ctx.allocator, " · {d} waiting", .{snap.counts.waiting});
             if (snap.counts.queued > 0) try out.print(ctx.allocator, " · {d} queued", .{snap.counts.queued});
+            if (snap.counts.scheduled > 0) try out.print(ctx.allocator, " · {d} scheduled", .{snap.counts.scheduled});
             if (snap.counts.paused > 0) try out.print(ctx.allocator, " · {d} paused", .{snap.counts.paused});
             if (snap.counts.contact_lost > 0) try out.print(ctx.allocator, " · {d} contact lost", .{snap.counts.contact_lost});
             if (snap.counts.failed > 0) try out.print(ctx.allocator, " · {d} failed", .{snap.counts.failed});
@@ -1491,6 +1492,7 @@ fn recallKindLabel(kind: @TypeOf(@as(@import("../journal/event_log.zig").Entry, 
         .execution_result => "result",
         .park_event => "parked",
         .delegation_queued => "delegation queued",
+        .wake_fired => "wake fired",
         .turn_end => "turn end",
         .session_start => "session",
         .execution => "exec",

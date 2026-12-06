@@ -1,0 +1,263 @@
+const std = @import("std");
+const isolation = @import("isolation.zig");
+const ReasoningEffort = @import("../providers/provider.zig").ReasoningEffort;
+const Allocator = std.mem.Allocator;
+
+pub const WakeTarget = enum { worker, main };
+pub const AttentionTier = enum { ambient, interrupting };
+pub const WakeAuthority = enum { user_direct, advisory, preauthorized };
+pub const WorkObligation = enum { answer, review, failure, overdue_wake };
+
+pub const HandoffPacket = struct {
+    goal: []const u8,
+    refs: []const []const u8 = &.{},
+    stop_condition: []const u8 = "",
+    state_file: ?[]const u8 = null,
+    parent_id: ?[]const u8 = null,
+    lineage_root_id: ?[]const u8 = null,
+    origin_session_id: ?[]const u8 = null,
+    origin_event_offset: ?u64 = null,
+
+    pub fn clone(self: HandoffPacket, allocator: Allocator) Allocator.Error!HandoffPacket {
+        return cloneValue(self, allocator);
+    }
+
+    pub fn deinit(self: HandoffPacket, allocator: Allocator) void {
+        freeValue(self, allocator);
+    }
+};
+
+pub const BarrierSpec = struct {
+    after: []const []const u8,
+    mode: enum { all, any } = .all,
+    on_dependency_failed: enum { wake, cancel } = .wake,
+};
+
+pub const WatchProbeSpec = struct {
+    cmd: []const u8,
+    interval_ms: i64,
+    timeout_ms: i64,
+    on_change_only: bool = true,
+    expect_exit: ?i32 = null,
+    probe_timeout_ms: u64 = 15_000,
+
+    pub const min_interval_ms = 5_000;
+};
+
+pub const GateSpec = struct {
+    name: []const u8,
+    cmd: []const u8,
+    timeout_ms: u64 = 120_000,
+    on_fail: []const u8 = "",
+    required: bool = true,
+};
+
+pub const SoakLadder = struct {
+    rungs: []const Rung,
+
+    pub const Rung = struct {
+        in_ms: i64,
+        title: ?[]const u8 = null,
+        goal: []const u8,
+        watch: ?WatchProbeSpec = null,
+        gates: []const GateSpec = &.{},
+    };
+
+    pub const Ref = struct {
+        group_id: []const u8,
+        rung_index: u32,
+        rung_count: u32,
+    };
+};
+
+pub const IdlePolicy = enum { any, when_idle, when_active };
+pub const MissedPolicy = enum { ask, fire_once, drop };
+pub const WakeTrigger = struct {
+    run_after_ms: ?i64 = null,
+    barrier: ?BarrierSpec = null,
+    watch: ?WatchProbeSpec = null,
+    fresh_context: bool = false,
+    soft_deadline_ms: ?i64 = null,
+    ladder: ?SoakLadder.Ref = null,
+    idle_policy: IdlePolicy = .any,
+    idle_for_ms: ?i64 = null,
+    max_defer_ms: ?i64 = null,
+};
+
+pub const WakeSpec = struct {
+    trigger: WakeTrigger = .{},
+    target: WakeTarget = .worker,
+    missed_policy: MissedPolicy = .ask,
+};
+
+pub const HatSpec = struct {
+    id: []const u8,
+    name: []const u8,
+    triggers: []const []const u8,
+    publishes: []const []const u8,
+    default_publishes: ?[]const u8 = null,
+    instructions: []const u8 = "",
+    skill: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    thinking: ?ReasoningEffort = null,
+    isolation: isolation.Boundary.Spec = .{ .kind = .readonly },
+    gates: []const GateSpec = &.{},
+    fresh_context: bool = true,
+    max_iterations: u32 = 4,
+};
+
+pub const LoopSpec = struct {
+    preset: ?[]const u8 = null,
+    start_event: []const u8 = "loop.start",
+    completion_event: []const u8 = "LOOP_COMPLETE",
+    state_file: []const u8,
+    hats: []const HatSpec,
+    max_iterations: u32 = 12,
+    max_runtime_ms: i64 = 7_200_000,
+    soft_deadline_ms: ?i64 = null,
+};
+
+pub const RunawayCaps = struct {
+    max_reschedules: u32 = 8,
+    max_iterations: u32 = 12,
+    max_runtime_ms: i64 = 7_200_000,
+    expires_at_ms: ?i64 = null,
+
+    pub const default_ttl_ms = 7 * 24 * 60 * 60 * 1000;
+    pub const max_ttl_ms = 30 * 24 * 60 * 60 * 1000;
+
+    pub fn tighten(self: RunawayCaps, other: RunawayCaps) RunawayCaps {
+        return .{
+            .max_reschedules = @min(self.max_reschedules, other.max_reschedules),
+            .max_iterations = @min(self.max_iterations, other.max_iterations),
+            .max_runtime_ms = @min(self.max_runtime_ms, other.max_runtime_ms),
+            .expires_at_ms = if (self.expires_at_ms) |expiry| @min(expiry, other.expires_at_ms orelse expiry) else other.expires_at_ms,
+        };
+    }
+};
+
+pub const WorkflowSpec = struct {
+    wake: ?WakeSpec = null,
+    attention: AttentionTier = .ambient,
+    authority: WakeAuthority = .advisory,
+    handoff_packet: ?HandoffPacket = null,
+    caps: ?RunawayCaps = null,
+    gates: []const GateSpec = &.{},
+    max_gate_retries: u32 = 3,
+    soft_deadline_ms: ?i64 = null,
+    loop_spec: ?LoopSpec = null,
+    soak_ladder: ?SoakLadder = null,
+
+    pub fn clone(self: WorkflowSpec, allocator: Allocator) Allocator.Error!WorkflowSpec {
+        return cloneValue(self, allocator);
+    }
+
+    pub fn deinit(self: WorkflowSpec, allocator: Allocator) void {
+        freeValue(self, allocator);
+    }
+};
+
+pub const WakeDisposition = enum { run_now, snooze, drop, ladder_cancelled, cap_tripped, expired };
+pub const CapKind = enum { reschedules, iterations, runtime, expiry };
+
+pub const WorkflowEvent = union(enum) {
+    wake_fired: struct {
+        reason: []const u8,
+        dependency_id: ?[]const u8 = null,
+    },
+    wake_probe: struct {
+        exit_code: i32,
+        output_hash: []const u8,
+        changed: bool,
+        blob_path: ?[]const u8 = null,
+        next_probe_ms: i64,
+        timed_out: bool = false,
+    },
+    wake_disposition: struct {
+        action: WakeDisposition,
+        reason: []const u8 = "",
+        run_after_ms: ?i64 = null,
+        cap: ?CapKind = null,
+    },
+    wake_snoozed: struct { run_after_ms: i64 },
+    wake_overdue: struct { overdue_ms: i64 },
+    gate_evaluated: struct {
+        gate_name: []const u8,
+        exit_code: i32,
+        duration_ms: u64,
+        passed: bool,
+        retry_index: u32,
+        summary: []const u8,
+        blob_path: ?[]const u8 = null,
+    },
+    gate_retry: struct { retry_index: u32 },
+    hat_transition: struct {
+        from_hat: ?[]const u8 = null,
+        to_hat: ?[]const u8 = null,
+        event: []const u8,
+        iteration: u32,
+        child_job_id: ?[]const u8 = null,
+    },
+    soft_budget_warned: struct { elapsed_ms: u64, soft_deadline_ms: u64 },
+
+    pub fn clone(self: WorkflowEvent, allocator: Allocator) Allocator.Error!WorkflowEvent {
+        return cloneValue(self, allocator);
+    }
+
+    pub fn deinit(self: WorkflowEvent, allocator: Allocator) void {
+        freeValue(self, allocator);
+    }
+};
+
+fn cloneValue(value: anytype, allocator: Allocator) Allocator.Error!@TypeOf(value) {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .pointer => |ptr| {
+            if (ptr.size != .slice or !ptr.attrs.@"const") @compileError("expected an immutable schema slice");
+            if (ptr.child == u8) return allocator.dupe(u8, value);
+            const items = try allocator.alloc(ptr.child, value.len);
+            var copied: usize = 0;
+            errdefer {
+                for (items[0..copied]) |item| freeValue(item, allocator);
+                allocator.free(items);
+            }
+            for (value, items) |src, *dst| {
+                dst.* = try cloneValue(src, allocator);
+                copied += 1;
+            }
+            return items;
+        },
+        .optional => return if (value) |inner| try cloneValue(inner, allocator) else null,
+        .@"struct" => |info| {
+            var result: T = undefined;
+            inline for (info.field_names, 0..) |field, i| {
+                @field(result, field) = cloneValue(@field(value, field), allocator) catch |err| {
+                    inline for (info.field_names[0..i]) |previous| freeValue(@field(result, previous), allocator);
+                    return err;
+                };
+            }
+            return result;
+        },
+        .@"union" => switch (value) {
+            inline else => |inner, tag| return @unionInit(T, @tagName(tag), try cloneValue(inner, allocator)),
+        },
+        .bool, .int, .@"enum" => return value,
+        else => @compileError("unsupported workflow schema type"),
+    }
+}
+
+fn freeValue(value: anytype, allocator: Allocator) void {
+    switch (@typeInfo(@TypeOf(value))) {
+        .pointer => |ptr| {
+            if (ptr.child != u8) for (value) |item| freeValue(item, allocator);
+            allocator.free(value);
+        },
+        .optional => if (value) |inner| freeValue(inner, allocator),
+        .@"struct" => |info| inline for (info.field_names) |field| freeValue(@field(value, field), allocator),
+        .@"union" => switch (value) {
+            inline else => |inner| freeValue(inner, allocator),
+        },
+        .bool, .int, .@"enum" => {},
+        else => @compileError("unsupported workflow schema type"),
+    }
+}

@@ -9,6 +9,7 @@ pub const QueryOptions = struct {
     limit: usize = 5,
     session_id: ?[]const u8 = null,
     exclude_session_id: ?[]const u8 = null,
+    lineage_root_id: ?[]const u8 = null,
     kind: ?std.meta.Tag(event_log.Event) = null,
     git_branch: ?[]const u8 = null,
     after_ms: ?i64 = null,
@@ -127,6 +128,27 @@ pub fn searchHybrid(
     var read_buf: std.ArrayList(u8) = .empty;
     defer read_buf.deinit(allocator);
 
+    var lineage: ?LineageScan = null;
+    if (opts.lineage_root_id) |root_id| {
+        lineage = .{ .allocator = ca, .root_id = root_id };
+        for (session_ids) |sid| {
+            lineage.?.sid = sid;
+            event_log.Log.scanSessionFile(allocator, io, sessions_dir, sid, &read_buf, &line_arena, &lineage.?, LineageScan.onRecord) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => _ = line_arena.reset(.retain_capacity),
+            };
+        }
+        for (lineage.?.turns.items) |*link| {
+            if (lineage.?.sessions.contains(link.sid)) continue;
+            const origin = readEvent(allocator, io, workspace, link.sid, link.offset) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            defer origin.deinit(allocator);
+            link.offset = origin.parsed.value.turn_id orelse link.offset;
+        }
+    }
+
     const trimmed_query = std.mem.trim(u8, opts.query, " \t\r\n");
     const is_recent_only = trimmed_query.len == 0;
     const need_all_for_dense = !is_recent_only and maybe_embedder != null;
@@ -164,6 +186,7 @@ pub fn searchHybrid(
         var scan_ctx = SessionScanContext{
             .ca = ca,
             .opts = opts,
+            .lineage = if (lineage != null) &lineage.? else null,
             .sid = sid_in_arena,
             .is_recent_only = is_recent_only,
             .need_all_for_dense = need_all_for_dense,
@@ -222,9 +245,64 @@ pub fn searchHybrid(
     );
 }
 
+const LineageScan = struct {
+    allocator: Allocator,
+    root_id: []const u8,
+    sid: []const u8 = "",
+    sessions: std.StringHashMapUnmanaged(void) = .empty,
+    turns: std.ArrayList(Turn) = .empty,
+
+    const Turn = struct { sid: []const u8, offset: event_log.Offset };
+
+    fn onRecord(self: *LineageScan, offset: event_log.Offset, rec: event_log.Record) !void {
+        const lineage: event_log.Lineage = switch (rec.event) {
+            .session_start => |meta| meta.lineage orelse return,
+            .user_request => |req| req.lineage orelse return,
+            .delegation_queued => |event| event.lineage orelse {
+                if (std.mem.eql(u8, event.queued.id, self.root_id)) {
+                    try self.addTurn(self.sid, rec.turn_id orelse offset);
+                }
+                return;
+            },
+            .wake_fired => |event| event.lineage,
+            else => return,
+        };
+        if (!std.mem.eql(u8, lineage.lineage_root_id, self.root_id)) return;
+        switch (rec.event) {
+            .session_start => try self.sessions.put(self.allocator, self.sid, {}),
+            .user_request => try self.addTurn(self.sid, offset),
+            .wake_fired => |wake| if (wake.request orelse rec.turn_id) |turn| {
+                try self.addTurn(self.sid, turn);
+            } else {
+                try self.addTurn(self.sid, offset);
+            },
+            .delegation_queued => try self.addTurn(self.sid, rec.turn_id orelse offset),
+            else => unreachable,
+        }
+        if (lineage.origin_session_id) |origin_sid| {
+            if (lineage.origin_event_offset) |origin| {
+                try self.addTurn(try self.allocator.dupe(u8, origin_sid), origin);
+            }
+        }
+    }
+
+    fn addTurn(self: *LineageScan, sid: []const u8, offset: event_log.Offset) !void {
+        try self.turns.append(self.allocator, .{ .sid = sid, .offset = offset });
+    }
+
+    fn contains(self: *const LineageScan, sid: []const u8, offset: event_log.Offset, turn_id: ?event_log.Offset) bool {
+        if (self.sessions.contains(sid)) return true;
+        for (self.turns.items) |link| {
+            if ((link.offset == offset or link.offset == turn_id) and std.mem.eql(u8, link.sid, sid)) return true;
+        }
+        return false;
+    }
+};
+
 const SessionScanContext = struct {
     ca: Allocator,
     opts: QueryOptions,
+    lineage: ?*const LineageScan,
     sid: []const u8,
     is_recent_only: bool,
     need_all_for_dense: bool,
@@ -245,6 +323,7 @@ const SessionScanContext = struct {
             }
             return;
         }
+        if (self.lineage) |lineage| if (!lineage.contains(self.sid, offset, rec.turn_id)) return;
         if (!self.matchesFilters(kind, rec)) return;
 
         if (self.is_recent_only) {
@@ -506,7 +585,7 @@ fn hasIndexableText(event: event_log.Event) bool {
         .execution_result => |e| std.mem.trim(u8, e.value, " \t\r\n").len > 0,
         .mcp_result => |r| std.mem.trim(u8, r.text, " \t\r\n").len > 0,
         .park_event => |p| if (p.message) |m| m.len > 0 else false,
-        .session_start, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued => false,
+        .session_start, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued, .wake_fired => false,
     };
 }
 
@@ -550,7 +629,7 @@ fn scanEventTokens(
         },
         .mcp_result => |r| scanTextTokens(r.text, query_tokens, tf_out),
         .park_event => |p| if (p.message) |m| scanTextTokens(m, query_tokens, tf_out) else 0,
-        .session_start, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued => 0,
+        .session_start, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued, .wake_fired => 0,
     };
 }
 
@@ -603,7 +682,7 @@ fn scanTextTokens(text: []const u8, query_tokens: []const []u8, tf_out: []usize)
 fn isIndexableKind(kind: std.meta.Tag(event_log.Event)) bool {
     return switch (kind) {
         .user_request, .model_reply, .bash_call, .bash_result, .mcp_call, .mcp_result, .execution_result, .park_event => true,
-        .session_start, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued => false,
+        .session_start, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued, .wake_fired => false,
     };
 }
 
@@ -678,6 +757,7 @@ fn extractEventText(allocator: Allocator, event: event_log.Event) error{OutOfMem
         .mcp_result => |r| allocator.dupe(u8, std.mem.trim(u8, r.text, " \t\r\n")),
         .park_event => |p| if (p.message) |m| allocator.dupe(u8, m) else allocator.dupe(u8, ""),
         .delegation_queued => |e| e.queued.formatLabel(allocator),
+        .wake_fired => |e| std.fmt.allocPrint(allocator, "Scheduled wake · {s}", .{e.lineage.delegation_id}),
         .session_start, .execution, .recall_call, .recall_result, .turn_end => allocator.dupe(u8, ""),
     };
 }
@@ -1192,4 +1272,93 @@ test "streaming tokenizer matches tokenizeAll and empty-query recency handles ex
     try std.testing.expectEqual(@as(usize, 2), recent.len);
     try std.testing.expectEqual(newest_off, recent[0].offset);
     try std.testing.expectEqualStrings("newest healthy msg", recent[0].snippet);
+}
+
+test "lineage recall finds prior handoff turns without importing unrelated foreground context" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_sid = "00000000-0000-4000-8000-000000000001";
+    const fresh_sid = "00000000-0000-4000-8000-000000000002";
+    const main_sid = "00000000-0000-4000-8000-000000000003";
+    var origin_reply: event_log.Offset = undefined;
+    var root_prompt: event_log.Offset = undefined;
+    {
+        var root = try event_log.Log.create(allocator, io, tmp.dir, root_sid);
+        defer root.close();
+        const session = try root.startSession();
+        _ = try root.append(.{ .session = session, .timestamp_ms = 4, .event = .{ .user_request = .{ .text = "Cache unrelated prelude" } } });
+        root_prompt = try root.append(.{ .session = session, .timestamp_ms = 10, .event = .{ .user_request = .{ .text = "Cache audit starts here" } } });
+        origin_reply = try root.append(.{ .session = session, .timestamp_ms = 11, .event = .{ .model_reply = .{
+            .kind = .answer,
+            .model = "test",
+            .text = "Cache hit rate was 91 percent",
+            .request = root_prompt,
+        } } });
+    }
+    {
+        var root_id = "dlg_1".*;
+        var fresh = try event_log.SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{
+            .session_id = fresh_sid,
+            .lineage = .{
+                .delegation_id = "dlg_9",
+                .parent_id = "dlg_1",
+                .lineage_root_id = &root_id,
+                .state_file = "cache.json",
+                .origin_session_id = root_sid,
+                .origin_event_offset = origin_reply,
+            },
+        });
+        defer fresh.close();
+        @memset(&root_id, 'x');
+        _ = try fresh.appendUserRequest(allocator, "Advisory cache follow-up", .scheduled_wake, &.{});
+        try std.testing.expect(fresh.forkParentSessionId() == null);
+    }
+    var main_request: event_log.Offset = undefined;
+    var fired: event_log.Offset = undefined;
+    {
+        var main = try event_log.Log.create(allocator, io, tmp.dir, main_sid);
+        defer main.close();
+        const session = try main.startSession();
+        main_request = try main.append(.{ .session = session, .timestamp_ms = 20, .event = .{ .user_request = .{ .text = "Cache morning briefing", .source = .scheduled_wake } } });
+        fired = try main.append(.{ .session = session, .timestamp_ms = 21, .event = .{ .wake_fired = .{
+            .request = main_request,
+            .lineage = .{ .delegation_id = "dlg_10", .parent_id = "dlg_9", .lineage_root_id = "dlg_1", .state_file = "cache.json" },
+        } } });
+        _ = try main.append(.{ .session = session, .timestamp_ms = 22, .event = .{ .user_request = .{ .text = "Cache unrelated conversation" } } });
+    }
+    const marker = try readEvent(allocator, io, tmp.dir, main_sid, fired);
+    defer marker.deinit(allocator);
+    try std.testing.expectEqual(main_request, marker.parsed.value.turn_id.?);
+    try std.testing.expectEqualStrings("dlg_9", marker.parsed.value.event.wake_fired.lineage.parent_id.?);
+    const request = try readEvent(allocator, io, tmp.dir, main_sid, main_request);
+    defer request.deinit(allocator);
+    try std.testing.expectEqual(.scheduled_wake, request.parsed.value.event.user_request.source);
+
+    const hits = try search(allocator, io, tmp.dir, .{ .query = "cache", .lineage_root_id = "dlg_1", .limit = 10 });
+    defer {
+        for (hits) |hit| hit.deinit(allocator);
+        allocator.free(hits);
+    }
+    try std.testing.expectEqual(4, hits.len);
+    var saw_root_prompt = false;
+    var saw_root_reply = false;
+    var saw_fresh = false;
+    var saw_main = false;
+    for (hits) |hit| {
+        if (std.mem.eql(u8, hit.session_id, root_sid)) {
+            try std.testing.expectEqual(root_prompt, hit.turn_id.?);
+            saw_root_prompt = saw_root_prompt or hit.offset == root_prompt;
+            saw_root_reply = saw_root_reply or hit.offset == origin_reply;
+        } else if (std.mem.eql(u8, hit.session_id, fresh_sid)) {
+            saw_fresh = true;
+            try std.testing.expectEqualStrings("Advisory cache follow-up", hit.snippet);
+        } else {
+            saw_main = true;
+            try std.testing.expectEqualStrings(main_sid, hit.session_id);
+            try std.testing.expectEqual(main_request, hit.offset);
+        }
+    }
+    try std.testing.expect(saw_root_prompt and saw_root_reply and saw_fresh and saw_main);
 }

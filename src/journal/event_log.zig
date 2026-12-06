@@ -28,7 +28,39 @@ pub const Usage = struct {
     cached_tokens: ?u64 = null,
 };
 
+pub const Lineage = struct {
+    delegation_id: []const u8,
+    parent_id: ?[]const u8 = null,
+    lineage_root_id: []const u8,
+    state_file: ?[]const u8 = null,
+    origin_session_id: ?[]const u8 = null,
+    origin_event_offset: ?Offset = null,
+
+    fn own(self: Lineage, allocator: Allocator) error{OutOfMemory}!Lineage {
+        var out: Lineage = .{
+            .delegation_id = try allocator.dupe(u8, self.delegation_id),
+            .lineage_root_id = "",
+            .origin_event_offset = self.origin_event_offset,
+        };
+        errdefer out.free(allocator);
+        out.lineage_root_id = try allocator.dupe(u8, self.lineage_root_id);
+        if (self.parent_id) |value| out.parent_id = try allocator.dupe(u8, value);
+        if (self.state_file) |value| out.state_file = try allocator.dupe(u8, value);
+        if (self.origin_session_id) |value| out.origin_session_id = try allocator.dupe(u8, value);
+        return out;
+    }
+
+    fn free(self: Lineage, allocator: Allocator) void {
+        allocator.free(self.delegation_id);
+        allocator.free(self.lineage_root_id);
+        if (self.parent_id) |value| allocator.free(value);
+        if (self.state_file) |value| allocator.free(value);
+        if (self.origin_session_id) |value| allocator.free(value);
+    }
+};
+
 pub const SessionStart = struct {
+    lineage: ?Lineage = null,
     session_id: []const u8 = "",
     forked_from: ?[]const u8 = null,
     cwd: []const u8 = "",
@@ -51,6 +83,7 @@ pub const UserRequestSource = enum {
     prompt,
     review,
     mid_turn,
+    scheduled_wake,
 };
 
 pub const ImageRef = struct {
@@ -60,6 +93,7 @@ pub const ImageRef = struct {
 };
 
 pub const UserRequest = struct {
+    lineage: ?Lineage = null,
     text: []const u8,
     source: UserRequestSource = .prompt,
     images: []const ImageRef = &.{},
@@ -153,6 +187,7 @@ pub const Event = union(enum) {
     },
     recall_call: struct {
         execution: Offset,
+        lineage_root_id: ?[]const u8 = null,
         query: []const u8,
         limit: usize = 5,
     },
@@ -173,6 +208,11 @@ pub const Event = union(enum) {
     delegation_queued: struct {
         execution: Offset,
         queued: DelegationQueued,
+        lineage: ?Lineage = null,
+    },
+    wake_fired: struct {
+        lineage: Lineage,
+        request: ?Offset = null,
     },
     park_event: struct {
         execution: Offset,
@@ -821,6 +861,7 @@ pub const Log = struct {
         mcp_call: struct { execution: Offset },
         mcp_result: struct { call: Offset },
         delegation_queued: struct { execution: Offset },
+        wake_fired: struct { request: ?Offset = null },
         park_event: struct { execution: Offset },
         turn_end: struct { request: Offset },
     };
@@ -895,6 +936,7 @@ pub const Log = struct {
             .mcp_call => |e| .{ e.execution, .execution, false },
             .mcp_result => |e| .{ e.call, .mcp_call, true },
             .delegation_queued => |e| .{ e.execution, .execution, false },
+            .wake_fired => |e| if (e.request) |req| .{ req, .user_request, false } else return .{ .turn_id = record.turn_id },
             .park_event => |e| .{ e.execution, .execution, false },
             .turn_end => |e| .{ e.request, .user_request, false },
         };
@@ -1057,10 +1099,12 @@ const SessionTranscriptScan = struct {
     allocator: Allocator,
     forked_from: ?[]u8 = null,
     saw_user_request: bool = false,
+    advisory_turns: std.AutoHashMapUnmanaged(Offset, void) = .empty,
     entries: std.ArrayList(ForkedEntry) = .empty,
 
     fn deinit(self: *SessionTranscriptScan) void {
         if (self.forked_from) |f| self.allocator.free(f);
+        self.advisory_turns.deinit(self.allocator);
         for (self.entries.items) |entry| entry.deinit(self.allocator);
         self.entries.deinit(self.allocator);
     }
@@ -1087,7 +1131,7 @@ const SessionTranscriptScan = struct {
         return .{ .user_with_images = .{ .text = text, .refs = refs } };
     }
 
-    fn onRecord(self: *SessionTranscriptScan, _: Offset, rec: Record) anyerror!void {
+    fn onRecord(self: *SessionTranscriptScan, offset: Offset, rec: Record) anyerror!void {
         switch (rec.event) {
             .session_start => |meta| {
                 if (self.forked_from == null) {
@@ -1099,6 +1143,10 @@ const SessionTranscriptScan = struct {
                 }
             },
             .user_request => |req| {
+                if (req.source == .scheduled_wake) {
+                    try self.advisory_turns.put(self.allocator, offset, {});
+                    return;
+                }
                 const trimmed = std.mem.trim(u8, req.text, " \t\r\n");
                 if (trimmed.len > 0 or req.images.len != 0) {
                     self.saw_user_request = true;
@@ -1107,6 +1155,7 @@ const SessionTranscriptScan = struct {
                 }
             },
             .model_reply => |reply| {
+                if (rec.turn_id orelse reply.request) |turn| if (self.advisory_turns.contains(turn)) return;
                 if (reply.kind == .answer) {
                     const trimmed = std.mem.trim(u8, reply.text, " \t\r\n");
                     if (trimmed.len > 0) {
@@ -1302,6 +1351,7 @@ fn restoreForkImages(allocator: Allocator, io: Io, workspace: Dir, entries: []Fo
 }
 
 const OwnedPendingMeta = struct {
+    lineage: ?Lineage = null,
     custom_session_id: ?[]u8 = null,
     forked_from: ?[]u8 = null,
     cwd: ?[]u8 = null,
@@ -1318,6 +1368,7 @@ const OwnedPendingMeta = struct {
             .tz_offset_min = meta.tz_offset_min,
         };
         errdefer out.deinit(allocator);
+        if (meta.lineage) |lineage| out.lineage = try lineage.own(allocator);
         if (meta.session_id.len > 0) out.custom_session_id = try allocator.dupe(u8, meta.session_id);
         if (meta.forked_from) |v| {
             if (v.len > 0) out.forked_from = try allocator.dupe(u8, v);
@@ -1333,6 +1384,7 @@ const OwnedPendingMeta = struct {
     }
 
     fn deinit(self: *OwnedPendingMeta, allocator: Allocator) void {
+        if (self.lineage) |lineage| lineage.free(allocator);
         if (self.custom_session_id) |v| allocator.free(v);
         if (self.forked_from) |v| allocator.free(v);
         if (self.cwd) |v| allocator.free(v);
@@ -1405,6 +1457,7 @@ pub const SessionWriter = struct {
         errdefer next_log.close();
 
         const merged = SessionStart{
+            .lineage = self.pending_meta.lineage,
             .session_id = next_log.session_id,
             .forked_from = self.pending_meta.forked_from,
             .cwd = self.pending_meta.cwd orelse self.cwd,
@@ -1527,6 +1580,10 @@ pub const SessionWriter = struct {
     }
 
     pub fn appendUserRequest(self: *SessionWriter, allocator: Allocator, text: []const u8, source: UserRequestSource, attachments: []const image.Attachment) (WriteError || error{OutOfMemory})!Offset {
+        return self.appendUserRequestWithLineage(allocator, text, source, attachments, null);
+    }
+
+    pub fn appendUserRequestWithLineage(self: *SessionWriter, allocator: Allocator, text: []const u8, source: UserRequestSource, attachments: []const image.Attachment, lineage: ?Lineage) (WriteError || error{OutOfMemory})!Offset {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
@@ -1541,7 +1598,7 @@ pub const SessionWriter = struct {
                 },
             };
         }
-        return self.append(.{ .user_request = .{ .text = text, .source = source, .images = refs } });
+        return self.append(.{ .user_request = .{ .text = text, .source = source, .images = refs, .lineage = lineage } });
     }
 
     pub fn append(self: *SessionWriter, event: Event) WriteError!Offset {
@@ -2363,7 +2420,7 @@ test "openLazyWithMeta mints session id and fork lineage only on first append" {
     try std.testing.expectEqualStrings("01900000-0000-7000-8000-000000000001", start_rec.value.event.session_start.forked_from.?);
 }
 
-test "loadLatestSessionFork skips empty sessions, follows fork chain, and replays only user and final answer turns" {
+test "loadLatestSessionFork follows fork chains without importing empty or advisory wake sessions" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2404,6 +2461,24 @@ test "loadLatestSessionFork skips empty sessions, follows fork chain, and replay
             .kind = .answer,
             .text = "fork answer",
             .request = req2,
+            .final = true,
+        } });
+    }
+
+    {
+        var wake = try SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+            .session_id = "01900000-0000-7000-8000-000000000025",
+        });
+        defer wake.close();
+        const request = try wake.appendUserRequestWithLineage(allocator, "Advisory only", .scheduled_wake, &.{}, .{
+            .delegation_id = "dlg_3",
+            .lineage_root_id = "dlg_1",
+        });
+        _ = try wake.append(.{ .model_reply = .{
+            .model = "stub",
+            .kind = .answer,
+            .text = "Scheduled answer",
+            .request = request,
             .final = true,
         } });
     }

@@ -140,6 +140,7 @@ fn status(entry: WorkEntry) []const u8 {
         .answer => "Needs an answer",
         .review => "Ready for review",
         .failure => "Failed",
+        .overdue_wake => "Overdue wake",
     };
     return if (entry.reported) "reported" else entry.guard.state.shortLabel();
 }
@@ -149,6 +150,7 @@ fn glyph(entry: WorkEntry) []const u8 {
     return switch (entry.guard.state) {
         .running => "●",
         .queued, .waiting => "○",
+        .scheduled => "◷",
         .paused, .contact_lost, .needs_you => "∥",
         .ready, .handled => "✓",
         .failed => "×",

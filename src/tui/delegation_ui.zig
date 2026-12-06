@@ -705,7 +705,7 @@ fn stateColor(state: JobState) []const u8 {
         .failed, .contact_lost => pal.negation,
         .paused => pal.keyword,
         .running => pal.entity,
-        .waiting, .queued, .handled => pal.muted,
+        .scheduled, .waiting, .queued, .handled => pal.muted,
     };
 }
 
@@ -864,6 +864,7 @@ fn workStatus(entry: store_mod.WorkEntry) []const u8 {
         .answer => "Answer",
         .review => "Review",
         .failure => "Failed",
+        .overdue_wake => "Overdue wake",
     };
     return switch (entry.guard.state) {
         .ready => "Completed",
