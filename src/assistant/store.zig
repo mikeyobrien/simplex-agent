@@ -367,12 +367,27 @@ pub const WorkGuard = struct {
 };
 
 pub const WorkActions = struct {
+    run_now: bool = false,
+    snooze: bool = false,
+    cancel: bool = false,
+    drop: bool = false,
     answer: bool = false,
     steer: bool = false,
     handle: bool = false,
 };
 
 pub const WorkEntry = struct {
+    pub fn armed(self: WorkEntry) bool {
+        return self.guard.state == .scheduled or (self.workflow.loop_spec != null and self.guard.state.isActive());
+    }
+
+    probe_count: usize = 0,
+    next_probe_ms: ?i64 = null,
+    barrier_done: usize = 0,
+    hat_name: ?[]const u8 = null,
+    hat_iteration: u32 = 0,
+    attention_seq: usize = 0,
+    report_pending: bool = false,
     id: []const u8,
     numeric_id: u64,
     parent_id: ?[]const u8,
@@ -402,6 +417,8 @@ pub const WorkProjection = struct {
     entries: []WorkEntry,
     need_you: usize,
     ambient: usize,
+    armed_count: usize = 0,
+    captured_at_ms: i64 = 0,
 
     pub fn deinit(self: *WorkProjection) void {
         self.arena.deinit();
@@ -636,6 +653,7 @@ pub const MainFollowOn = struct {
 };
 
 pub const ReturnDigest = struct {
+    overdue_wakes: usize = 0,
     needs_you: usize = 0,
     ready: usize = 0,
     paused: usize = 0,
@@ -665,6 +683,7 @@ const JobRecord = struct {
     soft_budget_warned: bool = false,
     overdue_ms: ?i64 = null,
     cap_blocker: ?CapKind = null,
+    pre_overdue_attention: ?AttentionTier = null,
     title: []u8,
     goal: []u8,
     recipient_kind: RecipientKind = .main_thread,
@@ -714,6 +733,19 @@ const JobRecord = struct {
             self.active_since_ms = now_ms;
         }
         self.state = state;
+    }
+
+    fn isWorkflow(self: *const JobRecord) bool {
+        return self.workflow.wake != null or self.workflow.loop_spec != null or self.workflow.handoff_packet != null;
+    }
+
+    fn clearOverdue(self: *JobRecord, allocator: Allocator) void {
+        if (self.overdue_ms == null) return;
+        self.overdue_ms = null;
+        self.workflow.attention = self.pre_overdue_attention orelse self.workflow.attention;
+        self.pre_overdue_attention = null;
+        allocator.free(self.waiting_reason);
+        self.waiting_reason = &.{};
     }
 
     fn canReleaseBoundary(self: *const JobRecord) bool {
@@ -945,7 +977,12 @@ pub const Store = struct {
     }
 
     pub fn open(allocator: Allocator, io: Io, dir: Dir) !Store {
+        return openWithClock(allocator, io, dir, null);
+    }
+
+    fn openWithClock(allocator: Allocator, io: Io, dir: Dir, now_ms: ?i64) !Store {
         var self = Store.initInMemory(allocator, io);
+        self.now_ms_override = now_ms;
         errdefer self.deinit();
 
         const lock_file = try dir.createFile(io, scheduler_lock_file_name, .{
@@ -1571,6 +1608,45 @@ pub const Store = struct {
         return null;
     }
 
+    pub const WakeAction = union(enum) {
+        run_now,
+        snooze: i64,
+        drop,
+        cancel_loop,
+    };
+
+    pub fn controlWake(self: *Store, id: []const u8, guard: ?WorkGuard, action: WakeAction) !void {
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const job = &self.jobs.items[self.findJobIndexLocked(id) orelse return error.DelegationUnavailable];
+        if (!job.authorized) return error.DelegationUnavailable;
+        if (guard) |expected| {
+            if (!std.meta.eql(expected, workGuard(job))) return error.StaleWorkTarget;
+        }
+        const actions = workActions(job);
+        const now_ms = self.nowMs();
+        const event: WorkflowEvent = switch (action) {
+            .run_now => if (actions.run_now) .{ .wake_fired = .{ .reason = "Run now by request" } } else return error.StaleWorkTarget,
+            .snooze => |duration_ms| blk: {
+                if (!actions.snooze) return error.StaleWorkTarget;
+                if (duration_ms <= 0) return error.InvalidSnooze;
+                break :blk .{ .wake_snoozed = .{ .run_after_ms = now_ms +| duration_ms } };
+            },
+            .drop => if (actions.drop or (actions.cancel and job.state == .scheduled))
+                .{ .wake_disposition = .{ .action = .drop, .reason = "Wake dismissed by request" } }
+            else
+                return error.StaleWorkTarget,
+            .cancel_loop => if (actions.cancel and job.workflow.loop_spec != null)
+                .{ .wake_disposition = .{ .action = .drop, .reason = "Loop cancelled by request" } }
+            else
+                return error.StaleWorkTarget,
+        };
+        if ((action == .run_now or action == .snooze) and !try self.checkActiveBudgetLocked(job, now_ms, false)) return error.LineageCapReached;
+        try self.publishWorkflowEventLocked(job, event, now_ms, true, null);
+        self.bumpVersion();
+    }
+
     pub fn recordWorkflowEvent(self: *Store, id: []const u8, expected_rev: u64, event: WorkflowEvent) !bool {
         if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
@@ -1714,6 +1790,7 @@ pub const Store = struct {
             .rev = failed.rev,
             .payload = event.wake_disposition,
         }) else replay_offset;
+        failed.clearOverdue(self.allocator);
         self.allocator.free(failed.blocker_text);
         failed.blocker_text = clean;
         failed.cap_blocker = event.wake_disposition.cap;
@@ -1723,7 +1800,7 @@ pub const Store = struct {
         for (updates.items) |update| {
             const job = update.job;
             job.rev += 1;
-            job.overdue_ms = null;
+            job.clearOverdue(self.allocator);
             job.updated_at_ms = now_ms;
             self.setJobStateLocked(job, if (job == failed) .needs_you else .handled, now_ms);
             if (job == failed) {
@@ -1752,9 +1829,11 @@ pub const Store = struct {
             .hat_transition => .hat_transition,
             .soft_budget_warned => .soft_deadline,
         };
+        var duration_buffer: [96]u8 = undefined;
         const text = try sanitizePublicText(self.allocator, switch (event) {
             .wake_disposition => |value| if (value.reason.len > 0) value.reason else kind.label(),
             .wake_fired => |value| value.reason,
+            .wake_overdue => |value| try std.fmt.bufPrint(&duration_buffer, "Overdue by {f}", .{wakeDuration(value.overdue_ms)}),
             .gate_evaluated => |value| value.summary,
             else => kind.label(),
         });
@@ -1766,6 +1845,8 @@ pub const Store = struct {
             else => null,
         };
         errdefer if (blocker) |value| self.allocator.free(value);
+        const waiting_reason = if (event == .wake_overdue) try self.allocator.dupe(u8, text) else null;
+        errdefer if (waiting_reason) |value| self.allocator.free(value);
         try job.events.ensureUnusedCapacity(self.allocator, 1);
         const offset = if (persist) switch (event) {
             inline else => |payload, tag| try self.appendOffsetRecordLocked(.{
@@ -1780,7 +1861,7 @@ pub const Store = struct {
 
         switch (event) {
             .wake_fired => {
-                job.overdue_ms = null;
+                job.clearOverdue(self.allocator);
                 job.rev += 1;
                 self.setJobStateLocked(job, if (job.workflow.wake.?.target == .worker) .queued else .ready, now_ms);
                 job.announced = false;
@@ -1788,12 +1869,16 @@ pub const Store = struct {
             .wake_snoozed => |value| {
                 job.rev += 1;
                 job.workflow.wake.?.trigger.run_after_ms = value.run_after_ms;
-                job.overdue_ms = null;
+                job.clearOverdue(self.allocator);
+                job.announced = false;
                 self.setJobStateLocked(job, .scheduled, now_ms);
             },
             .wake_overdue => |value| {
                 job.rev += 1;
+                if (job.overdue_ms == null) job.pre_overdue_attention = job.workflow.attention;
                 job.overdue_ms = value.overdue_ms;
+                self.allocator.free(job.waiting_reason);
+                job.waiting_reason = waiting_reason.?;
                 job.announced = false;
                 job.workflow.attention = .interrupting;
                 self.setJobStateLocked(job, .needs_you, now_ms);
@@ -1806,7 +1891,7 @@ pub const Store = struct {
             },
             .wake_disposition => |value| {
                 if (value.cap) |cap| {
-                    job.overdue_ms = null;
+                    job.clearOverdue(self.allocator);
                     job.cap_blocker = cap;
                     job.announced = false;
                     job.rev += 1;
@@ -1816,7 +1901,7 @@ pub const Store = struct {
                     job.blocker_text = blocker.?;
                 } else if (value.action == .drop or value.action == .ladder_cancelled) {
                     job.rev += 1;
-                    job.overdue_ms = null;
+                    job.clearOverdue(self.allocator);
                     self.setJobStateLocked(job, .handled, now_ms);
                     job.handled_at_ms = now_ms;
                     job.settled_failed = true;
@@ -1962,6 +2047,13 @@ pub const Store = struct {
                 self.bumpVersion();
                 return self.allocator.dupe(u8, j.id);
             }
+        }
+        if (j.state == .scheduled or (j.state == .needs_you and j.overdue_ms != null)) {
+            const id = try self.allocator.dupe(u8, j.id);
+            errdefer self.allocator.free(id);
+            try self.publishWorkflowEventLocked(j, .{ .wake_disposition = .{ .action = .drop, .reason = "Wake cancelled by request" } }, now_ms, true, null);
+            self.bumpVersion();
+            return id;
         }
         j.rev += 1;
         self.setJobStateLocked(j, .failed, now_ms);
@@ -2728,9 +2820,8 @@ pub const Store = struct {
         if (!j.authorized or j.announced) return false;
         if (j.workflow.wake) |wake| {
             if (wake.target == .main) return j.state == .ready and wakeFired(j) != null;
-            if (wake.trigger.ladder != null and j.workflow.attention == .ambient and j.state == .ready) return false;
         }
-        return j.recipient_kind == .main_thread and (j.state == .ready or j.state == .failed);
+        return j.recipient_kind == .main_thread and (j.state == .failed or (j.state == .ready and !j.isWorkflow()));
     }
 
     pub fn pendingReadyHandoffs(self: *Store) Allocator.Error![]ReadyHandoff {
@@ -2892,8 +2983,9 @@ pub const Store = struct {
 
     fn workObligation(j: *const JobRecord) ?WorkObligation {
         return switch (j.state) {
-            .needs_you => if (j.overdue_ms != null) .overdue_wake else if (j.cap_blocker != null) .failure else if (j.blocker_text.len != 0) .answer else null,
-            .ready => if (j.recipient_kind == .user and (j.workflow.wake == null or j.workflow.wake.?.target != .main)) .review else null,
+            .needs_you => if (j.overdue_ms != null) .overdue_wake else if (j.cap_blocker != null or j.settled_failed) .failure else if (j.blocker_text.len != 0) .answer else null,
+            .ready => if ((if (j.isWorkflow()) j.workflow.attention == .interrupting else j.recipient_kind == .user) and
+                (j.workflow.wake == null or j.workflow.wake.?.target != .main)) .review else null,
             .failed => if (j.recipient_kind != .delegation and !std.mem.eql(u8, j.outcome, "Cancelled.")) .failure else null,
             else => null,
         };
@@ -2901,17 +2993,23 @@ pub const Store = struct {
 
     fn workActions(j: *const JobRecord) WorkActions {
         const obligation = workObligation(j);
+        const armed = j.state == .scheduled and j.workflow.wake != null;
+        const overdue = obligation == .overdue_wake;
         return .{
+            .run_now = armed or overdue,
+            .snooze = armed or overdue,
+            .cancel = armed or (j.workflow.loop_spec != null and j.state.isActive() and !overdue),
+            .drop = overdue,
             .answer = obligation == .answer,
-            .steer = j.state.isActive() or
-                obligation == .review or (obligation == .failure and !pendingReadyJob(j)),
+            .steer = !overdue and (j.state.isActive() or
+                obligation == .review or (obligation == .failure and !pendingReadyJob(j))),
             .handle = obligation == .review or (obligation == .failure and !pendingReadyJob(j)),
         };
     }
 
     fn workGuard(j: *const JobRecord) WorkGuard {
         const kind: ?EventKind = switch (j.state) {
-            .needs_you => if (j.cap_blocker != null) .wake_disposition else if (j.overdue_ms != null) .wake_overdue else .question,
+            .needs_you => if (j.cap_blocker != null or j.settled_failed) .wake_disposition else if (j.overdue_ms != null) .wake_overdue else .question,
             .ready => .outcome,
             .failed => .failed,
             else => null,
@@ -2950,6 +3048,7 @@ pub const Store = struct {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             projection.version = self.currentVersion();
+            projection.captured_at_ms = self.nowMs();
             var entries: std.ArrayList(WorkEntry) = .empty;
             for (self.jobs.items) |*j| {
                 if (!j.authorized) continue;
@@ -2961,6 +3060,44 @@ pub const Store = struct {
                 } else if (!recent) {
                     projection.ambient += 1;
                 }
+                var probe_count: usize = 0;
+                var next_probe_ms: ?i64 = null;
+                var hat_name: ?[]const u8 = null;
+                var hat_iteration: u32 = 0;
+                var fired_seq: usize = 0;
+                for (j.events.items, 1..) |event, seq| {
+                    switch (event.workflow orelse continue) {
+                        .wake_probe => |probe| {
+                            probe_count += 1;
+                            next_probe_ms = probe.next_probe_ms;
+                        },
+                        .wake_snoozed => |snooze| next_probe_ms = snooze.run_after_ms,
+                        .wake_fired => fired_seq = seq,
+                        .hat_transition => |hat| {
+                            hat_name = hat.to_hat;
+                            hat_iteration = hat.iteration;
+                        },
+                        else => {},
+                    }
+                }
+                if (hat_name) |id| {
+                    if (j.workflow.loop_spec) |loop| for (loop.hats) |hat| {
+                        if (std.mem.eql(u8, hat.id, id)) {
+                            hat_name = hat.name;
+                            break;
+                        }
+                    };
+                }
+                var barrier_done: usize = 0;
+                if (j.workflow.wake) |wake| if (wake.trigger.barrier) |barrier| {
+                    for (barrier.after) |id| {
+                        const idx = self.findJobIndexLocked(id) orelse continue;
+                        if (self.jobs.items[idx].settled_order != null) barrier_done += 1;
+                    }
+                };
+                const attention_seq = if (j.state == .needs_you or obligation == .failure or (obligation == .review and j.isWorkflow()))
+                    @max(guard.decision_seq, 1)
+                else if (j.workflow.attention == .interrupting and j.state != .scheduled and j.state != .handled) fired_seq else 0;
                 var evidence: []const u8 = "";
                 var event_index = j.events.items.len;
                 while (event_index > 0) {
@@ -2971,7 +3108,14 @@ pub const Store = struct {
                         break;
                     }
                 }
-                try entries.append(allocator, .{
+                const entry: WorkEntry = .{
+                    .probe_count = probe_count,
+                    .next_probe_ms = next_probe_ms,
+                    .barrier_done = barrier_done,
+                    .hat_name = if (hat_name) |name| try allocator.dupe(u8, name) else null,
+                    .hat_iteration = hat_iteration,
+                    .attention_seq = attention_seq,
+                    .report_pending = pendingReadyJob(j),
                     .id = try allocator.dupe(u8, j.id),
                     .numeric_id = j.numeric_id,
                     .lineage_root_id = if (j.lineage_root_id) |id| try allocator.dupe(u8, id) else null,
@@ -2993,7 +3137,9 @@ pub const Store = struct {
                     .context = try copyWorkText(allocator, if (obligation != null and guard.decision_seq != 0 and j.state == .needs_you) j.events.items[guard.decision_seq - 1].text else if (j.outcome.len != 0 and !j.state.isActive()) j.outcome else j.last_progress),
                     .evidence = try copyWorkText(allocator, evidence),
                     .next_action = try copyWorkText(allocator, j.next_action),
-                });
+                };
+                if (entry.armed()) projection.armed_count += 1;
+                try entries.append(allocator, entry);
             }
             projection.entries = try entries.toOwnedSlice(allocator);
         }
@@ -3230,6 +3376,15 @@ pub const Store = struct {
             .contact_lost = snap.counts.contact_lost,
             .failed = snap.counts.failed,
         };
+        var work = try self.workProjection();
+        defer work.deinit();
+        var actual_needs: usize = 0;
+        for (work.entries) |entry| {
+            if (entry.guard.state != .needs_you) continue;
+            actual_needs += 1;
+            if (entry.obligation == .overdue_wake) digest.overdue_wakes += 1;
+        }
+        digest.needs_you = @max(digest.needs_you, actual_needs);
         if (digest.needs_you == 0) {
             return digest;
         }
@@ -3239,30 +3394,52 @@ pub const Store = struct {
 
         try out.print(self.allocator, "Since you left: {d} need you", .{digest.needs_you});
 
+        if (digest.overdue_wakes > 0) try out.print(self.allocator, " · {d} overdue wake{s}", .{
+            digest.overdue_wakes, if (digest.overdue_wakes == 1) "" else "s",
+        });
+
         var shown: usize = 0;
-        for (snap.requests) |req| {
-            if (req.effective_state != .needs_you) continue;
+        for (work.entries) |entry| {
+            if (entry.guard.state != .needs_you) continue;
             if (shown >= 6) break;
             shown += 1;
-            const detail = if (req.blocker_text.len > 0) req.blocker_text else req.last_progress;
-            const clipped = detail[0..@min(detail.len, 100)];
-            if (clipped.len > 0) {
-                try out.print(self.allocator, "\n  #{d} {s} — {s}", .{ req.numeric_id, req.title, clipped });
-            } else {
-                try out.print(self.allocator, "\n  #{d} {s}", .{ req.numeric_id, req.title });
-            }
+            var end = @min(entry.context.len, 100);
+            while (end > 0 and end < entry.context.len and entry.context[end] & 0xc0 == 0x80) end -= 1;
+            try out.print(self.allocator, "\n  #{d} {s}", .{ entry.numeric_id, entry.title });
+            if (end > 0) try out.print(self.allocator, " — {s}", .{entry.context[0..end]});
         }
-        try out.appendSlice(self.allocator, "\nReply with /answer #<number> <decision>, or press Ctrl+W to inspect.");
+        if (digest.overdue_wakes > 0) {
+            try out.appendSlice(self.allocator, "\nPress Ctrl+W to inspect overdue wakes and choose Run now, Snooze, or Drop.");
+        }
+        if (digest.needs_you > digest.overdue_wakes) {
+            try out.appendSlice(self.allocator, "\nReply with /answer #<number> <decision>, or press Ctrl+W to inspect.");
+        }
         digest.text = try out.toOwnedSlice(self.allocator);
         return digest;
     }
+
+    pub const missed_wake_grace_ms = 60_000;
 
     fn reconcileOnStartup(self: *Store) !void {
         const now_ms = self.nowMs();
         var changed = false;
         for (self.jobs.items) |*j| {
+            if (j.authorized and j.state == .scheduled) {
+                const wake = j.workflow.wake.?;
+                if (wake.trigger.run_after_ms) |due_ms| {
+                    const overdue_ms = now_ms -| due_ms;
+                    if (overdue_ms > missed_wake_grace_ms) {
+                        switch (wake.missed_policy) {
+                            .ask => try self.publishWorkflowEventLocked(j, .{ .wake_overdue = .{ .overdue_ms = overdue_ms } }, now_ms, true, null),
+                            .drop => try self.publishWorkflowEventLocked(j, .{ .wake_disposition = .{ .action = .drop, .reason = "Missed wake dropped by policy" } }, now_ms, true, null),
+                            .fire_once => continue,
+                        }
+                        changed = true;
+                    }
+                }
+            }
             if (j.state == .ready and j.recipient_kind == .main_thread and
-                (j.workflow.wake == null or j.workflow.wake.?.target != .main)) j.announced = false;
+                !j.isWorkflow()) j.announced = false;
             if (j.state == .running) {
                 if (self.had_clean_shutdown) {
                     self.setJobStateLocked(j, .paused, j.last_contact_ms);
@@ -4624,7 +4801,7 @@ test "mixed v2 and v3 journals retain legacy fields and owned workflow payloads"
     try std.testing.expectEqualStrings("dlg_1", wake.lineage_root_id.?);
     try std.testing.expectEqual(1, wake.chain_depth);
     try std.testing.expectEqual(.ready, wake.state);
-    try std.testing.expectEqual(.interrupting, wake.workflow.attention);
+    try std.testing.expectEqual(.ambient, wake.workflow.attention);
     try std.testing.expectEqual(.advisory, wake.workflow.authority);
     try std.testing.expectEqual(.main, wake.workflow.wake.?.target);
     try std.testing.expectEqual(25_000, wake.workflow.wake.?.trigger.run_after_ms.?);
@@ -4674,7 +4851,7 @@ test "a partial wake_scheduled append leaves earlier offsets, order, and IDs int
         defer torn.deinit(allocator);
         try store.file.?.setLength(io, acknowledged_end + 95);
     }
-    var replay = try Store.open(allocator, io, tmp.dir);
+    var replay = try Store.openWithClock(allocator, io, tmp.dir, 10_100);
     defer replay.deinit();
     try std.testing.expectEqual(acknowledged_end, try replay.file.?.length(io));
     try std.testing.expect((try replay.snapshotTranscript("dlg_2")) == null);
@@ -4796,4 +4973,91 @@ test "a scheduled wake at its expiry escalates without starting work" {
     defer snap.deinit(allocator);
     try std.testing.expectEqual(.needs_you, snap.state);
     try std.testing.expectEqual(.expired, snap.events[2].workflow.?.wake_disposition.action);
+}
+
+pub fn wakeDuration(ms: i64) WakeDuration {
+    return .{ .ms = @max(0, ms) };
+}
+
+const WakeDuration = struct {
+    ms: i64,
+
+    pub fn format(self: WakeDuration, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const seconds = @divFloor(self.ms, 1000);
+        if (seconds >= 86_400) return writer.print("{d}d {d}h", .{ @divFloor(seconds, 86_400), @mod(@divFloor(seconds, 3600), 24) });
+        if (seconds >= 3600) return writer.print("{d}h {d}m", .{ @divFloor(seconds, 3600), @mod(@divFloor(seconds, 60), 60) });
+        if (seconds >= 60) return writer.print("{d}m {d}s", .{ @divFloor(seconds, 60), @mod(seconds, 60) });
+        return writer.print("{d}s", .{seconds});
+    }
+};
+
+test "startup leaves stale wakes unclaimable until Run now, Snooze, or Drop" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var store = try Store.openWithClock(allocator, io, tmp.dir, 10_000);
+        defer store.deinit();
+        for ([_]i64{ 20_000, 20_000, 20_000, 80_000, 150_000, 20_000, 20_000 }, 0..) |due, index| {
+            const job = try store.createJob(.{ .goal = "Check the build", .parent_id = if (index == 2) "dlg_1" else null, .workflow = .{ .wake = .{
+                .trigger = .{ .run_after_ms = due },
+                .missed_policy = switch (index) {
+                    5 => .fire_once,
+                    6 => .drop,
+                    else => .ask,
+                },
+            } } });
+            job.deinit(allocator);
+        }
+    }
+    {
+        var store = try Store.openWithClock(allocator, io, tmp.dir, 140_000);
+        defer store.deinit();
+        try std.testing.expect((try store.claimNextQueued()) == null);
+        var work = try store.workProjection();
+        defer work.deinit();
+        for ([_][]const u8{ "dlg_1", "dlg_2", "dlg_3" }) |id| {
+            const entry = work.find(id).?;
+            try std.testing.expectEqual(.overdue_wake, entry.obligation.?);
+            try std.testing.expectEqual(@as(i64, 120_000), entry.overdue_ms.?);
+            const snap = (try store.snapshotTranscript(id)).?;
+            defer snap.deinit(allocator);
+            try std.testing.expectEqualStrings("Overdue by 2m 0s", snap.waiting_reason);
+        }
+        for ([_][]const u8{ "dlg_4", "dlg_5", "dlg_6" }) |id| {
+            try std.testing.expectEqual(.scheduled, work.find(id).?.guard.state);
+        }
+        try std.testing.expectEqual(.handled, work.find("dlg_7").?.guard.state);
+        const digest = try store.buildReturnDigest();
+        defer digest.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 3), digest.overdue_wakes);
+        try std.testing.expect(std.mem.indexOf(u8, digest.text.?, "Overdue by 2m 0s") != null);
+        try std.testing.expect(std.mem.indexOf(u8, digest.text.?, "choose Run now, Snooze, or Drop") != null);
+        try std.testing.expect(std.mem.indexOf(u8, digest.text.?, "#3 Check the build") != null);
+
+        try store.controlWake("#1", work.find("dlg_1").?.guard, .run_now);
+        try store.controlWake("#2", work.find("dlg_2").?.guard, .{ .snooze = 90_000 });
+        try store.controlWake("#3", work.find("dlg_3").?.guard, .drop);
+        try std.testing.expectError(error.StaleWorkTarget, store.controlWake("#2", work.find("dlg_2").?.guard, .run_now));
+    }
+    var replay = try Store.openWithClock(allocator, io, tmp.dir, 140_000);
+    defer replay.deinit();
+    var work = try replay.workProjection();
+    defer work.deinit();
+    try std.testing.expectEqual(.scheduled, work.find("dlg_2").?.guard.state);
+    try std.testing.expectEqual(.ambient, work.find("dlg_2").?.workflow.attention);
+    try std.testing.expectEqual(@as(i64, 230_000), work.find("dlg_2").?.workflow.wake.?.trigger.run_after_ms.?);
+    try std.testing.expectEqual(.handled, work.find("dlg_3").?.guard.state);
+    const claimed = (try replay.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    try std.testing.expectEqualStrings("dlg_1", claimed.id);
+    try std.testing.expect((try replay.claimNextQueued()) == null);
+    try std.testing.expect((try replay.evaluateWakes(null)).changed);
+    for ([_][]const u8{ "dlg_4", "dlg_6" }) |eligible| {
+        const due = (try replay.claimNextQueued()).?;
+        defer due.deinit(allocator);
+        try std.testing.expectEqualStrings(eligible, due.id);
+    }
+    try std.testing.expect((try replay.claimNextQueued()) == null);
 }

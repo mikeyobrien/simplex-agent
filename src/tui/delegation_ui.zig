@@ -1,4 +1,5 @@
 const std = @import("std");
+const side_rail = @import("side_rail.zig");
 const codeshape = @import("../codeshape/codeshape.zig");
 const store_mod = @import("../assistant/store.zig");
 
@@ -87,6 +88,7 @@ pub const OverlayHitAction = union(enum) {
     start_steer,
     start_answer,
     mark_handled,
+    wake_action: struct { action: side_rail.Action, guard: store_mod.WorkGuard },
 
     pub fn deinit(self: OverlayHitAction, allocator: Allocator) void {
         switch (self) {
@@ -263,6 +265,7 @@ pub const WorkChoice = struct {
 };
 
 pub const WorkListState = struct {
+    wall_ms: ?i64 = null,
     tab: WorkTab = .now,
     marks: [3]WorkMark = @splat(.{}),
     repo_mark: WorkMark = .{},
@@ -338,6 +341,7 @@ pub const TranscriptPeekState = struct {
     delegation_id: []u8,
     work_entry: ?store_mod.WorkEntry = null,
     work_read_only: bool = false,
+    wall_ms: i64 = 0,
     target_label: ?[]u8 = null,
     evidence_view: bool = false,
     transcript_scroll: ?struct { top: usize, follow: bool } = null,
@@ -762,10 +766,27 @@ fn makeRuleRow(allocator: Allocator, width: usize, color: bool) Allocator.Error!
 }
 
 pub fn formatWorkCue(allocator: Allocator, projection: store_mod.WorkProjection, cols: usize, color: bool) Allocator.Error!?[]u8 {
+    return formatWorkCueAt(allocator, projection, cols, color, projection.captured_at_ms);
+}
+
+pub fn formatWorkCueAt(allocator: Allocator, projection: store_mod.WorkProjection, cols: usize, color: bool, now_ms: i64) Allocator.Error!?[]u8 {
     if (projection.need_you == 0 and projection.ambient == 0) return null;
-    var buffer: [96]u8 = undefined;
-    const text = if (projection.need_you == 0) " Work ›" else std.fmt.bufPrint(&buffer, " Work · {d} need you ›", .{projection.need_you}) catch unreachable;
-    const clipped = try padOrClipRow(allocator, text, cols);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(tmp, " Work");
+    if (projection.need_you != 0) try text.print(tmp, " · {d} need you", .{projection.need_you});
+    if (projection.armed_count != 0) {
+        try text.print(tmp, " · {d} armed", .{projection.armed_count});
+        for (projection.entries) |entry| {
+            if (!entry.armed()) continue;
+            const detail = (try side_rail.subtitle(tmp, entry, now_ms)) orelse "";
+            try text.print(tmp, " · {s} #{d} {s}", .{ side_rail.glyph(entry), entry.numeric_id, try store_mod.sanitizePublicText(tmp, detail) });
+        }
+    }
+    try text.appendSlice(tmp, " ›");
+    const clipped = try padOrClipRow(allocator, text.items, cols);
     if (!color) return clipped;
     defer allocator.free(clipped);
     return try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ if (projection.need_you == 0) pal.muted else pal.number, clipped, ansi_reset });
@@ -843,7 +864,7 @@ pub fn buildWorkChoices(allocator: Allocator, projection: store_mod.WorkProjecti
     }
     if (!index) for (projection.entries) |entry| {
         const show = if (wl.jumping) matchesQuery(entry, wl.query.items) else switch (wl.tab) {
-            .now => entry.obligation != null,
+            .now => entry.obligation != null or entry.armed(),
             .recent => entry.recent,
             .projects => !entry.recent and project != null and std.mem.eql(u8, project.?, entry.target_root),
         };
@@ -997,6 +1018,9 @@ pub fn renderWorkLenses(
         }
         if (choice != null and choice.?.entry != null) {
             const entry = choice.?.entry.?;
+            if (try side_rail.subtitle(tmp, entry, wl.wall_ms orelse projection.captured_at_ms)) |detail| {
+                try appendContext(tmp, &preview, try store_mod.sanitizePublicText(tmp, detail), preview_width);
+            }
             try appendContext(tmp, &preview, if (entry.obligation == .answer) "Decision" else "Context", preview_width);
             try appendContext(tmp, &preview, if (entry.context.len == 0) entry.title else entry.context, preview_width);
             if (entry.evidence.len > 0) try appendContext(tmp, &preview, try std.fmt.allocPrint(tmp, "Recorded evidence: {s}", .{entry.evidence}), preview_width);
@@ -1018,6 +1042,12 @@ pub fn renderWorkLenses(
             const indicator = if (focused) "›" else " ";
             if (value.entry) |entry| {
                 const repo = if (wl.jumping or ((wl.tab == .now or wl.tab == .recent) and roots.len > 1)) try store_mod.sanitizePublicText(tmp, repoLabel(entry.target_root, roots)) else "";
+                if (entry.armed() or entry.overdue_ms != null) {
+                    const detail = (try side_rail.subtitle(tmp, entry, wl.wall_ms orelse projection.captured_at_ms)) orelse "";
+                    break :blk try std.fmt.allocPrint(tmp, " {s} {s} #{d} {s} · {s}", .{
+                        indicator, side_rail.glyph(entry), entry.numeric_id, try store_mod.sanitizePublicText(tmp, detail), entry.title,
+                    });
+                }
                 break :blk try std.fmt.allocPrint(tmp, " {s} {s} #{d} {s}{s}{s}", .{ indicator, workStatus(entry), entry.numeric_id, repo, if (repo.len > 0) " · " else "", entry.title });
             }
             break :blk try std.fmt.allocPrint(tmp, " {s} {s}", .{ indicator, try store_mod.sanitizePublicText(tmp, repoLabel(value.key.repo, roots)) });
@@ -1215,6 +1245,32 @@ pub fn renderTranscriptPeekOverlay(
             body_start += 1;
         }
     }
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    if (maybe_tr) |tr| {
+        if (body_start + 4 < safe_rows and (tr.parent_id != null or tr.workflow.handoff_packet != null)) {
+            var links: std.ArrayList(u8) = .empty;
+            const parent = tr.parent_id orelse if (tr.workflow.handoff_packet) |packet| packet.parent_id else null;
+            const root = tr.lineage_root_id orelse if (tr.workflow.handoff_packet) |packet| packet.lineage_root_id else null;
+            for ([_]?[]const u8{ parent, root }, [_][]const u8{ "Parent", "Root" }) |target, label| {
+                const id = target orelse continue;
+                const start = codeshape.displayWidth(links.items);
+                try links.print(tmp, "[{s} {s}]", .{ label, try store_mod.sanitizePublicText(tmp, id) });
+                const end = codeshape.displayWidth(links.items);
+                if (end <= safe_cols and !std.mem.eql(u8, id, tr.id)) {
+                    const owned = try allocator.dupe(u8, id);
+                    errdefer allocator.free(owned);
+                    try hits.append(allocator, .{ .row = body_start, .start_col = start, .end_col = end, .action = .{ .open_job = owned } });
+                }
+                try links.appendSlice(tmp, "  ");
+            }
+            if (links.items.len > 0) {
+                try writeWorkRow(allocator, out_rows, body_start, links.items, safe_cols, if (color) pal.inline_code else "");
+                body_start += 1;
+            }
+        }
+    }
     const footer_rows: usize = if (safe_rows >= 6) 2 else if (safe_rows >= 5) 1 else 0;
     const body_end: usize = safe_rows -| footer_rows;
     if (!tp.evidence_view and body_end -| body_start >= 3) {
@@ -1269,6 +1325,19 @@ pub fn renderTranscriptPeekOverlay(
             }
             if (!found) try appendInspectorLiteral(allocator, &lines, "No separate evidence recorded.", safe_cols);
         } else {
+            if (tp.work_entry) |entry| if (try side_rail.subtitle(tmp, entry, tp.wall_ms)) |detail| {
+                try appendInspectorLiteral(allocator, &lines, try store_mod.sanitizePublicText(tmp, detail), safe_cols);
+            };
+            if (tr.workflow.handoff_packet) |packet| {
+                try appendInspectorLiteral(allocator, &lines, "Handoff packet", safe_cols);
+                try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Goal: {s}", .{try store_mod.sanitizePublicText(tmp, packet.goal)}), safe_cols);
+                for (packet.refs) |ref| {
+                    try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Ref: {s}", .{try store_mod.sanitizePublicText(tmp, ref)}), safe_cols);
+                }
+                try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Stop condition: {s}", .{if (packet.stop_condition.len == 0) "Not set" else try store_mod.sanitizePublicText(tmp, packet.stop_condition)}), safe_cols);
+                try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "State file: {s}", .{try store_mod.sanitizePublicText(tmp, packet.state_file orelse "Not set")}), safe_cols);
+                try appendInspectorLiteral(allocator, &lines, "", safe_cols);
+            }
             if (tr.next_action.len > 0) {
                 const next_line = try std.fmt.allocPrint(allocator, "Next action: {s}", .{tr.next_action});
                 defer allocator.free(next_line);
@@ -1353,20 +1422,10 @@ pub fn renderTranscriptPeekOverlay(
         for (wrapped) |w| try lines.append(allocator, try allocator.dupe(u8, w));
     }
 
-    if (tp.status_banner != null and tp.input_mode == .none) {
-        const banner = tp.status_banner.?;
-        const b = if (color)
-            try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ pal.string, banner, ansi_reset })
-        else
-            try allocator.dupe(u8, banner);
-        defer allocator.free(b);
-        try lines.append(allocator, try padOrClipRow(allocator, b, safe_cols));
-    }
-
     const max_scroll = lines.items.len -| body_height;
     if (!tp.initialized_scroll) {
-        tp.scroll_top = max_scroll;
-        tp.follow_bottom = true;
+        tp.follow_bottom = if (maybe_tr) |tr| tr.workflow.handoff_packet == null else true;
+        tp.scroll_top = if (tp.follow_bottom) max_scroll else 0;
         tp.initialized_scroll = true;
     } else if (tp.follow_bottom) {
         tp.scroll_top = max_scroll;
@@ -1387,7 +1446,7 @@ pub fn renderTranscriptPeekOverlay(
     var cursor_col: ?usize = null;
     if (footer_rows >= 2) {
         allocator.free(out_rows[safe_rows - 2]);
-        out_rows[safe_rows - 2] = if (tp.input_mode != .none and tp.status_banner != null)
+        out_rows[safe_rows - 2] = if (tp.status_banner != null)
             try padOrClipRow(allocator, tp.status_banner.?, safe_cols)
         else
             try makeRuleRow(allocator, safe_cols, color);
@@ -1396,9 +1455,6 @@ pub fn renderTranscriptPeekOverlay(
         const f_row = safe_rows - 1;
         allocator.free(out_rows[f_row]);
         if (tp.input_mode != .none) {
-            var scratch = std.heap.ArenaAllocator.init(allocator);
-            defer scratch.deinit();
-            const tmp = scratch.allocator();
             const label = try std.fmt.allocPrint(tmp, "{s} {s}: ", .{ if (tp.input_mode == .answer) "Answer" else "Steer", tp.target_label orelse tp.delegation_id });
             const line = try inputLine(tmp, label, tp.input_buf.items, safe_cols);
             out_rows[f_row] = try padOrClipRow(allocator, line, safe_cols);
@@ -1406,9 +1462,44 @@ pub fn renderTranscriptPeekOverlay(
             cursor_col = @min(codeshape.displayWidth(line) + 1, safe_cols);
         } else {
             const actions = if (tp.work_read_only) store_mod.WorkActions{} else if (tp.work_entry) |entry| entry.actions else store_mod.WorkActions{};
-            const footer = try workActionLine(allocator, actions, if (tp.evidence_view) "v Transcript · Esc back" else "v Evidence · Esc back");
-            defer allocator.free(footer);
-            out_rows[f_row] = try padOrClipRow(allocator, footer, safe_cols);
+            if (tp.work_entry != null and (actions.run_now or actions.snooze or actions.cancel or actions.drop)) {
+                const entry = tp.work_entry.?;
+                const buttons = side_rail.Actions.init(entry, entry.workflow.handoff_packet != null);
+                var footer: std.ArrayList(u8) = .empty;
+                var row = f_row;
+                for (buttons.items[0..buttons.len]) |action| {
+                    const label = switch (action) {
+                        .run_now => "[Run now:n]",
+                        .snooze => "[Snooze 30m:z]",
+                        .cancel => "[Cancel:c]",
+                        .drop => "[Drop:c]",
+                        .steer => "[Steer:s]",
+                        .answer => "[Answer:a]",
+                        .packet => "[Peek packet:g]",
+                        else => unreachable,
+                    };
+                    if (footer.items.len > 0 and footer.items.len + label.len > safe_cols and row == f_row and footer_rows == 2) {
+                        out_rows[row] = try padOrClipRow(allocator, footer.items, safe_cols);
+                        footer.clearRetainingCapacity();
+                        row -= 1;
+                        allocator.free(out_rows[row]);
+                    }
+                    const start = footer.items.len;
+                    try footer.appendSlice(tmp, label);
+                    if (footer.items.len <= safe_cols) try hits.append(allocator, .{
+                        .row = row,
+                        .start_col = start,
+                        .end_col = footer.items.len,
+                        .action = .{ .wake_action = .{ .action = action, .guard = entry.guard } },
+                    });
+                    try footer.appendSlice(tmp, " ");
+                }
+                out_rows[row] = try padOrClipRow(allocator, footer.items, safe_cols);
+            } else {
+                const footer = try workActionLine(allocator, actions, if (tp.evidence_view) "v Transcript · Esc back" else "v Evidence · Esc back");
+                defer allocator.free(footer);
+                out_rows[f_row] = try padOrClipRow(allocator, footer, safe_cols);
+            }
         }
     }
 

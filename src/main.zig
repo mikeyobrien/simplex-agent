@@ -77,6 +77,11 @@ fn toMouseAction(kind: terminal_mod.MouseKind) app_mod.MouseAction {
 const LoopOutcome = struct {
     quit: bool = false,
     dirty: bool = false,
+    attention: bool = false,
+
+    fn terminalCue(self: LoopOutcome) []const u8 {
+        return if (self.attention) "\x07" else "";
+    }
 };
 
 const Runtime = struct {
@@ -110,8 +115,8 @@ const Runtime = struct {
     exit_armed_until_ms: ?i64 = null,
     now_ms_override: ?i64 = null,
     overlay_paste: bool = false,
-    shown_questions: std.AutoHashMapUnmanaged(u64, u64) = .empty,
-    question_snapshot_version: ?u64 = null,
+    shown_attention: std.AutoHashMapUnmanaged(u64, struct { rev: u64, seq: usize }) = .empty,
+    attention_snapshot_version: ?u64 = null,
 
     fn persistPromptHistory(self: *const Runtime, text: []const u8) void {
         const path = self.prompt_history_path orelse return;
@@ -120,6 +125,10 @@ const Runtime = struct {
 
     fn nowMs(self: *const Runtime) i64 {
         return self.now_ms_override orelse std.Io.Clock.awake.now(self.io).toMilliseconds();
+    }
+
+    fn wallMs(self: *const Runtime) i64 {
+        return std.Io.Clock.real.now(self.io).toMilliseconds();
     }
 
     fn armExit(self: *Runtime, now_ms: i64) void {
@@ -153,6 +162,11 @@ const Runtime = struct {
             timeout_ms = @intCast(spinner_tick_ms);
         } else if (self.assistant_runner) |runner| {
             if (!runner.isSchedulerOwner()) timeout_ms = 500;
+        }
+        if (self.app.countdownPollMs(self.window, self.app.work_wall_ms)) |interval| {
+            const elapsed = @max(0, self.wallMs() -| self.app.work_wall_ms);
+            const wait: i32 = @intCast(@max(0, @as(i64, interval) - elapsed));
+            timeout_ms = @min(timeout_ms orelse wait, wait);
         }
         for ([_]?i64{ self.exit_armed_until_ms, self.app.workUndoDeadline() }) |deadline| {
             const deadline_ms = deadline orelse continue;
@@ -220,8 +234,12 @@ const Runtime = struct {
                 }
             },
             .mouse => |mouse| {
+                const before = if (self.assistant_runner) |runner| runner.store.currentVersion() else 0;
                 if (self.app.handleMouse(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col)) {
                     outcome.dirty = true;
+                    if (self.assistant_runner) |runner| {
+                        if (runner.store.currentVersion() != before) runner.signalWake();
+                    }
                 }
             },
             .wheel => |wheel| {
@@ -249,7 +267,7 @@ const Runtime = struct {
                     outcome.dirty = true;
                 }
                 if (self.app.refreshDelegations(self.nowMs())) outcome.dirty = true;
-                try self.showWorkerQuestions(&outcome);
+                try self.showWorkAttention(&outcome);
                 try self.dispatchReadyHandoffs(&outcome);
             },
             .tick => self.handleTick(&outcome),
@@ -517,6 +535,7 @@ const Runtime = struct {
                 if (self.app.refreshDelegations(now_ms)) outcome.dirty = true;
             }
         }
+        if (self.app.tickWorkCountdown(self.window, self.wallMs())) outcome.dirty = true;
         if (self.app.expireWorkUndo(now_ms)) {
             outcome.dirty = true;
         }
@@ -681,25 +700,35 @@ const Runtime = struct {
         }
     }
 
-    fn showWorkerQuestions(self: *Runtime, outcome: *LoopOutcome) !void {
+    fn showWorkAttention(self: *Runtime, outcome: *LoopOutcome) !void {
         const runner = self.assistant_runner orelse return;
+        if (!runner.isSchedulerOwner()) return;
         const version = runner.store.currentVersion();
-        if (self.question_snapshot_version == version) return;
-        const questions = try runner.store.pendingQuestions();
-        defer {
-            for (questions) |question| question.deinit(runner.allocator);
-            runner.allocator.free(questions);
+        if (self.attention_snapshot_version == version) return;
+        var projection = try runner.store.workProjection();
+        defer projection.deinit();
+        for (projection.entries) |entry| {
+            if (entry.attention_seq == 0) continue;
+            const seq = entry.attention_seq;
+            const rev = entry.guard.rev;
+            if (self.shown_attention.get(entry.numeric_id)) |prior| {
+                if (prior.seq == seq and prior.rev == rev) continue;
+            }
+            if (!entry.report_pending and !(entry.obligation == .overdue_wake and self.attention_snapshot_version == null)) {
+                const notice = if (entry.obligation == .answer)
+                    try std.fmt.allocPrint(self.allocator, "Worker #{d} · {s} needs your decision:\n{s}\nReply in the composer: /answer #{d} <your decision>", .{ entry.numeric_id, entry.title, entry.context, entry.numeric_id })
+                else
+                    try std.fmt.allocPrint(self.allocator, "Work #{d} · {s} · {s}\n{s}\nPress Ctrl+W to inspect.", .{
+                        entry.numeric_id, entry.title, if (entry.obligation == .review) "ready for review" else if (entry.obligation != null or entry.guard.state == .needs_you) entry.guard.state.shortLabel() else "wake fired", entry.context,
+                    });
+                defer self.allocator.free(notice);
+                try self.app.appendNotice(notice);
+                outcome.dirty = true;
+            }
+            try self.shown_attention.put(self.allocator, entry.numeric_id, .{ .seq = seq, .rev = rev });
+            outcome.attention = true;
         }
-        for (questions) |question| {
-            if (self.shown_questions.get(question.numeric_id) == question.rev) continue;
-            const notice = try std.fmt.allocPrint(self.allocator, "Worker #{d} · {s} needs your decision:\n{s}\nReply in the composer: /answer #{d} <your decision>", .{ question.numeric_id, question.title, question.text, question.numeric_id });
-            defer self.allocator.free(notice);
-            try self.shown_questions.ensureUnusedCapacity(self.allocator, 1);
-            try self.app.appendNotice(notice);
-            self.shown_questions.putAssumeCapacity(question.numeric_id, question.rev);
-            outcome.dirty = true;
-        }
-        self.question_snapshot_version = version;
+        self.attention_snapshot_version = projection.version;
     }
 
     fn submitWorkerAnswer(self: *Runtime, outcome: *LoopOutcome) !bool {
@@ -904,6 +933,7 @@ const Runtime = struct {
             const next = try self.handleEvent(queued);
             outcome.dirty = outcome.dirty or next.dirty;
             outcome.quit = outcome.quit or next.quit;
+            outcome.attention = outcome.attention or next.attention;
         }
         return outcome;
     }
@@ -1578,7 +1608,7 @@ pub fn main(init: std.process.Init) !u8 {
             .last_spinner_ms = std.Io.Clock.awake.now(io).toMilliseconds(),
         };
 
-        defer runtime.shown_questions.deinit(allocator);
+        defer runtime.shown_attention.deinit(allocator);
         try screen_mod.enterAltScreen(io);
         defer {
             app.inline_images = false;
@@ -1587,6 +1617,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
         defer screen.clearImages(io) catch {};
 
+        app.work_wall_ms = runtime.wallMs();
         if (runtime.assistant_runner) |runner| runner.signalWake();
         try runtime.render();
 
@@ -1595,6 +1626,8 @@ pub fn main(init: std.process.Init) !u8 {
             const outcome = try runtime.processBatch(&terminal, first_event);
             if (outcome.quit) break;
             if (outcome.dirty) try runtime.render();
+            const cue = outcome.terminalCue();
+            if (cue.len != 0) screen_mod.writeStdout(io, cue) catch {};
         }
     }
 
@@ -2664,7 +2697,7 @@ test "native Assistant turn queues a delegation in Work and restores its card fr
         .window = .{ .rows = 20, .cols = 80 },
         .last_spinner_ms = 0,
     };
-    defer runtime.shown_questions.deinit(allocator);
+    defer runtime.shown_attention.deinit(allocator);
 
     _ = app.addPendingSlice("Delegate a startup trace");
     try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
@@ -2919,6 +2952,8 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
         .window = .{ .rows = 20, .cols = 74 },
         .last_spinner_ms = 0,
     };
+
+    defer runtime.shown_attention.deinit(allocator);
 
     if (scenario == .busy) {
         _ = app.addPendingSlice("Foreground question");
@@ -3175,7 +3210,7 @@ test "worker questions surface once in chat and only explicit answers reach the 
         .last_spinner_ms = 0,
         .assistant_runner = &runner,
     };
-    defer runtime.shown_questions.deinit(allocator);
+    defer runtime.shown_attention.deinit(allocator);
 
     const first = try runner.store.createJob(.{ .title = "Cache rollout", .goal = "Inspect startup" });
     defer first.deinit(allocator);
@@ -3635,4 +3670,75 @@ test "scheduled main handoff waits for the active turn and draft then journals a
         try std.testing.expectEqualStrings(wake.id, logged.value.event.user_request.lineage.?.delegation_id);
     }
     try std.testing.expectEqual(1, wake_requests);
+}
+
+test "healthy ambient wakes settle in Recent silently; escalation emits one attention cue" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "unused", &.{});
+    defer provider.deinit();
+    var runner = assistant_runner_mod.AssistantRunner.initInMemory(allocator, io, .{ .provider = provider.chatProvider() });
+    defer runner.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&runner.store);
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime: Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider.chatProvider(),
+        .assistant_runner = &runner,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 20, .cols = 80 },
+        .last_spinner_ms = 0,
+    };
+    defer runtime.shown_attention.deinit(allocator);
+    _ = app.addPendingSlice("My unsent draft");
+
+    const ambient = try runner.store.createJob(.{ .goal = "Cache health check", .workflow = .{ .wake = .{} } });
+    defer ambient.deinit(allocator);
+    try runner.store.controlWake(ambient.id, null, .run_now);
+    try std.testing.expectEqualStrings("", (try runtime.handleEvent(.wake)).terminalCue());
+    const run = (try runner.store.claimNextQueued()).?;
+    defer run.deinit(allocator);
+    try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(run.id, run.rev, .{ .finish = "Cache healthy" }));
+    try std.testing.expectEqualStrings("", (try runtime.handleEvent(.wake)).terminalCue());
+    try std.testing.expectEqual(@as(usize, 0), app.entryCount());
+    try std.testing.expect(!worker.isBusy());
+    var recent = try runner.store.workProjection();
+    defer recent.deinit();
+    try std.testing.expect(recent.find(ambient.id).?.recent);
+
+    const alert = try runner.store.createJob(.{ .goal = "Alert at release time", .workflow = .{ .wake = .{}, .attention = .interrupting } });
+    defer alert.deinit(allocator);
+    try std.testing.expectEqualStrings("", (try runtime.handleEvent(.wake)).terminalCue());
+    try runner.store.controlWake(alert.id, null, .run_now);
+    try std.testing.expectEqualStrings("\x07", (try runtime.handleEvent(.wake)).terminalCue());
+    try std.testing.expectEqualStrings("", (try runtime.handleEvent(.wake)).terminalCue());
+    const alert_run = (try runner.store.claimNextQueued()).?;
+    defer alert_run.deinit(allocator);
+    try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(alert_run.id, alert_run.rev, .{ .finish = "Release ready" }));
+    try std.testing.expectEqualStrings("\x07", (try runtime.handleEvent(.wake)).terminalCue());
+    try std.testing.expect(std.mem.indexOf(u8, app.entryText(1), "ready for review") != null);
+
+    const probe = try runner.store.createJob(.{ .goal = "Verify metrics", .recipient_kind = .user, .workflow = .{ .wake = .{} } });
+    defer probe.deinit(allocator);
+    try runner.store.controlWake(probe.id, null, .run_now);
+    const failed_run = (try runner.store.claimNextQueued()).?;
+    defer failed_run.deinit(allocator);
+    try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(failed_run.id, failed_run.rev, .{ .failed = "Metrics unavailable" }));
+    try std.testing.expectEqualStrings("\x07", (try runtime.handleEvent(.wake)).terminalCue());
+    try std.testing.expect(std.mem.indexOf(u8, app.entryText(2), "Metrics unavailable") != null);
+    try std.testing.expectEqualStrings("", (try runtime.handleEvent(.wake)).terminalCue());
+    try std.testing.expectEqualStrings("My unsent draft", app.pendingText());
 }

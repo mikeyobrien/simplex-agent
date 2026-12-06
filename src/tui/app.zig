@@ -377,6 +377,7 @@ pub const App = struct {
     overlay: delegation_ui.Overlay = .none,
     rendered_overlay: ?delegation_ui.RenderedOverlay = null,
     rail: side_rail.State = .{},
+    work_wall_ms: i64 = 0,
     drawer_open: bool = false,
     work_row_text: ?[]u8 = null,
     work_row_width: usize = 0,
@@ -731,7 +732,9 @@ pub const App = struct {
 
     pub fn handleMouse(self: *App, window: Window, action: MouseAction, row: usize, col: usize) bool {
         self.last_window = window;
+        const stale_controls = action == .press and (self.drawer_open or self.overlay == .transcript_peek) and !self.workProjectionCurrent();
         self.prepareLayout(window.cols) catch {};
+        if (stale_controls) return true;
 
         if (self.overlay.isActive()) {
             if (action != .press) return false;
@@ -1613,7 +1616,7 @@ pub const App = struct {
                 var arena = std.heap.ArenaAllocator.init(self.allocator);
                 defer arena.deinit();
                 const entry = self.selectedRailEntry() orelse return "";
-                const line = side_rail.drawerRow(arena.allocator(), entry, row - start, @min(window.cols, max_line / 4), self.color) catch return "";
+                const line = side_rail.drawerRow(arena.allocator(), entry, row - start, @min(window.cols, max_line / 4), self.color, self.work_wall_ms) catch return "";
                 var scratch = FixedLine{ .buf = &self.scratch };
                 scratch.append(line);
                 return scratch.written();
@@ -2774,7 +2777,7 @@ pub const App = struct {
 
         const separator_row = prompt_start_row - 1;
         const work_row: ?usize = if (dock.mode == .hidden and self.work_row_text != null and separator_row >= 1) separator_row - 1 else null;
-        const drawer_start: ?usize = if (dock.mode == .wide and self.drawer_open and self.selectedRailEntry() != null and separator_row > side_rail.drawer_rows)
+        const drawer_start: ?usize = if (dock.mode != .hidden and self.drawer_open and self.selectedRailEntry() != null and separator_row > side_rail.drawer_rows)
             separator_row - side_rail.drawer_rows
         else
             null;
@@ -2942,7 +2945,7 @@ pub const App = struct {
         _ = self.dismissSlashMenu();
         const anchor = self.capturePreparedViewportAnchor(window);
         self.rail.selected = entry.numeric_id;
-        self.drawer_open = mode == .wide;
+        self.drawer_open = mode == .wide or entry.armed() or entry.overdue_ms != null;
         self.work_cue_revision += 1;
         if (self.layoutFor(window).drawer_start != null) {
             self.restoreViewportAnchor(window, anchor);
@@ -2979,14 +2982,65 @@ pub const App = struct {
     fn handleDrawerClick(self: *App, window: Window, col: usize) error{OutOfMemory}!bool {
         const entry = self.selectedRailEntry() orelse return false;
         const action = side_rail.actionAt(entry, col) orelse return false;
+        const guard = entry.guard;
         const id = try self.allocator.dupe(u8, entry.id);
         defer self.allocator.free(id);
         _ = try self.openTranscriptPeek(window, id, false, null);
-        switch (action) {
-            .steer => _ = try self.handleOverlayKey(window, .{ .char = 's' }),
-            .answer => _ = try self.handleOverlayKey(window, .{ .char = 'a' }),
-            .transcript => {},
+        if (self.overlay == .transcript_peek) {
+            _ = try self.applyInspectorAction(&self.overlay.transcript_peek, action, guard);
         }
+        return true;
+    }
+
+    pub fn countdownPollMs(self: *const App, window: Window, wall_ms: i64) ?i32 {
+        const projection = self.work_projection orelse return null;
+        const dock = self.workDock(window.cols);
+        if (!self.hasOverlay() and dock.mode != .hidden) {
+            const view = side_rail.View.init(dock.mode, window.rows, projection);
+            var timeout: ?i32 = if (self.drawer_open)
+                if (self.selectedRailEntry()) |entry| countdownTimeout(entry, wall_ms) else null
+            else
+                null;
+            for (0..window.rows) |row| switch (view.rowAt(self.rail, row)) {
+                .job => |job| if (job.progress) {
+                    if (countdownTimeout(job.entry, wall_ms)) |ms| timeout = @min(timeout orelse ms, ms);
+                },
+                else => {},
+            };
+            return timeout;
+        }
+        if (self.overlay == .transcript_peek) {
+            const entry = projection.find(self.overlay.transcript_peek.delegation_id) orelse return null;
+            return countdownTimeout(entry, wall_ms);
+        }
+        if (self.overlay == .work_list or dock.mode == .hidden) {
+            var timeout: ?i32 = null;
+            for (projection.entries) |entry| {
+                if (countdownTimeout(entry, wall_ms)) |ms| timeout = @min(timeout orelse ms, ms);
+            }
+            return timeout;
+        }
+        return null;
+    }
+
+    fn countdownTimeout(entry: assistant_store_mod.WorkEntry, wall_ms: i64) ?i32 {
+        const deadline = side_rail.countdownDeadline(entry) orelse return null;
+        const remaining = deadline -| wall_ms;
+        if (remaining < -1000) return null;
+        return if (remaining <= 120_000) 1000 else @intCast(@min(15_000, remaining - 120_000));
+    }
+
+    pub fn tickWorkCountdown(self: *App, window: Window, wall_ms: i64) bool {
+        const interval = self.countdownPollMs(window, self.work_wall_ms) orelse {
+            self.work_wall_ms = wall_ms;
+            return false;
+        };
+        if (wall_ms -| self.work_wall_ms < interval) return false;
+        self.work_wall_ms = wall_ms;
+        self.work_row_width = 0;
+        _ = self.updateWorkCue(window.cols) catch {};
+        self.work_cue_revision += 1;
+        if (self.hasOverlay()) self.overlay_revision += 1;
         return true;
     }
 
@@ -3022,6 +3076,7 @@ pub const App = struct {
         errdefer projection.deinit();
         const roots = try delegation_ui.buildProjectRoots(self.allocator, projection);
         self.clearWorkProjection();
+        if (self.work_wall_ms == 0) self.work_wall_ms = projection.captured_at_ms;
         self.work_projection = projection;
         self.work_roots = roots;
     }
@@ -3051,7 +3106,7 @@ pub const App = struct {
         const version_changed = self.work_row_store_version != version;
         const rail_changed = version_changed and self.workDock(width).mode != .hidden;
         const overlay_changed = version_changed and self.hasOverlay();
-        const next = if (self.work_projection) |projection| try delegation_ui.formatWorkCue(self.allocator, projection, width, self.color) else null;
+        const next = if (self.work_projection) |projection| try delegation_ui.formatWorkCueAt(self.allocator, projection, width, self.color, self.work_wall_ms) else null;
         self.work_row_width = width;
         self.work_row_store_version = version;
         if (overlay_changed) self.overlay_revision += 1;
@@ -3155,6 +3210,7 @@ pub const App = struct {
                 const projection = self.work_projection orelse return;
                 const root = if (wl.tab == .projects and !wl.jumping) delegation_ui.activeProject(wl, self.work_roots) else null;
                 const task = if (root) |path| try self.projectTask(path) else null;
+                wl.wall_ms = self.work_wall_ms;
                 self.rendered_overlay = try delegation_ui.renderWorkLenses(
                     self.allocator,
                     projection,
@@ -3169,6 +3225,7 @@ pub const App = struct {
             },
             .transcript_peek => |*tp| {
                 tp.work_entry = if (self.work_projection) |projection| projection.find(tp.delegation_id) else null;
+                tp.wall_ms = self.work_wall_ms;
                 const maybe_tr = try store.snapshotTranscript(tp.delegation_id);
                 defer if (maybe_tr) |tr| tr.deinit(self.allocator);
                 self.rendered_overlay = try delegation_ui.renderTranscriptPeekOverlay(
@@ -3456,8 +3513,15 @@ pub const App = struct {
             .open_job => |id| {
                 const id_copy = self.allocator.dupe(u8, id) catch return false;
                 defer self.allocator.free(id_copy);
-                _ = self.openTranscriptPeek(window, id_copy, self.overlay == .work_list, null) catch return false;
+                const from_work_list = self.overlay == .work_list or
+                    (self.overlay == .transcript_peek and self.overlay.transcript_peek.return_anchor.from_work_list);
+                _ = self.openTranscriptPeek(window, id_copy, from_work_list, null) catch return false;
                 return true;
+            },
+            .wake_action => |control| {
+                if (self.overlay != .transcript_peek) return false;
+                const result = self.applyInspectorAction(&self.overlay.transcript_peek, control.action, control.guard) catch return false;
+                return result.dirty;
             },
             .start_steer => {
                 const res = self.handleOverlayKey(window, .{ .char = 's' }) catch return false;
@@ -3779,6 +3843,49 @@ pub const App = struct {
         return self.workDirty(false);
     }
 
+    fn applyInspectorAction(self: *App, peek: *delegation_ui.TranscriptPeekState, action: side_rail.Action, guard: assistant_store_mod.WorkGuard) error{OutOfMemory}!OverlayActionResult {
+        const store = self.delegation_store orelse return .{};
+        if (action == .transcript) return self.workDirty(false);
+        if (action == .packet) {
+            peek.evidence_view = false;
+            peek.scroll_top = 0;
+            peek.follow_bottom = false;
+            return self.workDirty(false);
+        }
+        if (peek.work_read_only) return .{};
+        if (action == .steer or action == .answer) {
+            const entry = peek.work_entry orelse return .{};
+            peek.cancelInput();
+            const root = try assistant_store_mod.sanitizePublicText(self.allocator, delegation_ui.repoLabel(entry.target_root, self.work_roots));
+            defer self.allocator.free(root);
+            const label = try std.fmt.allocPrint(self.allocator, "#{d} · {s}", .{ entry.numeric_id, root });
+            if (peek.target_label) |old| self.allocator.free(old);
+            peek.target_label = label;
+            peek.guard = guard;
+            peek.input_mode = if (action == .steer) .steer else .answer;
+            try peek.setStatusBanner(self.allocator, "Enter sends · Esc cancels");
+            return self.workDirty(false);
+        }
+        const control: assistant_store_mod.Store.WakeAction = switch (action) {
+            .run_now => .run_now,
+            .snooze => .{ .snooze = 30 * 60_000 },
+            .cancel => if (guard.state == .scheduled) .drop else .cancel_loop,
+            .drop => .drop,
+            else => unreachable,
+        };
+        store.controlWake(peek.delegation_id, guard, control) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try peek.setStatusBanner(self.allocator, if (err == error.LineageCapReached) "Not run: lineage limit reached." else "Wake changed or is unavailable. No action taken.");
+            return self.workDirty(false);
+        };
+        try peek.setStatusBanner(self.allocator, switch (control) {
+            .run_now => "Wake released to run.",
+            .snooze => "Snoozed for 30 minutes.",
+            .drop, .cancel_loop => "Wake dismissed.",
+        });
+        return self.workDirty(true);
+    }
+
     fn handleInspectorKey(self: *App, window: Window, store: *assistant_store_mod.Store, peek: *delegation_ui.TranscriptPeekState, key: OverlayKey) error{OutOfMemory}!OverlayActionResult {
         switch (key) {
             .escape => return .{ .dirty = self.closeOverlay(window) },
@@ -3798,6 +3905,12 @@ pub const App = struct {
             .char => |byte| {
                 switch (byte) {
                     'q' => return .{ .dirty = self.closeOverlay(window) },
+                    'g' => {
+                        if (peek.work_entry) |entry| {
+                            if (entry.workflow.handoff_packet != null) return self.applyInspectorAction(peek, .packet, entry.guard);
+                        }
+                        return .{};
+                    },
                     'k' => return .{ .dirty = self.handleOverlayScroll(window, -1) },
                     'j' => return .{ .dirty = self.handleOverlayScroll(window, 1) },
                     'v' => {
@@ -3820,17 +3933,17 @@ pub const App = struct {
                 try self.refreshWorkProjection();
                 const projection = self.work_projection orelse return .{};
                 const entry = projection.find(peek.delegation_id) orelse return .{};
-                if ((byte == 's' and entry.actions.steer) or (byte == 'a' and entry.actions.answer)) {
-                    peek.cancelInput();
-                    const root = try assistant_store_mod.sanitizePublicText(self.allocator, delegation_ui.repoLabel(entry.target_root, self.work_roots));
-                    defer self.allocator.free(root);
-                    const label = try std.fmt.allocPrint(self.allocator, "#{d} · {s}", .{ entry.numeric_id, root });
-                    if (peek.target_label) |old| self.allocator.free(old);
-                    peek.target_label = label;
-                    peek.guard = entry.guard;
-                    peek.input_mode = if (byte == 's') .steer else .answer;
-                    try peek.setStatusBanner(self.allocator, "Enter sends · Esc cancels");
-                    return self.workDirty(false);
+                const action: ?side_rail.Action = switch (byte) {
+                    's' => if (entry.actions.steer) .steer else null,
+                    'a' => if (entry.actions.answer) .answer else null,
+                    'n' => if (entry.actions.run_now) .run_now else null,
+                    'z' => if (entry.actions.snooze) .snooze else null,
+                    'c' => if (entry.actions.cancel) .cancel else if (entry.actions.drop) .drop else null,
+                    else => null,
+                };
+                if (action) |control| {
+                    peek.work_entry = entry;
+                    return self.applyInspectorAction(peek, control, entry.guard);
                 }
                 if (byte == 'd' and entry.actions.handle) {
                     const receipt = store.handleAtRevision(entry.id, entry.guard, self.work_now_ms) catch {
@@ -5572,5 +5685,132 @@ test "Assistant caps prose without narrowing code and diffs in docked and idle w
         }
         try std.testing.expectEqual(@as(usize, 2), fenced_lines);
         try std.testing.expectEqual(@as(usize, 2), prose_lines);
+    }
+}
+
+test "armed timers, watches, barriers and loops stay visible at all rail breakpoints" {
+    const allocator = std.testing.allocator;
+    var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    store.now_ms_override = 10_000;
+    const timer = try store.createJob(.{ .goal = "Timer", .workflow = .{ .wake = .{ .trigger = .{ .run_after_ms = 40_000 } } } });
+    defer timer.deinit(allocator);
+    const watch = try store.createJob(.{ .goal = "Watch", .workflow = .{ .wake = .{ .trigger = .{ .watch = .{
+        .cmd = "status",
+        .interval_ms = 5_000,
+        .timeout_ms = 30_000,
+    } } } } });
+    defer watch.deinit(allocator);
+    try std.testing.expect(try store.recordWorkflowEvent(watch.id, 0, .{ .wake_probe = .{
+        .exit_code = 0,
+        .output_hash = "stable",
+        .changed = false,
+        .next_probe_ms = 15_000,
+    } }));
+    const barrier = try store.createJob(.{ .goal = "Barrier", .workflow = .{ .wake = .{ .trigger = .{ .barrier = .{ .after = &.{timer.id} } } } } });
+    defer barrier.deinit(allocator);
+    const loop = try store.createJob(.{ .goal = "Loop", .workflow = .{ .loop_spec = .{
+        .state_file = "loop.md",
+        .max_iterations = 5,
+        .hats = &.{.{ .id = "build", .name = "Builder", .triggers = &.{}, .publishes = &.{} }},
+    } } });
+    defer loop.deinit(allocator);
+    try std.testing.expect(try store.recordWorkflowEvent(loop.id, 0, .{ .hat_transition = .{ .to_hat = "build", .event = "build", .iteration = 2 } }));
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    for ([_]usize{ 97, 98, 117, 118, 136 }, [_]side_rail.Mode{ .hidden, .compact, .compact, .wide, .wide }) |cols, mode| {
+        const window: Window = .{ .rows = 26, .cols = cols };
+        try app.prepareLayout(cols);
+        const dock = app.workDock(cols);
+        try std.testing.expectEqual(mode, dock.mode);
+        var rendered: std.ArrayList(u8) = .empty;
+        if (mode == .hidden) {
+            const cue = app.work_row_text.?;
+            try std.testing.expect(std.mem.indexOf(u8, cue, "4 armed") != null);
+            try std.testing.expect(codeshape.displayWidth(cue) <= cols);
+            try app.openWorkList(window);
+            for (app.rendered_overlay.?.rows) |line| {
+                try std.testing.expect(codeshape.displayWidth(line) <= cols);
+                try rendered.appendSlice(tmp, line);
+            }
+            _ = app.closeOverlay(window);
+        } else {
+            const view = side_rail.View.init(mode, window.rows, app.work_projection);
+            for (0..window.rows) |row| {
+                const line = try side_rail.renderRow(tmp, view.rowAt(app.rail, row), dock.cols, null, false, 10_000);
+                try std.testing.expect(codeshape.displayWidth(line) <= dock.cols);
+                try rendered.appendSlice(tmp, line);
+            }
+        }
+        for ([_][]const u8{ "◷ #1", "◎ #2", "⫘ #3", "↻ #4", "In 30s", "1 probe · next 5s", "Barrier · 0/1 done", "Builder 2/5" }) |label| {
+            try std.testing.expect(std.mem.indexOf(u8, rendered.items, label) != null);
+        }
+    }
+    const window: Window = .{ .rows = 26, .cols = 118 };
+    try std.testing.expectEqual(@as(?i32, 1000), app.countdownPollMs(window, 10_000));
+    try std.testing.expect(app.tickWorkCountdown(window, 11_000));
+    try std.testing.expect(std.mem.indexOf(u8, app.work_row_text.?, "In 29s") != null);
+
+    const view = side_rail.View.init(.wide, window.rows, app.work_projection);
+    for (0..window.rows) |row| {
+        const item = view.rowAt(app.rail, row);
+        if (item != .job or item.job.entry.numeric_id != timer.numeric_id) continue;
+        try std.testing.expect(app.handleMouse(window, .press, row, 0));
+        break;
+    }
+    const layout = app.layoutFor(window);
+    const action_row = layout.drawer_start.? + side_rail.drawer_rows - 1;
+    const drawer = try side_rail.drawerRow(tmp, app.selectedRailEntry().?, 2, 87, false, 11_000);
+    for ([_][]const u8{ "[Run now]", "[Snooze]", "[Steer]", "[Cancel]", "[Peek packet]" }) |label| {
+        try std.testing.expect(std.mem.indexOf(u8, drawer, label) != null);
+    }
+    const snooze_col = std.mem.indexOf(u8, drawer, "[Snooze]").? + app.workDock(window.cols).chatOffset();
+    try std.testing.expect(app.handleMouse(window, .press, action_row, snooze_col));
+    const snoozed = (try store.snapshotTranscript(timer.id)).?;
+    defer snoozed.deinit(allocator);
+    try std.testing.expectEqual(.scheduled, snoozed.state);
+    try std.testing.expectEqual(@as(i64, 1_810_000), snoozed.workflow.wake.?.trigger.run_after_ms.?);
+}
+
+test "opening a wake shows its packet and follows the recorded parent and root" {
+    const allocator = std.testing.allocator;
+    var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    const root = try store.createJob(.{ .title = "Original audit", .goal = "Audit cache" });
+    defer root.deinit(allocator);
+    const parent = try store.createJob(.{ .title = "Follow-up", .goal = "Inspect cache", .parent_id = root.id });
+    defer parent.deinit(allocator);
+    const job = try store.createJob(.{ .parent_id = parent.id, .goal = "Unused original goal", .workflow = .{
+        .wake = .{},
+        .handoff_packet = .{ .goal = "Check hit rate", .refs = &.{"notes/cache.md"}, .stop_condition = "Hit rate recorded", .state_file = "state.json" },
+    } });
+    defer job.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+    const window: Window = .{ .rows = 16, .cols = 65 };
+    try std.testing.expect(try app.openTranscriptPeek(window, "#3", false, null));
+    for ([_][]const u8{ "Handoff packet", "Goal: Check hit rate", "Ref: notes/cache.md", "Stop condition: Hit rate recorded", "State file: state.json", "[Parent dlg_2]", "[Root dlg_1]" }) |text| {
+        for (app.rendered_overlay.?.rows) |line| {
+            if (std.mem.indexOf(u8, line, text) != null) break;
+        } else return error.MissingInspectorField;
+    }
+    for ([_][]const u8{ parent.id, root.id }) |target| {
+        for (app.rendered_overlay.?.hits) |hit| {
+            if (hit.action != .open_job or !std.mem.eql(u8, hit.action.open_job, target)) continue;
+            try std.testing.expect(app.handleMouse(window, .press, hit.row, hit.start_col));
+            break;
+        } else return error.MissingLineageLink;
+        try std.testing.expectEqualStrings(target, app.overlay.transcript_peek.delegation_id);
     }
 }

@@ -24,7 +24,9 @@ pub const Dock = struct {
 };
 
 pub fn dock(cols: usize, assistant: bool, visibility: Override, projection: ?store.WorkProjection) Dock {
-    if (!assistant or cols < compact_min or visibility == .collapsed) return .{};
+    if (!assistant or cols < compact_min) return .{};
+    const armed = if (projection) |work| work.armed_count != 0 else false;
+    if (visibility == .collapsed and !armed) return .{};
     const busy = if (projection) |work| work.need_you != 0 or work.ambient != 0 else false;
     if (!busy and visibility != .pinned) return .{};
     if (cols < wide_min) return .{ .mode = .compact, .cols = 21 };
@@ -66,6 +68,7 @@ pub const View = struct {
     rows: usize,
     entries: []const WorkEntry,
     bands: [3]Band,
+    compact_stride: usize,
 
     pub fn init(mode: Mode, rows: usize, projection: ?store.WorkProjection) View {
         const entries = if (projection) |work| work.entries else &.{};
@@ -73,6 +76,9 @@ pub const View = struct {
         const active_end = needs + if (projection) |work| work.ambient else 0;
         const available = rows -| 1;
         const has_active = active_end > needs;
+        const need_stride: usize = if (rows >= 8 and for (entries[0..needs]) |entry| {
+            if (entry.overdue_ms != null) break true;
+        } else false) 2 else 1;
         const recent_count = entries.len - active_end;
         const available_for_recent = available -| ((if (needs > 0) @as(usize, 2) else 0) + (if (has_active) @as(usize, 3) else 0));
         const recent_height = if (recent_count > 0 and available_for_recent >= 2)
@@ -80,14 +86,15 @@ pub const View = struct {
         else
             0;
         const body_height = available - recent_height;
-        const need_height = if (needs == 0) 0 else @min(needs + 1, if (has_active) @min(body_height, @max(2, body_height / 2)) else body_height);
+        const need_height = if (needs == 0) 0 else @min(needs * need_stride + 1, if (has_active) @min(body_height, @max(2, body_height / 2)) else body_height);
         const active_height = if (has_active) body_height - need_height else 0;
         return .{
             .mode = mode,
             .rows = rows,
             .entries = entries,
+            .compact_stride = if (rows >= 3 and (if (projection) |work| work.armed_count > 0 else false)) 2 else 1,
             .bands = .{
-                .{ .group = .needs_you, .entries = entries[0..needs], .start = 1, .height = need_height },
+                .{ .group = .needs_you, .entries = entries[0..needs], .start = 1, .height = need_height, .stride = need_stride },
                 .{ .group = .active, .entries = entries[needs..active_end], .start = 1 + need_height, .height = active_height, .stride = 2 },
                 .{ .group = .recent, .entries = entries[active_end..], .start = rows - recent_height, .height = recent_height },
             },
@@ -99,8 +106,9 @@ pub const View = struct {
         if (row == 0) return .{ .label = " Work · Ctrl+B" };
         if (self.entries.len == 0) return if (row == 1) .{ .label = " All clear" } else .empty;
         if (self.mode == .compact) {
-            const index = @min(state.compact_top, self.entries.len -| (self.rows -| 1)) + row - 1;
-            return if (index < self.entries.len) .{ .job = .{ .entry = self.entries[index] } } else .empty;
+            const offset = row - 1;
+            const index = @min(state.compact_top, self.compactMaxTop()) + offset / self.compact_stride;
+            return if (index < self.entries.len) .{ .job = .{ .entry = self.entries[index], .progress = offset % self.compact_stride != 0 } } else .empty;
         }
         for (self.bands) |band| {
             if (row < band.start or row >= band.start + band.height) continue;
@@ -117,9 +125,13 @@ pub const View = struct {
         return .empty;
     }
 
+    fn compactMaxTop(self: View) usize {
+        return self.entries.len -| ((self.rows -| 1 + self.compact_stride - 1) / self.compact_stride);
+    }
+
     pub fn scroll(self: View, state: *State, row: usize, delta: isize) bool {
         if (row >= self.rows or self.mode == .hidden) return false;
-        if (self.mode == .compact) return shift(&state.compact_top, self.entries.len -| (self.rows -| 1), delta);
+        if (self.mode == .compact) return shift(&state.compact_top, self.compactMaxTop(), delta);
         for (self.bands) |band| {
             if (row >= band.start and row < band.start + band.height) {
                 return shift(&state.group_top[@backingInt(band.group)], band.maxTop(), delta);
@@ -145,8 +157,15 @@ fn status(entry: WorkEntry) []const u8 {
     return if (entry.reported) "reported" else entry.guard.state.shortLabel();
 }
 
-fn glyph(entry: WorkEntry) []const u8 {
+pub fn glyph(entry: WorkEntry) []const u8 {
     if (entry.obligation != null) return "!";
+    if (entry.workflow.loop_spec != null and entry.armed()) return "↻";
+    if (entry.guard.state == .scheduled) {
+        if (entry.workflow.wake) |wake| {
+            if (wake.trigger.watch != null) return "◎";
+            if (wake.trigger.barrier != null) return "⫘";
+        }
+    }
     return switch (entry.guard.state) {
         .running => "●",
         .queued, .waiting => "○",
@@ -154,6 +173,40 @@ fn glyph(entry: WorkEntry) []const u8 {
         .paused, .contact_lost, .needs_you => "∥",
         .ready, .handled => "✓",
         .failed => "×",
+    };
+}
+
+pub fn countdownDeadline(entry: WorkEntry) ?i64 {
+    if (entry.guard.state != .scheduled) return null;
+    const wake = entry.workflow.wake orelse return null;
+    const trigger = wake.trigger;
+    if (trigger.watch != null) return entry.next_probe_ms orelse trigger.run_after_ms orelse entry.created_at_ms;
+    return trigger.run_after_ms;
+}
+
+pub fn subtitle(allocator: Allocator, entry: WorkEntry, now_ms: i64) Allocator.Error!?[]const u8 {
+    if (entry.overdue_ms) |duration| return try std.fmt.allocPrint(allocator, "Overdue by {f}", .{store.wakeDuration(duration)});
+    if (!entry.armed()) return null;
+    if (entry.workflow.loop_spec) |loop| {
+        const hat = entry.hat_name orelse return try std.fmt.allocPrint(allocator, "Loop · {s}", .{loop.preset orelse "awaiting first hat"});
+        return try std.fmt.allocPrint(allocator, "{s} {d}/{d}", .{ hat, entry.hat_iteration, loop.max_iterations });
+    }
+    const wake = entry.workflow.wake orelse return null;
+    const trigger = wake.trigger;
+    if (trigger.watch != null) {
+        const next = countdownDeadline(entry).?;
+        return try std.fmt.allocPrint(allocator, "{d} probe{s} · next {f}", .{ entry.probe_count, if (entry.probe_count == 1) "" else "s", store.wakeDuration(next -| now_ms) });
+    }
+    if (trigger.barrier) |barrier| return try std.fmt.allocPrint(allocator, "Barrier · {d}/{d} done", .{ entry.barrier_done, barrier.after.len });
+    if (trigger.run_after_ms) |due| {
+        const countdown = if (due <= now_ms) "Due" else try std.fmt.allocPrint(allocator, "In {f}", .{store.wakeDuration(due -| now_ms)});
+        if (trigger.ladder) |rung| return try std.fmt.allocPrint(allocator, "{s} · rung {d}/{d}", .{ countdown, rung.rung_index +| 1, rung.rung_count });
+        return countdown;
+    }
+    return switch (trigger.idle_policy) {
+        .when_idle => "Waiting for idle",
+        .when_active => "Waiting for return",
+        .any => "Armed",
     };
 }
 
@@ -165,7 +218,7 @@ fn singleLine(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
     return safe;
 }
 
-pub fn renderRow(allocator: Allocator, row: Row, cols: usize, selected: ?u64, color: bool) Allocator.Error![]const u8 {
+pub fn renderRow(allocator: Allocator, row: Row, cols: usize, selected: ?u64, color: bool, now_ms: i64) Allocator.Error![]const u8 {
     switch (row) {
         .empty => return "",
         .label => |label| return styled(allocator, label, cols, if (color) pal.muted else ""),
@@ -173,7 +226,7 @@ pub fn renderRow(allocator: Allocator, row: Row, cols: usize, selected: ?u64, co
             const entry = job.entry;
             const is_selected = selected == entry.numeric_id;
             const text = if (job.progress) blk: {
-                const detail = if (entry.context.len != 0) entry.context else status(entry);
+                const detail = (try subtitle(allocator, entry, now_ms)) orelse if (entry.context.len != 0) entry.context else status(entry);
                 break :blk try std.fmt.allocPrint(allocator, "   {s}", .{try singleLine(allocator, detail)});
             } else try std.fmt.allocPrint(allocator, "{s}{s} #{d} {s}", .{
                 if (is_selected) "›" else " ",
@@ -194,12 +247,22 @@ fn styled(allocator: Allocator, text: []const u8, cols: usize, style: []const u8
 }
 
 pub const Action = enum {
+    run_now,
+    snooze,
+    cancel,
+    drop,
+    packet,
     steer,
     answer,
     transcript,
 
-    fn label(self: Action) []const u8 {
+    pub fn label(self: Action) []const u8 {
         return switch (self) {
+            .run_now => "[Run now]",
+            .snooze => "[Snooze]",
+            .cancel => "[Cancel]",
+            .drop => "[Drop]",
+            .packet => "[Peek packet]",
             .steer => "[Steer]",
             .answer => "[Answer]",
             .transcript => "[Peek transcript]",
@@ -207,15 +270,19 @@ pub const Action = enum {
     }
 };
 
-const Actions = struct {
-    items: [3]Action = undefined,
+pub const Actions = struct {
+    items: [8]Action = undefined,
     len: usize = 0,
 
-    fn init(entry: WorkEntry) Actions {
+    pub fn init(entry: WorkEntry, peek: bool) Actions {
         var actions: Actions = .{};
+        if (entry.actions.run_now) actions.append(.run_now);
+        if (entry.actions.snooze) actions.append(.snooze);
         if (entry.actions.steer) actions.append(.steer);
         if (entry.actions.answer) actions.append(.answer);
-        actions.append(.transcript);
+        if (entry.actions.cancel) actions.append(.cancel);
+        if (entry.actions.drop) actions.append(.drop);
+        if (peek) actions.append(if (entry.workflow.handoff_packet != null) .packet else .transcript);
         return actions;
     }
 
@@ -226,7 +293,7 @@ const Actions = struct {
 };
 
 pub fn actionAt(entry: WorkEntry, col: usize) ?Action {
-    const actions = Actions.init(entry);
+    const actions = Actions.init(entry, true);
     var start: usize = 2;
     for (actions.items[0..actions.len]) |action| {
         const end = start + action.label().len;
@@ -236,18 +303,18 @@ pub fn actionAt(entry: WorkEntry, col: usize) ?Action {
     return null;
 }
 
-pub fn drawerRow(allocator: Allocator, entry: WorkEntry, row: usize, cols: usize, color: bool) Allocator.Error![]const u8 {
+pub fn drawerRow(allocator: Allocator, entry: WorkEntry, row: usize, cols: usize, color: bool, now_ms: i64) Allocator.Error![]const u8 {
     if (row == 0) {
         const title = try singleLine(allocator, entry.title);
         const label = try std.fmt.allocPrint(allocator, " ─ Work #{d} · {s} · {s}", .{ entry.numeric_id, status(entry), title });
         return styled(allocator, label, cols, if (color) pal.bold else "");
     }
     if (row == 1) {
-        const detail = if (entry.context.len != 0) entry.context else if (entry.next_action.len != 0) entry.next_action else entry.evidence;
+        const detail = (try subtitle(allocator, entry, now_ms)) orelse if (entry.context.len != 0) entry.context else if (entry.next_action.len != 0) entry.next_action else entry.evidence;
         const text = try std.fmt.allocPrint(allocator, "   {s}", .{if (detail.len == 0) "No details yet." else try singleLine(allocator, detail)});
         return styled(allocator, text, cols, if (color) pal.muted else "");
     }
-    const actions = Actions.init(entry);
+    const actions = Actions.init(entry, true);
     var line: std.ArrayList(u8) = .empty;
     try line.appendSlice(allocator, "  ");
     for (actions.items[0..actions.len]) |action| {

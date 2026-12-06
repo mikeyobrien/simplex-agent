@@ -358,7 +358,7 @@ fn appendCursorMove(allocator: std.mem.Allocator, out: *std.ArrayList(u8), pos: 
 
 fn compositeRow(allocator: std.mem.Allocator, app: *const App, geom: app_mod.FrameGeometry, rail: side_rail.View, row: usize, chat: []const u8) ![]const u8 {
     if (geom.dock.cols == 0) return chat;
-    const left = try side_rail.renderRow(allocator, rail.rowAt(app.rail, row), geom.dock.cols, app.rail.selected, app.color);
+    const left = try side_rail.renderRow(allocator, rail.rowAt(app.rail, row), geom.dock.cols, app.rail.selected, app.color, app.work_wall_ms);
     var out: std.ArrayList(u8) = .empty;
     const used = try appendPaneCells(allocator, &out, left, geom.dock.cols);
     try out.appendNTimes(allocator, ' ', geom.dock.cols - used);
