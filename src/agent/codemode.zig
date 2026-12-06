@@ -185,12 +185,38 @@ fn stringArg(args: []const std.json.Value, index: usize) ?[]const u8 {
     return args[index].string;
 }
 
+fn nonEmptyStringArg(args: []const std.json.Value, index: usize) ?[]const u8 {
+    const value = stringArg(args, index) orelse return null;
+    return if (value.len > 0) value else null;
+}
+
 fn parseNonNegativeMs(val: std.json.Value) ?u64 {
     return switch (val) {
         .integer => |n| if (n >= 0) @intCast(n) else null,
         .float => |f| if (f >= 0 and f < 0x1p64) @intFromFloat(f) else null,
         else => null,
     };
+}
+
+fn parsePositiveLimit(val: std.json.Value) ?usize {
+    return switch (val) {
+        .integer => |n| if (n > 0) @intCast(n) else 0,
+        .float => |f| if (f > 0) @intFromFloat(f) else 0,
+        else => null,
+    };
+}
+
+fn parseOptionalMsField(obj: std.json.ObjectMap, field_name: []const u8) error{Invalid}!?u64 {
+    const value = obj.get(field_name) orelse return null;
+    if (value == .null) return null;
+    return parseNonNegativeMs(value) orelse error.Invalid;
+}
+
+fn isMutatingHostCall(name: []const u8) bool {
+    return std.mem.eql(u8, name, "bash") or
+        std.mem.eql(u8, name, "writeFile") or
+        std.mem.startsWith(u8, name, "jobs.") or
+        std.mem.startsWith(u8, name, "mcp.");
 }
 
 const BashCall = struct {
@@ -220,12 +246,8 @@ fn parseBashCall(args: []const std.json.Value) union(enum) { request: BashCall, 
                 if (value != .bool) return .{ .invalid = "bash opts.background must be boolean" };
                 background = value.bool;
             }
-            if (obj.get("waitMs")) |value| {
-                if (value != .null) {
-                    request.wait_ms = parseNonNegativeMs(value) orelse
-                        return .{ .invalid = "bash opts.waitMs must be a non-negative number" };
-                }
-            }
+            request.wait_ms = parseOptionalMsField(obj, "waitMs") catch
+                return .{ .invalid = "bash opts.waitMs must be a non-negative number" };
             if (obj.get("stdin")) |value| {
                 switch (value) {
                     .string => |stdin| request.stdin_data = stdin,
@@ -233,23 +255,72 @@ fn parseBashCall(args: []const std.json.Value) union(enum) { request: BashCall, 
                     else => return .{ .invalid = "bash opts.stdin must be a string" },
                 }
             }
-            if (obj.get("timeoutMs")) |value| {
-                if (value != .null) {
-                    request.timeout_ms = parseNonNegativeMs(value) orelse
-                        return .{ .invalid = "bash opts.timeoutMs must be a non-negative number" };
-                }
-            }
-            if (obj.get("idleTimeoutMs")) |value| {
-                if (value != .null) {
-                    request.idle_timeout_ms = parseNonNegativeMs(value) orelse
-                        return .{ .invalid = "bash opts.idleTimeoutMs must be a non-negative number" };
-                }
-            }
+            request.timeout_ms = parseOptionalMsField(obj, "timeoutMs") catch
+                return .{ .invalid = "bash opts.timeoutMs must be a non-negative number" };
+            request.idle_timeout_ms = parseOptionalMsField(obj, "idleTimeoutMs") catch
+                return .{ .invalid = "bash opts.idleTimeoutMs must be a non-negative number" };
             if (background) request.wait_ms = 0;
         },
         else => return .{ .invalid = "bash second argument must be an options object or string" },
     }
     request.reasoning = std.mem.trim(u8, request.reasoning, " \t\r\n");
+    return .{ .request = request };
+}
+
+const RecallCall = struct {
+    query: []const u8,
+    limit: usize = 5,
+    lineage_root_id: ?[]const u8 = null,
+};
+
+fn parseRecallCall(args: []const std.json.Value) union(enum) { request: RecallCall, invalid: []const u8 } {
+    var request: RecallCall = .{
+        .query = stringArg(args, 0) orelse return .{ .invalid = "recall(query, limit) requires a string query" },
+    };
+    if (args.len >= 2) {
+        if (parsePositiveLimit(args[1])) |limit| {
+            request.limit = limit;
+        } else switch (args[1]) {
+            .string, .null => {},
+            else => return .{ .invalid = "recall limit must be a number" },
+        }
+    }
+    if (args.len >= 3 and args[2] != .null) {
+        if (args[2] != .object) return .{ .invalid = "recall options must be an object" };
+        if (args[2].object.get("lineage_root_id")) |root_id| {
+            if (root_id != .string or root_id.string.len == 0) {
+                return .{ .invalid = "recall lineage_root_id must be a non-empty string" };
+            }
+            request.lineage_root_id = root_id.string;
+        }
+    }
+    return .{ .request = request };
+}
+
+const McpSearchCall = struct {
+    query: []const u8,
+    server_filter: ?[]const u8 = null,
+    limit: usize = 8,
+};
+
+fn parseMcpSearchCall(args: []const std.json.Value) union(enum) { request: McpSearchCall, invalid: []const u8 } {
+    var request: McpSearchCall = .{
+        .query = stringArg(args, 0) orelse return .{ .invalid = "mcp.search(query, opts?) requires a string query" },
+    };
+    if (args.len >= 2) {
+        if (parsePositiveLimit(args[1])) |limit| {
+            request.limit = limit;
+        } else if (args[1] == .object) {
+            const obj = args[1].object;
+            if (obj.get("server")) |v| {
+                if (v == .string and v.string.len > 0) request.server_filter = v.string;
+            }
+            if (obj.get("limit")) |v| {
+                if (v == .integer) request.limit = if (v.integer > 0) @intCast(v.integer) else 0;
+            }
+        }
+    }
+    if (request.limit == 0) request.limit = 8;
     return .{ .request = request };
 }
 
@@ -318,6 +389,21 @@ const HostContext = struct {
         return try writer.append(event);
     }
 
+    fn requireExecutionOffset(self: *HostContext, out: *c.SimplexQjsCallOut) error{Fatal}!?event_log.Offset {
+        if (self.opts.journal == null) return null;
+        return self.opts.execution_offset orelse {
+            out.*.fatal_error = fatal_log_write;
+            return error.Fatal;
+        };
+    }
+
+    fn appendJournalOrFatal(self: *HostContext, event: event_log.Event, out: *c.SimplexQjsCallOut) error{Fatal}!?event_log.Offset {
+        return self.appendJournal(event) catch {
+            out.*.fatal_error = fatal_log_write;
+            return error.Fatal;
+        };
+    }
+
     fn isCancelledCb(raw_ctx: ?*anyopaque) callconv(.c) bool {
         const self: *HostContext = @ptrCast(@alignCast(raw_ctx.?));
         return self.isCancelled();
@@ -357,17 +443,32 @@ const HostContext = struct {
         };
     }
 
+    fn emitNestedCard(self: *HostContext, comptime phase: enum { started, finished }, spec: NestedCardSpec) void {
+        const obs = self.opts.observer orelse {
+            if (spec.owned_reasoning) |buf| self.allocator.free(buf);
+            if (spec.owned_output) |buf| self.allocator.free(buf);
+            return;
+        };
+        const card = self.buildNestedCard(spec) catch {
+            if (spec.owned_reasoning) |buf| self.allocator.free(buf);
+            if (spec.owned_output) |buf| self.allocator.free(buf);
+            return;
+        };
+        self.observer_mutex.lockUncancelable(self.io);
+        defer self.observer_mutex.unlock(self.io);
+        switch (phase) {
+            .started => obs.onToolStarted(obs.ctx, card),
+            .finished => obs.onToolFinished(obs.ctx, card),
+        }
+    }
+
     fn emitNestedBashStart(self: *HostContext, command: []const u8, now_ms: i64) void {
-        const obs = self.opts.observer orelse return;
-        const card = self.buildNestedCard(.{
+        self.emitNestedCard(.started, .{
             .tool_name = "bash",
             .command = command,
             .state = .running,
             .started_at_ms = now_ms,
-        }) catch return;
-        self.observer_mutex.lockUncancelable(self.io);
-        defer self.observer_mutex.unlock(self.io);
-        obs.onToolStarted(obs.ctx, card);
+        });
     }
 
     fn emitNestedBashFinish(
@@ -376,22 +477,16 @@ const HostContext = struct {
         bash_result: tools_mod.BashResult,
         elapsed_ms: u64,
     ) void {
-        const obs = self.opts.observer orelse return;
+        if (self.opts.observer == null) return;
         const out_copy = formatBashPreview(self.allocator, bash_result.stdout, bash_result.stderr) catch return;
-        const card = self.buildNestedCard(.{
+        self.emitNestedCard(.finished, .{
             .tool_name = "bash",
             .command = command,
             .owned_output = out_copy,
             .state = if (bash_result.exit_code == 0) .success else .failed,
             .exit_code = bash_result.exit_code,
             .elapsed_ms = elapsed_ms,
-        }) catch {
-            self.allocator.free(out_copy);
-            return;
-        };
-        self.observer_mutex.lockUncancelable(self.io);
-        defer self.observer_mutex.unlock(self.io);
-        obs.onToolFinished(obs.ctx, card);
+        });
     }
 
     fn emitNestedRecallFinish(
@@ -400,27 +495,20 @@ const HostContext = struct {
         hits: []const recall_mod.Hit,
         elapsed_ms: u64,
     ) void {
-        const obs = self.opts.observer orelse return;
+        if (self.opts.observer == null) return;
         const noun = if (hits.len == 1) "match" else "matches";
         const reason_copy = std.fmt.allocPrint(self.allocator, "recall \"{s}\" ({d} {s})", .{ query, hits.len, noun }) catch return;
         const out_copy = formatRecallPreview(self.allocator, query, hits) catch {
             self.allocator.free(reason_copy);
             return;
         };
-        const card = self.buildNestedCard(.{
+        self.emitNestedCard(.finished, .{
             .tool_name = "recall",
             .owned_reasoning = reason_copy,
             .owned_output = out_copy,
             .state = .success,
             .elapsed_ms = elapsed_ms,
-        }) catch {
-            self.allocator.free(reason_copy);
-            self.allocator.free(out_copy);
-            return;
-        };
-        self.observer_mutex.lockUncancelable(self.io);
-        defer self.observer_mutex.unlock(self.io);
-        obs.onToolFinished(obs.ctx, card);
+        });
     }
 
     fn freeCallOut(self: *HostContext, out: *c.SimplexQjsCallOut) void {
@@ -448,6 +536,18 @@ const HostContext = struct {
         out.*.fatal_error = fatal_none;
     }
 
+    fn setCallErrorFmt(
+        self: *HostContext,
+        out: *c.SimplexQjsCallOut,
+        comptime fmt: []const u8,
+        args: anytype,
+        fallback: []const u8,
+    ) void {
+        var msg_buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, fmt, args) catch fallback;
+        self.setCallError(out, msg, false);
+    }
+
     fn setCallJson(self: *HostContext, out: *c.SimplexQjsCallOut, result: error{OutOfMemory}![]u8) void {
         const json = result catch {
             out.fatal_error = fatal_oom;
@@ -470,9 +570,7 @@ const HostContext = struct {
             return;
         }
 
-        if (self.opts.readonly and (std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "writeFile") or
-            std.mem.startsWith(u8, name, "jobs.") or std.mem.startsWith(u8, name, "mcp.")))
-        {
+        if (self.opts.readonly and isMutatingHostCall(name)) {
             self.setCallError(out, "Readonly hats cannot run shell commands or mutate the workspace", false);
             return;
         }
@@ -644,22 +742,16 @@ const HostContext = struct {
         const reasoning = request.reasoning;
         const started = std.Io.Clock.awake.now(self.io);
 
-        const call_offset: ?event_log.Offset = if (self.opts.journal) |writer| blk: {
-            const exec_off = self.opts.execution_offset orelse {
-                out.*.fatal_error = fatal_log_write;
-                return;
-            };
-            break :blk (self.appendJournal(.{ .bash_call = .{
+        const call_offset: ?event_log.Offset = if (self.requireExecutionOffset(out) catch return) |exec_off|
+            (self.appendJournalOrFatal(.{ .bash_call = .{
                 .execution = exec_off,
                 .command = command,
                 .call_id = self.opts.call_id,
                 .reasoning = if (reasoning.len > 0) reasoning else null,
-                .cwd = writer.cwd,
-            } }) catch {
-                out.*.fatal_error = fatal_log_write;
-                return;
-            }).?;
-        } else null;
+                .cwd = self.opts.journal.?.cwd,
+            } }, out) catch return).?
+        else
+            null;
 
         const opts: bash_mod.BashOptions = .{
             .workspace = self.effectiveWorkspace(),
@@ -709,9 +801,9 @@ const HostContext = struct {
         defer bash_result.deinit(self.allocator);
 
         const elapsed_ms = elapsedSince(self.io, started);
-        if (self.opts.journal != null) {
-            _ = self.appendJournal(.{ .bash_result = .{
-                .call = call_offset.?,
+        if (call_offset) |offset| {
+            _ = self.appendJournalOrFatal(.{ .bash_result = .{
+                .call = offset,
                 .exit_code = bash_result.exit_code,
                 .stdout = bash_result.stdout,
                 .stderr = bash_result.stderr,
@@ -722,10 +814,7 @@ const HostContext = struct {
                 .stdout_truncated = bash_result.stdout_truncated,
                 .stderr_truncated = bash_result.stderr_truncated,
                 .elapsed_ms = elapsed_ms,
-            } }) catch {
-                out.*.fatal_error = fatal_log_write;
-                return;
-            };
+            } }, out) catch return;
         }
 
         self.emitNestedBashFinish(command, bash_result, elapsed_ms);
@@ -886,18 +975,15 @@ const HostContext = struct {
     }
 
     fn handleReadFile(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
-        const message = "readFile(path) requires a non-empty string path";
-        const path = stringArg(args, 0) orelse return self.setCallError(out, message, true);
-        if (path.len == 0) return self.setCallError(out, message, true);
+        const path = nonEmptyStringArg(args, 0) orelse
+            return self.setCallError(out, "readFile(path) requires a non-empty string path", true);
         const blob_workspace = if (self.opts.journal) |journal| journal.workspace else self.opts.blob_workspace;
         const base_dir = (if (event_log.isValidBlobPath(path)) blob_workspace else null) orelse self.effectiveWorkspace() orelse std.Io.Dir.cwd();
         const file = (if (std.fs.path.isAbsolute(path))
             std.Io.Dir.openFileAbsolute(self.io, path, .{})
         else
             base_dir.openFile(self.io, path, .{})) catch |err| {
-            var msg_buf: [256]u8 = undefined;
-            const msg = std.fmt.bufPrint(&msg_buf, "readFile failed for {s}: {s}", .{ path, @errorName(err) }) catch "readFile failed";
-            self.setCallError(out, msg, false);
+            self.setCallErrorFmt(out, "readFile failed for {s}: {s}", .{ path, @errorName(err) }, "readFile failed");
             return;
         };
         defer file.close(self.io);
@@ -935,38 +1021,26 @@ const HostContext = struct {
 
     fn handleWriteFile(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
         const message = "writeFile(path, content) requires string path and content";
-        const path = stringArg(args, 0) orelse return self.setCallError(out, message, true);
-        if (path.len == 0) return self.setCallError(out, message, true);
+        const path = nonEmptyStringArg(args, 0) orelse return self.setCallError(out, message, true);
         const content = stringArg(args, 1) orelse return self.setCallError(out, message, true);
         const base_dir = self.effectiveWorkspace() orelse std.Io.Dir.cwd();
+        const is_abs = std.fs.path.isAbsolute(path);
 
         if (std.fs.path.dirname(path)) |parent| {
             if (parent.len > 0) {
-                if (std.fs.path.isAbsolute(path)) {
-                    std.Io.Dir.cwd().createDirPath(self.io, parent) catch |err| {
-                        var msg_buf: [256]u8 = undefined;
-                        const msg = std.fmt.bufPrint(&msg_buf, "writeFile mkdir failed for {s}: {s}", .{ parent, @errorName(err) }) catch "writeFile mkdir failed";
-                        self.setCallError(out, msg, false);
-                        return;
-                    };
-                } else {
-                    base_dir.createDirPath(self.io, parent) catch |err| {
-                        var msg_buf: [256]u8 = undefined;
-                        const msg = std.fmt.bufPrint(&msg_buf, "writeFile mkdir failed for {s}: {s}", .{ parent, @errorName(err) }) catch "writeFile mkdir failed";
-                        self.setCallError(out, msg, false);
-                        return;
-                    };
-                }
+                const mkdir_dir = if (is_abs) std.Io.Dir.cwd() else base_dir;
+                mkdir_dir.createDirPath(self.io, parent) catch |err| {
+                    self.setCallErrorFmt(out, "writeFile mkdir failed for {s}: {s}", .{ parent, @errorName(err) }, "writeFile mkdir failed");
+                    return;
+                };
             }
         }
 
-        const file = (if (std.fs.path.isAbsolute(path))
+        const file = (if (is_abs)
             std.Io.Dir.createFileAbsolute(self.io, path, .{ .truncate = true })
         else
             base_dir.createFile(self.io, path, .{ .truncate = true })) catch |err| {
-            var msg_buf: [256]u8 = undefined;
-            const msg = std.fmt.bufPrint(&msg_buf, "writeFile failed for {s}: {s}", .{ path, @errorName(err) }) catch "writeFile failed";
-            self.setCallError(out, msg, false);
+            self.setCallErrorFmt(out, "writeFile failed for {s}: {s}", .{ path, @errorName(err) }, "writeFile failed");
             return;
         };
         defer file.close(self.io);
@@ -986,26 +1060,10 @@ const HostContext = struct {
     }
 
     fn handleRecall(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
-        const query = stringArg(args, 0) orelse
-            return self.setCallError(out, "recall(query, limit) requires a string query", true);
-        var limit: usize = 5;
-        if (args.len >= 2) {
-            switch (args[1]) {
-                .integer => |n| limit = if (n > 0) @intCast(n) else 0,
-                .float => |f| limit = if (f > 0) @intFromFloat(f) else 0,
-                .string, .null => {},
-                else => {
-                    self.setCallError(out, "recall limit must be a number", true);
-                    return;
-                },
-            }
-        }
-        const lineage_root_id = if (args.len >= 3 and args[2] != .null) root: {
-            if (args[2] != .object) return self.setCallError(out, "recall options must be an object", true);
-            const root_id = args[2].object.get("lineage_root_id") orelse break :root null;
-            if (root_id != .string or root_id.string.len == 0) return self.setCallError(out, "recall lineage_root_id must be a non-empty string", true);
-            break :root root_id.string;
-        } else null;
+        const request = switch (parseRecallCall(args)) {
+            .request => |request| request,
+            .invalid => |message| return self.setCallError(out, message, true),
+        };
         const started = std.Io.Clock.awake.now(self.io);
 
         const recall_workspace = if (self.opts.journal) |journal| journal.workspace else self.effectiveWorkspace();
@@ -1014,34 +1072,26 @@ const HostContext = struct {
             return;
         };
 
-        const call_offset: ?event_log.Offset = if (self.opts.journal != null) blk: {
-            const exec_off = self.opts.execution_offset orelse {
-                out.*.fatal_error = fatal_log_write;
-                return;
-            };
-            break :blk (self.appendJournal(.{ .recall_call = .{
+        const call_offset: ?event_log.Offset = if (self.requireExecutionOffset(out) catch return) |exec_off|
+            (self.appendJournalOrFatal(.{ .recall_call = .{
                 .execution = exec_off,
-                .query = query,
-                .limit = limit,
-                .lineage_root_id = lineage_root_id,
-            } }) catch {
-                out.*.fatal_error = fatal_log_write;
-                return;
-            }).?;
-        } else null;
+                .query = request.query,
+                .limit = request.limit,
+                .lineage_root_id = request.lineage_root_id,
+            } }, out) catch return).?
+        else
+            null;
 
         const hits = recall_mod.search(self.allocator, self.io, ws, .{
-            .query = query,
-            .limit = limit,
-            .lineage_root_id = lineage_root_id,
+            .query = request.query,
+            .limit = request.limit,
+            .lineage_root_id = request.lineage_root_id,
         }) catch |err| {
             if (err == error.OutOfMemory) {
                 out.*.fatal_error = fatal_oom;
                 return;
             }
-            var buf: [192]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "recall failed: {s}", .{@errorName(err)}) catch "recall failed";
-            self.setCallError(out, msg, false);
+            self.setCallErrorFmt(out, "recall failed: {s}", .{@errorName(err)}, "recall failed");
             return;
         };
         defer {
@@ -1050,66 +1100,54 @@ const HostContext = struct {
         }
 
         const elapsed_ms = elapsedSince(self.io, started);
-        if (self.opts.journal != null) {
+        if (call_offset) |offset| {
             const hit_offsets = self.allocator.alloc(event_log.Offset, hits.len) catch {
                 out.*.fatal_error = fatal_oom;
                 return;
             };
             defer self.allocator.free(hit_offsets);
             for (hits, 0..) |h, idx| hit_offsets[idx] = h.offset;
-            _ = self.appendJournal(.{ .recall_result = .{
-                .call = call_offset.?,
+            _ = self.appendJournalOrFatal(.{ .recall_result = .{
+                .call = offset,
                 .mode = .lexical,
                 .hit_offsets = hit_offsets,
                 .elapsed_ms = elapsed_ms,
-            } }) catch {
-                out.*.fatal_error = fatal_log_write;
-                return;
-            };
+            } }, out) catch return;
         }
 
         const encoded = encodeRecallHitsJson(self.allocator, hits) catch {
             out.*.fatal_error = fatal_oom;
             return;
         };
-        self.emitNestedRecallFinish(query, hits, elapsed_ms);
+        self.emitNestedRecallFinish(request.query, hits, elapsed_ms);
         self.invoked_recall.store(true, .release);
         self.setCallJson(out, encoded);
     }
 
     fn emitNestedMcpStart(self: *HostContext, server: []const u8, tool: []const u8, args_json: []const u8, now_ms: i64) void {
-        const obs = self.opts.observer orelse return;
+        if (self.opts.observer == null) return;
         const cmd = formatMcpCommandLabel(self.allocator, server, tool, args_json) catch return;
         defer self.allocator.free(cmd);
-        const card = self.buildNestedCard(.{
+        self.emitNestedCard(.started, .{
             .tool_name = "mcp",
             .command = cmd,
             .state = .running,
             .started_at_ms = now_ms,
-        }) catch return;
-        self.observer_mutex.lockUncancelable(self.io);
-        defer self.observer_mutex.unlock(self.io);
-        obs.onToolStarted(obs.ctx, card);
+        });
     }
 
     fn emitNestedMcpFinish(self: *HostContext, server: []const u8, tool: []const u8, args_json: []const u8, ok: bool, text: []const u8, elapsed_ms: u64) void {
-        const obs = self.opts.observer orelse return;
+        if (self.opts.observer == null) return;
         const cmd = formatMcpCommandLabel(self.allocator, server, tool, args_json) catch return;
         defer self.allocator.free(cmd);
         const out_copy = self.allocator.dupe(u8, std.mem.trimEnd(u8, text, "\r\n")) catch return;
-        const card = self.buildNestedCard(.{
+        self.emitNestedCard(.finished, .{
             .tool_name = "mcp",
             .command = cmd,
             .owned_output = out_copy,
             .state = if (ok) .success else .failed,
             .elapsed_ms = elapsed_ms,
-        }) catch {
-            self.allocator.free(out_copy);
-            return;
-        };
-        self.observer_mutex.lockUncancelable(self.io);
-        defer self.observer_mutex.unlock(self.io);
-        obs.onToolFinished(obs.ctx, card);
+        });
     }
 
     fn emitForegroundDelegateCard(self: *HostContext, method: []const u8, args: []const std.json.Value, ok: bool, detail: []const u8) void {
@@ -1122,7 +1160,7 @@ const HostContext = struct {
             std.mem.eql(u8, method, "wakeNow") or
             std.mem.eql(u8, method, "snooze");
         if (!show) return;
-        const target = if (args.len > 0 and args[0] == .string) args[0].string else "";
+        const target = stringArg(args, 0) orelse "";
         const cmd = if (target.len > 0)
             std.fmt.allocPrint(self.allocator, "delegate.{s} {s}", .{ method, target }) catch return
         else
@@ -1130,19 +1168,13 @@ const HostContext = struct {
         defer self.allocator.free(cmd);
         const clipped_detail = detail[0..@min(detail.len, 240)];
         const out_copy = self.allocator.dupe(u8, clipped_detail) catch return;
-        const card = self.buildNestedCard(.{
+        self.emitNestedCard(.finished, .{
             .tool_name = "delegate",
             .command = cmd,
             .owned_output = out_copy,
             .state = if (ok) .success else .failed,
             .elapsed_ms = 0,
-        }) catch {
-            self.allocator.free(out_copy);
-            return;
-        };
-        self.observer_mutex.lockUncancelable(self.io);
-        defer self.observer_mutex.unlock(self.io);
-        obs.onToolFinished(obs.ctx, card);
+        });
     }
 
     fn handleDelegate(self: *HostContext, method: []const u8, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
@@ -1165,13 +1197,12 @@ const HostContext = struct {
                     if (obs.onDelegationQueued) |notify| {
                         if (self.opts.journal != null) {
                             if (self.opts.execution_offset) |exec_off| {
-                                _ = self.appendJournal(.{ .delegation_queued = .{
+                                _ = self.appendJournalOrFatal(.{ .delegation_queued = .{
                                     .execution = exec_off,
                                     .queued = started.queued,
                                     .lineage = .{ .delegation_id = started.queued.id, .lineage_root_id = started.queued.id },
-                                } }) catch {
+                                } }, out) catch {
                                     self.allocator.free(started.json);
-                                    out.*.fatal_error = fatal_log_write;
                                     return;
                                 };
                             }
@@ -1208,30 +1239,15 @@ const HostContext = struct {
     }
 
     fn handleMcpSearch(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
-        const query = stringArg(args, 0) orelse
-            return self.setCallError(out, "mcp.search(query, opts?) requires a string query", true);
+        const request = switch (parseMcpSearchCall(args)) {
+            .request => |request| request,
+            .invalid => |message| return self.setCallError(out, message, true),
+        };
         const mgr = self.opts.mcp orelse {
             self.setCallJson(out, self.allocator.dupe(u8, "[]"));
             return;
         };
-        var server_filter: ?[]const u8 = null;
-        var limit: usize = 8;
-        if (args.len >= 2) {
-            switch (args[1]) {
-                .integer => |n| limit = if (n > 0) @intCast(n) else 0,
-                .float => |f| limit = if (f > 0) @intFromFloat(f) else 0,
-                .object => |obj| {
-                    if (obj.get("server")) |v| {
-                        if (v == .string and v.string.len > 0) server_filter = v.string;
-                    }
-                    if (obj.get("limit")) |v| {
-                        if (v == .integer) limit = if (v.integer > 0) @intCast(v.integer) else 0;
-                    }
-                },
-                else => {},
-            }
-        }
-        const hits = mgr.search(self.allocator, query, server_filter, if (limit == 0) 8 else limit) catch {
+        const hits = mgr.search(self.allocator, request.query, request.server_filter, request.limit) catch {
             out.*.fatal_error = fatal_oom;
             return;
         };
@@ -1260,9 +1276,7 @@ const HostContext = struct {
                 return;
             },
             else => {
-                var buf: [192]u8 = undefined;
-                const msg = std.fmt.bufPrint(&buf, "mcp.describe({s}.{s}) failed: {s}", .{ server, tool, @errorName(err) }) catch "mcp.describe failed";
-                self.setCallError(out, msg, false);
+                self.setCallErrorFmt(out, "mcp.describe({s}.{s}) failed: {s}", .{ server, tool, @errorName(err) }, "mcp.describe failed");
                 return;
             },
         };
@@ -1295,12 +1309,10 @@ const HostContext = struct {
             "mcp.resources(server?) requires a non-empty server string when specified";
         const expected_args: usize = if (read) 2 else 1;
         if (args.len != expected_args) return self.setCallError(out, message, true);
-        const server = stringArg(args, 0) orelse return self.setCallError(out, message, true);
-        if (server.len == 0) return self.setCallError(out, message, true);
+        const server = nonEmptyStringArg(args, 0) orelse return self.setCallError(out, message, true);
 
         if (read) {
-            const uri = stringArg(args, 1) orelse return self.setCallError(out, message, true);
-            if (uri.len == 0) return self.setCallError(out, message, true);
+            const uri = nonEmptyStringArg(args, 1) orelse return self.setCallError(out, message, true);
             self.runMcpOperation(server, .{ .read_resource = uri }, out);
         } else {
             self.runMcpOperation(server, .list_resources, out);
@@ -1315,22 +1327,16 @@ const HostContext = struct {
         const label = operation.label();
         const args_json = if (operation == .tool) operation.tool.arguments_json else "{}";
         const started = std.Io.Clock.awake.now(self.io);
-        const call_offset: ?event_log.Offset = if (self.opts.journal != null) blk: {
-            const exec_off = self.opts.execution_offset orelse {
-                out.*.fatal_error = fatal_log_write;
-                return;
-            };
-            break :blk (self.appendJournal(.{ .mcp_call = .{
+        const call_offset: ?event_log.Offset = if (self.requireExecutionOffset(out) catch return) |exec_off|
+            (self.appendJournalOrFatal(.{ .mcp_call = .{
                 .execution = exec_off,
                 .server = server,
                 .tool = label,
                 .arguments_json = args_json,
                 .call_id = self.opts.call_id,
-            } }) catch {
-                out.*.fatal_error = fatal_log_write;
-                return;
-            }).?;
-        } else null;
+            } }, out) catch return).?
+        else
+            null;
 
         self.emitNestedMcpStart(server, label, args_json, started.toMilliseconds());
 
@@ -1348,7 +1354,7 @@ const HostContext = struct {
                 const msg = std.fmt.bufPrint(&buf, "MCP {s}.{s} failed: {s}", .{ server, label, @errorName(err) }) catch @errorName(err);
                 const elapsed_ms = elapsedSince(self.io, started);
                 if (call_offset) |offset| {
-                    _ = self.appendJournal(.{ .mcp_result = .{
+                    _ = self.appendJournalOrFatal(.{ .mcp_result = .{
                         .call = offset,
                         .ok = false,
                         .is_error = true,
@@ -1356,10 +1362,7 @@ const HostContext = struct {
                         .text_bytes = msg.len,
                         .elapsed_ms = elapsed_ms,
                         .failure_kind = mcp_manager.failureKind(err),
-                    } }) catch {
-                        out.*.fatal_error = fatal_log_write;
-                        return;
-                    };
+                    } }, out) catch return;
                 }
                 self.emitNestedMcpFinish(server, label, args_json, false, msg, elapsed_ms);
                 self.setCallError(out, msg, false);
@@ -1369,7 +1372,7 @@ const HostContext = struct {
         defer outcome.deinit(self.allocator);
 
         if (call_offset) |offset| {
-            _ = self.appendJournal(.{ .mcp_result = .{
+            _ = self.appendJournalOrFatal(.{ .mcp_result = .{
                 .call = offset,
                 .ok = outcome.ok,
                 .is_error = outcome.is_error,
@@ -1379,10 +1382,7 @@ const HostContext = struct {
                 .text_blob = outcome.text_blob,
                 .text_truncated = outcome.text_truncated,
                 .elapsed_ms = outcome.elapsed_ms,
-            } }) catch {
-                out.*.fatal_error = fatal_log_write;
-                return;
-            };
+            } }, out) catch return;
         }
 
         self.emitNestedMcpFinish(server, label, args_json, outcome.ok, outcome.text, outcome.elapsed_ms);

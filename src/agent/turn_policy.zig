@@ -1,0 +1,397 @@
+const std = @import("std");
+const block_stream = @import("../codeshape/block_stream.zig");
+const chat_mod = @import("chat.zig");
+const provider_mod = @import("../providers/provider.zig");
+
+const ChatResponse = provider_mod.ChatResponse;
+const OwnedMessage = chat_mod.OwnedMessage;
+
+pub const max_overflow_compactions: usize = 4;
+pub const max_empty_reply_retries: usize = 3;
+pub const empty_reply_nudge_text =
+    "Your previous response was empty. Continue working on the task and either invoke a tool or provide your final answer.";
+pub const proactive_compact_bytes: usize = 512 * 1024;
+const tool_trim_threshold_bytes: usize = 512;
+const tool_trim_preview_bytes: usize = 240;
+const tail_tool_trim_threshold_bytes: usize = 2048;
+const tail_tool_trim_preview_bytes: usize = 1024;
+const reasoning_protect_tail: usize = 4;
+const tool_trim_protect_tail: usize = 2;
+
+const repeat_nudge_text =
+    "[loop-guard] You have executed this exact call 3 times in a row with the identical result. Change your approach, inspect different state, or stop and report what is blocking you.";
+const oscillation_nudge_text =
+    "[loop-guard] You are alternating between the same two calls with identical results. Break the cycle by trying a different strategy or reporting what is blocking you.";
+const js_error_nudge_text =
+    "[loop-guard] Consecutive JavaScript errors in codemode. Remember bash(), recall(), and mcp.*() return Promises (use await or Promise.all), readFile/writeFile are synchronous, and avoid nested shell quotes by using writeFile(path, content), await bash(cmd, { stdin }), or JS template literals (`...`).";
+pub const repeat_abort_message =
+    "Stopped after repeating the exact same tool call 6 times in a row with identical results.";
+pub const oscillation_abort_message =
+    "Stopped after oscillating between the same two tool calls 4 full cycles with identical results.";
+pub const js_error_abort_message =
+    "Stopped after 8 consecutive codemode JavaScript/validation errors without progress.";
+
+pub const BlockStreamBuffer = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    committed_len: usize = 0,
+
+    pub fn deinit(self: *BlockStreamBuffer, allocator: std.mem.Allocator) void {
+        self.bytes.deinit(allocator);
+    }
+
+    pub fn reset(self: *BlockStreamBuffer) void {
+        self.bytes.clearRetainingCapacity();
+        self.committed_len = 0;
+    }
+
+    pub fn appendAndTakePrefix(
+        self: *BlockStreamBuffer,
+        allocator: std.mem.Allocator,
+        chunk: []const u8,
+    ) error{OutOfMemory}!?[]u8 {
+        try self.bytes.appendSlice(allocator, chunk);
+        const next_committed = block_stream.completedPrefixLen(self.bytes.items);
+        if (next_committed <= self.committed_len) return null;
+        const copy = try allocator.dupe(u8, self.bytes.items[0..next_committed]);
+        self.committed_len = next_committed;
+        return copy;
+    }
+};
+
+pub const StepSig = struct {
+    call_hash: u64,
+    outcome_hash: u64,
+
+    pub fn eql(a: StepSig, b: StepSig) bool {
+        return a.call_hash == b.call_hash and a.outcome_hash == b.outcome_hash;
+    }
+};
+
+pub const GuardAction = enum {
+    none,
+    nudge_repeat,
+    abort_repeat,
+    nudge_oscillation,
+    abort_oscillation,
+    nudge_js_error,
+    abort_js_error,
+
+    pub fn nudgeText(self: GuardAction) ?[]const u8 {
+        return switch (self) {
+            .nudge_repeat => repeat_nudge_text,
+            .nudge_oscillation => oscillation_nudge_text,
+            .nudge_js_error => js_error_nudge_text,
+            .none, .abort_repeat, .abort_oscillation, .abort_js_error => null,
+        };
+    }
+
+    pub fn abortMessage(self: GuardAction) ?[]const u8 {
+        return switch (self) {
+            .abort_repeat => repeat_abort_message,
+            .abort_oscillation => oscillation_abort_message,
+            .abort_js_error => js_error_abort_message,
+            .none, .nudge_repeat, .nudge_oscillation, .nudge_js_error => null,
+        };
+    }
+};
+
+pub const LoopGuard = struct {
+    const window_size: usize = 8;
+    const repeat_nudge_threshold: usize = 3;
+    const repeat_abort_threshold: usize = 6;
+    const oscillation_nudge_len: usize = 4;
+    const oscillation_abort_len: usize = 8;
+    const js_error_nudge_step: usize = 3;
+    const js_error_abort_threshold: usize = 8;
+
+    ring: [window_size]StepSig = undefined,
+    len: usize = 0,
+    consecutive_js_errors: usize = 0,
+
+    pub fn reset(self: *LoopGuard) void {
+        self.len = 0;
+        self.consecutive_js_errors = 0;
+    }
+
+    pub fn hashCall(tool_name: []const u8, arguments: []const u8) u64 {
+        var h = std.hash.Wyhash.init(0x51a7_c0de_1009_0001);
+        h.update(tool_name);
+        h.update(&.{0});
+        const trimmed = std.mem.trim(u8, arguments, " \t\r\n");
+        for (trimmed) |b| {
+            if (b != '\r') h.update(&.{b});
+        }
+        return h.final();
+    }
+
+    pub fn hashOutcome(failed: bool, output: []const u8) u64 {
+        var h = std.hash.Wyhash.init(0x51a7_c0de_1009_0002);
+        h.update(&.{@intFromBool(failed)});
+        h.update(output);
+        return h.final();
+    }
+
+    fn push(self: *LoopGuard, sig: StepSig) void {
+        if (self.len < window_size) {
+            self.ring[self.len] = sig;
+            self.len += 1;
+            return;
+        }
+        for (0..window_size - 1) |i| {
+            self.ring[i] = self.ring[i + 1];
+        }
+        self.ring[window_size - 1] = sig;
+    }
+
+    fn trailingRepeatCount(self: *const LoopGuard) usize {
+        if (self.len == 0) return 0;
+        const latest = self.ring[self.len - 1];
+        var count: usize = 1;
+        var idx = self.len - 1;
+        while (idx > 0) {
+            idx -= 1;
+            if (!self.ring[idx].eql(latest)) break;
+            count += 1;
+        }
+        return count;
+    }
+
+    fn hasTwoCycleOfLen(self: *const LoopGuard, check_len: usize) bool {
+        if (self.len < check_len or check_len < 4) return false;
+        const start = self.len - check_len;
+        const a = self.ring[start];
+        const b = self.ring[start + 1];
+        if (a.eql(b)) return false;
+        var offset: usize = 2;
+        while (offset < check_len) : (offset += 1) {
+            const expected = if (offset % 2 == 0) a else b;
+            if (!self.ring[start + offset].eql(expected)) return false;
+        }
+        return true;
+    }
+
+    pub fn recordStep(self: *LoopGuard, sig: StepSig, is_js_error: bool) GuardAction {
+        if (is_js_error) {
+            self.consecutive_js_errors += 1;
+            if (self.consecutive_js_errors >= js_error_abort_threshold) return .abort_js_error;
+        } else {
+            self.consecutive_js_errors = 0;
+        }
+
+        self.push(sig);
+
+        const repeats = self.trailingRepeatCount();
+        if (repeats >= repeat_abort_threshold) return .abort_repeat;
+        if (self.hasTwoCycleOfLen(oscillation_abort_len)) return .abort_oscillation;
+
+        if (is_js_error and self.consecutive_js_errors > 0 and self.consecutive_js_errors % js_error_nudge_step == 0) {
+            return .nudge_js_error;
+        }
+        if (repeats == repeat_nudge_threshold) return .nudge_repeat;
+        if (self.hasTwoCycleOfLen(oscillation_nudge_len)) return .nudge_oscillation;
+        return .none;
+    }
+};
+
+pub const NativeReplyKind = enum {
+    tool_calls,
+    retry_empty,
+    prose,
+    empty,
+
+    pub fn classify(response: ChatResponse, has_parked_items: bool, empty_reply_retries: usize) NativeReplyKind {
+        if (response.tool_calls.len > 0) return .tool_calls;
+        if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) return .prose;
+        if (!has_parked_items and empty_reply_retries < max_empty_reply_retries) return .retry_empty;
+        return .empty;
+    }
+};
+
+pub fn totalWorkingBytes(working: []const OwnedMessage) usize {
+    var total: usize = 0;
+    for (working) |msg| {
+        total += msg.contentSlice().len;
+        if (msg.payload.reasoning) |r| total += r.len;
+        for (msg.payload.tool_calls) |tc| {
+            total += tc.name.len + tc.arguments.len;
+        }
+    }
+    return total;
+}
+
+pub fn utf8SafePrefix(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var end = max_bytes;
+    while (end > 0 and (text[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return text[0..end];
+}
+
+const TrimSummary = struct {
+    trimmed_count: usize = 0,
+    saved_bytes: usize = 0,
+};
+
+fn stripOlderReasoning(
+    allocator: std.mem.Allocator,
+    working: []OwnedMessage,
+) error{OutOfMemory}!usize {
+    const trim_end = working.len - @min(working.len, reasoning_protect_tail);
+    var saved_bytes: usize = 0;
+    for (0..trim_end) |idx| {
+        const msg = working[idx];
+        if (msg.role != .assistant) continue;
+        const reasoning = msg.payload.reasoning orelse continue;
+        if (reasoning.len == 0) continue;
+        const replacement = try blk: {
+            const content_copy = try allocator.dupe(u8, msg.payload.content);
+            errdefer allocator.free(content_copy);
+            const calls_copy = try provider_mod.cloneToolCalls(allocator, msg.payload.tool_calls);
+            break :blk OwnedMessage.create(allocator, .assistant, content_copy, calls_copy, null, null);
+        };
+        saved_bytes += reasoning.len;
+        working[idx].deinit(allocator);
+        working[idx] = replacement;
+    }
+    return saved_bytes;
+}
+
+fn trimToolOutputs(
+    allocator: std.mem.Allocator,
+    working: []OwnedMessage,
+    trim_end: usize,
+    threshold_bytes: usize,
+    preview_bytes: usize,
+    comptime suffix_fmt: []const u8,
+) error{OutOfMemory}!TrimSummary {
+    var summary: TrimSummary = .{};
+    for (0..trim_end) |idx| {
+        const msg = working[idx];
+        if (msg.role != .tool) continue;
+        const content = msg.contentSlice();
+        if (content.len <= threshold_bytes) continue;
+        const preview = utf8SafePrefix(content, preview_bytes);
+        const replacement = try blk: {
+            const replacement_text = try std.fmt.allocPrint(allocator, "{s}\n" ++ suffix_fmt, .{ preview, content.len });
+            errdefer allocator.free(replacement_text);
+            const call_id = if (msg.payload.tool_call_id) |id| try allocator.dupe(u8, id) else null;
+            errdefer if (call_id) |id| allocator.free(id);
+            const tool_name = if (msg.payload.tool_name) |name| try allocator.dupe(u8, name) else null;
+            break :blk OwnedMessage.create(allocator, .tool, replacement_text, &.{}, call_id, tool_name);
+        };
+        const replacement_len = replacement.contentSlice().len;
+        if (content.len > replacement_len) {
+            summary.saved_bytes += content.len - replacement_len;
+        }
+        summary.trimmed_count += 1;
+        working[idx].deinit(allocator);
+        working[idx] = replacement;
+    }
+    return summary;
+}
+
+const DropRange = struct {
+    start: usize,
+    end: usize,
+};
+
+fn findMiddleDropRange(working: []const OwnedMessage) ?DropRange {
+    const head_end: usize = if (working[0].role == .user) 1 else 0;
+    if (working.len <= head_end + 3) return null;
+
+    const keep_tail: usize = if (working.len > head_end + 8)
+        6
+    else if (working.len > head_end + 4)
+        2
+    else
+        1;
+    var tail_start = working.len - keep_tail;
+    if (tail_start <= head_end) tail_start = head_end + 1;
+
+    while (tail_start > head_end and tail_start < working.len and working[tail_start].role == .tool) {
+        tail_start -= 1;
+    }
+    if (tail_start <= head_end) {
+        tail_start = head_end + 1;
+        while (tail_start < working.len and working[tail_start].role == .tool) {
+            tail_start += 1;
+        }
+    }
+
+    if (tail_start <= head_end or tail_start > working.len) return null;
+    const drop_count = tail_start - head_end;
+    const already_single_marker = drop_count == 1 and
+        working[head_end].role == .user and
+        std.mem.startsWith(u8, working[head_end].contentSlice(), "[context compacted:");
+    if (already_single_marker) return null;
+
+    return .{ .start = head_end, .end = tail_start };
+}
+
+fn dropMiddleHistory(
+    allocator: std.mem.Allocator,
+    working: *std.ArrayList(OwnedMessage),
+) error{OutOfMemory}!bool {
+    const range = findMiddleDropRange(working.items) orelse return false;
+    const drop_count = range.end - range.start;
+    var dropped_tool_calls: usize = 0;
+    for (working.items[range.start..range.end]) |msg| {
+        dropped_tool_calls += msg.payload.tool_calls.len;
+    }
+    const summary_text = try std.fmt.allocPrint(
+        allocator,
+        "[context compacted: omitted {d} earlier messages ({d} tool calls) to fit the model context window. Full history and large outputs remain saved in .simplex/sessions/ and .simplex/blobs/ — use recall(query) if you need earlier details. Continue from the recent steps below.]",
+        .{ drop_count, dropped_tool_calls },
+    );
+    const summary_msg = try OwnedMessage.create(allocator, .user, summary_text, &.{}, null, null);
+
+    for (working.items[range.start..range.end]) |msg| {
+        msg.deinit(allocator);
+    }
+    working.items[range.start] = summary_msg;
+    const shift = drop_count - 1;
+    if (shift > 0) {
+        const tail_len = working.items.len - range.end;
+        std.mem.copyForwards(
+            OwnedMessage,
+            working.items[range.start + 1 .. range.start + 1 + tail_len],
+            working.items[range.end..working.items.len],
+        );
+        working.items.len -= shift;
+    }
+    return true;
+}
+
+pub fn compactWorkingHistory(
+    allocator: std.mem.Allocator,
+    working: *std.ArrayList(OwnedMessage),
+) error{OutOfMemory}!bool {
+    if (working.items.len == 0) return false;
+    const before_bytes = totalWorkingBytes(working.items);
+
+    const reasoning_saved = try stripOlderReasoning(allocator, working.items);
+    const trim_end = working.items.len - @min(working.items.len, tool_trim_protect_tail);
+    const tool_trim = try trimToolOutputs(
+        allocator,
+        working.items,
+        trim_end,
+        tool_trim_threshold_bytes,
+        tool_trim_preview_bytes,
+        "... [compacted {d} bytes; full output preserved in .simplex/sessions/ and .simplex/blobs/ — use recall() if needed]",
+    );
+    const trimmed_bytes = reasoning_saved + tool_trim.saved_bytes;
+    if (trimmed_bytes > 0 and (trimmed_bytes * 5 >= before_bytes or trimmed_bytes >= 2048)) {
+        return true;
+    }
+
+    if (try dropMiddleHistory(allocator, working)) return true;
+
+    const tail_trim = try trimToolOutputs(
+        allocator,
+        working.items,
+        working.items.len,
+        tail_tool_trim_threshold_bytes,
+        tail_tool_trim_preview_bytes,
+        "... [compacted {d} bytes; full output preserved in .simplex/sessions/ and .simplex/blobs/]",
+    );
+    return tail_trim.trimmed_count > 0 or trimmed_bytes > 0;
+}
