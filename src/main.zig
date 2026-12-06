@@ -708,21 +708,7 @@ const Runtime = struct {
             return;
         }
 
-        const base_model_payload = skill_expanded orelse raw_expanded;
-        const focus_wrapped: ?[]u8 = if (self.app.assistant_mode) blk: {
-            const slug = self.app.activeFocusSlug() orelse break :blk null;
-            const place_path = self.app.activeFocusPath() orelse break :blk null;
-            const kind: places_mod.PlaceKind = if (self.app.places_catalog.findByPath(place_path)) |p| p.kind else .area;
-            const preamble = try std.fmt.allocPrint(
-                self.allocator,
-                "[Soft focus lens: {s} \"{s}\" at {s}. Read its AGENTS.md or skills on demand via readFile() when helpful; all other Places remain accessible.]\n\n{s}",
-                .{ kind.label(), slug, place_path, base_model_payload },
-            );
-            break :blk preamble;
-        } else null;
-        defer if (focus_wrapped) |buf| self.allocator.free(buf);
-
-        const model_payload = focus_wrapped orelse base_model_payload;
+        const model_payload = skill_expanded orelse raw_expanded;
         const enqueued = self.worker.enqueueUserMessageWithImages(model_payload, self.app.pendingImages()) catch |err| switch (err) {
             error.EventLogWriteFailed => {
                 try self.app.appendNotice(chat_mod.log_write_message);
@@ -741,8 +727,8 @@ const Runtime = struct {
         }
 
         _ = try self.worker.pollCompletion(self.session, self.app);
-        const started = if (focus_wrapped != null or skill_expanded != null)
-            try self.worker.startWithPrompt(self.io, self.session, self.app, self.provider, raw_expanded, model_payload)
+        const started = if (skill_expanded) |model_text|
+            try self.worker.startWithPrompt(self.io, self.session, self.app, self.provider, raw_expanded, model_text)
         else
             try self.worker.start(self.io, self.session, self.app, self.provider);
         if (started) {
@@ -905,11 +891,6 @@ const Runtime = struct {
             .launch_cwd = self.launch_cwd orelse self.foreground_path,
             .home_dir = home,
         });
-        if (self.app.activeFocusPath()) |focus_path| {
-            if (catalog.findByPath(focus_path) == null) {
-                _ = self.app.clearFocusPlace();
-            }
-        }
         try self.app.setPlacesCatalog(catalog);
     }
 
@@ -1955,7 +1936,7 @@ pub fn main(init: std.process.Init) !u8 {
         });
     }
     const places_inventory = if (assistant_mode)
-        try places_mod.formatPromptInventoryWithDir(allocator, initial_places, null, assistant_dir_path)
+        try places_mod.formatPromptInventoryWithDir(allocator, initial_places, assistant_dir_path)
     else
         null;
     defer if (places_inventory) |inv| allocator.free(inv);

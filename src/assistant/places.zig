@@ -464,15 +464,13 @@ pub fn discover(
 pub fn formatPromptInventory(
     allocator: Allocator,
     catalog: PlaceCatalog,
-    active_focus_slug: ?[]const u8,
 ) error{OutOfMemory}!?[]u8 {
-    return formatPromptInventoryWithDir(allocator, catalog, active_focus_slug, null);
+    return formatPromptInventoryWithDir(allocator, catalog, null);
 }
 
 pub fn formatPromptInventoryWithDir(
     allocator: Allocator,
     catalog: PlaceCatalog,
-    active_focus_slug: ?[]const u8,
     assistant_dir_opt: ?[]const u8,
 ) error{OutOfMemory}!?[]u8 {
     if (catalog.places.len == 0 and assistant_dir_opt == null) return null;
@@ -491,16 +489,6 @@ pub fn formatPromptInventoryWithDir(
 
     if (assistant_dir_opt) |dir| {
         try out.print(allocator, "Assistant state dir: {s} (pass --assistant-dir \"{s}\" if non-default).\n", .{ dir, dir });
-    }
-
-    if (active_focus_slug) |focus| {
-        if (catalog.find(focus)) |place| {
-            try out.print(allocator, "\nActive soft focus lens: {s} ({s} at {s}). Other Spaces remain accessible.\n", .{
-                place.slug,
-                place.kind.label(),
-                place.path,
-            });
-        }
     }
 
     if (catalog.countKind(.area) > 0) {
@@ -545,7 +533,6 @@ fn appendPlacePromptLine(
 pub fn formatCatalogCard(
     allocator: Allocator,
     catalog: PlaceCatalog,
-    active_focus_slug: ?[]const u8,
 ) error{OutOfMemory}![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -558,15 +545,11 @@ pub fn formatCatalogCard(
         return try out.toOwnedSlice(allocator);
     }
 
-    if (active_focus_slug) |focus| {
-        try out.print(allocator, "Active focus lens: {s} (clear with /focus clear).\n\n", .{focus});
-    }
-
     if (catalog.countKind(.area) > 0) {
         try out.appendSlice(allocator, "Areas:\n");
         for (catalog.places) |place| {
             if (place.kind != .area) continue;
-            try appendPlaceCardLine(&out, allocator, place, active_focus_slug);
+            try appendPlaceCardLine(&out, allocator, place);
         }
         try out.appendSlice(allocator, "\n");
     }
@@ -575,12 +558,12 @@ pub fn formatCatalogCard(
         try out.appendSlice(allocator, "Projects:\n");
         for (catalog.places) |place| {
             if (place.kind != .project) continue;
-            try appendPlaceCardLine(&out, allocator, place, active_focus_slug);
+            try appendPlaceCardLine(&out, allocator, place);
         }
         try out.appendSlice(allocator, "\n");
     }
 
-    try out.appendSlice(allocator, "Commands: /area new|rm, /project add|rm, /focus <slug|clear>, or Ctrl+T -> Spaces.");
+    try out.appendSlice(allocator, "Commands: /area new|add|rm, /project add|rm, /recap [space], or Ctrl+T -> Spaces.");
     return try out.toOwnedSlice(allocator);
 }
 
@@ -603,7 +586,7 @@ pub fn formatKindListText(
 
     for (catalog.places) |place| {
         if (place.kind != kind) continue;
-        try appendPlaceCardLine(&out, allocator, place, null);
+        try appendPlaceCardLine(&out, allocator, place);
     }
     return try out.toOwnedSlice(allocator);
 }
@@ -697,11 +680,8 @@ fn appendPlaceCardLine(
     out: *std.ArrayList(u8),
     allocator: Allocator,
     place: Place,
-    active_focus_slug: ?[]const u8,
 ) error{OutOfMemory}!void {
-    const is_focused = if (active_focus_slug) |f| std.ascii.eqlIgnoreCase(f, place.slug) else false;
-    try out.print(allocator, "- {s}{s} ({s})", .{
-        if (is_focused) "* " else "",
+    try out.print(allocator, "- {s} ({s})", .{
         place.slug,
         place.path,
     });
@@ -717,14 +697,6 @@ fn appendPlaceCardLine(
         try out.appendSlice(allocator, "]");
     }
     try out.appendSlice(allocator, "\n");
-}
-
-pub fn formatFocusPreamble(allocator: Allocator, place: Place) error{OutOfMemory}![]u8 {
-    return std.fmt.allocPrint(
-        allocator,
-        "[Soft focus lens: {s} \"{s}\" at {s}. Read its AGENTS.md or skills on demand via readFile() when helpful; all other Spaces remain accessible.]\n\n",
-        .{ place.kind.label(), place.slug, place.path },
-    );
 }
 
 const ManifestEntries = struct {
@@ -1085,7 +1057,7 @@ test "discover finds auto-created areas, places.json entries, lazy skills, and e
     try std.testing.expect(catalog.find("area:homelab") != null);
     try std.testing.expect(catalog.findByPath(created_path) != null);
 
-    const prompt = (try formatPromptInventoryWithDir(allocator, catalog, "homelab", asst_dir)).?;
+    const prompt = (try formatPromptInventoryWithDir(allocator, catalog, asst_dir)).?;
     defer allocator.free(prompt);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "homelab") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "[skills: backup-check]") != null);

@@ -387,8 +387,6 @@ pub const App = struct {
     work_projection: ?assistant_store_mod.WorkProjection = null,
     work_roots: []const []const u8 = &.{},
     places_catalog: places_mod.PlaceCatalog = .{},
-    focus_place_slug: ?[]u8 = null,
-    focus_place_path: ?[]u8 = null,
     work_return: ?delegation_ui.WorkListState = null,
     work_undo: ?assistant_store_mod.HandleReceipt = null,
     work_overlay_geometry: ?struct { window: Window, revision: u64, color: bool } = null,
@@ -420,8 +418,6 @@ pub const App = struct {
         self.clearWorkUndo();
         self.clearWorkProjection();
         self.places_catalog.deinit(self.allocator);
-        if (self.focus_place_slug) |s| self.allocator.free(s);
-        if (self.focus_place_path) |p| self.allocator.free(p);
         self.finishProjectRead();
         self.clearProjectTask();
         if (self.work_row_text) |wr| self.allocator.free(wr);
@@ -599,43 +595,9 @@ pub const App = struct {
         self.overlay_revision += 1;
     }
 
-    pub fn setFocusPlace(self: *App, slug: []const u8, place_path: []const u8) error{OutOfMemory}!void {
-        const next_slug = try self.allocator.dupe(u8, slug);
-        errdefer self.allocator.free(next_slug);
-        const next_path = try self.allocator.dupe(u8, place_path);
-        if (self.focus_place_slug) |old| self.allocator.free(old);
-        if (self.focus_place_path) |old| self.allocator.free(old);
-        self.focus_place_slug = next_slug;
-        self.focus_place_path = next_path;
-        self.meta_revision += 1;
-        self.overlay_revision += 1;
-    }
-
-    pub fn clearFocusPlace(self: *App) bool {
-        const had = self.focus_place_slug != null or self.focus_place_path != null;
-        if (self.focus_place_slug) |old| self.allocator.free(old);
-        if (self.focus_place_path) |old| self.allocator.free(old);
-        self.focus_place_slug = null;
-        self.focus_place_path = null;
-        if (had) {
-            self.meta_revision += 1;
-            self.overlay_revision += 1;
-        }
-        return had;
-    }
-
-    pub fn activeFocusSlug(self: *const App) ?[]const u8 {
-        return self.focus_place_slug;
-    }
-
-    pub fn activeFocusPath(self: *const App) ?[]const u8 {
-        return self.focus_place_path;
-    }
-
     fn spacesContext(self: *const App) delegation_ui.SpacesContext {
         return .{
             .catalog = self.places_catalog,
-            .active_focus_path = self.focus_place_path,
         };
     }
 
@@ -1863,33 +1825,10 @@ pub const App = struct {
         return null;
     }
 
-    fn selectCwdBadge(self: *const App, buf: []u8, available_cols: usize) ?RightBadge {
-        const max_cols = available_cols -| right_badge_min_overhead;
-        if (max_cols == 0) return null;
-
-        if (self.focus_place_slug) |slug| {
-            if (slug.len > 0) {
-                if (self.cwd_label) |cwd| {
-                    if (cwd.len > 0) {
-                        if (std.fmt.bufPrint(buf, "lens:{s} · {s}", .{ slug, cwd })) |combined| {
-                            const combined_cols = displayWidth(combined);
-                            if (combined_cols <= max_cols and combined.len <= buf.len) {
-                                return .{ .text = combined, .cols = combined_cols };
-                            }
-                        } else |_| {}
-                    }
-                }
-                if (std.fmt.bufPrint(buf, "lens:{s}", .{slug})) |lens_only| {
-                    const lens_cols = displayWidth(lens_only);
-                    if (lens_cols <= max_cols) {
-                        return .{ .text = lens_only, .cols = lens_cols };
-                    }
-                } else |_| {}
-            }
-        }
-
+    fn selectCwdBadge(self: *const App, available_cols: usize) ?RightBadge {
         var text = self.cwd_label orelse return null;
-        if (text.len == 0) return null;
+        const max_cols = available_cols -| right_badge_min_overhead;
+        if (max_cols == 0 or text.len == 0) return null;
 
         var cols = displayWidth(text);
         if (cols <= max_cols and text.len <= cwd_badge_max_bytes) return .{ .text = text, .cols = cols };
@@ -1956,8 +1895,7 @@ pub const App = struct {
         line.append(label);
         if (use_color) line.append(border_style);
         line.append(" ");
-        var badge_buf: [192]u8 = undefined;
-        appendRightBadge(&line, remaining, self.selectCwdBadge(&badge_buf, remaining), false);
+        appendRightBadge(&line, remaining, self.selectCwdBadge(remaining), false);
         if (use_color) line.append(ansi_reset);
         return line.written();
     }
@@ -1972,8 +1910,7 @@ pub const App = struct {
     fn plainSeparatorLine(self: *App, cols: usize, border_style: ?[]const u8) []const u8 {
         var line = FixedLine{ .buf = &self.separator };
         if (border_style) |style| line.append(style);
-        var badge_buf: [192]u8 = undefined;
-        appendRightBadge(&line, cols, self.selectCwdBadge(&badge_buf, cols), self.color and border_style == null);
+        appendRightBadge(&line, cols, self.selectCwdBadge(cols), self.color and border_style == null);
         if (border_style != null) line.append(ansi_reset);
         return line.written();
     }
@@ -3849,30 +3786,6 @@ pub const App = struct {
                 },
                 'r', '/' => {
                     wl.jumping = true;
-                    return self.workDirty(false);
-                },
-                'f' => {
-                    if (wl.tab == .recent) return .{};
-                    const index = selected orelse return .{};
-                    const target_path: []const u8 = switch (choices[index].key) {
-                        .repo => |r| r,
-                        .job => if (choices[index].entry) |e| e.target_root else return .{},
-                    };
-                    if (self.focus_place_path) |cur| {
-                        if (std.mem.eql(u8, std.mem.trimEnd(u8, cur, "/"), std.mem.trimEnd(u8, target_path, "/"))) {
-                            _ = self.clearFocusPlace();
-                            try wl.setStatusBanner(allocator, "Cleared focus lens.");
-                            return self.workDirty(false);
-                        }
-                    }
-                    const slug = if (self.places_catalog.findByPath(target_path)) |p|
-                        p.slug
-                    else
-                        delegation_ui.repoLabel(target_path, self.work_roots);
-                    try self.setFocusPlace(slug, target_path);
-                    const msg = try std.fmt.allocPrint(allocator, "Soft focus lens: {s} (press f again to clear)", .{slug});
-                    defer allocator.free(msg);
-                    try wl.setStatusBanner(allocator, msg);
                     return self.workDirty(false);
                 },
                 'u' => {

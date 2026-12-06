@@ -813,7 +813,6 @@ pub fn buildProjectRoots(allocator: Allocator, projection: store_mod.WorkProject
 
 pub const SpacesContext = struct {
     catalog: places_mod.PlaceCatalog = .{},
-    active_focus_path: ?[]const u8 = null,
 };
 
 pub fn buildSpaceRoots(
@@ -1019,11 +1018,6 @@ fn spaceActivity(projection: store_mod.WorkProjection, root: []const u8) SpaceAc
     return counts;
 }
 
-fn isFocusedPath(active_focus_path: ?[]const u8, root: []const u8) bool {
-    const focus = active_focus_path orelse return false;
-    return std.mem.eql(u8, std.mem.trimEnd(u8, focus, "/"), std.mem.trimEnd(u8, root, "/"));
-}
-
 fn formatSpaceRowLabel(
     allocator: Allocator,
     indicator: []const u8,
@@ -1033,36 +1027,34 @@ fn formatSpaceRowLabel(
     spaces: SpacesContext,
 ) Allocator.Error![]u8 {
     const place_opt = spaces.catalog.findByPath(root);
-    const focused_marker = if (isFocusedPath(spaces.active_focus_path, root)) "* " else "";
     if (place_opt) |place| {
         const tag = if (place.kind == .area) "[area]" else "[proj]";
         const act = spaceActivity(projection, root);
         const safe_slug = try store_mod.sanitizePublicText(allocator, place.slug);
         if (act.needs_you > 0) {
-            return std.fmt.allocPrint(allocator, " {s} {s} {s}{s} · {d} need you", .{ indicator, tag, focused_marker, safe_slug, act.needs_you });
+            return std.fmt.allocPrint(allocator, " {s} {s} {s} · {d} need you", .{ indicator, tag, safe_slug, act.needs_you });
         }
         if (act.running > 0 and act.scheduled > 0) {
-            return std.fmt.allocPrint(allocator, " {s} {s} {s}{s} · {d} running · {d} wakes", .{ indicator, tag, focused_marker, safe_slug, act.running, act.scheduled });
+            return std.fmt.allocPrint(allocator, " {s} {s} {s} · {d} running · {d} wakes", .{ indicator, tag, safe_slug, act.running, act.scheduled });
         }
         if (act.running > 0) {
-            return std.fmt.allocPrint(allocator, " {s} {s} {s}{s} · {d} running", .{ indicator, tag, focused_marker, safe_slug, act.running });
+            return std.fmt.allocPrint(allocator, " {s} {s} {s} · {d} running", .{ indicator, tag, safe_slug, act.running });
         }
         if (act.scheduled > 0) {
-            return std.fmt.allocPrint(allocator, " {s} {s} {s}{s} · {d} wakes", .{ indicator, tag, focused_marker, safe_slug, act.scheduled });
+            return std.fmt.allocPrint(allocator, " {s} {s} {s} · {d} wakes", .{ indicator, tag, safe_slug, act.scheduled });
         }
         if (place.skills.len > 0) {
-            return std.fmt.allocPrint(allocator, " {s} {s} {s}{s} · {d} {s}", .{
+            return std.fmt.allocPrint(allocator, " {s} {s} {s} · {d} {s}", .{
                 indicator,
                 tag,
-                focused_marker,
                 safe_slug,
                 place.skills.len,
                 if (place.skills.len == 1) "skill" else "skills",
             });
         }
-        return std.fmt.allocPrint(allocator, " {s} {s} {s}{s}", .{ indicator, tag, focused_marker, safe_slug });
+        return std.fmt.allocPrint(allocator, " {s} {s} {s}", .{ indicator, tag, safe_slug });
     }
-    return std.fmt.allocPrint(allocator, " {s} {s}{s}", .{ indicator, focused_marker, try store_mod.sanitizePublicText(allocator, repoLabel(root, roots)) });
+    return std.fmt.allocPrint(allocator, " {s} {s}", .{ indicator, try store_mod.sanitizePublicText(allocator, repoLabel(root, roots)) });
 }
 
 fn appendPlaceInspector(
@@ -1075,15 +1067,13 @@ fn appendPlaceInspector(
 ) Allocator.Error!void {
     const place = spaces.catalog.findByPath(root) orelse {
         try appendContext(allocator, preview, try store_mod.sanitizePublicText(allocator, root), width);
-        try appendContext(allocator, preview, "Enter to open space · f to toggle focus lens", width);
+        try appendContext(allocator, preview, "Enter to open space", width);
         return;
     };
 
-    const focused = isFocusedPath(spaces.active_focus_path, place.path);
-    const title = try std.fmt.allocPrint(allocator, "{s} · {s}{s}", .{
+    const title = try std.fmt.allocPrint(allocator, "{s} · {s}", .{
         try store_mod.sanitizePublicText(allocator, place.slug),
         place.kind.label(),
-        if (focused) " · focus lens" else "",
     });
     try appendContext(allocator, preview, title, width);
     try appendContext(allocator, preview, try store_mod.sanitizePublicText(allocator, place.path), width);
@@ -1139,7 +1129,7 @@ fn appendPlaceInspector(
     }
 
     try preview.append(allocator, "");
-    try appendContext(allocator, preview, if (focused) "Enter open work · f clear focus lens" else "Enter open work · f set focus lens", width);
+    try appendContext(allocator, preview, "Enter open space work", width);
 }
 
 pub fn renderWorkLensesWithSpaces(
@@ -1345,12 +1335,7 @@ pub fn renderWorkLensesWithSpaces(
             cursor_col = @min(cols, codeshape.displayWidth(line) + 1);
         } else {
             const actions = if (wl.tab != .recent and !wl.jumping and choice != null and choice.?.entry != null) choice.?.entry.?.actions else store_mod.WorkActions{};
-            const tail = if (wl.jumping)
-                "Enter jump · Esc cancel"
-            else if (spaces.catalog.places.len > 0 and wl.tab != .recent and choice != null)
-                "Enter open · f focus · p lens · r jump · Esc"
-            else
-                "Enter open · p lens · r jump · Esc";
+            const tail = if (wl.jumping) "Enter jump · Esc cancel" else "Enter open · p lens · r jump · Esc";
             const footer = try workActionLine(tmp, actions, tail);
             try writeWorkRow(allocator, output, rows - 1, footer, cols, if (color) pal.inline_code else "");
         }
@@ -2089,7 +2074,7 @@ test "Projects finds the next unchecked item and its own verification criterion"
     try std.testing.expectEqualStrings("Run the fixture.", task.check);
 }
 
-test "Spaces view renders Areas and Projects with Zero-Hop Place Inspector and focus marker" {
+test "Spaces view renders Areas and Projects with Zero-Hop Place Inspector" {
     const allocator = std.testing.allocator;
     var skill = places_mod.PlaceSkill{
         .name = try allocator.dupe(u8, "backup-check"),
@@ -2143,7 +2128,7 @@ test "Spaces view renders Areas and Projects with Zero-Hop Place Inspector and f
         110,
         false,
         false,
-        .{ .catalog = catalog, .active_focus_path = "/tmp/assistant/areas/homelab" },
+        .{ .catalog = catalog },
     );
     defer rendered.deinit(allocator);
 
@@ -2151,9 +2136,9 @@ test "Spaces view renders Areas and Projects with Zero-Hop Place Inspector and f
     defer allocator.free(joined);
 
     try std.testing.expect(std.mem.indexOf(u8, joined, "[Spaces]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, joined, "[area] * homelab") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "[area] homelab") != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, "[proj] simple-agent") != null);
-    try std.testing.expect(std.mem.indexOf(u8, joined, "homelab · area · focus lens") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "homelab · area") != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, "Briefing (AGENTS.md)") != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, "backup-check") != null);
 }
