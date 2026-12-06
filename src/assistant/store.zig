@@ -264,6 +264,7 @@ pub const ChildSpec = struct {
 };
 
 pub const StepOutcome = union(enum) {
+    gate_failure: struct { generation: u64, feedback: []const u8 },
     finish: []const u8,
     finish_with_evidence: struct { generation: u64, summary: []const u8, evidence: []const isolation.Evidence },
     question: []const u8,
@@ -317,6 +318,7 @@ pub const WorkSnapshot = struct {
     chain_depth: u32 = 0,
     workflow: WorkflowSpec = .{},
     watch_evidence: ?[]u8 = null,
+    gate_retry_index: u32 = 0,
     title: []u8,
     goal: []u8,
     recipient_kind: RecipientKind,
@@ -677,6 +679,7 @@ const JobRecord = struct {
     workflow: WorkflowSpec = .{},
     reschedules: u32 = 0,
     iterations: u32 = 0,
+    gate_retry_index: u32 = 0,
     runtime_ms: i64 = 0,
     active_since_ms: ?i64 = null,
     settled_at_ms: i64 = 0,
@@ -1309,7 +1312,7 @@ pub const Store = struct {
             if (parent) |job| {
                 if (job.cap_blocker != null) return error.LineageCapReached;
                 if (budget.exceeded(now_ms, reschedule, iteration)) |cap| {
-                    if (persist) try self.escalateCapLocked(job.id, cap, budget, now_ms);
+                    if (persist) try self.escalateCapLocked(job.id, cap, budget, now_ms, "");
                     return error.LineageCapReached;
                 }
             }
@@ -1829,9 +1832,10 @@ pub const Store = struct {
                 .cap_tripped, .expired => return error.InvalidWakeDisposition,
                 .run_now, .snooze, .drop, .ladder_cancelled => if ((!armed and !overdue) or value.cap != null or value.ladder_alert) return false,
             },
-            .gate_retry => {
-                if (job.state != .running) return false;
-                if (!try self.checkActiveBudgetLocked(job, now_ms, true)) return false;
+            .gate_retry => |retry| {
+                if (job.state != .running or job.gate_retry_index >= job.workflow.max_gate_retries or
+                    retry.retry_index != job.gate_retry_index + 1) return false;
+                if (!try self.checkActiveBudgetWithEvidenceLocked(job, now_ms, true, retry.feedback)) return false;
             },
             .hat_transition => |transition| {
                 if (transition.child_job_id) |child_id| {
@@ -1848,6 +1852,10 @@ pub const Store = struct {
     }
 
     fn checkActiveBudgetLocked(self: *Store, job: *JobRecord, now_ms: i64, iteration: bool) !bool {
+        return self.checkActiveBudgetWithEvidenceLocked(job, now_ms, iteration, "");
+    }
+
+    fn checkActiveBudgetWithEvidenceLocked(self: *Store, job: *JobRecord, now_ms: i64, iteration: bool, evidence: []const u8) !bool {
         if (job.cap_blocker != null) return false;
         if (job.workflow.caps == null and !iteration) {
             var tracked = false;
@@ -1862,13 +1870,13 @@ pub const Store = struct {
         const root = &self.jobs.items[self.findJobIndexLocked(job.rootId()) orelse return error.UnknownParentDelegation];
         const budget = self.lineageBudgetLocked(root, now_ms);
         if (budget.exceeded(now_ms, false, iteration)) |cap| {
-            try self.escalateCapLocked(job.id, cap, budget, now_ms);
+            try self.escalateCapLocked(job.id, cap, budget, now_ms, evidence);
             return false;
         }
         return true;
     }
 
-    fn escalateCapLocked(self: *Store, id: []const u8, cap: CapKind, budget: LineageBudget, now_ms: i64) !void {
+    fn escalateCapLocked(self: *Store, id: []const u8, cap: CapKind, budget: LineageBudget, now_ms: i64, evidence: []const u8) !void {
         const job = &self.jobs.items[self.findJobIndexLocked(id).?];
         const reason = switch (cap) {
             .reschedules => try std.fmt.allocPrint(self.allocator, "Reschedule limit reached ({d}/{d})", .{ budget.reschedules, budget.caps.max_reschedules }),
@@ -1877,11 +1885,13 @@ pub const Store = struct {
             .expiry => try self.allocator.dupe(u8, "Wake lineage expired"),
         };
         defer self.allocator.free(reason);
+        const detail = if (evidence.len == 0) reason else try std.fmt.allocPrint(self.allocator, "{s}. The boundary was preserved.\n\n{s}", .{ reason, evidence });
+        defer if (evidence.len != 0) self.allocator.free(detail);
         const ladder = if (job.workflow.wake) |wake| wake.trigger.ladder != null else false;
         try self.publishWorkflowEventLocked(job, .{ .wake_disposition = .{
             .action = if (cap == .expiry) .expired else .cap_tripped,
             .ladder_alert = ladder,
-            .reason = reason,
+            .reason = detail,
             .cap = cap,
         } }, now_ms, true, null);
         self.bumpVersion();
@@ -2041,9 +2051,11 @@ pub const Store = struct {
                 if (probe.evidence != null) job.last_probe_evidence_index = index;
             },
             .soft_budget_warned => job.soft_budget_warned = true,
-            .gate_retry => {
+            .gate_retry => |retry| {
                 job.rev += 1;
                 job.iterations += 1;
+                job.gate_retry_index = retry.retry_index;
+                job.ack_rev = job.rev;
                 self.setJobStateLocked(job, .queued, now_ms);
             },
             .wake_disposition => |value| {
@@ -2401,6 +2413,7 @@ pub const Store = struct {
 
         return .{
             .watch_evidence = watch_evidence,
+            .gate_retry_index = j.gate_retry_index,
             .model_name = model_name,
             .reasoning_effort = j.reasoning_effort,
             .id = try self.allocator.dupe(u8, j.id),
@@ -2443,8 +2456,9 @@ pub const Store = struct {
         const job = &self.jobs.items[idx];
         if (job.state != .running) return .discarded;
         if (outcome == .finish_with_evidence and outcome.finish_with_evidence.generation != job.boundary.generation) return .discarded;
+        if (outcome == .gate_failure and outcome.gate_failure.generation != job.boundary.generation) return .discarded;
         const now_ms = self.nowMs();
-        if (!try self.checkActiveBudgetLocked(job, now_ms, false)) return .discarded;
+        if (outcome != .gate_failure and !try self.checkActiveBudgetLocked(job, now_ms, false)) return .discarded;
         if (job.rev != captured_rev) {
             if (captured_rev < job.ack_rev or captured_rev > job.rev) return .discarded;
             const j = job;
@@ -2476,6 +2490,9 @@ pub const Store = struct {
         }
 
         switch (outcome) {
+            .gate_failure => |gate| {
+                try self.handleGateFailureLocked(job, gate.feedback, now_ms);
+            },
             .finish => |raw_text| {
                 if (!try self.finishJobLocked(job, job.boundary.generation, raw_text, &.{}, now_ms)) return .discarded;
                 try self.deliverToRecipientJobLocked(idx, now_ms);
@@ -2485,22 +2502,7 @@ pub const Store = struct {
                 try self.deliverToRecipientJobLocked(idx, now_ms);
             },
             .question => |raw_text| {
-                const clean = try sanitizePublicText(self.allocator, raw_text);
-                defer self.allocator.free(clean);
-                const j = &self.jobs.items[idx];
-                self.setJobStateLocked(j, .needs_you, now_ms);
-                j.updated_at_ms = now_ms;
-                j.last_contact_ms = now_ms;
-                j.announced = false;
-                try replaceOwned(self.allocator, &j.blocker_text, clean);
-                try j.events.append(self.allocator, .{
-                    .kind = .question,
-                    .timestamp_ms = now_ms,
-                    .rev = j.rev,
-                    .text = try self.allocator.dupe(u8, clean),
-                });
-                try self.persistEventLocked(j.id, .question, now_ms, j.rev, clean);
-                try self.persistJobStateLocked(j);
+                try self.askQuestionLocked(job, raw_text, now_ms);
             },
             .split => |specs| {
                 if (specs.len == 0 or specs.len > max_children_per_split) return error.InvalidSplitBatch;
@@ -2594,6 +2596,45 @@ pub const Store = struct {
 
         self.bumpVersion();
         return .applied;
+    }
+
+    fn handleGateFailureLocked(self: *Store, job: *JobRecord, feedback: []const u8, now_ms: i64) !void {
+        const retry = job.gate_retry_index < job.workflow.max_gate_retries;
+        if (!try self.checkActiveBudgetWithEvidenceLocked(job, now_ms, retry, feedback)) return;
+        if (retry) {
+            try self.publishWorkflowEventLocked(job, .{ .gate_retry = .{
+                .retry_index = job.gate_retry_index + 1,
+                .feedback = feedback,
+            } }, now_ms, true, null);
+        } else {
+            const reason = try std.fmt.allocPrint(self.allocator, "Gate retry limit reached ({d}/{d}). The boundary was preserved.\n\n{s}", .{
+                job.gate_retry_index, job.workflow.max_gate_retries, feedback,
+            });
+            defer self.allocator.free(reason);
+            if (job.workflow.wake != null and job.workflow.wake.?.trigger.ladder != null) {
+                try self.publishLadderAlertLocked(job, reason, now_ms);
+            } else {
+                try self.askQuestionLocked(job, reason, now_ms);
+            }
+        }
+    }
+
+    fn askQuestionLocked(self: *Store, j: *JobRecord, raw_text: []const u8, now_ms: i64) !void {
+        const clean = try sanitizePublicText(self.allocator, raw_text);
+        defer self.allocator.free(clean);
+        self.setJobStateLocked(j, .needs_you, now_ms);
+        j.updated_at_ms = now_ms;
+        j.last_contact_ms = now_ms;
+        j.announced = false;
+        try replaceOwned(self.allocator, &j.blocker_text, clean);
+        try j.events.append(self.allocator, .{
+            .kind = .question,
+            .timestamp_ms = now_ms,
+            .rev = j.rev,
+            .text = try self.allocator.dupe(u8, clean),
+        });
+        try self.persistEventLocked(j.id, .question, now_ms, j.rev, clean);
+        try self.persistJobStateLocked(j);
     }
 
     fn finishJobLocked(self: *Store, job: *JobRecord, generation: u64, raw_summary: []const u8, evidence: []const isolation.Evidence, timestamp: i64) !bool {
@@ -2797,7 +2838,21 @@ pub const Store = struct {
         return receipt;
     }
 
+    fn canSteerGateFailure(job: *const JobRecord) bool {
+        if (job.state != .needs_you or job.cap_blocker != null or job.settled_failed) return false;
+        var index = job.events.items.len;
+        while (index > 0) {
+            index -= 1;
+            const event = job.events.items[index];
+            if (event.rev != job.rev) break;
+            const workflow_event = event.workflow orelse continue;
+            if (workflow_event == .gate_evaluated and workflow_event.gate_evaluated.required and !workflow_event.gate_evaluated.passed) return true;
+        }
+        return false;
+    }
+
     fn publishWorkInstruction(self: *Store, j: *JobRecord, kind: EventKind, timestamp: i64, text: []u8, steering: ?[]u8) void {
+        const resume_gated_job = kind == .steer_sent and canSteerGateFailure(j);
         j.rev += 1;
         j.updated_at_ms = timestamp;
         j.announced = false;
@@ -2808,13 +2863,17 @@ pub const Store = struct {
         } else {
             self.allocator.free(j.last_steer_text);
             j.last_steer_text = steering.?;
-            if ((j.state == .ready or j.state == .paused or j.state == .contact_lost or j.state == .failed) and
+            if ((resume_gated_job or j.state == .ready or j.state == .paused or j.state == .contact_lost or j.state == .failed) and
                 (j.workflow.wake == null or j.workflow.wake.?.target != .main))
             {
                 self.allocator.free(j.waiting_reason);
                 j.waiting_reason = &.{};
                 self.setJobStateLocked(j, .queued, timestamp);
                 j.finished_at_ms = null;
+                if (resume_gated_job) {
+                    self.allocator.free(j.blocker_text);
+                    j.blocker_text = &.{};
+                }
             }
         }
         j.events.appendAssumeCapacity(.{ .kind = kind, .timestamp_ms = timestamp, .rev = j.rev, .text = text });

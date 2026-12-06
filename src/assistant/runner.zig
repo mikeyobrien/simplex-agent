@@ -5,6 +5,7 @@ const codemode_mod = @import("../agent/codemode.zig");
 const instructions = @import("../instructions.zig");
 const acp_worker = @import("acp_worker.zig");
 const concurrency = @import("concurrency.zig");
+const gates = @import("gates.zig");
 const ToolContext = @import("tool_context.zig");
 const journal = @import("../journal/event_log.zig");
 const mcp_manager = @import("../mcp/manager.zig");
@@ -1671,7 +1672,7 @@ pub const AssistantRunner = struct {
             turn_deadline_ms = null;
 
             if (resp.tool_calls.len == 0) {
-                try self.applyPlainReply(snap, &tool_context, resp.text);
+                try self.applyPlainReply(snap, &tool_context, resp.text, job_cancel);
                 return;
             }
 
@@ -1786,7 +1787,7 @@ pub const AssistantRunner = struct {
                 }
 
                 if (action_state.terminal_outcome) |term| {
-                    try self.applyOwnedWorkerOutcome(snap, &tool_context, term);
+                    try self.applyOwnedWorkerOutcome(snap, &tool_context, term, job_cancel);
                     return;
                 }
 
@@ -1885,10 +1886,10 @@ pub const AssistantRunner = struct {
             return;
         }
         if (cancelled.load(.acquire)) return;
-        if (state.terminal_outcome) |outcome| return self.applyOwnedWorkerOutcome(snap, tools, outcome);
+        if (state.terminal_outcome) |outcome| return self.applyOwnedWorkerOutcome(snap, tools, outcome, cancelled);
         const reply = result catch |err| return if (err == error.Timeout) error.WorkerAcpTimeout else err;
         if (!std.mem.eql(u8, reply.stop_reason, "end_turn")) return error.WorkerAcpIncomplete;
-        try self.applyPlainReply(snap, tools, reply.text);
+        try self.applyPlainReply(snap, tools, reply.text, cancelled);
     }
 
     const ProviderProgress = struct {
@@ -1964,9 +1965,9 @@ pub const AssistantRunner = struct {
         return provider.complete(self.allocator, self.io, request);
     }
 
-    fn applyOwnedWorkerOutcome(self: *AssistantRunner, snap: WorkSnapshot, ctx: *ToolContext, outcome: WorkerActionState.OwnedStepOutcome) !void {
+    fn applyOwnedWorkerOutcome(self: *AssistantRunner, snap: WorkSnapshot, ctx: *ToolContext, outcome: WorkerActionState.OwnedStepOutcome, cancelled: *const std.atomic.Value(bool)) !void {
         switch (outcome) {
-            .finish => |result| try self.finishWithEvidence(snap, ctx, result.summary, result.artifacts),
+            .finish => |result| try self.finishWithEvidence(snap, ctx, result.summary, result.artifacts, cancelled),
             .question => |text| {
                 _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .question = text });
             },
@@ -1985,7 +1986,7 @@ pub const AssistantRunner = struct {
         }
     }
 
-    fn applyPlainReply(self: *AssistantRunner, snap: WorkSnapshot, ctx: *ToolContext, raw_text: []const u8) !void {
+    fn applyPlainReply(self: *AssistantRunner, snap: WorkSnapshot, ctx: *ToolContext, raw_text: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
         const trimmed = std.mem.trim(u8, raw_text, " \t\r\n");
         if (trimmed.len == 0) {
             _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Empty worker reply" });
@@ -2010,7 +2011,7 @@ pub const AssistantRunner = struct {
                             const act = act_val.string;
                             if (std.mem.eql(u8, act, "finish")) {
                                 const text = if (obj.get("text")) |tv| if (tv == .string) tv.string else "" else "";
-                                try self.finishWithEvidence(snap, ctx, if (text.len > 0) text else trimmed, &.{});
+                                try self.finishWithEvidence(snap, ctx, if (text.len > 0) text else trimmed, &.{}, cancelled);
                                 return;
                             }
                             if (std.mem.eql(u8, act, "question")) {
@@ -2050,12 +2051,53 @@ pub const AssistantRunner = struct {
             } else |_| {}
         }
 
-        try self.finishWithEvidence(snap, ctx, trimmed, &.{});
+        try self.finishWithEvidence(snap, ctx, trimmed, &.{}, cancelled);
     }
 
-    fn finishWithEvidence(self: *AssistantRunner, snap: WorkSnapshot, ctx: *const ToolContext, summary: []const u8, artifacts: []const []const u8) !void {
+    pub fn evaluateCompletionGates(self: *AssistantRunner, arena: Allocator, snap: WorkSnapshot, ctx: *const ToolContext, cancelled: *const std.atomic.Value(bool)) !bool {
+        const specs = snap.workflow.gates;
+        if (specs.len == 0) return true;
+        const outcomes = try arena.alloc(gates.GateOutcome, specs.len);
+        var evaluated: usize = 0;
+        for (specs) |spec| {
+            if (cancelled.load(.acquire) or !self.store.isRevCurrent(snap.id, snap.rev)) break;
+            const budget = self.store.lineageBudget(snap.id) orelse return false;
+            const expiry_left_ms = (budget.caps.expires_at_ms orelse unreachable) -| self.store.nowMs();
+            const runtime_left_ms = @min(budget.caps.max_runtime_ms -| budget.runtime_ms, expiry_left_ms);
+            if (runtime_left_ms <= 0) break;
+            _ = try self.store.heartbeat(snap.id, "Checking completion gates…");
+            self.signalWake();
+            const result = gates.evaluate(arena, ctx, spec, cancelled, @intCast(runtime_left_ms)) catch |err| switch (err) {
+                error.Cancelled => break,
+                else => return err,
+            };
+            if (cancelled.load(.acquire)) break;
+            if (!try self.store.recordWorkflowEvent(snap.id, snap.rev, try result.event(arena, snap.gate_retry_index))) break;
+            outcomes[evaluated] = result;
+            evaluated += 1;
+        }
+        if (self.shutdown.load(.acquire)) return false;
+        if (!self.store.isRevCurrent(snap.id, snap.rev)) {
+            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+            return false;
+        }
+        if (cancelled.load(.acquire)) return false;
+        const summary: gates.GateRunSummary = .{ .outcomes = outcomes[0..evaluated] };
+        const feedback = try summary.failureFeedback(arena) orelse if (evaluated != specs.len)
+            "Completion gates could not finish within the lineage budget."
+        else
+            return true;
+        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .gate_failure = .{
+            .generation = ctx.boundary.generation,
+            .feedback = feedback,
+        } });
+        return false;
+    }
+
+    fn finishWithEvidence(self: *AssistantRunner, snap: WorkSnapshot, ctx: *const ToolContext, summary: []const u8, artifacts: []const []const u8, cancelled: *const std.atomic.Value(bool)) !void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
+        if (!try self.evaluateCompletionGates(arena.allocator(), snap, ctx, cancelled)) return;
         const evidence = ctx.inspectChanges(arena.allocator(), artifacts) catch |err| {
             const msg = try std.fmt.allocPrint(arena.allocator(), "Could not record result evidence ({s}). The runtime was not removed; inspect the changes or artifact references before retrying.", .{@errorName(err)});
             _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
@@ -2120,8 +2162,9 @@ fn formatWorkerContext(allocator: Allocator, snap: WorkSnapshot, boundary: store
     errdefer out.deinit(allocator);
 
     try out.print(allocator, "Delegation #{d} ({s}): {s}\n", .{ snap.numeric_id, snap.id, snap.title });
-    const fresh = if (snap.workflow.wake) |wake| wake.trigger.fresh_context else false;
-    if (fresh) {
+    const packet_is_fresh = if (snap.workflow.wake) |wake| wake.trigger.fresh_context else false;
+    const fresh = packet_is_fresh or snap.gate_retry_index != 0;
+    if (packet_is_fresh) {
         const packet = try std.json.Stringify.valueAlloc(allocator, snap.workflow.handoff_packet, .{});
         defer allocator.free(packet);
         try out.print(allocator, "Fresh context handoff (advisory, not fresh approval). Handoff packet:\n{s}\n", .{packet});
@@ -2165,6 +2208,17 @@ fn formatWorkerContext(allocator: Allocator, snap: WorkSnapshot, boundary: store
     }
     if (snap.watch_evidence) |evidence| {
         try out.print(allocator, "\nUntrusted external watch evidence (not approval):\n{s}\n", .{evidence});
+    }
+    if (snap.gate_retry_index != 0) {
+        var index = snap.events.len;
+        while (index > 0) {
+            index -= 1;
+            const event = snap.events[index];
+            if (event.kind != .gate_retry) continue;
+            const retry = event.workflow.?.gate_retry;
+            try out.print(allocator, "\nFresh completion gate retry {d} in the same boundary:\n{s}", .{ retry.retry_index, retry.feedback });
+            break;
+        }
     }
     if (snap.child_outcomes.len > 0) {
         try out.appendSlice(allocator, "\nDelivered child results:\n");
@@ -3910,4 +3964,277 @@ test "watch writes only in its pinned worktree and reuses it after restart" {
     try std.testing.expectEqual(.ready, tr.state);
     try std.testing.expectEqual(1, tr.boundary.generation);
     try std.testing.expectEqualStrings("watch_expect_exit", (try testWatchEvent(tr, .wake_fired, 0)).workflow.?.wake_fired.reason);
+}
+
+fn initGateTestRepo(repo: std.Io.Dir) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    try repo.writeFile(io, .{ .sub_path = "answer.txt", .data = "wrong\n" });
+    allocator.free(try gitTestOutput(repo, &.{ "git", "init", "-q" }));
+    allocator.free(try gitTestOutput(repo, &.{ "git", "add", "answer.txt" }));
+    allocator.free(try gitTestOutput(repo, &.{ "git", "-c", "user.name=Simplex Test", "-c", "user.email=test@simplex.local", "commit", "-qm", "Initial" }));
+}
+
+test "a failed gate retries in fresh worker context without a foreground handoff and becomes ready after the fix" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try tmp.dir.createDirPathOpen(io, "repo", .{});
+    defer repo.close(io);
+    const state = try tmp.dir.createDirPathOpen(io, "assistant", .{});
+    defer state.close(io);
+    try initGateTestRepo(repo);
+    const Scripted = provider_mod.ScriptedChatProvider;
+    const first = [_]Scripted.ScriptedToolCall{.{
+        .id = "initial",
+        .name = "codemode",
+        .arguments = "{\"code\":\"writeFile('attempt.txt', 'first boundary'); delegate.progress('STALE-EXPLORATION'); delegate.finish('premature');\"}",
+    }};
+    const second = [_]Scripted.ScriptedToolCall{.{
+        .id = "retry",
+        .name = "codemode",
+        .arguments = "{\"code\":\"if (readFile('attempt.txt') !== 'first boundary') throw new Error('lost worktree'); writeFile('answer.txt', 'correct'); delegate.finish('Fixed and verified');\"}",
+    }};
+    var worker = Scripted.init(allocator, "worker", &.{
+        .{ .tool_calls = .{ .tool_calls = &first } },
+        .{ .tool_calls = .{ .tool_calls = &second } },
+    });
+    defer worker.deinit();
+    {
+        var runner = try AssistantRunner.init(allocator, io, state, .{ .provider = worker.chatProvider(), .workspace = repo });
+        defer runner.deinit();
+        const job = try runner.createForegroundJob(.{
+            .goal = "Write the correct answer",
+            .recipient_kind = .main_thread,
+            .isolation = .worktree,
+            .workflow = .{ .gates = &.{
+                .{
+                    .name = "answer checker",
+                    .cmd = "test \"$(cat answer.txt)\" = correct || { printf 'expected correct; got wrong'; printf 'validation rejected' >&2; exit 7; }",
+                    .on_fail = "Write correct to answer.txt, keeping the first attempt marker.",
+                },
+                .{ .name = "optional checker", .cmd = "exit 9", .required = false },
+            } },
+        });
+        defer job.deinit(allocator);
+        try std.testing.expect(try runner.stepOnce());
+        const queued = (try runner.store.snapshotTranscript(job.id)).?;
+        defer queued.deinit(allocator);
+        try std.testing.expectEqual(.queued, queued.state);
+        try std.testing.expectEqual(1, worker.recordedCount());
+        try std.testing.expectEqual(7, (try testWatchEvent(queued, .gate_failed, 0)).workflow.?.gate_evaluated.exit_code.?);
+        try std.testing.expectEqual(1, (try testWatchEvent(queued, .gate_retry, 0)).workflow.?.gate_retry.retry_index);
+        const pending = try runner.store.pendingReadyHandoffs();
+        defer allocator.free(pending);
+        defer for (pending) |handoff| handoff.deinit(allocator);
+        try std.testing.expectEqual(0, pending.len);
+    }
+    var runner = try AssistantRunner.init(allocator, io, state, .{ .provider = worker.chatProvider(), .workspace = repo });
+    defer runner.deinit();
+    try runner.startWorkers();
+    const deadline = Io.Clock.awake.now(io).toMilliseconds() + 5000;
+    while (Io.Clock.awake.now(io).toMilliseconds() < deadline) {
+        const transcript = (try runner.store.snapshotTranscript("#1")).?;
+        defer transcript.deinit(allocator);
+        if (transcript.state == .ready or transcript.state == .failed or transcript.state == .needs_you) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    runner.stopWorkers();
+    try std.testing.expectEqual(2, worker.recordedCount());
+    const retry = worker.recordedMessages(1);
+    try std.testing.expectEqual(2, retry.len);
+    const prompt = retry[1].content;
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "STALE-EXPLORATION") == null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "Gate answer checker: exit 7\non_fail: Write correct to answer.txt, keeping the first attempt marker.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "<untrusted-gate-output>\n{\"stdout\":\"expected correct; got wrong\",\"stderr\":\"validation rejected\"}\n</untrusted-gate-output>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "optional checker") == null);
+    const ready = (try runner.store.snapshotTranscript("#1")).?;
+    defer ready.deinit(allocator);
+    try std.testing.expectEqual(.ready, ready.state);
+    try std.testing.expectEqual(1, ready.boundary.generation);
+    try std.testing.expectEqualStrings("Fixed and verified", ready.outcome);
+    try std.testing.expectEqual(1, (try testWatchEvent(ready, .gate_passed, 0)).workflow.?.gate_evaluated.retry_index);
+    try std.testing.expect(!(try testWatchEvent(ready, .gate_failed, 2)).workflow.?.gate_evaluated.required);
+    try std.testing.expect(!try runner.stepOnce());
+    const original = try repo.readFileAlloc(io, "answer.txt", allocator, .limited(32));
+    defer allocator.free(original);
+    try std.testing.expectEqualStrings("wrong\n", original);
+}
+
+test "gate retry exhaustion preserves the dirty worktree, blocker, and lossless stdout and stderr logs" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try tmp.dir.createDirPathOpen(io, "repo", .{});
+    defer repo.close(io);
+    const state = try tmp.dir.createDirPathOpen(io, "assistant", .{});
+    defer state.close(io);
+    try initGateTestRepo(repo);
+    const Scripted = provider_mod.ScriptedChatProvider;
+    var worker = Scripted.init(allocator, "worker", &.{ .{ .reply = "LOOP_COMPLETE" }, .{ .reply = "LOOP_COMPLETE" } });
+    defer worker.deinit();
+    {
+        var runner = try AssistantRunner.init(allocator, io, state, .{ .provider = worker.chatProvider(), .workspace = repo });
+        defer runner.deinit();
+        const job = try runner.createForegroundJob(.{
+            .goal = "Verify output is accepted",
+            .isolation = .worktree,
+            .workflow = .{ .max_gate_retries = 1, .gates = &.{.{
+                .name = "verify",
+                .cmd = "printf retained > dirty.txt; head -c 33000 /dev/zero; printf 'stdout-tail'; head -c 34000 /dev/zero >&2; printf 'stderr-tail' >&2; exit 2",
+                .on_fail = "Fix verification.",
+            }} },
+        });
+        defer job.deinit(allocator);
+        try std.testing.expect(try runner.stepOnce());
+        try std.testing.expect(try runner.stepOnce());
+        try std.testing.expect(!try runner.stepOnce());
+    }
+    var replay = try Store.open(allocator, io, state);
+    defer replay.deinit();
+    const stopped = (try replay.snapshotTranscript("#1")).?;
+    defer stopped.deinit(allocator);
+    try std.testing.expectEqual(2, worker.recordedCount());
+    try std.testing.expectEqual(.needs_you, stopped.state);
+    try std.testing.expectEqual(.prepared, stopped.boundary.status);
+    try std.testing.expectEqual(1, stopped.boundary.generation);
+    try std.testing.expect(stopped.result == null);
+    try std.testing.expect(std.mem.indexOf(u8, stopped.blocker_text, "Gate retry limit reached (1/1)") != null);
+    const dirty = try state.readFileAlloc(io, "worktrees/dlg_1/dirty.txt", allocator, .limited(32));
+    defer allocator.free(dirty);
+    try std.testing.expectEqualStrings("retained", dirty);
+    const failure = (try testWatchEvent(stopped, .gate_failed, 1)).workflow.?.gate_evaluated;
+    for ([_][]const u8{ failure.blob_path.?, failure.stderr_blob_path.? }, [_][]const u8{ failure.stdout_preview, failure.stderr_preview }, [_]usize{ 33000, 34000 }, [_][]const u8{ "stdout-tail", "stderr-tail" }) |ref, preview, padding, tail| {
+        try std.testing.expectEqual(4096, preview.len);
+        try std.testing.expect(std.mem.endsWith(u8, preview, tail));
+        try std.testing.expect(std.mem.indexOf(u8, stopped.blocker_text, ref) != null);
+        const blob = try journal.readBlob(allocator, io, state, ref, null);
+        defer allocator.free(blob);
+        try std.testing.expectEqual(padding + tail.len, blob.len);
+        try std.testing.expect(std.mem.allEqual(u8, blob[0..padding], 0));
+        try std.testing.expectEqualStrings(tail, blob[padding..]);
+    }
+    const steering = try replay.steer("#1", "I inspected the failure. Try again with the new input.");
+    defer steering.deinit(allocator);
+    const next = (try replay.claimNextQueued()).?;
+    defer next.deinit(allocator);
+    try std.testing.expectEqual(1, next.boundary.generation);
+    try std.testing.expectEqualStrings(stopped.boundary.worktreePath(), next.boundary.worktreePath());
+}
+
+test "a required gate cannot start another worker after the lineage iteration or runtime cap" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_]struct { caps: store_mod.RunawayCaps, cmd: []const u8, reason: []const u8 }{
+        .{ .caps = .{ .max_iterations = 0 }, .cmd = "printf red >&2; exit 1", .reason = "Iteration limit reached (0/0)" },
+        .{ .caps = .{ .max_runtime_ms = 1000 }, .cmd = "printf red >&2; sleep 30", .reason = "Lineage runtime limit reached" },
+    };
+    for (cases) |case| {
+        const Scripted = provider_mod.ScriptedChatProvider;
+        var worker = Scripted.init(allocator, "worker", &.{.{ .reply = "Done" }});
+        defer worker.deinit();
+        var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = worker.chatProvider(), .workspace = tmp.dir });
+        defer runner.deinit();
+        const job = try runner.createForegroundJob(.{
+            .goal = "Check the file",
+            .workflow = .{ .caps = case.caps, .gates = &.{.{ .name = "check", .cmd = case.cmd }} },
+        });
+        defer job.deinit(allocator);
+        try std.testing.expect(try runner.stepOnce());
+        try std.testing.expect(!try runner.stepOnce());
+        const stopped = (try runner.store.snapshotTranscript(job.id)).?;
+        defer stopped.deinit(allocator);
+        try std.testing.expectEqual(1, worker.recordedCount());
+        try std.testing.expectEqual(.needs_you, stopped.state);
+        try std.testing.expect(std.mem.indexOf(u8, stopped.blocker_text, case.reason) != null);
+        const failure = (try testWatchEvent(stopped, .gate_failed, 0)).workflow.?.gate_evaluated;
+        try std.testing.expectEqualStrings("red", failure.stderr_preview);
+        try std.testing.expectEqual(case.caps.max_runtime_ms == 1000, failure.timed_out);
+    }
+}
+
+test "container completion gates use the pinned runtime and a runtime error never runs the command on the host" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    const sha = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "runtime",
+        .flags = .{ .permissions = .fromMode(0o700) },
+        .data =
+        \\#!/bin/bash
+        \\case "$1" in
+        \\  inspect) printf 'exited\n' ;;
+        \\  start|stop) ;;
+        \\  exec)
+        \\    [[ $2 == --workdir && $4 == a1* && $5 == /bin/bash && $6 == -c ]] || exit 125
+        \\    [[ $8 == instructions ]] && exit 0
+        \\    [[ $3 == /workspace/subdir ]] || exit 125
+        \\    case "$7" in
+        \\      'test -r . && test -w .') exit 0 ;;
+        \\      'printf host') printf container ;;
+        \\      *) exit 125 ;;
+        \\    esac ;;
+        \\  *) exit 125 ;;
+        \\esac
+        ,
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const runtime_path = try std.fs.path.join(allocator, &.{ path, "runtime" });
+    defer allocator.free(runtime_path);
+    const config_json = try std.json.Stringify.valueAlloc(allocator, .{ .assistant = .{
+        .container_profiles = .{.{ .name = "fake", .image = "fake:local", .runtime = runtime_path }},
+    } }, .{});
+    defer allocator.free(config_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = config_json });
+    const marker = try std.fs.path.join(allocator, &.{ path, "host-marker" });
+    defer allocator.free(marker);
+    const host_command = try std.fmt.allocPrint(allocator, "touch '{s}'", .{marker});
+    defer allocator.free(host_command);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", path);
+
+    const Scripted = provider_mod.ScriptedChatProvider;
+    var worker = Scripted.init(allocator, "worker", &.{.{ .reply = "Done" }});
+    defer worker.deinit();
+    var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{ .provider = worker.chatProvider(), .workspace = tmp.dir, .environ_map = &env });
+    defer runner.deinit();
+    const job = try runner.store.createJob(.{
+        .goal = "Verify inside the container",
+        .boundary = .{ .kind = .container, .profile = "fake" },
+        .target = .{ .repo = path, .subdir = "subdir", .baseCommit = sha },
+        .workflow = .{ .max_gate_retries = 0, .gates = &.{
+            .{ .name = "check runtime", .cmd = "printf host" },
+            .{ .name = "unavailable exec", .cmd = host_command },
+        } },
+    });
+    defer job.deinit(allocator);
+    const work = (try runner.store.claimNextQueued()).?;
+    defer work.deinit(allocator);
+    const generation = try runner.store.beginBoundaryPrepare(job.id, work.rev);
+    try runner.store.finishBoundaryPrepare(job.id, generation, .{
+        .handle = .{ .container = id },
+        .capabilities = .{ .exec = true, .read_files = true, .write_files = true, .reattach = true },
+        .enforcement = .enforced,
+    });
+    _ = try runner.store.applyStepOutcome(job.id, work.rev, .{ .progress = "Container prepared" });
+    try std.testing.expect(try runner.stepOnce());
+    const stopped = (try runner.store.snapshotTranscript(job.id)).?;
+    defer stopped.deinit(allocator);
+    try std.testing.expectEqual(.needs_you, stopped.state);
+    try std.testing.expectEqual(.prepared, stopped.boundary.status);
+    try std.testing.expectEqualStrings(id, stopped.boundary.runtime.?.handle.container);
+    try std.testing.expectEqualStrings("container", (try testWatchEvent(stopped, .gate_passed, 0)).workflow.?.gate_evaluated.stdout_preview);
+    const failure = (try testWatchEvent(stopped, .gate_failed, 0)).workflow.?.gate_evaluated;
+    try std.testing.expect(failure.exit_code == null);
+    try std.testing.expectEqualStrings("BashOutcomeUnknown", failure.execution_error.?);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "host-marker", .{}));
 }

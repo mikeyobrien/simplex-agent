@@ -296,6 +296,30 @@ pub fn runCommand(self: *const ToolContext, command: []const u8, cancelled: *con
     });
 }
 
+fn commandLogWorkspace(self: *const ToolContext) !Dir {
+    if (self.backend.state_dir) |dir| return dir;
+    if (self.boundary.kind == .container) return error.ArtifactStoreUnavailable;
+    return self.workspace() orelse Dir.cwd();
+}
+
+pub fn saveCommandLog(self: *const ToolContext, allocator: Allocator, output: []const u8) ![]u8 {
+    return journal.writeBlob(allocator, self.backend.io, try self.commandLogWorkspace(), output);
+}
+
+pub fn readCommandLogTail(self: *const ToolContext, path: []const u8, buffer: []u8) ![]const u8 {
+    if (!journal.isValidBlobPath(path)) return error.InvalidBlobPath;
+    const workspace_dir = try self.commandLogWorkspace();
+    const io = self.backend.io;
+    const simplex = try workspace_dir.openDir(io, journal.simplex_dir_name, .{ .follow_symlinks = false });
+    defer simplex.close(io);
+    const blobs = try simplex.openDir(io, journal.blobs_dir_name, .{ .follow_symlinks = false });
+    defer blobs.close(io);
+    const file = try blobs.openFile(io, path[journal.blob_path_prefix.len..], .{ .follow_symlinks = false, .allow_directory = false });
+    defer file.close(io);
+    const offset = (try file.length(io)) -| buffer.len;
+    return buffer[0..try file.readPositionalAll(io, buffer, offset)];
+}
+
 pub const Execution = container_tools.Execution;
 
 pub fn execute(self: *ToolContext, code: []const u8, call: Execution) codemode.Error!codemode.ExecutionResult {
