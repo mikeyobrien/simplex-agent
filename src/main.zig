@@ -349,6 +349,8 @@ const Runtime = struct {
                 outcome.dirty = true;
             },
             .open_work_list => if (self.assistant_runner != null) {
+                try self.refreshPlacesFromDisk();
+                try self.refreshPlacesFromDisk();
                 try self.app.openWorkList(self.window);
                 outcome.dirty = true;
             },
@@ -374,6 +376,8 @@ const Runtime = struct {
             },
             .delete_word => {
                 if (self.app.isAssistant()) {
+                    try self.refreshPlacesFromDisk();
+                    try self.refreshPlacesFromDisk();
                     try self.app.openWorkList(self.window);
                     outcome.dirty = true;
                 } else if (self.app.deleteWordBackward()) {
@@ -439,6 +443,7 @@ const Runtime = struct {
             if (self.app.refreshDelegations(self.nowMs())) outcome.dirty = true;
         }
         if (try self.worker.pollCompletion(self.session, self.app)) {
+            try self.refreshPlacesFromDisk();
             try self.app.setModelLabel(self.currentModelName());
             if (self.session.use_acp) {
                 if (self.acp_client) |acp| self.app.setEffortLabel(acp.effortName());
@@ -554,6 +559,8 @@ const Runtime = struct {
                 return true;
             },
             .open_work_list, .delete_word => {
+                try self.refreshPlacesFromDisk();
+                try self.refreshPlacesFromDisk();
                 try self.app.openWorkList(self.window);
                 outcome.dirty = true;
                 return true;
@@ -879,8 +886,36 @@ const Runtime = struct {
         }
     }
 
+    fn refreshPlacesFromDisk(self: *Runtime) error{OutOfMemory}!void {
+        if (!self.app.assistant_mode) return;
+        var active_roots: []const []const u8 = &.{};
+        defer self.allocator.free(active_roots);
+        var proj_opt: ?assistant_store_mod.WorkProjection = if (self.assistant_runner) |runner|
+            runner.store.workProjection() catch null
+        else
+            null;
+        defer if (proj_opt) |*p| p.deinit();
+        if (proj_opt) |proj| {
+            active_roots = delegation_ui_mod.buildProjectRoots(self.allocator, proj) catch &.{};
+        }
+        const home = if (self.environ_map) |env| env.get("HOME") else null;
+        const catalog = try places_mod.discover(self.allocator, self.io, .{
+            .assistant_dir = self.assistant_dir_path,
+            .extra_project_roots = active_roots,
+            .launch_cwd = self.launch_cwd orelse self.foreground_path,
+            .home_dir = home,
+        });
+        if (self.app.activeFocusPath()) |focus_path| {
+            if (catalog.findByPath(focus_path) == null) {
+                _ = self.app.clearFocusPlace();
+            }
+        }
+        try self.app.setPlacesCatalog(catalog);
+    }
+
     fn openWorkListErased(ctx: *anyopaque) error{OutOfMemory}!void {
         const self: *Runtime = @ptrCast(@alignCast(ctx));
+        try self.refreshPlacesFromDisk();
         try self.app.openWorkList(self.window);
     }
 
@@ -1348,6 +1383,246 @@ fn runWakeCommand(allocator: std.mem.Allocator, io: std.Io, env: *const std.proc
     });
 }
 
+fn runAreaCommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    flags: cli_mod.AreaFlags,
+) !u8 {
+    const global_dir = try instructions_mod.resolveGlobalDir(allocator, environ_map);
+    defer if (global_dir) |path| allocator.free(path);
+    const assistant_dir = assistant_store_mod.openControlDir(
+        allocator,
+        io,
+        .cwd(),
+        global_dir,
+        flags.assistant_dir orelse environ_map.get("SIMPLEX_ASSISTANT_DIR"),
+    ) catch |err| {
+        try printStderr(io, "Cannot open Assistant directory: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer assistant_dir.close(io);
+
+    var assistant_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const assistant_path_len = try assistant_dir.realPath(io, &assistant_path_buf);
+    const assistant_path = assistant_path_buf[0..assistant_path_len];
+    const home = environ_map.get("HOME");
+
+    switch (flags.action) {
+        .help => {
+            try cli_mod.writeStdout(io, cli_mod.area_usage);
+            return 0;
+        },
+        .list => {
+            const catalog = try places_mod.discover(allocator, io, .{
+                .assistant_dir = assistant_path,
+                .home_dir = home,
+            });
+            defer catalog.deinit(allocator);
+            const out = if (flags.json)
+                try places_mod.formatPlacesJson(allocator, catalog, .area)
+            else
+                try places_mod.formatKindListText(allocator, catalog, .area);
+            defer allocator.free(out);
+            try cli_mod.writeStdout(io, out);
+            return 0;
+        },
+        .show => {
+            const catalog = try places_mod.discover(allocator, io, .{
+                .assistant_dir = assistant_path,
+                .home_dir = home,
+            });
+            defer catalog.deinit(allocator);
+            const found = catalog.findWithKind(flags.target.?, .area) orelse {
+                try printStderr(io, "Area not found: {s}\n", .{flags.target.?});
+                return 1;
+            };
+            const out = if (flags.json)
+                try places_mod.formatSinglePlaceJson(allocator, found)
+            else
+                try places_mod.formatSinglePlaceText(allocator, found);
+            defer allocator.free(out);
+            try cli_mod.writeStdout(io, out);
+            return 0;
+        },
+        .new => {
+            const created_path = places_mod.createArea(allocator, io, assistant_path, flags.target.?, flags.summary) catch |err| switch (err) {
+                error.InvalidSlug => {
+                    try printStderr(io, "Invalid area slug \"{s}\". Use letters, numbers, '-' or '_'.\n", .{flags.target.?});
+                    return 1;
+                },
+                error.AreaAlreadyExists => {
+                    try printStderr(io, "Area already exists: {s}\n", .{flags.target.?});
+                    return 1;
+                },
+                else => {
+                    try printStderr(io, "Could not create area: {s}\n", .{@errorName(err)});
+                    return 1;
+                },
+            };
+            defer allocator.free(created_path);
+            const msg = try std.fmt.allocPrint(allocator, "Created area {s} at {s}\n", .{ flags.target.?, created_path });
+            defer allocator.free(msg);
+            try cli_mod.writeStdout(io, msg);
+            return 0;
+        },
+        .add => {
+            const pinned = places_mod.pinInManifest(allocator, io, assistant_path, .area, flags.target.?, flags.slug, home) catch |err| switch (err) {
+                error.DirectoryNotFound => {
+                    try printStderr(io, "Directory not found: {s}\n", .{flags.target.?});
+                    return 1;
+                },
+                error.InvalidSlug => {
+                    try printStderr(io, "Invalid area slug.\n", .{});
+                    return 1;
+                },
+                else => {
+                    try printStderr(io, "Could not add area: {s}\n", .{@errorName(err)});
+                    return 1;
+                },
+            };
+            defer pinned.deinit(allocator);
+            const msg = try std.fmt.allocPrint(allocator, "Added area {s} -> {s}\n", .{ pinned.slug, pinned.path });
+            defer allocator.free(msg);
+            try cli_mod.writeStdout(io, msg);
+            return 0;
+        },
+        .rm => {
+            const removed = places_mod.removeArea(allocator, io, assistant_path, flags.target.?, flags.delete_files) catch |err| switch (err) {
+                error.InvalidSlug => {
+                    try printStderr(io, "Invalid area slug: {s}\n", .{flags.target.?});
+                    return 1;
+                },
+                error.AreaNotFound => {
+                    try printStderr(io, "Area not found: {s}\n", .{flags.target.?});
+                    return 1;
+                },
+                else => {
+                    try printStderr(io, "Could not remove area: {s}\n", .{@errorName(err)});
+                    return 1;
+                },
+            };
+            defer removed.deinit(allocator);
+            const verb = switch (removed.action) {
+                .unpinned => "Unpinned external area",
+                .archived => "Archived area to",
+                .deleted => "Deleted area",
+            };
+            const msg = try std.fmt.allocPrint(allocator, "{s} {s}\n", .{ verb, removed.path });
+            defer allocator.free(msg);
+            try cli_mod.writeStdout(io, msg);
+            return 0;
+        },
+    }
+}
+
+fn runProjectCommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    flags: cli_mod.ProjectFlags,
+) !u8 {
+    const global_dir = try instructions_mod.resolveGlobalDir(allocator, environ_map);
+    defer if (global_dir) |path| allocator.free(path);
+    const assistant_dir = assistant_store_mod.openControlDir(
+        allocator,
+        io,
+        .cwd(),
+        global_dir,
+        flags.assistant_dir orelse environ_map.get("SIMPLEX_ASSISTANT_DIR"),
+    ) catch |err| {
+        try printStderr(io, "Cannot open Assistant directory: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer assistant_dir.close(io);
+
+    var assistant_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const assistant_path_len = try assistant_dir.realPath(io, &assistant_path_buf);
+    const assistant_path = assistant_path_buf[0..assistant_path_len];
+    const home = environ_map.get("HOME");
+
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = std.Io.Dir.cwd().realPath(io, &cwd_buf) catch 0;
+    const cwd_path: ?[]const u8 = if (cwd_len > 0) cwd_buf[0..cwd_len] else null;
+
+    switch (flags.action) {
+        .help => {
+            try cli_mod.writeStdout(io, cli_mod.project_usage);
+            return 0;
+        },
+        .list => {
+            const catalog = try places_mod.discover(allocator, io, .{
+                .assistant_dir = assistant_path,
+                .launch_cwd = cwd_path,
+                .home_dir = home,
+            });
+            defer catalog.deinit(allocator);
+            const out = if (flags.json)
+                try places_mod.formatPlacesJson(allocator, catalog, .project)
+            else
+                try places_mod.formatKindListText(allocator, catalog, .project);
+            defer allocator.free(out);
+            try cli_mod.writeStdout(io, out);
+            return 0;
+        },
+        .show => {
+            const catalog = try places_mod.discover(allocator, io, .{
+                .assistant_dir = assistant_path,
+                .launch_cwd = cwd_path,
+                .home_dir = home,
+            });
+            defer catalog.deinit(allocator);
+            const found = catalog.findWithKind(flags.target.?, .project) orelse {
+                try printStderr(io, "Project not found: {s}\n", .{flags.target.?});
+                return 1;
+            };
+            const out = if (flags.json)
+                try places_mod.formatSinglePlaceJson(allocator, found)
+            else
+                try places_mod.formatSinglePlaceText(allocator, found);
+            defer allocator.free(out);
+            try cli_mod.writeStdout(io, out);
+            return 0;
+        },
+        .add => {
+            const pinned = places_mod.pinInManifest(allocator, io, assistant_path, .project, flags.target.?, flags.slug, home) catch |err| switch (err) {
+                error.DirectoryNotFound => {
+                    try printStderr(io, "Directory not found: {s}\n", .{flags.target.?});
+                    return 1;
+                },
+                error.InvalidSlug => {
+                    try printStderr(io, "Invalid project slug.\n", .{});
+                    return 1;
+                },
+                else => {
+                    try printStderr(io, "Could not add project: {s}\n", .{@errorName(err)});
+                    return 1;
+                },
+            };
+            defer pinned.deinit(allocator);
+            const msg = try std.fmt.allocPrint(allocator, "Added project {s} -> {s}\n", .{ pinned.slug, pinned.path });
+            defer allocator.free(msg);
+            try cli_mod.writeStdout(io, msg);
+            return 0;
+        },
+        .rm => {
+            const removed = places_mod.unpinFromManifest(allocator, io, assistant_path, .project, flags.target.?) catch |err| {
+                try printStderr(io, "Could not remove project: {s}\n", .{@errorName(err)});
+                return 1;
+            };
+            if (removed) |p| {
+                defer allocator.free(p);
+                const msg = try std.fmt.allocPrint(allocator, "Unpinned project {s} ({s})\n", .{ flags.target.?, p });
+                defer allocator.free(msg);
+                try cli_mod.writeStdout(io, msg);
+                return 0;
+            }
+            try printStderr(io, "Pinned project not found: {s}\n", .{flags.target.?});
+            return 1;
+        },
+    }
+}
+
 fn dispatchNonInteractiveCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1367,6 +1642,28 @@ fn dispatchNonInteractiveCommand(
                 return 1;
             };
             return 0;
+        },
+        .area => {
+            const flags = cli_mod.parseAreaFlags(args[2..]) orelse {
+                try cli_mod.writeStderr(io, cli_mod.area_usage);
+                return 1;
+            };
+            if (flags.action == .help) {
+                try cli_mod.writeStdout(io, cli_mod.area_usage);
+                return 0;
+            }
+            return try runAreaCommand(allocator, io, environ_map, flags);
+        },
+        .project => {
+            const flags = cli_mod.parseProjectFlags(args[2..]) orelse {
+                try cli_mod.writeStderr(io, cli_mod.project_usage);
+                return 1;
+            };
+            if (flags.action == .help) {
+                try cli_mod.writeStdout(io, cli_mod.project_usage);
+                return 0;
+            }
+            return try runProjectCommand(allocator, io, environ_map, flags);
         },
         .mcp_serve => {
             try mcp_recall_server_mod.runStdio(allocator, io, .cwd(), environ_map);
@@ -1658,7 +1955,7 @@ pub fn main(init: std.process.Init) !u8 {
         });
     }
     const places_inventory = if (assistant_mode)
-        try places_mod.formatPromptInventory(allocator, initial_places, null)
+        try places_mod.formatPromptInventoryWithDir(allocator, initial_places, null, assistant_dir_path)
     else
         null;
     defer if (places_inventory) |inv| allocator.free(inv);

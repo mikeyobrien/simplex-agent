@@ -112,10 +112,14 @@ pub const PlaceCatalog = struct {
     }
 
     pub fn find(self: PlaceCatalog, raw_query: []const u8) ?Place {
+        return self.findWithKind(raw_query, null);
+    }
+
+    pub fn findWithKind(self: PlaceCatalog, raw_query: []const u8, forced_kind: ?PlaceKind) ?Place {
         const trimmed = std.mem.trim(u8, raw_query, " \t\r\n");
         if (trimmed.len == 0) return null;
 
-        var wanted_kind: ?PlaceKind = null;
+        var wanted_kind: ?PlaceKind = forced_kind;
         var needle = trimmed;
         if (std.mem.startsWith(u8, trimmed, "area:")) {
             wanted_kind = .area;
@@ -155,6 +159,31 @@ pub const DiscoverOptions = struct {
     extra_project_roots: []const []const u8 = &.{},
     launch_cwd: ?[]const u8 = null,
     home_dir: ?[]const u8 = null,
+};
+
+pub const RemoveAreaAction = enum {
+    unpinned,
+    archived,
+    deleted,
+};
+
+pub const RemoveAreaResult = struct {
+    action: RemoveAreaAction,
+    path: []u8,
+
+    pub fn deinit(self: RemoveAreaResult, allocator: Allocator) void {
+        allocator.free(self.path);
+    }
+};
+
+pub const PinnedPlace = struct {
+    slug: []u8,
+    path: []u8,
+
+    pub fn deinit(self: PinnedPlace, allocator: Allocator) void {
+        allocator.free(self.slug);
+        allocator.free(self.path);
+    }
 };
 
 pub fn isValidSlug(slug: []const u8) bool {
@@ -213,6 +242,141 @@ pub fn createArea(
         } else |_| {}
     } else |_| {}
     return area_dir;
+}
+
+pub fn pinInManifest(
+    allocator: Allocator,
+    io: std.Io,
+    assistant_dir: []const u8,
+    kind: PlaceKind,
+    raw_path: []const u8,
+    slug_opt: ?[]const u8,
+    home_dir: ?[]const u8,
+) !PinnedPlace {
+    const resolved = (try resolveRealDir(allocator, io, raw_path, home_dir)) orelse return error.DirectoryNotFound;
+    errdefer allocator.free(resolved);
+
+    const chosen_slug_slice = if (slug_opt) |s| std.mem.trim(u8, s, " \t\r\n") else std.fs.path.basename(resolved);
+    if (!isValidSlug(chosen_slug_slice)) return error.InvalidSlug;
+
+    try std.Io.Dir.cwd().createDirPath(io, assistant_dir);
+    var manifest = try readManifestEntries(allocator, io, assistant_dir);
+    defer manifest.deinit(allocator);
+
+    const list = if (kind == .area) &manifest.areas else &manifest.projects;
+    var updated = false;
+    for (list.items) |*item| {
+        if (std.ascii.eqlIgnoreCase(item.slug, chosen_slug_slice) or std.mem.eql(u8, item.path, resolved)) {
+            allocator.free(item.slug);
+            allocator.free(item.path);
+            item.slug = try allocator.dupe(u8, chosen_slug_slice);
+            item.path = try allocator.dupe(u8, resolved);
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        const slug_copy = try allocator.dupe(u8, chosen_slug_slice);
+        errdefer allocator.free(slug_copy);
+        const path_copy = try allocator.dupe(u8, resolved);
+        errdefer allocator.free(path_copy);
+        try list.append(allocator, .{ .slug = slug_copy, .path = path_copy });
+    }
+
+    try writeManifestEntries(allocator, io, assistant_dir, manifest);
+
+    const out_slug = try allocator.dupe(u8, chosen_slug_slice);
+    errdefer allocator.free(out_slug);
+    return .{ .slug = out_slug, .path = resolved };
+}
+
+pub fn unpinFromManifest(
+    allocator: Allocator,
+    io: std.Io,
+    assistant_dir: []const u8,
+    kind: PlaceKind,
+    raw_query: []const u8,
+) !?[]u8 {
+    const query = std.mem.trim(u8, raw_query, " \t\r\n");
+    if (query.len == 0) return null;
+
+    var manifest = try readManifestEntries(allocator, io, assistant_dir);
+    defer manifest.deinit(allocator);
+
+    const list = if (kind == .area) &manifest.areas else &manifest.projects;
+    var match_index: ?usize = null;
+    for (list.items, 0..) |item, i| {
+        if (std.ascii.eqlIgnoreCase(item.slug, query) or std.mem.eql(u8, item.path, query)) {
+            match_index = i;
+            break;
+        }
+    }
+    const idx = match_index orelse return null;
+    const removed = list.orderedRemove(idx);
+    allocator.free(removed.slug);
+    errdefer allocator.free(removed.path);
+
+    try writeManifestEntries(allocator, io, assistant_dir, manifest);
+    return removed.path;
+}
+
+pub fn removeArea(
+    allocator: Allocator,
+    io: std.Io,
+    assistant_dir: []const u8,
+    raw_slug: []const u8,
+    delete_files: bool,
+) !RemoveAreaResult {
+    const slug = std.mem.trim(u8, raw_slug, " \t\r\n");
+    if (!isValidSlug(slug)) return error.InvalidSlug;
+
+    if (try unpinFromManifest(allocator, io, assistant_dir, .area, slug)) |unpinned_path| {
+        return .{ .action = .unpinned, .path = unpinned_path };
+    }
+
+    const areas_root = try std.fs.path.join(allocator, &.{ assistant_dir, "areas" });
+    defer allocator.free(areas_root);
+    const area_dir = try std.fs.path.join(allocator, &.{ areas_root, slug });
+    errdefer allocator.free(area_dir);
+
+    var opened = std.Io.Dir.openDirAbsolute(io, area_dir, .{}) catch |err| switch (err) {
+        error.FileNotFound => return error.AreaNotFound,
+        else => return err,
+    };
+    opened.close(io);
+
+    if (delete_files) {
+        var parent = try std.Io.Dir.openDirAbsolute(io, areas_root, .{});
+        defer parent.close(io);
+        try parent.deleteTree(io, slug);
+        return .{ .action = .deleted, .path = area_dir };
+    }
+
+    const archived_root = try std.fs.path.join(allocator, &.{ areas_root, ".archived" });
+    defer allocator.free(archived_root);
+    try std.Io.Dir.cwd().createDirPath(io, archived_root);
+
+    var areas_handle = try std.Io.Dir.openDirAbsolute(io, areas_root, .{});
+    defer areas_handle.close(io);
+    var archived_handle = try std.Io.Dir.openDirAbsolute(io, archived_root, .{});
+    defer archived_handle.close(io);
+
+    var dest_name = try allocator.dupe(u8, slug);
+    errdefer allocator.free(dest_name);
+    var suffix: usize = 1;
+    while (true) {
+        if (archived_handle.access(io, dest_name, .{})) |_| {
+            allocator.free(dest_name);
+            dest_name = try std.fmt.allocPrint(allocator, "{s}-{d}", .{ slug, suffix });
+            suffix += 1;
+        } else |_| break;
+    }
+    defer allocator.free(dest_name);
+
+    try std.Io.Dir.rename(areas_handle, slug, archived_handle, dest_name, io);
+    const archived_path = try std.fs.path.join(allocator, &.{ archived_root, dest_name });
+    allocator.free(area_dir);
+    return .{ .action = .archived, .path = archived_path };
 }
 
 pub fn discover(
@@ -302,21 +466,36 @@ pub fn formatPromptInventory(
     catalog: PlaceCatalog,
     active_focus_slug: ?[]const u8,
 ) error{OutOfMemory}!?[]u8 {
-    if (catalog.places.len == 0) return null;
+    return formatPromptInventoryWithDir(allocator, catalog, active_focus_slug, null);
+}
+
+pub fn formatPromptInventoryWithDir(
+    allocator: Allocator,
+    catalog: PlaceCatalog,
+    active_focus_slug: ?[]const u8,
+    assistant_dir_opt: ?[]const u8,
+) error{OutOfMemory}!?[]u8 {
+    if (catalog.places.len == 0 and assistant_dir_opt == null) return null;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     try out.appendSlice(
         allocator,
-        "## Places (Projects & Areas)\n" ++
-            "Do not assume Place contents upfront. When a request touches a Place, read <path>/AGENTS.md or <path>/skills/<name>/SKILL.md on demand via readFile() in codemode (you can read multiple Places in one Promise.all for cross-domain tasks). " ++
-            "To delegate work to a Place, pass place: \"<slug>\" or its cwd to delegate.start(...).\n",
+        "## Spaces (Areas & Projects)\n" ++
+            "Read <path>/AGENTS.md or <path>/skills/<name>/SKILL.md on demand via readFile() in codemode (you can read multiple Spaces in one Promise.all). " ++
+            "To delegate to a Space, pass place: \"<slug>\" or its cwd to delegate.start(...).\n" ++
+            "Manage Areas and Projects via bash() CLI subcommands: " ++
+            "simplex-agent area list|show|new|add|rm and simplex-agent project list|show|add|rm (pass --json for structured output).\n",
     );
+
+    if (assistant_dir_opt) |dir| {
+        try out.print(allocator, "Assistant state dir: {s} (pass --assistant-dir \"{s}\" if non-default).\n", .{ dir, dir });
+    }
 
     if (active_focus_slug) |focus| {
         if (catalog.find(focus)) |place| {
-            try out.print(allocator, "\nActive soft focus lens: {s} ({s} at {s}). Other Places remain accessible.\n", .{
+            try out.print(allocator, "\nActive soft focus lens: {s} ({s} at {s}). Other Spaces remain accessible.\n", .{
                 place.slug,
                 place.kind.label(),
                 place.path,
@@ -374,7 +553,7 @@ pub fn formatCatalogCard(
     if (catalog.places.len == 0) {
         try out.appendSlice(
             allocator,
-            "No areas or projects discovered yet.\n\nCreate an area with /area new <slug> [summary] (for example /area new homelab Proxmox cluster and backups).",
+            "No areas or projects discovered yet.\n\nCreate an area with /area new <slug> [summary] (or simplex-agent area new <slug>).",
         );
         return try out.toOwnedSlice(allocator);
     }
@@ -401,8 +580,117 @@ pub fn formatCatalogCard(
         try out.appendSlice(allocator, "\n");
     }
 
-    try out.appendSlice(allocator, "Commands: /area new <slug> [summary], /focus <slug>, /focus clear, or Ctrl+T -> Spaces.");
+    try out.appendSlice(allocator, "Commands: /area new|rm, /project add|rm, /focus <slug|clear>, or Ctrl+T -> Spaces.");
     return try out.toOwnedSlice(allocator);
+}
+
+pub fn formatKindListText(
+    allocator: Allocator,
+    catalog: PlaceCatalog,
+    kind: PlaceKind,
+) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    if (catalog.countKind(kind) == 0) {
+        const hint = if (kind == .area)
+            "No areas found. Create one with: simplex-agent area new <slug> --summary \"...\"\n"
+        else
+            "No projects found. Add one with: simplex-agent project add <path>\n";
+        try out.appendSlice(allocator, hint);
+        return try out.toOwnedSlice(allocator);
+    }
+
+    for (catalog.places) |place| {
+        if (place.kind != kind) continue;
+        try appendPlaceCardLine(&out, allocator, place, null);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+pub fn formatSinglePlaceText(allocator: Allocator, place: Place) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    try out.print(allocator, "{s} ({s})\nPath: {s}\n", .{ place.slug, place.kind.label(), place.path });
+    if (place.summary.len > 0) {
+        try out.print(allocator, "Summary: {s}\n", .{place.summary});
+    }
+    try out.print(allocator, "AGENTS.md: {s}\n", .{if (place.has_agents_md) "present" else "missing"});
+    if (place.kind == .project) {
+        try out.print(allocator, "TASKS.md: {s}\n", .{if (place.has_tasks_md) "present" else "missing"});
+    }
+    if (place.skills.len > 0) {
+        try out.appendSlice(allocator, "Skills:\n");
+        for (place.skills) |skill| {
+            if (skill.description.len > 0) {
+                try out.print(allocator, "  - {s}: {s}\n", .{ skill.name, skill.description });
+            } else {
+                try out.print(allocator, "  - {s}\n", .{skill.name});
+            }
+        }
+    } else {
+        try out.appendSlice(allocator, "Skills: none\n");
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+pub fn formatPlacesJson(
+    allocator: Allocator,
+    catalog: PlaceCatalog,
+    kind_filter: ?PlaceKind,
+) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    try out.appendSlice(allocator, "[");
+    var written: usize = 0;
+    for (catalog.places) |place| {
+        if (kind_filter != null and place.kind != kind_filter.?) continue;
+        if (written > 0) try out.appendSlice(allocator, ",");
+        try appendPlaceJson(&out, allocator, place);
+        written += 1;
+    }
+    try out.appendSlice(allocator, "]\n");
+    return try out.toOwnedSlice(allocator);
+}
+
+pub fn formatSinglePlaceJson(allocator: Allocator, place: Place) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try appendPlaceJson(&out, allocator, place);
+    try out.append(allocator, '\n');
+    return try out.toOwnedSlice(allocator);
+}
+
+fn appendPlaceJson(out: *std.ArrayList(u8), allocator: Allocator, place: Place) error{OutOfMemory}!void {
+    try out.appendSlice(allocator, "{\"slug\":");
+    try appendJsonString(out, allocator, place.slug);
+    try out.appendSlice(allocator, ",\"kind\":");
+    try appendJsonString(out, allocator, place.kind.label());
+    try out.appendSlice(allocator, ",\"path\":");
+    try appendJsonString(out, allocator, place.path);
+    try out.appendSlice(allocator, ",\"summary\":");
+    try appendJsonString(out, allocator, place.summary);
+    try out.print(allocator, ",\"has_agents_md\":{s},\"has_tasks_md\":{s},\"skills\":[", .{
+        if (place.has_agents_md) "true" else "false",
+        if (place.has_tasks_md) "true" else "false",
+    });
+    for (place.skills, 0..) |skill, i| {
+        if (i > 0) try out.append(allocator, ',');
+        try out.appendSlice(allocator, "{\"name\":");
+        try appendJsonString(out, allocator, skill.name);
+        try out.appendSlice(allocator, ",\"description\":");
+        try appendJsonString(out, allocator, skill.description);
+        try out.append(allocator, '}');
+    }
+    try out.appendSlice(allocator, "]}");
+}
+
+fn appendJsonString(out: *std.ArrayList(u8), allocator: Allocator, text: []const u8) error{OutOfMemory}!void {
+    const encoded = try std.json.Stringify.valueAlloc(allocator, text, .{});
+    defer allocator.free(encoded);
+    try out.appendSlice(allocator, encoded);
 }
 
 fn appendPlaceCardLine(
@@ -434,9 +722,92 @@ fn appendPlaceCardLine(
 pub fn formatFocusPreamble(allocator: Allocator, place: Place) error{OutOfMemory}![]u8 {
     return std.fmt.allocPrint(
         allocator,
-        "[Soft focus lens: {s} \"{s}\" at {s}. Read its AGENTS.md or skills on demand via readFile() when helpful; all other Places remain accessible.]\n\n",
+        "[Soft focus lens: {s} \"{s}\" at {s}. Read its AGENTS.md or skills on demand via readFile() when helpful; all other Spaces remain accessible.]\n\n",
         .{ place.kind.label(), place.slug, place.path },
     );
+}
+
+const ManifestEntries = struct {
+    areas: std.ArrayList(PinnedPlace) = .empty,
+    projects: std.ArrayList(PinnedPlace) = .empty,
+
+    fn deinit(self: *ManifestEntries, allocator: Allocator) void {
+        for (self.areas.items) |item| item.deinit(allocator);
+        self.areas.deinit(allocator);
+        for (self.projects.items) |item| item.deinit(allocator);
+        self.projects.deinit(allocator);
+    }
+};
+
+fn readManifestEntries(allocator: Allocator, io: std.Io, assistant_dir: []const u8) error{OutOfMemory}!ManifestEntries {
+    var result: ManifestEntries = .{};
+    errdefer result.deinit(allocator);
+
+    const manifest_path = try std.fs.path.join(allocator, &.{ assistant_dir, "places.json" });
+    defer allocator.free(manifest_path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, manifest_path, allocator, .limited(max_places_json_bytes)) catch return result;
+    defer allocator.free(bytes);
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return result;
+    defer parsed.deinit();
+    if (parsed.value != .object) return result;
+
+    const specs = [_]struct { key: []const u8, list: *std.ArrayList(PinnedPlace) }{
+        .{ .key = "areas", .list = &result.areas },
+        .{ .key = "projects", .list = &result.projects },
+    };
+    for (specs) |spec| {
+        const arr_val = parsed.value.object.get(spec.key) orelse continue;
+        if (arr_val != .array) continue;
+        for (arr_val.array.items) |item| {
+            if (item != .object) continue;
+            const path_val = item.object.get("path") orelse continue;
+            if (path_val != .string or path_val.string.len == 0) continue;
+            const slug_raw = if (item.object.get("slug")) |sv|
+                (if (sv == .string and sv.string.len > 0) sv.string else std.fs.path.basename(path_val.string))
+            else
+                std.fs.path.basename(path_val.string);
+            if (slug_raw.len == 0) continue;
+            const slug_copy = try allocator.dupe(u8, slug_raw);
+            errdefer allocator.free(slug_copy);
+            const path_copy = try allocator.dupe(u8, path_val.string);
+            errdefer allocator.free(path_copy);
+            try spec.list.append(allocator, .{ .slug = slug_copy, .path = path_copy });
+        }
+    }
+    return result;
+}
+
+fn writeManifestEntries(allocator: Allocator, io: std.Io, assistant_dir: []const u8, manifest: ManifestEntries) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+
+    try out.appendSlice(allocator, "{\n  \"areas\": [");
+    for (manifest.areas.items, 0..) |item, i| {
+        if (i > 0) try out.appendSlice(allocator, ",");
+        try out.appendSlice(allocator, "\n    {\"slug\": ");
+        try appendJsonString(&out, allocator, item.slug);
+        try out.appendSlice(allocator, ", \"path\": ");
+        try appendJsonString(&out, allocator, item.path);
+        try out.appendSlice(allocator, "}");
+    }
+    if (manifest.areas.items.len > 0) try out.appendSlice(allocator, "\n  ");
+    try out.appendSlice(allocator, "],\n  \"projects\": [");
+    for (manifest.projects.items, 0..) |item, i| {
+        if (i > 0) try out.appendSlice(allocator, ",");
+        try out.appendSlice(allocator, "\n    {\"slug\": ");
+        try appendJsonString(&out, allocator, item.slug);
+        try out.appendSlice(allocator, ", \"path\": ");
+        try appendJsonString(&out, allocator, item.path);
+        try out.appendSlice(allocator, "}");
+    }
+    if (manifest.projects.items.len > 0) try out.appendSlice(allocator, "\n  ");
+    try out.appendSlice(allocator, "]\n}\n");
+
+    var dir = try std.Io.Dir.openDirAbsolute(io, assistant_dir, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "places.json.tmp", .data = out.items });
+    try std.Io.Dir.rename(dir, "places.json.tmp", dir, "places.json", io);
 }
 
 fn isInternalAssistantPath(candidate: []const u8, assistant_dir_opt: ?[]const u8) bool {
@@ -693,11 +1064,8 @@ test "discover finds auto-created areas, places.json entries, lazy skills, and e
     defer allocator.free(ext_agents);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ext_agents, .data = "# Home\nHouse maintenance and vendors.\n" });
 
-    const manifest_path = try std.fs.path.join(allocator, &.{ asst_dir, "places.json" });
-    defer allocator.free(manifest_path);
-    const manifest_json = try std.fmt.allocPrint(allocator, "{{\"areas\":[{{\"slug\":\"home\",\"path\":\"{s}\"}}]}}", .{ext_area_dir});
-    defer allocator.free(manifest_json);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest_path, .data = manifest_json });
+    const pinned = try pinInManifest(allocator, io, asst_dir, .area, ext_area_dir, "home", null);
+    defer pinned.deinit(allocator);
 
     const catalog = try discover(allocator, io, .{
         .assistant_dir = asst_dir,
@@ -717,15 +1085,21 @@ test "discover finds auto-created areas, places.json entries, lazy skills, and e
     try std.testing.expect(catalog.find("area:homelab") != null);
     try std.testing.expect(catalog.findByPath(created_path) != null);
 
-    const prompt = (try formatPromptInventory(allocator, catalog, "homelab")).?;
+    const prompt = (try formatPromptInventoryWithDir(allocator, catalog, "homelab", asst_dir)).?;
     defer allocator.free(prompt);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "homelab") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "[skills: backup-check]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prompt, "Active soft focus lens: homelab") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "simplex-agent area list|show|new|add|rm") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "SECRET_SKILL_BODY_SHOULD_NOT_BE_IN_TIER0_PROMPT") == null);
+
+    const json = try formatPlacesJson(allocator, catalog, .area);
+    defer allocator.free(json);
+    var parsed_json = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed_json.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed_json.value.array.items.len);
 }
 
-test "createArea rejects invalid slugs and prevents clobbering existing areas" {
+test "createArea, removeArea archive/delete, and pin/unpin protect external directories" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -736,10 +1110,38 @@ test "createArea rejects invalid slugs and prevents clobbering existing areas" {
     const root_len = try tmp.dir.realPath(io, &root_buf);
     const root = root_buf[0..root_len];
 
-    try std.testing.expectError(error.InvalidSlug, createArea(allocator, io, root, "../escape", null));
-    try std.testing.expectError(error.InvalidSlug, createArea(allocator, io, root, "", null));
+    const asst_dir = try std.fs.path.join(allocator, &.{ root, "assistant" });
+    defer allocator.free(asst_dir);
+    const ext_dir = try std.fs.path.join(allocator, &.{ root, "external-vault" });
+    defer allocator.free(ext_dir);
+    try std.Io.Dir.cwd().createDirPath(io, asst_dir);
+    try std.Io.Dir.cwd().createDirPath(io, ext_dir);
 
-    const created = try createArea(allocator, io, root, "finances", "Taxes and budgets");
+    try std.testing.expectError(error.InvalidSlug, createArea(allocator, io, asst_dir, "../escape", null));
+    try std.testing.expectError(error.InvalidSlug, createArea(allocator, io, asst_dir, "", null));
+
+    const created = try createArea(allocator, io, asst_dir, "finances", "Taxes and budgets");
     defer allocator.free(created);
-    try std.testing.expectError(error.AreaAlreadyExists, createArea(allocator, io, root, "finances", "Overwrite"));
+    try std.testing.expectError(error.AreaAlreadyExists, createArea(allocator, io, asst_dir, "finances", "Overwrite"));
+
+    const archived = try removeArea(allocator, io, asst_dir, "finances", false);
+    defer archived.deinit(allocator);
+    try std.testing.expectEqual(RemoveAreaAction.archived, archived.action);
+
+    const after_archive = try discover(allocator, io, .{ .assistant_dir = asst_dir });
+    defer after_archive.deinit(allocator);
+    try std.testing.expect(after_archive.find("finances") == null);
+
+    const pinned = try pinInManifest(allocator, io, asst_dir, .area, ext_dir, "vault", null);
+    defer pinned.deinit(allocator);
+    const unpinned = try removeArea(allocator, io, asst_dir, "vault", true);
+    defer unpinned.deinit(allocator);
+    try std.testing.expectEqual(RemoveAreaAction.unpinned, unpinned.action);
+    try std.Io.Dir.cwd().access(io, ext_dir, .{});
+
+    const proj_pin = try pinInManifest(allocator, io, asst_dir, .project, ext_dir, "ext-proj", null);
+    defer proj_pin.deinit(allocator);
+    const removed_proj = (try unpinFromManifest(allocator, io, asst_dir, .project, "ext-proj")).?;
+    defer allocator.free(removed_proj);
+    try std.Io.Dir.cwd().access(io, ext_dir, .{});
 }

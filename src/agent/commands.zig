@@ -94,6 +94,7 @@ pub const Command = union(enum) {
     learn: ?[]const u8,
     area: []const u8,
     areas,
+    project: []const u8,
     focus: ?[]const u8,
     delegate: []const u8,
     wake: []const u8,
@@ -238,6 +239,7 @@ const CommandName = enum {
     learn,
     area,
     areas,
+    project,
     focus,
     delegate,
     wake,
@@ -286,8 +288,9 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .skill, .args = "<name> [prompt]", .description = "Invoke a SKILL.md skill directly (also /skill:<name>)" },
     .{ .name = .learn, .args = "[prompt]", .description = "Create or update a SKILL.md skill (no prompt: distill this session)" },
     .{ .name = .delegate, .args = "<goal>", .description = "Start a background delegation", .assistant_only = true },
-    .{ .name = .area, .args = "new <slug> [summary] | list", .description = "Create or list ongoing Assistant areas", .assistant_only = true },
+    .{ .name = .area, .args = "new <slug> [summary] | add <path> [slug] | rm <slug> | list", .description = "Manage ongoing Assistant areas", .assistant_only = true },
     .{ .name = .areas, .description = "List all Assistant areas and projects (Spaces)", .aliases = &.{"spaces"}, .assistant_only = true },
+    .{ .name = .project, .args = "add <path> [slug] | rm <slug> | list", .description = "Pin, unpin, or list Assistant projects", .assistant_only = true },
     .{ .name = .focus, .args = "[place | clear]", .description = "Set or clear the soft focus lens on an area or project", .assistant_only = true },
     .{ .name = .wake, .args = "<duration|time> <goal> | list | now | snooze | watch | drop", .description = "Schedule or manage wakes", .assistant_only = true },
     .{ .name = .handoff, .args = "<goal>", .description = "Schedule an immediate fresh-context handoff", .assistant_only = true },
@@ -393,6 +396,7 @@ pub fn parse(input: []const u8) ?Command {
         .learn => .{ .learn = optional_arg },
         .area => .{ .area = arg },
         .areas => .areas,
+        .project => .{ .project = arg },
         .focus => .{ .focus = optional_arg },
         .delegate => .{ .delegate = arg },
         .wake => .{ .wake = arg },
@@ -553,6 +557,7 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
         .learn => |request| return executeLearnCommand(ctx, raw_input, request),
         .area => |arg| try executeAreaCommand(ctx, arg),
         .areas => try executeAreasCommand(ctx),
+        .project => |arg| try executeProjectCommand(ctx, arg),
         .focus => |arg| try executeFocusCommand(ctx, arg),
         .delegate => |goal| try executeDelegateCommand(ctx, goal),
         .wake => |arg| try executeWakeCommand(ctx, arg),
@@ -1201,8 +1206,68 @@ fn executeAreaCommand(ctx: Context, raw_arg: []const u8) error{OutOfMemory}!void
         try executeAreasCommand(ctx);
         return;
     };
+    if (std.ascii.eqlIgnoreCase(sub, "add")) {
+        const dir_arg = it.next() orelse {
+            try ctx.app.appendNotice("Usage: /area add <path> [slug]");
+            return;
+        };
+        const slug_opt = it.next();
+        const io = ctx.io orelse {
+            try ctx.app.appendNotice("Cannot add area: filesystem I/O unavailable.");
+            return;
+        };
+        const asst_dir = ctx.assistant_dir_path orelse {
+            try ctx.app.appendNotice("Cannot add area: Assistant state directory unavailable.");
+            return;
+        };
+        const home = if (ctx.environ_map) |env| env.get("HOME") else null;
+        const pinned = places_mod.pinInManifest(ctx.allocator, io, asst_dir, .area, dir_arg, slug_opt, home) catch |err| {
+            try appendFormatted(ctx, "Could not add area: {s}", .{@errorName(err)});
+            return;
+        };
+        defer pinned.deinit(ctx.allocator);
+        if (try refreshPlacesCatalog(ctx)) |catalog| try ctx.app.setPlacesCatalog(catalog);
+        try appendFormatted(ctx, "Added external area \"{s}\" -> {s}", .{ pinned.slug, pinned.path });
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(sub, "rm")) {
+        const slug = it.next() orelse {
+            try ctx.app.appendNotice("Usage: /area rm <slug>");
+            return;
+        };
+        const io = ctx.io orelse {
+            try ctx.app.appendNotice("Cannot remove area: filesystem I/O unavailable.");
+            return;
+        };
+        const asst_dir = ctx.assistant_dir_path orelse {
+            try ctx.app.appendNotice("Cannot remove area: Assistant state directory unavailable.");
+            return;
+        };
+        const removed = places_mod.removeArea(ctx.allocator, io, asst_dir, slug, false) catch |err| switch (err) {
+            error.AreaNotFound => {
+                try appendFormatted(ctx, "Area \"{s}\" not found.", .{slug});
+                return;
+            },
+            else => {
+                try appendFormatted(ctx, "Could not remove area \"{s}\": {s}", .{ slug, @errorName(err) });
+                return;
+            },
+        };
+        defer removed.deinit(ctx.allocator);
+        if (ctx.app.activeFocusSlug()) |cur| {
+            if (std.ascii.eqlIgnoreCase(cur, slug)) _ = ctx.app.clearFocusPlace();
+        }
+        if (try refreshPlacesCatalog(ctx)) |catalog| try ctx.app.setPlacesCatalog(catalog);
+        const verb = switch (removed.action) {
+            .unpinned => "Unpinned external area",
+            .archived => "Archived area to",
+            .deleted => "Deleted area",
+        };
+        try appendFormatted(ctx, "{s} {s}", .{ verb, removed.path });
+        return;
+    }
     if (!std.ascii.eqlIgnoreCase(sub, "new")) {
-        try ctx.app.appendNotice("Usage: /area new <slug> [summary]  or  /area list");
+        try ctx.app.appendNotice("Usage: /area new <slug> [summary] | add <path> [slug] | rm <slug> | list");
         return;
     }
 
@@ -1250,6 +1315,66 @@ fn executeAreaCommand(ctx: Context, raw_arg: []const u8) error{OutOfMemory}!void
         "Created area \"{s}\" at {s}\n- Briefing: {s}/AGENTS.md\n- Skills:   {s}/skills/\n\nUse /focus {s} or Ctrl+T -> Spaces to inspect.",
         .{ slug, created_path, created_path, created_path, slug },
     );
+}
+
+fn executeProjectCommand(ctx: Context, raw_arg: []const u8) error{OutOfMemory}!void {
+    if (!ctx.app.assistant_mode) {
+        try ctx.app.appendNotice("Projects are managed in Assistant mode (run simplex-agent assistant).");
+        return;
+    }
+    const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
+    if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "list")) {
+        try executeAreasCommand(ctx);
+        return;
+    }
+    var it = std.mem.tokenizeAny(u8, trimmed, " \t");
+    const sub = it.next() orelse {
+        try executeAreasCommand(ctx);
+        return;
+    };
+    const io = ctx.io orelse {
+        try ctx.app.appendNotice("Filesystem I/O unavailable.");
+        return;
+    };
+    const asst_dir = ctx.assistant_dir_path orelse {
+        try ctx.app.appendNotice("Assistant state directory unavailable.");
+        return;
+    };
+    if (std.ascii.eqlIgnoreCase(sub, "add")) {
+        const dir_arg = it.next() orelse {
+            try ctx.app.appendNotice("Usage: /project add <path> [slug]");
+            return;
+        };
+        const slug_opt = it.next();
+        const home = if (ctx.environ_map) |env| env.get("HOME") else null;
+        const pinned = places_mod.pinInManifest(ctx.allocator, io, asst_dir, .project, dir_arg, slug_opt, home) catch |err| {
+            try appendFormatted(ctx, "Could not add project: {s}", .{@errorName(err)});
+            return;
+        };
+        defer pinned.deinit(ctx.allocator);
+        if (try refreshPlacesCatalog(ctx)) |catalog| try ctx.app.setPlacesCatalog(catalog);
+        try appendFormatted(ctx, "Pinned project \"{s}\" -> {s}", .{ pinned.slug, pinned.path });
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(sub, "rm")) {
+        const slug = it.next() orelse {
+            try ctx.app.appendNotice("Usage: /project rm <slug>");
+            return;
+        };
+        const removed = places_mod.unpinFromManifest(ctx.allocator, io, asst_dir, .project, slug) catch |err| {
+            try appendFormatted(ctx, "Could not unpin project \"{s}\": {s}", .{ slug, @errorName(err) });
+            return;
+        };
+        if (removed) |p| {
+            defer ctx.allocator.free(p);
+            if (try refreshPlacesCatalog(ctx)) |catalog| try ctx.app.setPlacesCatalog(catalog);
+            try appendFormatted(ctx, "Unpinned project \"{s}\" ({s})", .{ slug, p });
+            return;
+        }
+        try appendFormatted(ctx, "Pinned project \"{s}\" not found.", .{slug});
+        return;
+    }
+    try ctx.app.appendNotice("Usage: /project add <path> [slug] | rm <slug> | list");
 }
 
 fn executeFocusCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!void {
