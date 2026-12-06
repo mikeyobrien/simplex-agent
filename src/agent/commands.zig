@@ -67,6 +67,7 @@ pub const McpAction = union(enum) {
 pub const Command = union(enum) {
     help,
     clear,
+    new: ?[]const u8,
     quit,
     status,
     login,
@@ -96,7 +97,6 @@ pub const Command = union(enum) {
     areas,
     project: []const u8,
     focus: ?[]const u8,
-    fresh: ?[]const u8,
     recap: ?[]const u8,
     delegate: []const u8,
     wake: []const u8,
@@ -222,6 +222,7 @@ pub const Context = struct {
 const CommandName = enum {
     help,
     clear,
+    new,
     layout,
     thinking,
     @"show-tools",
@@ -243,7 +244,6 @@ const CommandName = enum {
     areas,
     project,
     focus,
-    fresh,
     recap,
     delegate,
     wake,
@@ -273,7 +273,8 @@ pub const CommandSpec = struct {
 
 pub const command_registry = [_]CommandSpec{
     .{ .name = .help, .description = "Show available commands", .aliases = &.{"?"} },
-    .{ .name = .clear, .description = "Clear transcript and start a fresh conversation", .aliases = &.{"new"} },
+    .{ .name = .clear, .description = "Clear transcript and reset model context" },
+    .{ .name = .new, .args = "[space]", .description = "Start a new model context in place (keeps scrollback; optional Space focus)" },
     .{ .name = .layout, .args = "[mode]", .description = "Show or switch layout (plain, clauses, codeshape, calm)" },
     .{ .name = .thinking, .args = "[on|off]", .description = "Toggle or set model thinking display", .aliases = &.{"reasoning"} },
     .{ .name = .@"show-tools", .args = "[true|false]", .description = "Toggle or set nested codemode tool cards (default: hidden)" },
@@ -295,8 +296,7 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .area, .args = "new <slug> [summary] | add <path> [slug] | rm <slug> | list", .description = "Manage ongoing Assistant areas", .assistant_only = true },
     .{ .name = .areas, .description = "List all Assistant areas and projects (Spaces)", .aliases = &.{"spaces"}, .assistant_only = true },
     .{ .name = .project, .args = "add <path> [slug] | rm <slug> | list", .description = "Pin, unpin, or list Assistant projects", .assistant_only = true },
-    .{ .name = .focus, .args = "[space | clear] [--fresh]", .description = "Set or clear the soft focus lens (--fresh resets model context in place)", .assistant_only = true },
-    .{ .name = .fresh, .args = "[space]", .description = "Reset model context in place without clearing chat scrollback (optional Space focus)" },
+    .{ .name = .focus, .args = "[space | clear] [--new]", .description = "Set or clear the soft focus lens (--new resets model context in place)", .assistant_only = true },
     .{ .name = .recap, .args = "[space | global]", .description = "Summarize where you left off for an area, project, or globally" },
     .{ .name = .wake, .args = "<duration|time> <goal> | list | now | snooze | watch | drop", .description = "Schedule or manage wakes", .assistant_only = true },
     .{ .name = .handoff, .args = "<goal>", .description = "Schedule an immediate fresh-context handoff", .assistant_only = true },
@@ -365,6 +365,7 @@ pub fn parse(input: []const u8) ?Command {
     return switch (lookupCommand(name) orelse return .{ .unknown = name }) {
         .help => .help,
         .clear => .clear,
+        .new => .{ .new = optional_arg },
         .quit => .quit,
         .status => .status,
         .login => .login,
@@ -404,7 +405,6 @@ pub fn parse(input: []const u8) ?Command {
         .areas => .areas,
         .project => .{ .project = arg },
         .focus => .{ .focus = optional_arg },
-        .fresh => .{ .fresh = optional_arg },
         .recap => .{ .recap = optional_arg },
         .delegate => .{ .delegate = arg },
         .wake => .{ .wake = arg },
@@ -496,17 +496,10 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
     switch (command) {
         .help => try ctx.app.appendEntry(.literal, if (ctx.assistant_runner != null) assistant_help_text else help_text),
         .clear => {
-            ctx.session.clearHistory();
+            resetModelContextInPlace(ctx);
             ctx.app.clearTranscript();
-            if (ctx.session.journal) |journal| {
-                journal.prepareNewSession(.{
-                    .provider = ctx.provider_name,
-                    .model = ctx.model_name,
-                    .effort = (ctx.session.reasoning_effort orelse config_mod.default_effort).name(),
-                    .layout = ctx.app.layout_mode.name(),
-                }) catch {};
-            }
         },
+        .new => |arg| try executeNewCommand(ctx, arg),
         .quit => return .quit,
         .status => try executeStatusCommand(ctx),
         .login => try executeLoginCommand(ctx),
@@ -567,7 +560,6 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
         .areas => try executeAreasCommand(ctx),
         .project => |arg| try executeProjectCommand(ctx, arg),
         .focus => |arg| try executeFocusCommand(ctx, arg),
-        .fresh => |arg| try executeFreshCommand(ctx, arg),
         .recap => |arg| return executeRecapCommand(ctx, raw_input, arg),
         .delegate => |goal| try executeDelegateCommand(ctx, goal),
         .wake => |arg| try executeWakeCommand(ctx, arg),
@@ -1410,9 +1402,9 @@ fn executeFocusCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!
     const raw = maybe_arg orelse {
         if (ctx.app.activeFocusSlug()) |slug| {
             const p = ctx.app.activeFocusPath() orelse "";
-            try appendFormatted(ctx, "Active focus lens: {s} ({s}). Run /focus clear to remove, or /fresh to pivot context in place.", .{ slug, p });
+            try appendFormatted(ctx, "Active focus lens: {s} ({s}). Run /focus clear to remove, or /new to pivot context in place.", .{ slug, p });
         } else {
-            try ctx.app.appendNotice("No active focus lens. Run /focus <slug> [--fresh] (see /areas) or press f in Ctrl+T -> Spaces.");
+            try ctx.app.appendNotice("No active focus lens. Run /focus <slug> [--new] (see /areas) or press f in Ctrl+T -> Spaces.");
         }
         return;
     };
@@ -1421,21 +1413,21 @@ fn executeFocusCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!
     var target_token: ?[]const u8 = null;
     var it = std.mem.tokenizeAny(u8, raw, " \t\r\n");
     while (it.next()) |tok| {
-        if (std.ascii.eqlIgnoreCase(tok, "--fresh") or std.ascii.eqlIgnoreCase(tok, "-f")) {
+        if (std.ascii.eqlIgnoreCase(tok, "--new") or std.ascii.eqlIgnoreCase(tok, "-n")) {
             fresh = true;
         } else if (target_token == null) {
             target_token = tok;
         } else {
-            try ctx.app.appendNotice("Usage: /focus [space | clear] [--fresh]");
+            try ctx.app.appendNotice("Usage: /focus [space | clear] [--new]");
             return;
         }
     }
 
     const trimmed = target_token orelse {
         if (fresh) {
-            try executeFreshCommand(ctx, null);
+            try executeNewCommand(ctx, null);
         } else {
-            try ctx.app.appendNotice("Usage: /focus [space | clear] [--fresh]");
+            try ctx.app.appendNotice("Usage: /focus [space | clear] [--new]");
         }
         return;
     };
@@ -1444,7 +1436,7 @@ fn executeFocusCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!
         const had = ctx.app.clearFocusPlace();
         if (fresh) {
             resetModelContextInPlace(ctx);
-            try ctx.app.appendNotice("── fresh context · focus cleared (transcript & recall preserved) ──");
+            try ctx.app.appendNotice("── new context · focus cleared (transcript & recall preserved) ──");
         } else if (had) {
             try ctx.app.appendNotice("Cleared soft focus lens.");
         } else {
@@ -1474,7 +1466,7 @@ fn executeFocusCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!
         resetModelContextInPlace(ctx);
         try appendFormatted(
             ctx,
-            "── fresh context · lens:{s} ({s}) — transcript & recall preserved ──",
+            "── new context · lens:{s} ({s}) — transcript & recall preserved ──",
             .{ slug_copy, kind_label },
         );
     } else {
@@ -1486,19 +1478,19 @@ fn executeFocusCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!
     }
 }
 
-fn executeFreshCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!void {
+fn executeNewCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!void {
     if (maybe_arg) |raw| {
         const trimmed = std.mem.trim(u8, raw, " \t\r\n");
         if (trimmed.len > 0) {
             if (!ctx.app.assistant_mode) {
                 resetModelContextInPlace(ctx);
-                try ctx.app.appendNotice("── fresh context (transcript & recall preserved) ──");
+                try ctx.app.appendNotice("── new context (transcript & recall preserved) ──");
                 return;
             }
             if (std.ascii.eqlIgnoreCase(trimmed, "clear") or std.ascii.eqlIgnoreCase(trimmed, "none") or std.ascii.eqlIgnoreCase(trimmed, "global")) {
                 _ = ctx.app.clearFocusPlace();
                 resetModelContextInPlace(ctx);
-                try ctx.app.appendNotice("── fresh context · global (transcript & recall preserved) ──");
+                try ctx.app.appendNotice("── new context · global (transcript & recall preserved) ──");
                 return;
             }
             const catalog = (try refreshPlacesCatalog(ctx)) orelse {
@@ -1520,7 +1512,7 @@ fn executeFreshCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!
             resetModelContextInPlace(ctx);
             try appendFormatted(
                 ctx,
-                "── fresh context · lens:{s} ({s}) — transcript & recall preserved ──",
+                "── new context · lens:{s} ({s}) — transcript & recall preserved ──",
                 .{ slug_copy, kind_label },
             );
             return;
@@ -1529,9 +1521,9 @@ fn executeFreshCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!
 
     resetModelContextInPlace(ctx);
     if (ctx.app.activeFocusSlug()) |slug| {
-        try appendFormatted(ctx, "── fresh context · lens:{s} (transcript & recall preserved) ──", .{slug});
+        try appendFormatted(ctx, "── new context · lens:{s} (transcript & recall preserved) ──", .{slug});
     } else {
-        try ctx.app.appendNotice("── fresh context (transcript & recall preserved) ──");
+        try ctx.app.appendNotice("── new context (transcript & recall preserved) ──");
     }
 }
 
@@ -2555,7 +2547,7 @@ test "parses slash commands case-insensitively and leaves regular prompts untouc
     try std.testing.expectEqual(Command.help, parse("/help").?);
     try std.testing.expectEqual(Command.help, parse(" /? ").?);
     try std.testing.expectEqual(Command.clear, parse("/CLEAR").?);
-    try std.testing.expectEqual(Command.clear, parse("/new").?);
+    try std.testing.expectEqual(Command{ .new = null }, parse("/new").?);
     try std.testing.expectEqual(Command.quit, parse("/quit").?);
     try std.testing.expectEqual(Command.quit, parse("/exit").?);
     try std.testing.expectEqual(Command.status, parse("/status").?);
@@ -3402,7 +3394,7 @@ test "/new and /clear drop forked session context without minting a session file
         .instruction_paths = &sample_paths,
         .io = io,
     };
-    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/new")));
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/clear")));
 
     try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.entryCount());
@@ -3502,7 +3494,7 @@ test "documented slash commands and aliases parse, and help lists delegation com
     try std.testing.expect(std.mem.indexOf(u8, help_text, "\n  /work ") == null);
     try std.testing.expect(std.mem.indexOf(u8, assistant_help_text, "\n  /work ") != null);
     try std.testing.expectEqual(Command.help, parse("/?").?);
-    try std.testing.expectEqual(Command.clear, parse("/new").?);
+    try std.testing.expectEqual(Command{ .new = null }, parse("/new").?);
 }
 
 fn expectCommandOutput(ctx: Context, command: []const u8, expected: []const u8) !void {
@@ -3730,7 +3722,7 @@ test "/area new, /areas, /focus, and area-scoped /learn manage ongoing areas wit
     try std.testing.expect(app.activeFocusSlug() == null);
 }
 
-test "/fresh, /focus --fresh, and /recap keep one transcript while resetting model context or summarizing Spaces" {
+test "/new, /focus --new, and /recap keep one transcript while resetting model context or summarizing Spaces" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -3767,7 +3759,7 @@ test "/fresh, /focus --fresh, and /recap keep one transcript while resetting mod
     };
 
     try expectCommandOutput(ctx, "/area new homelab Proxmox cluster", "Created area \"homelab\"");
-    try expectCommandOutput(ctx, "/focus homelab --fresh", "fresh context · lens:homelab");
+    try expectCommandOutput(ctx, "/focus homelab --new", "new context · lens:homelab");
     try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
     try std.testing.expect(app.entryCount() > prior_entries);
     try std.testing.expectEqualStrings("homelab", app.activeFocusSlug().?);
@@ -3787,7 +3779,7 @@ test "/fresh, /focus --fresh, and /recap keep one transcript while resetting mod
     try expectCommandOutput(ctx, "/recap nonexistent", "Unknown area or project \"nonexistent\"");
 
     try session.history.append(allocator, try @import("chat.zig").OwnedMessage.create(allocator, .user, try allocator.dupe(u8, "more context"), &.{}, null, null));
-    try expectCommandOutput(ctx, "/fresh global", "fresh context · global");
+    try expectCommandOutput(ctx, "/new global", "new context · global");
     try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
     try std.testing.expect(app.activeFocusSlug() == null);
 }
