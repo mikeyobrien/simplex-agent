@@ -37,6 +37,7 @@ const mcp_stdio_mod = @import("mcp/transport_stdio.zig");
 const metrics_mod = @import("metrics.zig");
 const openai_compat_mod = @import("providers/openai_compat.zig");
 const assistant_e2e_mod = @import("assistant/e2e_test.zig");
+const os_timer = @import("assistant/os_timer.zig");
 const assistant_runner_mod = @import("assistant/runner.zig");
 const assistant_store_mod = @import("assistant/store.zig");
 const provider_mod = @import("providers/provider.zig");
@@ -1222,12 +1223,70 @@ fn composeSystemPrompt(
     return try prompt_buf.toOwnedSlice(allocator);
 }
 
+fn runWakeCommand(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, flags: cli_mod.WakeFlags) !void {
+    if (flags.action == .uninstall) return os_timer.uninstall(allocator, io, env, flags.unit_dir);
+
+    const global_dir = try instructions_mod.resolveGlobalDir(allocator, env);
+    defer if (global_dir) |path| allocator.free(path);
+    const assistant_dir = try assistant_store_mod.openControlDir(allocator, io, .cwd(), global_dir, flags.assistant_dir orelse env.get("SIMPLEX_ASSISTANT_DIR"));
+    defer assistant_dir.close(io);
+    if (flags.action == .install) {
+        const executable = try std.process.executablePathAlloc(io, allocator);
+        defer allocator.free(executable);
+        var assistant_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const assistant_path_len = try assistant_dir.realPath(io, &assistant_path_buf);
+        return os_timer.install(allocator, io, env, flags.unit_dir, .{
+            .executable = executable,
+            .assistant_path = assistant_path_buf[0..assistant_path_len],
+            .global_path = global_dir,
+            .interval_seconds = flags.interval_seconds orelse os_timer.default_interval_seconds,
+        });
+    }
+
+    var store = (try assistant_store_mod.Store.openScheduler(allocator, io, assistant_dir)) orelse return;
+    var store_transferred = false;
+    defer if (!store_transferred) store.deinit();
+    const config = try config_mod.load(allocator, io, .{ .global_dir = global_dir });
+    defer config.deinit(allocator);
+    const max_workers = try cli_mod.resolveMaxWorkers(.{}, env, &config);
+    const auth_path = chatgpt_oauth_mod.resolveAuthPath(allocator, env) catch null;
+    defer if (auth_path) |path| allocator.free(path);
+    const executable = try std.process.executablePathAlloc(io, allocator);
+    defer allocator.free(executable);
+    store_transferred = true;
+    try os_timer.runDue(allocator, io, store, .{
+        .assistant_dir = assistant_dir,
+        .workspace = assistant_dir,
+        .environ_map = env,
+        .native_workers = .{ .environ_map = env, .global_dir = global_dir, .auth_path = auth_path },
+        .acp_workers = .{ .executable = executable, .binary = env.get("SIMPLEX_AGY_BIN") orelse "agy" },
+        .max_workers = max_workers,
+        .container_profiles = config.container_profiles,
+        .remote_profiles = config.remote_profiles,
+    });
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const allocator = std.heap.c_allocator;
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const command = cli_mod.parseCliCommand(args);
+    if (command == .wake) {
+        var err_buf: [512]u8 = undefined;
+        var writer = std.Io.File.stderr().writer(io, &err_buf);
+        const flags = cli_mod.parseWakeFlags(args[2..]) orelse {
+            try writer.interface.writeAll(cli_mod.wake_usage);
+            try writer.interface.flush();
+            return 1;
+        };
+        runWakeCommand(allocator, io, init.environ_map, flags) catch |err| {
+            try writer.interface.print("Wake command failed: {s}\n", .{@errorName(err)});
+            try writer.interface.flush();
+            return 1;
+        };
+        return 0;
+    }
     if (command == .mcp_serve) {
         try mcp_recall_server_mod.runStdio(allocator, io, .cwd(), init.environ_map);
         return 0;

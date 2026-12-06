@@ -178,6 +178,7 @@ pub fn loadOAuthConfig(environ_map: *const std.process.Environ.Map) chatgpt_oaut
 pub const CliCommand = enum {
     chat,
     assistant,
+    wake,
     invalid_assistant_args,
     invalid_max_workers,
     config,
@@ -229,6 +230,10 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
         if (rest.len == 1 and (hasFlag(rest, "--help") or hasFlag(rest, "-h"))) return .help;
         if (parseChatFlags(rest) != null) return .assistant;
         return if (hasInvalidMaxWorkersFlag(rest)) .invalid_max_workers else .invalid_assistant_args;
+    }
+    if (std.mem.eql(u8, first, "wake")) {
+        if (args.len == 3 and (hasFlag(args[2..], "--help") or hasFlag(args[2..], "-h"))) return .help;
+        return .wake;
     }
     if (std.mem.eql(u8, first, "config")) return .config;
     if (std.mem.eql(u8, first, "mcp")) {
@@ -284,6 +289,55 @@ fn consumeFlagValue(args: []const [:0]const u8, index: *usize, flag_name: []cons
     return null;
 }
 
+pub const wake_usage =
+    \\Usage:
+    \\  simplex-agent wake --due [--assistant-dir <dir>]
+    \\  simplex-agent wake install-timer [--assistant-dir <dir>] [--interval <seconds>] [--unit-dir <dir>]
+    \\  simplex-agent wake uninstall-timer [--unit-dir <dir>]
+    \\  --unit-dir writes/removes files only; does not contact the system timer manager.
+    \\
+;
+
+pub const WakeFlags = struct {
+    action: enum { due, install, uninstall },
+    assistant_dir: ?[]const u8 = null,
+    unit_dir: ?[]const u8 = null,
+    interval_seconds: ?u32 = null,
+};
+
+pub fn parseWakeFlags(args: []const [:0]const u8) ?WakeFlags {
+    if (args.len == 0) return null;
+    const action = std.StaticStringMap(@FieldType(WakeFlags, "action")).initComptime(.{
+        .{ "--due", .due },
+        .{ "install-timer", .install },
+        .{ "uninstall-timer", .uninstall },
+    }).get(args[0]) orelse return null;
+    var flags: WakeFlags = .{ .action = action };
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (consumeFlagValue(args, &i, "--assistant-dir")) |path| {
+            if (flags.action == .uninstall or flags.assistant_dir != null or !validDirectoryFlag(path)) return null;
+            flags.assistant_dir = path;
+        } else if (consumeFlagValue(args, &i, "--unit-dir")) |path| {
+            if (flags.action == .due or flags.unit_dir != null or !validDirectoryFlag(path)) return null;
+            flags.unit_dir = path;
+        } else if (consumeFlagValue(args, &i, "--interval")) |raw| {
+            if (flags.action != .install or flags.interval_seconds != null) return null;
+            const seconds = if (std.mem.endsWith(u8, raw, "s")) raw[0 .. raw.len - 1] else raw;
+            if (seconds.len == 0) return null;
+            for (seconds) |byte| if (!std.ascii.isDigit(byte)) return null;
+            const value = std.fmt.parseInt(u32, seconds, 10) catch return null;
+            if (value == 0) return null;
+            flags.interval_seconds = value;
+        } else return null;
+    }
+    return flags;
+}
+
+fn validDirectoryFlag(path: []const u8) bool {
+    return std.mem.trim(u8, path, " \t\r\n").len != 0 and !std.mem.startsWith(u8, path, "--");
+}
+
 pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
     var flags = ChatFlags{};
     var i: usize = 0;
@@ -334,7 +388,7 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
             continue;
         }
         if (consumeFlagValue(args, &i, "--assistant-dir")) |raw| {
-            if (std.mem.trim(u8, raw, " \t\r\n").len == 0 or std.mem.startsWith(u8, raw, "--")) return null;
+            if (!validDirectoryFlag(raw)) return null;
             flags.assistant_dir = raw;
             continue;
         }
@@ -1010,6 +1064,9 @@ pub fn runAuthCommand(
             \\  simplex-agent assistant [chat flags]       Start Simplex Assistant with a cross-repo Work list
             \\  simplex-agent assistant --max-workers <n>  Override each Assistant worker budget (positive integer)
             \\  simplex-agent assistant --assistant-dir <path>  Override the Assistant state directory
+            \\  simplex-agent wake --due [--assistant-dir <dir>]
+            \\  simplex-agent wake install-timer [--assistant-dir <dir>] [--interval <seconds>] [--unit-dir <dir>]
+            \\  simplex-agent wake uninstall-timer [--unit-dir <dir>]
             \\  simplex-agent --version / -V               Show version and exit
             \\  simplex-agent --help / -h                  Show this help message and exit
             \\  simplex-agent --layout <mode>              Set layout (plain, clauses, codeshape, calm)
@@ -1109,7 +1166,7 @@ pub fn runAuthCommand(
                 try printStdout(io, "ChatGPT OAuth: not signed in. Run `simplex-agent login`.\n");
             }
         },
-        .chat, .assistant, .invalid_assistant_args, .invalid_max_workers, .config, .mcp_serve, .version, .help => unreachable,
+        .chat, .assistant, .wake, .invalid_assistant_args, .invalid_max_workers, .config, .mcp_serve, .version, .help => unreachable,
     }
 }
 

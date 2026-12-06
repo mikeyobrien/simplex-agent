@@ -657,12 +657,13 @@ pub const AssistantRunner = struct {
         return in_use < self.budgets.limit(lane);
     }
 
-    fn claimWork(self: *AssistantRunner, cancel_flag: *std.atomic.Value(bool)) !?WorkSnapshot {
+    fn claimWork(self: *AssistantRunner, cancel_flag: *std.atomic.Value(bool), scheduled_only: bool) !?WorkSnapshot {
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
         if (self.shutdown.load(.acquire)) return null;
         try self.active_jobs.ensureUnusedCapacity(self.allocator, 1);
-        const snap = (try self.store.claimNextEligible(.{ .ctx = self, .accept = canClaimJob })) orelse return null;
+        const filter: Store.ClaimFilter = .{ .ctx = self, .accept = canClaimJob };
+        const snap = (if (scheduled_only) try self.store.claimNextScheduledWorker(filter) else try self.store.claimNextEligible(filter)) orelse return null;
         self.active_jobs.appendAssumeCapacity(.{
             .job_id = snap.id,
             .cancel_flag = cancel_flag,
@@ -960,7 +961,7 @@ pub const AssistantRunner = struct {
         defer _ = self.running_threads.fetchSub(1, .release);
         var idle_ticks: usize = 0;
         while (!self.shutdown.load(.acquire)) {
-            const did_work = self.stepQueued() catch false;
+            const did_work = self.stepQueued(false) catch false;
             if (!did_work) {
                 idle_ticks += 1;
                 if (idle_ticks >= 50) {
@@ -1344,12 +1345,23 @@ pub const AssistantRunner = struct {
 
     pub fn stepOnce(self: *AssistantRunner) !bool {
         _ = try self.tickWakes();
-        return self.stepQueued();
+        return self.stepQueued(false);
     }
 
-    fn stepQueued(self: *AssistantRunner) !bool {
+    pub fn stepScheduled(self: *AssistantRunner) !bool {
+        if (self.shutdown.load(.acquire)) return false;
+        const tick = try self.tickWakes();
+        return (try self.stepQueued(true)) or tick.changed;
+    }
+
+    pub fn requestShutdown(self: *AssistantRunner) void {
+        self.shutdown.store(true, .release);
+        self.cancelAllActiveJobs();
+    }
+
+    fn stepQueued(self: *AssistantRunner, scheduled_only: bool) !bool {
         var job_cancel = std.atomic.Value(bool).init(false);
-        const snap = (try self.claimWork(&job_cancel)) orelse return false;
+        const snap = (try self.claimWork(&job_cancel, scheduled_only)) orelse return false;
         defer snap.deinit(self.allocator);
         defer self.unregisterActiveJob(&job_cancel);
         self.signalWake();
@@ -2569,11 +2581,11 @@ test "scheduler skips saturated host, container and remote lanes without losing 
     };
 
     for ([_]usize{ 0, 1, 3, 5, 7 }) |idx| {
-        claimed[idx] = try runner.claimWork(&cancel[idx]);
+        claimed[idx] = try runner.claimWork(&cancel[idx], false);
         try std.testing.expect(claimed[idx] != null);
         try std.testing.expectEqualStrings(jobs.items[idx].id, claimed[idx].?.id);
     }
-    try std.testing.expect((try runner.claimWork(&cancel[2])) == null);
+    try std.testing.expect((try runner.claimWork(&cancel[2], false)) == null);
 
     for ([_]struct { released: usize, next: usize }{
         .{ .released = 0, .next = 2 },
@@ -2585,7 +2597,7 @@ test "scheduler skips saturated host, container and remote lanes without losing 
         runner.unregisterActiveJob(&cancel[pair.released]);
         done.deinit(allocator);
         claimed[pair.released] = null;
-        claimed[pair.next] = try runner.claimWork(&cancel[pair.next]);
+        claimed[pair.next] = try runner.claimWork(&cancel[pair.next], false);
         try std.testing.expect(claimed[pair.next] != null);
         try std.testing.expectEqualStrings(jobs.items[pair.next].id, claimed[pair.next].?.id);
     }

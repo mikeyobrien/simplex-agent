@@ -481,11 +481,11 @@ Simplex stays honest about process liveness (consistent with `ExecutionLocation.
 ### v2: OS-Triggered Headless Wake (`simplex-agent wake --due`)
 - **CLI surface (`src/cli.zig`, `src/main.zig`):**
   - `simplex-agent wake --due [--assistant-dir <dir>]` — headless one-shot runner invoked by the OS timer.
-  - `simplex-agent wake install-timer [--interval 60s]` / `wake uninstall-timer` — generates user-scoped `launchd` plist (`~/Library/LaunchAgents/dev.simplex.wake.plist` on macOS) or `systemd --user` timer + service units (`~/.config/systemd/user/simplex-wake.{timer,service}` on Linux).
+  - `simplex-agent wake install-timer [--assistant-dir <dir>] [--interval <seconds>] [--unit-dir <dir>]` / `wake uninstall-timer [--unit-dir <dir>]` — writes and activates a user-scoped `launchd` agent (`~/Library/LaunchAgents/dev.simplex.wake.plist` on macOS) or `systemd --user` timer and service (`~/.config/systemd/user/simplex-wake.{timer,service}` on Linux, respecting `XDG_CONFIG_HOME`). The default interval is 60 seconds. With `--unit-dir`, unit files are written or removed in that directory without contacting the user service manager. The installed timer uses the absolute executable and Assistant state paths; workers use the timer's environment and persisted configuration, not credentials exported only in an interactive shell.
 - **Zero schema rewrite:** `wake --due` opens the **exact same `~/.simplex/assistant/delegations.jsonl`** and `scheduler.lock`:
   1. Attempts a non-blocking lock on `scheduler.lock`. If an interactive `simplex-agent assistant` already holds the lock, `wake --due` exits `0` immediately (zero double-firing).
-  2. Otherwise, acquires `scheduler.lock`, runs due zero-token watch probes, executes due `target: "worker"` jobs (and due hat iterations) up to a bounded wall-clock slice, persists all evidence/results, and queues any `target: "main"` or `needs_you` items for the next interactive attach (optionally emitting a desktop notification).
-  3. Releases `scheduler.lock` via `closeCleanly()` and exits.
+  2. Otherwise, acquires `scheduler.lock`, runs due zero-token watch probes, executes due `target: "worker"` jobs (and due hat iterations) for up to 30 seconds before requesting cancellation, persists completed evidence/results, and queues any `target: "main"` or `needs_you` items for the next interactive attach (optionally emitting a desktop notification).
+  3. Closes the Store and releases `scheduler.lock`. Interrupted workers are paused on clean shutdown; if cancellation does not settle within five more seconds, the process exits with an error and the next attach reconciles the journal.
 
 ---
 

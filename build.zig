@@ -62,9 +62,24 @@ pub fn build(b: *std.Build) void {
         .root_module = strip_comments_module,
     });
 
+    const wake_test_options = b.addOptions();
+    wake_test_options.addOptionPath("executable", executable.getEmittedBin());
+    const wake_tests = b.addTest(.{
+        .name = "wake-cli-tests",
+        .filters = &.{"wake CLI:"},
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wake_cli_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    wake_tests.root_module.addOptions("wake_test_options", wake_test_options);
+
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&b.addRunArtifact(app_tests).step);
     test_step.dependOn(&b.addRunArtifact(lint_tests).step);
+    test_step.dependOn(&b.addRunArtifact(wake_tests).step);
 
     const lint_paths = [_]std.Build.LazyPath{
         b.path("build.zig"),

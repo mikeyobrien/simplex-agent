@@ -988,7 +988,18 @@ pub const Store = struct {
         return openWithClock(allocator, io, dir, null);
     }
 
+    pub fn openScheduler(allocator: Allocator, io: Io, dir: Dir) !?Store {
+        return openWithMode(allocator, io, dir, null, .scheduler_only) catch |err| switch (err) {
+            error.SchedulerBusy => null,
+            else => return err,
+        };
+    }
+
     fn openWithClock(allocator: Allocator, io: Io, dir: Dir, now_ms: ?i64) !Store {
+        return openWithMode(allocator, io, dir, now_ms, .allow_observer);
+    }
+
+    fn openWithMode(allocator: Allocator, io: Io, dir: Dir, now_ms: ?i64, mode: enum { allow_observer, scheduler_only }) !Store {
         var self = Store.initInMemory(allocator, io);
         self.now_ms_override = now_ms;
         errdefer self.deinit();
@@ -998,8 +1009,12 @@ pub const Store = struct {
             .truncate = false,
             .permissions = .fromMode(0o600),
         });
+        self.is_scheduler_owner = lock_file.tryLock(io, .exclusive) catch |err| {
+            lock_file.close(io);
+            return err;
+        };
         self.lock_file = lock_file;
-        self.is_scheduler_owner = try lock_file.tryLock(io, .exclusive);
+        if (!self.is_scheduler_owner and mode == .scheduler_only) return error.SchedulerBusy;
 
         const file = try dir.createFile(io, store_file_name, .{
             .read = true,
@@ -2314,6 +2329,14 @@ pub const Store = struct {
     }
 
     pub fn claimNextEligible(self: *Store, filter: ?ClaimFilter) !?WorkSnapshot {
+        return self.claimQueued(filter, false);
+    }
+
+    pub fn claimNextScheduledWorker(self: *Store, filter: ClaimFilter) !?WorkSnapshot {
+        return self.claimQueued(filter, true);
+    }
+
+    fn claimQueued(self: *Store, filter: ?ClaimFilter, scheduled_only: bool) !?WorkSnapshot {
         if (!self.is_scheduler_owner) return null;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -2322,6 +2345,7 @@ pub const Store = struct {
         var found_idx: ?usize = null;
         for (self.jobs.items, 0..) |*j, idx| {
             if (j.state != .queued or !j.authorized or (j.workflow.wake != null and j.workflow.wake.?.target == .main)) continue;
+            if (scheduled_only and !j.isWorkflow()) continue;
             if (filter) |f| {
                 if (!f.accept(f.ctx, j.id, j.boundary.spec())) continue;
             }
