@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
+const instructions = @import("../instructions.zig");
 const event_log = @import("event_log.zig");
 const recall_mod = @import("recall.zig");
 
@@ -547,142 +548,68 @@ pub fn isValidSkillName(name: []const u8) bool {
     return true;
 }
 
-fn appendUniqueString(allocator: Allocator, list: *std.ArrayList([]const u8), item: []const u8) error{OutOfMemory}!void {
-    for (list.items) |existing| {
-        if (std.mem.eql(u8, existing, item)) return;
-    }
-    try list.append(allocator, item);
-}
+const evidence_patterns_per_kind = 5;
+const evidence_text_bytes = 320;
+const evidence_sources_per_pattern = 3;
 
-pub fn formatSkillDraft(
-    allocator: Allocator,
-    report: HotspotReport,
-    skill_name: []const u8,
-) error{OutOfMemory}![]u8 {
+pub fn formatAuthoringEvidence(allocator: Allocator, report: HotspotReport) error{OutOfMemory}![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
-    var heads: std.ArrayList([]const u8) = .empty;
-    defer heads.deinit(allocator);
-    var sessions: std.ArrayList([]const u8) = .empty;
-    defer sessions.deinit(allocator);
-
-    for (report.bash_fix_loops) |item| {
-        for (item.citations) |c| {
-            try appendUniqueString(allocator, &sessions, c.session_id);
-            if (c.git_head) |h| try appendUniqueString(allocator, &heads, h);
-        }
+    try out.print(allocator, "Analyzed {d} sessions; found {d} recurring patterns. Showing up to {d} per category.\n", .{
+        report.sessions_scanned, report.totalPatterns(), evidence_patterns_per_kind,
+    });
+    for (report.bash_fix_loops[0..@min(report.bash_fix_loops.len, evidence_patterns_per_kind)]) |item| {
+        try out.appendSlice(allocator, "- Bash failure followed by success: ");
+        try appendEvidenceText(allocator, &out, item.failing_command);
+        try out.print(allocator, " (exit {d}) -> ", .{item.exit_code});
+        try appendEvidenceText(allocator, &out, item.fix_command);
+        try out.print(allocator, " ({d} sessions, {d} occurrences)\n", .{ item.session_count, item.occurrence_count });
+        try appendEvidenceSources(allocator, &out, item.citations);
     }
-    for (report.recall_queries) |item| {
-        for (item.citations) |c| {
-            try appendUniqueString(allocator, &sessions, c.session_id);
-            if (c.git_head) |h| try appendUniqueString(allocator, &heads, h);
-        }
+    for (report.recall_queries[0..@min(report.recall_queries.len, evidence_patterns_per_kind)]) |item| {
+        try out.appendSlice(allocator, "- Repeated recall query: ");
+        try appendEvidenceText(allocator, &out, item.sample_query);
+        try out.print(allocator, " ({d} sessions, {d} calls)\n", .{ item.session_count, item.occurrence_count });
+        try appendEvidenceSources(allocator, &out, item.citations);
     }
-    for (report.retrieved_events) |item| {
-        for (item.citations) |c| {
-            try appendUniqueString(allocator, &sessions, c.session_id);
-            if (c.git_head) |h| try appendUniqueString(allocator, &heads, h);
-        }
+    for (report.retrieved_events[0..@min(report.retrieved_events.len, evidence_patterns_per_kind)]) |item| {
+        try out.print(allocator, "- Repeatedly retrieved event [{s}]: ", .{@tagName(item.kind)});
+        try appendEvidenceText(allocator, &out, item.snippet);
+        try out.print(allocator, " ({d} sessions, {d} retrievals)\n", .{ item.session_count, item.retrieval_count });
+        try appendEvidenceSources(allocator, &out, item.citations);
     }
-
-    try out.print(allocator, "---\nname: {s}\ndescription: Curated workspace workflow promoted from recurring cross-session hotspots.\nprovenance_sessions:\n", .{skill_name});
-    for (sessions.items) |sid| {
-        try out.print(allocator, "  - {s}\n", .{sid});
-    }
-    try out.appendSlice(allocator, "provenance_git_heads:\n");
-    for (heads.items) |h| {
-        try out.print(allocator, "  - {s}\n", .{h});
-    }
-    try out.print(allocator, "---\n\n# {s}\n\n", .{skill_name});
-
-    if (report.bash_fix_loops.len > 0) {
-        try out.appendSlice(allocator, "## Verified Bash Error-to-Fix Patterns\n\n");
-        for (report.bash_fix_loops, 0..) |item, idx| {
-            try out.print(
-                allocator,
-                "{d}. When `{s}` fails (exit {d}), run `{s}` ({d} sessions, {d} occurrences).\n   Sources:",
-                .{ idx + 1, item.failing_command, item.exit_code, item.fix_command, item.session_count, item.occurrence_count },
-            );
-            for (item.citations) |c| {
-                if (c.fix_seq) |fseq| {
-                    try out.print(allocator, " `{s}#{d}->{d}`", .{ c.session_id, c.seq, fseq });
-                } else {
-                    try out.print(allocator, " `{s}#{d}`", .{ c.session_id, c.seq });
-                }
-            }
-            try out.appendSlice(allocator, "\n\n");
-        }
-    }
-
-    if (report.recall_queries.len > 0) {
-        try out.appendSlice(allocator, "## Frequently Recalled Queries\n\n");
-        for (report.recall_queries, 0..) |item, idx| {
-            try out.print(
-                allocator,
-                "{d}. `{s}` ({d} sessions, {d} calls).\n   Sources:",
-                .{ idx + 1, item.sample_query, item.session_count, item.occurrence_count },
-            );
-            for (item.citations) |c| {
-                try out.print(allocator, " `{s}#{d}`", .{ c.session_id, c.seq });
-            }
-            try out.appendSlice(allocator, "\n\n");
-        }
-    }
-
-    if (report.retrieved_events.len > 0) {
-        try out.appendSlice(allocator, "## Frequently Retrieved Events\n\n");
-        for (report.retrieved_events, 0..) |item, idx| {
-            try out.print(
-                allocator,
-                "{d}. [{s}] `{s}` ({d} sessions, {d} retrievals).\n   Sources:",
-                .{ idx + 1, @tagName(item.kind), item.snippet, item.session_count, item.retrieval_count },
-            );
-            for (item.citations) |c| {
-                try out.print(allocator, " `{s}#{d}`", .{ c.session_id, c.seq });
-            }
-            try out.appendSlice(allocator, "\n\n");
-        }
-    }
-
     return out.toOwnedSlice(allocator);
 }
 
-pub fn promoteHotspotsToSkill(
-    allocator: Allocator,
-    io: Io,
-    workspace: Dir,
-    skill_name: []const u8,
-    min_sessions: usize,
-) ![]u8 {
-    return promoteHotspotsToSkillAt(allocator, io, workspace, workspace, skill_name, min_sessions);
+fn appendEvidenceText(allocator: Allocator, out: *std.ArrayList(u8), text: []const u8) error{OutOfMemory}!void {
+    const preview = instructions.truncateUtf8(text, evidence_text_bytes);
+    const quoted = try std.json.Stringify.valueAlloc(allocator, preview, .{});
+    defer allocator.free(quoted);
+    try out.appendSlice(allocator, quoted);
+    if (preview.len < text.len) try out.appendSlice(allocator, " (truncated)");
 }
 
-pub fn promoteHotspotsToSkillAt(
-    allocator: Allocator,
-    io: Io,
-    storage: Dir,
-    workspace: Dir,
-    skill_name: []const u8,
-    min_sessions: usize,
-) ![]u8 {
-    if (!isValidSkillName(skill_name)) return error.InvalidSkillName;
-
-    const report = try analyzeHotspots(allocator, io, storage, min_sessions);
-    defer report.deinit(allocator);
-    if (report.totalPatterns() == 0) return error.NoHotspotsFound;
-
-    const draft = try formatSkillDraft(allocator, report, skill_name);
-    defer allocator.free(draft);
-
-    const rel_dir = try std.fmt.allocPrint(allocator, ".simplex/skills/{s}", .{skill_name});
-    defer allocator.free(rel_dir);
-    try workspace.createDirPath(io, rel_dir);
-
-    const rel_path = try std.fmt.allocPrint(allocator, ".simplex/skills/{s}/SKILL.md", .{skill_name});
-    errdefer allocator.free(rel_path);
-    try workspace.writeFile(io, .{ .sub_path = rel_path, .data = draft });
-    return rel_path;
+fn appendEvidenceSources(allocator: Allocator, out: *std.ArrayList(u8), citations: []const HotspotCitation) error{OutOfMemory}!void {
+    var seen: [evidence_sources_per_pattern][]const u8 = undefined;
+    var seen_count: usize = 0;
+    for (citations) |citation| {
+        for (seen[0..seen_count]) |session_id| {
+            if (std.mem.eql(u8, session_id, citation.session_id)) break;
+        } else {
+            seen[seen_count] = citation.session_id;
+            seen_count += 1;
+            try out.print(allocator, "  Source: {s}#{d}", .{ citation.session_id, citation.seq });
+            if (citation.fix_seq) |seq| try out.print(allocator, "->{d}", .{seq});
+            if (citation.git_head) |head| {
+                try out.appendSlice(allocator, " (git head ");
+                try appendEvidenceText(allocator, out, head);
+                try out.append(allocator, ')');
+            }
+            try out.append(allocator, '\n');
+            if (seen_count == seen.len) break;
+        }
+    }
 }
 
 pub fn isSkillStale(
@@ -719,7 +646,7 @@ pub fn isSkillStale(
     return saw_any_head;
 }
 
-test "analyzeHotspots ranks repeated recall queries, retrieved hits, and bash error-to-fix loops across sessions while ignoring one-offs and promotes provenance-stamped skills" {
+test "analyzeHotspots ranks repeated recall queries, retrieved hits, and bash error-to-fix loops across sessions while ignoring one-offs" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -820,22 +747,39 @@ test "analyzeHotspots ranks repeated recall queries, retrieved hits, and bash er
         try std.testing.expectEqual(fix_seqs[i], report.bash_fix_loops[0].citations[i].fix_seq.?);
     }
 
-    const skill_path = try promoteHotspotsToSkill(allocator, io, tmp.dir, "zig-build-workflow", 2);
-    defer allocator.free(skill_path);
-    try std.testing.expectEqualStrings(".simplex/skills/zig-build-workflow/SKILL.md", skill_path);
-
-    const skill_md = try tmp.dir.readFileAlloc(io, skill_path, allocator, .limited(64 * 1024));
-    defer allocator.free(skill_md);
-    try std.testing.expect(std.mem.indexOf(u8, skill_md, "provenance_git_heads:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, skill_md, "abcdef123456") != null);
-    try std.testing.expect(std.mem.indexOf(u8, skill_md, sids[0]) != null);
-    try std.testing.expect(std.mem.indexOf(u8, skill_md, "zig build test") != null);
-    try std.testing.expect(!try isSkillStale(allocator, io, tmp.dir, skill_md));
-
-    try tmp.dir.writeFile(io, .{ .sub_path = ".git/refs/heads/main", .data = "9999999999999999999999999999999999999999\n" });
-    try std.testing.expect(try isSkillStale(allocator, io, tmp.dir, skill_md));
+    const evidence = try formatAuthoringEvidence(allocator, report);
+    defer allocator.free(evidence);
+    try std.testing.expect(std.mem.indexOf(u8, evidence, "Bash failure followed by success: \"zig test src/main.zig\" (exit 1) -> \"zig build test\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, evidence, "Repeated recall query: \"QuickJS build flags\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, evidence, "Repeatedly retrieved event [bash_result]") != null);
+    const source = try std.fmt.allocPrint(allocator, "Source: {s}#{d}->{d} (git head \"abcdef123456\")", .{ sids[0], fail_seqs[0], fix_seqs[0] });
+    defer allocator.free(source);
+    try std.testing.expect(std.mem.indexOf(u8, evidence, source) != null);
+    try std.testing.expect(std.mem.indexOf(u8, evidence, "one-off unique query") == null);
 
     const after_log_bytes = try tmp.dir.readFileAlloc(io, session0_path, allocator, .limited(64 * 1024));
     defer allocator.free(after_log_bytes);
     try std.testing.expectEqualStrings(before_log_bytes, after_log_bytes);
+}
+
+test "hotspot skill provenance detects a changed git head" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "abcdef1234567890abcdef1234567890abcdef12\n" });
+
+    const skill_md =
+        \\---
+        \\name: zig-build-workflow
+        \\description: Use when verifying Zig changes.
+        \\provenance_git_heads:
+        \\  - abcdef123456
+        \\---
+        \\Run zig build test.
+    ;
+    try std.testing.expect(!try isSkillStale(allocator, io, tmp.dir, skill_md));
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "9999999999999999999999999999999999999999\n" });
+    try std.testing.expect(try isSkillStale(allocator, io, tmp.dir, skill_md));
 }
