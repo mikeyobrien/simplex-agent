@@ -1120,6 +1120,24 @@ fn appendPlaceInspector(
         try appendContext(allocator, preview, "Briefing: no AGENTS.md yet", width);
     }
 
+    var recent_shown: usize = 0;
+    for (projection.entries) |entry| {
+        if (!entry.recent) continue;
+        if (!std.mem.eql(u8, entry.target_root, place.path)) continue;
+        if (recent_shown == 0) {
+            try preview.append(allocator, "");
+            try appendContext(allocator, preview, "Recent outcomes", width);
+        }
+        const glyph: []const u8 = if (entry.guard.state == .failed or entry.obligation == .failure) "✗" else "✓";
+        const line = try std.fmt.allocPrint(allocator, "{s} {s}", .{
+            glyph,
+            try store_mod.sanitizePublicText(allocator, entry.title),
+        });
+        try appendContext(allocator, preview, line, width);
+        recent_shown += 1;
+        if (recent_shown >= 3) break;
+    }
+
     try preview.append(allocator, "");
     try appendContext(allocator, preview, if (focused) "Enter open work · f clear focus lens" else "Enter open work · f set focus lens", width);
 }
@@ -2138,4 +2156,96 @@ test "Spaces view renders Areas and Projects with Zero-Hop Place Inspector and f
     try std.testing.expect(std.mem.indexOf(u8, joined, "homelab · area · focus lens") != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, "Briefing (AGENTS.md)") != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, "backup-check") != null);
+}
+
+test "Spaces inspector surfaces recent outcomes for the selected Space without cross-space bleed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const places = try allocator.alloc(places_mod.Place, 2);
+    places[0] = .{
+        .slug = try allocator.dupe(u8, "homelab"),
+        .kind = .area,
+        .path = try allocator.dupe(u8, "/tmp/assistant/areas/homelab"),
+        .summary = try allocator.dupe(u8, "Proxmox cluster"),
+        .briefing_preview = try allocator.dupe(u8, "Proxmox cluster."),
+        .has_agents_md = true,
+    };
+    places[1] = .{
+        .slug = try allocator.dupe(u8, "home"),
+        .kind = .area,
+        .path = try allocator.dupe(u8, "/tmp/assistant/areas/home"),
+        .summary = try allocator.dupe(u8, "House maintenance"),
+        .briefing_preview = try allocator.dupe(u8, "House maintenance."),
+        .has_agents_md = true,
+    };
+    const catalog: places_mod.PlaceCatalog = .{ .places = places };
+    defer catalog.deinit(allocator);
+
+    var store = store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const ref1 = try store.createJob(.{
+        .title = "Upgrade Tailscale on pve-02",
+        .goal = "Upgrade Tailscale",
+        .cwd = "/tmp/assistant/areas/homelab",
+        .repo_root = "/tmp/assistant/areas/homelab",
+        .recipient_kind = .user,
+    });
+    defer ref1.deinit(allocator);
+    if (try store.claimNextQueued()) |claimed| {
+        defer claimed.deinit(allocator);
+        _ = try store.applyStepOutcome(claimed.id, claimed.rev, .{ .finish = "Upgraded cleanly" });
+        var before = try store.workProjection();
+        defer before.deinit();
+        const receipt = try store.handleAtRevision(claimed.id, before.find(claimed.id).?.guard, 1000);
+        receipt.deinit(allocator);
+    }
+
+    const ref2 = try store.createJob(.{
+        .title = "Order HVAC filters",
+        .goal = "Order filters",
+        .cwd = "/tmp/assistant/areas/home",
+        .repo_root = "/tmp/assistant/areas/home",
+        .recipient_kind = .user,
+    });
+    defer ref2.deinit(allocator);
+    if (try store.claimNextQueued()) |claimed| {
+        defer claimed.deinit(allocator);
+        _ = try store.applyStepOutcome(claimed.id, claimed.rev, .{ .finish = "Ordered" });
+        var before = try store.workProjection();
+        defer before.deinit();
+        const receipt = try store.handleAtRevision(claimed.id, before.find(claimed.id).?.guard, 1000);
+        receipt.deinit(allocator);
+    }
+
+    var projection = try store.workProjection();
+    defer projection.deinit();
+    const roots = try buildSpaceRoots(allocator, projection, catalog);
+    defer allocator.free(roots);
+
+    var wl = WorkListState{ .tab = .projects };
+    defer wl.deinit(allocator);
+    try wl.mark(true).select(allocator, .{ .repo = "/tmp/assistant/areas/homelab" });
+
+    const rendered = try renderWorkLensesWithSpaces(
+        allocator,
+        projection,
+        &wl,
+        roots,
+        null,
+        28,
+        110,
+        false,
+        false,
+        .{ .catalog = catalog },
+    );
+    defer rendered.deinit(allocator);
+
+    const joined = try std.mem.join(allocator, "\n", rendered.rows);
+    defer allocator.free(joined);
+
+    try std.testing.expect(std.mem.indexOf(u8, joined, "Recent outcomes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "Upgrade Tailscale on pve-02") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "Order HVAC filters") == null);
 }

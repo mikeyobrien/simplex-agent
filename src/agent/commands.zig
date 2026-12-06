@@ -96,6 +96,8 @@ pub const Command = union(enum) {
     areas,
     project: []const u8,
     focus: ?[]const u8,
+    fresh: ?[]const u8,
+    recap: ?[]const u8,
     delegate: []const u8,
     wake: []const u8,
     handoff: []const u8,
@@ -241,6 +243,8 @@ const CommandName = enum {
     areas,
     project,
     focus,
+    fresh,
+    recap,
     delegate,
     wake,
     handoff,
@@ -291,7 +295,9 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .area, .args = "new <slug> [summary] | add <path> [slug] | rm <slug> | list", .description = "Manage ongoing Assistant areas", .assistant_only = true },
     .{ .name = .areas, .description = "List all Assistant areas and projects (Spaces)", .aliases = &.{"spaces"}, .assistant_only = true },
     .{ .name = .project, .args = "add <path> [slug] | rm <slug> | list", .description = "Pin, unpin, or list Assistant projects", .assistant_only = true },
-    .{ .name = .focus, .args = "[place | clear]", .description = "Set or clear the soft focus lens on an area or project", .assistant_only = true },
+    .{ .name = .focus, .args = "[space | clear] [--fresh]", .description = "Set or clear the soft focus lens (--fresh resets model context in place)", .assistant_only = true },
+    .{ .name = .fresh, .args = "[space]", .description = "Reset model context in place without clearing chat scrollback (optional Space focus)" },
+    .{ .name = .recap, .args = "[space | global]", .description = "Summarize where you left off for an area, project, or globally" },
     .{ .name = .wake, .args = "<duration|time> <goal> | list | now | snooze | watch | drop", .description = "Schedule or manage wakes", .assistant_only = true },
     .{ .name = .handoff, .args = "<goal>", .description = "Schedule an immediate fresh-context handoff", .assistant_only = true },
     .{ .name = .loop, .args = "<preset> <goal> | presets | import <path> [--confirm-gates]", .description = "Inspect or start a hat loop", .assistant_only = true },
@@ -398,6 +404,8 @@ pub fn parse(input: []const u8) ?Command {
         .areas => .areas,
         .project => .{ .project = arg },
         .focus => .{ .focus = optional_arg },
+        .fresh => .{ .fresh = optional_arg },
+        .recap => .{ .recap = optional_arg },
         .delegate => .{ .delegate = arg },
         .wake => .{ .wake = arg },
         .handoff => .{ .handoff = arg },
@@ -559,6 +567,8 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
         .areas => try executeAreasCommand(ctx),
         .project => |arg| try executeProjectCommand(ctx, arg),
         .focus => |arg| try executeFocusCommand(ctx, arg),
+        .fresh => |arg| try executeFreshCommand(ctx, arg),
+        .recap => |arg| return executeRecapCommand(ctx, raw_input, arg),
         .delegate => |goal| try executeDelegateCommand(ctx, goal),
         .wake => |arg| try executeWakeCommand(ctx, arg),
         .handoff => |goal| try executeHandoffCommand(ctx, goal),
@@ -1377,6 +1387,21 @@ fn executeProjectCommand(ctx: Context, raw_arg: []const u8) error{OutOfMemory}!v
     try ctx.app.appendNotice("Usage: /project add <path> [slug] | rm <slug> | list");
 }
 
+fn resetModelContextInPlace(ctx: Context) void {
+    ctx.session.clearHistory();
+    if (ctx.session.acp) |acp| {
+        acp.resetSession();
+    }
+    if (ctx.session.journal) |journal| {
+        journal.prepareNewSession(.{
+            .provider = ctx.provider_name,
+            .model = ctx.model_name,
+            .effort = (ctx.session.reasoning_effort orelse config_mod.default_effort).name(),
+            .layout = ctx.app.layout_mode.name(),
+        }) catch {};
+    }
+}
+
 fn executeFocusCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!void {
     if (!ctx.app.assistant_mode) {
         try ctx.app.appendNotice("Soft focus lens is available in Assistant mode (run simplex-agent assistant).");
@@ -1385,15 +1410,42 @@ fn executeFocusCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!
     const raw = maybe_arg orelse {
         if (ctx.app.activeFocusSlug()) |slug| {
             const p = ctx.app.activeFocusPath() orelse "";
-            try appendFormatted(ctx, "Active focus lens: {s} ({s}). Run /focus clear to remove.", .{ slug, p });
+            try appendFormatted(ctx, "Active focus lens: {s} ({s}). Run /focus clear to remove, or /fresh to pivot context in place.", .{ slug, p });
         } else {
-            try ctx.app.appendNotice("No active focus lens. Run /focus <slug> (see /areas) or press f in Ctrl+T -> Spaces.");
+            try ctx.app.appendNotice("No active focus lens. Run /focus <slug> [--fresh] (see /areas) or press f in Ctrl+T -> Spaces.");
         }
         return;
     };
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+
+    var fresh = false;
+    var target_token: ?[]const u8 = null;
+    var it = std.mem.tokenizeAny(u8, raw, " \t\r\n");
+    while (it.next()) |tok| {
+        if (std.ascii.eqlIgnoreCase(tok, "--fresh") or std.ascii.eqlIgnoreCase(tok, "-f")) {
+            fresh = true;
+        } else if (target_token == null) {
+            target_token = tok;
+        } else {
+            try ctx.app.appendNotice("Usage: /focus [space | clear] [--fresh]");
+            return;
+        }
+    }
+
+    const trimmed = target_token orelse {
+        if (fresh) {
+            try executeFreshCommand(ctx, null);
+        } else {
+            try ctx.app.appendNotice("Usage: /focus [space | clear] [--fresh]");
+        }
+        return;
+    };
+
     if (std.ascii.eqlIgnoreCase(trimmed, "clear") or std.ascii.eqlIgnoreCase(trimmed, "none") or std.ascii.eqlIgnoreCase(trimmed, "off")) {
-        if (ctx.app.clearFocusPlace()) {
+        const had = ctx.app.clearFocusPlace();
+        if (fresh) {
+            resetModelContextInPlace(ctx);
+            try ctx.app.appendNotice("── fresh context · focus cleared (transcript & recall preserved) ──");
+        } else if (had) {
             try ctx.app.appendNotice("Cleared soft focus lens.");
         } else {
             try ctx.app.appendNotice("No active focus lens.");
@@ -1402,7 +1454,7 @@ fn executeFocusCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!
     }
 
     const catalog = (try refreshPlacesCatalog(ctx)) orelse {
-        try ctx.app.appendNotice("Unable to discover Assistant places.");
+        try ctx.app.appendNotice("Unable to discover Assistant spaces.");
         return;
     };
     const found = catalog.find(trimmed) orelse {
@@ -1418,11 +1470,214 @@ fn executeFocusCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!
 
     try ctx.app.setPlacesCatalog(catalog);
     try ctx.app.setFocusPlace(slug_copy, path_copy);
-    try appendFormatted(
-        ctx,
-        "Soft focus lens set to {s} ({s} at {s}). Other areas and projects remain accessible.",
-        .{ slug_copy, kind_label, path_copy },
+    if (fresh) {
+        resetModelContextInPlace(ctx);
+        try appendFormatted(
+            ctx,
+            "── fresh context · lens:{s} ({s}) — transcript & recall preserved ──",
+            .{ slug_copy, kind_label },
+        );
+    } else {
+        try appendFormatted(
+            ctx,
+            "Soft focus lens set to {s} ({s} at {s}). Other areas and projects remain accessible.",
+            .{ slug_copy, kind_label, path_copy },
+        );
+    }
+}
+
+fn executeFreshCommand(ctx: Context, maybe_arg: ?[]const u8) error{OutOfMemory}!void {
+    if (maybe_arg) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) {
+            if (!ctx.app.assistant_mode) {
+                resetModelContextInPlace(ctx);
+                try ctx.app.appendNotice("── fresh context (transcript & recall preserved) ──");
+                return;
+            }
+            if (std.ascii.eqlIgnoreCase(trimmed, "clear") or std.ascii.eqlIgnoreCase(trimmed, "none") or std.ascii.eqlIgnoreCase(trimmed, "global")) {
+                _ = ctx.app.clearFocusPlace();
+                resetModelContextInPlace(ctx);
+                try ctx.app.appendNotice("── fresh context · global (transcript & recall preserved) ──");
+                return;
+            }
+            const catalog = (try refreshPlacesCatalog(ctx)) orelse {
+                try ctx.app.appendNotice("Unable to discover Assistant spaces.");
+                return;
+            };
+            const found = catalog.find(trimmed) orelse {
+                try ctx.app.setPlacesCatalog(catalog);
+                try appendFormatted(ctx, "Unknown area or project \"{s}\". Run /areas to see available Spaces.", .{trimmed});
+                return;
+            };
+            const slug_copy = try ctx.allocator.dupe(u8, found.slug);
+            defer ctx.allocator.free(slug_copy);
+            const path_copy = try ctx.allocator.dupe(u8, found.path);
+            defer ctx.allocator.free(path_copy);
+            const kind_label = found.kind.label();
+            try ctx.app.setPlacesCatalog(catalog);
+            try ctx.app.setFocusPlace(slug_copy, path_copy);
+            resetModelContextInPlace(ctx);
+            try appendFormatted(
+                ctx,
+                "── fresh context · lens:{s} ({s}) — transcript & recall preserved ──",
+                .{ slug_copy, kind_label },
+            );
+            return;
+        }
+    }
+
+    resetModelContextInPlace(ctx);
+    if (ctx.app.activeFocusSlug()) |slug| {
+        try appendFormatted(ctx, "── fresh context · lens:{s} (transcript & recall preserved) ──", .{slug});
+    } else {
+        try ctx.app.appendNotice("── fresh context (transcript & recall preserved) ──");
+    }
+}
+
+fn appendWorkSnapshotForRecap(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    ctx: Context,
+    filter_path: ?[]const u8,
+) error{OutOfMemory}!void {
+    const runner = ctx.assistant_runner orelse return;
+    var proj = runner.store.workProjection() catch return;
+    defer proj.deinit();
+
+    var active_count: usize = 0;
+    var recent_count: usize = 0;
+    for (proj.entries) |entry| {
+        if (filter_path) |fp| {
+            if (!std.mem.eql(u8, entry.target_root, fp)) continue;
+        }
+        if (entry.recent) {
+            recent_count += 1;
+        } else {
+            active_count += 1;
+        }
+    }
+    if (active_count == 0 and recent_count == 0) {
+        try out.appendSlice(allocator, "\nWork queue snapshot: no active or recent delegations/wakes recorded for this scope.\n");
+        return;
+    }
+
+    try out.appendSlice(allocator, "\nWork queue snapshot (live store state):\n");
+    var shown_active: usize = 0;
+    for (proj.entries) |entry| {
+        if (entry.recent) continue;
+        if (filter_path) |fp| {
+            if (!std.mem.eql(u8, entry.target_root, fp)) continue;
+        }
+        if (shown_active >= 10) break;
+        const ob: []const u8 = if (entry.obligation) |o| switch (o) {
+            .answer => "NEEDS_ANSWER",
+            .review => "NEEDS_REVIEW",
+            .failure => "FAILED",
+            .overdue_wake => "OVERDUE_WAKE",
+        } else if (entry.armed()) "SCHEDULED" else entry.guard.state.shortLabel();
+        try out.print(allocator, "- [{s}] #{d} {s} (target: {s})\n", .{ ob, entry.numeric_id, entry.title, entry.target_root });
+        shown_active += 1;
+    }
+
+    var shown_recent: usize = 0;
+    for (proj.entries) |entry| {
+        if (!entry.recent) continue;
+        if (filter_path) |fp| {
+            if (!std.mem.eql(u8, entry.target_root, fp)) continue;
+        }
+        if (shown_recent >= 8) break;
+        try out.print(allocator, "- [RECENT:{s}] #{d} {s} (target: {s})\n", .{ entry.guard.state.shortLabel(), entry.numeric_id, entry.title, entry.target_root });
+        shown_recent += 1;
+    }
+}
+
+fn executeRecapCommand(ctx: Context, raw_input: []const u8, maybe_arg: ?[]const u8) error{OutOfMemory}!Result {
+    const trimmed = if (maybe_arg) |a| std.mem.trim(u8, a, " \t\r\n") else "";
+
+    var model_text: std.ArrayList(u8) = .empty;
+    errdefer model_text.deinit(ctx.allocator);
+
+    if (!ctx.app.assistant_mode) {
+        const scope_label = if (trimmed.len > 0) trimmed else "current workspace";
+        try model_text.print(
+            ctx.allocator,
+            "Generate a concise, grounded recap for {s}.\n" ++
+                "Use codemode in one parallel step to check recall() for recent turns/decisions, AGENTS.md/TASKS.md if present, and git status/recent commits if in a repo.\n" ++
+                "Format cleanly with short sections:\n" ++
+                "- Where we left off (2-4 concrete bullets grounded in files/journal)\n" ++
+                "- Open items / blockers (if any)\n" ++
+                "- Suggested next step (1 concrete line)\n",
+            .{scope_label},
+        );
+        const display_text = try ctx.allocator.dupe(u8, raw_input);
+        errdefer ctx.allocator.free(display_text);
+        return .{ .prompt = .{ .display_text = display_text, .model_text = try model_text.toOwnedSlice(ctx.allocator) } };
+    }
+
+    const catalog = (try refreshPlacesCatalog(ctx)) orelse places_mod.PlaceCatalog{};
+    var catalog_owned = true;
+    defer if (catalog_owned) catalog.deinit(ctx.allocator);
+
+    const wants_global = std.ascii.eqlIgnoreCase(trimmed, "global") or
+        std.ascii.eqlIgnoreCase(trimmed, "all") or
+        (trimmed.len == 0 and ctx.app.activeFocusSlug() == null);
+
+    if (wants_global) {
+        try model_text.appendSlice(
+            ctx.allocator,
+            "Generate a concise, grounded GLOBAL recap across all Assistant Areas and Projects.\n" ++
+                "Use codemode in one parallel step to run recall() on recent sessions and read any relevant AGENTS.md / TASKS.md files where activity occurred.\n" ++
+                "Group briefly by Space (Areas and Projects that actually have recent activity, open work, or queued items—skip untouched empty spaces with a 1-line note).\n" ++
+                "Include: Where we left off, Needs you / open decisions, Running & scheduled watches/delegations, and 1 suggested next step.\n",
+        );
+        if (catalog.places.len > 0) {
+            try model_text.appendSlice(ctx.allocator, "\nKnown Spaces:\n");
+            for (catalog.places) |place| {
+                try model_text.print(ctx.allocator, "- [{s}] {s} ({s})", .{ place.kind.label(), place.slug, place.path });
+                if (place.summary.len > 0) try model_text.print(ctx.allocator, " — {s}", .{place.summary});
+                try model_text.append(ctx.allocator, '\n');
+            }
+        }
+        try appendWorkSnapshotForRecap(&model_text, ctx.allocator, ctx, null);
+        try ctx.app.setPlacesCatalog(catalog);
+        catalog_owned = false;
+
+        const display_text = try ctx.allocator.dupe(u8, raw_input);
+        errdefer ctx.allocator.free(display_text);
+        return .{ .prompt = .{ .display_text = display_text, .model_text = try model_text.toOwnedSlice(ctx.allocator) } };
+    }
+
+    const query = if (trimmed.len > 0) trimmed else ctx.app.activeFocusSlug().?;
+    const found = catalog.find(query) orelse {
+        try ctx.app.setPlacesCatalog(catalog);
+        catalog_owned = false;
+        try appendFormatted(ctx, "Unknown area or project \"{s}\". Run /areas to see available Spaces or /recap global.", .{query});
+        return .handled;
+    };
+
+    try model_text.print(
+        ctx.allocator,
+        "Generate a concise, grounded recap for {s} \"{s}\" at {s}.\n" ++
+            "Use codemode in one parallel Promise.all() turn to:\n" ++
+            "1. Read {s}/AGENTS.md (and {s}/TASKS.md if present) plus list key living files in {s}.\n" ++
+            "2. Run recall(\"{s}\", 8) to pull recent decisions, context, and unfinished threads from the lossless journal.\n" ++
+            "3. If this is a git repo, check git status -s and recent git log -n 5 --oneline.\n" ++
+            "Respond cleanly with:\n" ++
+            "- Where we left off (2-4 concrete bullets grounded in real files/journal)\n" ++
+            "- Needs you / open decisions (if any)\n" ++
+            "- Running & scheduled work (from the snapshot below)\n" ++
+            "- Suggested next step (1 concrete line)\n",
+        .{ found.kind.label(), found.slug, found.path, found.path, found.path, found.path, found.slug },
     );
+    try appendWorkSnapshotForRecap(&model_text, ctx.allocator, ctx, found.path);
+
+    try ctx.app.setPlacesCatalog(catalog);
+    catalog_owned = false;
+
+    const display_text = try ctx.allocator.dupe(u8, raw_input);
+    errdefer ctx.allocator.free(display_text);
+    return .{ .prompt = .{ .display_text = display_text, .model_text = try model_text.toOwnedSlice(ctx.allocator) } };
 }
 
 fn executeDelegateCommand(ctx: Context, goal: []const u8) error{OutOfMemory}!void {
@@ -3472,5 +3727,67 @@ test "/area new, /areas, /focus, and area-scoped /learn manage ongoing areas wit
     try std.testing.expect(std.mem.indexOf(u8, learn_res.prompt.model_text, "homelab/skills/<name>/SKILL.md") != null);
 
     try expectCommandOutput(ctx, "/focus clear", "Cleared soft focus lens.");
+    try std.testing.expect(app.activeFocusSlug() == null);
+}
+
+test "/fresh, /focus --fresh, and /recap keep one transcript while resetting model context or summarizing Spaces" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const asst_dir = try std.fs.path.join(allocator, &.{ root, "assistant" });
+    defer allocator.free(asst_dir);
+    try std.Io.Dir.cwd().createDirPath(io, asst_dir);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.assistant_mode = true;
+    try app.appendEntry(.literal, "earlier conversation turn");
+    const prior_entries = app.entryCount();
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.history.append(allocator, try @import("chat.zig").OwnedMessage.create(allocator, .user, try allocator.dupe(u8, "old context"), &.{}, null, null));
+
+    const ctx: Context = .{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "test",
+        .model_name = "test",
+        .io = io,
+        .assistant_dir_path = asst_dir,
+        .launch_cwd = root,
+    };
+
+    try expectCommandOutput(ctx, "/area new homelab Proxmox cluster", "Created area \"homelab\"");
+    try expectCommandOutput(ctx, "/focus homelab --fresh", "fresh context · lens:homelab");
+    try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
+    try std.testing.expect(app.entryCount() > prior_entries);
+    try std.testing.expectEqualStrings("homelab", app.activeFocusSlug().?);
+
+    const focused_recap = try tryExecute(ctx, "/recap");
+    try std.testing.expect(focused_recap == .prompt);
+    defer focused_recap.prompt.deinit(allocator);
+    try std.testing.expectEqualStrings("/recap", focused_recap.prompt.display_text);
+    try std.testing.expect(std.mem.indexOf(u8, focused_recap.prompt.model_text, "area \"homelab\"") != null);
+
+    const global_recap = try tryExecute(ctx, "/recap global");
+    try std.testing.expect(global_recap == .prompt);
+    defer global_recap.prompt.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, global_recap.prompt.model_text, "GLOBAL recap") != null);
+    try std.testing.expect(std.mem.indexOf(u8, global_recap.prompt.model_text, "homelab") != null);
+
+    try expectCommandOutput(ctx, "/recap nonexistent", "Unknown area or project \"nonexistent\"");
+
+    try session.history.append(allocator, try @import("chat.zig").OwnedMessage.create(allocator, .user, try allocator.dupe(u8, "more context"), &.{}, null, null));
+    try expectCommandOutput(ctx, "/fresh global", "fresh context · global");
+    try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
     try std.testing.expect(app.activeFocusSlug() == null);
 }
