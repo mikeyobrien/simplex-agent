@@ -4,6 +4,7 @@ const config_mod = @import("../config.zig");
 const codemode_mod = @import("../agent/codemode.zig");
 const instructions = @import("../instructions.zig");
 const acp_worker = @import("acp_worker.zig");
+const concurrency = @import("concurrency.zig");
 const ToolContext = @import("tool_context.zig");
 const journal = @import("../journal/event_log.zig");
 const mcp_manager = @import("../mcp/manager.zig");
@@ -27,7 +28,6 @@ const Store = store_mod.Store;
 const WakePipe = wake_pipe_mod.WakePipe;
 const WorkSnapshot = store_mod.WorkSnapshot;
 
-pub const default_max_workers: usize = 4;
 pub const default_foreground_budget_ms: u64 = 15_000;
 pub const default_max_transient_retries: usize = 3;
 pub const default_transient_retry_base_ms: u64 = 1_000;
@@ -67,7 +67,9 @@ pub const RunnerOptions = struct {
     assistant_dir: ?std.Io.Dir = null,
     environ_map: ?*const std.process.Environ.Map = null,
     mcp: ?*mcp_manager.Manager = null,
-    max_workers: usize = default_max_workers,
+    max_workers: ?usize = null,
+    container_profiles: []const config_mod.ContainerProfile = &.{},
+    remote_profiles: []const config_mod.RemoteProfile = &.{},
     foreground_budget_ms: u64 = default_foreground_budget_ms,
     max_transient_retries: usize = default_max_transient_retries,
     transient_retry_base_ms: u64 = default_transient_retry_base_ms,
@@ -88,7 +90,7 @@ const Overrides = struct {
 const ActiveJobSlot = struct {
     job_id: []const u8,
     cancel_flag: *std.atomic.Value(bool),
-    nonlocal: bool,
+    lane: concurrency.Lane,
 };
 
 const default_proactive_compact_bytes: usize = 900 * 1024;
@@ -564,6 +566,7 @@ pub const Orchestrator = struct {
     io: Io,
     store: Store,
     opts: RunnerOptions,
+    budgets: concurrency.Budgets,
     wake_pipe: WakePipe,
     shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workers_started: bool = false,
@@ -593,6 +596,12 @@ pub const Orchestrator = struct {
             .io = io,
             .store = store,
             .opts = opts,
+            .budgets = .{
+                .host_auto = concurrency.detectHostWorkers(),
+                .override = opts.max_workers,
+                .containers = opts.container_profiles,
+                .remotes = opts.remote_profiles,
+            },
             .wake_pipe = WakePipe.init(),
         };
     }
@@ -612,14 +621,33 @@ pub const Orchestrator = struct {
         return self.store.is_scheduler_owner;
     }
 
-    fn registerActiveJob(self: *Orchestrator, job_id: []const u8, cancel_flag: *std.atomic.Value(bool), nonlocal: bool) error{OutOfMemory}!void {
+    fn canClaimJob(ctx: *anyopaque, job_id: []const u8, boundary: store_mod.isolation.Boundary.Spec) bool {
+        const self: *Orchestrator = @ptrCast(@alignCast(ctx));
+        const lane = self.budgets.lane(boundary);
+        var in_use: usize = 0;
+        for (self.active_jobs.items) |slot| {
+            if (std.mem.eql(u8, slot.job_id, job_id)) return false;
+            if (std.meta.eql(lane, slot.lane)) in_use += 1;
+        }
+        return in_use < self.budgets.limit(lane);
+    }
+
+    fn claimWork(self: *Orchestrator, cancel_flag: *std.atomic.Value(bool)) !?WorkSnapshot {
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
-        try self.active_jobs.append(self.allocator, .{
-            .job_id = job_id,
+        if (self.shutdown.load(.acquire)) return null;
+        try self.active_jobs.ensureUnusedCapacity(self.allocator, 1);
+        const snap = (try self.store.claimNextEligible(.{ .ctx = self, .accept = canClaimJob })) orelse return null;
+        self.active_jobs.appendAssumeCapacity(.{
+            .job_id = snap.id,
             .cancel_flag = cancel_flag,
-            .nonlocal = nonlocal,
+            .lane = self.budgets.lane(snap.boundary.spec()),
         });
+        return snap;
+    }
+
+    pub fn hostWorkerLimit(self: *const Orchestrator) usize {
+        return self.budgets.limit(.host);
     }
 
     fn unregisterActiveJob(self: *Orchestrator, cancel_flag: *std.atomic.Value(bool)) void {
@@ -731,18 +759,17 @@ pub const Orchestrator = struct {
         if (self.workers_started) return;
         if (!self.store.is_scheduler_owner) return;
         self.shutdown.store(false, .release);
-        const count = @max(self.opts.max_workers, 1);
-        var spawned: usize = 0;
+        const count = try self.budgets.poolSize();
+        try self.threads.ensureTotalCapacity(self.allocator, count);
         errdefer {
             self.shutdown.store(true, .release);
             self.cancelAllActiveJobs();
-            for (self.threads.items[0..spawned]) |t| t.join();
+            for (self.threads.items) |t| t.join();
             self.threads.clearRetainingCapacity();
         }
         for (0..count) |_| {
             const thread = try std.Thread.spawn(.{}, workerLoop, .{self});
-            try self.threads.append(self.allocator, thread);
-            spawned += 1;
+            self.threads.appendAssumeCapacity(thread);
         }
         self.workers_started = true;
     }
@@ -780,7 +807,7 @@ pub const Orchestrator = struct {
     fn hasActiveNonlocalJob(self: *Orchestrator) bool {
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
-        for (self.active_jobs.items) |slot| if (slot.nonlocal) return true;
+        for (self.active_jobs.items) |slot| if (slot.lane != .host) return true;
         return false;
     }
 
@@ -1172,11 +1199,13 @@ pub const Orchestrator = struct {
     }
 
     pub fn stepOnce(self: *Orchestrator) !bool {
-        const snap = (try self.store.claimNextQueued()) orelse return false;
+        var job_cancel = std.atomic.Value(bool).init(false);
+        const snap = (try self.claimWork(&job_cancel)) orelse return false;
         defer snap.deinit(self.allocator);
+        defer self.unregisterActiveJob(&job_cancel);
         self.signalWake();
 
-        self.runWorkSnapshot(snap) catch |err| {
+        self.runWorkSnapshot(snap, &job_cancel) catch |err| {
             if (self.shutdown.load(.acquire)) return false;
             const msg = try std.fmt.allocPrint(self.allocator, "Worker failed: {s}", .{workerSelectionError(err) orelse @errorName(err)});
             defer self.allocator.free(msg);
@@ -1319,11 +1348,7 @@ pub const Orchestrator = struct {
         };
     }
 
-    fn runWorkSnapshot(self: *Orchestrator, snap: WorkSnapshot) !void {
-        var job_cancel = std.atomic.Value(bool).init(false);
-        try self.registerActiveJob(snap.id, &job_cancel, snap.boundary.kind == .container);
-        defer self.unregisterActiveJob(&job_cancel);
-
+    fn runWorkSnapshot(self: *Orchestrator, snap: WorkSnapshot, job_cancel: *std.atomic.Value(bool)) !void {
         const backend = self.toolBackend();
         const prepared = self.prepareBoundary(backend, snap) catch |err| return self.failBoundary(snap, err);
         defer prepared.deinit(self.allocator);
@@ -1340,7 +1365,7 @@ pub const Orchestrator = struct {
         }
 
         if (ModelRef.parse(snap.model_name)) |model| {
-            if (model.provider == .agy) return self.runAcpAttempt(snap, &tool_context, model.model, &job_cancel);
+            if (model.provider == .agy) return self.runAcpAttempt(snap, &tool_context, model.model, job_cancel);
         }
         var native = if (self.opts.native_workers) |factory| blk: {
             const model = ModelRef.parse(snap.model_name) orelse return error.NoWorkerModel;
@@ -1411,7 +1436,7 @@ pub const Orchestrator = struct {
             self.signalWake();
 
             var err_detail = provider_mod.ErrorDetail{};
-            const resp = self.completeProviderBounded(provider, snap, &job_cancel, .{
+            const resp = self.completeProviderBounded(provider, snap, job_cancel, .{
                 .messages = wire,
                 .tools = tools_mod.toolsForMode(.compact),
                 .reasoning_effort = step_effort,
@@ -1439,7 +1464,7 @@ pub const Orchestrator = struct {
                     self.signalWake();
                     const shift: u6 = @intCast(@min(transient_retries - 1, 5));
                     const backoff_ms = self.opts.transient_retry_base_ms << shift;
-                    if (!self.sleepInterruptible(backoff_ms, &job_cancel, snap.id, snap.rev)) {
+                    if (!self.sleepInterruptible(backoff_ms, job_cancel, snap.id, snap.rev)) {
                         if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
                         _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
                         return;
@@ -1558,7 +1583,7 @@ pub const Orchestrator = struct {
 
                 const exec_res = tool_context.execute(code, .{
                     .call_id = tc.id,
-                    .cancelled = &job_cancel,
+                    .cancelled = job_cancel,
                     .observer = host_obs.observer(),
                     .delegation = action_state.bridge(),
                 }) catch |err| {
@@ -2163,6 +2188,70 @@ test "runner executes 100-child fan-out, routes sibling evidence silently, and f
     }
     try std.testing.expectEqual(@as(usize, 1), follow_ons.len);
     try std.testing.expectEqualStrings("dlg_1", follow_ons[0].id);
+}
+
+test "scheduler skips saturated host, container and remote lanes without losing queue order" {
+    const allocator = std.testing.allocator;
+    var orch = Orchestrator.initInMemory(allocator, std.testing.io, .{
+        .container_profiles = &.{.{ .name = "build", .image = "build:latest", .max_workers = .{ .count = 1 } }},
+        .remote_profiles = &.{
+            .{ .name = "build", .max_workers = .{ .count = 1 } },
+            .{ .name = "other", .max_workers = .{ .count = 1 } },
+        },
+    });
+    defer orch.deinit();
+    orch.budgets.host_auto = 2;
+
+    const boundaries = [_]store_mod.isolation.Boundary.Spec{
+        .{ .kind = .shared },
+        .{ .kind = .readonly },
+        .{ .kind = .worktree },
+        .{ .kind = .container, .profile = "build" },
+        .{ .kind = .container, .profile = "build" },
+        .{ .kind = .remote, .profile = "build" },
+        .{ .kind = .remote, .profile = "build" },
+        .{ .kind = .remote, .profile = "other" },
+    };
+    var jobs: std.ArrayList(store_mod.AuthorizedRef) = .empty;
+    defer {
+        for (jobs.items) |job| job.deinit(allocator);
+        jobs.deinit(allocator);
+    }
+    try jobs.ensureTotalCapacity(allocator, boundaries.len);
+    for (boundaries) |boundary| {
+        jobs.appendAssumeCapacity(try orch.store.createJob(.{ .goal = "Queue test", .boundary = boundary }));
+    }
+
+    var cancel: [boundaries.len]std.atomic.Value(bool) = @splat(.init(false));
+    var claimed: [boundaries.len]?WorkSnapshot = @splat(null);
+    defer for (&claimed, &cancel) |*snapshot, *flag| {
+        if (snapshot.*) |snap| {
+            orch.unregisterActiveJob(flag);
+            snap.deinit(allocator);
+        }
+    };
+
+    for ([_]usize{ 0, 1, 3, 5, 7 }) |idx| {
+        claimed[idx] = try orch.claimWork(&cancel[idx]);
+        try std.testing.expect(claimed[idx] != null);
+        try std.testing.expectEqualStrings(jobs.items[idx].id, claimed[idx].?.id);
+    }
+    try std.testing.expect((try orch.claimWork(&cancel[2])) == null);
+
+    for ([_]struct { released: usize, next: usize }{
+        .{ .released = 0, .next = 2 },
+        .{ .released = 3, .next = 4 },
+        .{ .released = 5, .next = 6 },
+    }) |pair| {
+        const done = claimed[pair.released].?;
+        _ = try orch.store.applyStepOutcome(done.id, done.rev, .{ .finish = "Completed" });
+        orch.unregisterActiveJob(&cancel[pair.released]);
+        done.deinit(allocator);
+        claimed[pair.released] = null;
+        claimed[pair.next] = try orch.claimWork(&cancel[pair.next]);
+        try std.testing.expect(claimed[pair.next] != null);
+        try std.testing.expectEqualStrings(jobs.items[pair.next].id, claimed[pair.next].?.id);
+    }
 }
 
 test "runner discards stale pre-steer work in real background thread and delivers revised scope after acknowledgement" {

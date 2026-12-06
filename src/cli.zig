@@ -179,6 +179,7 @@ pub const CliCommand = enum {
     chat,
     assistant,
     invalid_assistant_args,
+    invalid_max_workers,
     config,
     mcp_serve,
     login,
@@ -204,6 +205,7 @@ pub const ChatFlags = struct {
     region: ?[]const u8 = null,
     prompt: ?[]const u8 = null,
     max_steps: ?usize = null,
+    max_workers: ?usize = null,
     assistant_dir: ?[]const u8 = null,
 };
 
@@ -225,7 +227,8 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
     if (std.mem.eql(u8, first, "assistant")) {
         const rest = args[2..];
         if (rest.len == 1 and (hasFlag(rest, "--help") or hasFlag(rest, "-h"))) return .help;
-        return if (parseChatFlags(rest) != null) .assistant else .invalid_assistant_args;
+        if (parseChatFlags(rest) != null) return .assistant;
+        return if (hasInvalidMaxWorkersFlag(rest)) .invalid_max_workers else .invalid_assistant_args;
     }
     if (std.mem.eql(u8, first, "config")) return .config;
     if (std.mem.eql(u8, first, "mcp")) {
@@ -254,7 +257,17 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
     if (parseChatFlags(args[1..])) |flags| {
         if (flags.assistant_dir == null) return .chat;
     }
-    return .help;
+    return if (hasInvalidMaxWorkersFlag(args[1..])) .invalid_max_workers else .help;
+}
+
+fn hasInvalidMaxWorkersFlag(args: []const [:0]const u8) bool {
+    for (args, 0..) |arg, idx| {
+        if (!std.mem.eql(u8, arg, "--max-workers") and !std.mem.startsWith(u8, arg, "--max-workers=")) continue;
+        var i = idx;
+        const raw = consumeFlagValue(args, &i, "--max-workers") orelse return true;
+        if (config_mod.parseMaxWorkers(raw) == null) return true;
+    }
+    return false;
 }
 
 fn consumeFlagValue(args: []const [:0]const u8, index: *usize, flag_name: []const u8) ?[]const u8 {
@@ -314,6 +327,10 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
             const trimmed = std.mem.trim(u8, raw, " \t\r\n");
             const parsed = std.fmt.parseInt(usize, trimmed, 10) catch return null;
             flags.max_steps = parsed;
+            continue;
+        }
+        if (consumeFlagValue(args, &i, "--max-workers")) |raw| {
+            flags.max_workers = config_mod.parseMaxWorkers(raw) orelse return null;
             continue;
         }
         if (consumeFlagValue(args, &i, "--assistant-dir")) |raw| {
@@ -409,6 +426,18 @@ pub fn resolveEffectiveOptions(
         .max_steps = max_steps,
         .assistant_dir = flags.assistant_dir orelse environ_map.get("SIMPLEX_ASSISTANT_DIR"),
     };
+}
+
+pub fn resolveMaxWorkers(
+    flags: ChatFlags,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const config_mod.LoadedConfig,
+) error{InvalidMaxWorkersEnv}!?usize {
+    if (flags.max_workers) |limit| return limit;
+    if (environ_map.get("SIMPLEX_MAX_WORKERS")) |raw| {
+        return config_mod.parseMaxWorkers(raw) orelse error.InvalidMaxWorkersEnv;
+    }
+    return cfg.max_workers;
 }
 
 fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
@@ -554,7 +583,7 @@ pub const NativeWorkers = struct {
     };
 
     pub fn initProvider(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, model: ModelRef) !ActiveProvider {
-        const cfg = try config_mod.load(allocator, io, .{ .global_dir = self.global_dir });
+        const cfg = try config_mod.load(allocator, io, .{ .global_dir = self.global_dir, .validate_worker_limits = false });
         defer cfg.deinit(allocator);
         return initNativeProvider(allocator, io, self.environ_map, &cfg, self.auth_path, model.provider, model.model, self.region_override);
     }
@@ -582,7 +611,10 @@ pub const NativeWorkers = struct {
             for (entries.items) |entry| allocator.free(entry.id);
             entries.deinit(allocator);
         }
-        const cfg = try config_mod.load(allocator, io, .{ .global_dir = self.global_dir });
+        const cfg = config_mod.load(allocator, io, .{ .global_dir = self.global_dir, .validate_worker_limits = false }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidMaxWorkers => unreachable,
+        };
         defer cfg.deinit(allocator);
         for ([_]ModelRef.Provider{ .bedrock, .chatgpt, .openai }) |provider| {
             if (filter != null and filter != provider) continue;
@@ -807,9 +839,19 @@ pub fn runConfigCommand(
     sub_args: []const [:0]const u8,
 ) !void {
     if (sub_args.len == 0 or (sub_args.len == 1 and std.mem.eql(u8, sub_args[0], "show"))) {
-        const cfg = try config_mod.loadForWorkspace(allocator, io, environ_map);
+        const cfg = config_mod.loadForWorkspace(allocator, io, environ_map) catch |err| switch (err) {
+            error.InvalidMaxWorkers => {
+                try printStderr(io, "Config max_workers must be a positive integer (including profile limits).\n");
+                return err;
+            },
+            else => return err,
+        };
         defer cfg.deinit(allocator);
         const opts = resolveEffectiveOptions(.{}, environ_map, &cfg);
+        const max_workers = resolveMaxWorkers(.{}, environ_map, &cfg) catch |err| {
+            try printStderr(io, "SIMPLEX_MAX_WORKERS must be a positive integer.\n");
+            return err;
+        };
 
         var lines_buf: [24]u8 = undefined;
         const lines_label = if (opts.tool_reasoning_lines) |limit|
@@ -842,6 +884,11 @@ pub fn runConfigCommand(
         );
         defer allocator.free(header);
         try out.appendSlice(allocator, header);
+        if (max_workers) |count| {
+            try out.print(allocator, "max_workers = {d}\n", .{count});
+        } else {
+            try out.appendSlice(allocator, "max_workers = auto / profile\n");
+        }
         if (cfg.paths.len > 0) {
             try out.appendSlice(allocator, "\nLoaded files:\n");
             for (cfg.paths) |path| {
@@ -876,8 +923,8 @@ pub fn runConfigCommand(
         }
 
         const key = sub_args[idx];
-        if (scope == .project and config_mod.Key.parse(key) == .assistant_workspace) {
-            try printStderr(io, "assistant.workspace is a global setting. Omit --project.\n");
+        if (scope == .project and config_mod.isAssistantKey(key)) {
+            try printStderr(io, "Assistant settings are global. Omit --project.\n");
             return error.InvalidArguments;
         }
         const maybe_val: ?[]const u8 = if (is_set) sub_args[idx + 1] else null;
@@ -889,7 +936,7 @@ pub fn runConfigCommand(
 
         config_mod.setKeyInFile(allocator, io, target_path, key, maybe_val) catch |err| switch (err) {
             error.UnknownKey => {
-                const msg = try std.fmt.allocPrint(allocator, "Unknown config key \"{s}\". Known keys: layout, thinking, show_tools, tool_cards, tool_card_lines, effort, model, base_url, region, api_key, assistant.workspace.\n", .{key});
+                const msg = try std.fmt.allocPrint(allocator, "Unknown config key \"{s}\". Known keys: layout, thinking, show_tools, tool_cards, tool_card_lines, effort, model, base_url, region, api_key, assistant.workspace, max_workers.\n", .{key});
                 defer allocator.free(msg);
                 try printStderr(io, msg);
                 return err;
@@ -898,6 +945,10 @@ pub fn runConfigCommand(
                 const msg = try std.fmt.allocPrint(allocator, "Invalid value \"{s}\" for key \"{s}\".\n", .{ maybe_val orelse "", key });
                 defer allocator.free(msg);
                 try printStderr(io, msg);
+                return err;
+            },
+            error.InvalidMaxWorkers => {
+                try printStderr(io, "Fix invalid max_workers in config.json before editing another setting.\n");
                 return err;
             },
             else => return err,
@@ -957,6 +1008,7 @@ pub fn runAuthCommand(
             \\Usage:
             \\  simplex-agent                              Start interactive chat
             \\  simplex-agent assistant [chat flags]       Start Simplex Assistant with a cross-repo Work list
+            \\  simplex-agent assistant --max-workers <n>  Override each Assistant worker budget (positive integer)
             \\  simplex-agent assistant --assistant-dir <path>  Override the Assistant state directory
             \\  simplex-agent --version / -V               Show version and exit
             \\  simplex-agent --help / -h                  Show this help message and exit
@@ -991,6 +1043,7 @@ pub fn runAuthCommand(
             \\  SIMPLEX_TOOL_CARD_LINES=<n>
             \\  SIMPLEX_EFFORT=none|minimal|low|medium|high|max
             \\  SIMPLEX_MAX_STEPS=<n>
+            \\  SIMPLEX_MAX_WORKERS=<n>                 Override each Assistant worker budget
             \\  SIMPLEX_ASSISTANT_DIR=/path/to/state    Override ~/.simplex/assistant (or --assistant-dir <path>)
             \\  SIMPLEX_HOME=/path/to/global/simplex/dir
             \\  SIMPLEX_AGENTS_FILE=/path/to/extra/AGENTS.md
@@ -1056,7 +1109,7 @@ pub fn runAuthCommand(
                 try printStdout(io, "ChatGPT OAuth: not signed in. Run `simplex-agent login`.\n");
             }
         },
-        .chat, .assistant, .invalid_assistant_args, .config, .mcp_serve, .version, .help => unreachable,
+        .chat, .assistant, .invalid_assistant_args, .invalid_max_workers, .config, .mcp_serve, .version, .help => unreachable,
     }
 }
 
@@ -1267,4 +1320,33 @@ test "assistant directory flag takes precedence over the environment" {
     try std.testing.expectEqualStrings("./cli-state", resolveEffectiveOptions(flags, &env, &cfg).assistant_dir.?);
     try std.testing.expect(parseChatFlags(&.{"--assistant-dir"}) == null);
     try std.testing.expect(parseChatFlags(&.{"--assistant-dir="}) == null);
+}
+
+test "Assistant worker override takes CLI then environment then config" {
+    const allocator = std.testing.allocator;
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try std.testing.expectEqual(@as(?usize, null), try resolveMaxWorkers(.{}, &env, &.{}));
+    const cfg: config_mod.LoadedConfig = .{ .max_workers = 3 };
+    try std.testing.expectEqual(@as(?usize, 3), try resolveMaxWorkers(.{}, &env, &cfg));
+
+    try env.put("SIMPLEX_MAX_WORKERS", "5");
+    try std.testing.expectEqual(@as(?usize, 5), try resolveMaxWorkers(.{}, &env, &cfg));
+    const flags = parseChatFlags(&.{ "--max-workers", "9" }).?;
+    try std.testing.expectEqual(@as(?usize, 9), try resolveMaxWorkers(flags, &env, &cfg));
+    const equals = parseChatFlags(&.{"--max-workers=7"}).?;
+    try std.testing.expectEqual(@as(?usize, 7), try resolveMaxWorkers(equals, &env, &cfg));
+    try env.put("SIMPLEX_MAX_WORKERS", "invalid");
+    try std.testing.expectEqual(@as(?usize, 9), try resolveMaxWorkers(flags, &env, &cfg));
+}
+
+test "Assistant returns an invalid worker limit error rather than defaulting for bad CLI or env values" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    for ([_][:0]const u8{ "0", "-1", "1.5", "", "auto", "1_2", "999999999999999999999999999" }) |invalid| {
+        try std.testing.expectEqual(.invalid_max_workers, parseCliCommand(&.{ "simplex-agent", "assistant", "--max-workers", invalid }));
+        try env.put("SIMPLEX_MAX_WORKERS", invalid);
+        try std.testing.expectError(error.InvalidMaxWorkersEnv, resolveMaxWorkers(.{}, &env, &.{}));
+    }
+    try std.testing.expectEqual(.invalid_max_workers, parseCliCommand(&.{ "simplex-agent", "assistant", "--max-workers" }));
 }

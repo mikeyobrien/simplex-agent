@@ -1264,17 +1264,28 @@ pub const Store = struct {
         return stale_ids.toOwnedSlice(self.allocator);
     }
 
+    pub const ClaimFilter = struct {
+        ctx: *anyopaque,
+        accept: *const fn (*anyopaque, []const u8, isolation.Boundary.Spec) bool,
+    };
+
     pub fn claimNextQueued(self: *Store) !?WorkSnapshot {
+        return self.claimNextEligible(null);
+    }
+
+    pub fn claimNextEligible(self: *Store, filter: ?ClaimFilter) !?WorkSnapshot {
         if (!self.is_scheduler_owner) return null;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
         var found_idx: ?usize = null;
         for (self.jobs.items, 0..) |j, idx| {
-            if (j.state == .queued and j.authorized) {
-                found_idx = idx;
-                break;
+            if (j.state != .queued or !j.authorized) continue;
+            if (filter) |f| {
+                if (!f.accept(f.ctx, j.id, j.boundary.spec())) continue;
             }
+            found_idx = idx;
+            break;
         }
         const idx = found_idx orelse return null;
         const j = &self.jobs.items[idx];

@@ -62,6 +62,14 @@ probe(prepared)                        -> Liveness // durable backends
 - Keep instruction `rev` separate from boundary `generation` so steering can reuse a checkout without accepting stale completions.
 - Record evidence before teardown; preserve worktrees with unexported changes by default; distinguish `paused` (known stopped) from `contact_lost` (unknown fate).
 
+### Worker concurrency
+
+Assistant schedules `shared`, `readonly`, and `worktree` jobs in one host budget: half the logical CPU count or one slot per 4 GiB of RAM, whichever is smaller, clamped to 2–8. Each configured container or remote profile has an independent budget of 2 slots by default. Set `max_workers` on a profile to match its capacity. A full budget does not hold up queued jobs for another profile or the host.
+
+A positive integer supplied with `simplex-agent assistant --max-workers <n>`, `SIMPLEX_MAX_WORKERS`, or the top-level `max_workers` key in global `config.json` overrides **each** budget (not the sum). Precedence is CLI > environment > global config > profile or automatic default. Use `/config set max_workers <n>` or `/config unset max_workers` to save or remove the global override, then restart Assistant. `/config` shows the running host budget.
+
+The scheduler accepts limits under `assistant.remote_profiles` (for example, `{"name":"team","max_workers":4}`), but remote execution remains unavailable until a remote backend is implemented.
+
 ### Local container profiles
 
 Configure the profile in the global `config.json` under `assistant.container_profiles`. Project configuration cannot define or override a profile. For example:
@@ -70,7 +78,7 @@ Configure the profile in the global `config.json` under `assistant.container_pro
 {
   "assistant": {
     "container_profiles": [
-      { "name": "linux-build", "runtime": "podman", "image": "localhost/simplex-worker:latest", "network": "none" }
+      { "name": "linux-build", "runtime": "podman", "image": "localhost/simplex-worker:latest", "network": "none", "max_workers": 2 }
     ]
   }
 }

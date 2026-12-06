@@ -397,7 +397,7 @@ fn parseToggleArg(arg: []const u8) ?ReasoningArg {
     return if (enabled) .on else .off;
 }
 
-const known_keys_hint = "layout, thinking, show_tools, tool_cards, tool_card_lines, effort, model, base_url, region, api_key, assistant.workspace";
+const known_keys_hint = "layout, thinking, show_tools, tool_cards, tool_card_lines, effort, model, base_url, region, api_key, assistant.workspace, max_workers";
 
 fn parseConfigAction(arg: []const u8) ConfigAction {
     var tokens = std.mem.tokenizeAny(u8, arg, " \t");
@@ -1407,6 +1407,10 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
                 },
             );
 
+            if (ctx.orchestrator) |orch| {
+                try out.print(ctx.allocator, "\n  max_workers = {d} (active host budget)", .{orch.hostWorkerLimit()});
+            }
+
             if (ctx.config_paths.len > 0) {
                 try out.appendSlice(ctx.allocator, "\nFiles:");
                 for (ctx.config_paths) |path| {
@@ -1419,7 +1423,7 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
             try ctx.app.appendEntry(.literal, out.items);
         },
         .set => |req| {
-            if (req.scope == .project and (ctx.orchestrator != null or config_mod.Key.parse(req.key) == .assistant_workspace)) {
+            if (req.scope == .project and (ctx.orchestrator != null or config_mod.isAssistantKey(req.key))) {
                 return ctx.app.appendEntry(.literal, "Assistant settings are global. Omit --project.");
             }
             config_mod.validateKeyValue(req.key, req.value) catch |err| switch (err) {
@@ -1446,10 +1450,12 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
             }
             if (config_mod.Key.parse(req.key) == .assistant_workspace) {
                 try ctx.app.appendEntry(.literal, "Restart Assistant to apply the workspace change.");
+            } else if (config_mod.Key.parse(req.key) == .max_workers) {
+                try ctx.app.appendEntry(.literal, "Restart Assistant to apply the worker budget change. CLI and environment overrides still take precedence.");
             }
         },
         .unset => |req| {
-            if (req.scope == .project and (ctx.orchestrator != null or config_mod.Key.parse(req.key) == .assistant_workspace)) {
+            if (req.scope == .project and (ctx.orchestrator != null or config_mod.isAssistantKey(req.key))) {
                 return ctx.app.appendEntry(.literal, "Assistant settings are global. Omit --project.");
             }
             if (!config_mod.isKnownKey(req.key)) {
@@ -1469,6 +1475,8 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
             try appendFormatted(ctx, "Unset {s} ({s})", .{ req.key, path });
             if (config_mod.Key.parse(req.key) == .assistant_workspace) {
                 try ctx.app.appendEntry(.literal, "Restart Assistant to apply the workspace change.");
+            } else if (config_mod.Key.parse(req.key) == .max_workers) {
+                try ctx.app.appendEntry(.literal, "Restart Assistant to apply the worker budget change. CLI and environment overrides still take precedence.");
             }
         },
     }
@@ -1559,7 +1567,7 @@ fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) e
                 }
             }
         },
-        .base_url, .region, .api_key, .assistant_workspace => {},
+        .base_url, .region, .api_key, .assistant_workspace, .max_workers => {},
     }
 }
 

@@ -1194,16 +1194,19 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (command == .config) {
         cli_mod.runConfigCommand(allocator, io, init.environ_map, if (args.len > 2) args[2..] else &.{}) catch |err| switch (err) {
-            error.UnknownKey, error.InvalidValue, error.InvalidArguments, error.MissingHomeDirectory => return 1,
+            error.UnknownKey, error.InvalidValue, error.InvalidArguments, error.MissingHomeDirectory, error.InvalidMaxWorkers, error.InvalidMaxWorkersEnv => return 1,
             else => return err,
         };
         return 0;
     }
     const assistant_mode = command == .assistant;
-    if (command == .invalid_assistant_args) {
+    if (command == .invalid_assistant_args or command == .invalid_max_workers) {
         var err_buf: [256]u8 = undefined;
         var err_writer = std.Io.File.stderr().writer(io, &err_buf);
-        try err_writer.interface.writeAll("Invalid Assistant arguments. Run simplex-agent assistant --help.\n");
+        try err_writer.interface.writeAll(if (command == .invalid_max_workers)
+            "--max-workers requires a positive integer.\n"
+        else
+            "Invalid Assistant arguments. Run simplex-agent assistant --help.\n");
         try err_writer.interface.flush();
         return 1;
     }
@@ -1225,11 +1228,27 @@ pub fn main(init: std.process.Init) !u8 {
     const chat_flags = if (args.len > 1) cli_mod.parseChatFlags(args[if (assistant_mode) 2 else 1..]).? else cli_mod.ChatFlags{};
     const global_dir = try instructions_mod.resolveGlobalDir(allocator, init.environ_map);
     defer if (global_dir) |dir| allocator.free(dir);
-    const loaded_config = if (assistant_mode)
-        try config_mod.load(allocator, io, .{ .global_dir = global_dir })
+    const loaded_config = (if (assistant_mode)
+        config_mod.load(allocator, io, .{ .global_dir = global_dir })
     else
-        try config_mod.loadForWorkspace(allocator, io, init.environ_map);
+        config_mod.loadForWorkspace(allocator, io, init.environ_map)) catch |err| switch (err) {
+        error.InvalidMaxWorkers => {
+            var err_buf: [256]u8 = undefined;
+            var writer = std.Io.File.stderr().writer(io, &err_buf);
+            try writer.interface.writeAll("Config max_workers must be a positive integer (including profile limits).\n");
+            try writer.interface.flush();
+            return 1;
+        },
+        else => return err,
+    };
     defer loaded_config.deinit(allocator);
+    const max_workers = if (assistant_mode) cli_mod.resolveMaxWorkers(chat_flags, init.environ_map, &loaded_config) catch {
+        var err_buf: [256]u8 = undefined;
+        var writer = std.Io.File.stderr().writer(io, &err_buf);
+        try writer.interface.writeAll("SIMPLEX_MAX_WORKERS must be a positive integer.\n");
+        try writer.interface.flush();
+        return 1;
+    } else null;
 
     const auth_path = chatgpt_oauth_mod.resolveAuthPath(allocator, init.environ_map) catch null;
     defer if (auth_path) |path| allocator.free(path);
@@ -1351,6 +1370,9 @@ pub fn main(init: std.process.Init) !u8 {
             .workspace = .cwd(),
             .environ_map = init.environ_map,
             .default_cwd = cwd_path,
+            .max_workers = max_workers,
+            .container_profiles = loaded_config.container_profiles,
+            .remote_profiles = loaded_config.remote_profiles,
         })
     else
         null;
@@ -1451,7 +1473,16 @@ pub fn main(init: std.process.Init) !u8 {
         if (digest.text) |digest_text| {
             try app.appendNotice(digest_text);
         }
-        try orch.startWorkers();
+        orch.startWorkers() catch |err| switch (err) {
+            error.WorkerPoolTooLarge, error.ThreadQuotaExceeded, error.SystemResources, error.OutOfMemory => {
+                var err_buf: [256]u8 = undefined;
+                var writer = std.Io.File.stderr().writer(io, &err_buf);
+                try writer.interface.writeAll("Could not start the Assistant worker pool. Lower max_workers or reduce the number of profiles.\n");
+                try writer.interface.flush();
+                return 1;
+            },
+            else => return err,
+        };
     }
 
     const maybe_fork = event_log_mod.loadLatestSessionFork(allocator, io, assistant_dir orelse .cwd()) catch |err| switch (err) {

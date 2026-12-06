@@ -25,6 +25,7 @@ pub const Key = enum {
     region,
     api_key,
     assistant_workspace,
+    max_workers,
 
     pub fn parse(key_name: []const u8) ?Key {
         if (std.meta.stringToEnum(Key, key_name)) |k| return k;
@@ -75,11 +76,40 @@ pub const ModelRef = struct {
 pub const max_tool_card_lines: usize = 64;
 pub const default_effort: ReasoningEffort = .high;
 
+pub const WorkerLimit = struct {
+    count: usize,
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!WorkerLimit {
+        if (try source.peekNextTokenType() != .number) {
+            try source.skipValue();
+            return .{ .count = 0 };
+        }
+        const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
+        const text = switch (token) {
+            .number => |text| text,
+            .allocated_number => |text| text,
+            else => unreachable,
+        };
+        defer if (token == .allocated_number) allocator.free(text);
+        return .{ .count = parseMaxWorkers(text) orelse 0 };
+    }
+
+    pub fn jsonStringify(self: WorkerLimit, writer: anytype) !void {
+        try writer.write(self.count);
+    }
+};
+
+pub const RemoteProfile = struct {
+    name: []const u8,
+    max_workers: ?WorkerLimit = null,
+};
+
 pub const ContainerProfile = struct {
     name: []const u8,
     runtime: []const u8 = "podman",
     image: []const u8,
     network: enum { none, bridge } = .none,
+    max_workers: ?WorkerLimit = null,
 
     pub fn valid(self: ContainerProfile) bool {
         if (self.name.len == 0 or self.runtime.len == 0 or self.image.len == 0) return false;
@@ -104,9 +134,11 @@ pub const RawConfig = struct {
     base_url: ?[]const u8 = null,
     region: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
+    max_workers: ?WorkerLimit = null,
     assistant: ?struct {
         workspace: ?[]const u8 = null,
         container_profiles: ?[]const ContainerProfile = null,
+        remote_profiles: ?[]const RemoteProfile = null,
     } = null,
 };
 
@@ -122,7 +154,9 @@ pub const LoadedConfig = struct {
     region: ?[]u8 = null,
     api_key: ?[]u8 = null,
     assistant_workspace: ?[]u8 = null,
+    max_workers: ?usize = null,
     container_profiles: []const ContainerProfile = &.{},
+    remote_profiles: []const RemoteProfile = &.{},
     profile_storage: ?std.heap.ArenaAllocator = null,
     paths: [][]u8 = &.{},
 
@@ -144,6 +178,7 @@ pub const LoadedConfig = struct {
 pub const LoadOptions = struct {
     cwd: ?[]const u8 = null,
     global_dir: ?[]const u8 = null,
+    validate_worker_limits: bool = true,
 };
 
 pub fn resolveGlobalConfigPath(
@@ -244,8 +279,11 @@ pub fn load(
         defer parsed.deinit();
 
         var layer = parsed.value;
-        if (index >= global_layer_count) layer.assistant = null;
-        try mergeLayer(allocator, &result, layer);
+        if (index >= global_layer_count) {
+            layer.assistant = null;
+            layer.max_workers = null;
+        }
+        try mergeLayer(allocator, &result, layer, options.validate_worker_limits);
         try loaded_paths.append(allocator, try allocator.dupe(u8, path));
     }
 
@@ -258,6 +296,13 @@ pub const UpdateError = error{
     InvalidValue,
     OutOfMemory,
 };
+
+pub fn parseMaxWorkers(text: []const u8) ?usize {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    for (trimmed) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const count = std.fmt.parseInt(usize, trimmed, 10) catch return null;
+    return if (count > 0) count else null;
+}
 
 pub fn parseToolCardLines(text: []const u8) ?usize {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
@@ -308,10 +353,16 @@ pub fn validateKeyValue(key: []const u8, value: []const u8) UpdateError!void {
         .thinking, .show_tools => parseBoolSetting(value) != null,
         .effort => parseEffortSetting(value) != .invalid,
         .assistant_workspace => std.fs.path.isAbsolute(value),
+        .max_workers => parseMaxWorkers(value) != null,
         .model => ModelRef.parse(value) != null,
         .base_url, .region, .api_key => std.mem.trim(u8, value, " \t\r\n").len > 0,
     };
     if (!valid) return error.InvalidValue;
+}
+
+pub fn isAssistantKey(key: []const u8) bool {
+    const parsed = Key.parse(key) orelse return false;
+    return parsed == .assistant_workspace or parsed == .max_workers;
 }
 
 pub fn isKnownKey(key: []const u8) bool {
@@ -339,8 +390,13 @@ pub fn setKeyInFile(
             .ignore_unknown_fields = true,
         })) |parsed| {
             defer parsed.deinit();
-            try mergeLayer(allocator, &current, parsed.value);
-        } else |_| {}
+            var layer = parsed.value;
+            if (parsed_key == .max_workers) layer.max_workers = null;
+            try mergeLayer(allocator, &current, layer, true);
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
     }
 
     switch (parsed_key) {
@@ -362,6 +418,7 @@ pub fn setKeyInFile(
         .region => try replaceOwned(allocator, &current.region, maybe_value),
         .api_key => try replaceOwned(allocator, &current.api_key, maybe_value),
         .assistant_workspace => try replaceOwned(allocator, &current.assistant_workspace, maybe_value),
+        .max_workers => current.max_workers = if (maybe_value) |v| parseMaxWorkers(v) else null,
     }
 
     try writeConfigFile(allocator, io, path, current);
@@ -390,9 +447,11 @@ fn writeConfigFile(
         .base_url = cfg.base_url,
         .region = cfg.region,
         .api_key = cfg.api_key,
-        .assistant = if (cfg.assistant_workspace != null or cfg.container_profiles.len != 0) .{
+        .max_workers = if (cfg.max_workers) |count| .{ .count = count } else null,
+        .assistant = if (cfg.assistant_workspace != null or cfg.container_profiles.len != 0 or cfg.remote_profiles.len != 0) .{
             .workspace = cfg.assistant_workspace,
             .container_profiles = if (cfg.container_profiles.len != 0) cfg.container_profiles else null,
+            .remote_profiles = if (cfg.remote_profiles.len != 0) cfg.remote_profiles else null,
         } else null,
     };
 
@@ -420,22 +479,36 @@ fn mergeLayer(
     allocator: std.mem.Allocator,
     dst: *LoadedConfig,
     src: RawConfig,
-) error{OutOfMemory}!void {
+    validate_worker_limits: bool,
+) error{ OutOfMemory, InvalidMaxWorkers }!void {
+    if (src.max_workers) |limit| {
+        if (limit.count == 0) {
+            if (validate_worker_limits) return error.InvalidMaxWorkers;
+        } else {
+            dst.max_workers = limit.count;
+        }
+    }
     if (src.assistant) |assistant| {
         if (assistant.workspace) |path| try replaceOwned(allocator, &dst.assistant_workspace, path);
-        if (assistant.container_profiles) |profiles| {
-            var storage = std.heap.ArenaAllocator.init(allocator);
-            errdefer storage.deinit();
-            const owned = try storage.allocator().dupe(ContainerProfile, profiles);
-            for (owned) |*profile| {
-                profile.name = try storage.allocator().dupe(u8, profile.name);
-                profile.runtime = try storage.allocator().dupe(u8, profile.runtime);
-                profile.image = try storage.allocator().dupe(u8, profile.image);
-            }
-            if (dst.profile_storage) |*previous| previous.deinit();
-            dst.profile_storage = storage;
-            dst.container_profiles = owned;
+        var storage = std.heap.ArenaAllocator.init(allocator);
+        errdefer storage.deinit();
+        const arena = storage.allocator();
+        const containers = try arena.dupe(ContainerProfile, assistant.container_profiles orelse &.{});
+        for (containers) |*profile| {
+            if (profile.max_workers) |limit| if (limit.count == 0 and validate_worker_limits) return error.InvalidMaxWorkers;
+            profile.name = try arena.dupe(u8, profile.name);
+            profile.runtime = try arena.dupe(u8, profile.runtime);
+            profile.image = try arena.dupe(u8, profile.image);
         }
+        const remotes = try arena.dupe(RemoteProfile, assistant.remote_profiles orelse &.{});
+        for (remotes) |*profile| {
+            if (profile.max_workers) |limit| if (limit.count == 0 and validate_worker_limits) return error.InvalidMaxWorkers;
+            profile.name = try arena.dupe(u8, profile.name);
+        }
+        if (dst.profile_storage) |*previous| previous.deinit();
+        dst.profile_storage = storage;
+        dst.container_profiles = containers;
+        dst.remote_profiles = remotes;
     }
     if (src.layout) |raw| {
         if (LayoutMode.parse(raw)) |mode| dst.layout = mode;
@@ -706,4 +779,60 @@ test "container profiles are loaded only from global settings and survive a conf
     const project_only = try load(allocator, io, .{ .cwd = repo });
     defer project_only.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), project_only.container_profiles.len);
+}
+
+test "worker limits persist as global integers and preserve named profile limits" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const path = try std.fs.path.join(allocator, &.{ root, "config.json" });
+    defer allocator.free(path);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data =
+        \\{"assistant":{"container_profiles":[{"name":"build","image":"test","max_workers":3}],
+        \\"remote_profiles":[{"name":"team","max_workers":6}]}}
+    });
+    try tmp.dir.createDirPath(io, ".simplex");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".simplex/config.json", .data = "{\"max_workers\":99}" });
+    try setKeyInFile(allocator, io, path, "max_workers", "5");
+    try std.testing.expectError(error.InvalidValue, setKeyInFile(allocator, io, path, "max_workers", "0"));
+    const options: LoadOptions = .{ .cwd = root, .global_dir = root };
+    const configured = try load(allocator, io, options);
+    defer configured.deinit(allocator);
+    try std.testing.expectEqual(@as(?usize, 5), configured.max_workers);
+    try std.testing.expectEqual(3, configured.container_profiles[0].max_workers.?.count);
+    try std.testing.expectEqual(6, configured.remote_profiles[0].max_workers.?.count);
+
+    try setKeyInFile(allocator, io, path, "max_workers", null);
+    const automatic = try load(allocator, io, options);
+    defer automatic.deinit(allocator);
+    try std.testing.expectEqual(@as(?usize, null), automatic.max_workers);
+    try std.testing.expectEqual(3, automatic.container_profiles[0].max_workers.?.count);
+    try std.testing.expectEqual(6, automatic.remote_profiles[0].max_workers.?.count);
+}
+
+test "config rejects invalid max_workers on the global setting and both profile kinds" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    for ([_][]const u8{ "0", "-1", "1.5", "1.0", "1e1", "\"3\"", "true", "{}", "999999999999999999999999999" }) |invalid| {
+        const inputs = .{
+            "{{\"max_workers\":{s}}}",
+            "{{\"assistant\":{{\"container_profiles\":[{{\"name\":\"build\",\"image\":\"test\",\"max_workers\":{s}}}]}}}}",
+            "{{\"assistant\":{{\"remote_profiles\":[{{\"name\":\"team\",\"max_workers\":{s}}}]}}}}",
+        };
+        inline for (inputs) |fmt| {
+            const data = try std.fmt.allocPrint(allocator, fmt, .{invalid});
+            defer allocator.free(data);
+            try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = data });
+            try std.testing.expectError(error.InvalidMaxWorkers, load(allocator, io, .{ .global_dir = root }));
+        }
+    }
 }
