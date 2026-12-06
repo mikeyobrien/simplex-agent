@@ -5,9 +5,10 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
 const File = Io.File;
-const Crc32 = std.hash.Crc32;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const DelegationQueued = @import("../assistant/queued.zig").Queued;
+const record_codec = @import("record_codec.zig");
+const fork = @import("fork.zig");
 
 pub const Offset = u64;
 pub const WriteError = error{EventLogWriteFailed};
@@ -276,10 +277,6 @@ pub const UnknownMcpCall = struct {
     }
 };
 
-const crc_prefix = "{\"crc32\":\"";
-const crc_hex_len = 8;
-const crc_header_len = crc_prefix.len + crc_hex_len + 2;
-const max_payload = 64 * 1024 * 1024;
 const max_blob_read_default = 64 * 1024 * 1024;
 
 var uuidv7_state_mutex: std.atomic.Mutex = .unlocked;
@@ -656,12 +653,12 @@ pub const Log = struct {
         defer file.close(io);
 
         const Forward = struct {
-            fn record(context: @TypeOf(ctx), line: ScannedLine, value: Record) anyerror!void {
+            fn record(context: @TypeOf(ctx), line: record_codec.ScannedLine, value: Record) anyerror!void {
                 try onRecord(context, line.offset, value);
             }
         };
         const len = try file.length(io);
-        try scanFileRecords(Record, allocator, io, file, len, read_buf, line_arena, ctx, Forward.record);
+        try record_codec.scanFileRecords(Record, allocator, io, file, len, read_buf, line_arena, ctx, Forward.record);
     }
 
     const OpenMode = enum {
@@ -797,7 +794,7 @@ pub const Log = struct {
             stamped.turn_id = link.turn_id;
         }
 
-        const serialized = try serializeLine(self.allocator, stamped);
+        const serialized = try record_codec.encodeLine(self.allocator, stamped);
         defer self.allocator.free(serialized.line);
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
 
@@ -815,11 +812,7 @@ pub const Log = struct {
         const line = try allocator.alloc(u8, entry.line_len);
         defer allocator.free(line);
         if (try self.file.readPositionalAll(self.io, line, offset) != line.len) return error.CorruptLog;
-        if (line.len == 0 or line[line.len - 1] != '\n') return error.CorruptLog;
-        const body = line[0 .. line.len - 1];
-        const crc = try verifyLine(body);
-        if (crc != entry.payload_crc32) return error.CorruptLog;
-        return parseRecordSlice(allocator, body);
+        return record_codec.decodeVerifiedRecord(Record, allocator, line, entry.payload_crc32);
     }
 
     pub fn offsets(self: *const Log, allocator: Allocator, session: ?Offset) ![]Offset {
@@ -878,7 +871,7 @@ pub const Log = struct {
         const len = try self.file.length(self.io);
         if (len == 0) return;
 
-        const initial_buf_cap: usize = @intCast(@min(len, read_chunk_size));
+        const initial_buf_cap: usize = @intCast(@min(len, record_codec.read_chunk_size));
 
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
@@ -890,14 +883,14 @@ pub const Log = struct {
         var scratch_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch_arena.deinit();
 
-        try scanFileRecords(RecoveryRecord, self.allocator, self.io, self.file, len, &buf, &scratch_arena, self, recoverRecord);
+        try record_codec.scanFileRecords(RecoveryRecord, self.allocator, self.io, self.file, len, &buf, &scratch_arena, self, recoverRecord);
 
         if (self.end != len and !self.read_only) {
             try self.file.setLength(self.io, self.end);
         }
     }
 
-    fn recoverRecord(self: *Log, line: ScannedLine, rec: RecoveryRecord) anyerror!void {
+    fn recoverRecord(self: *Log, line: record_codec.ScannedLine, rec: RecoveryRecord) anyerror!void {
         const link = self.validateLinks(rec, line.offset) catch return error.CorruptLog;
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
         self.indexMeta(rec.session, rec.seq, rec.turn_id, rec.timestamp_ms, std.meta.activeTag(rec.event), line.line_len, line.crc32, link);
@@ -1057,298 +1050,9 @@ pub fn detectWorkspaceMeta(allocator: Allocator, io: Io, workspace: Dir) error{O
     };
 }
 
-pub const ForkedEntry = union(enum) {
-    user: []u8,
-    user_with_images: struct {
-        text: []u8,
-        refs: []ImageRef,
-        attachments: []const image.Attachment = &.{},
-    },
-    assistant: []u8,
-    delegation_queued: DelegationQueued,
-
-    pub fn deinit(self: ForkedEntry, allocator: Allocator) void {
-        switch (self) {
-            .user, .assistant => |text| allocator.free(text),
-            .user_with_images => |user| {
-                allocator.free(user.text);
-                for (user.refs) |ref| allocator.free(ref.blob);
-                allocator.free(user.refs);
-                image.free(allocator, user.attachments);
-            },
-            .delegation_queued => |queued| queued.deinit(allocator),
-        }
-    }
-};
-
-pub const ForkSnapshot = struct {
-    parent_session_id: []u8,
-    entries: []ForkedEntry,
-
-    pub fn deinit(self: ForkSnapshot, allocator: Allocator) void {
-        allocator.free(self.parent_session_id);
-        for (self.entries) |entry| entry.deinit(allocator);
-        allocator.free(self.entries);
-    }
-};
-
-const max_fork_chain_depth: usize = 16;
-const max_fork_messages: usize = 40;
-
-const SessionTranscriptScan = struct {
-    allocator: Allocator,
-    forked_from: ?[]u8 = null,
-    saw_user_request: bool = false,
-    advisory_turns: std.AutoHashMapUnmanaged(Offset, void) = .empty,
-    entries: std.ArrayList(ForkedEntry) = .empty,
-
-    fn deinit(self: *SessionTranscriptScan) void {
-        if (self.forked_from) |f| self.allocator.free(f);
-        self.advisory_turns.deinit(self.allocator);
-        for (self.entries.items) |entry| entry.deinit(self.allocator);
-        self.entries.deinit(self.allocator);
-    }
-
-    fn copyUserRequest(self: *SessionTranscriptScan, request: UserRequest) !ForkedEntry {
-        const text = try self.allocator.dupe(u8, request.text);
-        errdefer self.allocator.free(text);
-        if (request.images.len == 0) return .{ .user = text };
-        const refs = try self.allocator.alloc(ImageRef, @min(request.images.len, image.max_attachments));
-        var count: usize = 0;
-        errdefer {
-            for (refs[0..count]) |ref| self.allocator.free(ref.blob);
-            self.allocator.free(refs);
-        }
-        for (request.images[0..refs.len], refs) |source, *ref| {
-            ref.* = source;
-            ref.mime_type = "";
-            for (std.enums.values(image.Format)) |format| {
-                if (std.mem.eql(u8, source.mime_type, format.mimeType())) ref.mime_type = format.mimeType();
-            }
-            ref.blob = try self.allocator.dupe(u8, source.blob);
-            count += 1;
-        }
-        return .{ .user_with_images = .{ .text = text, .refs = refs } };
-    }
-
-    fn onRecord(self: *SessionTranscriptScan, offset: Offset, rec: Record) anyerror!void {
-        switch (rec.event) {
-            .session_start => |meta| {
-                if (self.forked_from == null) {
-                    if (meta.forked_from) |parent| {
-                        if (isValidSessionId(parent)) {
-                            self.forked_from = try self.allocator.dupe(u8, parent);
-                        }
-                    }
-                }
-            },
-            .user_request => |req| {
-                if (req.source == .scheduled_wake) {
-                    try self.advisory_turns.put(self.allocator, offset, {});
-                    return;
-                }
-                const trimmed = std.mem.trim(u8, req.text, " \t\r\n");
-                if (trimmed.len > 0 or req.images.len != 0) {
-                    self.saw_user_request = true;
-                    try self.entries.ensureUnusedCapacity(self.allocator, 1);
-                    self.entries.appendAssumeCapacity(try self.copyUserRequest(req));
-                }
-            },
-            .model_reply => |reply| {
-                if (rec.turn_id orelse reply.request) |turn| if (self.advisory_turns.contains(turn)) return;
-                if (reply.kind == .answer) {
-                    const trimmed = std.mem.trim(u8, reply.text, " \t\r\n");
-                    if (trimmed.len > 0) {
-                        try self.entries.ensureUnusedCapacity(self.allocator, 1);
-                        self.entries.appendAssumeCapacity(.{ .assistant = try self.allocator.dupe(u8, reply.text) });
-                    }
-                }
-            },
-            .delegation_queued => |event| {
-                try self.entries.ensureUnusedCapacity(self.allocator, 1);
-                self.entries.appendAssumeCapacity(.{ .delegation_queued = try event.queued.clone(self.allocator) });
-            },
-            else => {},
-        }
-    }
-};
-
-fn scanSessionTranscript(
-    allocator: Allocator,
-    io: Io,
-    sessions_dir: Dir,
-    session_id: []const u8,
-    read_buf: *std.ArrayList(u8),
-    line_arena: *std.heap.ArenaAllocator,
-) !SessionTranscriptScan {
-    var scan = SessionTranscriptScan{ .allocator = allocator };
-    errdefer scan.deinit();
-    try Log.scanSessionFile(
-        allocator,
-        io,
-        sessions_dir,
-        session_id,
-        read_buf,
-        line_arena,
-        &scan,
-        SessionTranscriptScan.onRecord,
-    );
-    return scan;
-}
-
-pub fn loadLatestSessionFork(allocator: Allocator, io: Io, workspace: Dir) !?ForkSnapshot {
-    const ids = try listSessionIds(allocator, io, workspace);
-    defer freeSessionIds(allocator, ids);
-    if (ids.len == 0) return null;
-
-    const sessions_dir = Log.openSessionsDirReadOnly(io, workspace) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    defer sessions_dir.close(io);
-
-    var read_buf: std.ArrayList(u8) = .empty;
-    defer read_buf.deinit(allocator);
-    var line_arena = std.heap.ArenaAllocator.init(allocator);
-    defer line_arena.deinit();
-
-    var latest_sid: ?[]const u8 = null;
-    var latest_scan: ?SessionTranscriptScan = null;
-    defer if (latest_scan) |*s| s.deinit();
-
-    var idx = ids.len;
-    while (idx > 0) {
-        idx -= 1;
-        var scan = scanSessionTranscript(allocator, io, sessions_dir, ids[idx], &read_buf, &line_arena) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => continue,
-        };
-        if (scan.saw_user_request) {
-            latest_sid = ids[idx];
-            latest_scan = scan;
-            break;
-        }
-        scan.deinit();
-    }
-
-    const parent_id = latest_sid orelse return null;
-    var segments: std.ArrayList(std.ArrayList(ForkedEntry)) = .empty;
-    defer {
-        for (segments.items) |*seg| {
-            for (seg.items) |m| m.deinit(allocator);
-            seg.deinit(allocator);
-        }
-        segments.deinit(allocator);
-    }
-
-    var visited: std.ArrayList([]u8) = .empty;
-    defer {
-        for (visited.items) |v| allocator.free(v);
-        visited.deinit(allocator);
-    }
-
-    try visited.append(allocator, try allocator.dupe(u8, parent_id));
-    var next_parent: ?[]u8 = latest_scan.?.forked_from;
-    latest_scan.?.forked_from = null;
-    defer if (next_parent) |p| allocator.free(p);
-
-    try segments.append(allocator, latest_scan.?.entries);
-    latest_scan.?.entries = .empty;
-
-    var depth: usize = 1;
-    while (next_parent) |ancestor_id| : (depth += 1) {
-        if (depth >= max_fork_chain_depth) break;
-        var seen = false;
-        for (visited.items) |v| {
-            if (std.mem.eql(u8, v, ancestor_id)) {
-                seen = true;
-                break;
-            }
-        }
-        if (seen) break;
-        try visited.append(allocator, try allocator.dupe(u8, ancestor_id));
-
-        var ancestor_scan = scanSessionTranscript(allocator, io, sessions_dir, ancestor_id, &read_buf, &line_arena) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => break,
-        };
-        const older_parent = ancestor_scan.forked_from;
-        ancestor_scan.forked_from = null;
-        try segments.append(allocator, ancestor_scan.entries);
-        ancestor_scan.entries = .empty;
-        ancestor_scan.deinit();
-
-        allocator.free(ancestor_id);
-        next_parent = older_parent;
-    }
-
-    var combined: std.ArrayList(ForkedEntry) = .empty;
-    errdefer {
-        for (combined.items) |m| m.deinit(allocator);
-        combined.deinit(allocator);
-    }
-
-    var seg_idx = segments.items.len;
-    while (seg_idx > 0) {
-        seg_idx -= 1;
-        const seg = &segments.items[seg_idx];
-        try combined.appendSlice(allocator, seg.items);
-        seg.clearRetainingCapacity();
-    }
-
-    var messages: usize = 0;
-    var cursor = combined.items.len;
-    while (cursor > 0) {
-        cursor -= 1;
-        if (combined.items[cursor] == .delegation_queued) continue;
-        messages += 1;
-        if (messages == max_fork_messages) {
-            while (cursor > 0 and combined.items[cursor - 1] == .delegation_queued) cursor -= 1;
-            for (combined.items[0..cursor]) |entry| entry.deinit(allocator);
-            const kept = combined.items[cursor..];
-            std.mem.copyForwards(ForkedEntry, combined.items[0..kept.len], kept);
-            combined.shrinkRetainingCapacity(kept.len);
-            break;
-        }
-    }
-
-    try restoreForkImages(allocator, io, workspace, combined.items);
-    const owned_parent = try allocator.dupe(u8, parent_id);
-    errdefer allocator.free(owned_parent);
-    return .{
-        .parent_session_id = owned_parent,
-        .entries = try combined.toOwnedSlice(allocator),
-    };
-}
-
-fn restoreForkImages(allocator: Allocator, io: Io, workspace: Dir, entries: []ForkedEntry) !void {
-    for (entries) |*entry| {
-        if (entry.* != .user_with_images) continue;
-        const user = &entry.user_with_images;
-        var attachments: std.ArrayList(image.Attachment) = .empty;
-        errdefer {
-            for (attachments.items) |attachment| allocator.free(attachment.bytes);
-            attachments.deinit(allocator);
-        }
-        var remaining: usize = image.max_bytes;
-        for (user.refs) |ref| {
-            if (ref.size == 0 or ref.size > remaining or ref.mime_type.len == 0) continue;
-            try attachments.ensureUnusedCapacity(allocator, 1);
-            const bytes = readBlob(allocator, io, workspace, ref.blob, ref.size + 1) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
-            };
-            const format = image.Format.sniff(bytes);
-            if (bytes.len != ref.size or format == null or !std.mem.eql(u8, format.?.mimeType(), ref.mime_type)) {
-                allocator.free(bytes);
-                continue;
-            }
-            attachments.appendAssumeCapacity(.{ .format = format.?, .bytes = bytes });
-            remaining -= bytes.len;
-        }
-        user.attachments = try attachments.toOwnedSlice(allocator);
-    }
-}
+pub const ForkedEntry = fork.ForkedEntry;
+pub const ForkSnapshot = fork.ForkSnapshot;
+pub const loadLatestSessionFork = fork.loadLatestSessionFork;
 
 const OwnedPendingMeta = struct {
     lineage: ?Lineage = null,
@@ -1613,127 +1317,6 @@ pub const SessionWriter = struct {
         }) catch error.EventLogWriteFailed;
     }
 };
-
-const read_chunk_size: usize = 128 * 1024;
-
-const ScannedLine = struct {
-    offset: Offset,
-    line_len: u32,
-    crc32: u32,
-};
-
-fn scanFileRecords(
-    comptime RecordType: type,
-    allocator: Allocator,
-    io: Io,
-    file: File,
-    len: u64,
-    read_buf: *std.ArrayList(u8),
-    line_arena: *std.heap.ArenaAllocator,
-    ctx: anytype,
-    comptime onRecord: fn (@TypeOf(ctx), ScannedLine, RecordType) anyerror!void,
-) !void {
-    if (len == 0) return;
-
-    const max_line_bytes = max_payload + crc_header_len + 1;
-    read_buf.clearRetainingCapacity();
-
-    var file_pos: Offset = 0;
-    var record_offset: Offset = 0;
-    while (file_pos < len) {
-        const avail_cap = if (read_buf.capacity > read_buf.items.len) read_buf.capacity - read_buf.items.len else 0;
-        const desired = if (avail_cap >= 4096) avail_cap else read_chunk_size;
-        const to_read: usize = @intCast(@min(len - file_pos, desired));
-        try read_buf.ensureUnusedCapacity(allocator, to_read);
-        const dest = read_buf.unusedCapacitySlice()[0..to_read];
-        const got = try file.readPositionalAll(io, dest, file_pos);
-        if (got == 0) break;
-        read_buf.items.len += got;
-        file_pos += got;
-
-        var consumed: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, read_buf.items, consumed, '\n')) |nl_idx| {
-            const raw_line = read_buf.items[consumed..nl_idx];
-            const line_len = (nl_idx - consumed) + 1;
-            if (raw_line.len == 0 or line_len > max_line_bytes) return error.CorruptLog;
-            const crc = try verifyLine(raw_line);
-            const rec = std.json.parseFromSliceLeaky(RecordType, line_arena.allocator(), raw_line, .{
-                .allocate = .alloc_if_needed,
-                .ignore_unknown_fields = true,
-            }) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return error.CorruptLog,
-            };
-            try onRecord(ctx, .{
-                .offset = record_offset,
-                .line_len = @intCast(line_len),
-                .crc32 = crc,
-            }, rec);
-            _ = line_arena.reset(.retain_capacity);
-            record_offset += line_len;
-            consumed = nl_idx + 1;
-        }
-        if (consumed > 0) {
-            const remaining = read_buf.items.len - consumed;
-            if (remaining > 0) {
-                std.mem.copyForwards(u8, read_buf.items[0..remaining], read_buf.items[consumed..]);
-            }
-            read_buf.shrinkRetainingCapacity(remaining);
-        }
-        if (read_buf.items.len > max_line_bytes) return error.CorruptLog;
-    }
-}
-
-const SerializedLine = struct {
-    line: []u8,
-    crc32: u32,
-};
-
-fn serializeLine(allocator: Allocator, record: Record) !SerializedLine {
-    const body = try std.json.Stringify.valueAlloc(allocator, record, .{});
-    defer allocator.free(body);
-    if (body.len > max_payload) return error.RecordTooLarge;
-    if (body.len < 2 or body[0] != '{' or body[body.len - 1] != '}') return error.CorruptLog;
-    if (std.mem.indexOfScalar(u8, body, '\n') != null) return error.CorruptLog;
-
-    const crc = Crc32.hash(body);
-    var crc_hex: [crc_hex_len]u8 = undefined;
-    _ = std.fmt.bufPrint(&crc_hex, "{x:0>8}", .{crc}) catch unreachable;
-
-    const line = try allocator.alloc(u8, crc_header_len + (body.len - 1) + 1);
-    @memcpy(line[0..crc_prefix.len], crc_prefix);
-    @memcpy(line[crc_prefix.len .. crc_prefix.len + crc_hex_len], &crc_hex);
-    line[crc_prefix.len + crc_hex_len] = '"';
-    line[crc_prefix.len + crc_hex_len + 1] = ',';
-    @memcpy(line[crc_header_len .. crc_header_len + body.len - 1], body[1..]);
-    line[line.len - 1] = '\n';
-    return .{ .line = line, .crc32 = crc };
-}
-
-fn verifyLine(raw_line: []const u8) !u32 {
-    if (raw_line.len < crc_header_len + 1) return error.CorruptLog;
-    if (!std.mem.startsWith(u8, raw_line, crc_prefix)) return error.CorruptLog;
-    const hex_slice = raw_line[crc_prefix.len .. crc_prefix.len + crc_hex_len];
-    if (raw_line[crc_prefix.len + crc_hex_len] != '"' or raw_line[crc_prefix.len + crc_hex_len + 1] != ',') {
-        return error.CorruptLog;
-    }
-    const expected_crc = std.fmt.parseInt(u32, hex_slice, 16) catch return error.CorruptLog;
-    var hasher = Crc32.init();
-    hasher.update("{");
-    hasher.update(raw_line[crc_header_len..]);
-    if (hasher.final() != expected_crc) return error.CorruptLog;
-    return expected_crc;
-}
-
-fn parseRecordSlice(allocator: Allocator, raw_line: []const u8) !std.json.Parsed(Record) {
-    return std.json.parseFromSlice(Record, allocator, raw_line, .{
-        .allocate = .alloc_always,
-        .ignore_unknown_fields = true,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return error.CorruptLog,
-    };
-}
 
 fn ensureSubDir(io: Io, parent: Dir, sub_name: []const u8) !void {
     parent.createDir(io, sub_name, .fromMode(0o700)) catch |err| switch (err) {
@@ -2500,4 +2083,9 @@ test "loadLatestSessionFork follows fork chains without importing empty or advis
     try std.testing.expectEqualStrings("first root answer", snap.entries[1].assistant);
     try std.testing.expectEqualStrings("follow up in fork", snap.entries[2].user);
     try std.testing.expectEqualStrings("fork answer", snap.entries[3].assistant);
+}
+
+test {
+    std.testing.refAllDecls(record_codec);
+    std.testing.refAllDecls(fork);
 }

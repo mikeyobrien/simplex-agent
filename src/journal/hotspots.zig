@@ -202,7 +202,16 @@ const McpErrorKeyContext = struct {
     }
 };
 
-const McpErrorMap = std.HashMapUnmanaged(McpErrorKey, std.ArrayList(HotspotCitation), McpErrorKeyContext, std.hash_map.default_max_load_percentage);
+const McpErrorBucket = struct {
+    citations: std.ArrayList(HotspotCitation) = .empty,
+
+    fn deinit(self: *McpErrorBucket, allocator: Allocator) void {
+        for (self.citations.items) |citation| citation.deinit(allocator);
+        self.citations.deinit(allocator);
+    }
+};
+
+const McpErrorMap = std.HashMapUnmanaged(McpErrorKey, McpErrorBucket, McpErrorKeyContext, std.hash_map.default_max_load_percentage);
 
 fn mcpFailureLabel(kind: ?event_log.McpFailureKind) []const u8 {
     return if (kind) |typed| @tagName(typed) else "unclassified";
@@ -239,22 +248,50 @@ pub fn analyzeHotspots(
         try acc.scanSession(allocator, &log, sid);
     }
 
-    const recall_queries = try collectRecallQueryHotspots(allocator, &acc.query_map, threshold);
+    const recall_queries = try collectRecurringHotspots(
+        RecallQueryHotspot,
+        allocator,
+        &acc.query_map,
+        threshold,
+        buildRecallQueryHotspot,
+        compareRecallQueryTieBreak,
+    );
     errdefer {
         for (recall_queries) |item| item.deinit(allocator);
         allocator.free(recall_queries);
     }
-    const retrieved_events = try collectRetrievedEventHotspots(allocator, &acc.hit_map, threshold);
+    const retrieved_events = try collectRecurringHotspots(
+        RetrievedEventHotspot,
+        allocator,
+        &acc.hit_map,
+        threshold,
+        buildRetrievedEventHotspot,
+        compareRetrievedEventTieBreak,
+    );
     errdefer {
         for (retrieved_events) |item| item.deinit(allocator);
         allocator.free(retrieved_events);
     }
-    const bash_fix_loops = try collectBashFixHotspots(allocator, &acc.fix_map, threshold);
+    const bash_fix_loops = try collectRecurringHotspots(
+        BashFixHotspot,
+        allocator,
+        &acc.fix_map,
+        threshold,
+        buildBashFixHotspot,
+        compareBashFixTieBreak,
+    );
     errdefer {
         for (bash_fix_loops) |item| item.deinit(allocator);
         allocator.free(bash_fix_loops);
     }
-    const mcp_errors = try collectMcpErrorHotspots(allocator, &acc.mcp_error_map, threshold);
+    const mcp_errors = try collectRecurringHotspots(
+        McpErrorHotspot,
+        allocator,
+        &acc.mcp_error_map,
+        threshold,
+        buildMcpErrorHotspot,
+        compareMcpErrorTieBreak,
+    );
 
     return .{
         .sessions_scanned = sessions_scanned,
@@ -262,6 +299,59 @@ pub fn analyzeHotspots(
         .retrieved_events = retrieved_events,
         .bash_fix_loops = bash_fix_loops,
         .mcp_errors = mcp_errors,
+    };
+}
+
+const SessionScanState = struct {
+    git_head: ?[]u8 = null,
+    bash_commands: std.AutoHashMapUnmanaged(event_log.Offset, []u8) = .empty,
+    pending_failures: std.AutoHashMapUnmanaged(event_log.Offset, PendingBashFailure) = .empty,
+    mcp_events: std.AutoHashMapUnmanaged(event_log.Offset, void) = .empty,
+
+    fn deinit(self: *SessionScanState, allocator: Allocator) void {
+        if (self.git_head) |head| allocator.free(head);
+        var cmd_it = self.bash_commands.valueIterator();
+        while (cmd_it.next()) |cmd| allocator.free(cmd.*);
+        self.bash_commands.deinit(allocator);
+
+        var fail_it = self.pending_failures.valueIterator();
+        while (fail_it.next()) |pending| allocator.free(pending.command);
+        self.pending_failures.deinit(allocator);
+
+        self.mcp_events.deinit(allocator);
+    }
+
+    fn setGitHead(self: *SessionScanState, allocator: Allocator, git_head: []const u8) error{OutOfMemory}!void {
+        const head_copy = try allocator.dupe(u8, git_head);
+        if (self.git_head) |old| allocator.free(old);
+        self.git_head = head_copy;
+    }
+
+    fn putBashCommand(self: *SessionScanState, allocator: Allocator, offset: event_log.Offset, command: []const u8) error{OutOfMemory}!void {
+        const cmd_copy = try allocator.dupe(u8, std.mem.trim(u8, command, " \t\r\n"));
+        errdefer allocator.free(cmd_copy);
+        const prev = try self.bash_commands.fetchPut(allocator, offset, cmd_copy);
+        if (prev) |old| allocator.free(old.value);
+    }
+
+    fn isMcpRelatedEvent(self: *const SessionScanState, offset: event_log.Offset, event: event_log.Event) bool {
+        return switch (event) {
+            .mcp_call, .mcp_result => true,
+            .model_reply => self.mcp_events.contains(offset),
+            .execution_result => |result| self.mcp_events.contains(result.execution),
+            else => false,
+        };
+    }
+};
+
+fn readRecordOrSkip(
+    log: *const event_log.Log,
+    allocator: Allocator,
+    offset: event_log.Offset,
+) error{OutOfMemory}!?std.json.Parsed(event_log.Record) {
+    return log.read(allocator, offset) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
     };
 }
 
@@ -279,7 +369,6 @@ const HotspotAccumulator = struct {
         while (mcp_errors.next()) |bucket| {
             allocator.free(bucket.key_ptr.server);
             allocator.free(bucket.key_ptr.tool);
-            for (bucket.value_ptr.items) |citation| citation.deinit(allocator);
             bucket.value_ptr.deinit(allocator);
         }
         self.mcp_error_map.deinit(allocator);
@@ -291,74 +380,44 @@ const HotspotAccumulator = struct {
         log: *event_log.Log,
         sid: []const u8,
     ) !void {
-        var session_git_head: ?[]u8 = null;
-        defer if (session_git_head) |h| allocator.free(h);
-
-        var bash_commands: std.AutoHashMapUnmanaged(event_log.Offset, []u8) = .empty;
-        defer {
-            var it = bash_commands.valueIterator();
-            while (it.next()) |cmd| allocator.free(cmd.*);
-            bash_commands.deinit(allocator);
-        }
-
-        var pending_failures: std.AutoHashMapUnmanaged(event_log.Offset, PendingBashFailure) = .empty;
-        defer {
-            var it = pending_failures.valueIterator();
-            while (it.next()) |pf| allocator.free(pf.command);
-            pending_failures.deinit(allocator);
-        }
-
-        var mcp_events: std.AutoHashMapUnmanaged(event_log.Offset, void) = .empty;
-        defer mcp_events.deinit(allocator);
-        try indexMcpRelatedEvents(allocator, log, &mcp_events);
+        var state: SessionScanState = .{};
+        defer state.deinit(allocator);
+        try indexMcpRelatedEvents(allocator, log, &state.mcp_events);
 
         for (log.entries.items) |entry| {
             switch (entry.kind) {
                 .session_start, .recall_call, .recall_result, .bash_call, .bash_result, .mcp_result => {},
                 else => continue,
             }
-            const parsed = log.read(allocator, entry.offset) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => continue,
-            };
+            const parsed = (try readRecordOrSkip(log, allocator, entry.offset)) orelse continue;
             defer parsed.deinit();
 
             switch (parsed.value.event) {
                 .session_start => |meta| {
-                    if (meta.git_head) |h| {
-                        const head_copy = try allocator.dupe(u8, h);
-                        if (session_git_head) |old| allocator.free(old);
-                        session_git_head = head_copy;
-                    }
+                    if (meta.git_head) |head| try state.setGitHead(allocator, head);
                 },
                 .recall_call => |rc| {
-                    try self.recordRecallCall(allocator, sid, session_git_head, entry, rc.query);
+                    try self.recordRecallCall(allocator, sid, state.git_head, entry, rc.query);
                 },
                 .recall_result => |rr| {
-                    try self.recordRecallResult(allocator, log, sid, session_git_head, rr.hit_offsets, &mcp_events);
+                    try self.recordRecallResult(allocator, log, sid, &state, rr.hit_offsets);
                 },
                 .bash_call => |bc| {
-                    const cmd_copy = try allocator.dupe(u8, std.mem.trim(u8, bc.command, " \t\r\n"));
-                    errdefer allocator.free(cmd_copy);
-                    const prev = try bash_commands.fetchPut(allocator, entry.offset, cmd_copy);
-                    if (prev) |old| allocator.free(old.value);
+                    try state.putBashCommand(allocator, entry.offset, bc.command);
                 },
                 .bash_result => |br| {
-                    const cmd_slice = bash_commands.get(br.call) orelse continue;
-                    try self.recordBashResult(allocator, &pending_failures, sid, session_git_head, entry, cmd_slice, br.exit_code);
+                    const cmd_slice = state.bash_commands.get(br.call) orelse continue;
+                    try self.recordBashResult(allocator, &state.pending_failures, sid, state.git_head, entry, cmd_slice, br.exit_code);
                 },
                 .mcp_result => |result| {
                     if (result.succeeded()) continue;
-                    const call_record = log.read(allocator, result.call) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => continue,
-                    };
+                    const call_record = (try readRecordOrSkip(log, allocator, result.call)) orelse continue;
                     defer call_record.deinit();
                     const call = switch (call_record.value.event) {
                         .mcp_call => |call| call,
                         else => continue,
                     };
-                    try self.recordMcpError(allocator, sid, session_git_head, entry, .{
+                    try self.recordMcpError(allocator, sid, state.git_head, entry, .{
                         .server = call.server,
                         .tool = call.tool,
                         .failure_kind = result.failure_kind,
@@ -377,7 +436,7 @@ const HotspotAccumulator = struct {
         entry: event_log.Entry,
         key: McpErrorKey,
     ) !void {
-        const citations = self.mcp_error_map.getPtr(key) orelse blk: {
+        const bucket = self.mcp_error_map.getPtr(key) orelse blk: {
             const server = try allocator.dupe(u8, key.server);
             errdefer allocator.free(server);
             const tool = try allocator.dupe(u8, key.tool);
@@ -387,10 +446,10 @@ const HotspotAccumulator = struct {
                 .tool = tool,
                 .failure_kind = key.failure_kind,
             });
-            slot.value_ptr.* = .empty;
+            slot.value_ptr.* = .{};
             break :blk slot.value_ptr;
         };
-        try appendCitation(allocator, citations, sid, entry.seq, null, entry.offset, git_head);
+        try appendCitation(allocator, &bucket.citations, sid, entry.seq, null, entry.offset, git_head);
     }
 
     fn recordRecallCall(
@@ -422,22 +481,14 @@ const HotspotAccumulator = struct {
         allocator: Allocator,
         log: *event_log.Log,
         sid: []const u8,
-        git_head: ?[]const u8,
+        state: *const SessionScanState,
         hit_offsets: []const event_log.Offset,
-        mcp_events: *const std.AutoHashMapUnmanaged(event_log.Offset, void),
     ) !void {
         for (hit_offsets) |hit_off| {
-            const target_rec = log.read(allocator, hit_off) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => continue,
-            };
+            const target_rec = (try readRecordOrSkip(log, allocator, hit_off)) orelse continue;
             defer target_rec.deinit();
-            switch (target_rec.value.event) {
-                .mcp_call, .mcp_result => continue,
-                .model_reply => if (mcp_events.contains(hit_off)) continue,
-                .execution_result => |result| if (mcp_events.contains(result.execution)) continue,
-                else => {},
-            }
+            if (state.isMcpRelatedEvent(hit_off, target_rec.value.event)) continue;
+
             const disp = try recall_mod.extractDisplayText(allocator, target_rec.value.event);
             defer allocator.free(disp);
             const norm_disp = try normalizePattern(allocator, disp);
@@ -455,7 +506,7 @@ const HotspotAccumulator = struct {
                     .snippet = try allocator.dupe(u8, disp),
                 };
             }
-            try appendCitation(allocator, &gop.value_ptr.citations, sid, target_rec.value.seq, null, hit_off, git_head);
+            try appendCitation(allocator, &gop.value_ptr.citations, sid, target_rec.value.seq, null, hit_off, state.git_head);
         }
     }
 
@@ -527,10 +578,7 @@ fn indexMcpRelatedEvents(
         const execution = entry.parent orelse continue;
         const added = try mcp_events.getOrPut(allocator, execution);
         if (added.found_existing) continue;
-        const record = log.read(allocator, execution) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => continue,
-        };
+        const record = (try readRecordOrSkip(log, allocator, execution)) orelse continue;
         defer record.deinit();
         if (record.value.event == .execution) try mcp_events.put(allocator, record.value.event.execution.reply, {});
     }
@@ -567,156 +615,134 @@ fn appendCitation(
     });
 }
 
-fn collectRecallQueryHotspots(
+fn collectRecurringHotspots(
+    comptime Hotspot: type,
     allocator: Allocator,
-    query_map: *std.StringHashMapUnmanaged(QueryBucket),
+    map: anytype,
     threshold: usize,
-) ![]RecallQueryHotspot {
-    var out: std.ArrayList(RecallQueryHotspot) = .empty;
+    comptime buildItem: fn (Allocator, anytype, usize, []HotspotCitation) error{OutOfMemory}!Hotspot,
+    comptime compareTieBreak: fn (Hotspot, Hotspot) std.math.Order,
+) error{OutOfMemory}![]Hotspot {
+    var out: std.ArrayList(Hotspot) = .empty;
     errdefer {
         for (out.items) |item| item.deinit(allocator);
         out.deinit(allocator);
     }
-    var it = query_map.iterator();
-    while (it.next()) |kv| {
-        const sc = countDistinctSessions(kv.value_ptr.citations.items);
-        if (sc < threshold) continue;
-        const norm_copy = try allocator.dupe(u8, kv.key_ptr.*);
-        errdefer allocator.free(norm_copy);
-        const sample_copy = try allocator.dupe(u8, kv.value_ptr.sample);
-        errdefer allocator.free(sample_copy);
-        const cits = try kv.value_ptr.citations.toOwnedSlice(allocator);
-        try out.append(allocator, .{
-            .normalized_query = norm_copy,
-            .sample_query = sample_copy,
-            .session_count = sc,
-            .occurrence_count = cits.len,
-            .citations = cits,
-        });
-    }
-    std.mem.sort(RecallQueryHotspot, out.items, {}, struct {
-        fn lessThan(_: void, a: RecallQueryHotspot, b: RecallQueryHotspot) bool {
-            const recurrence_order = compareRecurrence(a, b);
-            if (recurrence_order != .eq) return recurrence_order == .lt;
-            return std.mem.order(u8, a.normalized_query, b.normalized_query) == .lt;
-        }
-    }.lessThan);
-    return out.toOwnedSlice(allocator);
-}
-
-fn collectRetrievedEventHotspots(
-    allocator: Allocator,
-    hit_map: *std.StringHashMapUnmanaged(RetrievedBucket),
-    threshold: usize,
-) ![]RetrievedEventHotspot {
-    var out: std.ArrayList(RetrievedEventHotspot) = .empty;
-    errdefer {
-        for (out.items) |item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
-    var it = hit_map.iterator();
-    while (it.next()) |kv| {
-        const sc = countDistinctSessions(kv.value_ptr.citations.items);
-        if (sc < threshold) continue;
-        const fp_copy = try allocator.dupe(u8, kv.key_ptr.*);
-        errdefer allocator.free(fp_copy);
-        const snip_copy = try allocator.dupe(u8, kv.value_ptr.snippet);
-        errdefer allocator.free(snip_copy);
-        const cits = try kv.value_ptr.citations.toOwnedSlice(allocator);
-        try out.append(allocator, .{
-            .fingerprint = fp_copy,
-            .kind = kv.value_ptr.kind,
-            .snippet = snip_copy,
-            .session_count = sc,
-            .retrieval_count = cits.len,
-            .citations = cits,
-        });
-    }
-    std.mem.sort(RetrievedEventHotspot, out.items, {}, struct {
-        fn lessThan(_: void, a: RetrievedEventHotspot, b: RetrievedEventHotspot) bool {
-            const recurrence_order = compareRecurrence(a, b);
-            if (recurrence_order != .eq) return recurrence_order == .lt;
-            return std.mem.order(u8, a.fingerprint, b.fingerprint) == .lt;
-        }
-    }.lessThan);
-    return out.toOwnedSlice(allocator);
-}
-
-fn collectBashFixHotspots(
-    allocator: Allocator,
-    fix_map: *std.StringHashMapUnmanaged(BashFixBucket),
-    threshold: usize,
-) ![]BashFixHotspot {
-    var out: std.ArrayList(BashFixHotspot) = .empty;
-    errdefer {
-        for (out.items) |item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
-    var it = fix_map.iterator();
-    while (it.next()) |kv| {
-        const sc = countDistinctSessions(kv.value_ptr.citations.items);
-        if (sc < threshold) continue;
-        const fail_copy = try allocator.dupe(u8, kv.value_ptr.failing_command);
-        errdefer allocator.free(fail_copy);
-        const fix_copy = try allocator.dupe(u8, kv.value_ptr.fix_command);
-        errdefer allocator.free(fix_copy);
-        const cits = try kv.value_ptr.citations.toOwnedSlice(allocator);
-        try out.append(allocator, .{
-            .failing_command = fail_copy,
-            .fix_command = fix_copy,
-            .exit_code = kv.value_ptr.exit_code,
-            .session_count = sc,
-            .occurrence_count = cits.len,
-            .citations = cits,
-        });
-    }
-    std.mem.sort(BashFixHotspot, out.items, {}, struct {
-        fn lessThan(_: void, a: BashFixHotspot, b: BashFixHotspot) bool {
-            const recurrence_order = compareRecurrence(a, b);
-            if (recurrence_order != .eq) return recurrence_order == .lt;
-            return std.mem.order(u8, a.failing_command, b.failing_command) == .lt;
-        }
-    }.lessThan);
-    return out.toOwnedSlice(allocator);
-}
-
-fn collectMcpErrorHotspots(allocator: Allocator, mcp_error_map: *McpErrorMap, threshold: usize) ![]McpErrorHotspot {
-    var out: std.ArrayList(McpErrorHotspot) = .empty;
-    errdefer {
-        for (out.items) |item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
-    var buckets = mcp_error_map.iterator();
-    while (buckets.next()) |bucket| {
-        const session_count = countDistinctSessions(bucket.value_ptr.items);
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        const session_count = countDistinctSessions(entry.value_ptr.citations.items);
         if (session_count < threshold) continue;
         try out.ensureUnusedCapacity(allocator, 1);
-        const server = try allocator.dupe(u8, bucket.key_ptr.server);
-        errdefer allocator.free(server);
-        const tool = try allocator.dupe(u8, bucket.key_ptr.tool);
-        errdefer allocator.free(tool);
-        const citations = try bucket.value_ptr.toOwnedSlice(allocator);
-        out.appendAssumeCapacity(.{
-            .server = server,
-            .tool = tool,
-            .failure_kind = bucket.key_ptr.failure_kind,
-            .session_count = session_count,
-            .occurrence_count = citations.len,
-            .citations = citations,
-        });
+        const citations = try entry.value_ptr.citations.toOwnedSlice(allocator);
+        errdefer {
+            for (citations) |citation| citation.deinit(allocator);
+            allocator.free(citations);
+        }
+        out.appendAssumeCapacity(try buildItem(allocator, entry, session_count, citations));
     }
-    std.mem.sort(McpErrorHotspot, out.items, {}, struct {
-        fn lessThan(_: void, a: McpErrorHotspot, b: McpErrorHotspot) bool {
-            const recurrence_order = compareRecurrence(a, b);
-            if (recurrence_order != .eq) return recurrence_order == .lt;
-            const server_order = std.mem.order(u8, a.server, b.server);
-            if (server_order != .eq) return server_order == .lt;
-            const tool_order = std.mem.order(u8, a.tool, b.tool);
-            if (tool_order != .eq) return tool_order == .lt;
-            return std.mem.order(u8, mcpFailureLabel(a.failure_kind), mcpFailureLabel(b.failure_kind)) == .lt;
+    std.mem.sort(Hotspot, out.items, {}, struct {
+        fn lessThan(_: void, a: Hotspot, b: Hotspot) bool {
+            const by_recurrence = compareRecurrence(a, b);
+            if (by_recurrence != .eq) return by_recurrence == .lt;
+            return compareTieBreak(a, b) == .lt;
         }
     }.lessThan);
     return out.toOwnedSlice(allocator);
+}
+
+fn buildRecallQueryHotspot(
+    allocator: Allocator,
+    entry: anytype,
+    session_count: usize,
+    citations: []HotspotCitation,
+) error{OutOfMemory}!RecallQueryHotspot {
+    const normalized_query = try allocator.dupe(u8, entry.key_ptr.*);
+    errdefer allocator.free(normalized_query);
+    const sample_query = try allocator.dupe(u8, entry.value_ptr.sample);
+    return .{
+        .normalized_query = normalized_query,
+        .sample_query = sample_query,
+        .session_count = session_count,
+        .occurrence_count = citations.len,
+        .citations = citations,
+    };
+}
+
+fn compareRecallQueryTieBreak(a: RecallQueryHotspot, b: RecallQueryHotspot) std.math.Order {
+    return std.mem.order(u8, a.normalized_query, b.normalized_query);
+}
+
+fn buildRetrievedEventHotspot(
+    allocator: Allocator,
+    entry: anytype,
+    session_count: usize,
+    citations: []HotspotCitation,
+) error{OutOfMemory}!RetrievedEventHotspot {
+    const fingerprint = try allocator.dupe(u8, entry.key_ptr.*);
+    errdefer allocator.free(fingerprint);
+    const snippet = try allocator.dupe(u8, entry.value_ptr.snippet);
+    return .{
+        .fingerprint = fingerprint,
+        .kind = entry.value_ptr.kind,
+        .snippet = snippet,
+        .session_count = session_count,
+        .retrieval_count = citations.len,
+        .citations = citations,
+    };
+}
+
+fn compareRetrievedEventTieBreak(a: RetrievedEventHotspot, b: RetrievedEventHotspot) std.math.Order {
+    return std.mem.order(u8, a.fingerprint, b.fingerprint);
+}
+
+fn buildBashFixHotspot(
+    allocator: Allocator,
+    entry: anytype,
+    session_count: usize,
+    citations: []HotspotCitation,
+) error{OutOfMemory}!BashFixHotspot {
+    const failing_command = try allocator.dupe(u8, entry.value_ptr.failing_command);
+    errdefer allocator.free(failing_command);
+    const fix_command = try allocator.dupe(u8, entry.value_ptr.fix_command);
+    return .{
+        .failing_command = failing_command,
+        .fix_command = fix_command,
+        .exit_code = entry.value_ptr.exit_code,
+        .session_count = session_count,
+        .occurrence_count = citations.len,
+        .citations = citations,
+    };
+}
+
+fn compareBashFixTieBreak(a: BashFixHotspot, b: BashFixHotspot) std.math.Order {
+    return std.mem.order(u8, a.failing_command, b.failing_command);
+}
+
+fn buildMcpErrorHotspot(
+    allocator: Allocator,
+    entry: anytype,
+    session_count: usize,
+    citations: []HotspotCitation,
+) error{OutOfMemory}!McpErrorHotspot {
+    const server = try allocator.dupe(u8, entry.key_ptr.server);
+    errdefer allocator.free(server);
+    const tool = try allocator.dupe(u8, entry.key_ptr.tool);
+    return .{
+        .server = server,
+        .tool = tool,
+        .failure_kind = entry.key_ptr.failure_kind,
+        .session_count = session_count,
+        .occurrence_count = citations.len,
+        .citations = citations,
+    };
+}
+
+fn compareMcpErrorTieBreak(a: McpErrorHotspot, b: McpErrorHotspot) std.math.Order {
+    const by_server = std.mem.order(u8, a.server, b.server);
+    if (by_server != .eq) return by_server;
+    const by_tool = std.mem.order(u8, a.tool, b.tool);
+    if (by_tool != .eq) return by_tool;
+    return std.mem.order(u8, mcpFailureLabel(a.failure_kind), mcpFailureLabel(b.failure_kind));
 }
 
 pub fn isValidSkillName(name: []const u8) bool {

@@ -1,0 +1,369 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Dir = Io.Dir;
+const image = @import("../image.zig");
+const DelegationQueued = @import("../assistant/queued.zig").Queued;
+const event_log = @import("event_log.zig");
+
+pub const ForkedEntry = union(enum) {
+    user: []u8,
+    user_with_images: struct {
+        text: []u8,
+        refs: []event_log.ImageRef,
+        attachments: []const image.Attachment = &.{},
+    },
+    assistant: []u8,
+    delegation_queued: DelegationQueued,
+
+    pub fn deinit(self: ForkedEntry, allocator: Allocator) void {
+        switch (self) {
+            .user, .assistant => |text| allocator.free(text),
+            .user_with_images => |user| {
+                allocator.free(user.text);
+                for (user.refs) |ref| allocator.free(ref.blob);
+                allocator.free(user.refs);
+                image.free(allocator, user.attachments);
+            },
+            .delegation_queued => |queued| queued.deinit(allocator),
+        }
+    }
+};
+
+pub const ForkSnapshot = struct {
+    parent_session_id: []u8,
+    entries: []ForkedEntry,
+
+    pub fn deinit(self: ForkSnapshot, allocator: Allocator) void {
+        allocator.free(self.parent_session_id);
+        for (self.entries) |entry| entry.deinit(allocator);
+        allocator.free(self.entries);
+    }
+};
+
+const max_fork_chain_depth: usize = 16;
+const max_fork_messages: usize = 40;
+
+const SessionTranscriptScan = struct {
+    allocator: Allocator,
+    forked_from: ?[]u8 = null,
+    saw_user_request: bool = false,
+    advisory_turns: std.AutoHashMapUnmanaged(event_log.Offset, void) = .empty,
+    entries: std.ArrayList(ForkedEntry) = .empty,
+
+    fn deinit(self: *SessionTranscriptScan) void {
+        if (self.forked_from) |f| self.allocator.free(f);
+        self.advisory_turns.deinit(self.allocator);
+        for (self.entries.items) |entry| entry.deinit(self.allocator);
+        self.entries.deinit(self.allocator);
+    }
+
+    fn copyUserRequest(self: *SessionTranscriptScan, request: event_log.UserRequest) !ForkedEntry {
+        const text = try self.allocator.dupe(u8, request.text);
+        errdefer self.allocator.free(text);
+        if (request.images.len == 0) return .{ .user = text };
+        const refs = try self.allocator.alloc(event_log.ImageRef, @min(request.images.len, image.max_attachments));
+        var count: usize = 0;
+        errdefer {
+            for (refs[0..count]) |ref| self.allocator.free(ref.blob);
+            self.allocator.free(refs);
+        }
+        for (request.images[0..refs.len], refs) |source, *ref| {
+            ref.* = source;
+            ref.mime_type = canonicalImageMimeType(source.mime_type);
+            ref.blob = try self.allocator.dupe(u8, source.blob);
+            count += 1;
+        }
+        return .{ .user_with_images = .{ .text = text, .refs = refs } };
+    }
+
+    fn onRecord(self: *SessionTranscriptScan, offset: event_log.Offset, rec: event_log.Record) anyerror!void {
+        switch (rec.event) {
+            .session_start => |meta| {
+                if (self.forked_from == null) {
+                    if (meta.forked_from) |parent| {
+                        if (event_log.isValidSessionId(parent)) {
+                            self.forked_from = try self.allocator.dupe(u8, parent);
+                        }
+                    }
+                }
+            },
+            .user_request => |req| {
+                if (req.source == .scheduled_wake) {
+                    try self.advisory_turns.put(self.allocator, offset, {});
+                    return;
+                }
+                const trimmed = std.mem.trim(u8, req.text, " \t\r\n");
+                if (trimmed.len > 0 or req.images.len != 0) {
+                    self.saw_user_request = true;
+                    try self.entries.ensureUnusedCapacity(self.allocator, 1);
+                    self.entries.appendAssumeCapacity(try self.copyUserRequest(req));
+                }
+            },
+            .model_reply => |reply| {
+                if (rec.turn_id orelse reply.request) |turn| if (self.advisory_turns.contains(turn)) return;
+                if (reply.kind == .answer) {
+                    const trimmed = std.mem.trim(u8, reply.text, " \t\r\n");
+                    if (trimmed.len > 0) {
+                        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+                        self.entries.appendAssumeCapacity(.{ .assistant = try self.allocator.dupe(u8, reply.text) });
+                    }
+                }
+            },
+            .delegation_queued => |event| {
+                try self.entries.ensureUnusedCapacity(self.allocator, 1);
+                self.entries.appendAssumeCapacity(.{ .delegation_queued = try event.queued.clone(self.allocator) });
+            },
+            else => {},
+        }
+    }
+};
+
+const LatestUserSession = struct {
+    session_id: []const u8,
+    scan: SessionTranscriptScan,
+};
+
+fn canonicalImageMimeType(mime_type: []const u8) []const u8 {
+    for (std.enums.values(image.Format)) |format| {
+        if (std.mem.eql(u8, mime_type, format.mimeType())) return format.mimeType();
+    }
+    return "";
+}
+
+fn scanSessionTranscript(
+    allocator: Allocator,
+    io: Io,
+    sessions_dir: Dir,
+    session_id: []const u8,
+    read_buf: *std.ArrayList(u8),
+    line_arena: *std.heap.ArenaAllocator,
+) !SessionTranscriptScan {
+    var scan = SessionTranscriptScan{ .allocator = allocator };
+    errdefer scan.deinit();
+    try event_log.Log.scanSessionFile(
+        allocator,
+        io,
+        sessions_dir,
+        session_id,
+        read_buf,
+        line_arena,
+        &scan,
+        SessionTranscriptScan.onRecord,
+    );
+    return scan;
+}
+
+fn findLatestUserSession(
+    allocator: Allocator,
+    io: Io,
+    sessions_dir: Dir,
+    ids: []const []u8,
+    read_buf: *std.ArrayList(u8),
+    line_arena: *std.heap.ArenaAllocator,
+) !?LatestUserSession {
+    var idx = ids.len;
+    while (idx > 0) {
+        idx -= 1;
+        var scan = scanSessionTranscript(allocator, io, sessions_dir, ids[idx], read_buf, line_arena) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        if (scan.saw_user_request) {
+            return .{ .session_id = ids[idx], .scan = scan };
+        }
+        scan.deinit();
+    }
+    return null;
+}
+
+fn containsSessionId(visited: []const []u8, session_id: []const u8) bool {
+    for (visited) |item| {
+        if (std.mem.eql(u8, item, session_id)) return true;
+    }
+    return false;
+}
+
+fn deinitSegments(allocator: Allocator, segments: *std.ArrayList(std.ArrayList(ForkedEntry))) void {
+    for (segments.items) |*seg| {
+        for (seg.items) |entry| entry.deinit(allocator);
+        seg.deinit(allocator);
+    }
+    segments.deinit(allocator);
+}
+
+fn collectForkChainSegments(
+    allocator: Allocator,
+    io: Io,
+    sessions_dir: Dir,
+    latest: *LatestUserSession,
+    read_buf: *std.ArrayList(u8),
+    line_arena: *std.heap.ArenaAllocator,
+) !std.ArrayList(std.ArrayList(ForkedEntry)) {
+    var segments: std.ArrayList(std.ArrayList(ForkedEntry)) = .empty;
+    errdefer deinitSegments(allocator, &segments);
+
+    var visited: std.ArrayList([]u8) = .empty;
+    defer {
+        for (visited.items) |v| allocator.free(v);
+        visited.deinit(allocator);
+    }
+
+    try visited.append(allocator, try allocator.dupe(u8, latest.session_id));
+    var next_parent: ?[]u8 = latest.scan.forked_from;
+    latest.scan.forked_from = null;
+    defer if (next_parent) |p| allocator.free(p);
+
+    try segments.append(allocator, latest.scan.entries);
+    latest.scan.entries = .empty;
+
+    var depth: usize = 1;
+    while (next_parent) |ancestor_id| : (depth += 1) {
+        if (depth >= max_fork_chain_depth) break;
+        if (containsSessionId(visited.items, ancestor_id)) break;
+        try visited.append(allocator, try allocator.dupe(u8, ancestor_id));
+
+        var ancestor_scan = scanSessionTranscript(allocator, io, sessions_dir, ancestor_id, read_buf, line_arena) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => break,
+        };
+        errdefer ancestor_scan.deinit();
+
+        try segments.append(allocator, ancestor_scan.entries);
+        ancestor_scan.entries = .empty;
+        const older_parent = ancestor_scan.forked_from;
+        ancestor_scan.forked_from = null;
+        ancestor_scan.deinit();
+
+        allocator.free(ancestor_id);
+        next_parent = older_parent;
+    }
+
+    return segments;
+}
+
+fn flattenSegmentsChronologically(
+    allocator: Allocator,
+    segments: *std.ArrayList(std.ArrayList(ForkedEntry)),
+) !std.ArrayList(ForkedEntry) {
+    var combined: std.ArrayList(ForkedEntry) = .empty;
+    errdefer {
+        for (combined.items) |entry| entry.deinit(allocator);
+        combined.deinit(allocator);
+    }
+
+    var seg_idx = segments.items.len;
+    while (seg_idx > 0) {
+        seg_idx -= 1;
+        const seg = &segments.items[seg_idx];
+        try combined.appendSlice(allocator, seg.items);
+        seg.clearRetainingCapacity();
+    }
+    return combined;
+}
+
+fn forkRetentionStartIndex(entries: []const ForkedEntry, max_messages: usize) usize {
+    var messages: usize = 0;
+    var cursor = entries.len;
+    while (cursor > 0) {
+        cursor -= 1;
+        if (entries[cursor] == .delegation_queued) continue;
+        messages += 1;
+        if (messages == max_messages) {
+            while (cursor > 0 and entries[cursor - 1] == .delegation_queued) cursor -= 1;
+            return cursor;
+        }
+    }
+    return 0;
+}
+
+fn trimForkEntries(allocator: Allocator, combined: *std.ArrayList(ForkedEntry), max_messages: usize) void {
+    const start = forkRetentionStartIndex(combined.items, max_messages);
+    if (start == 0) return;
+    for (combined.items[0..start]) |entry| entry.deinit(allocator);
+    const kept = combined.items[start..];
+    std.mem.copyForwards(ForkedEntry, combined.items[0..kept.len], kept);
+    combined.shrinkRetainingCapacity(kept.len);
+}
+
+fn validateRestoredImage(bytes: []const u8, ref: event_log.ImageRef) ?image.Format {
+    if (bytes.len != ref.size) return null;
+    const format = image.Format.sniff(bytes) orelse return null;
+    if (!std.mem.eql(u8, format.mimeType(), ref.mime_type)) return null;
+    return format;
+}
+
+fn restoreEntryAttachments(
+    allocator: Allocator,
+    io: Io,
+    workspace: Dir,
+    refs: []const event_log.ImageRef,
+) ![]const image.Attachment {
+    var attachments: std.ArrayList(image.Attachment) = .empty;
+    errdefer {
+        for (attachments.items) |attachment| allocator.free(attachment.bytes);
+        attachments.deinit(allocator);
+    }
+    var remaining: usize = image.max_bytes;
+    for (refs) |ref| {
+        if (ref.size == 0 or ref.size > remaining or ref.mime_type.len == 0) continue;
+        try attachments.ensureUnusedCapacity(allocator, 1);
+        const bytes = event_log.readBlob(allocator, io, workspace, ref.blob, ref.size + 1) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        const format = validateRestoredImage(bytes, ref) orelse {
+            allocator.free(bytes);
+            continue;
+        };
+        attachments.appendAssumeCapacity(.{ .format = format, .bytes = bytes });
+        remaining -= bytes.len;
+    }
+    return attachments.toOwnedSlice(allocator);
+}
+
+fn restoreForkImages(allocator: Allocator, io: Io, workspace: Dir, entries: []ForkedEntry) !void {
+    for (entries) |*entry| {
+        if (entry.* != .user_with_images) continue;
+        entry.user_with_images.attachments = try restoreEntryAttachments(allocator, io, workspace, entry.user_with_images.refs);
+    }
+}
+
+pub fn loadLatestSessionFork(allocator: Allocator, io: Io, workspace: Dir) !?ForkSnapshot {
+    const ids = try event_log.listSessionIds(allocator, io, workspace);
+    defer event_log.freeSessionIds(allocator, ids);
+    if (ids.len == 0) return null;
+
+    const sessions_dir = event_log.Log.openSessionsDirReadOnly(io, workspace) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer sessions_dir.close(io);
+
+    var read_buf: std.ArrayList(u8) = .empty;
+    defer read_buf.deinit(allocator);
+    var line_arena = std.heap.ArenaAllocator.init(allocator);
+    defer line_arena.deinit();
+
+    var latest = (try findLatestUserSession(allocator, io, sessions_dir, ids, &read_buf, &line_arena)) orelse return null;
+    defer latest.scan.deinit();
+
+    var segments = try collectForkChainSegments(allocator, io, sessions_dir, &latest, &read_buf, &line_arena);
+    defer deinitSegments(allocator, &segments);
+
+    var combined = try flattenSegmentsChronologically(allocator, &segments);
+    errdefer {
+        for (combined.items) |entry| entry.deinit(allocator);
+        combined.deinit(allocator);
+    }
+
+    trimForkEntries(allocator, &combined, max_fork_messages);
+    try restoreForkImages(allocator, io, workspace, combined.items);
+
+    const owned_parent = try allocator.dupe(u8, latest.session_id);
+    errdefer allocator.free(owned_parent);
+    return .{
+        .parent_session_id = owned_parent,
+        .entries = try combined.toOwnedSlice(allocator),
+    };
+}
