@@ -2339,6 +2339,97 @@ test "unconfigured runtime blocks prompt submission with setup notice until prov
     try std.testing.expectEqualStrings("us.anthropic.claude-sonnet-4-6", runtime.currentModelName());
 }
 
+test "native Assistant turn queues a delegation in Work and restores its card from the journal" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal = try event_log_mod.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+
+    const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "start_worker",
+        .name = "codemode",
+        .arguments =
+        \\{"code":"return delegate.start({ title: 'Trace startup', goal: 'Inspect cache initialization' });"}
+        ,
+    }};
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "foreground", &.{
+        .{ .tool_calls = .{ .text = "", .tool_calls = &calls } },
+        .{ .reply = "The startup trace is queued." },
+    });
+    defer provider.deinit();
+    var orch = orchestrator_runner_mod.Orchestrator.initInMemory(allocator, io, .{
+        .provider = provider.chatProvider(),
+        .workspace = tmp.dir,
+    });
+    defer orch.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setOrchestratorMode(true);
+    app.attachDelegationStore(&orch.store);
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.delegation = orch.foregroundBridge();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime: Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider.chatProvider(),
+        .orchestrator = &orch,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 20, .cols = 80 },
+        .last_spinner_ms = 0,
+    };
+    defer runtime.shown_questions.deinit(allocator);
+
+    _ = app.addPendingSlice("Delegate a startup trace");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try waitForRuntimeTurn(&runtime);
+    try std.testing.expectEqual(@as(usize, 2), provider.recordedCount());
+    const followup = provider.recordedMessages(1);
+    const result = followup[followup.len - 1];
+    try std.testing.expectEqual(.tool, result.role);
+    try std.testing.expect(std.mem.indexOf(u8, result.content, "dlg_1") != null);
+    try std.testing.expectEqualStrings("The startup trace is queued.", app.copyLatest().?);
+    const chat_frame = try screen.renderFrame(&app, runtime.window);
+    try std.testing.expect(std.mem.indexOf(u8, chat_frame, "Queued #1 · Trace startup") != null);
+
+    try std.testing.expect((try runtime.handleEvent(.open_work_list)).dirty);
+    const work_frame = try screen.renderFrame(&app, runtime.window);
+    try std.testing.expect(std.mem.indexOf(u8, work_frame, "1 in background") != null);
+    const job = (try orch.store.claimNextQueued()) orelse return error.MissingDelegation;
+    defer job.deinit(allocator);
+    _ = try orch.store.applyStepOutcome(job.id, job.rev, .{ .question = "Which platform should I trace?" });
+    orch.signalWake();
+    try std.testing.expect((try runtime.handleEvent(.wake)).dirty);
+    const updated_work = try screen.renderFrame(&app, runtime.window);
+    try std.testing.expect(std.mem.indexOf(u8, updated_work, "Trace startup") != null);
+    try std.testing.expect(std.mem.indexOf(u8, updated_work, "Which platform should I trace?") != null);
+
+    const fork = (try event_log_mod.loadLatestSessionFork(allocator, io, tmp.dir)) orelse return error.MissingJournalReplay;
+    defer fork.deinit(allocator);
+    var restored_app = App.init(allocator);
+    defer restored_app.deinit();
+    var restored_session = Session.init(allocator);
+    defer restored_session.deinit();
+    try restored_session.attachFork(&restored_app, fork);
+    try std.testing.expectEqual(@as(usize, 3), restored_app.entryCount());
+    try std.testing.expectEqualStrings("Delegate a startup trace", restored_app.entryText(0));
+    try std.testing.expectEqual(.delegation_queued, restored_app.entries.items[1].kind);
+    try std.testing.expectEqualStrings("dlg_1", restored_app.entries.items[1].delegation_id.?);
+    try std.testing.expectEqualStrings("Queued #1 · Trace startup", restored_app.entryText(1));
+    try std.testing.expectEqualStrings("The startup trace is queued.", restored_app.entryText(2));
+}
+
 test "Ready wake sends one native handoff and shows it before the reply without consuming the draft" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
