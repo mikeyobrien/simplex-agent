@@ -1,11 +1,12 @@
 const std = @import("std");
+const manifest = @import("build.zig.zon");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const quickjs = b.dependency("quickjs", .{});
     const build_options = b.addOptions();
-    build_options.addOption([]const u8, "version", "0.1.1");
+    build_options.addOption([]const u8, "version", manifest.version);
 
     const root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),

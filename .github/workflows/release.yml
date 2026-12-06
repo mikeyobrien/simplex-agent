@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Release tag (e.g. v0.2.0)'
         required: true
         type: string
       prerelease:
@@ -68,7 +68,21 @@ jobs:
           esac
           echo "name=${TAG}" >> "$GITHUB_OUTPUT"
 
+      - name: Verify release tag matches package version
+        env:
+          TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          set -eu
+          EXPECTED="${TAG#v}"
+          ZON_VERSION=$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon | head -n 1)
+          if [ "$ZON_VERSION" != "$EXPECTED" ]; then
+            echo "Release tag ${TAG} does not match build.zig.zon version (${ZON_VERSION})" >&2
+            exit 1
+          fi
+
       - name: Build release archives
+        env:
+          TAG: ${{ steps.tag.outputs.name }}
         run: |
           set -eu
           mkdir -p dist
@@ -85,6 +99,13 @@ jobs:
             mkdir -p "$stage"
             echo "Building ${zig_target} -> simplex-agent-${dist_name}.tar.gz"
             zig build -Dtarget="${zig_target}" -Dcpu=baseline -Doptimize=ReleaseFast
+            if [ "${zig_target}" = "x86_64-linux-musl" ]; then
+              cli_version=$(./zig-out/bin/simplex-agent --version)
+              if [ "${cli_version}" != "simplex-agent ${TAG#v}" ]; then
+                echo "CLI --version mismatch: got '${cli_version}', expected 'simplex-agent ${TAG#v}'" >&2
+                exit 1
+              fi
+            fi
             cp zig-out/bin/simplex-agent LICENSE README.md "$stage/"
             chmod 755 "$stage/simplex-agent"
             tar -czf "dist/simplex-agent-${dist_name}.tar.gz" -C "$stage" simplex-agent LICENSE README.md
