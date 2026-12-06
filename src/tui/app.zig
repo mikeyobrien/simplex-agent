@@ -3003,7 +3003,7 @@ pub const App = struct {
                 null;
             for (0..window.rows) |row| switch (view.rowAt(self.rail, row)) {
                 .job => |job| if (job.progress) {
-                    if (countdownTimeout(job.entry, wall_ms)) |ms| timeout = @min(timeout orelse ms, ms);
+                    timeout = earliestCountdownTimeout(timeout, job.entry, wall_ms);
                 },
                 else => {},
             };
@@ -3016,11 +3016,16 @@ pub const App = struct {
         if (self.overlay == .work_list or dock.mode == .hidden) {
             var timeout: ?i32 = null;
             for (projection.entries) |entry| {
-                if (countdownTimeout(entry, wall_ms)) |ms| timeout = @min(timeout orelse ms, ms);
+                timeout = earliestCountdownTimeout(timeout, entry, wall_ms);
             }
             return timeout;
         }
         return null;
+    }
+
+    fn earliestCountdownTimeout(current: ?i32, entry: assistant_store_mod.WorkEntry, wall_ms: i64) ?i32 {
+        const ms = countdownTimeout(entry, wall_ms) orelse return current;
+        return @min(current orelse ms, ms);
     }
 
     fn countdownTimeout(entry: assistant_store_mod.WorkEntry, wall_ms: i64) ?i32 {
@@ -3781,9 +3786,7 @@ pub const App = struct {
                     if ((byte == 'a' and entry.actions.answer) or (byte == 's' and entry.actions.steer)) {
                         wl.cancelInput(allocator);
                         wl.target_id = try allocator.dupe(u8, entry.id);
-                        const root = try assistant_store_mod.sanitizePublicText(allocator, delegation_ui.repoLabel(entry.target_root, self.work_roots));
-                        defer allocator.free(root);
-                        wl.target_label = try std.fmt.allocPrint(allocator, "#{d} · {s}", .{ entry.numeric_id, root });
+                        wl.target_label = try self.formatWorkTargetLabel(entry);
                         wl.guard = entry.guard;
                         wl.input_mode = if (byte == 'a') .answer else .steer;
                         try wl.setStatusBanner(allocator, "Enter sends · Esc cancels");
@@ -3843,6 +3846,12 @@ pub const App = struct {
         return self.workDirty(false);
     }
 
+    fn formatWorkTargetLabel(self: *const App, entry: assistant_store_mod.WorkEntry) error{OutOfMemory}![]u8 {
+        const root = try assistant_store_mod.sanitizePublicText(self.allocator, delegation_ui.repoLabel(entry.target_root, self.work_roots));
+        defer self.allocator.free(root);
+        return std.fmt.allocPrint(self.allocator, "#{d} · {s}", .{ entry.numeric_id, root });
+    }
+
     fn applyInspectorAction(self: *App, peek: *delegation_ui.TranscriptPeekState, action: side_rail.Action, guard: assistant_store_mod.WorkGuard) error{OutOfMemory}!OverlayActionResult {
         const store = self.delegation_store orelse return .{};
         if (action == .transcript) return self.workDirty(false);
@@ -3856,9 +3865,7 @@ pub const App = struct {
         if (action == .steer or action == .answer) {
             const entry = peek.work_entry orelse return .{};
             peek.cancelInput();
-            const root = try assistant_store_mod.sanitizePublicText(self.allocator, delegation_ui.repoLabel(entry.target_root, self.work_roots));
-            defer self.allocator.free(root);
-            const label = try std.fmt.allocPrint(self.allocator, "#{d} · {s}", .{ entry.numeric_id, root });
+            const label = try self.formatWorkTargetLabel(entry);
             if (peek.target_label) |old| self.allocator.free(old);
             peek.target_label = label;
             peek.guard = guard;
@@ -3933,15 +3940,7 @@ pub const App = struct {
                 try self.refreshWorkProjection();
                 const projection = self.work_projection orelse return .{};
                 const entry = projection.find(peek.delegation_id) orelse return .{};
-                const action: ?side_rail.Action = switch (byte) {
-                    's' => if (entry.actions.steer) .steer else null,
-                    'a' => if (entry.actions.answer) .answer else null,
-                    'n' => if (entry.actions.run_now) .run_now else null,
-                    'z' => if (entry.actions.snooze) .snooze else null,
-                    'c' => if (entry.actions.cancel) .cancel else if (entry.actions.drop) .drop else null,
-                    else => null,
-                };
-                if (action) |control| {
+                if (side_rail.Action.forInspectorKey(entry.actions, byte)) |control| {
                     peek.work_entry = entry;
                     return self.applyInspectorAction(peek, control, entry.guard);
                 }

@@ -1,11 +1,29 @@
 const std = @import("std");
 const types = @import("wake_types.zig");
 const codemode = @import("../agent/codemode.zig");
+const ReasoningEffort = @import("../providers/provider.zig").ReasoningEffort;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Object = std.json.ObjectMap;
 
 pub const Error = error{ OutOfMemory, InvalidWorkflowOptions, InvalidWakeTime, InvalidWatchProbe, InvalidLineageCaps, InvalidGateSpec, InvalidIsolation };
+
+const max_gates = 16;
+const default_gate_timeout_ms: u64 = 120_000;
+const max_refs = 32;
+const max_ref_bytes = 2048;
+const max_stop_condition_bytes = 4096;
+const max_state_file_bytes = 1024;
+const max_cmd_bytes = 4096;
+const default_probe_timeout_ms: u64 = 15_000;
+const ms_per_day: i64 = 86_400_000;
+const max_probe_timeout_ms: u64 = ms_per_day;
+const max_ladder_rungs = 8;
+const max_reschedules: u32 = 64;
+const max_iterations: u32 = 50;
+const max_hats = 32;
+const default_hat_max_iterations: u32 = 4;
+const max_epoch_ms: i64 = 253_402_300_799_999;
 
 fn parse(comptime T: type, arena: Allocator, value: Value) Error!T {
     try checkShape(T, value);
@@ -39,6 +57,11 @@ fn checkShape(comptime T: type, value: Value) Error!void {
     }
 }
 
+fn exclusiveAlias(comptime T: type, camel: ?T, snake: ?T, comptime conflict_err: Error) Error!?T {
+    if (camel != null and snake != null) return conflict_err;
+    return camel orelse snake;
+}
+
 pub fn checkKeys(obj: Object, allowed: []const []const u8) Error!void {
     for (obj.keys()) |key| {
         for (allowed) |name| {
@@ -66,16 +89,15 @@ pub fn gates(arena: Allocator, obj: Object, name: []const u8) Error!?[]const typ
 }
 
 fn parseGates(arena: Allocator, value: Value) Error![]const types.GateSpec {
-    if (value != .array or value.array.items.len > 16) return error.InvalidGateSpec;
+    if (value != .array or value.array.items.len > max_gates) return error.InvalidGateSpec;
     const specs = try arena.alloc(types.GateSpec, value.array.items.len);
     for (specs, value.array.items) |*spec, item| {
         const input = try parse(Gate, arena, item);
-        if ((input.timeoutMs != null and input.timeout_ms != null) or (input.onFail != null and input.on_fail != null)) return error.InvalidGateSpec;
         spec.* = .{
             .name = input.name,
             .cmd = input.cmd,
-            .timeout_ms = input.timeoutMs orelse input.timeout_ms orelse 120_000,
-            .on_fail = input.onFail orelse input.on_fail orelse "",
+            .timeout_ms = (try exclusiveAlias(u64, input.timeoutMs, input.timeout_ms, error.InvalidGateSpec)) orelse default_gate_timeout_ms,
+            .on_fail = (try exclusiveAlias([]const u8, input.onFail, input.on_fail, error.InvalidGateSpec)) orelse "",
             .required = input.required,
         };
     }
@@ -94,9 +116,9 @@ pub fn packet(arena: Allocator, value: Value, goal: []const u8) Error!types.Hand
 }
 
 pub fn makePacket(goal: []const u8, refs: []const []const u8, stop: []const u8, path: ?[]const u8, parent: ?[]const u8) Error!types.HandoffPacket {
-    if (refs.len > 32 or stop.len > 4096) return error.InvalidWorkflowOptions;
-    for (refs) |ref| if (!nonempty(ref) or ref.len > 2048) return error.InvalidWorkflowOptions;
-    if (path) |p| if (!nonempty(p) or p.len > 1024) return error.InvalidWorkflowOptions;
+    if (refs.len > max_refs or stop.len > max_stop_condition_bytes) return error.InvalidWorkflowOptions;
+    for (refs) |ref| if (!nonempty(ref) or ref.len > max_ref_bytes) return error.InvalidWorkflowOptions;
+    if (path) |p| if (!nonempty(p) or p.len > max_state_file_bytes) return error.InvalidWorkflowOptions;
     if (parent) |id| if (!nonempty(id)) return error.InvalidWorkflowOptions;
     return .{ .goal = goal, .refs = refs, .stop_condition = stop, .state_file = path, .parent_id = parent };
 }
@@ -112,11 +134,11 @@ pub fn watch(arena: Allocator, value: Value) Error!types.WatchProbeSpec {
         timeoutMs: i64,
         onChangeOnly: bool = true,
         expectExit: ?i32 = null,
-        probeTimeoutMs: u64 = 15_000,
+        probeTimeoutMs: u64 = default_probe_timeout_ms,
     }, arena, value);
-    if (!nonempty(input.cmd) or input.cmd.len > 4096 or input.intervalMs < types.WatchProbeSpec.min_interval_ms or
-        input.timeoutMs <= 0 or input.timeoutMs > max_timestamp_ms or
-        input.probeTimeoutMs == 0 or input.probeTimeoutMs > 86_400_000) return error.InvalidWatchProbe;
+    if (!nonempty(input.cmd) or input.cmd.len > max_cmd_bytes or input.intervalMs < types.WatchProbeSpec.min_interval_ms or
+        input.timeoutMs <= 0 or input.timeoutMs > max_epoch_ms or
+        input.probeTimeoutMs == 0 or input.probeTimeoutMs > max_probe_timeout_ms) return error.InvalidWatchProbe;
     if (input.expectExit) |code| if (code < 0 or code > 255) return error.InvalidWatchProbe;
     return .{
         .cmd = input.cmd,
@@ -129,7 +151,7 @@ pub fn watch(arena: Allocator, value: Value) Error!types.WatchProbeSpec {
 }
 
 pub fn ladder(arena: Allocator, value: Value) Error!types.SoakLadder {
-    if (value != .array or value.array.items.len == 0 or value.array.items.len > 8) return error.InvalidWorkflowOptions;
+    if (value != .array or value.array.items.len == 0 or value.array.items.len > max_ladder_rungs) return error.InvalidWorkflowOptions;
     const rungs = try arena.alloc(types.SoakLadder.Rung, value.array.items.len);
     for (rungs, value.array.items) |*rung, item| {
         const input = try parse(struct {
@@ -160,15 +182,15 @@ pub fn caps(arena: Allocator, value: Value, now_ms: i64, inherited: bool) Error!
         maxRuntimeMs: ?i64 = null,
         expiresAtMs: ?i64 = null,
     }, arena, value);
-    const defaults: types.RunawayCaps = if (inherited) .{ .max_reschedules = 64, .max_iterations = 50 } else .{};
+    const defaults: types.RunawayCaps = if (inherited) .{ .max_reschedules = max_reschedules, .max_iterations = max_iterations } else .{};
     var result = defaults;
     result.max_reschedules = input.maxReschedules orelse defaults.max_reschedules;
     result.max_iterations = input.maxIterations orelse defaults.max_iterations;
     result.max_runtime_ms = input.maxRuntimeMs orelse defaults.max_runtime_ms;
     result.expires_at_ms = input.expiresAtMs;
-    if (result.max_reschedules > 64 or result.max_iterations == 0 or result.max_iterations > 50) return error.InvalidLineageCaps;
+    if (result.max_reschedules > max_reschedules or result.max_iterations == 0 or result.max_iterations > max_iterations) return error.InvalidLineageCaps;
     if (result.max_runtime_ms) |ms| if (ms <= 0) return error.InvalidLineageCaps;
-    if (result.expires_at_ms) |expiry| if (expiry <= now_ms or expiry > max_timestamp_ms) return error.InvalidLineageCaps;
+    if (result.expires_at_ms) |expiry| if (expiry <= now_ms or expiry > max_epoch_ms) return error.InvalidLineageCaps;
     return result;
 }
 
@@ -178,14 +200,14 @@ pub const LoopCaps = struct {
     softDeadlineMs: ?i64 = null,
 
     pub fn validate(self: LoopCaps) Error!void {
-        if (self.maxIterations) |n| if (n == 0 or n > 50) return error.InvalidLineageCaps;
+        if (self.maxIterations) |n| if (n == 0 or n > max_iterations) return error.InvalidLineageCaps;
         if (self.maxRuntimeMs) |ms| if (ms <= 0) return error.InvalidLineageCaps;
         if (self.softDeadlineMs) |ms| if (ms <= 0) return error.InvalidLineageCaps;
     }
 };
 
 pub fn hats(arena: Allocator, value: Value) Error![]const types.HatSpec {
-    if (value != .array or value.array.items.len == 0 or value.array.items.len > 32) return error.InvalidWorkflowOptions;
+    if (value != .array or value.array.items.len == 0 or value.array.items.len > max_hats) return error.InvalidWorkflowOptions;
     const specs = try arena.alloc(types.HatSpec, value.array.items.len);
     for (specs, value.array.items) |*spec, item| {
         const input = try parse(struct {
@@ -206,38 +228,33 @@ pub fn hats(arena: Allocator, value: Value) Error![]const types.HatSpec {
             maxIterations: ?u32 = null,
             max_iterations: ?u32 = null,
         }, arena, item);
-        if ((input.defaultPublishes != null and input.default_publishes != null) or
-            (input.freshContext != null and input.fresh_context != null) or
-            (input.maxIterations != null and input.max_iterations != null)) return error.InvalidWorkflowOptions;
         spec.* = .{
             .id = input.id,
             .name = input.name orelse input.id,
             .triggers = input.triggers,
             .publishes = input.publishes,
-            .default_publishes = input.defaultPublishes orelse input.default_publishes,
+            .default_publishes = try exclusiveAlias([]const u8, input.defaultPublishes, input.default_publishes, error.InvalidWorkflowOptions),
             .instructions = input.instructions,
             .skill = input.skill,
             .model = input.model,
-            .thinking = if (input.thinking) |effort| @import("../providers/provider.zig").ReasoningEffort.parse(effort) orelse return error.InvalidWorkflowOptions else null,
+            .thinking = if (input.thinking) |effort| ReasoningEffort.parse(effort) orelse return error.InvalidWorkflowOptions else null,
             .isolation = if (input.isolation != .null) try codemode.parseDelegationIsolation(input.isolation) else .{ .kind = .readonly },
             .gates = if (input.gates != .null) try parseGates(arena, input.gates) else &.{},
-            .fresh_context = input.freshContext orelse input.fresh_context orelse true,
-            .max_iterations = input.maxIterations orelse input.max_iterations orelse 4,
+            .fresh_context = (try exclusiveAlias(bool, input.freshContext, input.fresh_context, error.InvalidWorkflowOptions)) orelse true,
+            .max_iterations = (try exclusiveAlias(u32, input.maxIterations, input.max_iterations, error.InvalidWorkflowOptions)) orelse default_hat_max_iterations,
         };
     }
     return specs;
 }
 
-const max_timestamp_ms: i64 = 253_402_300_799_999;
-
 pub fn delay(ms: i64) Error!i64 {
-    if (ms < 0 or ms > max_timestamp_ms) return error.InvalidWakeTime;
+    if (ms < 0 or ms > max_epoch_ms) return error.InvalidWakeTime;
     return ms;
 }
 
 pub fn absoluteTime(value: Value) Error!i64 {
     return switch (value) {
-        .integer => |ms| if (ms >= 0 and ms <= max_timestamp_ms) ms else error.InvalidWakeTime,
+        .integer => |ms| if (ms >= 0 and ms <= max_epoch_ms) ms else error.InvalidWakeTime,
         .string => |text| parseIsoTime(text) orelse error.InvalidWakeTime,
         else => error.InvalidWakeTime,
     };
@@ -248,20 +265,24 @@ fn digits(text: []const u8) ?u32 {
     return std.fmt.parseInt(u32, text, 10) catch null;
 }
 
-fn parseIsoTime(text: []const u8) ?i64 {
-    if (text.len < 17 or text[4] != '-' or text[7] != '-' or (text[10] != 'T' and text[10] != 't') or text[13] != ':') return null;
-    const year = digits(text[0..4]) orelse return null;
-    const month = digits(text[5..7]) orelse return null;
-    const day = digits(text[8..10]) orelse return null;
-    const hour = digits(text[11..13]) orelse return null;
-    const minute = digits(text[14..16]) orelse return null;
-    if (year < 1970 or month == 0 or month > 12 or day == 0 or hour > 23 or minute > 59) return null;
+fn daysSinceEpoch(year: u32, month: u32, day: u32) ?i64 {
+    if (year < 1970 or month == 0 or month > 12 or day == 0) return null;
     const epoch = std.time.epoch;
     if (day > epoch.getDaysInMonth(@intCast(year), @fromBackingInt(@intCast(month)))) return null;
     var days: i64 = day - 1;
     for (1970..year) |y| days += epoch.getDaysInYear(@intCast(y));
     for (1..month) |m| days += epoch.getDaysInMonth(@intCast(year), @fromBackingInt(@intCast(m)));
-    var rest = text[16..];
+    return days;
+}
+
+const IsoTimeTail = struct {
+    second: i64 = 0,
+    ms: i64 = 0,
+    tz: []const u8,
+};
+
+fn parseIsoTimeTail(raw: []const u8) ?IsoTimeTail {
+    var rest = raw;
     var second: i64 = 0;
     var ms: i64 = 0;
     if (rest[0] == ':') {
@@ -274,18 +295,36 @@ fn parseIsoTime(text: []const u8) ?i64 {
             while (end < rest.len and std.ascii.isDigit(rest[end])) : (end += 1) {}
             if (end == 1 or end == rest.len) return null;
             const count: usize = @min(end - 1, 3);
-            ms = (digits(rest[1..][0..count]) orelse return null) * @as(i64, (@as([3]u32, .{ 100, 10, 1 }))[count - 1]);
+            const scale: [3]u32 = .{ 100, 10, 1 };
+            ms = (digits(rest[1..][0..count]) orelse return null) * @as(i64, scale[count - 1]);
             rest = rest[end..];
         }
     }
-    const offset: i64 = if (rest.len == 1 and (rest[0] == 'Z' or rest[0] == 'z')) 0 else blk: {
-        if (rest.len != 6 or (rest[0] != '+' and rest[0] != '-') or rest[3] != ':') return null;
-        const hours = digits(rest[1..3]) orelse return null;
-        const minutes = digits(rest[4..6]) orelse return null;
-        if (hours > 23 or minutes > 59) return null;
-        break :blk @as(i64, hours * 60 + minutes) * (if (rest[0] == '-') @as(i64, -1) else 1);
-    };
-    return (((days * 24 + hour) * 60 + minute - offset) * 60 + second) * 1000 + ms;
+    return .{ .second = second, .ms = ms, .tz = rest };
+}
+
+fn parseIsoOffsetMinutes(tz: []const u8) ?i64 {
+    if (tz.len == 1 and (tz[0] == 'Z' or tz[0] == 'z')) return 0;
+    if (tz.len != 6 or (tz[0] != '+' and tz[0] != '-') or tz[3] != ':') return null;
+    const hours = digits(tz[1..3]) orelse return null;
+    const minutes = digits(tz[4..6]) orelse return null;
+    if (hours > 23 or minutes > 59) return null;
+    const offset: i64 = @intCast(hours * 60 + minutes);
+    return if (tz[0] == '-') -offset else offset;
+}
+
+fn parseIsoTime(text: []const u8) ?i64 {
+    if (text.len < 17 or text[4] != '-' or text[7] != '-' or (text[10] != 'T' and text[10] != 't') or text[13] != ':') return null;
+    const year = digits(text[0..4]) orelse return null;
+    const month = digits(text[5..7]) orelse return null;
+    const day = digits(text[8..10]) orelse return null;
+    const hour = digits(text[11..13]) orelse return null;
+    const minute = digits(text[14..16]) orelse return null;
+    if (hour > 23 or minute > 59) return null;
+    const days = daysSinceEpoch(year, month, day) orelse return null;
+    const tail = parseIsoTimeTail(text[16..]) orelse return null;
+    const offset = parseIsoOffsetMinutes(tail.tz) orelse return null;
+    return (((days * 24 + hour) * 60 + minute - offset) * 60 + tail.second) * 1000 + tail.ms;
 }
 
 pub fn duration(text: []const u8) ?i64 {
@@ -297,7 +336,7 @@ pub fn duration(text: []const u8) ?i64 {
         's' => 1_000,
         'm' => 60_000,
         'h' => 3_600_000,
-        'd' => 86_400_000,
+        'd' => ms_per_day,
         else => return null,
     } else return null;
     return delay(@as(i64, amount) * multiplier) catch null;

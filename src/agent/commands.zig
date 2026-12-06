@@ -8,6 +8,7 @@ const mcp_manager = @import("../mcp/manager.zig");
 const assistant_runner_mod = @import("../assistant/runner.zig");
 const assistant_store_mod = @import("../assistant/store.zig");
 const workflow_options = @import("../assistant/workflow_options.zig");
+const side_rail_mod = @import("../tui/side_rail.zig");
 const recall_mod = @import("../journal/recall.zig");
 const skills_mod = @import("../skills.zig");
 const stats_mod = @import("../journal/stats.zig");
@@ -1150,6 +1151,15 @@ const wake_usage = "Usage: /wake <duration|HH:MM|ISO-time> <goal>\n" ++
     "       /wake watch <interval> \"<cmd>\" -- <goal> or /wake watch --cmd \"<cmd>\" <goal>";
 const loop_usage = "Usage: /loop presets | /loop <preset> <goal> | /loop import <path> [--confirm-gates]";
 
+const default_watch_interval_ms: i64 = 30_000;
+const min_watch_timeout_ms: i64 = 60 * 60_000;
+const max_watch_cmd_bytes: usize = 4096;
+const max_handoff_excerpt_bytes: usize = 1000;
+
+fn startsWithQuote(text: []const u8) bool {
+    return text.len > 0 and (text[0] == '"' or text[0] == '\'');
+}
+
 fn takeWord(rest: *[]const u8) []const u8 {
     const end = std.mem.indexOfAny(u8, rest.*, " \t\r\n") orelse rest.len;
     const word = rest.*[0..end];
@@ -1158,7 +1168,7 @@ fn takeWord(rest: *[]const u8) []const u8 {
 }
 
 fn takeQuoted(rest: *[]const u8) ?[]const u8 {
-    if (rest.len == 0 or (rest.*[0] != '"' and rest.*[0] != '\'')) return null;
+    if (!startsWithQuote(rest.*)) return null;
     const quote = rest.*[0];
     var end: usize = 1;
     while (end < rest.len) : (end += 1) {
@@ -1192,59 +1202,135 @@ fn appendCreated(ctx: Context, label: []const u8, created: assistant_store_mod.A
     try ctx.app.appendEntry(.assistant_prose, text);
 }
 
-fn executeWakeCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
-    const runner = (try requireAssistant(ctx)) orelse return;
+const WakeCommand = union(enum) {
+    usage,
+    watch_interval_too_short,
+    list,
+    control: struct {
+        id: []const u8,
+        action: assistant_store_mod.Store.WakeAction,
+    },
+    schedule: assistant_store_mod.CreateJobOptions,
+};
+
+fn parseWakeCommand(arg: []const u8, now_ms: i64) WakeCommand {
     var rest = arg;
     const sub = takeWord(&rest);
-    if (sub.len == 0 or (std.mem.eql(u8, sub, "list") and rest.len == 0)) return listWakes(ctx, runner);
+    if (sub.len == 0 or (std.mem.eql(u8, sub, "list") and rest.len == 0)) return .list;
     if (std.mem.eql(u8, sub, "now") or std.mem.eql(u8, sub, "snooze") or std.mem.eql(u8, sub, "drop")) {
-        const id = takeWord(&rest);
-        if (id.len == 0) return ctx.app.appendEntry(.literal, wake_usage);
-        const action: assistant_store_mod.Store.WakeAction = if (std.mem.eql(u8, sub, "snooze")) blk: {
-            const ms = workflow_options.duration(rest) orelse return ctx.app.appendEntry(.literal, wake_usage);
-            if (ms == 0) return ctx.app.appendEntry(.literal, wake_usage);
-            break :blk .{ .snooze = ms };
-        } else blk: {
-            if (rest.len != 0) return ctx.app.appendEntry(.literal, wake_usage);
-            break :blk if (std.mem.eql(u8, sub, "now")) .run_now else .drop;
-        };
-        const updated = runner.controlWake(id, action) catch |err| return workflowCommandError(ctx, "Could not update wake", err);
-        defer runner.allocator.free(updated.id);
-        return switch (action) {
-            .run_now => appendFormatted(ctx, "Fired {s} ({s}).", .{ id, updated.id }),
-            .snooze => |ms| appendFormatted(ctx, "Snoozed {s} for {f}.", .{ id, assistant_store_mod.wakeDuration(ms) }),
-            .drop => appendFormatted(ctx, "Dropped {s} ({s}).", .{ id, updated.id }),
-            .cancel_loop => unreachable,
-        };
+        return parseWakeControl(sub, rest);
     }
-    var options: assistant_store_mod.CreateJobOptions = .{ .goal = "", .workflow = .{ .wake = .{} } };
-    if (std.mem.eql(u8, sub, "watch")) {
-        const interval = takeWord(&rest);
-        const with_flag = std.mem.eql(u8, interval, "--cmd");
-        const ms = if (with_flag) 30_000 else workflow_options.duration(interval) orelse return ctx.app.appendEntry(.literal, wake_usage);
-        if (ms < assistant_store_mod.WatchProbeSpec.min_interval_ms) return ctx.app.appendEntry(.literal, "Watch interval must be at least 5s.");
-        const cmd = if (rest.len > 0 and (rest[0] == '"' or rest[0] == '\''))
-            takeQuoted(&rest) orelse return ctx.app.appendEntry(.literal, wake_usage)
-        else if (!with_flag) blk: {
-            const separator = std.mem.indexOf(u8, rest, " -- ") orelse return ctx.app.appendEntry(.literal, wake_usage);
-            const command = std.mem.trim(u8, rest[0..separator], " \t");
-            rest = rest[separator + 1 ..];
-            break :blk command;
-        } else return ctx.app.appendEntry(.literal, wake_usage);
-        const separator = std.mem.eql(u8, rest, "--") or std.mem.startsWith(u8, rest, "-- ") or std.mem.startsWith(u8, rest, "--\t");
-        if (separator) {
+    if (std.mem.eql(u8, sub, "watch")) return parseWakeWatch(rest);
+
+    if (!workflow_options.nonempty(rest)) return .usage;
+    return .{ .schedule = .{
+        .goal = rest,
+        .timer = if (workflow_options.duration(sub)) |ms|
+            .{ .in_ms = ms }
+        else
+            .{ .at_ms = workflow_options.commandTime(sub, now_ms) orelse return .usage },
+        .workflow = .{ .wake = .{} },
+    } };
+}
+
+fn parseWakeControl(sub: []const u8, arg: []const u8) WakeCommand {
+    var rest = arg;
+    const id = takeWord(&rest);
+    if (id.len == 0) return .usage;
+
+    const action: assistant_store_mod.Store.WakeAction = if (std.mem.eql(u8, sub, "snooze")) blk: {
+        const ms = workflow_options.duration(rest) orelse return .usage;
+        if (ms == 0) return .usage;
+        break :blk .{ .snooze = ms };
+    } else blk: {
+        if (rest.len != 0) return .usage;
+        break :blk if (std.mem.eql(u8, sub, "now")) .run_now else .drop;
+    };
+    return .{ .control = .{ .id = id, .action = action } };
+}
+
+fn parseWakeWatch(arg: []const u8) WakeCommand {
+    var rest = arg;
+    const interval = takeWord(&rest);
+    const with_flag = std.mem.eql(u8, interval, "--cmd");
+    const ms = if (with_flag)
+        default_watch_interval_ms
+    else
+        workflow_options.duration(interval) orelse return .usage;
+    if (ms < assistant_store_mod.WatchProbeSpec.min_interval_ms) return .watch_interval_too_short;
+
+    const cmd = if (startsWithQuote(rest)) blk: {
+        const quoted = takeQuoted(&rest) orelse return .usage;
+        const has_separator = std.mem.eql(u8, rest, "--") or
+            std.mem.startsWith(u8, rest, "-- ") or
+            std.mem.startsWith(u8, rest, "--\t");
+        if (has_separator) {
             _ = takeWord(&rest);
-        } else if (!with_flag) return ctx.app.appendEntry(.literal, wake_usage);
-        if (!workflow_options.nonempty(cmd) or cmd.len > 4096) return ctx.app.appendEntry(.literal, wake_usage);
-        options.workflow.wake.?.trigger.watch = .{ .cmd = cmd, .interval_ms = ms, .timeout_ms = @max(ms * 2, 60 * 60_000) };
-    } else {
-        options.timer = if (workflow_options.duration(sub)) |ms| .{ .in_ms = ms } else .{ .at_ms = workflow_options.commandTime(sub, runner.store.nowMs()) orelse return ctx.app.appendEntry(.literal, wake_usage) };
+        } else if (!with_flag) {
+            return .usage;
+        }
+        break :blk quoted;
+    } else if (!with_flag) blk: {
+        const sep = std.mem.indexOf(u8, rest, " -- ") orelse return .usage;
+        const unquoted = std.mem.trim(u8, rest[0..sep], " \t");
+        rest = std.mem.trimStart(u8, rest[sep + 4 ..], " \t\r\n");
+        break :blk unquoted;
+    } else return .usage;
+
+    if (!workflow_options.nonempty(cmd) or cmd.len > max_watch_cmd_bytes) return .usage;
+    if (!workflow_options.nonempty(rest)) return .usage;
+    return .{ .schedule = .{
+        .goal = rest,
+        .workflow = .{
+            .wake = .{
+                .trigger = .{
+                    .watch = .{
+                        .cmd = cmd,
+                        .interval_ms = ms,
+                        .timeout_ms = @max(ms * 2, min_watch_timeout_ms),
+                    },
+                },
+            },
+        },
+    } };
+}
+
+fn executeWakeCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
+    const runner = (try requireAssistant(ctx)) orelse return;
+    switch (parseWakeCommand(arg, runner.store.nowMs())) {
+        .usage => try ctx.app.appendEntry(.literal, wake_usage),
+        .watch_interval_too_short => try ctx.app.appendEntry(.literal, "Watch interval must be at least 5s."),
+        .list => try listWakes(ctx, runner),
+        .control => |cmd| try executeWakeControl(ctx, runner, cmd.id, cmd.action),
+        .schedule => |options| {
+            const created = runner.createForegroundJob(options) catch |err| return workflowCommandError(ctx, "Could not schedule wake", err);
+            defer created.deinit(runner.allocator);
+            try appendCreated(ctx, "Armed wake", created);
+        },
     }
-    if (!workflow_options.nonempty(rest)) return ctx.app.appendEntry(.literal, wake_usage);
-    options.goal = rest;
-    const created = runner.createForegroundJob(options) catch |err| return workflowCommandError(ctx, "Could not schedule wake", err);
-    defer created.deinit(runner.allocator);
-    try appendCreated(ctx, "Armed wake", created);
+}
+
+fn executeWakeControl(
+    ctx: Context,
+    runner: *assistant_runner_mod.AssistantRunner,
+    id: []const u8,
+    action: assistant_store_mod.Store.WakeAction,
+) error{OutOfMemory}!void {
+    const updated = runner.controlWake(id, action) catch |err| return workflowCommandError(ctx, "Could not update wake", err);
+    defer runner.allocator.free(updated.id);
+    switch (action) {
+        .run_now => try appendFormatted(ctx, "Fired {s} ({s}).", .{ id, updated.id }),
+        .snooze => |ms| try appendFormatted(ctx, "Snoozed {s} for {f}.", .{ id, assistant_store_mod.wakeDuration(ms) }),
+        .drop => try appendFormatted(ctx, "Dropped {s} ({s}).", .{ id, updated.id }),
+        .cancel_loop => unreachable,
+    }
+}
+
+fn wakeKindLabel(trigger: assistant_store_mod.WakeTrigger) []const u8 {
+    if (trigger.ladder != null) return "soak";
+    if (trigger.watch != null) return "watch";
+    if (trigger.barrier != null) return "barrier";
+    return "wake";
 }
 
 fn listWakes(ctx: Context, runner: *assistant_runner_mod.AssistantRunner) error{OutOfMemory}!void {
@@ -1256,11 +1342,15 @@ fn listWakes(ctx: Context, runner: *assistant_runner_mod.AssistantRunner) error{
     for (projection.entries) |entry| {
         const wake = entry.workflow.wake orelse continue;
         if (entry.guard.state != .scheduled and entry.overdue_ms == null) continue;
-        const detail = try @import("../tui/side_rail.zig").subtitle(ctx.allocator, entry, projection.captured_at_ms);
+        const detail = try side_rail_mod.subtitle(ctx.allocator, entry, projection.captured_at_ms);
         defer if (detail) |text| ctx.allocator.free(text);
         if (out.items.len == 0) try out.appendSlice(ctx.allocator, "Armed and overdue wakes:\n");
-        const kind = if (wake.trigger.ladder != null) "soak" else if (wake.trigger.watch != null) "watch" else if (wake.trigger.barrier != null) "barrier" else "wake";
-        try out.print(ctx.allocator, "  #{d} {s} · {s} · {s}\n", .{ entry.numeric_id, entry.title, kind, detail orelse "Armed" });
+        try out.print(ctx.allocator, "  #{d} {s} · {s} · {s}\n", .{
+            entry.numeric_id,
+            entry.title,
+            wakeKindLabel(wake.trigger),
+            detail orelse "Armed",
+        });
     }
     try ctx.app.appendEntry(.literal, if (out.items.len == 0) "No armed or overdue wakes." else std.mem.trimEnd(u8, out.items, "\n"));
 }
@@ -1269,7 +1359,7 @@ fn executeHandoffCommand(ctx: Context, goal: []const u8) error{OutOfMemory}!void
     const runner = (try requireAssistant(ctx)) orelse return;
     if (!workflow_options.nonempty(goal)) return ctx.app.appendEntry(.literal, "Usage: /handoff <goal>");
     const session = if (ctx.session.journal) |log| log.currentSessionId() else "";
-    const context = try handoffContext(ctx);
+    const context = try handoffContext(ctx.allocator, ctx.session.history.items);
     defer ctx.allocator.free(context);
     const created = runner.createForegroundJob(.{
         .goal = goal,
@@ -1287,10 +1377,9 @@ fn executeHandoffCommand(ctx: Context, goal: []const u8) error{OutOfMemory}!void
     try appendCreated(ctx, "Fresh-context handoff", created);
 }
 
-fn handoffContext(ctx: Context) error{OutOfMemory}![]u8 {
+fn handoffContext(allocator: std.mem.Allocator, history: []const chat_mod.OwnedMessage) error{OutOfMemory}![]u8 {
     var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(ctx.allocator);
-    const history = ctx.session.history.items;
+    defer out.deinit(allocator);
     var index = history.len;
     var have_user = false;
     var have_assistant = false;
@@ -1305,31 +1394,72 @@ fn handoffContext(ctx: Context) error{OutOfMemory}![]u8 {
             else => continue,
         };
         if (message.role == .user) have_user = true else have_assistant = true;
-        var end = @min(text.len, 1000);
-        while (end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
-        if (out.items.len > 0) try out.append(ctx.allocator, '\n');
-        try out.print(ctx.allocator, "{s}: {s}{s}", .{ label, text[0..end], if (end < text.len) "…" else "" });
+        var end = @min(text.len, max_handoff_excerpt_bytes);
+        while (end > 0 and end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
+        if (out.items.len > 0) try out.append(allocator, '\n');
+        try out.print(allocator, "{s}: {s}{s}", .{ label, text[0..end], if (end < text.len) "…" else "" });
     }
-    return assistant_store_mod.sanitizePublicText(ctx.allocator, out.items);
+    return assistant_store_mod.sanitizePublicText(allocator, out.items);
+}
+
+const LoopCommand = union(enum) {
+    usage,
+    presets,
+    import: struct {
+        path: []const u8,
+        confirmed: bool,
+    },
+    run_preset: struct {
+        preset: []const u8,
+        goal: []const u8,
+        confirmed: bool,
+    },
+};
+
+fn parseLoopCommand(arg: []const u8) LoopCommand {
+    var rest = arg;
+    const sub = takeWord(&rest);
+    if (sub.len == 0 or std.mem.eql(u8, sub, "presets")) {
+        return if (rest.len == 0) .presets else .usage;
+    }
+    if (std.mem.eql(u8, sub, "import")) {
+        const path = if (startsWithQuote(rest))
+            takeQuoted(&rest) orelse return .usage
+        else
+            takeWord(&rest);
+        if (path.len == 0 or (rest.len != 0 and !std.mem.eql(u8, rest, "--confirm-gates"))) return .usage;
+        return .{ .import = .{ .path = path, .confirmed = rest.len != 0 } };
+    }
+    const preset = if (std.mem.eql(u8, sub, "preset")) takeWord(&rest) else sub;
+    if (preset.len == 0 or !workflow_options.nonempty(rest)) return .usage;
+    var copy = rest;
+    const confirmed = std.mem.eql(u8, takeWord(&copy), "--confirm-gates");
+    const goal = if (confirmed) copy else rest;
+    if (!workflow_options.nonempty(goal)) return .usage;
+    return .{ .run_preset = .{ .preset = preset, .goal = goal, .confirmed = confirmed } };
 }
 
 fn executeLoopCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
     const runner = (try requireAssistant(ctx)) orelse return;
-    var rest = arg;
-    const sub = takeWord(&rest);
-    if (sub.len == 0 or std.mem.eql(u8, sub, "presets")) {
-        if (rest.len != 0) return ctx.app.appendEntry(.literal, loop_usage);
-        return listLoopPresets(ctx, runner);
+    switch (parseLoopCommand(arg)) {
+        .usage => try ctx.app.appendEntry(.literal, loop_usage),
+        .presets => try listLoopPresets(ctx, runner),
+        .import => |cmd| try executeLoopImport(ctx, runner, cmd.path, cmd.confirmed),
+        .run_preset => |cmd| try executeLoopPreset(ctx, runner, cmd.preset, cmd.goal, cmd.confirmed),
     }
-    if (std.mem.eql(u8, sub, "import")) return executeLoopImport(ctx, runner, rest);
-    const preset = if (std.mem.eql(u8, sub, "preset")) takeWord(&rest) else sub;
-    if (preset.len == 0 or !workflow_options.nonempty(rest)) return ctx.app.appendEntry(.literal, loop_usage);
-    var copy = rest;
-    const confirmed = std.mem.eql(u8, takeWord(&copy), "--confirm-gates");
-    const goal = if (confirmed) copy else rest;
-    if (!workflow_options.nonempty(goal)) return ctx.app.appendEntry(.literal, loop_usage);
+}
+
+fn executeLoopPreset(
+    ctx: Context,
+    runner: *assistant_runner_mod.AssistantRunner,
+    preset: []const u8,
+    goal: []const u8,
+    confirmed: bool,
+) error{OutOfMemory}!void {
     const created = runner.createPresetLoop(.{ .goal = goal }, preset, .{ .confirmed_override_gates = confirmed }) catch |err| {
-        if (err == error.PresetOverrideGatesNeedConfirmation) return ctx.app.appendEntry(.literal, "This preset override contains shell gates. Review /loop presets before using /loop <preset> --confirm-gates <goal>.");
+        if (err == error.PresetOverrideGatesNeedConfirmation) {
+            return ctx.app.appendEntry(.literal, "This preset override contains shell gates. Review /loop presets before using /loop <preset> --confirm-gates <goal>.");
+        }
         return workflowCommandError(ctx, "Could not start loop", err);
     };
     defer created.deinit(runner.allocator);
@@ -1358,16 +1488,20 @@ fn appendLoopHats(alloc: std.mem.Allocator, out: *std.ArrayList(u8), spec: assis
     for (spec.hats) |hat| {
         try out.print(alloc, "    {s} ({s})\n", .{ hat.name, @tagName(hat.isolation.kind) });
         for (hat.gates) |gate| {
-            try out.print(alloc, "      Gate {s}: {s}\n", .{ try assistant_store_mod.sanitizePublicText(alloc, gate.name), try assistant_store_mod.sanitizePublicText(alloc, gate.cmd) });
+            try out.print(alloc, "      Gate {s}: {s}\n", .{
+                try assistant_store_mod.sanitizePublicText(alloc, gate.name),
+                try assistant_store_mod.sanitizePublicText(alloc, gate.cmd),
+            });
         }
     }
 }
 
-fn executeLoopImport(ctx: Context, runner: *assistant_runner_mod.AssistantRunner, arg: []const u8) error{OutOfMemory}!void {
-    var rest = arg;
-    const path = if (rest.len > 0 and (rest[0] == '"' or rest[0] == '\'')) takeQuoted(&rest) orelse return ctx.app.appendEntry(.literal, loop_usage) else takeWord(&rest);
-    if (path.len == 0 or (rest.len != 0 and !std.mem.eql(u8, rest, "--confirm-gates"))) return ctx.app.appendEntry(.literal, loop_usage);
-    const confirmed = rest.len != 0;
+fn executeLoopImport(
+    ctx: Context,
+    runner: *assistant_runner_mod.AssistantRunner,
+    path: []const u8,
+    confirmed: bool,
+) error{OutOfMemory}!void {
     var imported = runner.readLoopImport(ctx.allocator, path, null) catch |err| return workflowCommandError(ctx, "Could not import loop", err);
     defer imported.deinit();
     var arena = std.heap.ArenaAllocator.init(ctx.allocator);
@@ -1436,9 +1570,15 @@ fn executeOpenCommand(ctx: Context, target: []const u8) error{OutOfMemory}!void 
     defer tr.deinit(runner.allocator);
     _ = runner.store.markSeen(tr.id) catch {};
 
+    const safe = try formatOpenTranscript(ctx.allocator, tr);
+    defer ctx.allocator.free(safe);
+    try ctx.app.appendEntry(.literal, safe);
+}
+
+fn formatOpenTranscript(allocator: std.mem.Allocator, tr: assistant_store_mod.TranscriptSnapshot) error{OutOfMemory}![]u8 {
     var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(ctx.allocator);
-    try out.print(ctx.allocator, "#{d} {s} · {s}\nFor: {s} · Next: {s}\n{s}", .{
+    defer out.deinit(allocator);
+    try out.print(allocator, "#{d} {s} · {s}\nFor: {s} · Next: {s}\n{s}", .{
         tr.numeric_id,
         tr.title,
         tr.state.shortLabel(),
@@ -1447,36 +1587,34 @@ fn executeOpenCommand(ctx: Context, target: []const u8) error{OutOfMemory}!void 
         tr.location.describe(),
     });
     if (tr.workflow.handoff_packet) |packet| {
-        try out.print(ctx.allocator, "\nHandoff packet: {s}", .{packet.goal});
-        if (packet.context) |context| try out.print(ctx.allocator, "\n  Context: {s}", .{context});
-        for (packet.refs) |ref| try out.print(ctx.allocator, "\n  Ref: {s}", .{ref});
-        if (packet.stop_condition.len != 0) try out.print(ctx.allocator, "\n  Stop condition: {s}", .{packet.stop_condition});
-        if (packet.state_file) |file| try out.print(ctx.allocator, "\n  State file: {s}", .{file});
+        try out.print(allocator, "\nHandoff packet: {s}", .{packet.goal});
+        if (packet.context) |context| try out.print(allocator, "\n  Context: {s}", .{context});
+        for (packet.refs) |ref| try out.print(allocator, "\n  Ref: {s}", .{ref});
+        if (packet.stop_condition.len != 0) try out.print(allocator, "\n  Stop condition: {s}", .{packet.stop_condition});
+        if (packet.state_file) |file| try out.print(allocator, "\n  State file: {s}", .{file});
     }
-    if (tr.parent_id) |parent| try out.print(ctx.allocator, "\nParent: {s}", .{parent});
-    if (tr.lineage_root_id) |root| try out.print(ctx.allocator, "\nLineage: {s}", .{root});
+    if (tr.parent_id) |parent| try out.print(allocator, "\nParent: {s}", .{parent});
+    if (tr.lineage_root_id) |root| try out.print(allocator, "\nLineage: {s}", .{root});
     if (tr.workflow.wake) |wake| {
         const trigger = wake.trigger;
-        if (trigger.run_after_ms) |ms| try out.print(ctx.allocator, "\nRun after: {d} ms (UTC epoch)", .{ms});
-        if (trigger.barrier) |barrier| try out.print(ctx.allocator, "\nBarrier: {s} of {d} dependencies", .{ @tagName(barrier.mode), barrier.after.len });
-        if (trigger.watch) |probe| try out.print(ctx.allocator, "\nWatch: {s}", .{probe.cmd});
+        if (trigger.run_after_ms) |ms| try out.print(allocator, "\nRun after: {d} ms (UTC epoch)", .{ms});
+        if (trigger.barrier) |barrier| try out.print(allocator, "\nBarrier: {s} of {d} dependencies", .{ @tagName(barrier.mode), barrier.after.len });
+        if (trigger.watch) |probe| try out.print(allocator, "\nWatch: {s}", .{probe.cmd});
     }
     if (tr.workflow.loop_spec) |loop| {
-        try out.print(ctx.allocator, "\nLoop: {s}", .{loop.preset orelse "custom"});
-        try out.print(ctx.allocator, "\nState file: {s}", .{loop.state_file});
-        for (loop.hats) |hat| try out.print(ctx.allocator, "\n  Hat: {s} ({s})", .{ hat.name, @tagName(hat.isolation.kind) });
+        try out.print(allocator, "\nLoop: {s}", .{loop.preset orelse "custom"});
+        try out.print(allocator, "\nState file: {s}", .{loop.state_file});
+        for (loop.hats) |hat| try out.print(allocator, "\n  Hat: {s} ({s})", .{ hat.name, @tagName(hat.isolation.kind) });
     }
     for (tr.events) |ev| {
-        try out.print(ctx.allocator, "\n  [{s}] {s}", .{ ev.kind.label(), ev.text });
+        try out.print(allocator, "\n  [{s}] {s}", .{ ev.kind.label(), ev.text });
         if (ev.workflow) |workflow| switch (workflow) {
-            .wake_probe => |probe| try out.print(ctx.allocator, " (probe {d}, exit {?d})", .{ probe.probe_count, probe.exit_code }),
-            .hat_transition => |transition| try out.print(ctx.allocator, " ({s})", .{transition.event}),
+            .wake_probe => |probe| try out.print(allocator, " (probe {d}, exit {?d})", .{ probe.probe_count, probe.exit_code }),
+            .hat_transition => |transition| try out.print(allocator, " ({s})", .{transition.event}),
             else => {},
         };
     }
-    const safe = try assistant_store_mod.sanitizePublicText(ctx.allocator, out.items);
-    defer ctx.allocator.free(safe);
-    try ctx.app.appendEntry(.literal, safe);
+    return assistant_store_mod.sanitizePublicText(allocator, out.items);
 }
 
 fn executeSteerCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {

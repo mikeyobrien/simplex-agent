@@ -33,6 +33,18 @@ pub fn dock(cols: usize, assistant: bool, visibility: Override, projection: ?sto
     return .{ .mode = .wide, .cols = std.math.clamp(cols / 4, 30, 34) };
 }
 
+fn maxScrollTop(entry_count: usize, usable_rows: usize, stride: usize) usize {
+    const capacity = (usable_rows + stride - 1) / stride;
+    return entry_count -| capacity;
+}
+
+fn hasOverdueEntry(entries: []const WorkEntry) bool {
+    for (entries) |entry| {
+        if (entry.overdue_ms != null) return true;
+    }
+    return false;
+}
+
 const Group = enum { needs_you, active, recent };
 const Band = struct {
     group: Group,
@@ -41,12 +53,8 @@ const Band = struct {
     height: usize = 0,
     stride: usize = 1,
 
-    fn capacity(self: Band) usize {
-        return (self.height -| 1 + self.stride - 1) / self.stride;
-    }
-
     fn maxTop(self: Band) usize {
-        return self.entries.len -| self.capacity();
+        return maxScrollTop(self.entries.len, self.height -| 1, self.stride);
     }
 };
 
@@ -74,25 +82,32 @@ pub const View = struct {
         const entries = if (projection) |work| work.entries else &.{};
         const needs = if (projection) |work| work.need_you else 0;
         const active_end = needs + if (projection) |work| work.ambient else 0;
+        const armed = if (projection) |work| work.armed_count > 0 else false;
+
         const available = rows -| 1;
         const has_active = active_end > needs;
-        const need_stride: usize = if (rows >= 8 and for (entries[0..needs]) |entry| {
-            if (entry.overdue_ms != null) break true;
-        } else false) 2 else 1;
+        const need_stride: usize = if (rows >= 8 and hasOverdueEntry(entries[0..needs])) 2 else 1;
         const recent_count = entries.len - active_end;
-        const available_for_recent = available -| ((if (needs > 0) @as(usize, 2) else 0) + (if (has_active) @as(usize, 3) else 0));
-        const recent_height = if (recent_count > 0 and available_for_recent >= 2)
+
+        const reserved_primary: usize = (if (needs > 0) @as(usize, 2) else 0) + (if (has_active) @as(usize, 3) else 0);
+        const available_for_recent = available -| reserved_primary;
+        const recent_height: usize = if (recent_count > 0 and available_for_recent >= 2)
             @min(@min(recent_count, 2) + 1, available_for_recent)
         else
             0;
+
         const body_height = available - recent_height;
-        const need_height = if (needs == 0) 0 else @min(needs * need_stride + 1, if (has_active) @min(body_height, @max(2, body_height / 2)) else body_height);
-        const active_height = if (has_active) body_height - need_height else 0;
+        const need_height: usize = if (needs == 0) 0 else blk: {
+            const need_cap = if (has_active) @min(body_height, @max(2, body_height / 2)) else body_height;
+            break :blk @min(needs * need_stride + 1, need_cap);
+        };
+        const active_height: usize = if (has_active) body_height - need_height else 0;
+
         return .{
             .mode = mode,
             .rows = rows,
             .entries = entries,
-            .compact_stride = if (rows >= 3 and (if (projection) |work| work.armed_count > 0 else false)) 2 else 1,
+            .compact_stride = if (rows >= 3 and armed) 2 else 1,
             .bands = .{
                 .{ .group = .needs_you, .entries = entries[0..needs], .start = 1, .height = need_height, .stride = need_stride },
                 .{ .group = .active, .entries = entries[needs..active_end], .start = 1 + need_height, .height = active_height, .stride = 2 },
@@ -126,7 +141,7 @@ pub const View = struct {
     }
 
     fn compactMaxTop(self: View) usize {
-        return self.entries.len -| ((self.rows -| 1 + self.compact_stride - 1) / self.compact_stride);
+        return maxScrollTop(self.entries.len, self.rows -| 1, self.compact_stride);
     }
 
     pub fn scroll(self: View, state: *State, row: usize, delta: isize) bool {
@@ -218,6 +233,14 @@ fn singleLine(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
     return safe;
 }
 
+fn jobRowStyle(entry: WorkEntry, is_selected: bool, is_progress: bool, color: bool) []const u8 {
+    if (!color) return "";
+    if (is_selected) return "\x1b[7m";
+    if (is_progress or entry.recent) return pal.muted;
+    if (entry.obligation != null) return pal.number;
+    return "";
+}
+
 pub fn renderRow(allocator: Allocator, row: Row, cols: usize, selected: ?u64, color: bool, now_ms: i64) Allocator.Error![]const u8 {
     switch (row) {
         .empty => return "",
@@ -234,8 +257,7 @@ pub fn renderRow(allocator: Allocator, row: Row, cols: usize, selected: ?u64, co
                 entry.numeric_id,
                 try singleLine(allocator, entry.title),
             });
-            const style = if (!color) "" else if (is_selected) "\x1b[7m" else if (job.progress or entry.recent) pal.muted else if (entry.obligation != null) pal.number else "";
-            return styled(allocator, text, cols, style);
+            return styled(allocator, text, cols, jobRowStyle(entry, is_selected, job.progress, color));
         },
     }
 }
@@ -268,6 +290,30 @@ pub const Action = enum {
             .transcript => "[Peek transcript]",
         };
     }
+
+    pub fn inspectorLabel(self: Action) []const u8 {
+        return switch (self) {
+            .run_now => "[Run now:n]",
+            .snooze => "[Snooze 30m:z]",
+            .cancel => "[Cancel:c]",
+            .drop => "[Drop:c]",
+            .steer => "[Steer:s]",
+            .answer => "[Answer:a]",
+            .packet => "[Peek packet:g]",
+            .transcript => "[Peek transcript]",
+        };
+    }
+
+    pub fn forInspectorKey(actions: store.WorkActions, key: u8) ?Action {
+        return switch (key) {
+            's' => if (actions.steer) .steer else null,
+            'a' => if (actions.answer) .answer else null,
+            'n' => if (actions.run_now) .run_now else null,
+            'z' => if (actions.snooze) .snooze else null,
+            'c' => if (actions.cancel) .cancel else if (actions.drop) .drop else null,
+            else => null,
+        };
+    }
 };
 
 pub const Actions = struct {
@@ -286,6 +332,10 @@ pub const Actions = struct {
         return actions;
     }
 
+    pub fn slice(self: *const Actions) []const Action {
+        return self.items[0..self.len];
+    }
+
     fn append(self: *Actions, action: Action) void {
         self.items[self.len] = action;
         self.len += 1;
@@ -295,7 +345,7 @@ pub const Actions = struct {
 pub fn actionAt(entry: WorkEntry, col: usize) ?Action {
     const actions = Actions.init(entry, true);
     var start: usize = 2;
-    for (actions.items[0..actions.len]) |action| {
+    for (actions.slice()) |action| {
         const end = start + action.label().len;
         if (col >= start and col < end) return action;
         start = end + 2;
@@ -317,7 +367,7 @@ pub fn drawerRow(allocator: Allocator, entry: WorkEntry, row: usize, cols: usize
     const actions = Actions.init(entry, true);
     var line: std.ArrayList(u8) = .empty;
     try line.appendSlice(allocator, "  ");
-    for (actions.items[0..actions.len]) |action| {
+    for (actions.slice()) |action| {
         try line.appendSlice(allocator, action.label());
         try line.appendSlice(allocator, "  ");
     }

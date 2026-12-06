@@ -1007,6 +1007,7 @@ pub fn renderWorkLenses(
         output[2] = rule;
     }
 
+    const wall_ms = wl.wall_ms orelse projection.captured_at_ms;
     var preview: std.ArrayList([]const u8) = .empty;
     if (wide or dock > 0) {
         if (task) |milestone| {
@@ -1018,7 +1019,7 @@ pub fn renderWorkLenses(
         }
         if (choice != null and choice.?.entry != null) {
             const entry = choice.?.entry.?;
-            if (try side_rail.subtitle(tmp, entry, wl.wall_ms orelse projection.captured_at_ms)) |detail| {
+            if (try side_rail.subtitle(tmp, entry, wall_ms)) |detail| {
                 try appendContext(tmp, &preview, try store_mod.sanitizePublicText(tmp, detail), preview_width);
             }
             try appendContext(tmp, &preview, if (entry.obligation == .answer) "Decision" else "Context", preview_width);
@@ -1043,7 +1044,7 @@ pub fn renderWorkLenses(
             if (value.entry) |entry| {
                 const repo = if (wl.jumping or ((wl.tab == .now or wl.tab == .recent) and roots.len > 1)) try store_mod.sanitizePublicText(tmp, repoLabel(entry.target_root, roots)) else "";
                 if (entry.armed() or entry.overdue_ms != null) {
-                    const detail = (try side_rail.subtitle(tmp, entry, wl.wall_ms orelse projection.captured_at_ms)) orelse "";
+                    const detail = (try side_rail.subtitle(tmp, entry, wall_ms)) orelse "";
                     break :blk try std.fmt.allocPrint(tmp, " {s} {s} #{d} {s} · {s}", .{
                         indicator, side_rail.glyph(entry), entry.numeric_id, try store_mod.sanitizePublicText(tmp, detail), entry.title,
                     });
@@ -1161,6 +1162,141 @@ fn appendInspectorLiteral(allocator: Allocator, lines: *std.ArrayList([]u8), tex
     allocator.free(wrapped);
 }
 
+fn renderLineageLinksRow(
+    allocator: Allocator,
+    tmp: Allocator,
+    out_rows: [][]u8,
+    hits: *std.ArrayList(OverlayHitRegion),
+    tr: TranscriptSnapshot,
+    row: usize,
+    safe_cols: usize,
+    color: bool,
+) Allocator.Error!bool {
+    if (tr.parent_id == null and tr.workflow.handoff_packet == null) return false;
+    var links: std.ArrayList(u8) = .empty;
+    const parent = tr.parent_id orelse if (tr.workflow.handoff_packet) |packet| packet.parent_id else null;
+    const root = tr.lineage_root_id orelse if (tr.workflow.handoff_packet) |packet| packet.lineage_root_id else null;
+    for ([_]?[]const u8{ parent, root }, [_][]const u8{ "Parent", "Root" }) |target, label| {
+        const id = target orelse continue;
+        const start = codeshape.displayWidth(links.items);
+        try links.print(tmp, "[{s} {s}]", .{ label, try store_mod.sanitizePublicText(tmp, id) });
+        const end = codeshape.displayWidth(links.items);
+        if (end <= safe_cols and !std.mem.eql(u8, id, tr.id)) {
+            const owned = try allocator.dupe(u8, id);
+            errdefer allocator.free(owned);
+            try hits.append(allocator, .{ .row = row, .start_col = start, .end_col = end, .action = .{ .open_job = owned } });
+        }
+        try links.appendSlice(tmp, "  ");
+    }
+    if (links.items.len == 0) return false;
+    try writeWorkRow(allocator, out_rows, row, links.items, safe_cols, if (color) pal.inline_code else "");
+    return true;
+}
+
+fn appendWorkflowDetails(
+    allocator: Allocator,
+    tmp: Allocator,
+    lines: *std.ArrayList([]u8),
+    work_entry: ?store_mod.WorkEntry,
+    wall_ms: i64,
+    tr: TranscriptSnapshot,
+    safe_cols: usize,
+) Allocator.Error!void {
+    if (work_entry) |entry| if (try side_rail.subtitle(tmp, entry, wall_ms)) |detail| {
+        try appendInspectorLiteral(allocator, lines, try store_mod.sanitizePublicText(tmp, detail), safe_cols);
+    };
+    if (tr.workflow.wake) |wake| {
+        const trigger = wake.trigger;
+        if (trigger.watch) |probe| {
+            const cmd = try store_mod.sanitizePublicText(tmp, probe.cmd);
+            try appendInspectorLiteral(allocator, lines, try std.fmt.allocPrint(tmp, "Watch: {s}", .{cmd}), safe_cols);
+        }
+        if (trigger.barrier) |barrier| {
+            const ids = try std.mem.join(tmp, ", ", barrier.after);
+            const safe = try store_mod.sanitizePublicText(tmp, ids);
+            try appendInspectorLiteral(allocator, lines, try std.fmt.allocPrint(tmp, "Barrier ({s}): {s}", .{ @tagName(barrier.mode), safe }), safe_cols);
+        }
+        if (trigger.idle_policy != .any) {
+            try appendInspectorLiteral(allocator, lines, if (trigger.idle_policy == .when_idle) "Trigger: when idle" else "Trigger: on return", safe_cols);
+        }
+    }
+    if (tr.workflow.loop_spec) |loop| {
+        const label = try store_mod.sanitizePublicText(tmp, loop.preset orelse "custom");
+        try appendInspectorLiteral(allocator, lines, try std.fmt.allocPrint(tmp, "Loop: {s}", .{label}), safe_cols);
+        try appendInspectorLiteral(allocator, lines, try std.fmt.allocPrint(tmp, "State file: {s}", .{loop.state_file}), safe_cols);
+    }
+    if (tr.workflow.handoff_packet) |packet| {
+        try appendInspectorLiteral(allocator, lines, "Handoff packet", safe_cols);
+        try appendInspectorLiteral(allocator, lines, try std.fmt.allocPrint(tmp, "Goal: {s}", .{try store_mod.sanitizePublicText(tmp, packet.goal)}), safe_cols);
+        if (packet.context) |context| {
+            const safe = try store_mod.sanitizePublicText(tmp, context);
+            try appendInspectorLiteral(allocator, lines, try std.fmt.allocPrint(tmp, "Context: {s}", .{safe}), safe_cols);
+        }
+        for (packet.refs) |ref| {
+            try appendInspectorLiteral(allocator, lines, try std.fmt.allocPrint(tmp, "Ref: {s}", .{try store_mod.sanitizePublicText(tmp, ref)}), safe_cols);
+        }
+        const stop_text = if (packet.stop_condition.len == 0) "Not set" else try store_mod.sanitizePublicText(tmp, packet.stop_condition);
+        try appendInspectorLiteral(allocator, lines, try std.fmt.allocPrint(tmp, "Stop condition: {s}", .{stop_text}), safe_cols);
+        try appendInspectorLiteral(allocator, lines, try std.fmt.allocPrint(tmp, "State file: {s}", .{try store_mod.sanitizePublicText(tmp, packet.state_file orelse "Not set")}), safe_cols);
+        try appendInspectorLiteral(allocator, lines, "", safe_cols);
+    }
+}
+
+fn formatTranscriptEventEntry(allocator: Allocator, tmp: Allocator, ev: anytype) Allocator.Error![]u8 {
+    if (ev.workflow) |workflow| switch (workflow) {
+        .wake_probe => |probe| return std.fmt.allocPrint(allocator, "[{s}] #{d} · exit {?d}{s}", .{
+            ev.kind.label(),
+            probe.probe_count,
+            probe.exit_code,
+            if (probe.timed_out) " · timed out" else "",
+        }),
+        .hat_transition => |transition| return std.fmt.allocPrint(allocator, "[{s}] {s} · {s}", .{
+            ev.kind.label(),
+            try store_mod.sanitizePublicText(tmp, transition.event),
+            ev.text,
+        }),
+        else => {},
+    };
+    return std.fmt.allocPrint(allocator, "[{s}] {s}", .{ ev.kind.label(), ev.text });
+}
+
+fn renderWakeFooterButtons(
+    allocator: Allocator,
+    tmp: Allocator,
+    out_rows: [][]u8,
+    hits: *std.ArrayList(OverlayHitRegion),
+    entry: store_mod.WorkEntry,
+    f_row: usize,
+    footer_rows: usize,
+    safe_cols: usize,
+) Allocator.Error!void {
+    const buttons = side_rail.Actions.init(entry, entry.workflow.handoff_packet != null);
+    var footer: std.ArrayList(u8) = .empty;
+    var row = f_row;
+    for (buttons.slice()) |action| {
+        const label = action.inspectorLabel();
+        if (footer.items.len > 0 and footer.items.len + label.len > safe_cols and row == f_row and footer_rows == 2) {
+            const rendered = try padOrClipRow(allocator, footer.items, safe_cols);
+            allocator.free(out_rows[row]);
+            out_rows[row] = rendered;
+            footer.clearRetainingCapacity();
+            row -= 1;
+        }
+        const start = footer.items.len;
+        try footer.appendSlice(tmp, label);
+        if (footer.items.len <= safe_cols) try hits.append(allocator, .{
+            .row = row,
+            .start_col = start,
+            .end_col = footer.items.len,
+            .action = .{ .wake_action = .{ .action = action, .guard = entry.guard } },
+        });
+        try footer.appendSlice(tmp, " ");
+    }
+    const rendered = try padOrClipRow(allocator, footer.items, safe_cols);
+    allocator.free(out_rows[row]);
+    out_rows[row] = rendered;
+}
+
 pub fn renderTranscriptPeekOverlay(
     allocator: Allocator,
     maybe_tr: ?TranscriptSnapshot,
@@ -1249,26 +1385,8 @@ pub fn renderTranscriptPeekOverlay(
     defer scratch.deinit();
     const tmp = scratch.allocator();
     if (maybe_tr) |tr| {
-        if (body_start + 4 < safe_rows and (tr.parent_id != null or tr.workflow.handoff_packet != null)) {
-            var links: std.ArrayList(u8) = .empty;
-            const parent = tr.parent_id orelse if (tr.workflow.handoff_packet) |packet| packet.parent_id else null;
-            const root = tr.lineage_root_id orelse if (tr.workflow.handoff_packet) |packet| packet.lineage_root_id else null;
-            for ([_]?[]const u8{ parent, root }, [_][]const u8{ "Parent", "Root" }) |target, label| {
-                const id = target orelse continue;
-                const start = codeshape.displayWidth(links.items);
-                try links.print(tmp, "[{s} {s}]", .{ label, try store_mod.sanitizePublicText(tmp, id) });
-                const end = codeshape.displayWidth(links.items);
-                if (end <= safe_cols and !std.mem.eql(u8, id, tr.id)) {
-                    const owned = try allocator.dupe(u8, id);
-                    errdefer allocator.free(owned);
-                    try hits.append(allocator, .{ .row = body_start, .start_col = start, .end_col = end, .action = .{ .open_job = owned } });
-                }
-                try links.appendSlice(tmp, "  ");
-            }
-            if (links.items.len > 0) {
-                try writeWorkRow(allocator, out_rows, body_start, links.items, safe_cols, if (color) pal.inline_code else "");
-                body_start += 1;
-            }
+        if (body_start + 4 < safe_rows and try renderLineageLinksRow(allocator, tmp, out_rows, &hits, tr, body_start, safe_cols, color)) {
+            body_start += 1;
         }
     }
     const footer_rows: usize = if (safe_rows >= 6) 2 else if (safe_rows >= 5) 1 else 0;
@@ -1325,41 +1443,7 @@ pub fn renderTranscriptPeekOverlay(
             }
             if (!found) try appendInspectorLiteral(allocator, &lines, "No separate evidence recorded.", safe_cols);
         } else {
-            if (tp.work_entry) |entry| if (try side_rail.subtitle(tmp, entry, tp.wall_ms)) |detail| {
-                try appendInspectorLiteral(allocator, &lines, try store_mod.sanitizePublicText(tmp, detail), safe_cols);
-            };
-            if (tr.workflow.wake) |wake| {
-                const trigger = wake.trigger;
-                if (trigger.watch) |probe| {
-                    const cmd = try store_mod.sanitizePublicText(tmp, probe.cmd);
-                    try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Watch: {s}", .{cmd}), safe_cols);
-                }
-                if (trigger.barrier) |barrier| {
-                    const ids = try std.mem.join(tmp, ", ", barrier.after);
-                    const safe = try store_mod.sanitizePublicText(tmp, ids);
-                    try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Barrier ({s}): {s}", .{ @tagName(barrier.mode), safe }), safe_cols);
-                }
-                if (trigger.idle_policy != .any) try appendInspectorLiteral(allocator, &lines, if (trigger.idle_policy == .when_idle) "Trigger: when idle" else "Trigger: on return", safe_cols);
-            }
-            if (tr.workflow.loop_spec) |loop| {
-                const label = try store_mod.sanitizePublicText(tmp, loop.preset orelse "custom");
-                try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Loop: {s}", .{label}), safe_cols);
-                try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "State file: {s}", .{loop.state_file}), safe_cols);
-            }
-            if (tr.workflow.handoff_packet) |packet| {
-                try appendInspectorLiteral(allocator, &lines, "Handoff packet", safe_cols);
-                try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Goal: {s}", .{try store_mod.sanitizePublicText(tmp, packet.goal)}), safe_cols);
-                if (packet.context) |context| {
-                    const safe = try store_mod.sanitizePublicText(tmp, context);
-                    try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Context: {s}", .{safe}), safe_cols);
-                }
-                for (packet.refs) |ref| {
-                    try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Ref: {s}", .{try store_mod.sanitizePublicText(tmp, ref)}), safe_cols);
-                }
-                try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Stop condition: {s}", .{if (packet.stop_condition.len == 0) "Not set" else try store_mod.sanitizePublicText(tmp, packet.stop_condition)}), safe_cols);
-                try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "State file: {s}", .{try store_mod.sanitizePublicText(tmp, packet.state_file orelse "Not set")}), safe_cols);
-                try appendInspectorLiteral(allocator, &lines, "", safe_cols);
-            }
+            try appendWorkflowDetails(allocator, tmp, &lines, tp.work_entry, tp.wall_ms, tr, safe_cols);
             if (tr.next_action.len > 0) {
                 const next_line = try std.fmt.allocPrint(allocator, "Next action: {s}", .{tr.next_action});
                 defer allocator.free(next_line);
@@ -1406,11 +1490,7 @@ pub fn renderTranscriptPeekOverlay(
                     for (shaped) |s| try lines.append(allocator, try allocator.dupe(u8, s));
                     try lines.append(allocator, try allocator.dupe(u8, ""));
                 } else {
-                    const raw_entry = if (ev.workflow) |workflow| switch (workflow) {
-                        .wake_probe => |probe| try std.fmt.allocPrint(allocator, "[{s}] #{d} · exit {?d}{s}", .{ ev.kind.label(), probe.probe_count, probe.exit_code, if (probe.timed_out) " · timed out" else "" }),
-                        .hat_transition => |transition| try std.fmt.allocPrint(allocator, "[{s}] {s} · {s}", .{ ev.kind.label(), try store_mod.sanitizePublicText(tmp, transition.event), ev.text }),
-                        else => try std.fmt.allocPrint(allocator, "[{s}] {s}", .{ ev.kind.label(), ev.text }),
-                    } else try std.fmt.allocPrint(allocator, "[{s}] {s}", .{ ev.kind.label(), ev.text });
+                    const raw_entry = try formatTranscriptEventEntry(allocator, tmp, ev);
                     defer allocator.free(raw_entry);
                     const wrapped = try codeshape.formatLiteral(allocator, raw_entry, safe_cols);
                     defer codeshape.freeRows(allocator, wrapped);
@@ -1479,52 +1559,24 @@ pub fn renderTranscriptPeekOverlay(
     }
     if (footer_rows >= 1) {
         const f_row = safe_rows - 1;
-        allocator.free(out_rows[f_row]);
         if (tp.input_mode != .none) {
             const label = try std.fmt.allocPrint(tmp, "{s} {s}: ", .{ if (tp.input_mode == .answer) "Answer" else "Steer", tp.target_label orelse tp.delegation_id });
             const line = try inputLine(tmp, label, tp.input_buf.items, safe_cols);
-            out_rows[f_row] = try padOrClipRow(allocator, line, safe_cols);
+            const rendered = try padOrClipRow(allocator, line, safe_cols);
+            allocator.free(out_rows[f_row]);
+            out_rows[f_row] = rendered;
             cursor_row = f_row + 1;
             cursor_col = @min(codeshape.displayWidth(line) + 1, safe_cols);
         } else {
             const actions = if (tp.work_read_only) store_mod.WorkActions{} else if (tp.work_entry) |entry| entry.actions else store_mod.WorkActions{};
             if (tp.work_entry != null and (actions.run_now or actions.snooze or actions.cancel or actions.drop)) {
-                const entry = tp.work_entry.?;
-                const buttons = side_rail.Actions.init(entry, entry.workflow.handoff_packet != null);
-                var footer: std.ArrayList(u8) = .empty;
-                var row = f_row;
-                for (buttons.items[0..buttons.len]) |action| {
-                    const label = switch (action) {
-                        .run_now => "[Run now:n]",
-                        .snooze => "[Snooze 30m:z]",
-                        .cancel => "[Cancel:c]",
-                        .drop => "[Drop:c]",
-                        .steer => "[Steer:s]",
-                        .answer => "[Answer:a]",
-                        .packet => "[Peek packet:g]",
-                        else => unreachable,
-                    };
-                    if (footer.items.len > 0 and footer.items.len + label.len > safe_cols and row == f_row and footer_rows == 2) {
-                        out_rows[row] = try padOrClipRow(allocator, footer.items, safe_cols);
-                        footer.clearRetainingCapacity();
-                        row -= 1;
-                        allocator.free(out_rows[row]);
-                    }
-                    const start = footer.items.len;
-                    try footer.appendSlice(tmp, label);
-                    if (footer.items.len <= safe_cols) try hits.append(allocator, .{
-                        .row = row,
-                        .start_col = start,
-                        .end_col = footer.items.len,
-                        .action = .{ .wake_action = .{ .action = action, .guard = entry.guard } },
-                    });
-                    try footer.appendSlice(tmp, " ");
-                }
-                out_rows[row] = try padOrClipRow(allocator, footer.items, safe_cols);
+                try renderWakeFooterButtons(allocator, tmp, out_rows, &hits, tp.work_entry.?, f_row, footer_rows, safe_cols);
             } else {
                 const footer = try workActionLine(allocator, actions, if (tp.evidence_view) "v Transcript · Esc back" else "v Evidence · Esc back");
                 defer allocator.free(footer);
-                out_rows[f_row] = try padOrClipRow(allocator, footer, safe_cols);
+                const rendered = try padOrClipRow(allocator, footer, safe_cols);
+                allocator.free(out_rows[f_row]);
+                out_rows[f_row] = rendered;
             }
         }
     }

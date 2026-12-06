@@ -56,6 +56,20 @@ pub const Platform = enum {
             else => error.UnsupportedTimerPlatform,
         };
     }
+
+    fn primaryUnitFile(self: Platform) []const u8 {
+        return switch (self) {
+            .launchd => launchd_file,
+            .systemd => systemd_timer,
+        };
+    }
+
+    fn unitFiles(self: Platform) []const []const u8 {
+        return switch (self) {
+            .launchd => &.{launchd_file},
+            .systemd => &.{ systemd_timer, systemd_service },
+        };
+    }
 };
 
 pub const Timer = struct {
@@ -65,6 +79,14 @@ pub const Timer = struct {
     interval_seconds: u32 = default_interval_seconds,
 };
 
+fn resolveRelativePath(allocator: Allocator, io: Io, maybe_path: ?[]const u8) !?[]u8 {
+    const path = maybe_path orelse return null;
+    if (std.fs.path.isAbsolute(path)) return null;
+    var cwd: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try Dir.cwd().realPath(io, &cwd);
+    return try std.fs.path.join(allocator, &.{ cwd[0..len], path });
+}
+
 pub fn install(allocator: Allocator, io: Io, env: *const std.process.Environ.Map, unit_override: ?[]const u8, timer: Timer) !void {
     const platform = try Platform.native();
     const path = unit_override orelse try defaultUnitPath(allocator, env, platform);
@@ -73,12 +95,7 @@ pub fn install(allocator: Allocator, io: Io, env: *const std.process.Environ.Map
     defer dir.close(io);
 
     var settings = timer;
-    const absolute_global = if (timer.global_path) |global| blk: {
-        if (std.fs.path.isAbsolute(global)) break :blk null;
-        var cwd: [std.fs.max_path_bytes]u8 = undefined;
-        const len = try Dir.cwd().realPath(io, &cwd);
-        break :blk try std.fs.path.join(allocator, &.{ cwd[0..len], global });
-    } else null;
+    const absolute_global = try resolveRelativePath(allocator, io, timer.global_path);
     defer if (absolute_global) |global| allocator.free(global);
     if (absolute_global) |global| settings.global_path = global;
     try writeUnits(allocator, io, dir, platform, settings);
@@ -95,7 +112,7 @@ pub fn uninstall(allocator: Allocator, io: Io, env: *const std.process.Environ.M
     };
     defer dir.close(io);
     if (unit_override == null) {
-        dir.access(io, if (platform == .launchd) launchd_file else systemd_timer, .{}) catch |err| switch (err) {
+        dir.access(io, platform.primaryUnitFile(), .{}) catch |err| switch (err) {
             error.FileNotFound => return removeUnits(io, dir, platform),
             else => return err,
         };
@@ -151,6 +168,56 @@ fn writeUnit(io: Io, dir: Dir, name: []const u8, text: []const u8) !void {
     try file.replace(io);
 }
 
+fn renderLaunchdPlist(allocator: Allocator, exe: []const u8, state: []const u8, global: ?[]const u8, interval_seconds: u32) ![]u8 {
+    const environment = if (global) |value| try std.fmt.allocPrint(allocator,
+        \\<key>EnvironmentVariables</key>
+        \\<dict><key>SIMPLEX_HOME</key><string>{s}</string></dict>
+        \\
+    , .{value}) else null;
+    defer if (environment) |value| allocator.free(value);
+    return std.fmt.allocPrint(allocator,
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        \\<plist version="1.0">
+        \\<dict>
+        \\<key>Label</key><string>dev.simplex.wake</string>
+        \\<key>ProgramArguments</key>
+        \\<array><string>{s}</string><string>wake</string><string>--due</string><string>--assistant-dir</string><string>{s}</string></array>
+        \\<key>StartInterval</key><integer>{d}</integer>
+        \\{s}</dict>
+        \\</plist>
+        \\
+    , .{ exe, state, interval_seconds, environment orelse "" });
+}
+
+fn renderSystemdService(allocator: Allocator, exe: []const u8, state: []const u8, global: ?[]const u8) ![]u8 {
+    const environment = if (global) |value| try std.fmt.allocPrint(allocator, "Environment=\"SIMPLEX_HOME={s}\"\n", .{value}) else null;
+    defer if (environment) |value| allocator.free(value);
+    return std.fmt.allocPrint(allocator,
+        \\[Unit]
+        \\Description=Run due Simplex Assistant wakes
+        \\[Service]
+        \\Type=oneshot
+        \\ExecStart=":{s}" wake --due --assistant-dir "{s}"
+        \\{s}
+    , .{ exe, state, environment orelse "" });
+}
+
+fn renderSystemdTimer(allocator: Allocator, interval_seconds: u32) ![]u8 {
+    return std.fmt.allocPrint(allocator,
+        \\[Unit]
+        \\Description=Check for due Simplex Assistant wakes
+        \\[Timer]
+        \\OnActiveSec={d}s
+        \\OnUnitInactiveSec={d}s
+        \\AccuracySec=1s
+        \\Unit=simplex-wake.service
+        \\[Install]
+        \\WantedBy=timers.target
+        \\
+    , .{ interval_seconds, interval_seconds });
+}
+
 fn writeUnits(allocator: Allocator, io: Io, dir: Dir, platform: Platform, timer: Timer) !void {
     if (timer.interval_seconds == 0) return error.InvalidTimerInterval;
     const exe = try escape(allocator, platform, timer.executable);
@@ -161,52 +228,14 @@ fn writeUnits(allocator: Allocator, io: Io, dir: Dir, platform: Platform, timer:
     defer if (global) |value| allocator.free(value);
     switch (platform) {
         .launchd => {
-            const environment = if (global) |value| try std.fmt.allocPrint(allocator,
-                \\<key>EnvironmentVariables</key>
-                \\<dict><key>SIMPLEX_HOME</key><string>{s}</string></dict>
-                \\
-            , .{value}) else null;
-            defer if (environment) |value| allocator.free(value);
-            const text = try std.fmt.allocPrint(allocator,
-                \\<?xml version="1.0" encoding="UTF-8"?>
-                \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-                \\<plist version="1.0">
-                \\<dict>
-                \\<key>Label</key><string>dev.simplex.wake</string>
-                \\<key>ProgramArguments</key>
-                \\<array><string>{s}</string><string>wake</string><string>--due</string><string>--assistant-dir</string><string>{s}</string></array>
-                \\<key>StartInterval</key><integer>{d}</integer>
-                \\{s}</dict>
-                \\</plist>
-                \\
-            , .{ exe, state, timer.interval_seconds, environment orelse "" });
-            defer allocator.free(text);
-            try writeUnit(io, dir, launchd_file, text);
+            const plist = try renderLaunchdPlist(allocator, exe, state, global, timer.interval_seconds);
+            defer allocator.free(plist);
+            try writeUnit(io, dir, launchd_file, plist);
         },
         .systemd => {
-            const environment = if (global) |value| try std.fmt.allocPrint(allocator, "Environment=\"SIMPLEX_HOME={s}\"\n", .{value}) else null;
-            defer if (environment) |value| allocator.free(value);
-            const service = try std.fmt.allocPrint(allocator,
-                \\[Unit]
-                \\Description=Run due Simplex Assistant wakes
-                \\[Service]
-                \\Type=oneshot
-                \\ExecStart=":{s}" wake --due --assistant-dir "{s}"
-                \\{s}
-            , .{ exe, state, environment orelse "" });
+            const service = try renderSystemdService(allocator, exe, state, global);
             defer allocator.free(service);
-            const schedule = try std.fmt.allocPrint(allocator,
-                \\[Unit]
-                \\Description=Check for due Simplex Assistant wakes
-                \\[Timer]
-                \\OnActiveSec={d}s
-                \\OnUnitInactiveSec={d}s
-                \\AccuracySec=1s
-                \\Unit=simplex-wake.service
-                \\[Install]
-                \\WantedBy=timers.target
-                \\
-            , .{ timer.interval_seconds, timer.interval_seconds });
+            const schedule = try renderSystemdTimer(allocator, timer.interval_seconds);
             defer allocator.free(schedule);
             try writeUnit(io, dir, systemd_service, service);
             try writeUnit(io, dir, systemd_timer, schedule);
@@ -215,11 +244,7 @@ fn writeUnits(allocator: Allocator, io: Io, dir: Dir, platform: Platform, timer:
 }
 
 fn removeUnits(io: Io, dir: Dir, platform: Platform) !void {
-    const names: []const []const u8 = switch (platform) {
-        .launchd => &.{launchd_file},
-        .systemd => &.{ systemd_timer, systemd_service },
-    };
-    for (names) |name| dir.deleteFile(io, name) catch |err| switch (err) {
+    for (platform.unitFiles()) |name| dir.deleteFile(io, name) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
