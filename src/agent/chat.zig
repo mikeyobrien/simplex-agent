@@ -590,6 +590,10 @@ pub const Session = struct {
         }
     }
 
+    pub fn discardLastHistoryMessage(self: *Session) void {
+        self.popLastMessage();
+    }
+
     fn popLastMessage(self: *Session) void {
         if (self.history.pop()) |removed| {
             removed.deinit(self.allocator);

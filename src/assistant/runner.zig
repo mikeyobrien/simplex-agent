@@ -438,6 +438,17 @@ const WorkerActionState = struct {
         runner.signalWake();
     }
 
+    fn takeSoftWarning(raw: *anyopaque, allocator: Allocator) Allocator.Error!?[]u8 {
+        const self: *WorkerActionState = @ptrCast(@alignCast(raw));
+        const runner = self.assistant_runner;
+        const notice = (runner.store.takeSoftBudgetWarning(self.job_id, self.captured_rev) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return null;
+        }) orelse return null;
+        runner.signalWake();
+        return try formatSoftBudgetWarning(allocator, notice);
+    }
+
     fn hasOutcome(raw: *anyopaque) bool {
         const self: *WorkerActionState = @ptrCast(@alignCast(raw));
         return self.terminal_outcome != null;
@@ -576,6 +587,9 @@ pub const AssistantRunner = struct {
     opts: RunnerOptions,
     budgets: concurrency.Budgets,
     wake_pipe: WakePipe,
+    scheduler_pipe: WakePipe,
+    scheduler_thread: ?std.Thread = null,
+    last_user_activity_ms: std.atomic.Value(i64) = .init(std.math.minInt(i64)),
     shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workers_started: bool = false,
     threads: std.ArrayList(std.Thread) = .empty,
@@ -611,6 +625,7 @@ pub const AssistantRunner = struct {
                 .remotes = opts.remote_profiles,
             },
             .wake_pipe = WakePipe.init(),
+            .scheduler_pipe = WakePipe.init(),
         };
     }
 
@@ -619,6 +634,7 @@ pub const AssistantRunner = struct {
         if (!self.unconfirmed_disconnect.load(.acquire)) self.store.closeCleanly();
         self.store.deinit();
         self.wake_pipe.deinit();
+        self.scheduler_pipe.deinit();
         self.allocator.free(self.native_selection.model);
         self.allocator.free(self.acp_selection.model);
         self.active_jobs.deinit(self.allocator);
@@ -763,6 +779,48 @@ pub const AssistantRunner = struct {
         self.wake_pipe.notify();
     }
 
+    pub fn noteUserActivity(self: *AssistantRunner) void {
+        self.last_user_activity_ms.store(self.store.nowMs(), .release);
+        self.scheduler_pipe.notify();
+        self.signalWake();
+    }
+
+    pub fn tickWakes(self: *AssistantRunner) !store_mod.Store.WakeTick {
+        const activity = self.last_user_activity_ms.load(.acquire);
+        const tick = try self.store.evaluateWakes(if (activity == std.math.minInt(i64)) null else activity);
+        if (tick.changed) self.signalWake();
+        return tick;
+    }
+
+    fn schedulerLoop(self: *AssistantRunner) void {
+        var seen_version: u64 = 0;
+        while (!self.shutdown.load(.acquire)) {
+            self.scheduler_pipe.drain();
+            const version = self.store.currentVersion();
+            if (version != seen_version) {
+                seen_version = version;
+                self.signalWake();
+            }
+            const tick = self.tickWakes() catch null;
+            const timeout_ms = if (tick) |result| blk: {
+                const due = result.next_due_ms orelse break :blk 1000;
+                break :blk @min(1000, @max(0, due -| self.store.nowMs()));
+            } else 1000;
+            if (self.shutdown.load(.acquire)) break;
+            if (self.scheduler_pipe.readFd()) |fd| {
+                var poll_fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                _ = std.posix.poll(&poll_fds, @intCast(timeout_ms)) catch continue;
+            } else self.io.sleep(.fromMilliseconds(timeout_ms), .awake) catch {};
+        }
+    }
+
+    fn joinScheduler(self: *AssistantRunner) void {
+        self.scheduler_pipe.notify();
+        if (self.scheduler_thread) |thread| thread.join();
+        self.scheduler_thread = null;
+        self.store.setSchedulerNotifyFd(-1);
+    }
+
     pub fn startWorkers(self: *AssistantRunner) !void {
         if (self.workers_started) return;
         if (!self.store.is_scheduler_owner) return;
@@ -771,6 +829,7 @@ pub const AssistantRunner = struct {
         try self.threads.ensureTotalCapacity(self.allocator, count);
         errdefer {
             self.shutdown.store(true, .release);
+            self.joinScheduler();
             self.cancelAllActiveJobs();
             for (self.threads.items) |t| t.join();
             self.threads.clearRetainingCapacity();
@@ -779,12 +838,15 @@ pub const AssistantRunner = struct {
             const thread = try std.Thread.spawn(.{}, workerLoop, .{self});
             self.threads.appendAssumeCapacity(thread);
         }
+        self.store.setSchedulerNotifyFd(self.scheduler_pipe.write_fd);
+        self.scheduler_thread = try std.Thread.spawn(.{}, schedulerLoop, .{self});
         self.workers_started = true;
     }
 
     pub fn stopWorkers(self: *AssistantRunner) void {
         if (!self.workers_started) return;
         self.shutdown.store(true, .release);
+        self.joinScheduler();
         self.cancelAllActiveJobs();
         for (self.threads.items) |t| t.join();
         self.threads.clearRetainingCapacity();
@@ -794,6 +856,7 @@ pub const AssistantRunner = struct {
     pub fn shutdownForExit(self: *AssistantRunner, timeout_ms: u64) bool {
         if (!self.workers_started) return false;
         self.shutdown.store(true, .release);
+        self.joinScheduler();
         self.cancelAllActiveJobs();
         const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, @intCast(timeout_ms));
         while (self.running_threads.load(.acquire) > 0) {
@@ -824,7 +887,7 @@ pub const AssistantRunner = struct {
         defer _ = self.running_threads.fetchSub(1, .release);
         var idle_ticks: usize = 0;
         while (!self.shutdown.load(.acquire)) {
-            const did_work = self.stepOnce() catch false;
+            const did_work = self.stepQueued() catch false;
             if (!did_work) {
                 idle_ticks += 1;
                 if (idle_ticks >= 50) {
@@ -1207,6 +1270,11 @@ pub const AssistantRunner = struct {
     }
 
     pub fn stepOnce(self: *AssistantRunner) !bool {
+        _ = try self.tickWakes();
+        return self.stepQueued();
+    }
+
+    fn stepQueued(self: *AssistantRunner) !bool {
         var job_cancel = std.atomic.Value(bool).init(false);
         const snap = (try self.claimWork(&job_cancel)) orelse return false;
         defer snap.deinit(self.allocator);
@@ -1425,6 +1493,13 @@ pub const AssistantRunner = struct {
 
             if (totalWorkerBytes(messages.items) > default_proactive_compact_bytes) {
                 _ = try compactWorkerMessages(self.allocator, &messages);
+            }
+
+            if (try self.store.takeSoftBudgetWarning(snap.id, snap.rev)) |notice| {
+                const warning = try formatSoftBudgetWarning(self.allocator, notice);
+                errdefer self.allocator.free(warning);
+                try messages.append(self.allocator, .{ .role = .user, .content = warning });
+                self.signalWake();
             }
 
             const wire = try self.allocator.alloc(Message, messages.items.len);
@@ -1727,6 +1802,7 @@ pub const AssistantRunner = struct {
                 .is_current = WorkerActionState.isCurrent,
                 .report_tool = WorkerActionState.reportTool,
                 .has_outcome = WorkerActionState.hasOutcome,
+                .take_soft_warning = WorkerActionState.takeSoftWarning,
             },
         };
         const result = attempt.run(self.allocator);
@@ -1925,12 +2001,23 @@ fn unavailableBoundaryMessage(allocator: Allocator, spec: store_mod.isolation.Bo
     return std.fmt.allocPrint(allocator, "{s} isolation profile '{s}' is unavailable in this Assistant build. Use an Assistant with that backend/profile configured, or explicitly choose a local boundary if it meets the requirement.", .{ @tagName(spec.kind), spec.profile orelse "" });
 }
 
+fn formatSoftBudgetWarning(allocator: Allocator, notice: store_mod.Store.SoftBudgetNotice) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(allocator, "Soft budget reached ({d} / {d} ms). Summarize progress, commit or write your state_file within your existing authority, and call delegate.finish() or hand off before hard timeout. This warning does not grant approval.", .{ notice.elapsed_ms, notice.soft_deadline_ms });
+}
+
 fn formatWorkerContext(allocator: Allocator, snap: WorkSnapshot, boundary: store_mod.isolation.Boundary) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     try out.print(allocator, "Delegation #{d} ({s}): {s}\n", .{ snap.numeric_id, snap.id, snap.title });
-    try out.print(allocator, "Goal: {s}\n", .{snap.goal});
+    const fresh = if (snap.workflow.wake) |wake| wake.trigger.fresh_context else false;
+    if (fresh) {
+        const packet = try std.json.Stringify.valueAlloc(allocator, snap.workflow.handoff_packet, .{});
+        defer allocator.free(packet);
+        try out.print(allocator, "Fresh context handoff (advisory, not fresh approval). Handoff packet:\n{s}\n", .{packet});
+    } else {
+        try out.print(allocator, "Goal: {s}\n", .{snap.goal});
+    }
     try out.print(allocator, "Recipient: {s}", .{snap.recipient_kind.label()});
     if (snap.recipient_job_id) |rid| try out.print(allocator, " ({s})", .{rid});
     try out.print(allocator, "\nNext action: {s}\n", .{snap.next_action});
@@ -1946,12 +2033,15 @@ fn formatWorkerContext(allocator: Allocator, snap: WorkSnapshot, boundary: store
     }
     try out.print(allocator, "Revision: {d} · can_split={s}\n", .{ snap.rev, if (snap.can_split) "true" else "false" });
 
-    if (snap.events.len > 0) {
-        try out.appendSlice(allocator, "\nPublic event history:\n");
-        const start = snap.events.len -| 24;
-        for (snap.events[start..]) |ev| {
-            try out.print(allocator, "- [{s}] {s}\n", .{ ev.kind.label(), ev.text });
+    var history_header = false;
+    const start = snap.events.len -| 24;
+    for (snap.events[start..]) |event| {
+        if (fresh and event.kind != .answer and event.kind != .steer_sent) continue;
+        if (!history_header) {
+            try out.appendSlice(allocator, if (fresh) "\nExplicit instructions for this delegation:\n" else "\nPublic event history:\n");
+            history_header = true;
         }
+        try out.print(allocator, "- [{s}] {s}\n", .{ event.kind.label(), event.text });
     }
     if (snap.child_outcomes.len > 0) {
         try out.appendSlice(allocator, "\nDelivered child results:\n");
@@ -3197,4 +3287,289 @@ test "ACP worker rebuilds fresh sessions from the journal after a user answer an
     const c = sessions.next().?;
     try std.testing.expect(!std.mem.eql(u8, a, b) and !std.mem.eql(u8, b, c) and !std.mem.eql(u8, a, c));
     try std.testing.expect(sessions.next() == null);
+}
+
+test "all and any wake barriers settle once and capture the dependency outcomes at fire time" {
+    const allocator = std.testing.allocator;
+    const Scripted = provider_mod.ScriptedChatProvider;
+    var scripted = Scripted.init(allocator, "worker", &.{ .{ .reply = "Any joined" }, .{ .reply = "All joined" } });
+    defer scripted.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, std.testing.io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
+    runner.store.now_ms_override = 1000;
+
+    const first = try runner.store.createJob(.{ .goal = "first dependency" });
+    defer first.deinit(allocator);
+    const second = try runner.store.createJob(.{ .goal = "second dependency" });
+    defer second.deinit(allocator);
+    const deps = &.{ "#1", second.id };
+    const all = try runner.store.createJob(.{ .goal = "all joiner", .workflow = .{ .wake = .{ .trigger = .{ .barrier = .{ .after = deps } } } } });
+    defer all.deinit(allocator);
+    const any = try runner.store.createJob(.{ .goal = "any joiner", .workflow = .{ .wake = .{ .trigger = .{ .barrier = .{ .after = deps, .mode = .any } } } } });
+    defer any.deinit(allocator);
+    const cancel = try runner.store.createJob(.{ .goal = "cancel joiner", .workflow = .{ .wake = .{ .trigger = .{ .barrier = .{ .after = deps, .on_dependency_failed = .cancel } } } } });
+    defer cancel.deinit(allocator);
+
+    const running_first = (try runner.store.claimNextQueued()).?;
+    defer running_first.deinit(allocator);
+    const running_second = (try runner.store.claimNextQueued()).?;
+    defer running_second.deinit(allocator);
+    try std.testing.expect(!try runner.stepOnce());
+    _ = try runner.store.applyStepOutcome(second.id, running_second.rev, .{ .finish_with_evidence = .{
+        .generation = running_second.boundary.generation,
+        .summary = "second completed first",
+        .evidence = &.{.{ .artifact = "verify.log" }},
+    } });
+    try std.testing.expect(try runner.stepOnce());
+    try std.testing.expect(!try runner.stepOnce());
+    const any_prompt = scripted.recordedMessages(0)[1].content;
+    try std.testing.expect(std.mem.indexOf(u8, any_prompt, "dlg_1 [#1, running]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, any_prompt, "second completed first · artifact verify.log") != null);
+
+    const cancelled = try runner.store.cancelJob(first.id);
+    defer allocator.free(cancelled);
+    try std.testing.expect(try runner.stepOnce());
+    try std.testing.expect(!try runner.stepOnce());
+    const all_prompt = scripted.recordedMessages(1)[1].content;
+    try std.testing.expect(std.mem.indexOf(u8, all_prompt, "dlg_1 [#1, failed/cancelled]: Cancelled.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all_prompt, "second completed first · artifact verify.log") != null);
+    for ([_]store_mod.AuthorizedRef{ all, any }) |job| {
+        const transcript = (try runner.store.snapshotTranscript(job.id)).?;
+        defer transcript.deinit(allocator);
+        var count: usize = 0;
+        for (transcript.events) |event| {
+            if (event.kind != .wake_fired) continue;
+            count += 1;
+            const payload = event.workflow.?.wake_fired;
+            try std.testing.expectEqual(2, payload.dependency_outcomes.len);
+            if (std.mem.eql(u8, job.id, any.id)) try std.testing.expectEqualStrings(second.id, payload.dependency_id.?);
+        }
+        try std.testing.expectEqual(1, count);
+    }
+    const dropped = (try runner.store.snapshotTranscript(cancel.id)).?;
+    defer dropped.deinit(allocator);
+    try std.testing.expectEqual(.handled, dropped.state);
+    try std.testing.expectEqual(.drop, dropped.events[dropped.events.len - 1].workflow.?.wake_disposition.action);
+}
+
+test "a zero-delay fresh worker sees the packet, not old exploration or public event history" {
+    const allocator = std.testing.allocator;
+    const Scripted = provider_mod.ScriptedChatProvider;
+    var scripted = Scripted.init(allocator, "worker", &.{.{ .reply = "Verification complete" }});
+    defer scripted.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, std.testing.io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
+    runner.store.now_ms_override = 1000;
+    const parent = try runner.store.createJob(.{ .goal = "STALE-PARENT-EXPLORATION" });
+    defer parent.deinit(allocator);
+    const running = (try runner.store.claimNextQueued()).?;
+    defer running.deinit(allocator);
+    _ = try runner.store.applyStepOutcome(parent.id, running.rev, .{ .finish = "STALE-PARENT-RESULT" });
+    const child = try runner.store.createJob(.{
+        .goal = "old goal",
+        .parent_id = parent.id,
+        .timer = .{ .in_ms = 0 },
+        .workflow = .{
+            .wake = .{ .trigger = .{ .fresh_context = true } },
+            .handoff_packet = .{ .goal = "Verify findings", .refs = &.{"commit-abc"}, .stop_condition = "Test passes", .state_file = "notes/state.json" },
+        },
+    });
+    defer child.deinit(allocator);
+    _ = try runner.store.appendEvent(child.id, .progress, "STALE-CHILD-EXPLORATION");
+    try std.testing.expect(try runner.stepOnce());
+    const messages = scripted.recordedMessages(0);
+    try std.testing.expectEqual(2, messages.len);
+    for ([_][]const u8{ "Verify findings", "commit-abc", "Test passes", "notes/state.json" }) |wanted| {
+        try std.testing.expect(std.mem.indexOf(u8, messages[1].content, wanted) != null);
+    }
+    for (messages) |message| {
+        try std.testing.expect(std.mem.indexOf(u8, message.content, "STALE-") == null);
+        try std.testing.expect(std.mem.indexOf(u8, message.content, "old goal") == null);
+    }
+    try std.testing.expect(!try runner.stepOnce());
+}
+
+test "idle wake waits for the latest activity threshold and return brief waits for new input" {
+    const allocator = std.testing.allocator;
+    const Scripted = provider_mod.ScriptedChatProvider;
+    var scripted = Scripted.init(allocator, "worker", &.{.{ .reply = "Idle sweep done" }});
+    defer scripted.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, std.testing.io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
+    runner.store.now_ms_override = 1000;
+    runner.noteUserActivity();
+    const idle = try runner.store.createJob(.{ .goal = "Idle sweep", .timer = .{ .at_ms = 1100 }, .workflow = .{ .wake = .{ .trigger = .{
+        .idle_policy = .when_idle,
+        .idle_for_ms = 500,
+    } } } });
+    defer idle.deinit(allocator);
+    const brief = try runner.store.createJob(.{ .goal = "Return briefing", .workflow = .{ .wake = .{ .target = .main, .trigger = .{
+        .run_after_ms = 1600,
+        .idle_policy = .when_active,
+    } } } });
+    defer brief.deinit(allocator);
+    runner.store.now_ms_override = 1100;
+    try std.testing.expect(!try runner.stepOnce());
+    try std.testing.expectEqual(1500, (try runner.tickWakes()).next_due_ms.?);
+    runner.store.now_ms_override = 1200;
+    runner.noteUserActivity();
+    runner.store.now_ms_override = 1699;
+    try std.testing.expect(!try runner.stepOnce());
+    runner.store.now_ms_override = 1700;
+    try std.testing.expect(try runner.stepOnce());
+    try std.testing.expectEqual(1, scripted.recordedCount());
+    const held = (try runner.store.snapshotTranscript(brief.id)).?;
+    defer held.deinit(allocator);
+    try std.testing.expectEqual(.scheduled, held.state);
+    runner.noteUserActivity();
+    try std.testing.expect((try runner.tickWakes()).changed);
+    const ready = (try runner.store.snapshotTranscript(brief.id)).?;
+    defer ready.deinit(allocator);
+    try std.testing.expectEqual(.ready, ready.state);
+}
+
+test "a failing middle soak rung cancels downstream and replays as one atomic alert" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Scripted = provider_mod.ScriptedChatProvider;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scripted = Scripted.init(allocator, "worker", &.{ .{ .reply = "Canary healthy" }, .{ .reply = "" } });
+    defer scripted.deinit();
+    {
+        var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{ .provider = scripted.chatProvider() });
+        defer runner.deinit();
+        runner.store.now_ms_override = 1000;
+        const group = try runner.store.createJob(.{ .goal = "Deploy soak", .workflow = .{ .soak_ladder = .{ .rungs = &.{
+            .{ .in_ms = 5 * 60_000, .goal = "Canary +5m" },
+            .{ .in_ms = 30 * 60_000, .goal = "Soak +30m" },
+            .{ .in_ms = 120 * 60_000, .goal = "Soak +2h" },
+            .{ .in_ms = 180 * 60_000, .goal = "Soak +3h" },
+        } } } });
+        defer group.deinit(allocator);
+        runner.store.now_ms_override = 300999;
+        try std.testing.expect(!try runner.stepOnce());
+        runner.store.now_ms_override = 1000 + 180 * 60_000;
+        try std.testing.expect(try runner.stepOnce());
+        const before_failure = (try runner.store.snapshotTranscript("#3")).?;
+        defer before_failure.deinit(allocator);
+        try std.testing.expectEqual(.scheduled, before_failure.state);
+        try std.testing.expect(try runner.stepOnce());
+        try std.testing.expect(!try runner.stepOnce());
+        try std.testing.expectEqual(2, scripted.recordedCount());
+    }
+    var store = try Store.open(allocator, io, tmp.dir);
+    defer store.deinit();
+    const failed = (try store.snapshotTranscript("#2")).?;
+    defer failed.deinit(allocator);
+    try std.testing.expectEqual(.needs_you, failed.state);
+    try std.testing.expectEqual(.interrupting, failed.workflow.attention);
+    const alert = failed.events[failed.events.len - 1];
+    try std.testing.expect(alert.workflow.?.wake_disposition.ladder_alert);
+    for ([_][]const u8{ "#3", "#4" }) |id| {
+        const downstream = (try store.snapshotTranscript(id)).?;
+        defer downstream.deinit(allocator);
+        try std.testing.expectEqual(.handled, downstream.state);
+        try std.testing.expectEqualStrings("dlg_1", downstream.lineage_root_id.?);
+        const disposition = downstream.events[downstream.events.len - 1];
+        try std.testing.expectEqual(.ladder_cancelled, disposition.workflow.?.wake_disposition.action);
+        try std.testing.expectEqual(alert.journal_offset.?, disposition.journal_offset.?);
+    }
+}
+
+test "a soft deadline warns once after an active tool finishes and stays persisted on replay" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Scripted = provider_mod.ScriptedChatProvider;
+    const Fake = struct {
+        runner: *AssistantRunner,
+        fn driveClock(self: *@This(), dir: Io.Dir) void {
+            const start = Io.Clock.awake.now(self.runner.io).toMilliseconds();
+            while (Io.Clock.awake.now(self.runner.io).toMilliseconds() - start < 3000) {
+                if (dir.access(self.runner.io, "tool-started", .{})) |_| break else |_| {}
+                self.runner.io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+            self.runner.store.mutex.lockUncancelable(self.runner.io);
+            self.runner.store.now_ms_override = 1200;
+            self.runner.store.mutex.unlock(self.runner.io);
+            dir.writeFile(self.runner.io, .{ .sub_path = "tool-release", .data = "" }) catch {};
+        }
+    };
+    var storage = std.testing.tmpDir(.{});
+    defer storage.cleanup();
+    var workspace = std.testing.tmpDir(.{});
+    defer workspace.cleanup();
+    const tools = [_]Scripted.ScriptedToolCall{.{
+        .id = "soft-tool",
+        .name = "codemode",
+        .arguments = "{\"code\":\"return bash('touch tool-started; for i in $(seq 1 100); do if test -f tool-release; then printf tool-finished; exit 0; fi; sleep 0.05; done; exit 7');\"}",
+    }};
+    const extra = [_]Scripted.ScriptedToolCall{.{ .id = "another", .name = "codemode", .arguments = "{\"code\":\"return 42\"}" }};
+    var scripted = Scripted.init(allocator, "worker", &.{
+        .{ .tool_calls = .{ .tool_calls = &tools } }, .{ .tool_calls = .{ .tool_calls = &extra } }, .{ .reply = "Wrapped up" },
+    });
+    defer scripted.deinit();
+    {
+        var runner = try AssistantRunner.init(allocator, io, storage.dir, .{ .workspace = workspace.dir, .provider = scripted.chatProvider() });
+        defer runner.deinit();
+        var fake: Fake = .{ .runner = &runner };
+        runner.store.now_ms_override = 1000;
+        const created = try runner.store.createJob(.{ .goal = "Measure without interrupting the tool", .workflow = .{ .soft_deadline_ms = 100 } });
+        defer created.deinit(allocator);
+        const clock = try std.Thread.spawn(.{}, Fake.driveClock, .{ &fake, workspace.dir });
+        defer clock.join();
+        try std.testing.expect(try runner.stepOnce());
+    }
+    try std.testing.expectEqual(3, scripted.recordedCount());
+    for (0..3) |index| {
+        var warnings: usize = 0;
+        var tool_finished = false;
+        for (scripted.recordedMessages(index)) |message| {
+            warnings += std.mem.count(u8, message.content, "Soft budget reached");
+            if (message.role == .tool and std.mem.indexOf(u8, message.content, "tool-finished") != null) tool_finished = true;
+        }
+        try std.testing.expectEqual(@as(usize, if (index == 0) 0 else 1), warnings);
+        try std.testing.expectEqual(index != 0, tool_finished);
+    }
+    var reopened = try Store.open(allocator, io, storage.dir);
+    defer reopened.deinit();
+    const transcript = (try reopened.snapshotTranscript("#1")).?;
+    defer transcript.deinit(allocator);
+    var warnings: usize = 0;
+    for (transcript.events) |event| {
+        if (event.kind != .soft_deadline) continue;
+        warnings += 1;
+        try std.testing.expectEqual(200, event.workflow.?.soft_budget_warned.elapsed_ms);
+    }
+    try std.testing.expectEqual(1, warnings);
+    try std.testing.expectEqualStrings("Wrapped up", transcript.outcome);
+}
+
+test "the owner scheduler wakes for a newly armed timer without a foreground poll or a worker turn" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .max_workers = 1 });
+    defer runner.deinit();
+    try runner.startWorkers();
+    const created = try runner.store.createJob(.{ .goal = "Deliver timed brief", .workflow = .{ .wake = .{
+        .target = .main,
+        .trigger = .{ .run_after_ms = runner.store.nowMs() + 25 },
+    } } });
+    defer created.deinit(allocator);
+    const deadline = Io.Clock.awake.now(io).toMilliseconds() + 3000;
+    var poll_fds = [_]std.posix.pollfd{.{ .fd = runner.wakeFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+    while (true) {
+        const remaining = deadline - Io.Clock.awake.now(io).toMilliseconds();
+        try std.testing.expect(remaining > 0);
+        try std.testing.expectEqual(1, try std.posix.poll(&poll_fds, @intCast(remaining)));
+        runner.drainWake();
+        const handoffs = try runner.store.pendingReadyHandoffs();
+        defer allocator.free(handoffs);
+        defer for (handoffs) |handoff| handoff.deinit(allocator);
+        if (handoffs.len == 0) continue;
+        try std.testing.expectEqual(1, handoffs.len);
+        try std.testing.expectEqualStrings(created.id, handoffs[0].id);
+        break;
+    }
+    try std.testing.expect((try runner.store.claimNextQueued()) == null);
 }

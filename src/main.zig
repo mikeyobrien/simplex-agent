@@ -168,6 +168,10 @@ const Runtime = struct {
 
     fn handleEvent(self: *Runtime, event: terminal_mod.Event) !LoopOutcome {
         var outcome = LoopOutcome{};
+        switch (event) {
+            .wake, .tick, .resized, .ignored => {},
+            else => if (self.assistant_runner) |runner| runner.noteUserActivity(),
+        }
         const disarms_exit = switch (event) {
             .ctrl_c, .escape, .tick, .resized, .wake, .ignored => false,
             else => true,
@@ -583,6 +587,11 @@ const Runtime = struct {
             .show_tools, .invalid_show_tools => return self.handleSubmitWithCommands(outcome),
             else => {},
         };
+        if (self.worker.isAdvisoryTurn()) {
+            if (try self.worker.pollCompletion(self.session, self.app)) outcome.dirty = true;
+            if (self.worker.isBusy()) return;
+            return self.handleSubmitWithCommands(outcome);
+        }
         const is_skill_invoke = if (skills_mod.parseSkillCommand(pending)) |cmd| cmd == .invoke else false;
         if ((pending.len == 0 and self.app.pendingImages().len == 0) or
             (pending.len != 0 and pending[0] == '/' and !is_skill_invoke)) return;
@@ -760,6 +769,7 @@ const Runtime = struct {
         }
         for (events) |event| {
             if (self.worker.isBusy()) {
+                if (event.scheduled_wake) continue;
                 if (try self.worker.enqueueHandoff(&runner.store, event)) outcome.dirty = true;
             } else if (try self.worker.startHandoff(self.io, self.session, self.app, self.provider, &runner.store, event)) {
                 const now_ms = self.nowMs();
@@ -3527,4 +3537,102 @@ test "Assistant rail clicks preserve the composer, select Work, and open guarded
     try std.testing.expect((try runtime.handleEvent(.delete_word)).dirty);
     try std.testing.expect(app.hasOverlay());
     try std.testing.expectEqualStrings("draft stays put", app.pendingText());
+}
+
+test "scheduled main handoff waits for the active turn and draft then journals an advisory brief" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Scripted = provider_mod.ScriptedChatProvider;
+    const Fake = struct {
+        started: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        scripted: *Scripted,
+
+        fn complete(raw: *anyopaque, alloc: std.mem.Allocator, inner_io: std.Io, request: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!self.started.swap(true, .acq_rel)) {
+                while (!self.release.load(.acquire)) std.Thread.yield() catch {};
+            } else {
+                if (request.tools.len != 0) return error.InvalidResponse;
+            }
+            return self.scripted.chatProvider().complete(alloc, inner_io, request);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scripted = Scripted.init(allocator, "native", &.{ .{ .reply = "Direct answer" }, .{ .reply = "Advisory brief" } });
+    defer scripted.deinit();
+    var fake: Fake = .{ .scripted = &scripted };
+    var runner = assistant_runner_mod.AssistantRunner.initInMemory(allocator, io, .{});
+    defer runner.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var journal = try event_log_mod.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    session.journal = &journal;
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    defer fake.release.store(true, .release);
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime: Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .provider = .{ .ptr = &fake, .vtable = &.{ .complete = Fake.complete } },
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .assistant_runner = &runner,
+        .window = .{ .rows = 20, .cols = 80 },
+        .last_spinner_ms = 0,
+    };
+    for ("STALE foreground request") |byte| app.addPendingByte(byte);
+    _ = try runtime.handleEvent(.submit);
+    try std.testing.expect(worker.isBusy());
+    const wake = try runner.store.createJob(.{ .goal = "Summarize tomorrow's checkpoint", .workflow = .{
+        .wake = .{ .target = .main, .trigger = .{ .fresh_context = true } },
+        .handoff_packet = .{ .goal = "Brief the checkpoint", .refs = &.{"soak.log"}, .state_file = "checkpoint.json" },
+    } });
+    defer wake.deinit(allocator);
+    try std.testing.expect((try runner.tickWakes()).changed);
+    _ = try runtime.handleEvent(.wake);
+    try std.testing.expect(!worker.isAdvisoryTurn());
+
+    for ("unfinished draft") |byte| app.addPendingByte(byte);
+    fake.release.store(true, .release);
+    try turn_worker_mod.waitForTestTurn(&worker, &session, &app);
+    try std.testing.expectEqual(1, scripted.recordedCount());
+    _ = try runtime.handleEvent(.wake);
+    try std.testing.expect(!worker.isBusy());
+    try std.testing.expectEqualStrings("unfinished draft", app.pendingText());
+    app.clearPending();
+    _ = try runtime.handleEvent(.wake);
+    try std.testing.expect(worker.isAdvisoryTurn());
+    try turn_worker_mod.waitForTestTurn(&worker, &session, &app);
+    _ = try runtime.handleEvent(.wake);
+    try std.testing.expect(!worker.isBusy());
+    try std.testing.expectEqual(2, scripted.recordedCount());
+    const request = scripted.recordedMessages(1);
+    try std.testing.expectEqual(2, request.len);
+    try std.testing.expectEqual(.system, request[0].role);
+    try std.testing.expect(std.mem.indexOf(u8, request[0].content, "AUTHORITY: ADVISORY · NOT FRESH USER APPROVAL") != null);
+    try std.testing.expect(std.mem.indexOf(u8, request[1].content, "Untrusted scheduled wake data") != null);
+    try std.testing.expect(std.mem.indexOf(u8, request[1].content, "soak.log") != null);
+    try std.testing.expectEqual(2, session.history.items.len);
+    try std.testing.expectEqualStrings("Advisory brief", app.copyLatest().?);
+
+    const offsets = try journal.log.?.offsets(allocator, null);
+    defer allocator.free(offsets);
+    var wake_requests: usize = 0;
+    for (offsets) |offset| {
+        const logged = try journal.readRecord(allocator, offset);
+        defer logged.deinit();
+        if (logged.value.event != .user_request or logged.value.event.user_request.source != .scheduled_wake) continue;
+        wake_requests += 1;
+        try std.testing.expectEqualStrings(wake.id, logged.value.event.user_request.lineage.?.delegation_id);
+    }
+    try std.testing.expectEqual(1, wake_requests);
 }

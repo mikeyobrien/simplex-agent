@@ -73,6 +73,18 @@ pub const SoakLadder = struct {
 pub const IdlePolicy = enum { any, when_idle, when_active };
 pub const MissedPolicy = enum { ask, fire_once, drop };
 pub const WakeTrigger = struct {
+    pub const Timer = union(enum) {
+        in_ms: i64,
+        at_ms: i64,
+
+        pub fn runAfterMs(self: Timer, now_ms: i64) error{InvalidWakeDelay}!i64 {
+            return switch (self) {
+                .in_ms => |delay| if (delay < 0) error.InvalidWakeDelay else now_ms +| delay,
+                .at_ms => |timestamp| timestamp,
+            };
+        }
+    };
+
     run_after_ms: ?i64 = null,
     barrier: ?BarrierSpec = null,
     watch: ?WatchProbeSpec = null,
@@ -164,6 +176,7 @@ pub const WorkflowEvent = union(enum) {
     wake_fired: struct {
         reason: []const u8,
         dependency_id: ?[]const u8 = null,
+        dependency_outcomes: []const []const u8 = &.{},
     },
     wake_probe: struct {
         exit_code: i32,
@@ -178,6 +191,7 @@ pub const WorkflowEvent = union(enum) {
         reason: []const u8 = "",
         run_after_ms: ?i64 = null,
         cap: ?CapKind = null,
+        ladder_alert: bool = false,
     },
     wake_snoozed: struct { run_after_ms: i64 },
     wake_overdue: struct { overdue_ms: i64 },

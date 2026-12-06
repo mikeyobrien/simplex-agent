@@ -76,6 +76,7 @@ pub const ConfigObserver = struct {
 pub const Worker = struct {
     bridge: codemode_mod.DelegationBridge,
     deadline_ms: i64,
+    advisory_only: bool = false,
 };
 
 pub const Config = struct {
@@ -301,6 +302,33 @@ pub const AcpClient = struct {
             try out.append(allocator, try allocator.dupe(u8, m));
         }
         return try out.toOwnedSlice(allocator);
+    }
+
+    pub fn initAdvisoryClient(self: *AcpClient) !AcpClient {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const executable = self.mcp_recall_exe orelse return error.WorkerCapabilityUnavailable;
+        var client = try AcpClient.init(self.allocator, self.io, .{
+            .binary = self.binary,
+            .extra_args = if (self.extra_args.len != 0 and std.mem.eql(u8, self.extra_args[0], "acp")) &worker_agy_args else self.extra_args,
+            .cwd = self.cwd,
+            .host_environ = self.host_environ,
+            .mcp_recall_exe = executable,
+            .ensure_agent_profile = self.ensure_agent_profile,
+            .agent_profile_dir = self.agent_profile_dir,
+            .worker = .{
+                .bridge = .{ .ctx = self, .onCall = rejectAdvisoryTool },
+                .deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + 120_000,
+                .advisory_only = true,
+            },
+        });
+        errdefer client.deinit();
+        try client.pinWorkerSelection(self.modelName(), self.effortName());
+        return client;
+    }
+
+    fn rejectAdvisoryTool(_: *anyopaque, allocator: Allocator, _: []const u8, _: []const std.json.Value) Allocator.Error!codemode_mod.DelegationCallResult {
+        return .{ .err = .{ .message = try allocator.dupe(u8, "Scheduled wakes cannot use tools; ask for direct user approval.") } };
     }
 
     pub fn resetSession(self: *AcpClient) void {
@@ -808,8 +836,8 @@ pub const AcpClient = struct {
         if (std.mem.eql(u8, method, "session/request_permission")) {
             const opt_id = if (self.worker == null)
                 protocol.selectPermissionOptionId(self.allocator, params_json) catch null
-            else if (self.session_id) |sid|
-                protocol.selectWorkerPermissionOption(self.allocator, params_json, sid) catch null
+            else if (!self.worker.?.advisory_only and self.session_id != null)
+                protocol.selectWorkerPermissionOption(self.allocator, params_json, self.session_id.?) catch null
             else
                 null;
             defer if (opt_id) |o| self.allocator.free(o);
