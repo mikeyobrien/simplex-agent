@@ -1,8 +1,8 @@
-# Orchestrator mode: delegations above the composer
+# Assistant mode: delegations above the composer
 
-**Status: proposed design.** In orchestrator mode, the user can keep talking to Simplex while work runs elsewhere. The main thread owns the conversation; a delegation owns a piece of work. The row above the composer answers one question: **does anything need my attention?**
+**Status: proposed design.** In Assistant mode, the user can keep talking to Simplex while work runs elsewhere. The main thread owns the conversation; a delegation owns a piece of work. The row above the composer answers one question: **does anything need my attention?**
 
-[Research and prior art](orchestrator/research.md) — timing evidence, related workflows, firsthand accounts, and proposed UX checks. See the [verified SGX field notes](orchestrator/sgx-field-notes.md) for product comparisons and firsthand accounts.
+[Research and prior art](assistant/research.md) — timing evidence, related workflows, firsthand accounts, and proposed UX checks. See the [verified SGX field notes](assistant/sgx-field-notes.md) for product comparisons and firsthand accounts.
 
 ## Routing and steering
 
@@ -21,7 +21,7 @@ Narrow:   Work · 2 need you · 8 running ›
 Compact:  Work · 2 need you ›
 ~~~
 
-Choose the layout by available terminal columns, not device type. Fit complete labels: remove the ticker first, then secondary counts and the task name as necessary. The compact summary only surfaces items needing user input or active in-flight work (**needs you → running → waiting → queued**); **ready**, **failed**, **paused**, and **contact lost** stay with the orchestrator to resolve rather than cluttering the user bar. “Needs you” means the user can actually unblock something, not merely that a worker emitted an update.
+Choose the layout by available terminal columns, not device type. Fit complete labels: remove the ticker first, then secondary counts and the task name as necessary. The compact summary only surfaces items needing user input or active in-flight work (**needs you → running → waiting → queued**); **ready**, **failed**, **paused**, and **contact lost** stay with the Assistant to resolve rather than cluttering the user bar. “Needs you” means the user can actually unblock something, not merely that a worker emitted an update.
 
 On wide viewports, an optional horizontal ticker cycles through recent **per-request** milestones in the space left after the fixed summary. Only the activity text moves. Pause motion while the user types; resume after an idle interval. If there is no room for a readable update, omit the ticker. No decision, error requiring action, or unread result should be discoverable only by watching text scroll.
 
@@ -31,7 +31,7 @@ Activate the whole row (tap/click or keyboard action) to open the work list. Put
 
 Keep the task identity, latest meaningful progress, last contact, pending steering and unread outcome available across visits. Separate **running**, **waiting for a known condition** (show what or until when), **blocked on the user**, and **contact lost**. Elapsed time alone proves neither progress nor failure. Show the last known update rather than inventing a percentage or ETA.
 
-Closing the client is not evidence that a worker kept running. If execution survives disconnect, reconcile with the worker on return; if work cannot continue, record **paused** rather than **running**. On return, offer a short “since you left” summary only when items actually **need you** (awaiting your decision); ready, failed, paused, and contact-lost states remain with the orchestrator to resolve. A day of progress events should not replay as a day of chat messages.
+Closing the client is not evidence that a worker kept running. If execution survives disconnect, reconcile with the worker on return; if work cannot continue, record **paused** rather than **running**. On return, offer a short “since you left” summary only when items actually **need you** (awaiting your decision); ready, failed, paused, and contact-lost states remain with the Assistant to resolve. A day of progress events should not replay as a day of chat messages.
 
 ## Who receives a delegation result?
 
@@ -57,9 +57,9 @@ For a routine main-thread completion, the assistant reports the result with its 
 
 ## Inspecting a delegation from chat
 
-**Decision: accepted for orchestrator v1.** Reading a transcript is passive. Steering is one explicitly targeted instruction: send or cancel, then return to reading. No persistent worker composer or extra confirmation for an in-scope instruction. The main thread remains the conversation.
+**Decision: accepted for Assistant v1.** Reading a transcript is passive. Steering is one explicitly targeted instruction: send or cancel, then return to reading. No persistent worker composer or extra confirmation for an in-scope instruction. The main thread remains the conversation.
 
-The main assistant can cite a job in prose with `[[delegation:dlg_7k2]]`. Render a known, authorized reference as **↳ #7 Diagnose cold starts**. Click, tap, or activate it from transcript navigation to read the worker’s public transcript. **Back to message** (or Escape) returns to the exact reference without disturbing the chat draft. Reading is not approval or rework. To change this job, explicitly choose **Steer #7**. One instruction is sent, its field closes, and the transcript stays read-only; no second chat opens. See the [link contract and interaction checks](orchestrator/delegation-transcripts.md) and the [clickable prototype](orchestrator/delegation-transcripts.html).
+Assistant can cite a job in prose with `[[delegation:dlg_7k2]]`. Render a known, authorized reference as **↳ #7 Diagnose cold starts**. Click, tap, or activate it from transcript navigation to read the worker’s public transcript. **Back to message** (or Escape) returns to the exact reference without disturbing the chat draft. Reading is not approval or rework. To change this job, explicitly choose **Steer #7**. One instruction is sent, its field closes, and the transcript stays read-only; no second chat opens. See the [link contract and interaction checks](assistant/delegation-transcripts.md) and the [clickable prototype](assistant/delegation-transcripts.html).
 
 ## Interaction checks
 

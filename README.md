@@ -121,13 +121,15 @@ simplex-agent --help                               # Full CLI and environment re
 
 Configure external MCP servers in `~/.simplex/mcp.json`, `.mcp.json`, or `.simplex/mcp.json`, and inspect or refresh them live with `/mcp`.
 
-### Cross-repository orchestration
+### Simplex Assistant
 
-Run `simplex-agent --orchestrator` to use one Work list across repositories. The assistant keeps `delegations.jsonl`, `scheduler.lock`, foreground journals (`.simplex/sessions/` and `.simplex/blobs/`), and `worktrees/<dlg_id>/` under `~/.simplex/assistant/`. Set `SIMPLEX_ASSISTANT_DIR` or pass `--assistant-dir <path>` (which takes precedence) to isolate the state. The first process owns the scheduler; another process using the same assistant directory can view work but cannot change delegations.
+Run `simplex-agent assistant [chat flags]` to keep one conversation and one **Work** list across repositories. Assistant stores `delegations.jsonl`, `scheduler.lock`, foreground journals (`.simplex/sessions/` and `.simplex/blobs/`), and managed `worktrees/<dlg_id>/` under `${SIMPLEX_HOME:-$HOME/.simplex}/assistant/`. Override that directory with `SIMPLEX_ASSISTANT_DIR` or `--assistant-dir <path>` (the flag takes precedence). A second session using the same state directory can view work but cannot modify delegations.
 
-Foreground commands still run from the launch directory. Delegations also default to that directory, but `delegate.start({ title, goal, cwd, isolation })` accepts an absolute path or a path relative to the launch directory. Workers use the target repository's instructions, MCP configuration, and recall history. With `isolation: "worktree"`, commands run in a managed Git worktree rather than the target checkout. The Work list shows repository names when it contains work from more than one repository.
+Assistant's foreground workspace defaults to its state directory. To use a dedicated workspace instead, run `simplex-agent config set assistant.workspace /absolute/path`. Assistant loads global `AGENTS.md`, then its personal `AGENTS.md` (or the configured workspace's repo layers), then an explicit `SIMPLEX_AGENTS_FILE` if set. It never automatically loads instructions from the launch directory.
 
-Existing per-repository orchestrator state is left in place and is not imported automatically. Non-orchestrator sessions remain repository-local.
+The launch directory is the default delegation target. In `delegate.start({ title, goal, cwd, isolation })`, use an absolute `cwd` or a path relative to the launch directory to target another repo. Workers load the shared global instructions and target checkout's repo and subdirectory layers, not Assistant's personal instructions or explicit extra. A worker-specific extra can be set with `SIMPLEX_WORKER_AGENTS_FILE`. With `isolation: "worktree"`, the worker reads instructions from the managed checkout it runs in. **Work** shows repository names when active delegations span repositories; use `Ctrl+T` or click the Work row to inspect them.
+
+Plain `simplex-agent` remains repo-local. See [Assistant & Isolation Boundaries](docs/assistant-and-isolation.md) for the role and workspace model.
 
 ### Sending images
 

@@ -14,7 +14,9 @@ pub const LoadedInstructions = struct {
 };
 
 pub const LoadOptions = struct {
-    cwd: []const u8,
+    cwd: ?[]const u8 = null,
+    personal_dir: ?[]const u8 = null,
+    excluded_paths: []const []const u8 = &.{},
     global_dir: ?[]const u8 = null,
     extra_file: ?[]const u8 = null,
     max_bytes: usize = max_instruction_bytes,
@@ -70,13 +72,18 @@ pub fn load(
         try collectDirCandidates(allocator, io, &candidates, global_dir);
     }
 
-    const project_dirs = try collectProjectDirs(allocator, io, options.cwd);
-    defer {
-        for (project_dirs) |dir| allocator.free(dir);
-        allocator.free(project_dirs);
-    }
-    for (project_dirs) |dir| {
+    if (options.personal_dir) |dir| {
         try collectDirCandidates(allocator, io, &candidates, dir);
+    }
+    if (options.cwd) |cwd| {
+        const project_dirs = try collectProjectDirs(allocator, io, cwd);
+        defer {
+            for (project_dirs) |dir| allocator.free(dir);
+            allocator.free(project_dirs);
+        }
+        for (project_dirs) |dir| {
+            try collectDirCandidates(allocator, io, &candidates, dir);
+        }
     }
 
     if (options.extra_file) |extra| {
@@ -96,8 +103,11 @@ pub fn load(
     }
 
     var remaining = options.max_bytes;
-    for (candidates.items) |path| {
+    candidates: for (candidates.items) |path| {
         if (remaining == 0) break;
+        for (options.excluded_paths) |excluded| {
+            if (std.mem.eql(u8, path, excluded)) continue :candidates;
+        }
 
         const raw = readFileCapped(allocator, io, path, remaining + 1) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -118,14 +128,86 @@ pub fn load(
         try prompt.appendSlice(allocator, "\n\n");
         try prompt.appendSlice(allocator, slice);
 
-        try loaded_paths.append(allocator, try allocator.dupe(u8, path));
+        const owned_path = try allocator.dupe(u8, path);
+        errdefer allocator.free(owned_path);
+        try loaded_paths.append(allocator, owned_path);
         remaining -|= slice.len;
     }
 
-    return .{
-        .system_prompt = try prompt.toOwnedSlice(allocator),
-        .paths = try loaded_paths.toOwnedSlice(allocator),
-    };
+    const system_prompt = try prompt.toOwnedSlice(allocator);
+    errdefer allocator.free(system_prompt);
+    return .{ .system_prompt = system_prompt, .paths = try loaded_paths.toOwnedSlice(allocator) };
+}
+
+pub fn loadForAssistant(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    base_prompt: []const u8,
+    global_dir: ?[]const u8,
+    foreground_path: []const u8,
+    configured_workspace: bool,
+    environ_map: *const std.process.Environ.Map,
+) !LoadedInstructions {
+    const raw_extra = environ_map.get("SIMPLEX_AGENTS_FILE") orelse environ_map.get("SIMPLEX_INSTRUCTIONS_FILE");
+    const extra = try resolveExtra(allocator, foreground_path, raw_extra);
+    defer if (extra) |path| allocator.free(path);
+    return load(allocator, io, base_prompt, .{
+        .global_dir = global_dir,
+        .personal_dir = if (configured_workspace) null else foreground_path,
+        .cwd = if (configured_workspace) foreground_path else null,
+        .extra_file = extra,
+    });
+}
+
+pub fn loadForWorker(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    base_prompt: []const u8,
+    cwd: ?[]const u8,
+    global_dir: ?[]const u8,
+    state_dir: ?std.Io.Dir,
+    environ_map: ?*const std.process.Environ.Map,
+) !LoadedInstructions {
+    const extra = if (environ_map) |env| try resolveExtra(allocator, cwd, env.get("SIMPLEX_WORKER_AGENTS_FILE")) else null;
+    defer if (extra) |path| allocator.free(path);
+
+    var excluded: std.ArrayList([]u8) = .empty;
+    defer {
+        for (excluded.items) |path| allocator.free(path);
+        excluded.deinit(allocator);
+    }
+    if (global_dir) |global| {
+        const personal = try std.fs.path.join(allocator, &.{ global, "assistant" });
+        defer allocator.free(personal);
+        try collectPersonalPaths(allocator, io, &excluded, personal);
+    }
+    if (state_dir) |dir| {
+        var state_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (dir.realPath(io, &state_buf)) |len| {
+            try collectPersonalPaths(allocator, io, &excluded, state_buf[0..len]);
+        } else |_| {}
+    }
+    return load(allocator, io, base_prompt, .{
+        .cwd = cwd,
+        .global_dir = global_dir,
+        .extra_file = extra,
+        .excluded_paths = excluded.items,
+    });
+}
+
+fn resolveExtra(allocator: std.mem.Allocator, cwd: ?[]const u8, raw: ?[]const u8) !?[]u8 {
+    const path = raw orelse return null;
+    if (path.len == 0) return null;
+    if (std.fs.path.isAbsolute(path)) return try allocator.dupe(u8, path);
+    return try std.fs.path.join(allocator, &.{ cwd orelse return null, path });
+}
+
+fn collectPersonalPaths(allocator: std.mem.Allocator, io: std.Io, paths: *std.ArrayList([]u8), dir: []const u8) !void {
+    for ([_][]const u8{ "AGENTS.md", "AGENTS.local.md", "AGENTS.override.md" }) |name| {
+        const path = try std.fs.path.join(allocator, &.{ dir, name });
+        defer allocator.free(path);
+        if (fileExistsNonEmpty(io, path)) try appendUniqueCandidate(allocator, io, paths, path);
+    }
 }
 
 pub fn collectProjectDirs(
@@ -209,7 +291,9 @@ fn appendUniqueCandidate(
     for (out.items) |existing| {
         if (std.mem.eql(u8, existing, canonical)) return;
     }
-    try out.append(allocator, try allocator.dupe(u8, canonical));
+    const owned_path = try allocator.dupe(u8, canonical);
+    errdefer allocator.free(owned_path);
+    try out.append(allocator, owned_path);
 }
 
 fn fileExistsNonEmpty(io: std.Io, path: []const u8) bool {
@@ -347,4 +431,35 @@ test "does not walk above non-git cwd, deduplicates overlapping dirs, and enforc
     try std.testing.expect(std.mem.indexOf(u8, loaded.system_prompt, "parent should not load") == null);
     try std.testing.expect(std.mem.indexOf(u8, loaded.system_prompt, "0123456789") != null);
     try std.testing.expect(std.mem.indexOf(u8, loaded.system_prompt, "abcdefghij") == null);
+}
+
+test "worker extras resolve against the target and cannot select personal instructions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const state = try tmp.dir.createDirPathOpen(io, "custom-state", .{});
+    defer state.close(io);
+    const repo = try tmp.dir.createDirPathOpen(io, "target", .{});
+    defer repo.close(io);
+    try state.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Assistant personal content" });
+    try repo.createDir(io, ".git", .default_dir);
+    try repo.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Worker target content" });
+    try repo.writeFile(io, .{ .sub_path = "extra.md", .data = "Worker extra content" });
+    var repo_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const target = repo_buf[0..try repo.realPath(io, &repo_buf)];
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_WORKER_AGENTS_FILE", "extra.md");
+    const with_extra = try loadForWorker(allocator, io, "BASE", target, null, state, &env);
+    defer with_extra.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), with_extra.paths.len);
+    try std.testing.expect(std.mem.endsWith(u8, with_extra.system_prompt, "Worker extra content"));
+
+    try env.put("SIMPLEX_WORKER_AGENTS_FILE", "../custom-state/AGENTS.md");
+    const without_personal = try loadForWorker(allocator, io, "BASE", target, null, state, &env);
+    defer without_personal.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), without_personal.paths.len);
+    try std.testing.expect(std.mem.endsWith(u8, without_personal.system_prompt, "Worker target content"));
 }

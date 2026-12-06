@@ -1,6 +1,6 @@
-# Orchestrator research: delegation without supervision overhead
+# Assistant research: delegation without supervision overhead
 
-[Orchestrator mode design](../orchestrator-mode.md) · Research notes, not a feature specification.
+[Assistant mode design](../assistant-mode.md) · Research notes, not a feature specification.
 
 **Question:** Can someone hand work off, keep thinking about their original goal (or leave entirely), and get the right decision back without managing a fleet? Three patterns recur: route by the work required, keep status available without demanding attention, and deliver results to whoever can act on them. The useful unit is a user request or decision, not a worker or notification.
 

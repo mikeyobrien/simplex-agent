@@ -22,7 +22,7 @@ pub const Menu = struct {
     token_end: usize = 0,
     draft_revision: u64 = 0,
 
-    pub fn refresh(self: *Menu, text: []const u8, cursor: usize, revision: u64, orchestrator: bool) void {
+    pub fn refresh(self: *Menu, text: []const u8, cursor: usize, revision: u64, assistant: bool) void {
         self.len = 0;
         self.selected = 0;
         self.draft_revision = revision;
@@ -36,7 +36,7 @@ pub const Menu = struct {
         const query = text[start + 1 .. cursor];
 
         for (&commands.command_registry) |*spec| {
-            if (spec.orchestrator_only and !orchestrator) continue;
+            if (spec.assistant_only and !assistant) continue;
             self.addMatch(query, spec.spelling(), spec.description);
             if (query.len != 0) {
                 for (spec.aliases) |alias| {

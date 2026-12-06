@@ -25,9 +25,11 @@ pub const Key = enum {
     base_url,
     region,
     api_key,
+    assistant_workspace,
 
     pub fn parse(key_name: []const u8) ?Key {
         if (std.meta.stringToEnum(Key, key_name)) |k| return k;
+        if (std.mem.eql(u8, key_name, "assistant.workspace")) return .assistant_workspace;
         if (std.mem.eql(u8, key_name, "tool_reasoning")) return .tool_cards;
         if (std.mem.eql(u8, key_name, "tool_reasoning_lines")) return .tool_card_lines;
         if (std.mem.eql(u8, key_name, "reasoning")) return .thinking;
@@ -35,7 +37,7 @@ pub const Key = enum {
     }
 
     pub fn name(self: Key) []const u8 {
-        return @tagName(self);
+        return if (self == .assistant_workspace) "assistant.workspace" else @tagName(self);
     }
 };
 
@@ -57,6 +59,7 @@ pub const RawConfig = struct {
     base_url: ?[]const u8 = null,
     region: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
+    assistant: ?struct { workspace: ?[]const u8 = null } = null,
 };
 
 pub const LoadedConfig = struct {
@@ -71,6 +74,7 @@ pub const LoadedConfig = struct {
     base_url: ?[]u8 = null,
     region: ?[]u8 = null,
     api_key: ?[]u8 = null,
+    assistant_workspace: ?[]u8 = null,
     paths: [][]u8 = &.{},
 
     pub fn deinit(self: LoadedConfig, allocator: std.mem.Allocator) void {
@@ -79,13 +83,14 @@ pub const LoadedConfig = struct {
         if (self.base_url) |v| allocator.free(v);
         if (self.region) |v| allocator.free(v);
         if (self.api_key) |v| allocator.free(v);
+        if (self.assistant_workspace) |v| allocator.free(v);
         for (self.paths) |p| allocator.free(p);
         if (self.paths.len > 0) allocator.free(self.paths);
     }
 };
 
 pub const LoadOptions = struct {
-    cwd: []const u8,
+    cwd: ?[]const u8 = null,
     global_dir: ?[]const u8 = null,
 };
 
@@ -142,22 +147,25 @@ pub fn load(
         try appendUniqueExisting(allocator, io, &candidates, global_cfg);
     }
 
-    if (findGitRoot(allocator, io, options.cwd)) |git_root| {
-        defer allocator.free(git_root);
-        if (!std.mem.eql(u8, git_root, options.cwd)) {
-            const root_cfg = try std.fs.path.join(allocator, &.{ git_root, ".simplex", "config.json" });
-            defer allocator.free(root_cfg);
-            try appendUniqueExisting(allocator, io, &candidates, root_cfg);
+    const global_layer_count = candidates.items.len;
+    if (options.cwd) |cwd| {
+        if (findGitRoot(allocator, io, cwd)) |git_root| {
+            defer allocator.free(git_root);
+            if (!std.mem.eql(u8, git_root, cwd)) {
+                const root_cfg = try std.fs.path.join(allocator, &.{ git_root, ".simplex", "config.json" });
+                defer allocator.free(root_cfg);
+                try appendUniqueExisting(allocator, io, &candidates, root_cfg);
+            }
         }
+
+        const cwd_cfg = try std.fs.path.join(allocator, &.{ cwd, ".simplex", "config.json" });
+        defer allocator.free(cwd_cfg);
+        try appendUniqueExisting(allocator, io, &candidates, cwd_cfg);
+
+        const cwd_local = try std.fs.path.join(allocator, &.{ cwd, ".simplex", "config.local.json" });
+        defer allocator.free(cwd_local);
+        try appendUniqueExisting(allocator, io, &candidates, cwd_local);
     }
-
-    const cwd_cfg = try std.fs.path.join(allocator, &.{ options.cwd, ".simplex", "config.json" });
-    defer allocator.free(cwd_cfg);
-    try appendUniqueExisting(allocator, io, &candidates, cwd_cfg);
-
-    const cwd_local = try std.fs.path.join(allocator, &.{ options.cwd, ".simplex", "config.local.json" });
-    defer allocator.free(cwd_local);
-    try appendUniqueExisting(allocator, io, &candidates, cwd_local);
 
     var result = LoadedConfig{};
     errdefer result.deinit(allocator);
@@ -168,7 +176,7 @@ pub fn load(
         loaded_paths.deinit(allocator);
     }
 
-    for (candidates.items) |path| {
+    for (candidates.items, 0..) |path, index| {
         const content = readFileAll(allocator, io, path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
@@ -183,7 +191,9 @@ pub fn load(
         };
         defer parsed.deinit();
 
-        try mergeLayer(allocator, &result, parsed.value);
+        var layer = parsed.value;
+        if (index >= global_layer_count) layer.assistant = null;
+        try mergeLayer(allocator, &result, layer);
         try loaded_paths.append(allocator, try allocator.dupe(u8, path));
     }
 
@@ -250,6 +260,7 @@ pub fn validateKeyValue(key: []const u8, value: []const u8) UpdateError!void {
             std.ascii.eqlIgnoreCase(value, "bedrock") or
             std.ascii.eqlIgnoreCase(value, "agy") or
             std.ascii.eqlIgnoreCase(value, "agy-acp"),
+        .assistant_workspace => std.fs.path.isAbsolute(value),
         .model, .base_url, .region, .api_key => std.mem.trim(u8, value, " \t\r\n").len > 0,
     };
     if (!valid) return error.InvalidValue;
@@ -299,6 +310,7 @@ pub fn setKeyInFile(
         .base_url => try replaceOwned(allocator, &current.base_url, maybe_value),
         .region => try replaceOwned(allocator, &current.region, maybe_value),
         .api_key => try replaceOwned(allocator, &current.api_key, maybe_value),
+        .assistant_workspace => try replaceOwned(allocator, &current.assistant_workspace, maybe_value),
     }
 
     try writeConfigFile(allocator, io, path, current);
@@ -328,6 +340,7 @@ fn writeConfigFile(
         .base_url = cfg.base_url,
         .region = cfg.region,
         .api_key = cfg.api_key,
+        .assistant = if (cfg.assistant_workspace) |workspace| .{ .workspace = workspace } else null,
     };
 
     var json_out: std.Io.Writer.Allocating = .init(allocator);
@@ -355,6 +368,9 @@ fn mergeLayer(
     dst: *LoadedConfig,
     src: RawConfig,
 ) error{OutOfMemory}!void {
+    if (src.assistant) |assistant| {
+        if (assistant.workspace) |path| try replaceOwned(allocator, &dst.assistant_workspace, path);
+    }
     if (src.layout) |raw| {
         if (LayoutMode.parse(raw)) |mode| dst.layout = mode;
     }

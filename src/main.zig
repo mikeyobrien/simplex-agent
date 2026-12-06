@@ -96,6 +96,7 @@ const Runtime = struct {
     orchestrator: ?*orchestrator_runner_mod.Orchestrator = null,
     environ_map: ?*const std.process.Environ.Map = null,
     skills_override: ?skills_mod.DiscoverOptions = null,
+    foreground_path: ?[]const u8 = null,
     terminal: ?*Terminal = null,
     editor_cmd_override: ?[]const u8 = null,
     app: *App,
@@ -509,7 +510,7 @@ const Runtime = struct {
     fn tryPasteImage(self: *Runtime, path_text: ?[]const u8) !bool {
         if (self.app.hasSelection()) return false;
         const captured = if (path_text) |text|
-            clipboard_mod.capturePath(self.allocator, self.io, .cwd(), text, image.max_bytes)
+            clipboard_mod.capturePath(self.allocator, self.io, if (self.session.journal) |j| j.execution_workspace else .cwd(), text, image.max_bytes)
         else
             self.clipboard_images.capture(self.allocator, self.io, image.max_bytes);
         const attachment = (captured catch |err| switch (err) {
@@ -778,6 +779,7 @@ const Runtime = struct {
             .io = self.io,
             .environ_map = self.environ_map,
             .skills_override = self.skills_override,
+            .foreground_path = self.foreground_path,
         };
     }
 
@@ -792,6 +794,9 @@ const Runtime = struct {
                 break :blk skills_mod.discover(self.allocator, self.io, opts) catch return null;
             }
             const env = self.environ_map orelse return null;
+            if (self.foreground_path) |path| {
+                break :blk skills_mod.discoverForPath(self.allocator, self.io, path, env) catch return null;
+            }
             break :blk skills_mod.discoverForWorkspace(self.allocator, self.io, env) catch return null;
         };
         defer catalog.deinit(self.allocator);
@@ -1084,13 +1089,14 @@ fn runHeadlessPrompt(
     worker: *TurnWorker,
     provider: provider_mod.ChatProvider,
     prompt_text: []const u8,
+    foreground_path: []const u8,
 ) !u8 {
     var expanded_skill: ?[]u8 = null;
     defer if (expanded_skill) |buf| allocator.free(buf);
     if (skills_mod.parseSkillCommand(prompt_text)) |cmd| {
         switch (cmd) {
             .invoke => |inv| {
-                const catalog = try skills_mod.discoverForWorkspace(allocator, io, environ_map);
+                const catalog = try skills_mod.discoverForPath(allocator, io, foreground_path, environ_map);
                 defer catalog.deinit(allocator);
                 if (catalog.find(inv.name)) |skill| {
                     if (skill.user_invocable) {
@@ -1153,9 +1159,8 @@ fn composeSystemPrompt(
     base_prompt: []const u8,
     mcp_inventory: ?[]const u8,
     skills_inventory: ?[]const u8,
-    orchestrator_prompt: ?[]const u8,
 ) error{OutOfMemory}!?[]u8 {
-    if (mcp_inventory == null and skills_inventory == null and orchestrator_prompt == null) return null;
+    if (mcp_inventory == null and skills_inventory == null) return null;
     var prompt_buf: std.ArrayList(u8) = .empty;
     errdefer prompt_buf.deinit(allocator);
     try prompt_buf.appendSlice(allocator, base_prompt);
@@ -1166,10 +1171,6 @@ fn composeSystemPrompt(
     if (skills_inventory) |inv| {
         try prompt_buf.appendSlice(allocator, "\n\n");
         try prompt_buf.appendSlice(allocator, inv);
-    }
-    if (orchestrator_prompt) |orch_p| {
-        try prompt_buf.appendSlice(allocator, "\n\n");
-        try prompt_buf.appendSlice(allocator, orch_p);
     }
     return try prompt_buf.toOwnedSlice(allocator);
 }
@@ -1191,7 +1192,15 @@ pub fn main(init: std.process.Init) !u8 {
         };
         return 0;
     }
-    if (command != .chat) {
+    const assistant_mode = command == .assistant;
+    if (command == .invalid_assistant_args) {
+        var err_buf: [256]u8 = undefined;
+        var err_writer = std.Io.File.stderr().writer(io, &err_buf);
+        try err_writer.interface.writeAll("Invalid Assistant arguments. Run simplex-agent assistant --help.\n");
+        try err_writer.interface.flush();
+        return 1;
+    }
+    if (command != .chat and !assistant_mode) {
         cli_mod.runAuthCommand(allocator, io, init.environ_map, command) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
@@ -1206,8 +1215,13 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
-    const chat_flags = if (args.len > 1) cli_mod.parseChatFlags(args[1..]) orelse cli_mod.ChatFlags{} else cli_mod.ChatFlags{};
-    const loaded_config = try config_mod.loadForWorkspace(allocator, io, init.environ_map);
+    const chat_flags = if (args.len > 1) cli_mod.parseChatFlags(args[if (assistant_mode) 2 else 1..]).? else cli_mod.ChatFlags{};
+    const global_dir = try instructions_mod.resolveGlobalDir(allocator, init.environ_map);
+    defer if (global_dir) |dir| allocator.free(dir);
+    const loaded_config = if (assistant_mode)
+        try config_mod.load(allocator, io, .{ .global_dir = global_dir })
+    else
+        try config_mod.loadForWorkspace(allocator, io, init.environ_map);
     defer loaded_config.deinit(allocator);
 
     const auth_path = chatgpt_oauth_mod.resolveAuthPath(allocator, init.environ_map) catch null;
@@ -1253,7 +1267,50 @@ pub fn main(init: std.process.Init) !u8 {
     const self_exe = std.process.executablePathAlloc(io, allocator) catch null;
     defer if (self_exe) |p| allocator.free(p);
 
-    const mcp_cfg = mcp_config_mod.loadForWorkspace(allocator, io, init.environ_map) catch mcp_config_mod.LoadedConfig{};
+    if (assistant_mode and wants_agy) {
+        _ = try active_provider.resolveWorkerModel(allocator, init.environ_map, loaded_config.model);
+    }
+
+    const configured_workspace_dir = if (assistant_mode) blk: {
+        const path = loaded_config.assistant_workspace orelse break :blk null;
+        if (std.fs.path.isAbsolute(path)) {
+            if (std.Io.Dir.openDirAbsolute(io, path, .{})) |dir| break :blk dir else |_| {}
+        }
+        var err_buf: [512]u8 = undefined;
+        var err_writer = std.Io.File.stderr().writer(io, &err_buf);
+        try err_writer.interface.print("assistant.workspace must name an accessible absolute directory: {s}\n", .{path});
+        try err_writer.interface.flush();
+        return 1;
+    } else null;
+    defer if (configured_workspace_dir) |dir| dir.close(io);
+
+    const assistant_dir = if (assistant_mode)
+        try orchestrator_store_mod.openControlDir(allocator, io, .cwd(), global_dir, opts.assistant_dir)
+    else
+        null;
+    defer if (assistant_dir) |dir| dir.close(io);
+    const foreground_dir = configured_workspace_dir orelse assistant_dir orelse std.Io.Dir.cwd();
+    var foreground_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const foreground_path = if (assistant_mode)
+        foreground_buf[0..try foreground_dir.realPath(io, &foreground_buf)]
+    else
+        cwd_path;
+
+    const loaded_instructions = if (assistant_mode)
+        try instructions_mod.loadForAssistant(
+            allocator,
+            io,
+            orchestrator_runner_mod.foreground_system_prompt,
+            global_dir,
+            foreground_path,
+            configured_workspace_dir != null,
+            init.environ_map,
+        )
+    else
+        try instructions_mod.loadForWorkspace(allocator, io, tools_mod.default_system_prompt, init.environ_map);
+    defer loaded_instructions.deinit(allocator);
+
+    const mcp_cfg = mcp_config_mod.load(allocator, io, global_dir, foreground_path) catch mcp_config_mod.LoadedConfig{};
     const mcp_cache_path = mcp_config_mod.resolveCachePath(allocator, init.environ_map) catch null;
     defer if (mcp_cache_path) |p| allocator.free(p);
     var mcp_mgr = try mcp_manager_mod.Manager.init(
@@ -1262,25 +1319,15 @@ pub fn main(init: std.process.Init) !u8 {
         mcp_cfg,
         mcp_cache_path,
         init.environ_map,
-        .cwd(),
+        foreground_dir,
     );
     defer mcp_mgr.deinit();
+    mcp_mgr.blob_workspace = assistant_dir;
 
     const mcp_inventory = try mcp_mgr.formatPromptInventory(allocator);
     defer if (mcp_inventory) |inv| allocator.free(inv);
 
-    if (opts.orchestrator and wants_agy) {
-        _ = try active_provider.resolveWorkerModel(allocator, init.environ_map, loaded_config.model);
-    }
-
-    const assistant_dir = if (opts.orchestrator)
-        try orchestrator_store_mod.openControlDir(allocator, io, .cwd(), init.environ_map.get("HOME"), opts.assistant_dir)
-    else
-        null;
-    defer if (assistant_dir) |dir| dir.close(io);
-    mcp_mgr.blob_workspace = assistant_dir;
-
-    var maybe_orchestrator: ?orchestrator_runner_mod.Orchestrator = if (opts.orchestrator)
+    var maybe_orchestrator: ?orchestrator_runner_mod.Orchestrator = if (assistant_mode)
         try orchestrator_runner_mod.Orchestrator.init(allocator, io, assistant_dir.?, .{
             .provider = provider,
             .model_name = active_provider.displayModelLabel(),
@@ -1293,23 +1340,26 @@ pub fn main(init: std.process.Init) !u8 {
         null;
     defer if (maybe_orchestrator) |*orch| orch.deinit();
 
-    const acp_prompt_append_owned: ?[]u8 = if (opts.orchestrator) blk: {
-        if (mcp_inventory) |inv| {
-            break :blk try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{
-                inv,
-                orchestrator_runner_mod.foreground_system_prompt,
-            });
-        }
-        break :blk try allocator.dupe(u8, orchestrator_runner_mod.foreground_system_prompt);
-    } else null;
-    defer if (acp_prompt_append_owned) |p| allocator.free(p);
+    const discovered_skills = skills_mod.discoverForPath(allocator, io, foreground_path, init.environ_map) catch skills_mod.Catalog{};
+    defer discovered_skills.deinit(allocator);
+    const skills_inventory = try skills_mod.formatPromptInventory(allocator, discovered_skills);
+    defer if (skills_inventory) |inv| allocator.free(inv);
+
+    const system_prompt_owned = try composeSystemPrompt(allocator, loaded_instructions.system_prompt, mcp_inventory, skills_inventory);
+    defer if (system_prompt_owned) |p| allocator.free(p);
+    const instruction_prompt = system_prompt_owned orelse loaded_instructions.system_prompt;
+    const native_prompt = if (assistant_mode)
+        try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ instruction_prompt, tools_mod.codemode_system_prompt })
+    else
+        null;
+    defer if (native_prompt) |prompt| allocator.free(prompt);
 
     var acp_client = try acp_client_mod.AcpClient.init(allocator, io, .{
         .binary = init.environ_map.get("SIMPLEX_AGY_BIN") orelse "agy",
-        .cwd = cwd_path,
+        .cwd = foreground_path,
         .host_environ = init.environ_map,
         .mcp_recall_exe = self_exe,
-        .system_prompt_append = acp_prompt_append_owned orelse mcp_inventory,
+        .system_prompt_append = if (assistant_mode) instruction_prompt else mcp_inventory,
         .ensure_agent_profile = true,
         .delegation_bridge = if (maybe_orchestrator) |*orch| orch.foregroundBridge() else null,
     });
@@ -1350,37 +1400,15 @@ pub fn main(init: std.process.Init) !u8 {
     app.setToolReasoningLines(opts.tool_reasoning_lines);
     app.setShowReasoning(opts.show_reasoning);
     app.setShowTools(opts.show_tools);
-    app.setOrchestratorMode(opts.orchestrator);
-    try app.setWorkingDirectory(cwd_path, init.environ_map.get("HOME"));
+    app.setAssistantMode(assistant_mode);
+    try app.setWorkingDirectory(foreground_path, init.environ_map.get("HOME"));
     try app.setModelLabel(initial_model_name);
     app.setEffortLabel(initial_effort_name);
     if (agy_model_notice) |notice| try app.appendNotice(notice);
 
-    const loaded_instructions = try instructions_mod.loadForWorkspace(
-        allocator,
-        io,
-        tools_mod.default_system_prompt,
-        init.environ_map,
-    );
-    defer loaded_instructions.deinit(allocator);
-
-    const discovered_skills = skills_mod.discoverForWorkspace(allocator, io, init.environ_map) catch skills_mod.Catalog{};
-    defer discovered_skills.deinit(allocator);
-    const skills_inventory = try skills_mod.formatPromptInventory(allocator, discovered_skills);
-    defer if (skills_inventory) |inv| allocator.free(inv);
-
-    const system_prompt_owned = try composeSystemPrompt(
-        allocator,
-        loaded_instructions.system_prompt,
-        mcp_inventory,
-        skills_inventory,
-        if (opts.orchestrator) orchestrator_runner_mod.foreground_system_prompt else null,
-    );
-    defer if (system_prompt_owned) |p| allocator.free(p);
-
     var session = Session.init(allocator);
     defer session.deinit();
-    session.system_prompt = system_prompt_owned orelse loaded_instructions.system_prompt;
+    session.system_prompt = native_prompt orelse instruction_prompt;
     session.provider_name = initial_provider_name;
     session.tools = tools_mod.toolsForMode(opts.tool_reasoning);
     session.reasoning_effort = opts.effort;
@@ -1394,7 +1422,7 @@ pub fn main(init: std.process.Init) !u8 {
         app.attachDelegationStore(&orch.store);
         app.setProjectWakeFd(orch.wake_pipe.write_fd);
         if (!orch.isSchedulerOwner()) {
-            try app.appendNotice("Another orchestrator owns this assistant directory; this session can view but not modify delegations.");
+            try app.appendNotice("Another Assistant session owns this state directory; this session can view but not modify delegations.");
         }
         const digest = try orch.store.buildReturnDigest();
         defer digest.deinit(allocator);
@@ -1410,7 +1438,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
     defer if (maybe_fork) |fork| fork.deinit(allocator);
 
-    var journal = event_log_mod.SessionWriter.openLazyAt(allocator, io, assistant_dir orelse .cwd(), .cwd(), .{
+    var journal = event_log_mod.SessionWriter.openLazyAt(allocator, io, assistant_dir orelse .cwd(), foreground_dir, .{
         .provider = initial_provider_name,
         .model = initial_model_name,
         .effort = initial_effort_name,
@@ -1430,7 +1458,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer worker.deinit();
 
     if (chat_flags.prompt) |prompt_text| {
-        return try runHeadlessPrompt(allocator, io, init.environ_map, &session, &app, &worker, provider, prompt_text);
+        return try runHeadlessPrompt(allocator, io, init.environ_map, &session, &app, &worker, provider, prompt_text, foreground_path);
     }
 
     if (!wants_agy) {
@@ -1469,6 +1497,7 @@ pub fn main(init: std.process.Init) !u8 {
             .loaded_config = &loaded_config,
             .auth_path = auth_path,
             .instruction_paths = loaded_instructions.paths,
+            .foreground_path = foreground_path,
             .config_paths = loaded_config.paths,
             .config_store = &config_store,
             .stats_registry_path = stats_registry_path,
@@ -2367,7 +2396,7 @@ test "native Assistant turn queues a delegation in Work and restores its card fr
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
-    app.setOrchestratorMode(true);
+    app.setAssistantMode(true);
     app.attachDelegationStore(&orch.store);
     var session = Session.init(allocator);
     defer session.deinit();
@@ -2454,7 +2483,7 @@ test "Ready wake sends one native handoff and shows it before the reply without 
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
-    app.setOrchestratorMode(true);
+    app.setAssistantMode(true);
     app.attachDelegationStore(&orch.store);
 
     var session = Session.init(allocator);
@@ -2619,7 +2648,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
     defer journal.close();
     var app = App.init(allocator);
     defer app.deinit();
-    app.setOrchestratorMode(true);
+    app.setAssistantMode(true);
     app.attachDelegationStore(&orch.store);
     var session = Session.init(allocator);
     defer session.deinit();
@@ -2802,7 +2831,7 @@ test "ACP cancelled response cannot clear a delegation after streaming its refer
     try exerciseAcpHandoff(.cancelled);
 }
 
-test "a code example is not a foreground report and leaves the Ready item unhandled for the orchestrator" {
+test "a code example is not a foreground report and leaves the Ready item unhandled for the Assistant" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2826,7 +2855,7 @@ test "a code example is not a foreground report and leaves the Ready item unhand
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
-    app.setOrchestratorMode(true);
+    app.setAssistantMode(true);
     app.attachDelegationStore(&orch.store);
 
     var session = Session.init(allocator);

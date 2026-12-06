@@ -1,5 +1,4 @@
 const std = @import("std");
-const event_log = @import("../journal/event_log.zig");
 
 const Allocator = std.mem.Allocator;
 const Crc32 = std.hash.Crc32;
@@ -7,15 +6,13 @@ const Dir = std.Io.Dir;
 const File = std.Io.File;
 const Io = std.Io;
 
-pub const assistant_home = event_log.simplex_dir_name ++ "/assistant";
-
-pub fn openControlDir(allocator: Allocator, io: Io, workspace: Dir, home: ?[]const u8, override: ?[]const u8) !Dir {
+pub fn openControlDir(allocator: Allocator, io: Io, workspace: Dir, global_dir: ?[]const u8, override: ?[]const u8) !Dir {
     if (override) |path| {
         if (path.len > 0) return workspace.createDirPathOpen(io, path, .{ .permissions = .fromMode(0o700) });
     }
-    const home_path = home orelse return error.MissingHomeDirectory;
-    if (!std.fs.path.isAbsolute(home_path)) return error.InvalidHomeDirectory;
-    const path = try std.fs.path.join(allocator, &.{ home_path, assistant_home });
+    const simplex_dir = global_dir orelse return error.MissingHomeDirectory;
+    if (!std.fs.path.isAbsolute(simplex_dir)) return error.InvalidHomeDirectory;
+    const path = try std.fs.path.join(allocator, &.{ simplex_dir, "assistant" });
     defer allocator.free(path);
     return workspace.createDirPathOpen(io, path, .{ .permissions = .fromMode(0o700) });
 }

@@ -156,8 +156,15 @@ pub fn discoverForWorkspace(
 ) !Catalog {
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const cwd_len = try std.Io.Dir.cwd().realPath(io, &cwd_buf);
-    const cwd = cwd_buf[0..cwd_len];
+    return discoverForPath(allocator, io, cwd_buf[0..cwd_len], environ_map);
+}
 
+pub fn discoverForPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    environ_map: *const std.process.Environ.Map,
+) !Catalog {
     const home = environ_map.get("HOME");
     const simplex_home = try instructions_mod.resolveGlobalDir(allocator, environ_map);
     defer if (simplex_home) |dir| allocator.free(dir);

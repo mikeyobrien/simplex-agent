@@ -905,7 +905,7 @@ const HostContext = struct {
 
     fn handleDelegate(self: *HostContext, method: []const u8, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
         const bridge = self.opts.delegation orelse {
-            self.setCallError(out, "orchestrator mode is not enabled", false);
+            self.setCallError(out, "Assistant mode is not enabled", false);
             return;
         };
         const result = bridge.onCall(bridge.ctx, self.allocator, method, args) catch {

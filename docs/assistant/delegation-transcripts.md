@@ -1,6 +1,6 @@
 # Delegation references and transcript peek
 
-[Orchestrator design](../orchestrator-mode.md) · [Clickable prototype](delegation-transcripts.html) (open the local HTML file in a browser; it contains example data only).
+[Assistant design](../assistant-mode.md) · [Clickable prototype](delegation-transcripts.html) (open the local HTML file in a browser; it contains example data only).
 
 A handback should be understandable without reading the worker log. When the user wants evidence, let them open the delegation from the sentence that cites it. Opening is navigation, not a new chat turn, approval, steer, or request to resume the worker.
 
@@ -25,11 +25,11 @@ Only recognize the exact token in assistant prose, not in quoted material, code 
 
 ## Steering without opening a second chat
 
-**Decision: accepted for orchestrator v1.** Keep the transcript read-only by default. One explicit steer action opens one instruction field. Sending returns a receipt and closes the field; it does not start a worker chat.
+**Decision: accepted for Assistant v1.** Keep the transcript read-only by default. One explicit steer action opens one instruction field. Sending returns a receipt and closes the field; it does not start a worker chat.
 
 The transcript opens for reading. **Steer #7** is a separate, deliberate action; it reveals one labeled instruction field for that job. Send once to collapse it, or cancel with no effect. Escape cancels the field first and leaves the transcript open. Don't refocus the field, show a reply composer, or ask for a second confirmation on an ordinary in-scope steer. Questions and ongoing conversation still belong in the main thread.
 
-A steer uses the same ordered task history as a main-thread steer, not a side conversation. Show a receipt (sent versus worker acknowledged), not a conversational reply. Reading or steering does not approve a proposed fix. If an instruction needs new authority or affects other jobs, the orchestrator handles that decision in the main thread.
+A steer uses the same ordered task history as a main-thread steer, not a side conversation. Show a receipt (sent versus worker acknowledged), not a conversational reply. Reading or steering does not approve a proposed fix. If an instruction needs new authority or affects other jobs, the Assistant handles that decision in the main thread.
 
 ## Interaction checks
 

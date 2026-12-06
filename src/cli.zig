@@ -189,6 +189,8 @@ pub fn loadOAuthConfig(environ_map: *const std.process.Environ.Map) chatgpt_oaut
 
 pub const CliCommand = enum {
     chat,
+    assistant,
+    invalid_assistant_args,
     config,
     mcp_serve,
     login,
@@ -215,7 +217,6 @@ pub const ChatFlags = struct {
     region: ?[]const u8 = null,
     prompt: ?[]const u8 = null,
     max_steps: ?usize = null,
-    orchestrator: ?bool = null,
     assistant_dir: ?[]const u8 = null,
 };
 
@@ -227,7 +228,6 @@ pub const EffectiveOptions = struct {
     show_tools: bool,
     effort: provider_mod.ReasoningEffort,
     max_steps: ?usize = null,
-    orchestrator: bool = false,
     assistant_dir: ?[]const u8 = null,
 };
 
@@ -235,6 +235,11 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
     if (args.len <= 1) return .chat;
     const first = args[1];
 
+    if (std.mem.eql(u8, first, "assistant")) {
+        const rest = args[2..];
+        if (rest.len == 1 and (hasFlag(rest, "--help") or hasFlag(rest, "-h"))) return .help;
+        return if (parseChatFlags(rest) != null) .assistant else .invalid_assistant_args;
+    }
     if (std.mem.eql(u8, first, "config")) return .config;
     if (std.mem.eql(u8, first, "mcp")) {
         if (args.len == 3 and std.mem.eql(u8, args[2], "serve")) return .mcp_serve;
@@ -259,7 +264,9 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
         if (std.mem.eql(u8, sub, "logout")) return .logout;
         if (std.mem.eql(u8, sub, "status")) return .status;
     }
-    if (parseChatFlags(args[1..]) != null) return .chat;
+    if (parseChatFlags(args[1..])) |flags| {
+        if (flags.assistant_dir == null) return .chat;
+    }
     return .help;
 }
 
@@ -330,14 +337,6 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
         if (consumeFlagValue(args, &i, "--assistant-dir")) |raw| {
             if (std.mem.trim(u8, raw, " \t\r\n").len == 0 or std.mem.startsWith(u8, raw, "--")) return null;
             flags.assistant_dir = raw;
-            continue;
-        }
-        if (std.mem.eql(u8, args[i], "+orchestrator") or std.mem.eql(u8, args[i], "--orchestrator")) {
-            flags.orchestrator = true;
-            continue;
-        }
-        if (std.mem.eql(u8, args[i], "--no-orchestrator")) {
-            flags.orchestrator = false;
             continue;
         }
         if (std.mem.eql(u8, args[i], "--thinking") or std.mem.eql(u8, args[i], "--reasoning")) {
@@ -418,13 +417,6 @@ pub fn resolveEffectiveOptions(
     };
     const max_steps: ?usize = if (raw_max_steps) |n| (if (n > 0) n else null) else null;
 
-    const orchestrator = flags.orchestrator orelse blk: {
-        if (environ_map.get("SIMPLEX_ORCHESTRATOR")) |raw| {
-            if (config_mod.parseBoolSetting(raw)) |enabled| break :blk enabled;
-        }
-        break :blk false;
-    };
-
     return .{
         .layout = layout,
         .tool_reasoning = tool_reasoning,
@@ -433,7 +425,6 @@ pub fn resolveEffectiveOptions(
         .show_tools = cfg.show_tools orelse false,
         .effort = effort,
         .max_steps = max_steps,
-        .orchestrator = orchestrator,
         .assistant_dir = flags.assistant_dir orelse environ_map.get("SIMPLEX_ASSISTANT_DIR"),
     };
 }
@@ -906,7 +897,7 @@ pub fn runConfigCommand(
         defer out.deinit(allocator);
         const header = try std.fmt.allocPrint(
             allocator,
-            "layout = {s}\nthinking = {s}\nshow_tools = {s}\ntool_cards = {s}\ntool_card_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\nregion = {s}\napi_key = {s}\n",
+            "layout = {s}\nthinking = {s}\nshow_tools = {s}\ntool_cards = {s}\ntool_card_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\nregion = {s}\napi_key = {s}\nassistant.workspace = {s}\n",
             .{
                 opts.layout.name(),
                 if (opts.show_reasoning) "on" else "off",
@@ -919,6 +910,7 @@ pub fn runConfigCommand(
                 resolveExplicitBaseUrl(environ_map, &cfg) orelse "(unset)",
                 resolved_region orelse "(unset)",
                 if (has_api_key) "(set)" else "(unset)",
+                cfg.assistant_workspace orelse "(unset)",
             },
         );
         defer allocator.free(header);
@@ -957,6 +949,10 @@ pub fn runConfigCommand(
         }
 
         const key = sub_args[idx];
+        if (scope == .project and config_mod.Key.parse(key) == .assistant_workspace) {
+            try printStderr(io, "assistant.workspace is a global setting. Omit --project.\n");
+            return error.InvalidArguments;
+        }
         const maybe_val: ?[]const u8 = if (is_set) sub_args[idx + 1] else null;
         const target_path = switch (scope) {
             .global => try config_mod.resolveGlobalConfigPath(allocator, environ_map) orelse return error.MissingHomeDirectory,
@@ -966,7 +962,7 @@ pub fn runConfigCommand(
 
         config_mod.setKeyInFile(allocator, io, target_path, key, maybe_val) catch |err| switch (err) {
             error.UnknownKey => {
-                const msg = try std.fmt.allocPrint(allocator, "Unknown config key \"{s}\". Known keys: layout, thinking, show_tools, tool_cards, tool_card_lines, effort, provider, model, base_url, region, api_key.\n", .{key});
+                const msg = try std.fmt.allocPrint(allocator, "Unknown config key \"{s}\". Known keys: layout, thinking, show_tools, tool_cards, tool_card_lines, effort, provider, model, base_url, region, api_key, assistant.workspace.\n", .{key});
                 defer allocator.free(msg);
                 try printStderr(io, msg);
                 return err;
@@ -1033,8 +1029,8 @@ pub fn runAuthCommand(
             \\
             \\Usage:
             \\  simplex-agent                              Start interactive chat
-            \\  simplex-agent --orchestrator               Start interactive chat in orchestrator mode (alias: +orchestrator)
-            \\  simplex-agent --assistant-dir <path>        Override the orchestrator state directory
+            \\  simplex-agent assistant [chat flags]       Start Simplex Assistant with a cross-repo Work list
+            \\  simplex-agent assistant --assistant-dir <path>  Override the Assistant state directory
             \\  simplex-agent --version / -V               Show version and exit
             \\  simplex-agent --help / -h                  Show this help message and exit
             \\  simplex-agent --layout <mode>              Set layout (plain, clauses, codeshape, calm)
@@ -1070,10 +1066,10 @@ pub fn runAuthCommand(
             \\  SIMPLEX_TOOL_CARD_LINES=<n>
             \\  SIMPLEX_EFFORT=none|minimal|low|medium|high|max
             \\  SIMPLEX_MAX_STEPS=<n>
-            \\  SIMPLEX_ORCHESTRATOR=on|off
             \\  SIMPLEX_ASSISTANT_DIR=/path/to/state    Override ~/.simplex/assistant (or --assistant-dir <path>)
             \\  SIMPLEX_HOME=/path/to/global/simplex/dir
             \\  SIMPLEX_AGENTS_FILE=/path/to/extra/AGENTS.md
+            \\  SIMPLEX_WORKER_AGENTS_FILE=/path/to/worker/AGENTS.md
             \\
         );
         return;
@@ -1135,7 +1131,7 @@ pub fn runAuthCommand(
                 try printStdout(io, "ChatGPT OAuth: not signed in. Run `simplex-agent login`.\n");
             }
         },
-        .chat, .config, .mcp_serve, .version, .help => unreachable,
+        .chat, .assistant, .invalid_assistant_args, .config, .mcp_serve, .version, .help => unreachable,
     }
 }
 
@@ -1290,28 +1286,20 @@ test "parseChatFlags and resolveEffectiveOptions handle --max-steps and SIMPLEX_
     try std.testing.expectEqual(@as(?usize, null), zero_opts.max_steps);
 }
 
-test "parseChatFlags supports +orchestrator and --orchestrator combined with other CLI flags" {
-    const allocator = std.testing.allocator;
-    const empty_cfg = config_mod.LoadedConfig{};
-    var env = std.process.Environ.Map.init(allocator);
-    defer env.deinit();
-
-    const plus_args = [_][:0]const u8{ "simplex-agent", "+orchestrator", "--model", "gpt-5", "--effort", "high" };
-    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&plus_args));
-    const plus_flags = parseChatFlags(plus_args[1..]).?;
-    try std.testing.expectEqual(@as(?bool, true), plus_flags.orchestrator);
-    try std.testing.expectEqualStrings("gpt-5", plus_flags.model.?);
-
-    const dash_args = [_][:0]const u8{ "simplex-agent", "--orchestrator", "--provider", "openai" };
-    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&dash_args));
-    const dash_opts = resolveEffectiveOptions(parseChatFlags(dash_args[1..]).?, &env, &empty_cfg);
-    try std.testing.expect(dash_opts.orchestrator);
-
-    try env.put("SIMPLEX_ORCHESTRATOR", "on");
-    const env_opts = resolveEffectiveOptions(.{}, &env, &empty_cfg);
-    try std.testing.expect(env_opts.orchestrator);
-    const no_args = [_][:0]const u8{"--no-orchestrator"};
-    try std.testing.expect(!resolveEffectiveOptions(parseChatFlags(&no_args).?, &env, &empty_cfg).orchestrator);
+test "Assistant is selected only by the subcommand and accepts chat flags" {
+    const args = [_][:0]const u8{ "simplex-agent", "assistant", "--model", "gpt-5", "--effort", "high", "-p", "hi" };
+    try std.testing.expectEqual(CliCommand.assistant, parseCliCommand(&args));
+    const flags = parseChatFlags(args[2..]).?;
+    try std.testing.expectEqualStrings("gpt-5", flags.model.?);
+    try std.testing.expectEqualStrings("hi", flags.prompt.?);
+    try std.testing.expectEqual(CliCommand.assistant, parseCliCommand(&.{ "simplex-agent", "assistant" }));
+    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", "assistant", "--help" }));
+    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&.{ "simplex-agent", "--model", "gpt-5" }));
+    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", "--assistant-dir", "./state" }));
+    for ([_][:0]const u8{ "orchestrator", "+orchestrator", "--orchestrator", "--no-orchestrator" }) |legacy| {
+        try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", legacy }));
+        try std.testing.expectEqual(CliCommand.invalid_assistant_args, parseCliCommand(&.{ "simplex-agent", "assistant", legacy }));
+    }
 }
 
 test "selectProviderWithOptions ignores config model from a different provider while honoring explicit overrides" {
@@ -1415,7 +1403,7 @@ test "assistant directory flag takes precedence over the environment" {
     const cfg = config_mod.LoadedConfig{};
     try env.put("SIMPLEX_ASSISTANT_DIR", "/env/state");
     try std.testing.expectEqualStrings("/env/state", resolveEffectiveOptions(.{}, &env, &cfg).assistant_dir.?);
-    const flags = parseChatFlags(&.{ "--orchestrator", "--assistant-dir", "./cli-state" }).?;
+    const flags = parseChatFlags(&.{ "--assistant-dir", "./cli-state" }).?;
     try std.testing.expectEqualStrings("./cli-state", resolveEffectiveOptions(flags, &env, &cfg).assistant_dir.?);
     try std.testing.expect(parseChatFlags(&.{"--assistant-dir"}) == null);
     try std.testing.expect(parseChatFlags(&.{"--assistant-dir="}) == null);

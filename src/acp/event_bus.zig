@@ -817,20 +817,20 @@ pub const DelegationClient = struct {
         req_out.writer.writeByte('\n') catch return error.OutOfMemory;
 
         const addr = std.Io.net.UnixAddress.init(self.path) catch {
-            return .{ .err = .{ .message = try allocator.dupe(u8, "orchestrator delegation bridge unavailable") } };
+            return .{ .err = .{ .message = try allocator.dupe(u8, "Assistant delegation bridge unavailable") } };
         };
         const stream = addr.connect(self.io) catch {
-            return .{ .err = .{ .message = try allocator.dupe(u8, "orchestrator delegation bridge unavailable") } };
+            return .{ .err = .{ .message = try allocator.dupe(u8, "Assistant delegation bridge unavailable") } };
         };
         const fd = stream.socket.handle;
         defer _ = std.c.close(fd);
 
         if (!EventSender.writeBytes(self.io, fd, req_out.written(), delegate_rpc_timeout_ms)) {
-            return .{ .err = .{ .message = try allocator.dupe(u8, "failed to reach orchestrator delegation bridge") } };
+            return .{ .err = .{ .message = try allocator.dupe(u8, "failed to reach Assistant delegation bridge") } };
         }
 
         const resp_line = (try readLineWithTimeout(allocator, self.io, fd, delegate_rpc_timeout_ms)) orelse {
-            return .{ .err = .{ .message = try allocator.dupe(u8, "orchestrator delegation bridge closed without response") } };
+            return .{ .err = .{ .message = try allocator.dupe(u8, "Assistant delegation bridge closed without response") } };
         };
         defer allocator.free(resp_line);
 

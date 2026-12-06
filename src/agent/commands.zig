@@ -204,6 +204,7 @@ pub const Context = struct {
     io: ?std.Io = null,
     environ_map: ?*const std.process.Environ.Map = null,
     skills_override: ?skills_mod.DiscoverOptions = null,
+    foreground_path: ?[]const u8 = null,
 };
 
 const CommandName = enum {
@@ -243,7 +244,7 @@ pub const CommandSpec = struct {
     args: []const u8 = "",
     description: []const u8,
     aliases: []const []const u8 = &.{},
-    orchestrator_only: bool = false,
+    assistant_only: bool = false,
 
     pub fn spelling(self: CommandSpec) []const u8 {
         return @tagName(self.name);
@@ -271,13 +272,13 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .skills, .args = "[project|global|<query>]", .description = "List discovered SKILL.md skills" },
     .{ .name = .skill, .args = "<name> [prompt]", .description = "Invoke a SKILL.md skill directly (also /skill:<name>)" },
     .{ .name = .learn, .args = "[prompt]", .description = "Create or update a SKILL.md skill (no prompt: distill this session)" },
-    .{ .name = .delegate, .args = "<goal>", .description = "Start a background delegation", .orchestrator_only = true },
-    .{ .name = .work, .description = "Open the grouped delegation work list (Ctrl+T)", .orchestrator_only = true },
-    .{ .name = .open, .args = "<#N|id>", .description = "Peek at a delegation's read-only public transcript", .orchestrator_only = true },
-    .{ .name = .steer, .args = "<#N|id> <instruction>", .description = "Send a one-shot steering instruction to a delegation", .orchestrator_only = true },
-    .{ .name = .answer, .args = "<#N|id> <response>", .description = "Answer a pending decision/approval on a delegation", .orchestrator_only = true },
-    .{ .name = .done, .args = "<#N|id>", .description = "Accept and mark a finished delegation handled", .orchestrator_only = true },
-    .{ .name = .cancel, .args = "<#N|id>", .description = "Cancel a queued, running, or waiting delegation", .orchestrator_only = true },
+    .{ .name = .delegate, .args = "<goal>", .description = "Start a background delegation", .assistant_only = true },
+    .{ .name = .work, .description = "Open the grouped delegation work list (Ctrl+T)", .assistant_only = true },
+    .{ .name = .open, .args = "<#N|id>", .description = "Peek at a delegation's read-only public transcript", .assistant_only = true },
+    .{ .name = .steer, .args = "<#N|id> <instruction>", .description = "Send a one-shot steering instruction to a delegation", .assistant_only = true },
+    .{ .name = .answer, .args = "<#N|id> <response>", .description = "Answer a pending decision/approval on a delegation", .assistant_only = true },
+    .{ .name = .done, .args = "<#N|id>", .description = "Accept and mark a finished delegation handled", .assistant_only = true },
+    .{ .name = .cancel, .args = "<#N|id>", .description = "Cancel a queued, running, or waiting delegation", .assistant_only = true },
     .{ .name = .status, .description = "Show provider, model, layout, and session counts" },
     .{ .name = .quit, .description = "Exit simplex", .aliases = &.{"exit"} },
 };
@@ -293,13 +294,13 @@ fn lookupCommand(name: []const u8) ?CommandName {
 }
 
 pub const help_text = commandHelp(false);
-const orchestrator_help_text = commandHelp(true);
+const assistant_help_text = commandHelp(true);
 
-fn commandHelp(comptime orchestrator: bool) []const u8 {
+fn commandHelp(comptime assistant: bool) []const u8 {
     @setEvalBranchQuota(5000);
     var text: []const u8 = "Slash commands:\n";
     for (command_registry) |spec| {
-        if (spec.orchestrator_only and !orchestrator) continue;
+        if (spec.assistant_only and !assistant) continue;
         var usage: []const u8 = "  /" ++ spec.spelling();
         if (spec.args.len != 0) usage = usage ++ " " ++ spec.args;
         for (spec.aliases) |alias| usage = usage ++ ", /" ++ alias;
@@ -312,7 +313,7 @@ fn commandHelp(comptime orchestrator: bool) []const u8 {
         \\  / at start, Up / Down, Tab / Enter       Pick a command; Tab completes, Enter runs it
         \\  Up / Down, Ctrl+P / Ctrl+N               Browse prompt history (or move across prompt lines)
         \\  End / Option+Down / click separator      Jump to bottom and follow live output
-        \\  Ctrl+T / click Work row                  Open delegation work list (orchestrator mode)
+        \\  Ctrl+T / click Work row                  Open delegation work list (Assistant mode)
         \\  Alt+N / Alt+P, Enter                     Focus and open inline delegation links
         \\  Ctrl+G                                   Edit current prompt in $VISUAL / $EDITOR
         \\  Ctrl+O                                   Expand or collapse tool outputs
@@ -400,7 +401,7 @@ fn parseToggleArg(arg: []const u8) ?ReasoningArg {
     return if (enabled) .on else .off;
 }
 
-const known_keys_hint = "layout, thinking, show_tools, tool_cards, tool_card_lines, effort, provider, model, base_url, region, api_key";
+const known_keys_hint = "layout, thinking, show_tools, tool_cards, tool_card_lines, effort, provider, model, base_url, region, api_key, assistant.workspace";
 
 fn consumeConfigScope(tokens: []const []const u8, idx: *usize) config_mod.Scope {
     if (idx.* < tokens.len) {
@@ -475,7 +476,7 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
 fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{OutOfMemory}!Result {
     switch (command) {
         .help => {
-            try ctx.app.appendEntry(.literal, if (ctx.orchestrator != null) orchestrator_help_text else help_text);
+            try ctx.app.appendEntry(.literal, if (ctx.orchestrator != null) assistant_help_text else help_text);
             return .handled;
         },
         .clear => {
@@ -1131,7 +1132,11 @@ fn executeSkillCommand(
             try ctx.app.appendEntry(.literal, "Skills discovery is unavailable.");
             return .handled;
         };
-        break :blk skills_mod.discoverForWorkspace(ctx.allocator, io, env) catch |err| {
+        const discovered = if (ctx.foreground_path) |path|
+            skills_mod.discoverForPath(ctx.allocator, io, path, env)
+        else
+            skills_mod.discoverForWorkspace(ctx.allocator, io, env);
+        break :blk discovered catch |err| {
             try appendFormatted(ctx, "Failed to discover skills: {s}", .{@errorName(err)});
             return .handled;
         };
@@ -1178,25 +1183,27 @@ fn splitTargetAndRest(raw: []const u8) ?struct { target: []const u8, body: []con
     return .{ .target = target, .body = body };
 }
 
-fn requireOrchestrator(ctx: Context) error{OutOfMemory}!?*orchestrator_runner.Orchestrator {
+fn requireAssistant(ctx: Context) error{OutOfMemory}!?*orchestrator_runner.Orchestrator {
     if (ctx.orchestrator) |orch| return orch;
-    try ctx.app.appendEntry(.literal, "Orchestrator mode is off. Launch with `simplex-agent --orchestrator` (or `+orchestrator`).");
+    try ctx.app.appendEntry(.literal, "Launch with `simplex-agent assistant` to use delegations.");
     return null;
 }
 
 fn executeDelegateCommand(ctx: Context, goal: []const u8) error{OutOfMemory}!void {
-    const orch = (try requireOrchestrator(ctx)) orelse return;
+    const orch = (try requireAssistant(ctx)) orelse return;
     const trimmed = std.mem.trim(u8, goal, " \t\r\n");
     if (trimmed.len == 0) {
         try ctx.app.appendEntry(.literal, "Usage: /delegate <goal>");
         return;
     }
-    const created = orch.store.createJob(.{ .goal = trimmed }) catch |err| {
+    const created = orch.createForegroundJob(.{ .goal = trimmed }) catch |err| {
+        if (err == error.OrchestratorReadOnly) {
+            return ctx.app.appendEntry(.literal, "The active Assistant session owns this state directory; this session is read-only for delegations.");
+        }
         try appendFormatted(ctx, "Could not create delegation: {s}", .{@errorName(err)});
         return;
     };
-    defer created.deinit(ctx.allocator);
-    orch.signalWake();
+    defer created.deinit(orch.store.allocator);
 
     const msg = try std.fmt.allocPrint(ctx.allocator, "Delegated [[delegation:{s}]]. Control stays in the composer while it runs.", .{created.id});
     defer ctx.allocator.free(msg);
@@ -1204,7 +1211,7 @@ fn executeDelegateCommand(ctx: Context, goal: []const u8) error{OutOfMemory}!voi
 }
 
 fn executeWorkCommand(ctx: Context) error{OutOfMemory}!void {
-    const orch = (try requireOrchestrator(ctx)) orelse return;
+    const orch = (try requireAssistant(ctx)) orelse return;
     if (ctx.open_work_list) |opener| {
         try opener.call();
         return;
@@ -1233,7 +1240,7 @@ fn executeWorkCommand(ctx: Context) error{OutOfMemory}!void {
 }
 
 fn executeOpenCommand(ctx: Context, target: []const u8) error{OutOfMemory}!void {
-    const orch = (try requireOrchestrator(ctx)) orelse return;
+    const orch = (try requireAssistant(ctx)) orelse return;
     const trimmed = std.mem.trim(u8, target, " \t\r\n");
     if (trimmed.len == 0) {
         try ctx.app.appendEntry(.literal, "Usage: /open <#N|delegation-id>");
@@ -1269,7 +1276,7 @@ fn executeOpenCommand(ctx: Context, target: []const u8) error{OutOfMemory}!void 
 }
 
 fn executeSteerCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
-    const orch = (try requireOrchestrator(ctx)) orelse return;
+    const orch = (try requireAssistant(ctx)) orelse return;
     const parts = splitTargetAndRest(arg) orelse {
         try ctx.app.appendEntry(.literal, "Usage: /steer <#N|delegation-id> <instruction>");
         return;
@@ -1294,7 +1301,7 @@ fn executeSteerCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
 }
 
 fn executeAnswerCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
-    const orch = (try requireOrchestrator(ctx)) orelse return;
+    const orch = (try requireAssistant(ctx)) orelse return;
     const parts = splitTargetAndRest(arg) orelse {
         try ctx.app.appendEntry(.literal, "Usage: /answer <#N|delegation-id> <response>");
         return;
@@ -1316,7 +1323,7 @@ fn executeAnswerCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
 }
 
 fn executeDoneCommand(ctx: Context, target: []const u8) error{OutOfMemory}!void {
-    const orch = (try requireOrchestrator(ctx)) orelse return;
+    const orch = (try requireAssistant(ctx)) orelse return;
     const trimmed = std.mem.trim(u8, target, " \t\r\n");
     if (trimmed.len == 0) {
         try ctx.app.appendEntry(.literal, "Usage: /done <#N|delegation-id>");
@@ -1337,7 +1344,7 @@ fn executeDoneCommand(ctx: Context, target: []const u8) error{OutOfMemory}!void 
 }
 
 fn executeCancelCommand(ctx: Context, target: []const u8) error{OutOfMemory}!void {
-    const orch = (try requireOrchestrator(ctx)) orelse return;
+    const orch = (try requireAssistant(ctx)) orelse return;
     const trimmed = std.mem.trim(u8, target, " \t\r\n");
     if (trimmed.len == 0) {
         try ctx.app.appendEntry(.literal, "Usage: /cancel <#N|delegation-id>");
@@ -1486,6 +1493,9 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
             try ctx.app.appendEntry(.literal, out.items);
         },
         .set => |req| {
+            if (req.scope == .project and (ctx.orchestrator != null or config_mod.Key.parse(req.key) == .assistant_workspace)) {
+                return ctx.app.appendEntry(.literal, "Assistant settings are global. Omit --project.");
+            }
             config_mod.validateKeyValue(req.key, req.value) catch |err| switch (err) {
                 error.UnknownKey => return appendFormatted(ctx, "Unknown config key \"{s}\". Keys: " ++ known_keys_hint, .{req.key}),
                 error.InvalidValue => return appendFormatted(ctx, "Invalid value \"{s}\" for {s}.", .{ req.value, req.key }),
@@ -1508,8 +1518,14 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
             } else {
                 try appendFormatted(ctx, "Saved {s} = {s} ({s})", .{ req.key, req.value, path });
             }
+            if (config_mod.Key.parse(req.key) == .assistant_workspace) {
+                try ctx.app.appendEntry(.literal, "Restart Assistant to apply the workspace change.");
+            }
         },
         .unset => |req| {
+            if (req.scope == .project and (ctx.orchestrator != null or config_mod.Key.parse(req.key) == .assistant_workspace)) {
+                return ctx.app.appendEntry(.literal, "Assistant settings are global. Omit --project.");
+            }
             if (!config_mod.isKnownKey(req.key)) {
                 return appendFormatted(ctx, "Unknown config key \"{s}\". Keys: " ++ known_keys_hint, .{req.key});
             }
@@ -1525,6 +1541,9 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
 
             try applyLiveConfigKey(ctx, req.key, null);
             try appendFormatted(ctx, "Unset {s} ({s})", .{ req.key, path });
+            if (config_mod.Key.parse(req.key) == .assistant_workspace) {
+                try ctx.app.appendEntry(.literal, "Restart Assistant to apply the workspace change.");
+            }
         },
     }
 }
@@ -1619,7 +1638,7 @@ fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) e
                 }
             }
         },
-        .provider, .base_url, .region, .api_key => {},
+        .provider, .base_url, .region, .api_key, .assistant_workspace => {},
     }
 }
 
@@ -2408,7 +2427,7 @@ test "/new and /clear drop forked session context without minting a session file
     try std.testing.expect(start_rec.value.event.session_start.forked_from == null);
 }
 
-test "orchestrator slash commands /delegate, /work, /open, /steer, /answer, /done, and /status work natively without a model turn" {
+test "Assistant slash commands /delegate, /work, /open, /steer, /answer, /done, and /status work natively without a model turn" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const provider_mod = @import("../providers/provider.zig");
@@ -2468,8 +2487,8 @@ test "orchestrator slash commands /delegate, /work, /open, /steer, /answer, /don
     try std.testing.expectEqual(orchestrator_store.JobState.handled, final_tr.state);
 }
 
-test "documented slash commands and aliases parse, and help lists delegation commands only in orchestrator mode" {
-    for ([_][]const u8{ help_text, orchestrator_help_text }) |help| {
+test "documented slash commands and aliases parse, and help lists delegation commands only in Assistant mode" {
+    for ([_][]const u8{ help_text, assistant_help_text }) |help| {
         var lines = std.mem.splitScalar(u8, help, '\n');
         _ = lines.next();
         while (lines.next()) |line| {
@@ -2485,7 +2504,7 @@ test "documented slash commands and aliases parse, and help lists delegation com
         }
     }
     try std.testing.expect(std.mem.indexOf(u8, help_text, "\n  /work ") == null);
-    try std.testing.expect(std.mem.indexOf(u8, orchestrator_help_text, "\n  /work ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, assistant_help_text, "\n  /work ") != null);
     try std.testing.expectEqual(Command.help, parse("/?").?);
     try std.testing.expectEqual(Command.clear, parse("/new").?);
 }

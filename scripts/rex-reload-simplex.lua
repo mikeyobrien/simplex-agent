@@ -1,5 +1,5 @@
 -- rex do scripts/rex-reload-simplex.lua block=<id> bin=./zig-out/bin/simplex-agent
--- Optional: cwd=<dir> args="--orchestrator" resume=true|false timeout_ms=5000
+-- Optional: cwd=<dir> args="assistant" resume=true|false timeout_ms=5000
 -- See docs/rex-reload.md for the init.lua action and safety requirements.
 local a = rex.args
 local block = tostring(a.block or rex.block_id or os.getenv("REX_BLOCK") or "")
@@ -35,7 +35,7 @@ local bin = absolute(single_line(a.bin or (executable(installed) and installed o
 if not executable(bin) or not assert(rex.exec{ "test", "-f", bin }).ok then
   fail("Not an executable file: " .. bin)
 end
-local args = single_line(a.args or "--orchestrator", "args")
+local args = single_line(a.args or "assistant", "args")
 if a.resume ~= nil and type(a.resume) ~= "boolean" then fail("resume must be true or false") end
 if a.resume == true then
   local help = assert(rex.exec({ bin, "--help" }, { timeout = 2 }))

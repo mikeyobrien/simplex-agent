@@ -16,11 +16,11 @@ rex do scripts/rex-reload-simplex.lua block=<id> bin=./zig-out/bin/simplex-agent
   `./zig-out/bin/simplex-agent`. Relative path overrides resolve from the
   directory where you run `rex do`.
 - `cwd=<dir>`: defaults to the running agent's cwd as reported by Rex.
-- `args="..."`: defaults to `--orchestrator`. Rex's process API doesn't expose
+- `args="..."`: defaults to `assistant`. Rex's process API doesn't expose
   the complete argv. Supply the original flags here if they differ, especially
   `--assistant-dir` if you use a non-default scheduler/journal directory.
   Values are trusted shell text; quote paths with spaces inside the value, e.g.
-  `"args=--orchestrator --assistant-dir '/path with spaces/assistant'"`.
+  `"args=assistant --assistant-dir '/path with spaces/assistant'"`.
   If you used one-shot environment assignments, export them in the shell
   before launching the agent you intend to reload.
 - `resume=true|false`: omitted or `false` leaves normal startup alone. This

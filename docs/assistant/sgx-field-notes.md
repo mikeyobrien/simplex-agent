@@ -1,6 +1,6 @@
 # SGX field notes: delegation, steering and handback
 
-[Orchestrator research index](research.md). This is the follow-up to the four-agent SGX web research run on earlier products and non-agent workflows; KiroCrew and Grok Bot were covered separately. The saved report was used as a lead list, not as independent evidence. The product behaviors below were checked against the linked project sources; the design implications are proposals for Simplex.
+[Assistant research index](research.md). This is the follow-up to the four-agent SGX web research run on earlier products and non-agent workflows; KiroCrew and Grok Bot were covered separately. The saved report was used as a lead list, not as independent evidence. The product behaviors below were checked against the linked project sources; the design implications are proposals for Simplex.
 
 **Finding:** a good coordinator removes relay work. A worker finishing, its recipient accepting the result, a user seeing it, and a human needing to decide are four different events. One “done” badge cannot stand for all four.
 

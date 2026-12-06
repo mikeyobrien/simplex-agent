@@ -23,7 +23,7 @@ pub const max_pending = composer_mod.max_pending;
 pub const max_viewport_rows = 1024;
 pub const separator_char = "─";
 pub const prompt_prefix = "> ";
-pub const orchestrator_prompt_prefix = "⋔ ";
+pub const assistant_prompt_prefix = "⋔ ";
 pub const prompt_prefix_cols: usize = 2;
 pub const prompt_cont_prefix = "  ";
 pub const note_prompt_prefix = "note> ";
@@ -163,7 +163,7 @@ pub const FrameStateKey = struct {
     composer_revision: u64,
     selection: ?DragSelection,
     pending_annotations: usize,
-    orchestrator_mode: bool = false,
+    assistant_mode: bool = false,
     work_store_version: u64 = 0,
     overlay_revision: u64 = 0,
     focused_link: ?delegation_ui.LinkAnchor = null,
@@ -360,7 +360,7 @@ pub const App = struct {
     scratch: [max_line]u8 = undefined,
     scratch_len: usize = 0,
     highlight_scratch: std.ArrayList(u8) = .empty,
-    orchestrator_mode: bool = false,
+    assistant_mode: bool = false,
     delegation_store: ?*orchestrator_store.Store = null,
     rendered_links: std.ArrayList(delegation_ui.RenderedLinkSpan) = .empty,
     focused_link: ?delegation_ui.LinkAnchor = null,
@@ -664,7 +664,7 @@ pub const App = struct {
             .composer_revision = self.composer.revision,
             .selection = self.selection,
             .pending_annotations = self.pendingAnnotationCount(),
-            .orchestrator_mode = self.orchestrator_mode,
+            .assistant_mode = self.assistant_mode,
             .work_store_version = self.work_cue_revision,
             .overlay_revision = self.overlay_revision,
             .focused_link = self.focused_link,
@@ -1558,7 +1558,7 @@ pub const App = struct {
             const start = end - layout.slash_rows;
             if (row >= start) return self.slashMenuRow(window.cols, layout.slash_rows, row - start);
         }
-        if (row < layout.header_rows) return if (layout.header_rows == 1) compact_header else header[row];
+        if (row < layout.header_rows) return if (layout.header_rows == 1) self.headerLabel(window.cols) else header[row];
         if (row < layout.first_message_row) return "";
 
         const visual_offset = row - layout.first_message_row;
@@ -1647,7 +1647,7 @@ pub const App = struct {
                 }
                 break :blk self.plainSeparatorLine(cols, null);
             },
-            .working => |state| self.workingSeparatorLine(cols, if (self.orchestrator_mode) "●" else spinner_frames[state.frame], state.phase, state.elapsed_ms, below),
+            .working => |state| self.workingSeparatorLine(cols, if (self.assistant_mode) "●" else spinner_frames[state.frame], state.phase, state.elapsed_ms, below),
         };
     }
 
@@ -1845,7 +1845,7 @@ pub const App = struct {
         var elapsed_buf: [24]u8 = undefined;
         const elapsed = formatLiveElapsed(&elapsed_buf, elapsed_ms);
         var status_buf: [48]u8 = undefined;
-        const status_with_elapsed = if (self.orchestrator_mode) status_word else std.fmt.bufPrint(&status_buf, "{s} ({s})", .{ status_word, elapsed }) catch status_word;
+        const status_with_elapsed = if (self.assistant_mode) status_word else std.fmt.bufPrint(&status_buf, "{s} ({s})", .{ status_word, elapsed }) catch status_word;
 
         var parked_buf: [40]u8 = undefined;
         const parked = if (self.pending_inputs.parked > 0)
@@ -1956,7 +1956,7 @@ pub const App = struct {
     }
 
     fn activePromptPrefix(self: *const App) []const u8 {
-        return if (self.orchestrator_mode) orchestrator_prompt_prefix else prompt_prefix;
+        return if (self.assistant_mode) assistant_prompt_prefix else prompt_prefix;
     }
 
     fn activePromptPrefixCols(self: *const App) usize {
@@ -2111,7 +2111,7 @@ pub const App = struct {
 
     fn refreshSlashMenu(self: *App) void {
         if (self.composer.paste_active or self.hasOverlay() or self.hasSelection()) return;
-        self.slash_commands.refresh(self.pendingText(), self.composer.cursor, self.composer.revision, self.orchestrator_mode);
+        self.slash_commands.refresh(self.pendingText(), self.composer.cursor, self.composer.revision, self.assistant_mode);
     }
 
     fn hasCurrentSlashMenu(self: *const App) bool {
@@ -2532,7 +2532,7 @@ pub const App = struct {
     }
 
     pub fn appendHandoffSent(self: *App, id: []const u8, title: []const u8) error{OutOfMemory}!void {
-        const text = try std.fmt.allocPrint(self.allocator, orchestrator_prompt_prefix ++ "Handoff sent · {s} · {s}", .{ id, title });
+        const text = try std.fmt.allocPrint(self.allocator, assistant_prompt_prefix ++ "Handoff sent · {s} · {s}", .{ id, title });
         errdefer self.allocator.free(text);
         const entry_index = self.entries.items.len;
         try self.entries.append(self.allocator, .{ .kind = .handoff_sent, .text = text });
@@ -2721,9 +2721,9 @@ pub const App = struct {
         const content_rows = menu_end - menu_rows;
         const total_visual_rows = self.rendered_rows.items.len;
         const spare_rows = content_rows -| total_visual_rows;
-        const header_rows: usize = if (window.cols >= header_width and spare_rows >= header.len)
+        const header_rows: usize = if (!self.assistant_mode and window.cols >= header_width and spare_rows >= header.len)
             header.len
-        else if (window.cols >= compact_header.len and spare_rows > 0)
+        else if (window.cols >= self.headerLabel(window.cols).len and spare_rows > 0)
             1
         else
             0;
@@ -2772,10 +2772,15 @@ pub const App = struct {
         return rendered.text;
     }
 
-    pub fn setOrchestratorMode(self: *App, enabled: bool) void {
-        if (self.orchestrator_mode != enabled) {
+    fn headerLabel(self: *const App, cols: usize) []const u8 {
+        if (!self.assistant_mode) return compact_header;
+        return if (cols >= "Simplex Assistant".len) "Simplex Assistant" else "Assistant";
+    }
+
+    pub fn setAssistantMode(self: *App, enabled: bool) void {
+        if (self.assistant_mode != enabled) {
             _ = self.dismissSlashMenu();
-            self.orchestrator_mode = enabled;
+            self.assistant_mode = enabled;
             self.meta_revision += 1;
         }
     }
@@ -2800,7 +2805,7 @@ pub const App = struct {
     }
 
     pub fn isAssistant(self: *const App) bool {
-        return self.orchestrator_mode;
+        return self.assistant_mode;
     }
 
     pub fn hasOverlay(self: *const App) bool {
@@ -3713,7 +3718,7 @@ test "renders submitted user messages in a full-width shaded band without a vert
     try std.testing.expect(std.mem.endsWith(u8, row, ansi_reset));
 }
 
-test "sent handoff renders a green transcript band with the orchestrator glyph and worker identity" {
+test "sent handoff renders a green transcript band with the Assistant glyph and worker identity" {
     var app = App.init(std.testing.allocator);
     defer app.deinit();
 
@@ -5176,14 +5181,14 @@ test "narrow slash menu clips names, scrolls to the selection, and leaves transc
     try std.testing.expectEqualStrings("→ /show_t", app.rowText(window, 2));
 }
 
-test "delegation suggestions require orchestrator mode and stay closed after leaving Work" {
+test "delegation suggestions require Assistant mode and stay closed after leaving Work" {
     var app = App.init(std.testing.allocator);
     defer app.deinit();
     app.color = false;
     const window: Window = .{ .rows = 12, .cols = 64 };
     for ("/work") |byte| app.addPendingByte(byte);
     try std.testing.expect(!app.hasVisibleSlashMenu(window));
-    app.setOrchestratorMode(true);
+    app.setAssistantMode(true);
     app.backspace();
     app.addPendingByte('k');
     try std.testing.expect(app.hasVisibleSlashMenu(window));

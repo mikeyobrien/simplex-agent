@@ -1,6 +1,6 @@
 # Simplex Assistant & Isolation Boundaries
 
-**Status:** Locked in (clean break — no backwards compatibility or deprecated `orchestrator` aliases/migrations).
+**Status:** Locked in (clean break; no compatibility aliases or state migration).
 
 ## 1. Product Model: Simplex vs. Assistant
 
@@ -8,7 +8,7 @@
 - **`simplex-agent assistant [chat flags]`** is the personal, cross-repo foreground: one conversation, one Work queue, its own workspace and `AGENTS.md`, dispatching delegated workers into explicit targets and isolation boundaries.
 
 ### Naming & State Home
-- **CLI:** `simplex-agent assistant [chat flags]` (replaces `--orchestrator` / `+orchestrator` / `--no-orchestrator` / `SIMPLEX_ORCHESTRATOR` cleanly).
+- **CLI:** `simplex-agent assistant [chat flags]`.
 - **State home:** `${SIMPLEX_HOME:-$HOME/.simplex}/assistant/`, overridable via `--assistant-dir` > `SIMPLEX_ASSISTANT_DIR`. Holds `delegations.jsonl`, `scheduler.lock`, Assistant journals/blobs, and managed worktrees (`worktrees/<dlg_id>/`).
 - **TUI & prompts:** Foreground prompt identifies as **Simplex Assistant**; keep **Work**, **Delegation**, the `⋔` glyph, and inline `[[delegation:id]]` links.
 
@@ -17,8 +17,10 @@
 | Role | Sources (broad → specific) | Boundary |
 |---|---|---|
 | **Plain agent** | `~/.simplex/AGENTS.md` → current project layers → explicit extra | Unchanged repo-local behavior. |
-| **Assistant foreground** | `~/.simplex/AGENTS.md` → `~/.simplex/assistant/AGENTS.md` (or configured `assistant.workspace` repo layers instead) → explicit extra | Launch `cwd` is captured only as the default delegation target, never as an Assistant instruction layer. |
+| **Assistant foreground** | `~/.simplex/AGENTS.md` → `~/.simplex/assistant/AGENTS.md` by default (or configured `assistant.workspace` repo layers instead) → explicit extra | Launch `cwd` is captured only as the default delegation target, never as an Assistant instruction layer. |
 | **Delegated worker** | Worker-allowed global → target repo layers from attached checkout & subdir → worker extra | Never inherits the Assistant's personal `AGENTS.md`. |
+
+Set `assistant.workspace` in global `config.json` (`simplex-agent config set assistant.workspace /absolute/path`). It replaces the state directory as the foreground execution workspace, not as the journal or Work queue location. `SIMPLEX_AGENTS_FILE` (or `SIMPLEX_INSTRUCTIONS_FILE`) adds an explicit foreground layer; relative paths in Assistant mode are resolved against the foreground workspace. Workers use `SIMPLEX_WORKER_AGENTS_FILE` instead, resolving relative paths against their attached checkout and target subdirectory. `AGENTS.override.md` and `AGENTS.local.md` follow the existing layer rules.
 
 ## 3. Isolation Boundary Contract
 

@@ -150,7 +150,7 @@ test "interaction check 2: slow background investigation never blocks inline ans
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
-    app.setOrchestratorMode(true);
+    app.setAssistantMode(true);
     app.attachDelegationStore(&orch.store);
 
     var session = Session.init(allocator);
@@ -232,7 +232,7 @@ test "100-worker fan-out stays quiet in chat and Work inspector restores exact d
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
-    app.setOrchestratorMode(true);
+    app.setAssistantMode(true);
     app.attachDelegationStore(&orch.store);
 
     const wide_win = Window{ .rows = 24, .cols = 96 };
@@ -316,7 +316,7 @@ test "transcript contract checks 1, 2, 3: repeated refs return to exact second o
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
-    app.setOrchestratorMode(true);
+    app.setAssistantMode(true);
     app.attachDelegationStore(&store);
 
     try app.appendEntry(.assistant_prose, "First mention: see [[delegation:dlg_7k2]] for the initial trace.");
@@ -463,7 +463,7 @@ test "mouse click on wrapped narrow inline link opens transcript and Back click 
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
-    app.setOrchestratorMode(true);
+    app.setAssistantMode(true);
     app.attachDelegationStore(&store);
 
     try app.appendEntry(.assistant_prose, "First reference [[delegation:dlg_wrap9]].");
@@ -568,7 +568,7 @@ test "sgx acceptance tests 1 & 2: only unauthorized fix raises needs_you, and pe
         var phone_app = App.init(allocator);
         defer phone_app.deinit();
         phone_app.setColor(false);
-        phone_app.setOrchestratorMode(true);
+        phone_app.setAssistantMode(true);
         phone_app.attachDelegationStore(&store);
 
         const phone_win = Window{ .rows = 16, .cols = 36 };
@@ -598,7 +598,7 @@ test "sgx acceptance tests 1 & 2: only unauthorized fix raises needs_you, and pe
     var desktop_app = App.init(allocator);
     defer desktop_app.deinit();
     desktop_app.setColor(false);
-    desktop_app.setOrchestratorMode(true);
+    desktop_app.setAssistantMode(true);
     desktop_app.attachDelegationStore(&desktop_store);
     _ = desktop_app.addPendingSlice("desktop draft stays intact");
 
@@ -616,12 +616,12 @@ test "sgx acceptance tests 1 & 2: only unauthorized fix raises needs_you, and pe
     try std.testing.expectEqualStrings("desktop draft stays intact", desktop_app.pendingText());
 }
 
-test "orchestrator composer prefix ⋔ renders cleanly at narrow widths and computes exact display-column cursor" {
+test "Assistant composer prefix ⋔ renders cleanly at narrow widths and computes exact display-column cursor" {
     const allocator = std.testing.allocator;
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
-    app.setOrchestratorMode(true);
+    app.setAssistantMode(true);
 
     _ = app.addPendingSlice("abc");
     try std.testing.expectEqual(@as(usize, 6), app.promptCursorCol(40));
@@ -635,6 +635,7 @@ test "orchestrator composer prefix ⋔ renders cleanly at narrow widths and comp
     var screen = Screen.init(allocator);
     defer screen.deinit();
     const frame = try screen.renderFrame(&app, .{ .rows = 12, .cols = 40 });
+    try std.testing.expect(std.mem.indexOf(u8, frame, "Simplex Assistant") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "⋔ abc") != null);
 }
 
@@ -886,6 +887,7 @@ test "assistant state unifies parallel worktrees and foreground sessions across 
         try repo.createDirPath(io, "sub");
         try repo.writeFile(io, .{ .sub_path = "sub/base.txt", .data = marker });
         try repo.writeFile(io, .{ .sub_path = "AGENTS.md", .data = marker });
+        try repo.writeFile(io, .{ .sub_path = "sub/AGENTS.md", .data = "nested worker instructions" });
         const config_json = try std.fmt.allocPrint(allocator,
             \\{{"mcpServers":{{"{s}":{{"command":"/bin/false","lifecycle":"lazy"}}}}}}
         , .{marker});
@@ -906,8 +908,13 @@ test "assistant state unifies parallel worktrees and foreground sessions across 
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
     try env.put("SIMPLEX_ASSISTANT_DIR", state_path);
+    try env.put("SIMPLEX_HOME", root_buf[0..root_len]);
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "global worker instructions" });
+    const personal_extra = try std.fs.path.join(allocator, &.{ state_path, "AGENTS.md" });
+    defer allocator.free(personal_extra);
+    try env.put("SIMPLEX_AGENTS_FILE", personal_extra);
     const config = @import("../config.zig").LoadedConfig{};
-    const opts = cli.resolveEffectiveOptions(.{ .orchestrator = true }, &env, &config);
+    const opts = cli.resolveEffectiveOptions(.{}, &env, &config);
 
     const Worker = struct {
         entered: std.atomic.Value(usize) = .init(0),
@@ -916,8 +923,17 @@ test "assistant state unifies parallel worktrees and foreground sessions across 
             const self: *@This() = @ptrCast(@alignCast(raw));
             const alpha_job = std.mem.indexOf(u8, request.messages[1].content, "Alpha job") != null;
             const marker = if (alpha_job) "ALPHA" else "BETA";
-            const expected_prompt = if (alpha_job) "ALPHA\n\nMCP servers: ALPHA (uncached)." else "BETA\n\nMCP servers: BETA (uncached).";
-            if (!std.mem.endsWith(u8, request.messages[0].content, expected_prompt)) return error.InvalidResponse;
+            const prompt = request.messages[0].content;
+            const expected_inventory = if (alpha_job) "MCP servers: ALPHA (uncached)." else "MCP servers: BETA (uncached).";
+            if (!std.mem.endsWith(u8, prompt, expected_inventory)) return error.InvalidResponse;
+            if (std.mem.indexOf(u8, prompt, if (alpha_job) "\n\nALPHA" else "\n\nBETA") == null or
+                std.mem.indexOf(u8, prompt, "global worker instructions") == null or
+                std.mem.indexOf(u8, prompt, "Assistant personal instructions") != null or
+                std.mem.indexOf(u8, prompt, "uncommitted launch instructions") != null or
+                (std.mem.indexOf(u8, prompt, "nested worker instructions") != null) == alpha_job)
+            {
+                return error.InvalidResponse;
+            }
             _ = self.entered.fetchAdd(1, .acq_rel);
             const deadline = std.Io.Clock.awake.now(run_io).toMilliseconds() + 4000;
             while (self.entered.load(.acquire) < 2) {
@@ -950,7 +966,15 @@ test "assistant state unifies parallel worktrees and foreground sessions across 
     {
         const state = try store_mod.openControlDir(allocator, io, alpha, null, opts.assistant_dir);
         defer state.close(io);
-        var orch = try Orchestrator.init(allocator, io, state, .{ .provider = provider, .workspace = alpha, .max_workers = 2 });
+        try state.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Assistant personal instructions" });
+        try alpha.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "uncommitted launch instructions" });
+        defer alpha.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "ALPHA" }) catch {};
+        var orch = try Orchestrator.init(allocator, io, state, .{
+            .provider = provider,
+            .workspace = alpha,
+            .max_workers = 2,
+            .environ_map = &env,
+        });
         defer orch.deinit();
         var journal = try event_log.SessionWriter.openLazyAt(allocator, io, state, alpha, .{});
         defer journal.close();
@@ -990,6 +1014,7 @@ test "assistant state unifies parallel worktrees and foreground sessions across 
             defer allocator.free(contents);
             try std.testing.expectEqualStrings(marker, contents);
         }
+        try alpha.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "ALPHA" });
         for ([_]std.Io.Dir{ alpha, beta }) |repo| {
             const changes = try testGit(repo, &.{ "git", "status", "--porcelain" });
             defer allocator.free(changes);
