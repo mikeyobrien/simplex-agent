@@ -1006,6 +1006,10 @@ fn executeHotspotsCommand(ctx: Context, raw_input: []const u8, maybe_arg: ?[]con
             if (out.items.len > 0) try out.appendSlice(ctx.allocator, "\n");
             try out.print(ctx.allocator, "hit {d}. [{s}] {s} ({d} sessions)", .{ idx + 1, @tagName(item.kind), item.snippet, item.session_count });
         }
+        for (report.mcp_errors, 0..) |item, idx| {
+            if (idx == 0 and out.items.len > 0) try out.append(ctx.allocator, '\n');
+            try hotspots_mod.appendMcpErrorEvidence(ctx.allocator, &out, item);
+        }
     }
 
     const noun = if (report.totalPatterns() == 1) "pattern" else "patterns";
@@ -1851,6 +1855,75 @@ test "/learn includes recurring hotspots as optional evidence for both explicit 
         try std.testing.expect(std.mem.indexOf(u8, result.prompt.model_text, case.intent) != null);
         try std.testing.expect(std.mem.indexOf(u8, result.prompt.model_text, "Use only what is relevant to the skill request.") != null);
         try std.testing.expect(std.mem.indexOf(u8, result.prompt.model_text, "Repeated recall query: \"QuickJS build flags\" (2 sessions, 2 calls)") != null);
+    }
+}
+
+test "MCP hotspots render and seed both skill commands with citations but no payloads" {
+    const event_log = @import("../journal/event_log.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var sources: [2][128]u8 = undefined;
+    var expected_sources: [2][]const u8 = undefined;
+    for ([2][]const u8{ "first lookup", "second lookup" }, 0..) |query, i| {
+        var writer = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+        defer writer.close();
+        const req = try writer.append(.{ .user_request = .{ .text = "Read documentation" } });
+        const reply = try writer.append(.{ .model_reply = .{ .model = "m", .kind = .tool_calls, .text = "", .request = req } });
+        const exec = try writer.append(.{ .execution = .{ .reply = reply } });
+        const call = try writer.append(.{ .mcp_call = .{
+            .execution = exec,
+            .server = "docs",
+            .tool = "resources/read",
+            .arguments_json = "{\"uri\":\"private://resource-uri\"}",
+        } });
+        const blob = try event_log.writeBlob(allocator, io, tmp.dir, "private-rpc-blob");
+        defer allocator.free(blob);
+        const failure = try writer.append(.{ .mcp_result = .{
+            .call = call,
+            .ok = false,
+            .failure_kind = .rpc_error,
+            .text = "failed with private-rpc-payload",
+            .text_blob = blob,
+        } });
+        const entry = writer.log.?.entries.getLast();
+        expected_sources[i] = try std.fmt.bufPrint(&sources[i], "Source: {s}#{d} (offset {d})", .{ writer.currentSessionId(), entry.seq, failure });
+        const legacy_call = try writer.append(.{ .mcp_call = .{ .execution = exec, .server = "docs", .tool = "search" } });
+        const legacy_result = try writer.append(.{ .mcp_result = .{ .call = legacy_call, .ok = true, .text = "private-legacy-success" } });
+        const exec_result = try writer.append(.{ .execution_result = .{ .execution = exec, .value = "private-codemode-echo", .failed = false } });
+        const recall = try writer.append(.{ .recall_call = .{ .execution = exec, .query = query } });
+        _ = try writer.append(.{ .recall_result = .{ .call = recall, .hit_offsets = &.{ call, failure, legacy_result, exec_result } } });
+    }
+
+    var journal = try event_log.SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{});
+    defer journal.close();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    const ctx: Context = .{ .allocator = allocator, .app = &app, .session = &session, .provider_name = "test", .model_name = "test" };
+
+    try std.testing.expect((try tryExecute(ctx, "/hotspots")) == .handled);
+    try std.testing.expectEqual(@as(usize, 1), app.entryCount());
+    const card = app.entries.items[0].tool_card.?;
+    try std.testing.expect(std.mem.indexOf(u8, card.reasoning, "(1 pattern)") != null);
+
+    const promote = try tryExecute(ctx, "/hotspots promote document-reads");
+    try std.testing.expect(promote == .prompt);
+    defer promote.prompt.deinit(allocator);
+    const learn = try tryExecute(ctx, "/learn");
+    try std.testing.expect(learn == .prompt);
+    defer learn.prompt.deinit(allocator);
+
+    for ([_][]const u8{ card.output, promote.prompt.model_text, learn.prompt.model_text }) |text| {
+        try std.testing.expect(std.mem.indexOf(u8, text, "MCP error: \"docs\" / \"resources/read\" [rpc_error] (2 sessions, 2 occurrences)") != null);
+        for (expected_sources) |source| try std.testing.expect(std.mem.indexOf(u8, text, source) != null);
+        for ([_][]const u8{ "private://resource-uri", "private-rpc-payload", "private-legacy-success", "private-codemode-echo", "private-rpc-blob", event_log.blob_path_prefix }) |secret| {
+            try std.testing.expect(std.mem.indexOf(u8, text, secret) == null);
+        }
     }
 }
 

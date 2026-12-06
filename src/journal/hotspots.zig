@@ -66,11 +66,28 @@ pub const BashFixHotspot = struct {
     }
 };
 
+pub const McpErrorHotspot = struct {
+    server: []const u8,
+    tool: []const u8,
+    failure_kind: ?event_log.McpFailureKind,
+    session_count: usize,
+    occurrence_count: usize,
+    citations: []HotspotCitation,
+
+    pub fn deinit(self: McpErrorHotspot, allocator: Allocator) void {
+        allocator.free(self.server);
+        allocator.free(self.tool);
+        for (self.citations) |c| c.deinit(allocator);
+        allocator.free(self.citations);
+    }
+};
+
 pub const HotspotReport = struct {
     sessions_scanned: usize,
     recall_queries: []RecallQueryHotspot,
     retrieved_events: []RetrievedEventHotspot,
     bash_fix_loops: []BashFixHotspot,
+    mcp_errors: []McpErrorHotspot,
 
     pub fn deinit(self: HotspotReport, allocator: Allocator) void {
         for (self.recall_queries) |item| item.deinit(allocator);
@@ -79,10 +96,12 @@ pub const HotspotReport = struct {
         allocator.free(self.retrieved_events);
         for (self.bash_fix_loops) |item| item.deinit(allocator);
         allocator.free(self.bash_fix_loops);
+        for (self.mcp_errors) |item| item.deinit(allocator);
+        allocator.free(self.mcp_errors);
     }
 
     pub fn totalPatterns(self: HotspotReport) usize {
-        return self.recall_queries.len + self.retrieved_events.len + self.bash_fix_loops.len;
+        return self.recall_queries.len + self.retrieved_events.len + self.bash_fix_loops.len + self.mcp_errors.len;
     }
 };
 
@@ -159,6 +178,30 @@ const BashFixBucket = struct {
     }
 };
 
+const McpErrorKey = struct {
+    server: []const u8,
+    tool: []const u8,
+    failure_kind: ?event_log.McpFailureKind,
+};
+
+const McpErrorKeyContext = struct {
+    pub fn hash(_: @This(), key: McpErrorKey) u64 {
+        const server_hash = std.hash.Wyhash.hash(0, key.server);
+        const kind_hash = std.hash.Wyhash.hash(server_hash, mcpFailureLabel(key.failure_kind));
+        return std.hash.Wyhash.hash(kind_hash, key.tool);
+    }
+
+    pub fn eql(_: @This(), a: McpErrorKey, b: McpErrorKey) bool {
+        return a.failure_kind == b.failure_kind and std.mem.eql(u8, a.server, b.server) and std.mem.eql(u8, a.tool, b.tool);
+    }
+};
+
+const McpErrorMap = std.HashMapUnmanaged(McpErrorKey, std.ArrayList(HotspotCitation), McpErrorKeyContext, std.hash_map.default_max_load_percentage);
+
+fn mcpFailureLabel(kind: ?event_log.McpFailureKind) []const u8 {
+    return if (kind) |typed| @tagName(typed) else "unclassified";
+}
+
 const PendingBashFailure = struct {
     command: []u8,
     exit_code: i32,
@@ -204,12 +247,18 @@ pub fn analyzeHotspots(
         allocator.free(retrieved_events);
     }
     const bash_fix_loops = try collectBashFixHotspots(allocator, &acc.fix_map, threshold);
+    errdefer {
+        for (bash_fix_loops) |item| item.deinit(allocator);
+        allocator.free(bash_fix_loops);
+    }
+    const mcp_errors = try collectMcpErrorHotspots(allocator, &acc.mcp_error_map, threshold);
 
     return .{
         .sessions_scanned = sessions_scanned,
         .recall_queries = recall_queries,
         .retrieved_events = retrieved_events,
         .bash_fix_loops = bash_fix_loops,
+        .mcp_errors = mcp_errors,
     };
 }
 
@@ -217,11 +266,20 @@ const HotspotAccumulator = struct {
     query_map: std.StringHashMapUnmanaged(QueryBucket) = .empty,
     hit_map: std.StringHashMapUnmanaged(RetrievedBucket) = .empty,
     fix_map: std.StringHashMapUnmanaged(BashFixBucket) = .empty,
+    mcp_error_map: McpErrorMap = .empty,
 
     fn deinit(self: *HotspotAccumulator, allocator: Allocator) void {
         deinitBucketMap(allocator, &self.query_map);
         deinitBucketMap(allocator, &self.hit_map);
         deinitBucketMap(allocator, &self.fix_map);
+        var mcp_errors = self.mcp_error_map.iterator();
+        while (mcp_errors.next()) |bucket| {
+            allocator.free(bucket.key_ptr.server);
+            allocator.free(bucket.key_ptr.tool);
+            for (bucket.value_ptr.items) |citation| citation.deinit(allocator);
+            bucket.value_ptr.deinit(allocator);
+        }
+        self.mcp_error_map.deinit(allocator);
     }
 
     fn scanSession(
@@ -247,22 +305,38 @@ const HotspotAccumulator = struct {
             pending_failures.deinit(allocator);
         }
 
+        var mcp_executions: std.AutoHashMapUnmanaged(event_log.Offset, void) = .empty;
+        defer mcp_executions.deinit(allocator);
         for (log.entries.items) |entry| {
-            const parsed = log.read(allocator, entry.offset) catch continue;
+            if (entry.kind == .mcp_call) {
+                if (entry.parent) |execution| try mcp_executions.put(allocator, execution, {});
+            }
+        }
+
+        for (log.entries.items) |entry| {
+            switch (entry.kind) {
+                .session_start, .recall_call, .recall_result, .bash_call, .bash_result, .mcp_result => {},
+                else => continue,
+            }
+            const parsed = log.read(allocator, entry.offset) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
             defer parsed.deinit();
 
             switch (parsed.value.event) {
                 .session_start => |meta| {
                     if (meta.git_head) |h| {
+                        const head_copy = try allocator.dupe(u8, h);
                         if (session_git_head) |old| allocator.free(old);
-                        session_git_head = try allocator.dupe(u8, h);
+                        session_git_head = head_copy;
                     }
                 },
                 .recall_call => |rc| {
                     try self.recordRecallCall(allocator, sid, session_git_head, entry, rc.query);
                 },
                 .recall_result => |rr| {
-                    try self.recordRecallResult(allocator, log, sid, session_git_head, rr.hit_offsets);
+                    try self.recordRecallResult(allocator, log, sid, session_git_head, rr.hit_offsets, &mcp_executions);
                 },
                 .bash_call => |bc| {
                     const cmd_copy = try allocator.dupe(u8, std.mem.trim(u8, bc.command, " \t\r\n"));
@@ -274,9 +348,50 @@ const HotspotAccumulator = struct {
                     const cmd_slice = bash_commands.get(br.call) orelse continue;
                     try self.recordBashResult(allocator, &pending_failures, sid, session_git_head, entry, cmd_slice, br.exit_code);
                 },
+                .mcp_result => |result| {
+                    if (result.ok and !result.is_error) continue;
+                    const call_record = log.read(allocator, result.call) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => continue,
+                    };
+                    defer call_record.deinit();
+                    const call = switch (call_record.value.event) {
+                        .mcp_call => |call| call,
+                        else => continue,
+                    };
+                    try self.recordMcpError(allocator, sid, session_git_head, entry, .{
+                        .server = call.server,
+                        .tool = call.tool,
+                        .failure_kind = result.failure_kind,
+                    });
+                },
                 else => {},
             }
         }
+    }
+
+    fn recordMcpError(
+        self: *HotspotAccumulator,
+        allocator: Allocator,
+        sid: []const u8,
+        git_head: ?[]const u8,
+        entry: event_log.Entry,
+        key: McpErrorKey,
+    ) !void {
+        const citations = self.mcp_error_map.getPtr(key) orelse blk: {
+            const server = try allocator.dupe(u8, key.server);
+            errdefer allocator.free(server);
+            const tool = try allocator.dupe(u8, key.tool);
+            errdefer allocator.free(tool);
+            const slot = try self.mcp_error_map.getOrPut(allocator, .{
+                .server = server,
+                .tool = tool,
+                .failure_kind = key.failure_kind,
+            });
+            slot.value_ptr.* = .empty;
+            break :blk slot.value_ptr;
+        };
+        try appendCitation(allocator, citations, sid, entry.seq, null, entry.offset, git_head);
     }
 
     fn recordRecallCall(
@@ -310,10 +425,19 @@ const HotspotAccumulator = struct {
         sid: []const u8,
         git_head: ?[]const u8,
         hit_offsets: []const event_log.Offset,
+        mcp_executions: *const std.AutoHashMapUnmanaged(event_log.Offset, void),
     ) !void {
         for (hit_offsets) |hit_off| {
-            const target_rec = log.read(allocator, hit_off) catch continue;
+            const target_rec = log.read(allocator, hit_off) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
             defer target_rec.deinit();
+            switch (target_rec.value.event) {
+                .mcp_call, .mcp_result => continue,
+                .execution_result => |result| if (mcp_executions.contains(result.execution)) continue,
+                else => {},
+            }
             const disp = try recall_mod.extractDisplayText(allocator, target_rec.value.event);
             defer allocator.free(disp);
             const norm_disp = try normalizePattern(allocator, disp);
@@ -537,6 +661,45 @@ fn collectBashFixHotspots(
     return out.toOwnedSlice(allocator);
 }
 
+fn collectMcpErrorHotspots(allocator: Allocator, mcp_error_map: *McpErrorMap, threshold: usize) ![]McpErrorHotspot {
+    var out: std.ArrayList(McpErrorHotspot) = .empty;
+    errdefer {
+        for (out.items) |item| item.deinit(allocator);
+        out.deinit(allocator);
+    }
+    var buckets = mcp_error_map.iterator();
+    while (buckets.next()) |bucket| {
+        const session_count = countDistinctSessions(bucket.value_ptr.items);
+        if (session_count < threshold) continue;
+        try out.ensureUnusedCapacity(allocator, 1);
+        const server = try allocator.dupe(u8, bucket.key_ptr.server);
+        errdefer allocator.free(server);
+        const tool = try allocator.dupe(u8, bucket.key_ptr.tool);
+        errdefer allocator.free(tool);
+        const citations = try bucket.value_ptr.toOwnedSlice(allocator);
+        out.appendAssumeCapacity(.{
+            .server = server,
+            .tool = tool,
+            .failure_kind = bucket.key_ptr.failure_kind,
+            .session_count = session_count,
+            .occurrence_count = citations.len,
+            .citations = citations,
+        });
+    }
+    std.mem.sort(McpErrorHotspot, out.items, {}, struct {
+        fn lessThan(_: void, a: McpErrorHotspot, b: McpErrorHotspot) bool {
+            if (a.session_count != b.session_count) return a.session_count > b.session_count;
+            if (a.occurrence_count != b.occurrence_count) return a.occurrence_count > b.occurrence_count;
+            const server_order = std.mem.order(u8, a.server, b.server);
+            if (server_order != .eq) return server_order == .lt;
+            const tool_order = std.mem.order(u8, a.tool, b.tool);
+            if (tool_order != .eq) return tool_order == .lt;
+            return std.mem.order(u8, mcpFailureLabel(a.failure_kind), mcpFailureLabel(b.failure_kind)) == .lt;
+        }
+    }.lessThan);
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn isValidSkillName(name: []const u8) bool {
     if (name.len == 0 or name.len > 64) return false;
     for (name) |ch| {
@@ -579,7 +742,22 @@ pub fn formatAuthoringEvidence(allocator: Allocator, report: HotspotReport) erro
         try out.print(allocator, " ({d} sessions, {d} retrievals)\n", .{ item.session_count, item.retrieval_count });
         try appendEvidenceSources(allocator, &out, item.citations);
     }
+    for (report.mcp_errors[0..@min(report.mcp_errors.len, evidence_patterns_per_kind)]) |item| {
+        try out.appendSlice(allocator, "- ");
+        try appendMcpErrorEvidence(allocator, &out, item);
+    }
     return out.toOwnedSlice(allocator);
+}
+
+pub fn appendMcpErrorEvidence(allocator: Allocator, out: *std.ArrayList(u8), item: McpErrorHotspot) error{OutOfMemory}!void {
+    try out.appendSlice(allocator, "MCP error: ");
+    try appendEvidenceText(allocator, out, item.server);
+    try out.appendSlice(allocator, " / ");
+    try appendEvidenceText(allocator, out, item.tool);
+    try out.print(allocator, " [{s}] ({d} sessions, {d} occurrences)\n", .{
+        mcpFailureLabel(item.failure_kind), item.session_count, item.occurrence_count,
+    });
+    try appendEvidenceSources(allocator, out, item.citations);
 }
 
 fn appendEvidenceText(allocator: Allocator, out: *std.ArrayList(u8), text: []const u8) error{OutOfMemory}!void {
@@ -606,7 +784,7 @@ fn appendEvidenceSources(allocator: Allocator, out: *std.ArrayList(u8), citation
                 try appendEvidenceText(allocator, out, head);
                 try out.append(allocator, ')');
             }
-            try out.append(allocator, '\n');
+            try out.print(allocator, " (offset {d})\n", .{citation.offset});
             if (seen_count == seen.len) break;
         }
     }
@@ -760,6 +938,103 @@ test "analyzeHotspots ranks repeated recall queries, retrieved hits, and bash er
     const after_log_bytes = try tmp.dir.readFileAlloc(io, session0_path, allocator, .limited(64 * 1024));
     defer allocator.free(after_log_bytes);
     try std.testing.expectEqualStrings(before_log_bytes, after_log_bytes);
+}
+
+test "MCP hotspots separate server, tool and failure class, count recurrence, and cite result offsets" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const failures = [_]struct { server: []const u8, tool: []const u8, kind: event_log.McpFailureKind }{
+        .{ .server = "docs", .tool = "search", .kind = .timeout },
+        .{ .server = "docs", .tool = "search", .kind = .timeout },
+        .{ .server = "docs", .tool = "search", .kind = .rpc_error },
+        .{ .server = "docs", .tool = "resources/read", .kind = .timeout },
+        .{ .server = "mirror", .tool = "search", .kind = .timeout },
+    };
+    var timeout_offsets: [2][2]event_log.Offset = undefined;
+    var legacy_offsets: [2]event_log.Offset = undefined;
+    for (0..2) |i| {
+        var writer = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+        defer writer.close();
+        const req = try writer.append(.{ .user_request = .{ .text = "Search and read documentation" } });
+        const reply = try writer.append(.{ .model_reply = .{ .model = "m", .kind = .tool_calls, .text = "", .request = req } });
+        const exec = try writer.append(.{ .execution = .{ .reply = reply } });
+        for (failures, 0..) |failure, j| {
+            const args = if (i == 0) "{\"uri\":\"private://first\"}" else "{\"uri\":\"private://second\"}";
+            const call = try writer.append(.{ .mcp_call = .{ .execution = exec, .server = failure.server, .tool = failure.tool, .arguments_json = args } });
+            const offset = try writer.append(.{ .mcp_result = .{
+                .call = call,
+                .ok = false,
+                .failure_kind = failure.kind,
+                .text = if (i == 0) "first response payload" else "second response payload",
+            } });
+            if (j < 2) timeout_offsets[i][j] = offset;
+        }
+        const success = try writer.append(.{ .mcp_call = .{ .execution = exec, .server = "docs", .tool = "success-only" } });
+        _ = try writer.append(.{ .mcp_result = .{ .call = success, .ok = true, .text = "successful payload" } });
+        if (i == 0) {
+            for (0..2) |_| {
+                const one_off = try writer.append(.{ .mcp_call = .{ .execution = exec, .server = "docs", .tool = "search" } });
+                _ = try writer.append(.{ .mcp_result = .{ .call = one_off, .ok = false, .failure_kind = .denied, .text = "denied payload" } });
+            }
+        }
+        const legacy_call = try writer.append(.{ .mcp_call = .{ .execution = exec, .server = "docs", .tool = "search" } });
+        const log = &writer.log.?;
+        legacy_offsets[i] = log.end;
+        const old_body = try std.json.Stringify.valueAlloc(allocator, .{
+            .schema_version = event_log.schema_version,
+            .session = writer.session,
+            .session_id = writer.currentSessionId(),
+            .seq = log.entries.items.len,
+            .event = .{ .mcp_result = .{ .call = legacy_call, .ok = false, .text = "timeout (private legacy payload)" } },
+        }, .{});
+        defer allocator.free(old_body);
+        const old_line = try std.fmt.allocPrint(allocator, "{{\"crc32\":\"{x:0>8}\",{s}\n", .{ std.hash.Crc32.hash(old_body), old_body[1..] });
+        defer allocator.free(old_line);
+        try log.file.writePositionalAll(io, old_line, legacy_offsets[i]);
+    }
+
+    const report = try analyzeHotspots(allocator, io, tmp.dir, 2);
+    defer report.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 5), report.totalPatterns());
+    const expected = [_]struct { server: []const u8, tool: []const u8, kind: ?event_log.McpFailureKind, count: usize }{
+        .{ .server = "docs", .tool = "search", .kind = .timeout, .count = 4 },
+        .{ .server = "docs", .tool = "resources/read", .kind = .timeout, .count = 2 },
+        .{ .server = "docs", .tool = "search", .kind = .rpc_error, .count = 2 },
+        .{ .server = "docs", .tool = "search", .kind = null, .count = 2 },
+        .{ .server = "mirror", .tool = "search", .kind = .timeout, .count = 2 },
+    };
+    for (report.mcp_errors, expected) |item, want| {
+        try std.testing.expectEqualStrings(want.server, item.server);
+        try std.testing.expectEqualStrings(want.tool, item.tool);
+        try std.testing.expectEqual(want.kind, item.failure_kind);
+        try std.testing.expectEqual(want.count, item.occurrence_count);
+        try std.testing.expectEqual(@as(usize, 2), item.session_count);
+        try std.testing.expectEqual(want.count, item.citations.len);
+        for (item.citations, 0..) |citation, j| {
+            var log = try event_log.Log.openReadOnly(allocator, io, tmp.dir, citation.session_id);
+            defer log.close();
+            const rec = try log.read(allocator, citation.offset);
+            defer rec.deinit();
+            try std.testing.expectEqual(citation.seq, rec.value.seq);
+            try std.testing.expect(rec.value.event == .mcp_result);
+            try std.testing.expectEqual(want.kind, rec.value.event.mcp_result.failure_kind);
+            const parent = try log.read(allocator, rec.value.event.mcp_result.call);
+            defer parent.deinit();
+            try std.testing.expectEqualStrings(want.server, parent.value.event.mcp_call.server);
+            try std.testing.expectEqualStrings(want.tool, parent.value.event.mcp_call.tool);
+            if (want.count == 4) try std.testing.expectEqual(timeout_offsets[j / 2][j % 2], citation.offset);
+            if (want.kind == null) try std.testing.expectEqual(legacy_offsets[j], citation.offset);
+        }
+    }
+    const evidence = try formatAuthoringEvidence(allocator, report);
+    defer allocator.free(evidence);
+    try std.testing.expect(std.mem.indexOf(u8, evidence, "[unclassified] (2 sessions, 2 occurrences)") != null);
+    for ([_][]const u8{ "private legacy payload", "first response payload", "second response payload", "private://", "success-only" }) |private_text| {
+        try std.testing.expect(std.mem.indexOf(u8, evidence, private_text) == null);
+    }
 }
 
 test "hotspot skill provenance detects a changed git head" {
