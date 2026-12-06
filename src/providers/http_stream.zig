@@ -116,29 +116,7 @@ pub fn checkHttpResponseStatus(
     };
 }
 
-pub fn mapRequestError(err: std.http.Client.RequestError) ChatProvider.Error {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.Canceled => error.Cancelled,
-        error.UnsupportedUriScheme,
-        error.UriMissingHost,
-        => error.InvalidResponse,
-        else => error.Unavailable,
-    };
-}
-
-pub fn mapReceiveHeadError(err: std.http.Client.Request.ReceiveHeadError) ChatProvider.Error {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.Canceled => error.Cancelled,
-        error.UnsupportedUriScheme,
-        error.UriMissingHost,
-        => error.InvalidResponse,
-        else => error.Unavailable,
-    };
-}
-
-pub fn mapFetchError(err: std.http.Client.FetchError) ChatProvider.Error {
+pub fn mapClientError(err: std.http.Client.FetchError) ChatProvider.Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Canceled => error.Cancelled,
@@ -188,9 +166,9 @@ pub const BodyReader = struct {
     }
 };
 
-pub fn isEventStreamContentType(content_type: ?[]const u8) bool {
+pub fn contentTypeStartsWith(content_type: ?[]const u8, media_type: []const u8) bool {
     const raw = content_type orelse return false;
-    return std.ascii.startsWithIgnoreCase(std.mem.trimStart(u8, raw, " \t"), "text/event-stream");
+    return std.ascii.startsWithIgnoreCase(std.mem.trimStart(u8, raw, " \t"), media_type);
 }
 
 pub const SseStatus = enum { more, done };

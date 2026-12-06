@@ -1,5 +1,6 @@
 const std = @import("std");
 const http_stream = @import("http_stream.zig");
+const model_catalog = @import("model_catalog.zig");
 const oauth = @import("chatgpt_oauth.zig");
 const provider_mod = @import("provider.zig");
 
@@ -142,13 +143,13 @@ pub const ChatGptProvider = struct {
                 .authorization = .{ .override = bearer },
             },
             .extra_headers = extra_headers,
-        }) catch |err| return http_stream.mapRequestError(err);
+        }) catch |err| return http_stream.mapClientError(err);
         defer req.deinit();
 
         try http_stream.sendRequestBody(&req, body);
 
         var redirect_buf: [4096]u8 = undefined;
-        var http_response = req.receiveHead(&redirect_buf) catch |err| return http_stream.mapReceiveHeadError(err);
+        var http_response = req.receiveHead(&redirect_buf) catch |err| return http_stream.mapClientError(err);
         try http_stream.checkHttpResponseStatus(allocator, &http_response, request.error_detail, "run `/login` or `simplex-agent login`");
 
         var body_reader: http_stream.BodyReader = undefined;
@@ -701,24 +702,7 @@ pub fn parseModelSlugs(allocator: std.mem.Allocator, body: []const u8) ChatProvi
         else => return error.InvalidResponse,
     };
     defer parsed.deinit();
-
-    if (parsed.value != .object) return error.InvalidResponse;
-    const models_val = parsed.value.object.get("models") orelse return error.InvalidResponse;
-    if (models_val != .array) return error.InvalidResponse;
-
-    var slugs: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (slugs.items) |slug| allocator.free(slug);
-        slugs.deinit(allocator);
-    }
-
-    for (models_val.array.items) |item| {
-        if (item != .object) continue;
-        const slug = getString(item.object, "slug") orelse getString(item.object, "id") orelse continue;
-        if (slug.len == 0) continue;
-        try slugs.append(allocator, try allocator.dupe(u8, slug));
-    }
-    return slugs.toOwnedSlice(allocator);
+    return model_catalog.collectModelIds(allocator, parsed.value, "models", &.{ "slug", "id" });
 }
 
 fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -1098,4 +1082,21 @@ test "responses requests use input_image with a data URL and omit empty image ca
     const image_only = items[2].object.get("content").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), image_only.len);
     try std.testing.expectEqualStrings("data:image/gif;base64,YWJj", image_only[0].object.get("image_url").?.string);
+}
+
+test "model listing prefers string slugs and preserves fallback IDs and order" {
+    const allocator = std.testing.allocator;
+    const slugs = try parseModelSlugs(allocator,
+        \\{"models":[{"slug":"first","id":"ignored"},{"slug":17,"id":"second"},
+        \\{"slug":"","id":"not used"},null,{"id":"first"},{"id":""}]}
+    );
+    defer {
+        for (slugs) |slug| allocator.free(slug);
+        allocator.free(slugs);
+    }
+    try std.testing.expectEqual(@as(usize, 3), slugs.len);
+    try std.testing.expectEqualStrings("first", slugs[0]);
+    try std.testing.expectEqualStrings("second", slugs[1]);
+    try std.testing.expectEqualStrings("first", slugs[2]);
+    try std.testing.expectError(error.InvalidResponse, parseModelSlugs(allocator, "{\"models\":null}"));
 }

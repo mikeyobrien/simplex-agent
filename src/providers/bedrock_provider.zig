@@ -7,7 +7,6 @@ const ChatProvider = provider_mod.ChatProvider;
 const ChatRequest = provider_mod.ChatRequest;
 const ChatResponse = provider_mod.ChatResponse;
 const Message = provider_mod.Message;
-const Role = provider_mod.Role;
 const StreamSink = provider_mod.StreamSink;
 const ToolCall = provider_mod.ToolCall;
 const Usage = provider_mod.Usage;
@@ -83,6 +82,24 @@ const SignedRequestHeaders = struct {
     amz_date: ?[16]u8 = null,
     payload_hash: ?[64]u8 = null,
     session_token: ?[]u8 = null,
+
+    fn extraHeaders(self: *const SignedRequestHeaders, buffer: *[4]std.http.Header, accept: []const u8) []const std.http.Header {
+        buffer[0] = .{ .name = "accept", .value = accept };
+        var count: usize = 1;
+        if (self.amz_date) |*date| {
+            buffer[count] = .{ .name = "x-amz-date", .value = date };
+            count += 1;
+        }
+        if (self.payload_hash) |*hash| {
+            buffer[count] = .{ .name = "x-amz-content-sha256", .value = hash };
+            count += 1;
+        }
+        if (self.session_token) |token| {
+            buffer[count] = .{ .name = "x-amz-security-token", .value = token };
+            count += 1;
+        }
+        return buffer[0..count];
+    }
 
     fn deinit(self: SignedRequestHeaders, allocator: std.mem.Allocator) void {
         allocator.free(self.authorization);
@@ -164,17 +181,15 @@ pub const BedrockProvider = struct {
             return self.completeMantle(allocator, io, auth, request);
         }
 
-        if (self.completeConverse(allocator, io, auth, request)) |resp| {
-            return resp;
-        } else |err| {
+        return self.completeConverse(allocator, io, auth, request) catch |err| {
             const can_fallback = self.config.api_mode == .auto and
                 err == error.InvalidResponse and
                 (self.config.runtime_endpoint == null or self.config.mantle_endpoint != null);
             if (!can_fallback) return err;
-            const mantle_resp = try self.completeMantle(allocator, io, auth, request);
+            const response = try self.completeMantle(allocator, io, auth, request);
             self.rememberMantleModel(io, self.config.model);
-            return mantle_resp;
-        }
+            return response;
+        };
     }
 
     fn completeConverse(
@@ -196,27 +211,12 @@ pub const BedrockProvider = struct {
         const signed = try signRequest(allocator, auth, "POST", uri, body, self.config.region, sigv4_converse_service, now_secs);
         defer signed.deinit(allocator);
 
-        var extra_buf: [5]std.http.Header = undefined;
-        var extra_len: usize = 0;
-        if (streaming) {
-            extra_buf[extra_len] = .{ .name = "accept", .value = "application/vnd.amazon.eventstream, application/json" };
-            extra_len += 1;
-        } else {
-            extra_buf[extra_len] = .{ .name = "accept", .value = "application/json" };
-            extra_len += 1;
-        }
-        if (signed.amz_date) |*d| {
-            extra_buf[extra_len] = .{ .name = "x-amz-date", .value = d[0..] };
-            extra_len += 1;
-        }
-        if (signed.payload_hash) |*h| {
-            extra_buf[extra_len] = .{ .name = "x-amz-content-sha256", .value = h[0..] };
-            extra_len += 1;
-        }
-        if (signed.session_token) |tok| {
-            extra_buf[extra_len] = .{ .name = "x-amz-security-token", .value = tok };
-            extra_len += 1;
-        }
+        var extra_buf: [4]std.http.Header = undefined;
+        const accept = if (streaming)
+            "application/vnd.amazon.eventstream, application/json"
+        else
+            "application/json";
+        const extra_headers = signed.extraHeaders(&extra_buf, accept);
 
         var client: std.http.Client = .{
             .allocator = allocator,
@@ -231,25 +231,26 @@ pub const BedrockProvider = struct {
                 .content_type = .{ .override = "application/json" },
                 .authorization = .{ .override = signed.authorization },
             },
-            .extra_headers = extra_buf[0..extra_len],
-        }) catch |err| return http_stream.mapRequestError(err);
+            .extra_headers = extra_headers,
+        }) catch |err| return http_stream.mapClientError(err);
         defer req.deinit();
 
         try http_stream.sendRequestBody(&req, body);
 
         var redirect_buf: [4096]u8 = undefined;
-        var http_response = req.receiveHead(&redirect_buf) catch |err| return http_stream.mapReceiveHeadError(err);
+        var http_response = req.receiveHead(&redirect_buf) catch |err| return http_stream.mapClientError(err);
         try http_stream.checkHttpResponseStatus(allocator, &http_response, request.error_detail, "check Bedrock model access or run `aws login`");
-        const is_event_stream = isEventStreamContentType(http_response.head.content_type);
+        const is_event_stream = http_stream.contentTypeStartsWith(http_response.head.content_type, "application/vnd.amazon.eventstream");
 
         var body_reader: http_stream.BodyReader = undefined;
         const reader = try body_reader.init(allocator, &http_response);
         defer body_reader.deinit(allocator);
 
-        if (streaming and is_event_stream) {
+        const event_sink = if (is_event_stream) request.stream_sink else null;
+        if (event_sink) |sink| {
             var acc = ConverseStreamAccumulator.init(allocator);
             defer acc.deinit();
-            try drainEventStream(allocator, reader, &acc, request.stream_sink.?, request.reasoning_sink);
+            try drainEventStream(allocator, reader, &acc, sink, request.reasoning_sink);
             var response = try acc.finish(self.config.model);
             response.duration_ms = provider_mod.elapsedMsSince(io, started_at);
             return response;
@@ -273,6 +274,13 @@ pub const BedrockProvider = struct {
         return response;
     }
 
+    fn mantleEndpointOverride(self: *const BedrockProvider) ?[]const u8 {
+        if (self.config.mantle_endpoint) |endpoint| return endpoint;
+        const runtime_endpoint = self.config.runtime_endpoint orelse return null;
+        if (std.mem.indexOf(u8, runtime_endpoint, "bedrock-mantle") != null) return runtime_endpoint;
+        return null;
+    }
+
     fn completeMantle(
         self: *const BedrockProvider,
         allocator: std.mem.Allocator,
@@ -280,11 +288,7 @@ pub const BedrockProvider = struct {
         auth: ResolvedAuth,
         request: ChatRequest,
     ) ChatProvider.Error!ChatResponse {
-        const ep_override = self.config.mantle_endpoint orelse if (self.config.runtime_endpoint) |ep|
-            (if (std.mem.indexOf(u8, ep, "bedrock-mantle") != null) ep else null)
-        else
-            null;
-        const base = try mantleBaseUrl(allocator, self.config.region, ep_override);
+        const base = try mantleBaseUrl(allocator, self.config.region, self.mantleEndpointOverride());
         defer allocator.free(base);
         const url = try openai_compat_mod.chatCompletionsUrl(allocator, base);
         defer allocator.free(url);
@@ -297,27 +301,12 @@ pub const BedrockProvider = struct {
         const signed = try signRequest(allocator, auth, "POST", uri, body, self.config.region, sigv4_mantle_service, now_secs);
         defer signed.deinit(allocator);
 
-        var extra_buf: [5]std.http.Header = undefined;
-        var extra_len: usize = 0;
-        if (request.stream_sink != null) {
-            extra_buf[extra_len] = .{ .name = "accept", .value = "text/event-stream, application/json" };
-            extra_len += 1;
-        } else {
-            extra_buf[extra_len] = .{ .name = "accept", .value = "application/json" };
-            extra_len += 1;
-        }
-        if (signed.amz_date) |*d| {
-            extra_buf[extra_len] = .{ .name = "x-amz-date", .value = d[0..] };
-            extra_len += 1;
-        }
-        if (signed.payload_hash) |*h| {
-            extra_buf[extra_len] = .{ .name = "x-amz-content-sha256", .value = h[0..] };
-            extra_len += 1;
-        }
-        if (signed.session_token) |tok| {
-            extra_buf[extra_len] = .{ .name = "x-amz-security-token", .value = tok };
-            extra_len += 1;
-        }
+        var extra_buf: [4]std.http.Header = undefined;
+        const accept = if (request.stream_sink != null)
+            "text/event-stream, application/json"
+        else
+            "application/json";
+        const extra_headers = signed.extraHeaders(&extra_buf, accept);
 
         var client: std.http.Client = .{
             .allocator = allocator,
@@ -332,30 +321,29 @@ pub const BedrockProvider = struct {
                 .content_type = .{ .override = "application/json" },
                 .authorization = .{ .override = signed.authorization },
             },
-            .extra_headers = extra_buf[0..extra_len],
-        }) catch |err| return http_stream.mapRequestError(err);
+            .extra_headers = extra_headers,
+        }) catch |err| return http_stream.mapClientError(err);
         defer req.deinit();
 
         try http_stream.sendRequestBody(&req, body);
 
         var redirect_buf: [4096]u8 = undefined;
-        var http_response = req.receiveHead(&redirect_buf) catch |err| return http_stream.mapReceiveHeadError(err);
+        var http_response = req.receiveHead(&redirect_buf) catch |err| return http_stream.mapClientError(err);
         try http_stream.checkHttpResponseStatus(allocator, &http_response, request.error_detail, "check Bedrock credentials or run `aws login`");
-        const is_sse = http_stream.isEventStreamContentType(http_response.head.content_type);
+        const is_sse = http_stream.contentTypeStartsWith(http_response.head.content_type, "text/event-stream");
 
         var body_reader: http_stream.BodyReader = undefined;
         const reader = try body_reader.init(allocator, &http_response);
         defer body_reader.deinit(allocator);
 
-        if (request.stream_sink) |sink| {
-            if (is_sse) {
-                var sse = openai_compat_mod.SseAccumulator.init(allocator);
-                defer sse.deinit();
-                try http_stream.drainSseLines(allocator, reader, &sse, sink, request.reasoning_sink);
-                var response = try sse.toResponse(allocator, self.config.model);
-                response.duration_ms = provider_mod.elapsedMsSince(io, started_at);
-                return response;
-            }
+        const sse_sink = if (is_sse) request.stream_sink else null;
+        if (sse_sink) |sink| {
+            var sse = openai_compat_mod.SseAccumulator.init(allocator);
+            defer sse.deinit();
+            try http_stream.drainSseLines(allocator, reader, &sse, sink, request.reasoning_sink);
+            var response = try sse.toResponse(allocator, self.config.model);
+            response.duration_ms = provider_mod.elapsedMsSince(io, started_at);
+            return response;
         }
 
         var raw_body: std.Io.Writer.Allocating = .init(allocator);
@@ -417,11 +405,7 @@ pub const BedrockProvider = struct {
 
         const converse_count = ids.items.len;
         if (self.config.api_mode != .converse and (self.config.control_endpoint == null or self.config.mantle_endpoint != null)) {
-            const ep_override = self.config.mantle_endpoint orelse if (self.config.runtime_endpoint) |ep|
-                (if (std.mem.indexOf(u8, ep, "bedrock-mantle") != null) ep else null)
-            else
-                null;
-            const base = try mantleBaseUrl(allocator, self.config.region, ep_override);
+            const base = try mantleBaseUrl(allocator, self.config.region, self.mantleEndpointOverride());
             defer allocator.free(base);
             const url = try openai_compat_mod.modelsUrl(allocator, base);
             defer allocator.free(url);
@@ -485,21 +469,7 @@ fn fetchSignedJson(
     defer signed.deinit(allocator);
 
     var extra_buf: [4]std.http.Header = undefined;
-    var extra_len: usize = 0;
-    extra_buf[extra_len] = .{ .name = "accept", .value = "application/json" };
-    extra_len += 1;
-    if (signed.amz_date) |*d| {
-        extra_buf[extra_len] = .{ .name = "x-amz-date", .value = d[0..] };
-        extra_len += 1;
-    }
-    if (signed.payload_hash) |*h| {
-        extra_buf[extra_len] = .{ .name = "x-amz-content-sha256", .value = h[0..] };
-        extra_len += 1;
-    }
-    if (signed.session_token) |tok| {
-        extra_buf[extra_len] = .{ .name = "x-amz-security-token", .value = tok };
-        extra_len += 1;
-    }
+    const extra_headers = signed.extraHeaders(&extra_buf, "application/json");
 
     var client: std.http.Client = .{
         .allocator = allocator,
@@ -516,9 +486,9 @@ fn fetchSignedJson(
         .headers = .{
             .authorization = .{ .override = signed.authorization },
         },
-        .extra_headers = extra_buf[0..extra_len],
+        .extra_headers = extra_headers,
         .response_writer = &response_body.writer,
-    }) catch |err| return http_stream.mapFetchError(err);
+    }) catch |err| return http_stream.mapClientError(err);
 
     try http_stream.mapHttpStatus(fetch_result.status);
     return try allocator.dupe(u8, response_body.written());
@@ -566,11 +536,6 @@ fn appendFoundationModelIds(allocator: std.mem.Allocator, ids: *std.ArrayList([]
         const id_val = item.object.get("modelId") orelse continue;
         if (id_val == .string) try appendUniqueString(allocator, ids, id_val.string);
     }
-}
-
-fn isEventStreamContentType(content_type: ?[]const u8) bool {
-    const ct = content_type orelse return false;
-    return std.ascii.startsWithIgnoreCase(std.mem.trimStart(u8, ct, " \t"), "application/vnd.amazon.eventstream");
 }
 
 fn resolveAuth(
@@ -1025,164 +990,149 @@ pub fn encodeConverseRequest(
     defer out.deinit();
 
     var jw: std.json.Stringify = .{ .writer = &out.writer };
-    try writeConverseBody(allocator, &jw, request, max_tokens);
+    jw.beginObject() catch return error.OutOfMemory;
+    try writeConverseSystem(&jw, request.messages);
+    try writeConverseMessages(allocator, &jw, request.messages);
+    jw.objectField("inferenceConfig") catch return error.OutOfMemory;
+    jw.write(.{ .maxTokens = max_tokens }) catch return error.OutOfMemory;
+    if (request.tools.len > 0) try writeConverseTools(&jw, request.tools);
+    jw.endObject() catch return error.OutOfMemory;
     return try allocator.dupe(u8, out.written());
 }
 
-fn writeConverseBody(
+fn writeConverseSystem(jw: *std.json.Stringify, messages: []const Message) error{OutOfMemory}!void {
+    var opened = false;
+    for (messages) |message| {
+        if (message.role != .system or message.content.len == 0) continue;
+        if (!opened) {
+            jw.objectField("system") catch return error.OutOfMemory;
+            jw.beginArray() catch return error.OutOfMemory;
+            opened = true;
+        }
+        jw.write(.{ .text = message.content }) catch return error.OutOfMemory;
+    }
+    if (opened) jw.endArray() catch return error.OutOfMemory;
+}
+
+fn writeConverseMessages(
     allocator: std.mem.Allocator,
     jw: *std.json.Stringify,
-    request: ChatRequest,
-    max_tokens: u32,
+    messages: []const Message,
 ) error{OutOfMemory}!void {
-    jw.beginObject() catch return error.OutOfMemory;
-
-    var has_system = false;
-    for (request.messages) |m| {
-        if (m.role == .system and m.content.len > 0) {
-            has_system = true;
-            break;
-        }
-    }
-    if (has_system) {
-        jw.objectField("system") catch return error.OutOfMemory;
-        jw.beginArray() catch return error.OutOfMemory;
-        for (request.messages) |m| {
-            if (m.role == .system and m.content.len > 0) {
-                jw.beginObject() catch return error.OutOfMemory;
-                jw.objectField("text") catch return error.OutOfMemory;
-                jw.write(m.content) catch return error.OutOfMemory;
-                jw.endObject() catch return error.OutOfMemory;
-            }
-        }
-        jw.endArray() catch return error.OutOfMemory;
-    }
-
     jw.objectField("messages") catch return error.OutOfMemory;
     jw.beginArray() catch return error.OutOfMemory;
-
-    var idx: usize = 0;
-    while (idx < request.messages.len) {
-        const msg = request.messages[idx];
-        if (msg.role == .system) {
-            idx += 1;
-            continue;
-        }
-        if (msg.role == .user or msg.role == .tool) {
-            jw.beginObject() catch return error.OutOfMemory;
-            jw.objectField("role") catch return error.OutOfMemory;
-            jw.write("user") catch return error.OutOfMemory;
-            jw.objectField("content") catch return error.OutOfMemory;
-            jw.beginArray() catch return error.OutOfMemory;
-            while (idx < request.messages.len and (request.messages[idx].role == .user or request.messages[idx].role == .tool)) : (idx += 1) {
-                const cur = request.messages[idx];
-                if (cur.role == .tool) {
-                    jw.beginObject() catch return error.OutOfMemory;
-                    jw.objectField("toolResult") catch return error.OutOfMemory;
-                    jw.beginObject() catch return error.OutOfMemory;
-                    jw.objectField("toolUseId") catch return error.OutOfMemory;
-                    jw.write(cur.tool_call_id orelse "") catch return error.OutOfMemory;
-                    jw.objectField("content") catch return error.OutOfMemory;
-                    jw.beginArray() catch return error.OutOfMemory;
-                    jw.beginObject() catch return error.OutOfMemory;
-                    jw.objectField("text") catch return error.OutOfMemory;
-                    jw.write(if (cur.content.len > 0) cur.content else "ok") catch return error.OutOfMemory;
-                    jw.endObject() catch return error.OutOfMemory;
-                    jw.endArray() catch return error.OutOfMemory;
-                    jw.endObject() catch return error.OutOfMemory;
-                    jw.endObject() catch return error.OutOfMemory;
-                } else {
-                    if (cur.content.len > 0 or cur.images.len == 0) {
-                        jw.write(.{ .text = if (cur.content.len > 0) cur.content else " " }) catch return error.OutOfMemory;
-                    }
-                    for (cur.images) |attachment| {
-                        const encoder = std.base64.standard.Encoder;
-                        const buffer = try allocator.alloc(u8, encoder.calcSize(attachment.bytes.len));
-                        defer allocator.free(buffer);
-                        jw.write(.{ .image = .{
-                            .format = @tagName(attachment.format),
-                            .source = .{ .bytes = encoder.encode(buffer, attachment.bytes) },
-                        } }) catch return error.OutOfMemory;
-                    }
+    var index: usize = 0;
+    while (index < messages.len) {
+        switch (messages[index].role) {
+            .system => index += 1,
+            .assistant => {
+                try writeConverseAssistant(allocator, jw, messages[index]);
+                index += 1;
+            },
+            .user, .tool => {
+                var end = index + 1;
+                while (end < messages.len) : (end += 1) {
+                    const role = messages[end].role;
+                    if (role != .user and role != .tool) break;
                 }
-            }
-            jw.endArray() catch return error.OutOfMemory;
-            jw.endObject() catch return error.OutOfMemory;
-            continue;
+                try writeConverseUserRun(allocator, jw, messages[index..end]);
+                index = end;
+            },
         }
-
-        jw.beginObject() catch return error.OutOfMemory;
-        jw.objectField("role") catch return error.OutOfMemory;
-        jw.write("assistant") catch return error.OutOfMemory;
-        jw.objectField("content") catch return error.OutOfMemory;
-        jw.beginArray() catch return error.OutOfMemory;
-        var wrote_block = false;
-        if (msg.content.len > 0) {
-            jw.beginObject() catch return error.OutOfMemory;
-            jw.objectField("text") catch return error.OutOfMemory;
-            jw.write(msg.content) catch return error.OutOfMemory;
-            jw.endObject() catch return error.OutOfMemory;
-            wrote_block = true;
-        }
-        for (msg.tool_calls) |tc| {
-            jw.beginObject() catch return error.OutOfMemory;
-            jw.objectField("toolUse") catch return error.OutOfMemory;
-            jw.beginObject() catch return error.OutOfMemory;
-            jw.objectField("toolUseId") catch return error.OutOfMemory;
-            jw.write(tc.id) catch return error.OutOfMemory;
-            jw.objectField("name") catch return error.OutOfMemory;
-            jw.write(tc.name) catch return error.OutOfMemory;
-            jw.objectField("input") catch return error.OutOfMemory;
-            try writeJsonObjectOrEmpty(allocator, jw, tc.arguments);
-            jw.endObject() catch return error.OutOfMemory;
-            jw.endObject() catch return error.OutOfMemory;
-            wrote_block = true;
-        }
-        if (!wrote_block) {
-            jw.beginObject() catch return error.OutOfMemory;
-            jw.objectField("text") catch return error.OutOfMemory;
-            jw.write(" ") catch return error.OutOfMemory;
-            jw.endObject() catch return error.OutOfMemory;
-        }
-        jw.endArray() catch return error.OutOfMemory;
-        jw.endObject() catch return error.OutOfMemory;
-        idx += 1;
     }
     jw.endArray() catch return error.OutOfMemory;
+}
 
-    jw.objectField("inferenceConfig") catch return error.OutOfMemory;
+fn writeConverseUserRun(
+    allocator: std.mem.Allocator,
+    jw: *std.json.Stringify,
+    messages: []const Message,
+) error{OutOfMemory}!void {
     jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("maxTokens") catch return error.OutOfMemory;
-    jw.write(max_tokens) catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-
-    if (request.tools.len > 0) {
-        jw.objectField("toolConfig") catch return error.OutOfMemory;
-        jw.beginObject() catch return error.OutOfMemory;
-        jw.objectField("tools") catch return error.OutOfMemory;
-        jw.beginArray() catch return error.OutOfMemory;
-        for (request.tools) |tool| {
-            jw.beginObject() catch return error.OutOfMemory;
-            jw.objectField("toolSpec") catch return error.OutOfMemory;
-            jw.beginObject() catch return error.OutOfMemory;
-            jw.objectField("name") catch return error.OutOfMemory;
-            jw.write(tool.name) catch return error.OutOfMemory;
-            jw.objectField("description") catch return error.OutOfMemory;
-            jw.write(tool.description) catch return error.OutOfMemory;
-            jw.objectField("inputSchema") catch return error.OutOfMemory;
-            jw.beginObject() catch return error.OutOfMemory;
-            jw.objectField("json") catch return error.OutOfMemory;
-            jw.beginWriteRaw() catch return error.OutOfMemory;
-            jw.writer.writeAll(tool.parameters_json) catch return error.OutOfMemory;
-            jw.endWriteRaw();
-            jw.endObject() catch return error.OutOfMemory;
-            jw.endObject() catch return error.OutOfMemory;
-            jw.endObject() catch return error.OutOfMemory;
+    jw.objectField("role") catch return error.OutOfMemory;
+    jw.write("user") catch return error.OutOfMemory;
+    jw.objectField("content") catch return error.OutOfMemory;
+    jw.beginArray() catch return error.OutOfMemory;
+    for (messages) |message| {
+        if (message.role == .tool) {
+            const text = if (message.content.len > 0) message.content else "ok";
+            jw.write(.{ .toolResult = .{
+                .toolUseId = message.tool_call_id orelse "",
+                .content = .{.{ .text = text }},
+            } }) catch return error.OutOfMemory;
+            continue;
         }
-        jw.endArray() catch return error.OutOfMemory;
+        if (message.content.len > 0 or message.images.len == 0) {
+            const text = if (message.content.len > 0) message.content else " ";
+            jw.write(.{ .text = text }) catch return error.OutOfMemory;
+        }
+        for (message.images) |attachment| {
+            const encoder = std.base64.standard.Encoder;
+            const buffer = try allocator.alloc(u8, encoder.calcSize(attachment.bytes.len));
+            defer allocator.free(buffer);
+            jw.write(.{ .image = .{
+                .format = @tagName(attachment.format),
+                .source = .{ .bytes = encoder.encode(buffer, attachment.bytes) },
+            } }) catch return error.OutOfMemory;
+        }
+    }
+    jw.endArray() catch return error.OutOfMemory;
+    jw.endObject() catch return error.OutOfMemory;
+}
+
+fn writeConverseAssistant(
+    allocator: std.mem.Allocator,
+    jw: *std.json.Stringify,
+    message: Message,
+) error{OutOfMemory}!void {
+    jw.beginObject() catch return error.OutOfMemory;
+    jw.objectField("role") catch return error.OutOfMemory;
+    jw.write("assistant") catch return error.OutOfMemory;
+    jw.objectField("content") catch return error.OutOfMemory;
+    jw.beginArray() catch return error.OutOfMemory;
+    if (message.content.len > 0 or message.tool_calls.len == 0) {
+        const text = if (message.content.len > 0) message.content else " ";
+        jw.write(.{ .text = text }) catch return error.OutOfMemory;
+    }
+    for (message.tool_calls) |call| {
+        jw.beginObject() catch return error.OutOfMemory;
+        jw.objectField("toolUse") catch return error.OutOfMemory;
+        jw.beginObject() catch return error.OutOfMemory;
+        jw.objectField("toolUseId") catch return error.OutOfMemory;
+        jw.write(call.id) catch return error.OutOfMemory;
+        jw.objectField("name") catch return error.OutOfMemory;
+        jw.write(call.name) catch return error.OutOfMemory;
+        jw.objectField("input") catch return error.OutOfMemory;
+        try writeJsonObjectOrEmpty(allocator, jw, call.arguments);
+        jw.endObject() catch return error.OutOfMemory;
         jw.endObject() catch return error.OutOfMemory;
     }
+    jw.endArray() catch return error.OutOfMemory;
+    jw.endObject() catch return error.OutOfMemory;
+}
 
+fn writeConverseTools(jw: *std.json.Stringify, tools: []const provider_mod.ToolDefinition) error{OutOfMemory}!void {
+    jw.objectField("toolConfig") catch return error.OutOfMemory;
+    jw.beginObject() catch return error.OutOfMemory;
+    jw.objectField("tools") catch return error.OutOfMemory;
+    jw.beginArray() catch return error.OutOfMemory;
+    for (tools) |tool| {
+        jw.beginObject() catch return error.OutOfMemory;
+        jw.objectField("toolSpec") catch return error.OutOfMemory;
+        jw.beginObject() catch return error.OutOfMemory;
+        jw.objectField("name") catch return error.OutOfMemory;
+        jw.write(tool.name) catch return error.OutOfMemory;
+        jw.objectField("description") catch return error.OutOfMemory;
+        jw.write(tool.description) catch return error.OutOfMemory;
+        jw.objectField("inputSchema") catch return error.OutOfMemory;
+        jw.beginObject() catch return error.OutOfMemory;
+        jw.objectField("json") catch return error.OutOfMemory;
+        jw.print("{s}", .{tool.parameters_json}) catch return error.OutOfMemory;
+        jw.endObject() catch return error.OutOfMemory;
+        jw.endObject() catch return error.OutOfMemory;
+        jw.endObject() catch return error.OutOfMemory;
+    }
+    jw.endArray() catch return error.OutOfMemory;
     jw.endObject() catch return error.OutOfMemory;
 }
 
@@ -1193,9 +1143,7 @@ fn writeJsonObjectOrEmpty(allocator: std.mem.Allocator, jw: *std.json.Stringify,
         if (parsed) |p| {
             defer p.deinit();
             if (p.value == .object) {
-                jw.beginWriteRaw() catch return error.OutOfMemory;
-                jw.writer.writeAll(trimmed) catch return error.OutOfMemory;
-                jw.endWriteRaw();
+                jw.print("{s}", .{trimmed}) catch return error.OutOfMemory;
                 return;
             }
         }
@@ -2096,4 +2044,33 @@ test "Bedrock Converse keeps user images alongside merged tool results with raw 
     const webp = parts[3].object.get("image").?.object;
     try std.testing.expectEqualStrings("webp", webp.get("format").?.string);
     try std.testing.expectEqualStrings("AP8=", webp.get("source").?.object.get("bytes").?.string);
+}
+
+test "Converse keeps system boundaries between user runs and preserves raw tool JSON" {
+    const allocator = std.testing.allocator;
+    const messages = [_]Message{
+        .{ .role = .user, .content = "" },
+        .{ .role = .system, .content = "rules" },
+        .{ .role = .tool, .content = "" },
+        .{ .role = .assistant, .content = "", .tool_calls = &.{.{
+            .id = @constCast("call"),
+            .name = @constCast("tool"),
+            .arguments = @constCast("  { \"key\": true }  "),
+        }} },
+        .{ .role = .assistant, .content = "" },
+    };
+    const body = try encodeConverseRequest(allocator, .{
+        .messages = &messages,
+        .tools = &.{.{ .name = "tool", .description = "desc", .parameters_json = "{ \"type\": \"object\" }" }},
+    }, 1024);
+    defer allocator.free(body);
+    try std.testing.expectEqualStrings(
+        "{\"system\":[{\"text\":\"rules\"}],\"messages\":[" ++
+            "{\"role\":\"user\",\"content\":[{\"text\":\" \"}]}," ++
+            "{\"role\":\"user\",\"content\":[{\"toolResult\":{\"toolUseId\":\"\",\"content\":[{\"text\":\"ok\"}]}}]}," ++
+            "{\"role\":\"assistant\",\"content\":[{\"toolUse\":{\"toolUseId\":\"call\",\"name\":\"tool\",\"input\":{ \"key\": true }}}]}," ++
+            "{\"role\":\"assistant\",\"content\":[{\"text\":\" \"}]}],\"inferenceConfig\":{\"maxTokens\":1024}," ++
+            "\"toolConfig\":{\"tools\":[{\"toolSpec\":{\"name\":\"tool\",\"description\":\"desc\",\"inputSchema\":{\"json\":{ \"type\": \"object\" }}}}]}}",
+        body,
+    );
 }

@@ -1,5 +1,6 @@
 const std = @import("std");
 const http_stream = @import("http_stream.zig");
+const model_catalog = @import("model_catalog.zig");
 const provider_mod = @import("provider.zig");
 
 const ChatProvider = provider_mod.ChatProvider;
@@ -74,7 +75,7 @@ pub const OpenAiCompatProvider = struct {
             if (request.error_detail) |d| {
                 d.setFmt("could not reach {s} ({s})", .{ self.config.base_url, @errorName(err) });
             }
-            return http_stream.mapFetchError(err);
+            return http_stream.mapClientError(err);
         };
         const elapsed_ms = provider_mod.elapsedMsSince(io, started_at);
 
@@ -115,7 +116,7 @@ pub const OpenAiCompatProvider = struct {
             },
         }) catch |err| {
             if (error_detail) |d| d.setFmt("could not reach {s} ({s})", .{ self.config.base_url, @errorName(err) });
-            return http_stream.mapRequestError(err);
+            return http_stream.mapClientError(err);
         };
         defer req.deinit();
 
@@ -124,10 +125,10 @@ pub const OpenAiCompatProvider = struct {
         var redirect_buf: [4096]u8 = undefined;
         var http_response = req.receiveHead(&redirect_buf) catch |err| {
             if (error_detail) |d| d.setFmt("could not read response from {s} ({s})", .{ self.config.base_url, @errorName(err) });
-            return http_stream.mapReceiveHeadError(err);
+            return http_stream.mapClientError(err);
         };
         try http_stream.checkHttpResponseStatus(allocator, &http_response, error_detail, auth_hint);
-        const is_event_stream = http_stream.isEventStreamContentType(http_response.head.content_type);
+        const is_event_stream = http_stream.contentTypeStartsWith(http_response.head.content_type, "text/event-stream");
 
         var body_reader: http_stream.BodyReader = undefined;
         const reader = try body_reader.init(allocator, &http_response);
@@ -190,7 +191,7 @@ pub const OpenAiCompatProvider = struct {
                 .{ .name = "accept", .value = "application/json" },
             },
             .response_writer = &response_body.writer,
-        }) catch |err| return http_stream.mapFetchError(err);
+        }) catch |err| return http_stream.mapClientError(err);
 
         try http_stream.mapHttpStatus(fetch_result.status);
         return parseModelsResponse(allocator, response_body.written());
@@ -220,22 +221,7 @@ pub fn modelsUrl(allocator: std.mem.Allocator, base_url: []const u8) error{OutOf
 pub fn parseModelsResponse(allocator: std.mem.Allocator, body: []const u8) ChatProvider.Error![][]u8 {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return error.InvalidResponse;
     defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidResponse;
-    const data = parsed.value.object.get("data") orelse return error.InvalidResponse;
-    if (data != .array) return error.InvalidResponse;
-
-    var ids: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (ids.items) |id| allocator.free(id);
-        ids.deinit(allocator);
-    }
-    for (data.array.items) |item| {
-        if (item != .object) continue;
-        const id_val = item.object.get("id") orelse continue;
-        if (id_val != .string or id_val.string.len == 0) continue;
-        try ids.append(allocator, try allocator.dupe(u8, id_val.string));
-    }
-    return try ids.toOwnedSlice(allocator);
+    return model_catalog.collectModelIds(allocator, parsed.value, "data", &.{"id"});
 }
 
 pub fn encodeChatRequest(
