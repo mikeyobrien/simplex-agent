@@ -316,6 +316,7 @@ pub const WorkSnapshot = struct {
     lineage_root_id: ?[]const u8 = null,
     chain_depth: u32 = 0,
     workflow: WorkflowSpec = .{},
+    watch_evidence: ?[]u8 = null,
     title: []u8,
     goal: []u8,
     recipient_kind: RecipientKind,
@@ -341,6 +342,7 @@ pub const WorkSnapshot = struct {
         if (self.parent_id) |p| allocator.free(p);
         if (self.lineage_root_id) |id| allocator.free(id);
         self.workflow.deinit(allocator);
+        if (self.watch_evidence) |evidence| allocator.free(evidence);
         allocator.free(self.title);
         allocator.free(self.goal);
         if (self.recipient_job_id) |r| allocator.free(r);
@@ -681,6 +683,9 @@ const JobRecord = struct {
     settled_order: ?u64 = null,
     settled_failed: bool = false,
     soft_budget_warned: bool = false,
+    last_probe_index: ?usize = null,
+    last_probe_baseline_index: ?usize = null,
+    last_probe_evidence_index: ?usize = null,
     overdue_ms: ?i64 = null,
     cap_blocker: ?CapKind = null,
     pre_overdue_attention: ?AttentionTier = null,
@@ -1319,6 +1324,10 @@ pub const Store = struct {
             const trigger = wake.trigger;
             if (trigger.idle_for_ms) |idle| if (idle < 0) return error.InvalidIdlePolicy;
             if (trigger.max_defer_ms) |limit| if (limit < 0) return error.InvalidIdlePolicy;
+            if (trigger.watch) |watch| {
+                if (watch.cmd.len == 0 or std.mem.indexOfScalar(u8, watch.cmd, 0) != null or
+                    watch.interval_ms <= 0 or watch.timeout_ms <= 0 or watch.probe_timeout_ms == 0) return error.InvalidWatchProbe;
+            }
             if (trigger.barrier) |barrier| {
                 if (barrier.after.len == 0 or barrier.after.len > max_barrier_dependencies) return error.InvalidWakeBarrier;
                 for (barrier.after) |id| {
@@ -1504,38 +1513,87 @@ pub const Store = struct {
 
     fn evaluateWakeLocked(self: *Store, job: *JobRecord, last_activity_ms: ?i64, tick: *WakeTick) !bool {
         const trigger = job.workflow.wake.?.trigger;
+        if (trigger.watch) |watch| {
+            const deadline = watchDeadline(job, watch);
+            if (deadline <= tick.now_ms) return self.fireWatchLocked(job, tick.now_ms, "watch_timeout", null);
+            tick.consider(deadline);
+        }
+        const conditions = try self.wakePreconditionsLocked(job, last_activity_ms, tick);
+        const first = switch (conditions) {
+            .waiting => return false,
+            .dropped => return true,
+            .eligible => |dependency| dependency,
+        };
+        if (trigger.watch != null) {
+            if (lastProbe(job)) |previous| {
+                if (previous.match) |match| return self.fireWatchLocked(job, tick.now_ms, @tagName(match), first);
+                if (previous.next_probe_ms > tick.now_ms) tick.consider(previous.next_probe_ms);
+            }
+            return false;
+        }
+        if (!try self.checkActiveBudgetLocked(job, tick.now_ms, false)) return true;
+        return self.publishWakeLocked(job, tick.now_ms, .{
+            .reason = if (trigger.barrier != null) "Dependency barrier settled" else if (trigger.ladder != null) "Soak checkpoint due" else "Scheduled wake due",
+        }, first);
+    }
+
+    fn publishWakeLocked(self: *Store, job: *JobRecord, now_ms: i64, wake: @FieldType(WorkflowEvent, "wake_fired"), dependency: ?*const JobRecord) !bool {
+        const trigger = job.workflow.wake.?.trigger;
+        var outcomes: [max_barrier_dependencies][]const u8 = undefined;
+        var count: usize = 0;
+        defer for (outcomes[0..count]) |outcome| self.allocator.free(outcome);
+        if (trigger.barrier != null and dependency != null) {
+            const barrier = trigger.barrier.?;
+            for (barrier.after[0..@min(barrier.after.len, outcomes.len)]) |id| {
+                const dep = &self.jobs.items[self.findJobIndexLocked(id).?];
+                outcomes[count] = try self.formatDependencyOutcomeLocked(dep);
+                count += 1;
+            }
+        }
+        var payload = wake;
+        if (trigger.barrier != null and trigger.barrier.?.mode == .any) {
+            payload.dependency_id = if (dependency) |dep| dep.id else null;
+        }
+        payload.dependency_outcomes = outcomes[0..count];
+        try self.publishWorkflowEventLocked(job, .{ .wake_fired = payload }, now_ms, true, null);
+        return true;
+    }
+
+    const WakePreconditions = union(enum) { waiting, dropped, eligible: ?*const JobRecord };
+
+    fn wakePreconditionsLocked(self: *Store, job: *JobRecord, last_activity_ms: ?i64, tick: *WakeTick) !WakePreconditions {
+        const trigger = job.workflow.wake.?.trigger;
         var eligible_at = @max(job.created_at_ms, trigger.run_after_ms orelse job.created_at_ms);
         var first: ?*const JobRecord = null;
         var all_settled_at = eligible_at;
         if (trigger.barrier) |barrier| {
             var settled: usize = 0;
             for (barrier.after) |id| {
-                const dep = &self.jobs.items[self.findJobIndexLocked(id) orelse return false];
+                const dep = &self.jobs.items[self.findJobIndexLocked(id) orelse return .waiting];
                 if (dep.settled_failed and barrier.on_dependency_failed == .cancel) {
                     const reason = try std.fmt.allocPrint(self.allocator, "Dependency {s} failed or was cancelled", .{dep.id});
                     defer self.allocator.free(reason);
                     try self.publishWorkflowEventLocked(job, .{ .wake_disposition = .{ .action = .drop, .reason = reason } }, tick.now_ms, true, null);
-                    return true;
+                    return .dropped;
                 }
                 const order = dep.settled_order orelse continue;
                 settled += 1;
                 all_settled_at = @max(all_settled_at, dep.settled_at_ms);
                 if (first == null or order < first.?.settled_order.?) first = dep;
             }
-            if (first == null or (barrier.mode == .all and settled != barrier.after.len)) return false;
+            if (first == null or (barrier.mode == .all and settled != barrier.after.len)) return .waiting;
             eligible_at = if (barrier.mode == .all) all_settled_at else @max(eligible_at, first.?.settled_at_ms);
         }
         if (trigger.ladder) |rung| {
             if (rung.rung_index > 0) {
-                const prior = self.previousRungLocked(rung) orelse return false;
-                if (!ladderRungHealthy(prior)) return false;
+                const prior = self.previousRungLocked(rung) orelse return .waiting;
+                if (!ladderRungHealthy(prior)) return .waiting;
                 eligible_at = @max(eligible_at, prior.settled_at_ms);
             }
         }
-        if (trigger.watch != null) return false;
         if (eligible_at > tick.now_ms) {
             tick.consider(eligible_at);
-            return false;
+            return .waiting;
         }
         switch (trigger.idle_policy) {
             .any => {},
@@ -1544,28 +1602,121 @@ pub const Store = struct {
                 if (trigger.max_defer_ms) |limit| idle_at = @min(idle_at, eligible_at +| limit);
                 if (idle_at > tick.now_ms) {
                     tick.consider(idle_at);
-                    return false;
+                    return .waiting;
                 }
             },
-            .when_active => if ((last_activity_ms orelse return false) < eligible_at) return false,
+            .when_active => if ((last_activity_ms orelse return .waiting) < eligible_at) return .waiting,
         }
-        if (!try self.checkActiveBudgetLocked(job, tick.now_ms, false)) return true;
-        var outcomes: [max_barrier_dependencies][]const u8 = undefined;
-        var count: usize = 0;
-        defer for (outcomes[0..count]) |outcome| self.allocator.free(outcome);
-        if (trigger.barrier) |barrier| {
-            for (barrier.after[0..@min(barrier.after.len, outcomes.len)]) |id| {
-                const dep = &self.jobs.items[self.findJobIndexLocked(id).?];
-                outcomes[count] = try self.formatDependencyOutcomeLocked(dep);
-                count += 1;
+        return .{ .eligible = first };
+    }
+
+    pub const WatchWork = struct {
+        arena: std.heap.ArenaAllocator,
+        id: []const u8,
+        rev: u64,
+        boundary: isolation.Boundary,
+        target: ?isolation.Target,
+        spec: WatchProbeSpec,
+        deadline_ms: i64,
+
+        pub fn deinit(self: *WatchWork) void {
+            self.arena.deinit();
+        }
+    };
+
+    const ProbeRecord = @FieldType(WorkflowEvent, "wake_probe");
+
+    fn watchDeadline(job: *const JobRecord, watch: WatchProbeSpec) i64 {
+        return job.created_at_ms +| watch.timeout_ms;
+    }
+
+    fn lastProbe(job: *const JobRecord) ?ProbeRecord {
+        const index = job.last_probe_index orelse return null;
+        return job.events.items[index].workflow.?.wake_probe;
+    }
+
+    pub fn claimDueWatch(self: *Store, last_activity_ms: ?i64, filter: ClaimFilter) !?WatchWork {
+        if (!self.is_scheduler_owner) return null;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var tick: WakeTick = .{ .now_ms = self.nowMs() };
+        for (self.jobs.items) |*job| {
+            if (job.state != .scheduled or !job.authorized) continue;
+            const watch = job.workflow.wake.?.trigger.watch orelse continue;
+            const deadline = watchDeadline(job, watch);
+            if (tick.now_ms >= deadline) continue;
+            if (lastProbe(job)) |previous| {
+                if (previous.next_probe_ms > tick.now_ms or previous.match != null) continue;
+            }
+            if (!filter.accept(filter.ctx, job.id, job.boundary.spec())) continue;
+            switch (try self.wakePreconditionsLocked(job, last_activity_ms, &tick)) {
+                .waiting => continue,
+                .dropped => {
+                    self.bumpVersion();
+                    continue;
+                },
+                .eligible => {},
+            }
+            if (!try self.checkActiveBudgetLocked(job, tick.now_ms, false)) continue;
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            errdefer arena.deinit();
+            const alloc = arena.allocator();
+            const id = try alloc.dupe(u8, job.id);
+            const boundary = try job.boundary.clone(alloc);
+            const target = if (job.target) |value| try value.clone(alloc) else null;
+            var spec = watch;
+            spec.cmd = try alloc.dupe(u8, watch.cmd);
+            return .{ .arena = arena, .id = id, .rev = job.rev, .boundary = boundary, .target = target, .spec = spec, .deadline_ms = deadline };
+        }
+        return null;
+    }
+
+    pub fn isWatchCurrent(self: *Store, work: WatchWork) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const job = &self.jobs.items[self.findJobIndexLocked(work.id) orelse return false];
+        return job.state == .scheduled and job.authorized and job.rev == work.rev and self.nowMs() < work.deadline_ms;
+    }
+
+    pub fn finishWatch(self: *Store, work: WatchWork, result: ProbeRecord) !bool {
+        if (!self.is_scheduler_owner) return false;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const job = &self.jobs.items[self.findJobIndexLocked(work.id) orelse return false];
+        if (job.state != .scheduled or !job.authorized or job.rev != work.rev) return false;
+        const now_ms = self.nowMs();
+        if (!try self.checkActiveBudgetLocked(job, now_ms, false)) return true;
+        var probe = result;
+        probe.probe_count = (if (lastProbe(job)) |last| last.probe_count else @as(u64, 0)) +| 1;
+        probe.next_probe_ms = now_ms +| @max(work.spec.interval_ms, WatchProbeSpec.min_interval_ms);
+        if (!probe.timed_out and probe.execution_error == null) {
+            const baseline = if (job.last_probe_baseline_index) |index| job.events.items[index].workflow.?.wake_probe else null;
+            const exit_changed = if (baseline) |last| probe.exit_code != last.exit_code else false;
+            const output_changed = if (baseline) |last| !std.mem.eql(u8, last.output_hash orelse "", probe.output_hash orelse "") else false;
+            probe.changed = exit_changed or output_changed;
+            if (now_ms < work.deadline_ms) {
+                if (work.spec.expect_exit != null and probe.exit_code == work.spec.expect_exit) {
+                    probe.match = .watch_expect_exit;
+                } else if (work.spec.on_change_only and exit_changed) {
+                    probe.match = .watch_exit_changed;
+                } else if (work.spec.on_change_only and output_changed) {
+                    probe.match = .watch_output_changed;
+                }
+            }
+            if (job.last_probe_evidence_index) |index| {
+                const last_evidence = job.events.items[index].workflow.?.wake_probe;
+                if (!last_evidence.timed_out and baseline != null and !probe.changed and probe.match == null) probe.evidence = null;
             }
         }
-        try self.publishWorkflowEventLocked(job, .{ .wake_fired = .{
-            .reason = if (trigger.barrier != null) "Dependency barrier settled" else if (trigger.ladder != null) "Soak checkpoint due" else "Scheduled wake due",
-            .dependency_id = if (trigger.barrier != null and trigger.barrier.?.mode == .any) first.?.id else null,
-            .dependency_outcomes = outcomes[0..count],
-        } }, tick.now_ms, true, null);
+        try self.publishWorkflowEventLocked(job, .{ .wake_probe = probe }, now_ms, true, null);
+        self.bumpVersion();
         return true;
+    }
+
+    fn fireWatchLocked(self: *Store, job: *JobRecord, now_ms: i64, reason: []const u8, dependency: ?*const JobRecord) !bool {
+        if (!try self.checkActiveBudgetLocked(job, now_ms, false)) return true;
+        const evidence = if (job.last_probe_evidence_index) |index| job.events.items[index].workflow.?.wake_probe.evidence else null;
+        return self.publishWakeLocked(job, now_ms, .{ .reason = reason, .watch_evidence = evidence }, dependency);
     }
 
     fn ladderRungHealthy(prior: *const JobRecord) bool {
@@ -1883,6 +2034,12 @@ pub const Store = struct {
                 job.workflow.attention = .interrupting;
                 self.setJobStateLocked(job, .needs_you, now_ms);
             },
+            .wake_probe => |probe| {
+                const index = job.events.items.len;
+                job.last_probe_index = index;
+                if (!probe.timed_out and probe.execution_error == null and probe.exit_code != null and probe.output_hash != null) job.last_probe_baseline_index = index;
+                if (probe.evidence != null) job.last_probe_evidence_index = index;
+            },
             .soft_budget_warned => job.soft_budget_warned = true,
             .gate_retry => {
                 job.rev += 1;
@@ -1964,6 +2121,11 @@ pub const Store = struct {
         return true;
     }
 
+    fn canPrepareBoundary(job: *const JobRecord) bool {
+        if (job.state == .running) return true;
+        return job.state == .scheduled and job.workflow.wake != null and job.workflow.wake.?.trigger.watch != null;
+    }
+
     pub fn beginBoundaryPrepare(self: *Store, id: []const u8, rev: u64) !u64 {
         if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
@@ -1971,7 +2133,7 @@ pub const Store = struct {
 
         const idx = self.findJobIndexLocked(id) orelse return error.DelegationUnavailable;
         const job = &self.jobs.items[idx];
-        if (!job.authorized or job.state != .running or job.rev != rev) return error.StaleWorkTarget;
+        if (!job.authorized or !canPrepareBoundary(job) or job.rev != rev) return error.StaleWorkTarget;
         if (job.boundary.kind == .shared or job.boundary.kind == .readonly) return error.BoundaryNeedsNoPreparation;
         switch (job.boundary.status) {
             .prepared, .preparing => return job.boundary.generation,
@@ -2202,7 +2364,8 @@ pub const Store = struct {
             }
         }
 
-        if (wakeFired(j)) |wake| {
+        const fired = wakeFired(j);
+        if (fired) |wake| {
             for (wake.dependency_outcomes) |outcome| {
                 try child_outcomes.ensureUnusedCapacity(self.allocator, 1);
                 child_outcomes.appendAssumeCapacity(try self.allocator.dupe(u8, outcome));
@@ -2233,7 +2396,11 @@ pub const Store = struct {
         const workflow = try j.workflow.clone(self.allocator);
         errdefer workflow.deinit(self.allocator);
 
+        const watch_evidence = if (fired) |wake| if (wake.watch_evidence) |evidence| try self.allocator.dupe(u8, evidence) else null else null;
+        errdefer if (watch_evidence) |evidence| self.allocator.free(evidence);
+
         return .{
+            .watch_evidence = watch_evidence,
             .model_name = model_name,
             .reasoning_effort = j.reasoning_effort,
             .id = try self.allocator.dupe(u8, j.id),
@@ -2880,6 +3047,8 @@ pub const Store = struct {
             const fired = wakeFired(j) orelse return null;
             break :blk try std.json.Stringify.valueAlloc(allocator, .{
                 .kind = "scheduled_wake",
+                .authority = "advisory",
+                .watch_evidence = fired.watch_evidence,
                 .reference = reference,
                 .trigger = fired.reason,
                 .dependency_id = fired.dependency_id,
@@ -3829,7 +3998,7 @@ pub const Store = struct {
             const parsed_runtime = try parseField(?isolation.Boundary.Runtime, self.allocator, obj, "runtime");
             defer parsed_runtime.deinit();
             if (std.mem.eql(u8, rec_kind, "boundary_prepare_intent")) {
-                if (job.state != .running or job.boundary.kind == .shared or job.boundary.kind == .readonly or
+                if (!canPrepareBoundary(job) or job.boundary.kind == .shared or job.boundary.kind == .readonly or
                     (job.boundary.status != .unprepared and job.boundary.status != .released) or
                     generation == 0 or generation - 1 != job.boundary.generation or parsed_runtime.value != null) return error.CorruptDelegationStore;
                 job.boundary.generation = generation;

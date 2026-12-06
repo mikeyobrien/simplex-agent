@@ -36,16 +36,17 @@ pub const Host = struct {
     }
 
     fn runtime(self: Host, profile_config: Profile, argv: []const []const u8, cancelled: *const std.atomic.Value(bool), stdin: ?[]const u8, timeout_ms: u64, idle_timeout_ms: u64) !bash.BashResult {
+        return self.runRuntime(profile_config, argv, cancelled, .{ .stdin_data = stdin, .timeout_ms = timeout_ms, .idle_timeout_ms = idle_timeout_ms });
+    }
+
+    fn runRuntime(self: Host, profile_config: Profile, argv: []const []const u8, cancelled: *const std.atomic.Value(bool), options: bash.BashOptions) !bash.BashResult {
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(self.allocator);
         try args.append(self.allocator, profile_config.runtime);
         try args.appendSlice(self.allocator, argv);
-        return bash.runArgv(self.allocator, self.io, args.items, cancelled, .{
-            .environ_map = self.environ_map,
-            .stdin_data = stdin,
-            .timeout_ms = timeout_ms,
-            .idle_timeout_ms = idle_timeout_ms,
-        });
+        var opts = options;
+        opts.environ_map = self.environ_map;
+        return bash.runArgv(self.allocator, self.io, args.items, cancelled, opts);
     }
 
     fn git(self: Host, dir: []const u8, argv: []const []const u8, stdin: ?[]const u8) ![]u8 {
@@ -232,13 +233,22 @@ pub fn probe(host: Host, profile_config: Profile, id: []const u8, timeout_ms: u6
 }
 
 pub fn exec(self: Container, cwd: []const u8, argv: []const []const u8, cancelled: *const std.atomic.Value(bool), stdin: ?[]const u8, timeout_ms: u64, idle_timeout_ms: u64) !bash.BashResult {
+    return self.execWithCapture(cwd, argv, cancelled, stdin, timeout_ms, idle_timeout_ms, null);
+}
+
+pub fn execWithCapture(self: Container, cwd: []const u8, argv: []const []const u8, cancelled: *const std.atomic.Value(bool), stdin: ?[]const u8, timeout_ms: u64, idle_timeout_ms: u64, blob_workspace: ?Dir) !bash.BashResult {
     var args: std.ArrayList([]const u8) = .empty;
     defer args.deinit(self.host.allocator);
     try args.appendSlice(self.host.allocator, &.{ "exec", "--workdir", cwd });
     if (stdin != null) try args.append(self.host.allocator, "--interactive");
     try args.append(self.host.allocator, self.id);
     try args.appendSlice(self.host.allocator, argv);
-    return self.host.runtime(self.profile, args.items, cancelled, stdin, timeout_ms, idle_timeout_ms);
+    return self.host.runRuntime(self.profile, args.items, cancelled, .{
+        .stdin_data = stdin,
+        .timeout_ms = timeout_ms,
+        .idle_timeout_ms = idle_timeout_ms,
+        .blob_workspace = blob_workspace,
+    });
 }
 
 pub fn checked(self: Container, cwd: []const u8, argv: []const []const u8, stdin: ?[]const u8) ![]u8 {

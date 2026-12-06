@@ -65,6 +65,32 @@ pub fn execute(container: Container, code: []const u8, execution: Execution) cod
     };
 }
 
+pub fn runCommand(container: Container, command: []const u8, cancelled: *const Cancel, timeout_ms: u64) !bash.BashResult {
+    const blobs = container.host.state_dir orelse return error.ArtifactStoreUnavailable;
+    return runAttached(container, &.{ "/bin/bash", "-c", command }, cancelled, null, timeout_ms, 0, blobs);
+}
+
+fn runAttached(container: Container, argv: []const []const u8, cancelled: *const Cancel, stdin: ?[]const u8, timeout_ms: u64, idle_timeout_ms: u64, blobs: ?std.Io.Dir) !bash.BashResult {
+    if (cancelled.load(.acquire)) return error.Cancelled;
+    const result = container.execWithCapture(container.cwd, argv, cancelled, stdin, timeout_ms, idle_timeout_ms, blobs) catch |err| {
+        if (err == error.Cancelled) {
+            if (!container.stop()) return error.BashOutcomeUnknown;
+            return error.Cancelled;
+        }
+        if (err == error.OutOfMemory) return err;
+        return error.BashOutcomeUnknown;
+    };
+    errdefer result.deinit(container.host.allocator);
+    if (result.timed_out) {
+        if (!container.stop()) return error.BashOutcomeUnknown;
+        if (cancelled.load(.acquire)) return error.Cancelled;
+        container.restart() catch return error.BashOutcomeUnknown;
+    } else if (result.exit_code == 125) {
+        return error.BashOutcomeUnknown;
+    }
+    return result;
+}
+
 const Context = struct {
     container: Container,
     execution: Execution,
@@ -185,19 +211,7 @@ const Context = struct {
     }
 
     fn run(self: *Context, argv: []const []const u8, stdin: ?[]const u8, timeout_ms: u64, idle_timeout_ms: u64) !bash.BashResult {
-        const result = self.container.exec(self.container.cwd, argv, self.execution.cancelled, stdin, timeout_ms, idle_timeout_ms) catch |err| {
-            if (err == error.OutOfMemory or err == error.Cancelled) return err;
-            return error.BashOutcomeUnknown;
-        };
-        errdefer result.deinit(self.container.host.allocator);
-        if (result.timed_out) {
-            if (!self.container.stop()) return error.BashOutcomeUnknown;
-            if (self.execution.cancelled.load(.acquire)) return error.Cancelled;
-            self.container.restart() catch return error.BashOutcomeUnknown;
-        } else if (result.exit_code == 125) {
-            return error.BashOutcomeUnknown;
-        }
-        return result;
+        return runAttached(self.container, argv, self.execution.cancelled, stdin, timeout_ms, idle_timeout_ms, null);
     }
 
     fn runBash(self: *Context, args: []const std.json.Value) ![]u8 {

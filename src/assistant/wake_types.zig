@@ -172,19 +172,28 @@ pub const WorkflowSpec = struct {
 pub const WakeDisposition = enum { run_now, snooze, drop, ladder_cancelled, cap_tripped, expired };
 pub const CapKind = enum { reschedules, iterations, runtime, expiry };
 
+pub const WatchMatch = enum { watch_expect_exit, watch_exit_changed, watch_output_changed };
+
 pub const WorkflowEvent = union(enum) {
     wake_fired: struct {
         reason: []const u8,
         dependency_id: ?[]const u8 = null,
         dependency_outcomes: []const []const u8 = &.{},
+        watch_evidence: ?[]const u8 = null,
     },
     wake_probe: struct {
-        exit_code: i32,
-        output_hash: []const u8,
-        changed: bool,
+        exit_code: ?i32 = null,
+        output_hash: ?[]const u8 = null,
+        changed: bool = false,
         blob_path: ?[]const u8 = null,
         next_probe_ms: i64,
         timed_out: bool = false,
+        stderr_blob_path: ?[]const u8 = null,
+        probe_count: u64 = 0,
+        started_at_ms: ?i64 = null,
+        execution_error: ?[]const u8 = null,
+        evidence: ?[]const u8 = null,
+        match: ?WatchMatch = null,
     },
     wake_disposition: struct {
         action: WakeDisposition,

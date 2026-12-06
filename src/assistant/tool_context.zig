@@ -1,4 +1,5 @@
 const std = @import("std");
+const bash = @import("../agent/bash.zig");
 const Container = @import("container_boundary.zig");
 const container_tools = @import("container_tools.zig");
 const config = @import("../config.zig");
@@ -274,6 +275,27 @@ pub fn formatPromptInventory(self: *ToolContext) !?[]u8 {
     return if (self.manager()) |mcp| try mcp.formatPromptInventory(self.backend.allocator) else null;
 }
 
+pub const CommandResult = bash.BashResult;
+
+pub fn runCommand(self: *const ToolContext, command: []const u8, cancelled: *const std.atomic.Value(bool), timeout_ms: u64) !CommandResult {
+    if (command.len == 0 or std.mem.indexOfScalar(u8, command, 0) != null or timeout_ms == 0) return error.InvalidCommand;
+    if (self.boundary.status != .prepared) return error.BoundaryNotPrepared;
+    switch (self.boundary.kind) {
+        .container => return container_tools.runCommand(self.container orelse return error.BoundaryNotPrepared, command, cancelled, timeout_ms),
+        .remote => return error.BoundaryUnavailable,
+        .worktree => if (self.checkout == null) return error.BoundaryNotPrepared,
+        .shared, .readonly => {},
+    }
+    const cwd = self.workspace() orelse Dir.cwd();
+    return bash.runBashWithOptions(self.backend.allocator, self.backend.io, command, cancelled, .{
+        .workspace = cwd,
+        .blob_workspace = self.backend.state_dir orelse cwd,
+        .environ_map = self.backend.environ_map,
+        .timeout_ms = timeout_ms,
+        .idle_timeout_ms = 0,
+    });
+}
+
 pub const Execution = container_tools.Execution;
 
 pub fn execute(self: *ToolContext, code: []const u8, call: Execution) codemode.Error!codemode.ExecutionResult {
@@ -382,4 +404,48 @@ test "ToolContext rejects a worktree without prepare intent and an unsupported s
     try std.testing.expectError(error.BoundaryUnavailable, backend.prepare(null, remote.spec(), .{ .id = "dlg_1", .generation = 1 }));
     try std.testing.expectError(error.BoundaryUnavailable, backend.attach(null, remote));
     try std.testing.expectEqual(.unknown, backend.probe(remote));
+}
+
+test "attached container commands use its runtime cwd and never retry on the host" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "runtime",
+        .flags = .{ .permissions = .fromMode(0o700) },
+        .data =
+        \\#!/bin/bash
+        \\[[ $# == 7 && $1 == exec && $2 == --workdir && $3 == /workspace/subdir && $4 == a1* && $5 == /bin/bash && $6 == -c ]] || exit 125
+        \\case "$7" in
+        \\  'printf host') head -c 33000 /dev/zero; printf container; exit 7 ;;
+        \\  *) exit 125 ;;
+        \\esac
+        ,
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const runtime = try std.fs.path.join(allocator, &.{ path, "runtime" });
+    defer allocator.free(runtime);
+    const backend: Backend = .{ .allocator = allocator, .io = io, .state_dir = tmp.dir, .workspace = tmp.dir, .environ_map = null, .mcp = null };
+    var tools: ToolContext = .{ .backend = backend, .boundary = .{ .kind = .container, .profile = "fake", .status = .prepared }, .base_commit = null };
+    defer _ = tools.teardown();
+    const cancelled = std.atomic.Value(bool).init(false);
+    try std.testing.expectError(error.BoundaryNotPrepared, tools.runCommand("touch host-marker", &cancelled, 5000));
+    tools.container = try Container.init(backend.containerHost(), .{ .name = "fake", .runtime = runtime, .image = "fake:local" }, id, .{
+        .repo = path,
+        .subdir = "subdir",
+        .baseCommit = "a123456789012345678901234567890123456789",
+    });
+    const result = try tools.runCommand("printf host", &cancelled, 5000);
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(7, result.exit_code);
+    try std.testing.expect(result.stdout_truncated);
+    const blob = try journal.readBlob(allocator, io, tmp.dir, result.stdout_blob.?, null);
+    defer allocator.free(blob);
+    try std.testing.expectEqual(33009, blob.len);
+    try std.testing.expectEqualStrings("container", blob[33000..]);
+    try std.testing.expectError(error.BashOutcomeUnknown, tools.runCommand("touch host-marker", &cancelled, 5000));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "host-marker", .{}));
 }

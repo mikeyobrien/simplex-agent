@@ -32,6 +32,8 @@ pub const BashOptions = struct {
     idle_timeout_ms: ?u64 = null,
 };
 
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
 pub const BashResult = struct {
     exit_code: i32,
     stdout: []u8,
@@ -45,6 +47,7 @@ pub const BashResult = struct {
     timed_out: bool = false,
     killed: bool = false,
     timeout_reason: ?TimeoutReason = null,
+    output_hash: [Sha256.digest_length]u8,
 
     pub fn deinit(self: BashResult, allocator: std.mem.Allocator) void {
         allocator.free(self.stdout);
@@ -72,7 +75,7 @@ const StreamCapture = struct {
     tmp_name_buf: [32]u8 = undefined,
     tmp_name_len: usize = 0,
     write_offset: u64 = 0,
-    hasher: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+    hasher: Sha256 = Sha256.init(.{}),
 
     fn deinit(self: *StreamCapture, allocator: std.mem.Allocator, io: std.Io) void {
         if (self.tmp_file) |f| {
@@ -99,6 +102,7 @@ const StreamCapture = struct {
     ) !void {
         if (chunk.len == 0) return;
         self.total_bytes += chunk.len;
+        self.hasher.update(chunk);
 
         if (workspace) |ws| {
             if (!self.spilled) {
@@ -114,7 +118,6 @@ const StreamCapture = struct {
                 try self.beginSpill(io, ws, self.inline_buf.items[0..prev_len], chunk);
                 return;
             }
-            self.hasher.update(chunk);
             try self.tmp_file.?.writePositionalAll(io, chunk, self.write_offset);
             self.write_offset += chunk.len;
             return;
@@ -158,15 +161,12 @@ const StreamCapture = struct {
             self.tmp_name_len = 0;
         }
 
-        self.hasher = std.crypto.hash.sha2.Sha256.init(.{});
         self.write_offset = 0;
         if (prior_bytes.len > 0) {
-            self.hasher.update(prior_bytes);
             try tmp_file.writePositionalAll(io, prior_bytes, self.write_offset);
             self.write_offset += prior_bytes.len;
         }
         if (chunk.len > 0) {
-            self.hasher.update(chunk);
             try tmp_file.writePositionalAll(io, chunk, self.write_offset);
             self.write_offset += chunk.len;
         }
@@ -184,8 +184,7 @@ const StreamCapture = struct {
             tmp_file.close(io);
             self.tmp_file = null;
 
-            var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-            self.hasher.final(&digest);
+            const digest = self.hasher.peek();
             const hex_name = std.fmt.bytesToHex(digest, .lower);
             const tmp_name = self.tmp_name_buf[0..self.tmp_name_len];
             try std.Io.Dir.rename(blobs, tmp_name, blobs, &hex_name, io);
@@ -527,6 +526,8 @@ fn finishCapture(
         if (stderr_done.blob_path) |p| allocator.free(p);
     }
 
+    var output_hash: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(&(stdout_cap.hasher.peek() ++ stderr_cap.hasher.peek()), &output_hash, .{});
     return .{
         .exit_code = exit_code,
         .stdout = stdout_done.text,
@@ -540,6 +541,7 @@ fn finishCapture(
         .timed_out = timeout_reason != null,
         .killed = stopped,
         .timeout_reason = timeout_reason,
+        .output_hash = output_hash,
     };
 }
 

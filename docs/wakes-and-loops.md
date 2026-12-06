@@ -156,14 +156,15 @@ When multiple trigger conditions are supplied on the same wake (for example, `ru
     probeTimeoutMs?: number,    // per-probe command cap, default 15_000 ms
   }
   ```
-- **Execution:** A lightweight probe tick in `AssistantRunner` runs `cmd` directly through `src/agent/bash.zig` (`runBashWithOptions`) or the job's attached `ToolContext` (for container profiles) without invoking any LLM provider.
-  - Captures exit code and SHA-256 of normalized stdout+stderr (respecting the existing 32 KiB inline cap + `.simplex/blobs/` spilling).
+- **Execution:** A probe tick in `AssistantRunner` runs `cmd` without invoking an LLM provider, using the same `ToolContext.runCommand(command, cancelled, timeout_ms)` API as completion gates. Local execution uses the attached cwd; container execution uses the configured runtime and never falls back to the host.
+  - Captures the exit code and hashes the complete byte streams as `SHA256(SHA256(stdout) || SHA256(stderr))`, independent of pipe read order. Each stream larger than 32 KiB is preserved losslessly in `.simplex/blobs/` in the Assistant state directory; only a sanitized, delimited preview reaches the waking model.
   - Probe 0 establishes the baseline `(exit_code, output_hash)` when `onChangeOnly: true` (unless `expectExit` is already met).
   - Subsequent probes fire the wake **only** when:
     1. `expectExit` is configured and `exit_code == expectExit`, OR
     2. `onChangeOnly: true` and either `exit_code != last_exit_code` or `output_hash != last_output_hash`, OR
     3. `now_ms >= created_at_ms + timeoutMs` (fires with `wake_reason = "watch_timeout"`).
-  - Persists `wake_probe` metadata (throttled or on change + heartbeat) so the Work rail renders `◎ watching · 6 probes · next 22s`.
+  - A per-command timeout or execution error is recorded but is not an exit match or baseline. The overall watch deadline still fires.
+  - Persists `wake_probe` metadata, including count, start/end timestamps, next probe time, and separate blob references, so polling can resume without losing the last baseline. The Work rail can use these records for `◎ watching · 6 probes · next 22s`.
 - **Cost:** **0 LLM tokens** across hours of polling until a real state transition occurs.
 
 ### Mode 4: Zero-Delay Fresh-Context Handoff (`inMs: 0, fresh: true`)
