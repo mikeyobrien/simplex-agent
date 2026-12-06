@@ -144,6 +144,11 @@ pub const Layout = struct {
     prompt_start_row: usize,
     prompt_rows: usize,
     bottom_separator_row: ?usize,
+
+    fn messageRowOffset(self: Layout, row: usize) ?usize {
+        if (row < self.first_message_row or row >= self.header_rows + self.history_rows) return null;
+        return row - self.first_message_row;
+    }
 };
 
 pub const PendingInputs = struct {
@@ -769,7 +774,8 @@ pub const App = struct {
                         return self.scrollToBottom(window);
                     }
                 }
-                if (self.renderedIndexAt(window, row)) |rendered_index| {
+                const clicked_index = self.renderedIndexAt(window, row);
+                if (clicked_index) |rendered_index| {
                     for (self.rendered_links.items) |span| {
                         if (span.contains(rendered_index, chat_col)) {
                             const id_copy = self.allocator.dupe(u8, span.delegation_id) catch return false;
@@ -785,9 +791,7 @@ pub const App = struct {
                     }
                 }
                 if (self.activity != .idle) return false;
-                const rendered_index = self.renderedIndexAt(window, row) orelse {
-                    return self.clearSelection();
-                };
+                const rendered_index = clicked_index orelse return self.clearSelection();
                 const target = &self.rendered_rows.items[rendered_index];
                 const entry_index = target.entry_index orelse return self.clearSelection();
                 const plain_cols = displayWidth(target.plain);
@@ -1545,20 +1549,13 @@ pub const App = struct {
             };
         }
         const dock = self.workDock(terminal.cols);
-        const window = self.chatWindow(terminal);
-        var composer_layout: ?composer_mod.FrameLayout = null;
-        const prompt_rows: usize = if (window.rows <= 3 or self.hasSelection() or self.composer.isEmpty())
-            1
-        else blk: {
-            const avail = chatPromptAvailableCols(window.cols);
-            const cap = @min(max_prompt_rows, @min(@max(window.rows / 3, 1), window.rows - 3));
-            const fl = self.composer.layoutFrame(avail, cap);
-            composer_layout = fl;
-            break :blk fl.visible_rows;
-        };
-
-        const attachment_rows: usize = @intFromBool(window.rows >= 4 and !self.hasSelection() and self.pendingImages().len != 0);
-        const layout = self.layoutForWithPromptRows(window, dock, prompt_rows + attachment_rows);
+        const window = chatWindowForDock(terminal, dock);
+        const composer_layout = if (self.chatPromptRowCap(window.rows)) |cap|
+            self.composer.layoutFrame(chatPromptAvailableCols(window.cols), cap)
+        else
+            null;
+        const prompt_rows = if (composer_layout) |fl| fl.visible_rows else 1;
+        const layout = self.layoutForWithPromptRows(window, dock, prompt_rows);
         const first_visible = self.firstVisibleRow(layout.history_rows);
         const total = self.rendered_rows.items.len;
         const rows_below = total -| (first_visible + layout.history_rows);
@@ -1581,12 +1578,11 @@ pub const App = struct {
     pub fn inlineImageAt(self: *const App, geom: FrameGeometry, row: usize) ?InlineImage {
         if (!self.inline_images or self.hasOverlay() or self.hasSelection()) return null;
         const layout = geom.layout;
-        const end = layout.header_rows + layout.history_rows;
-        if (row < layout.first_message_row or row >= end) return null;
-        const index = geom.first_visible_row + row - layout.first_message_row;
+        const offset = layout.messageRowOffset(row) orelse return null;
+        const index = geom.first_visible_row + offset;
         if (index >= self.rendered_rows.items.len) return null;
         const preview = self.rendered_rows.items[index].inline_image orelse return null;
-        if (preview.size.rows > end - row) return null;
+        if (preview.size.rows > layout.header_rows + layout.history_rows - row) return null;
         return preview;
     }
 
@@ -2012,12 +2008,13 @@ pub const App = struct {
         return self.composer.visualLineCount(chatPromptAvailableCols(self.chatWindow(window).cols)) > 1;
     }
 
-    fn promptRowCount(self: *const App, window: Window) usize {
-        if (window.rows <= 3 or self.hasSelection() or self.composer.isEmpty()) return 1;
-        const avail = chatPromptAvailableCols(window.cols);
-        const total = self.composer.visualLineCount(avail);
-        const cap = @min(max_prompt_rows, @min(@max(window.rows / 3, 1), window.rows - 3));
-        return @min(@max(total, 1), cap);
+    fn chatPromptRowCap(self: *const App, rows: usize) ?usize {
+        if (rows <= 3 or self.hasSelection() or self.composer.isEmpty()) return null;
+        return @min(max_prompt_rows, @min(rows / 3, rows - 3));
+    }
+
+    fn showsAttachmentLine(self: *const App, window: Window) bool {
+        return window.rows >= 4 and !self.hasSelection() and self.pendingImages().len != 0;
     }
 
     pub fn promptCursorPos(self: *App, window: Window) CursorPos {
@@ -2060,20 +2057,15 @@ pub const App = struct {
         if (capped_width <= prompt_prefix_cols) {
             return .{ .row = max_row, .col = capped_width };
         }
-        if (geom.composer_layout) |fl| {
-            const rel_row = fl.cursor_line -| fl.scroll_top;
-            return .{
-                .row = @min(layout.prompt_start_row + rel_row + 1, max_row),
-                .col = @min(prompt_prefix_cols + fl.cursor_col + 1, capped_width),
-            };
-        }
         const avail = capped_width - prompt_prefix_cols;
-        const scroll_top = self.composer.syncScroll(avail, layout.prompt_rows);
-        const cur = self.composer.cursorPosition(avail);
-        const rel_row = cur.line -| scroll_top;
+        const scroll_top, const cursor = if (geom.composer_layout) |fl|
+            .{ fl.scroll_top, composer_mod.CursorLineCol{ .line = fl.cursor_line, .col = fl.cursor_col } }
+        else
+            .{ self.composer.syncScroll(avail, layout.prompt_rows), self.composer.cursorPosition(avail) };
+        const rel_row = cursor.line -| scroll_top;
         return .{
             .row = @min(layout.prompt_start_row + rel_row + 1, max_row),
-            .col = @min(prompt_prefix_cols + cur.col + 1, capped_width),
+            .col = @min(prompt_prefix_cols + cursor.col + 1, capped_width),
         };
     }
 
@@ -2093,7 +2085,7 @@ pub const App = struct {
 
     fn promptRowLineInFrame(self: *App, geom: FrameGeometry, offset: usize) []const u8 {
         const window = geom.window;
-        if (!self.hasSelection() and self.pendingImages().len != 0 and window.rows >= 4 and offset + 1 == geom.layout.prompt_rows) {
+        if (self.showsAttachmentLine(window) and offset + 1 == geom.layout.prompt_rows) {
             return self.attachmentLine(window.cols);
         }
         if (self.hasSelection() or self.composer.isEmpty()) {
@@ -2105,27 +2097,17 @@ pub const App = struct {
             return prefix[0..codeshape.nextColumnEnd(prefix, capped_width)];
         }
 
-        if (geom.composer_layout) |fl| {
-            const vis_idx = fl.scroll_top + offset;
-            const prefix = if (vis_idx == 0) self.activePromptPrefix() else prompt_cont_prefix;
-            var line = FixedLine{ .buf = &self.scratch };
-            line.append(prefix);
-            if (offset < fl.visible_count) {
-                const vis = fl.visible_lines[offset];
-                line.len += self.composer.writeDisplayRange(vis.start, vis.end, line.buf[line.len..]);
-            }
-            self.scratch_len = line.len;
-            return line.written();
-        }
-
         const avail = capped_width - prompt_prefix_cols;
-        const scroll_top = self.composer.syncScroll(avail, geom.layout.prompt_rows);
-        const vis_idx = scroll_top + offset;
-        const prefix = if (vis_idx == 0) self.activePromptPrefix() else prompt_cont_prefix;
+        const scroll_top = if (geom.composer_layout) |fl| fl.scroll_top else self.composer.syncScroll(avail, geom.layout.prompt_rows);
+        const visual_index = scroll_top + offset;
+        const visual_line = if (geom.composer_layout) |fl|
+            (if (offset < fl.visible_count) fl.visible_lines[offset] else null)
+        else
+            self.composer.visualLineAt(avail, visual_index);
 
         var line = FixedLine{ .buf = &self.scratch };
-        line.append(prefix);
-        if (self.composer.visualLineAt(avail, vis_idx)) |vis| {
+        line.append(if (visual_index == 0) self.activePromptPrefix() else prompt_cont_prefix);
+        if (visual_line) |vis| {
             line.len += self.composer.writeDisplayRange(vis.start, vis.end, line.buf[line.len..]);
         }
         self.scratch_len = line.len;
@@ -2750,19 +2732,20 @@ pub const App = struct {
     fn renderedIndexAt(self: *const App, window: Window, viewport_row: usize) ?usize {
         if (window.rows == 0 or viewport_row >= window.rows) return null;
         const layout = self.layoutFor(window);
-        if (viewport_row < layout.first_message_row) return null;
-        if (viewport_row >= layout.header_rows + layout.history_rows) return null;
-
-        const first_visible = self.firstVisibleRow(layout.history_rows);
-        const index = first_visible + (viewport_row - layout.first_message_row);
+        const offset = layout.messageRowOffset(viewport_row) orelse return null;
+        const index = self.firstVisibleRow(layout.history_rows) + offset;
         if (index >= self.rendered_rows.items.len) return null;
         return index;
     }
 
     fn layoutFor(self: *const App, terminal: Window) Layout {
-        const window = self.chatWindow(terminal);
-        const attachment_rows: usize = @intFromBool(window.rows >= 4 and !self.hasSelection() and self.pendingImages().len != 0);
-        return self.layoutForWithPromptRows(window, self.workDock(terminal.cols), self.promptRowCount(window) + attachment_rows);
+        const dock = self.workDock(terminal.cols);
+        const window = chatWindowForDock(terminal, dock);
+        const prompt_rows = if (self.chatPromptRowCap(window.rows)) |cap|
+            @min(self.composer.visualLineCount(chatPromptAvailableCols(window.cols)), cap)
+        else
+            1;
+        return self.layoutForWithPromptRows(window, dock, prompt_rows);
     }
 
     fn menuRowCount(matches: usize, available: usize) usize {
@@ -2771,10 +2754,11 @@ pub const App = struct {
         return @min(available, visible + 1);
     }
 
-    fn layoutForWithPromptRows(self: *const App, window: Window, dock: side_rail.Dock, desired_prompt_rows: usize) Layout {
+    fn layoutForWithPromptRows(self: *const App, window: Window, dock: side_rail.Dock, chat_prompt_rows: usize) Layout {
         const bottom_separator_row: ?usize = if (window.rows >= 3) window.rows - 1 else null;
         const prompt_end_row = bottom_separator_row orelse window.rows;
-        const prompt_rows = @min(desired_prompt_rows, prompt_end_row);
+        const attachment_rows: usize = @intFromBool(self.showsAttachmentLine(window));
+        const prompt_rows = @min(chat_prompt_rows + attachment_rows, prompt_end_row);
         const prompt_start_row = prompt_end_row - prompt_rows;
         if (prompt_start_row == 0) {
             return .{
@@ -2914,7 +2898,11 @@ pub const App = struct {
     }
 
     fn chatWindow(self: *const App, terminal: Window) Window {
-        return .{ .rows = terminal.rows, .cols = @max(1, terminal.cols -| self.workDock(terminal.cols).chatOffset()) };
+        return chatWindowForDock(terminal, self.workDock(terminal.cols));
+    }
+
+    fn chatWindowForDock(terminal: Window, dock: side_rail.Dock) Window {
+        return .{ .rows = terminal.rows, .cols = @max(1, terminal.cols -| dock.chatOffset()) };
     }
 
     pub fn toggleWorkRail(self: *App, window: Window) bool {
@@ -3287,15 +3275,10 @@ pub const App = struct {
     }
 
     pub fn closeOverlay(self: *App, window: Window) bool {
-        if (!self.overlay.isActive()) return false;
-        const return_anchor = switch (self.overlay) {
+        const return_anchor, const return_to_work_list = switch (self.overlay) {
             .none => return false,
-            .work_list => |wl| wl.return_anchor,
-            .transcript_peek => |tp| tp.return_anchor,
-        };
-        const return_to_work_list = switch (self.overlay) {
-            .transcript_peek => |tp| tp.return_anchor.from_work_list,
-            else => false,
+            .work_list => |wl| .{ wl.return_anchor, false },
+            .transcript_peek => |tp| .{ tp.return_anchor, tp.return_anchor.from_work_list },
         };
 
         self.overlay.deinit(self.allocator);
@@ -3304,17 +3287,16 @@ pub const App = struct {
             self.rendered_overlay = null;
         }
 
+        self.overlay_revision += 1;
         if (return_to_work_list) {
             if (self.work_return) |state| {
                 self.work_return = null;
                 self.overlay = .{ .work_list = state };
-                self.overlay_revision += 1;
                 self.prepareOverlay(window) catch {};
                 return true;
             }
         }
 
-        self.overlay_revision += 1;
         self.restoreChatReturnAnchor(window, return_anchor);
         return true;
     }
@@ -3751,126 +3733,118 @@ pub const App = struct {
         return .{};
     }
 
-    pub fn handleOverlayKey(self: *App, window: Window, key_event: OverlayKey) error{OutOfMemory}!OverlayActionResult {
+    pub fn handleOverlayKey(self: *App, window: Window, key: OverlayKey) error{OutOfMemory}!OverlayActionResult {
         if (!self.overlay.isActive()) return .{};
         const store = self.delegation_store orelse return .{};
 
-        switch (self.overlay) {
-            .none => return .{},
-            .work_list => |*wl| return self.handleWorkKey(window, store, wl, key_event),
-            .transcript_peek => |*tp| {
-                if (tp.input_mode != .none) {
-                    switch (key_event) {
-                        .escape => {
-                            tp.cancelInput();
-                            self.overlay_revision += 1;
-                            return .{ .dirty = true };
-                        },
-                        .backspace => {
-                            if (removeWorkCharacter(&tp.input_buf)) {
-                                self.overlay_revision += 1;
-                                return .{ .dirty = true };
-                            }
-                            return .{};
-                        },
-                        .char => |b| {
-                            if (b >= 32 and b != 127 and tp.input_buf.items.len < 8192) {
-                                try tp.input_buf.append(self.allocator, b);
-                                self.overlay_revision += 1;
-                                return .{ .dirty = true };
-                            }
-                            return .{};
-                        },
-                        .enter => {
-                            const text = std.mem.trim(u8, tp.input_buf.items, " \t\r\n");
-                            if (text.len == 0 or tp.stale_input) return .{};
-                            const guard = tp.guard.?;
-                            const res = if (tp.input_mode == .answer) store.answerDecision(tp.delegation_id, guard, text) else store.steerAtRevision(tp.delegation_id, guard, text);
-                            if (res) |receipt| {
-                                defer receipt.deinit(self.allocator);
-                                const formatted = try receipt.formatAlloc(self.allocator);
-                                defer self.allocator.free(formatted);
-                                tp.cancelInput();
-                                try self.returnAfterInspectorMutation(window, receipt.id, formatted);
-                                self.overlay_revision += 1;
-                                return .{ .dirty = true, .mutated_store = true };
-                            } else |err| {
-                                tp.stale_input = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
-                                try tp.setStatusBanner(self.allocator, if (tp.stale_input) "Target changed. Nothing sent. Esc to reread." else "Not sent. Draft kept.");
-                                self.overlay_revision += 1;
-                                return .{ .dirty = true };
-                            }
-                        },
-                        else => return .{},
-                    }
-                }
+        return switch (self.overlay) {
+            .none => .{},
+            .work_list => |*wl| self.handleWorkKey(window, store, wl, key),
+            .transcript_peek => |*peek| if (peek.input_mode != .none)
+                self.handleInspectorDraftKey(window, store, peek, key)
+            else
+                self.handleInspectorKey(window, store, peek, key),
+        };
+    }
 
-                switch (key_event) {
-                    .escape => return .{ .dirty = self.closeOverlay(window) },
-                    .up => return .{ .dirty = self.handleOverlayScroll(window, -1) },
-                    .down => return .{ .dirty = self.handleOverlayScroll(window, 1) },
-                    .page_up => return .{ .dirty = self.handleOverlayScroll(window, -6) },
-                    .page_down => return .{ .dirty = self.handleOverlayScroll(window, 6) },
-                    .top => {
-                        tp.scroll_top = 0;
-                        tp.follow_bottom = false;
-                        self.overlay_revision += 1;
-                        return .{ .dirty = true };
-                    },
-                    .bottom => {
-                        tp.follow_bottom = true;
-                        self.overlay_revision += 1;
-                        return .{ .dirty = true };
-                    },
-                    .char => |b| {
-                        if (b == 'q') return .{ .dirty = self.closeOverlay(window) };
-                        if (b == 'k') return .{ .dirty = self.handleOverlayScroll(window, -1) };
-                        if (b == 'j') return .{ .dirty = self.handleOverlayScroll(window, 1) };
-                        if (b == 'v') {
-                            if (tp.evidence_view) {
-                                if (tp.transcript_scroll) |saved| {
-                                    tp.scroll_top = saved.top;
-                                    tp.follow_bottom = saved.follow;
-                                }
-                            } else {
-                                tp.transcript_scroll = .{ .top = tp.scroll_top, .follow = tp.follow_bottom };
-                                tp.scroll_top = 0;
-                                tp.follow_bottom = false;
-                            }
-                            tp.evidence_view = !tp.evidence_view;
-                            return self.workDirty(false);
-                        }
-                        if (tp.work_read_only) return .{};
-                        try self.refreshWorkProjection();
-                        const projection = self.work_projection orelse return .{};
-                        const entry = projection.find(tp.delegation_id) orelse return .{};
-                        if ((b == 's' and entry.actions.steer) or (b == 'a' and entry.actions.answer)) {
-                            tp.cancelInput();
-                            const root = try orchestrator_store.sanitizePublicText(self.allocator, delegation_ui.repoLabel(entry.target_root, self.work_roots));
-                            defer self.allocator.free(root);
-                            const label = try std.fmt.allocPrint(self.allocator, "#{d} · {s}", .{ entry.numeric_id, root });
-                            if (tp.target_label) |old| self.allocator.free(old);
-                            tp.target_label = label;
-                            tp.guard = entry.guard;
-                            tp.input_mode = if (b == 's') .steer else .answer;
-                            try tp.setStatusBanner(self.allocator, "Enter sends · Esc cancels");
-                            return self.workDirty(false);
-                        }
-                        if (b == 'd' and entry.actions.handle) {
-                            const receipt = store.handleAtRevision(entry.id, entry.guard, self.work_now_ms) catch {
-                                try tp.setStatusBanner(self.allocator, "Could not handle. Nothing changed.");
-                                return self.workDirty(false);
-                            };
-                            self.clearWorkUndo();
-                            self.work_undo = receipt;
-                            try self.returnAfterInspectorMutation(window, receipt.id, "Handled. No changes applied.");
-                            return self.workDirty(true);
-                        }
-                        return .{};
-                    },
-                    else => return .{},
-                }
+    fn handleInspectorDraftKey(self: *App, window: Window, store: *orchestrator_store.Store, peek: *delegation_ui.TranscriptPeekState, key: OverlayKey) error{OutOfMemory}!OverlayActionResult {
+        switch (key) {
+            .escape => peek.cancelInput(),
+            .backspace => if (!removeWorkCharacter(&peek.input_buf)) return .{},
+            .char => |byte| {
+                if (byte < 32 or byte == 127 or peek.input_buf.items.len >= 8192) return .{};
+                try peek.input_buf.append(self.allocator, byte);
             },
+            .enter => {
+                const text = std.mem.trim(u8, peek.input_buf.items, " \t\r\n");
+                if (text.len == 0 or peek.stale_input) return .{};
+                const guard = peek.guard.?;
+                const receipt = (if (peek.input_mode == .answer)
+                    store.answerDecision(peek.delegation_id, guard, text)
+                else
+                    store.steerAtRevision(peek.delegation_id, guard, text)) catch |err| {
+                    peek.stale_input = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
+                    try peek.setStatusBanner(self.allocator, if (peek.stale_input) "Target changed. Nothing sent. Esc to reread." else "Not sent. Draft kept.");
+                    return self.workDirty(false);
+                };
+                defer receipt.deinit(self.allocator);
+                const formatted = try receipt.formatAlloc(self.allocator);
+                defer self.allocator.free(formatted);
+                peek.cancelInput();
+                try self.returnAfterInspectorMutation(window, receipt.id, formatted);
+                return self.workDirty(true);
+            },
+            else => return .{},
+        }
+        return self.workDirty(false);
+    }
+
+    fn handleInspectorKey(self: *App, window: Window, store: *orchestrator_store.Store, peek: *delegation_ui.TranscriptPeekState, key: OverlayKey) error{OutOfMemory}!OverlayActionResult {
+        switch (key) {
+            .escape => return .{ .dirty = self.closeOverlay(window) },
+            .up => return .{ .dirty = self.handleOverlayScroll(window, -1) },
+            .down => return .{ .dirty = self.handleOverlayScroll(window, 1) },
+            .page_up => return .{ .dirty = self.handleOverlayScroll(window, -6) },
+            .page_down => return .{ .dirty = self.handleOverlayScroll(window, 6) },
+            .top => {
+                peek.scroll_top = 0;
+                peek.follow_bottom = false;
+                return self.workDirty(false);
+            },
+            .bottom => {
+                peek.follow_bottom = true;
+                return self.workDirty(false);
+            },
+            .char => |byte| {
+                switch (byte) {
+                    'q' => return .{ .dirty = self.closeOverlay(window) },
+                    'k' => return .{ .dirty = self.handleOverlayScroll(window, -1) },
+                    'j' => return .{ .dirty = self.handleOverlayScroll(window, 1) },
+                    'v' => {
+                        if (peek.evidence_view) {
+                            if (peek.transcript_scroll) |saved| {
+                                peek.scroll_top = saved.top;
+                                peek.follow_bottom = saved.follow;
+                            }
+                        } else {
+                            peek.transcript_scroll = .{ .top = peek.scroll_top, .follow = peek.follow_bottom };
+                            peek.scroll_top = 0;
+                            peek.follow_bottom = false;
+                        }
+                        peek.evidence_view = !peek.evidence_view;
+                        return self.workDirty(false);
+                    },
+                    else => {},
+                }
+                if (peek.work_read_only) return .{};
+                try self.refreshWorkProjection();
+                const projection = self.work_projection orelse return .{};
+                const entry = projection.find(peek.delegation_id) orelse return .{};
+                if ((byte == 's' and entry.actions.steer) or (byte == 'a' and entry.actions.answer)) {
+                    peek.cancelInput();
+                    const root = try orchestrator_store.sanitizePublicText(self.allocator, delegation_ui.repoLabel(entry.target_root, self.work_roots));
+                    defer self.allocator.free(root);
+                    const label = try std.fmt.allocPrint(self.allocator, "#{d} · {s}", .{ entry.numeric_id, root });
+                    if (peek.target_label) |old| self.allocator.free(old);
+                    peek.target_label = label;
+                    peek.guard = entry.guard;
+                    peek.input_mode = if (byte == 's') .steer else .answer;
+                    try peek.setStatusBanner(self.allocator, "Enter sends · Esc cancels");
+                    return self.workDirty(false);
+                }
+                if (byte == 'd' and entry.actions.handle) {
+                    const receipt = store.handleAtRevision(entry.id, entry.guard, self.work_now_ms) catch {
+                        try peek.setStatusBanner(self.allocator, "Could not handle. Nothing changed.");
+                        return self.workDirty(false);
+                    };
+                    self.clearWorkUndo();
+                    self.work_undo = receipt;
+                    try self.returnAfterInspectorMutation(window, receipt.id, "Handled. No changes applied.");
+                    return self.workDirty(true);
+                }
+                return .{};
+            },
+            else => return .{},
         }
     }
 };
@@ -4025,6 +3999,33 @@ test "handles small terminals and wraps long pending chat input safely" {
     try std.testing.expectEqualStrings("> abcdef", app.rowText(.{ .rows = 6, .cols = 8 }, 3));
     try std.testing.expectEqualStrings("  ghij", app.rowText(.{ .rows = 6, .cols = 8 }, 4));
     try std.testing.expectEqualStrings("────────", app.rowText(.{ .rows = 6, .cols = 8 }, 5));
+}
+
+test "a pending attachment gets its own row only when the composer has room" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    const attachment = try allocator.dupe(u8, "image bytes");
+    app.attachImage(.{ .format = .png, .bytes = attachment }) catch |err| {
+        allocator.free(attachment);
+        return err;
+    };
+    try std.testing.expect(app.addPendingSlice("first\nsecond"));
+
+    const short = Window{ .rows = 3, .cols = 32 };
+    try std.testing.expectEqualStrings("  second", app.rowText(short, 1));
+    try std.testing.expectEqual(CursorPos{ .row = 2, .col = 9 }, app.promptCursorPos(short));
+
+    const at_cutoff = Window{ .rows = 4, .cols = 32 };
+    try std.testing.expectEqualStrings("  second", app.rowText(at_cutoff, 1));
+    try std.testing.expectEqualStrings("[image #1 · png · 1 KiB]", app.rowText(at_cutoff, 2));
+    try std.testing.expectEqual(CursorPos{ .row = 2, .col = 9 }, app.promptCursorPos(at_cutoff));
+
+    const taller = Window{ .rows = 6, .cols = 32 };
+    try std.testing.expectEqualStrings("> first", app.rowText(taller, 2));
+    try std.testing.expectEqualStrings("  second", app.rowText(taller, 3));
+    try std.testing.expectEqualStrings("[image #1 · png · 1 KiB]", app.rowText(taller, 4));
+    try std.testing.expectEqual(CursorPos{ .row = 4, .col = 9 }, app.promptCursorPos(taller));
 }
 
 test "renders multiline UTF-8 chat input across prompt rows and backspaces whole codepoints" {
