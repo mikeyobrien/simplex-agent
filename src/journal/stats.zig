@@ -500,10 +500,7 @@ fn accumulateWorkspace(
     maps: *BreakdownMaps,
 ) !void {
     const ids = try event_log.listSessionIds(allocator, io, workspace);
-    defer {
-        for (ids) |id| allocator.free(id);
-        allocator.free(ids);
-    }
+    defer event_log.freeSessionIds(allocator, ids);
     for (ids) |sid| {
         try accumulateSession(allocator, io, workspace, sid, now_ms, report, maps);
     }
@@ -636,33 +633,7 @@ fn accumulateSession(
                 }
             },
             .mcp_call, .mcp_result => {
-                const call_offset = switch (entry.kind) {
-                    .mcp_call => if (entry.result == null) entry.offset else continue,
-                    .mcp_result => entry.parent orelse continue,
-                    else => unreachable,
-                };
-                const call = log.read(allocator, call_offset) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => continue,
-                };
-                defer call.deinit();
-
-                if (entry.kind == .mcp_result) {
-                    const result = log.read(allocator, entry.offset) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => continue,
-                    };
-                    defer result.deinit();
-                    const mcp_result = result.value.event.mcp_result;
-                    if (mcp_result.ok and !mcp_result.is_error) {
-                        delta.mcp.succeeded = 1;
-                    } else {
-                        delta.mcp.failed = 1;
-                    }
-                } else {
-                    delta.mcp.unresolved = 1;
-                }
-                try maps.addMcp(allocator, call.value.event.mcp_call.server, delta.mcp, in_30d, in_7d);
+                delta.mcp = (try accumulateMcpEntry(allocator, &log, entry, maps, in_30d, in_7d)) orelse continue;
             },
             .execution_result => {
                 const rec = log.read(allocator, entry.offset) catch continue;
@@ -692,6 +663,38 @@ fn accumulateSession(
     report.lifetime.sessions += 1;
     if (saw_in_30d) report.last_30d.sessions += 1;
     if (saw_in_7d) report.last_7d.sessions += 1;
+}
+
+fn accumulateMcpEntry(
+    allocator: Allocator,
+    log: *const event_log.Log,
+    entry: event_log.Entry,
+    maps: *BreakdownMaps,
+    in_30d: bool,
+    in_7d: bool,
+) !?McpCounts {
+    const call_offset = switch (entry.kind) {
+        .mcp_call => if (entry.result == null) entry.offset else return null,
+        .mcp_result => entry.parent orelse return null,
+        else => unreachable,
+    };
+    const call = log.read(allocator, call_offset) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer call.deinit();
+
+    const counts: McpCounts = if (entry.kind == .mcp_result) blk: {
+        const result = log.read(allocator, entry.offset) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        defer result.deinit();
+        break :blk if (result.value.event.mcp_result.succeeded()) .{ .succeeded = 1 } else .{ .failed = 1 };
+    } else .{ .unresolved = 1 };
+
+    try maps.addMcp(allocator, call.value.event.mcp_call.server, counts, in_30d, in_7d);
+    return counts;
 }
 
 fn seedTimedSession(

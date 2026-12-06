@@ -89,6 +89,22 @@ pub const McpFailureKind = enum {
     transport_error,
 };
 
+pub const McpResult = struct {
+    call: Offset,
+    ok: bool,
+    is_error: bool = false,
+    failure_kind: ?McpFailureKind = null,
+    text: []const u8,
+    text_bytes: ?u64 = null,
+    text_blob: ?[]const u8 = null,
+    text_truncated: bool = false,
+    elapsed_ms: u64 = 0,
+
+    pub fn succeeded(self: McpResult) bool {
+        return self.ok and !self.is_error;
+    }
+};
+
 pub const Event = union(enum) {
     session_start: SessionStart,
     user_request: UserRequest,
@@ -153,17 +169,7 @@ pub const Event = union(enum) {
         arguments_json: []const u8 = "{}",
         call_id: []const u8 = "",
     },
-    mcp_result: struct {
-        call: Offset,
-        ok: bool,
-        is_error: bool = false,
-        failure_kind: ?McpFailureKind = null,
-        text: []const u8,
-        text_bytes: ?u64 = null,
-        text_blob: ?[]const u8 = null,
-        text_truncated: bool = false,
-        elapsed_ms: u64 = 0,
-    },
+    mcp_result: McpResult,
     delegation_queued: struct {
         execution: Offset,
         queued: DelegationQueued,
@@ -447,6 +453,11 @@ pub fn listSessionIds(allocator: Allocator, io: Io, workspace: Dir) ![][]u8 {
     return ids.toOwnedSlice(allocator);
 }
 
+pub fn freeSessionIds(allocator: Allocator, ids: [][]u8) void {
+    for (ids) |id| allocator.free(id);
+    allocator.free(ids);
+}
+
 pub fn workspaceUnknownBashCalls(
     allocator: Allocator,
     io: Io,
@@ -454,10 +465,7 @@ pub fn workspaceUnknownBashCalls(
     skip_session_id: ?[]const u8,
 ) ![]UnknownBashCall {
     const ids = try listSessionIds(allocator, io, workspace);
-    defer {
-        for (ids) |id| allocator.free(id);
-        allocator.free(ids);
-    }
+    defer freeSessionIds(allocator, ids);
 
     var results: std.ArrayList(UnknownBashCall) = .empty;
     errdefer {
@@ -502,10 +510,7 @@ pub fn workspaceUnknownMcpCalls(
     skip_session_id: ?[]const u8,
 ) ![]UnknownMcpCall {
     const ids = try listSessionIds(allocator, io, workspace);
-    defer {
-        for (ids) |id| allocator.free(id);
-        allocator.free(ids);
-    }
+    defer freeSessionIds(allocator, ids);
 
     var results: std.ArrayList(UnknownMcpCall) = .empty;
     errdefer {
@@ -610,53 +615,13 @@ pub const Log = struct {
         });
         defer file.close(io);
 
+        const Forward = struct {
+            fn record(context: @TypeOf(ctx), line: ScannedLine, value: Record) anyerror!void {
+                try onRecord(context, line.offset, value);
+            }
+        };
         const len = try file.length(io);
-        if (len == 0) return;
-
-        const max_line_bytes = max_payload + crc_header_len + 1;
-        const read_chunk_size: usize = 128 * 1024;
-        read_buf.clearRetainingCapacity();
-
-        var file_pos: Offset = 0;
-        var record_offset: Offset = 0;
-        while (file_pos < len) {
-            const avail_cap = if (read_buf.capacity > read_buf.items.len) read_buf.capacity - read_buf.items.len else 0;
-            const desired = if (avail_cap >= 4096) avail_cap else read_chunk_size;
-            const to_read: usize = @intCast(@min(len - file_pos, desired));
-            try read_buf.ensureUnusedCapacity(allocator, to_read);
-            const dest = read_buf.unusedCapacitySlice()[0..to_read];
-            const got = try file.readPositionalAll(io, dest, file_pos);
-            if (got == 0) break;
-            read_buf.items.len += got;
-            file_pos += got;
-
-            var consumed: usize = 0;
-            while (std.mem.indexOfScalarPos(u8, read_buf.items, consumed, '\n')) |nl_idx| {
-                const raw_line = read_buf.items[consumed..nl_idx];
-                const line_len = (nl_idx - consumed) + 1;
-                if (raw_line.len == 0 or line_len > max_line_bytes) return error.CorruptLog;
-                _ = try verifyLine(raw_line);
-                const rec = std.json.parseFromSliceLeaky(Record, line_arena.allocator(), raw_line, .{
-                    .allocate = .alloc_if_needed,
-                    .ignore_unknown_fields = true,
-                }) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => return error.CorruptLog,
-                };
-                try onRecord(ctx, record_offset, rec);
-                _ = line_arena.reset(.retain_capacity);
-                record_offset += line_len;
-                consumed = nl_idx + 1;
-            }
-            if (consumed > 0) {
-                const remaining = read_buf.items.len - consumed;
-                if (remaining > 0) {
-                    std.mem.copyForwards(u8, read_buf.items[0..remaining], read_buf.items[consumed..]);
-                }
-                read_buf.shrinkRetainingCapacity(remaining);
-            }
-            if (read_buf.items.len > max_line_bytes) return error.CorruptLog;
-        }
+        try scanFileRecords(Record, allocator, io, file, len, read_buf, line_arena, ctx, Forward.record);
     }
 
     const OpenMode = enum {
@@ -773,7 +738,7 @@ pub const Log = struct {
     pub fn append(self: *Log, record: Record) !Offset {
         if (self.read_only) return error.ReadOnly;
         if (self.needs_recovery) return error.NeedsRecovery;
-        const link = try self.validate(record, self.end);
+        const link = try self.validateLinks(record, self.end);
 
         var stamped = record;
         stamped.schema_version = schema_version;
@@ -827,19 +792,18 @@ pub const Log = struct {
     }
 
     pub fn unknownBashCalls(self: *const Log, allocator: Allocator) ![]Offset {
-        var result: std.ArrayList(Offset) = .empty;
-        defer result.deinit(allocator);
-        for (self.entries.items) |entry| {
-            if (entry.kind == .bash_call and entry.result == null) try result.append(allocator, entry.offset);
-        }
-        return result.toOwnedSlice(allocator);
+        return self.unresolvedCallOffsets(allocator, .bash_call);
     }
 
     pub fn unknownMcpCalls(self: *const Log, allocator: Allocator) ![]Offset {
+        return self.unresolvedCallOffsets(allocator, .mcp_call);
+    }
+
+    fn unresolvedCallOffsets(self: *const Log, allocator: Allocator, kind: std.meta.Tag(Event)) ![]Offset {
         var result: std.ArrayList(Offset) = .empty;
         defer result.deinit(allocator);
         for (self.entries.items) |entry| {
-            if (entry.kind == .mcp_call and entry.result == null) try result.append(allocator, entry.offset);
+            if (entry.kind == kind and entry.result == null) try result.append(allocator, entry.offset);
         }
         return result.toOwnedSlice(allocator);
     }
@@ -873,8 +837,6 @@ pub const Log = struct {
         const len = try self.file.length(self.io);
         if (len == 0) return;
 
-        const max_line_bytes = max_payload + crc_header_len + 1;
-        const read_chunk_size: usize = 128 * 1024;
         const initial_buf_cap: usize = @intCast(@min(len, read_chunk_size));
 
         var buf: std.ArrayList(u8) = .empty;
@@ -887,50 +849,17 @@ pub const Log = struct {
         var scratch_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch_arena.deinit();
 
-        var file_pos: Offset = 0;
-        while (file_pos < len) {
-            const avail_cap = if (buf.capacity > buf.items.len) buf.capacity - buf.items.len else 0;
-            const desired = if (avail_cap >= 4096) avail_cap else read_chunk_size;
-            const to_read: usize = @intCast(@min(len - file_pos, desired));
-            try buf.ensureUnusedCapacity(self.allocator, to_read);
-            const dest = buf.unusedCapacitySlice()[0..to_read];
-            const got = try self.file.readPositionalAll(self.io, dest, file_pos);
-            if (got == 0) break;
-            buf.items.len += got;
-            file_pos += got;
-
-            var consumed: usize = 0;
-            while (std.mem.indexOfScalarPos(u8, buf.items, consumed, '\n')) |nl_idx| {
-                const raw_line = buf.items[consumed..nl_idx];
-                const line_len = (nl_idx - consumed) + 1;
-                if (raw_line.len == 0 or line_len > max_line_bytes) return error.CorruptLog;
-                const crc = try verifyLine(raw_line);
-                const rec = std.json.parseFromSliceLeaky(RecoveryRecord, scratch_arena.allocator(), raw_line, .{
-                    .allocate = .alloc_if_needed,
-                    .ignore_unknown_fields = true,
-                }) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => return error.CorruptLog,
-                };
-                const link = self.validateRecovery(rec, self.end) catch return error.CorruptLog;
-                try self.entries.ensureUnusedCapacity(self.allocator, 1);
-                self.indexMeta(rec.session, rec.seq, rec.turn_id, rec.timestamp_ms, std.meta.activeTag(rec.event), @intCast(line_len), crc, link);
-                _ = scratch_arena.reset(.retain_capacity);
-                consumed = nl_idx + 1;
-            }
-            if (consumed > 0) {
-                const remaining = buf.items.len - consumed;
-                if (remaining > 0) {
-                    std.mem.copyForwards(u8, buf.items[0..remaining], buf.items[consumed..]);
-                }
-                buf.shrinkRetainingCapacity(remaining);
-            }
-            if (buf.items.len > max_line_bytes) return error.CorruptLog;
-        }
+        try scanFileRecords(RecoveryRecord, self.allocator, self.io, self.file, len, &buf, &scratch_arena, self, recoverRecord);
 
         if (self.end != len and !self.read_only) {
             try self.file.setLength(self.io, self.end);
         }
+    }
+
+    fn recoverRecord(self: *Log, line: ScannedLine, rec: RecoveryRecord) anyerror!void {
+        const link = self.validateLinks(rec, line.offset) catch return error.CorruptLog;
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        self.indexMeta(rec.session, rec.seq, rec.turn_id, rec.timestamp_ms, std.meta.activeTag(rec.event), line.line_len, line.crc32, link);
     }
 
     const LinkInfo = struct {
@@ -939,46 +868,7 @@ pub const Log = struct {
         result_target: ?usize = null,
     };
 
-    fn validateRecovery(self: *const Log, record: RecoveryRecord, offset: Offset) !LinkInfo {
-        if (record.event == .session_start) {
-            if (record.session != offset) return error.InvalidSession;
-            return .{};
-        }
-        const session = self.find(record.session) orelse return error.InvalidSession;
-        if (self.entries.items[session].kind != .session_start) return error.InvalidSession;
-        if (record.turn_id) |tid| {
-            if (!(record.event == .user_request and tid == offset)) {
-                const ti = self.find(tid) orelse return error.InvalidLink;
-                const turn_entry = self.entries.items[ti];
-                if (turn_entry.kind != .user_request or turn_entry.session != record.session) return error.InvalidLink;
-            }
-        }
-        const parent: struct { Offset, std.meta.Tag(Event), bool } = switch (record.event) {
-            .session_start => unreachable,
-            .user_request => return .{ .turn_id = offset },
-            .model_reply => |r| if (r.request) |req_off| .{ req_off, .user_request, false } else return .{ .turn_id = record.turn_id },
-            .execution => |e| .{ e.reply, .model_reply, false },
-            .execution_result => |e| .{ e.execution, .execution, true },
-            .bash_call => |e| .{ e.execution, .execution, false },
-            .bash_result => |e| .{ e.call, .bash_call, true },
-            .recall_call => |e| .{ e.execution, .execution, false },
-            .recall_result => |e| .{ e.call, .recall_call, true },
-            .mcp_call => |e| .{ e.execution, .execution, false },
-            .mcp_result => |e| .{ e.call, .mcp_call, true },
-            .delegation_queued => |e| .{ e.execution, .execution, false },
-            .park_event => |e| .{ e.execution, .execution, false },
-            .turn_end => |e| .{ e.request, .user_request, false },
-        };
-        const i = self.find(parent[0]) orelse return error.InvalidLink;
-        const entry = self.entries.items[i];
-        if (entry.kind != parent[1] or entry.session != record.session) return error.InvalidLink;
-        const inherited_turn = record.turn_id orelse entry.turn_id;
-        if (!parent[2]) return .{ .parent = parent[0], .turn_id = inherited_turn };
-        if (entry.result != null) return error.DuplicateResult;
-        return .{ .parent = parent[0], .turn_id = inherited_turn, .result_target = i };
-    }
-
-    fn validate(self: *const Log, record: Record, offset: Offset) !LinkInfo {
+    fn validateLinks(self: *const Log, record: anytype, offset: Offset) !LinkInfo {
         if (record.event == .session_start) {
             if (record.session != offset) return error.InvalidSession;
             return .{};
@@ -1259,10 +1149,7 @@ fn scanSessionTranscript(
 
 pub fn loadLatestSessionFork(allocator: Allocator, io: Io, workspace: Dir) !?ForkSnapshot {
     const ids = try listSessionIds(allocator, io, workspace);
-    defer {
-        for (ids) |id| allocator.free(id);
-        allocator.free(ids);
-    }
+    defer freeSessionIds(allocator, ids);
     if (ids.len == 0) return null;
 
     const sessions_dir = Log.openSessionsDirReadOnly(io, workspace) catch |err| switch (err) {
@@ -1670,6 +1557,76 @@ pub const SessionWriter = struct {
     }
 };
 
+const read_chunk_size: usize = 128 * 1024;
+
+const ScannedLine = struct {
+    offset: Offset,
+    line_len: u32,
+    crc32: u32,
+};
+
+fn scanFileRecords(
+    comptime RecordType: type,
+    allocator: Allocator,
+    io: Io,
+    file: File,
+    len: u64,
+    read_buf: *std.ArrayList(u8),
+    line_arena: *std.heap.ArenaAllocator,
+    ctx: anytype,
+    comptime onRecord: fn (@TypeOf(ctx), ScannedLine, RecordType) anyerror!void,
+) !void {
+    if (len == 0) return;
+
+    const max_line_bytes = max_payload + crc_header_len + 1;
+    read_buf.clearRetainingCapacity();
+
+    var file_pos: Offset = 0;
+    var record_offset: Offset = 0;
+    while (file_pos < len) {
+        const avail_cap = if (read_buf.capacity > read_buf.items.len) read_buf.capacity - read_buf.items.len else 0;
+        const desired = if (avail_cap >= 4096) avail_cap else read_chunk_size;
+        const to_read: usize = @intCast(@min(len - file_pos, desired));
+        try read_buf.ensureUnusedCapacity(allocator, to_read);
+        const dest = read_buf.unusedCapacitySlice()[0..to_read];
+        const got = try file.readPositionalAll(io, dest, file_pos);
+        if (got == 0) break;
+        read_buf.items.len += got;
+        file_pos += got;
+
+        var consumed: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, read_buf.items, consumed, '\n')) |nl_idx| {
+            const raw_line = read_buf.items[consumed..nl_idx];
+            const line_len = (nl_idx - consumed) + 1;
+            if (raw_line.len == 0 or line_len > max_line_bytes) return error.CorruptLog;
+            const crc = try verifyLine(raw_line);
+            const rec = std.json.parseFromSliceLeaky(RecordType, line_arena.allocator(), raw_line, .{
+                .allocate = .alloc_if_needed,
+                .ignore_unknown_fields = true,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.CorruptLog,
+            };
+            try onRecord(ctx, .{
+                .offset = record_offset,
+                .line_len = @intCast(line_len),
+                .crc32 = crc,
+            }, rec);
+            _ = line_arena.reset(.retain_capacity);
+            record_offset += line_len;
+            consumed = nl_idx + 1;
+        }
+        if (consumed > 0) {
+            const remaining = read_buf.items.len - consumed;
+            if (remaining > 0) {
+                std.mem.copyForwards(u8, read_buf.items[0..remaining], read_buf.items[consumed..]);
+            }
+            read_buf.shrinkRetainingCapacity(remaining);
+        }
+        if (read_buf.items.len > max_line_bytes) return error.CorruptLog;
+    }
+}
+
 const SerializedLine = struct {
     line: []u8,
     crc32: u32,
@@ -1943,6 +1900,55 @@ test "interrupted Bash result preserves acknowledged JSONL offsets and leaves th
         line_count += 1;
     }
     try std.testing.expectEqual(@as(usize, 7), line_count);
+}
+
+test "streaming a split record preserves append offsets and ignores an incomplete final line" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const long_text = try allocator.alloc(u8, 140 * 1024);
+    defer allocator.free(long_text);
+    @memset(long_text, 'x');
+
+    var offsets: [3]Offset = undefined;
+    {
+        var log = try Log.create(allocator, io, tmp.dir, "split-record");
+        defer log.close();
+        offsets[0] = try log.startSession();
+        offsets[1] = try log.append(.{ .session = offsets[0], .event = .{ .user_request = .{ .text = long_text } } });
+        offsets[2] = try log.append(.{ .session = offsets[0], .event = .{ .user_request = .{ .text = "after split" } } });
+        try log.file.writePositionalAll(io, "{\"crc32\":", log.end);
+    }
+
+    const sessions = try Log.openSessionsDirReadOnly(io, tmp.dir);
+    defer sessions.close(io);
+    var read_buf: std.ArrayList(u8) = .empty;
+    defer read_buf.deinit(allocator);
+    var line_arena = std.heap.ArenaAllocator.init(allocator);
+    defer line_arena.deinit();
+
+    const Scan = struct {
+        offsets: [3]Offset,
+        long_text: []const u8,
+        count: usize = 0,
+
+        fn onRecord(self: *@This(), offset: Offset, record: Record) anyerror!void {
+            try std.testing.expect(self.count < self.offsets.len);
+            try std.testing.expectEqual(self.offsets[self.count], offset);
+            switch (self.count) {
+                0 => try std.testing.expectEqual(.session_start, std.meta.activeTag(record.event)),
+                1 => try std.testing.expectEqualStrings(self.long_text, record.event.user_request.text),
+                2 => try std.testing.expectEqualStrings("after split", record.event.user_request.text),
+                else => unreachable,
+            }
+            self.count += 1;
+        }
+    };
+    var scan = Scan{ .offsets = offsets, .long_text = long_text };
+    try Log.scanSessionFile(allocator, io, sessions, "split-record", &read_buf, &line_arena, &scan, Scan.onRecord);
+    try std.testing.expectEqual(offsets.len, scan.count);
 }
 
 test "corrupt middle JSONL record is reported rather than discarded as an interrupted tail" {

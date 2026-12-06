@@ -141,6 +141,12 @@ fn countDistinctSessions(citations: []const HotspotCitation) usize {
     return count;
 }
 
+fn compareRecurrence(a: anytype, b: @TypeOf(a)) std.math.Order {
+    const by_sessions = std.math.order(b.session_count, a.session_count);
+    if (by_sessions != .eq) return by_sessions;
+    return std.math.order(b.citations.len, a.citations.len);
+}
+
 const QueryBucket = struct {
     sample: []u8,
     citations: std.ArrayList(HotspotCitation) = .empty,
@@ -217,10 +223,7 @@ pub fn analyzeHotspots(
 ) !HotspotReport {
     const threshold = @max(min_sessions, 2);
     const session_ids = try event_log.listSessionIds(allocator, io, workspace);
-    defer {
-        for (session_ids) |id| allocator.free(id);
-        allocator.free(session_ids);
-    }
+    defer event_log.freeSessionIds(allocator, session_ids);
 
     var acc: HotspotAccumulator = .{};
     defer acc.deinit(allocator);
@@ -307,18 +310,7 @@ const HotspotAccumulator = struct {
 
         var mcp_events: std.AutoHashMapUnmanaged(event_log.Offset, void) = .empty;
         defer mcp_events.deinit(allocator);
-        for (log.entries.items) |entry| {
-            if (entry.kind != .mcp_call) continue;
-            const execution = entry.parent orelse continue;
-            const added = try mcp_events.getOrPut(allocator, execution);
-            if (added.found_existing) continue;
-            const record = log.read(allocator, execution) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => continue,
-            };
-            defer record.deinit();
-            if (record.value.event == .execution) try mcp_events.put(allocator, record.value.event.execution.reply, {});
-        }
+        try indexMcpRelatedEvents(allocator, log, &mcp_events);
 
         for (log.entries.items) |entry| {
             switch (entry.kind) {
@@ -356,7 +348,7 @@ const HotspotAccumulator = struct {
                     try self.recordBashResult(allocator, &pending_failures, sid, session_git_head, entry, cmd_slice, br.exit_code);
                 },
                 .mcp_result => |result| {
-                    if (result.ok and !result.is_error) continue;
+                    if (result.succeeded()) continue;
                     const call_record = log.read(allocator, result.call) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => continue,
@@ -525,6 +517,25 @@ const HotspotAccumulator = struct {
     }
 };
 
+fn indexMcpRelatedEvents(
+    allocator: Allocator,
+    log: *const event_log.Log,
+    mcp_events: *std.AutoHashMapUnmanaged(event_log.Offset, void),
+) !void {
+    for (log.entries.items) |entry| {
+        if (entry.kind != .mcp_call) continue;
+        const execution = entry.parent orelse continue;
+        const added = try mcp_events.getOrPut(allocator, execution);
+        if (added.found_existing) continue;
+        const record = log.read(allocator, execution) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        defer record.deinit();
+        if (record.value.event == .execution) try mcp_events.put(allocator, record.value.event.execution.reply, {});
+    }
+}
+
 fn deinitBucketMap(allocator: Allocator, map: anytype) void {
     var it = map.iterator();
     while (it.next()) |kv| {
@@ -585,8 +596,8 @@ fn collectRecallQueryHotspots(
     }
     std.mem.sort(RecallQueryHotspot, out.items, {}, struct {
         fn lessThan(_: void, a: RecallQueryHotspot, b: RecallQueryHotspot) bool {
-            if (a.session_count != b.session_count) return a.session_count > b.session_count;
-            if (a.occurrence_count != b.occurrence_count) return a.occurrence_count > b.occurrence_count;
+            const recurrence_order = compareRecurrence(a, b);
+            if (recurrence_order != .eq) return recurrence_order == .lt;
             return std.mem.order(u8, a.normalized_query, b.normalized_query) == .lt;
         }
     }.lessThan);
@@ -623,8 +634,8 @@ fn collectRetrievedEventHotspots(
     }
     std.mem.sort(RetrievedEventHotspot, out.items, {}, struct {
         fn lessThan(_: void, a: RetrievedEventHotspot, b: RetrievedEventHotspot) bool {
-            if (a.session_count != b.session_count) return a.session_count > b.session_count;
-            if (a.retrieval_count != b.retrieval_count) return a.retrieval_count > b.retrieval_count;
+            const recurrence_order = compareRecurrence(a, b);
+            if (recurrence_order != .eq) return recurrence_order == .lt;
             return std.mem.order(u8, a.fingerprint, b.fingerprint) == .lt;
         }
     }.lessThan);
@@ -661,8 +672,8 @@ fn collectBashFixHotspots(
     }
     std.mem.sort(BashFixHotspot, out.items, {}, struct {
         fn lessThan(_: void, a: BashFixHotspot, b: BashFixHotspot) bool {
-            if (a.session_count != b.session_count) return a.session_count > b.session_count;
-            if (a.occurrence_count != b.occurrence_count) return a.occurrence_count > b.occurrence_count;
+            const recurrence_order = compareRecurrence(a, b);
+            if (recurrence_order != .eq) return recurrence_order == .lt;
             return std.mem.order(u8, a.failing_command, b.failing_command) == .lt;
         }
     }.lessThan);
@@ -696,8 +707,8 @@ fn collectMcpErrorHotspots(allocator: Allocator, mcp_error_map: *McpErrorMap, th
     }
     std.mem.sort(McpErrorHotspot, out.items, {}, struct {
         fn lessThan(_: void, a: McpErrorHotspot, b: McpErrorHotspot) bool {
-            if (a.session_count != b.session_count) return a.session_count > b.session_count;
-            if (a.occurrence_count != b.occurrence_count) return a.occurrence_count > b.occurrence_count;
+            const recurrence_order = compareRecurrence(a, b);
+            if (recurrence_order != .eq) return recurrence_order == .lt;
             const server_order = std.mem.order(u8, a.server, b.server);
             if (server_order != .eq) return server_order == .lt;
             const tool_order = std.mem.order(u8, a.tool, b.tool);
@@ -779,22 +790,22 @@ fn appendEvidenceText(allocator: Allocator, out: *std.ArrayList(u8), text: []con
 fn appendEvidenceSources(allocator: Allocator, out: *std.ArrayList(u8), citations: []const HotspotCitation) error{OutOfMemory}!void {
     var seen: [evidence_sources_per_pattern][]const u8 = undefined;
     var seen_count: usize = 0;
-    for (citations) |citation| {
+    sources: for (citations) |citation| {
         for (seen[0..seen_count]) |session_id| {
-            if (std.mem.eql(u8, session_id, citation.session_id)) break;
-        } else {
-            seen[seen_count] = citation.session_id;
-            seen_count += 1;
-            try out.print(allocator, "  Source: {s}#{d}", .{ citation.session_id, citation.seq });
-            if (citation.fix_seq) |seq| try out.print(allocator, "->{d}", .{seq});
-            if (citation.git_head) |head| {
-                try out.appendSlice(allocator, " (git head ");
-                try appendEvidenceText(allocator, out, head);
-                try out.append(allocator, ')');
-            }
-            try out.print(allocator, " (offset {d})\n", .{citation.offset});
-            if (seen_count == seen.len) break;
+            if (std.mem.eql(u8, session_id, citation.session_id)) continue :sources;
         }
+        seen[seen_count] = citation.session_id;
+        seen_count += 1;
+
+        try out.print(allocator, "  Source: {s}#{d}", .{ citation.session_id, citation.seq });
+        if (citation.fix_seq) |seq| try out.print(allocator, "->{d}", .{seq});
+        if (citation.git_head) |head| {
+            try out.appendSlice(allocator, " (git head ");
+            try appendEvidenceText(allocator, out, head);
+            try out.append(allocator, ')');
+        }
+        try out.print(allocator, " (offset {d})\n", .{citation.offset});
+        if (seen_count == seen.len) break;
     }
 }
 

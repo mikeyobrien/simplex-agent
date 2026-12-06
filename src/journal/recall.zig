@@ -111,10 +111,7 @@ pub fn searchHybrid(
     if (opts.limit == 0) return allocator.alloc(Hit, 0);
 
     const session_ids = try event_log.listSessionIds(allocator, io, workspace);
-    defer {
-        for (session_ids) |id| allocator.free(id);
-        allocator.free(session_ids);
-    }
+    defer event_log.freeSessionIds(allocator, session_ids);
     if (session_ids.len == 0) return allocator.alloc(Hit, 0);
 
     const sessions_dir = event_log.Log.openSessionsDirReadOnly(io, workspace) catch return allocator.alloc(Hit, 0);
@@ -405,6 +402,10 @@ pub fn readEvent(
     var log = try event_log.Log.openReadOnly(allocator, io, workspace, session_id);
     defer log.close();
 
+    return loadEvent(allocator, &log, session_id, offset);
+}
+
+fn loadEvent(allocator: Allocator, log: *const event_log.Log, session_id: []const u8, offset: event_log.Offset) !LoadedEvent {
     const parsed = try log.read(allocator, offset);
     errdefer parsed.deinit();
     const sid_copy = try allocator.dupe(u8, session_id);
@@ -438,15 +439,9 @@ pub fn readWindow(
 
     for (log.entries.items) |entry| {
         if (entry.seq < start_seq or entry.seq > end_seq) continue;
-        const parsed = try log.read(allocator, entry.offset);
-        errdefer parsed.deinit();
-        const sid_copy = try allocator.dupe(u8, session_id);
-        errdefer allocator.free(sid_copy);
-        try out.append(allocator, .{
-            .session_id = sid_copy,
-            .offset = entry.offset,
-            .parsed = parsed,
-        });
+        const loaded = try loadEvent(allocator, &log, session_id, entry.offset);
+        errdefer loaded.deinit(allocator);
+        try out.append(allocator, loaded);
     }
 
     return out.toOwnedSlice(allocator);
@@ -470,15 +465,9 @@ pub fn readTurn(
 
     for (log.entries.items) |entry| {
         if (entry.turn_id != turn_id and entry.offset != turn_id) continue;
-        const parsed = try log.read(allocator, entry.offset);
-        errdefer parsed.deinit();
-        const sid_copy = try allocator.dupe(u8, session_id);
-        errdefer allocator.free(sid_copy);
-        try out.append(allocator, .{
-            .session_id = sid_copy,
-            .offset = entry.offset,
-            .parsed = parsed,
-        });
+        const loaded = try loadEvent(allocator, &log, session_id, entry.offset);
+        errdefer loaded.deinit(allocator);
+        try out.append(allocator, loaded);
     }
 
     return out.toOwnedSlice(allocator);
