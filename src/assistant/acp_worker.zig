@@ -191,7 +191,7 @@ const Bridge = struct {
         const attempt = self.attempt;
         if (!self.accepting_actions or !self.isActive()) return failure(allocator, "The delegation attempt ended or its revision changed");
         if (attempt.hooks.has_outcome(attempt.hooks.ctx)) return failure(allocator, "The delegation already has an outcome");
-        for ([_][]const u8{ "progress", "question", "split", "finish" }) |allowed| {
+        for ([_][]const u8{ "progress", "question", "split", "finish", "emit", "wake", "handoff", "wakeNow", "snooze" }) |allowed| {
             if (std.mem.eql(u8, method, allowed)) return attempt.delegation.onCall(attempt.delegation.ctx, allocator, method, args);
         }
         return failure(allocator, "This delegation cannot call foreground delegation tools");

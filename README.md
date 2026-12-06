@@ -160,6 +160,18 @@ A draft can hold up to eight images and 20 MiB total. The transcript shows attac
 | `/skills`, `/skill:<name> [prompt]` | List discovered skills or invoke one directly |
 | `/config`, `/status`, `/clear`, `/help` | Manage settings, inspect session state, start fresh, or list commands |
 
+In Assistant mode, these commands also work without a model turn:
+
+| Command | Action |
+| --- | --- |
+| `/wake 15m <goal>`, `/wake 09:00 <goal>`, `/wake list` | Schedule a wake or list armed and overdue wakes; clock times use local time |
+| `/wake watch --cmd "<cmd>" <goal>` | Arm a shell probe that wakes on change (30-second interval) |
+| `/wake now #N`, `/wake snooze #N 30m`, `/wake drop #N` | Fire, delay, or disarm a wake |
+| `/handoff <goal>` | Schedule an immediate fresh-context worker handoff |
+| `/loop presets`, `/loop <preset> <goal>` | Inspect or start a loop (for example, `code-assist` or `review`) |
+| `/loop import <path> [--confirm-gates]` | Preview a Ralph workflow; imported shell gates require explicit confirmation |
+| `/open #N`, `/steer #N <instruction>`, `/cancel #N` | Inspect, revise, or cancel a delegation, wake, or loop |
+
 Type `/` at the start of the composer to open the command picker. Keep typing to filter, and use ↑/↓ (or Ctrl+P/Ctrl+N) to choose a command. Tab inserts it with a trailing space so you can add arguments; Enter completes and runs it under the usual submission rules. Esc closes the picker without changing the draft or cancelling a running turn.
 
 Use `/config set show_tools true` to keep nested cards visible across restarts.

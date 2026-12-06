@@ -7,6 +7,7 @@ const mcp_cache = @import("../mcp/cache.zig");
 const mcp_manager = @import("../mcp/manager.zig");
 const assistant_runner_mod = @import("../assistant/runner.zig");
 const assistant_store_mod = @import("../assistant/store.zig");
+const workflow_options = @import("../assistant/workflow_options.zig");
 const recall_mod = @import("../journal/recall.zig");
 const skills_mod = @import("../skills.zig");
 const stats_mod = @import("../journal/stats.zig");
@@ -90,6 +91,9 @@ pub const Command = union(enum) {
     skills: skills_mod.SkillCommand,
     learn: ?[]const u8,
     delegate: []const u8,
+    wake: []const u8,
+    handoff: []const u8,
+    loop: []const u8,
     work,
     open: []const u8,
     steer: []const u8,
@@ -226,6 +230,9 @@ const CommandName = enum {
     skill,
     learn,
     delegate,
+    wake,
+    handoff,
+    loop,
     work,
     open,
     steer,
@@ -269,12 +276,15 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .skill, .args = "<name> [prompt]", .description = "Invoke a SKILL.md skill directly (also /skill:<name>)" },
     .{ .name = .learn, .args = "[prompt]", .description = "Create or update a SKILL.md skill (no prompt: distill this session)" },
     .{ .name = .delegate, .args = "<goal>", .description = "Start a background delegation", .assistant_only = true },
+    .{ .name = .wake, .args = "<duration|time> <goal> | list | now | snooze | watch | drop", .description = "Schedule or manage wakes", .assistant_only = true },
+    .{ .name = .handoff, .args = "<goal>", .description = "Schedule an immediate fresh-context handoff", .assistant_only = true },
+    .{ .name = .loop, .args = "<preset> <goal> | presets | import <path> [--confirm-gates]", .description = "Inspect or start a hat loop", .assistant_only = true },
     .{ .name = .work, .description = "Open the grouped delegation work list (Ctrl+W)", .assistant_only = true },
-    .{ .name = .open, .args = "<#N|id>", .description = "Peek at a delegation's read-only public transcript", .assistant_only = true },
-    .{ .name = .steer, .args = "<#N|id> <instruction>", .description = "Send a one-shot steering instruction to a delegation", .assistant_only = true },
+    .{ .name = .open, .args = "<#N|id>", .description = "Inspect a delegation, wake packet, or loop transcript", .assistant_only = true },
+    .{ .name = .steer, .args = "<#N|id> <instruction>", .description = "Revise an armed wake or steer a delegation or loop", .assistant_only = true },
     .{ .name = .answer, .args = "<#N|id> <response>", .description = "Answer a pending decision/approval on a delegation", .assistant_only = true },
     .{ .name = .done, .args = "<#N|id>", .description = "Accept and mark a finished delegation handled", .assistant_only = true },
-    .{ .name = .cancel, .args = "<#N|id>", .description = "Cancel a queued, running, or waiting delegation", .assistant_only = true },
+    .{ .name = .cancel, .args = "<#N|id>", .description = "Cancel a delegation or loop, or disarm a wake", .assistant_only = true },
     .{ .name = .status, .description = "Show provider, model, layout, and session counts" },
     .{ .name = .quit, .description = "Exit simplex", .aliases = &.{"exit"} },
 };
@@ -369,6 +379,9 @@ pub fn parse(input: []const u8) ?Command {
         .skill, .skills => unreachable,
         .learn => .{ .learn = optional_arg },
         .delegate => .{ .delegate = arg },
+        .wake => .{ .wake = arg },
+        .handoff => .{ .handoff = arg },
+        .loop => .{ .loop = arg },
         .work => .work,
         .open => .{ .open = arg },
         .steer => .{ .steer = arg },
@@ -523,6 +536,9 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
         .skills => |skill_cmd| return executeSkillCommand(ctx, skill_cmd, raw_input),
         .learn => |request| return executeLearnCommand(ctx, raw_input, request),
         .delegate => |goal| try executeDelegateCommand(ctx, goal),
+        .wake => |arg| try executeWakeCommand(ctx, arg),
+        .handoff => |goal| try executeHandoffCommand(ctx, goal),
+        .loop => |arg| try executeLoopCommand(ctx, arg),
         .work => try executeWorkCommand(ctx),
         .open => |target| try executeOpenCommand(ctx, target),
         .steer => |arg| try executeSteerCommand(ctx, arg),
@@ -1129,6 +1145,248 @@ fn executeDelegateCommand(ctx: Context, goal: []const u8) error{OutOfMemory}!voi
     try ctx.app.appendEntry(.assistant_prose, msg);
 }
 
+const wake_usage = "Usage: /wake <duration|HH:MM|ISO-time> <goal>\n" ++
+    "       /wake list | now <#N|id> | snooze <#N|id> <duration> | drop <#N|id>\n" ++
+    "       /wake watch <interval> \"<cmd>\" -- <goal> or /wake watch --cmd \"<cmd>\" <goal>";
+const loop_usage = "Usage: /loop presets | /loop <preset> <goal> | /loop import <path> [--confirm-gates]";
+
+fn takeWord(rest: *[]const u8) []const u8 {
+    const end = std.mem.indexOfAny(u8, rest.*, " \t\r\n") orelse rest.len;
+    const word = rest.*[0..end];
+    rest.* = std.mem.trimStart(u8, rest.*[end..], " \t\r\n");
+    return word;
+}
+
+fn takeQuoted(rest: *[]const u8) ?[]const u8 {
+    if (rest.len == 0 or (rest.*[0] != '"' and rest.*[0] != '\'')) return null;
+    const quote = rest.*[0];
+    var end: usize = 1;
+    while (end < rest.len) : (end += 1) {
+        if (rest.*[end] == '\\' and quote == '"') {
+            end += 1;
+        } else if (rest.*[end] == quote) {
+            const value = rest.*[1..end];
+            const tail = rest.*[end + 1 ..];
+            if (tail.len != 0 and !std.ascii.isWhitespace(tail[0])) return null;
+            rest.* = std.mem.trimStart(u8, tail, " \t\r\n");
+            return value;
+        }
+    }
+    return null;
+}
+
+fn workflowCommandError(ctx: Context, operation: []const u8, err: anyerror) error{OutOfMemory}!void {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    const message = switch (err) {
+        error.AssistantReadOnly => "This Assistant does not own the scheduler; its work list is read-only.",
+        error.StaleWorkTarget => "Only armed or overdue wakes support this action.",
+        error.DelegationUnavailable => "Delegation unavailable.",
+        else => assistant_runner_mod.AssistantRunner.workerSelectionError(err) orelse @errorName(err),
+    };
+    try appendFormatted(ctx, "{s}: {s}", .{ operation, message });
+}
+
+fn appendCreated(ctx: Context, label: []const u8, created: assistant_store_mod.AuthorizedRef) error{OutOfMemory}!void {
+    const text = try std.fmt.allocPrint(ctx.allocator, "{s} #{d} [[delegation:{s}]].", .{ label, created.numeric_id, created.id });
+    defer ctx.allocator.free(text);
+    try ctx.app.appendEntry(.assistant_prose, text);
+}
+
+fn executeWakeCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
+    const runner = (try requireAssistant(ctx)) orelse return;
+    var rest = arg;
+    const sub = takeWord(&rest);
+    if (sub.len == 0 or (std.mem.eql(u8, sub, "list") and rest.len == 0)) return listWakes(ctx, runner);
+    if (std.mem.eql(u8, sub, "now") or std.mem.eql(u8, sub, "snooze") or std.mem.eql(u8, sub, "drop")) {
+        const id = takeWord(&rest);
+        if (id.len == 0) return ctx.app.appendEntry(.literal, wake_usage);
+        const action: assistant_store_mod.Store.WakeAction = if (std.mem.eql(u8, sub, "snooze")) blk: {
+            const ms = workflow_options.duration(rest) orelse return ctx.app.appendEntry(.literal, wake_usage);
+            if (ms == 0) return ctx.app.appendEntry(.literal, wake_usage);
+            break :blk .{ .snooze = ms };
+        } else blk: {
+            if (rest.len != 0) return ctx.app.appendEntry(.literal, wake_usage);
+            break :blk if (std.mem.eql(u8, sub, "now")) .run_now else .drop;
+        };
+        const updated = runner.controlWake(id, action) catch |err| return workflowCommandError(ctx, "Could not update wake", err);
+        defer runner.allocator.free(updated.id);
+        return switch (action) {
+            .run_now => appendFormatted(ctx, "Fired {s} ({s}).", .{ id, updated.id }),
+            .snooze => |ms| appendFormatted(ctx, "Snoozed {s} for {f}.", .{ id, assistant_store_mod.wakeDuration(ms) }),
+            .drop => appendFormatted(ctx, "Dropped {s} ({s}).", .{ id, updated.id }),
+            .cancel_loop => unreachable,
+        };
+    }
+    var options: assistant_store_mod.CreateJobOptions = .{ .goal = "", .workflow = .{ .wake = .{} } };
+    if (std.mem.eql(u8, sub, "watch")) {
+        const interval = takeWord(&rest);
+        const with_flag = std.mem.eql(u8, interval, "--cmd");
+        const ms = if (with_flag) 30_000 else workflow_options.duration(interval) orelse return ctx.app.appendEntry(.literal, wake_usage);
+        if (ms < assistant_store_mod.WatchProbeSpec.min_interval_ms) return ctx.app.appendEntry(.literal, "Watch interval must be at least 5s.");
+        const cmd = if (rest.len > 0 and (rest[0] == '"' or rest[0] == '\''))
+            takeQuoted(&rest) orelse return ctx.app.appendEntry(.literal, wake_usage)
+        else if (!with_flag) blk: {
+            const separator = std.mem.indexOf(u8, rest, " -- ") orelse return ctx.app.appendEntry(.literal, wake_usage);
+            const command = std.mem.trim(u8, rest[0..separator], " \t");
+            rest = rest[separator + 1 ..];
+            break :blk command;
+        } else return ctx.app.appendEntry(.literal, wake_usage);
+        const separator = std.mem.eql(u8, rest, "--") or std.mem.startsWith(u8, rest, "-- ") or std.mem.startsWith(u8, rest, "--\t");
+        if (separator) {
+            _ = takeWord(&rest);
+        } else if (!with_flag) return ctx.app.appendEntry(.literal, wake_usage);
+        if (!workflow_options.nonempty(cmd) or cmd.len > 4096) return ctx.app.appendEntry(.literal, wake_usage);
+        options.workflow.wake.?.trigger.watch = .{ .cmd = cmd, .interval_ms = ms, .timeout_ms = @max(ms * 2, 60 * 60_000) };
+    } else {
+        options.timer = if (workflow_options.duration(sub)) |ms| .{ .in_ms = ms } else .{ .at_ms = workflow_options.commandTime(sub, runner.store.nowMs()) orelse return ctx.app.appendEntry(.literal, wake_usage) };
+    }
+    if (!workflow_options.nonempty(rest)) return ctx.app.appendEntry(.literal, wake_usage);
+    options.goal = rest;
+    const created = runner.createForegroundJob(options) catch |err| return workflowCommandError(ctx, "Could not schedule wake", err);
+    defer created.deinit(runner.allocator);
+    try appendCreated(ctx, "Armed wake", created);
+}
+
+fn listWakes(ctx: Context, runner: *assistant_runner_mod.AssistantRunner) error{OutOfMemory}!void {
+    _ = runner.store.refreshObserver() catch {};
+    var projection = try runner.store.workProjection();
+    defer projection.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(ctx.allocator);
+    for (projection.entries) |entry| {
+        const wake = entry.workflow.wake orelse continue;
+        if (entry.guard.state != .scheduled and entry.overdue_ms == null) continue;
+        const detail = try @import("../tui/side_rail.zig").subtitle(ctx.allocator, entry, projection.captured_at_ms);
+        defer if (detail) |text| ctx.allocator.free(text);
+        if (out.items.len == 0) try out.appendSlice(ctx.allocator, "Armed and overdue wakes:\n");
+        const kind = if (wake.trigger.ladder != null) "soak" else if (wake.trigger.watch != null) "watch" else if (wake.trigger.barrier != null) "barrier" else "wake";
+        try out.print(ctx.allocator, "  #{d} {s} · {s} · {s}\n", .{ entry.numeric_id, entry.title, kind, detail orelse "Armed" });
+    }
+    try ctx.app.appendEntry(.literal, if (out.items.len == 0) "No armed or overdue wakes." else std.mem.trimEnd(u8, out.items, "\n"));
+}
+
+fn executeHandoffCommand(ctx: Context, goal: []const u8) error{OutOfMemory}!void {
+    const runner = (try requireAssistant(ctx)) orelse return;
+    if (!workflow_options.nonempty(goal)) return ctx.app.appendEntry(.literal, "Usage: /handoff <goal>");
+    const session = if (ctx.session.journal) |log| log.currentSessionId() else "";
+    const context = try handoffContext(ctx);
+    defer ctx.allocator.free(context);
+    const created = runner.createForegroundJob(.{
+        .goal = goal,
+        .timer = .{ .in_ms = 0 },
+        .workflow = .{
+            .wake = .{ .trigger = .{ .fresh_context = true } },
+            .handoff_packet = .{
+                .goal = goal,
+                .context = if (context.len != 0) context else null,
+                .origin_session_id = if (session.len != 0) session else null,
+            },
+        },
+    }) catch |err| return workflowCommandError(ctx, "Could not schedule handoff", err);
+    defer created.deinit(runner.allocator);
+    try appendCreated(ctx, "Fresh-context handoff", created);
+}
+
+fn handoffContext(ctx: Context) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(ctx.allocator);
+    const history = ctx.session.history.items;
+    var index = history.len;
+    var have_user = false;
+    var have_assistant = false;
+    while (index > 0 and !(have_user and have_assistant)) {
+        index -= 1;
+        const message = history[index];
+        const text = std.mem.trim(u8, message.contentSlice(), " \t\r\n");
+        if (text.len == 0) continue;
+        const label = switch (message.role) {
+            .user => if (!have_user) "Latest user request" else continue,
+            .assistant => if (!have_assistant) "Latest assistant reply" else continue,
+            else => continue,
+        };
+        if (message.role == .user) have_user = true else have_assistant = true;
+        var end = @min(text.len, 1000);
+        while (end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
+        if (out.items.len > 0) try out.append(ctx.allocator, '\n');
+        try out.print(ctx.allocator, "{s}: {s}{s}", .{ label, text[0..end], if (end < text.len) "…" else "" });
+    }
+    return assistant_store_mod.sanitizePublicText(ctx.allocator, out.items);
+}
+
+fn executeLoopCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
+    const runner = (try requireAssistant(ctx)) orelse return;
+    var rest = arg;
+    const sub = takeWord(&rest);
+    if (sub.len == 0 or std.mem.eql(u8, sub, "presets")) {
+        if (rest.len != 0) return ctx.app.appendEntry(.literal, loop_usage);
+        return listLoopPresets(ctx, runner);
+    }
+    if (std.mem.eql(u8, sub, "import")) return executeLoopImport(ctx, runner, rest);
+    const preset = if (std.mem.eql(u8, sub, "preset")) takeWord(&rest) else sub;
+    if (preset.len == 0 or !workflow_options.nonempty(rest)) return ctx.app.appendEntry(.literal, loop_usage);
+    var copy = rest;
+    const confirmed = std.mem.eql(u8, takeWord(&copy), "--confirm-gates");
+    const goal = if (confirmed) copy else rest;
+    if (!workflow_options.nonempty(goal)) return ctx.app.appendEntry(.literal, loop_usage);
+    const created = runner.createPresetLoop(.{ .goal = goal }, preset, .{ .confirmed_override_gates = confirmed }) catch |err| {
+        if (err == error.PresetOverrideGatesNeedConfirmation) return ctx.app.appendEntry(.literal, "This preset override contains shell gates. Review /loop presets before using /loop <preset> --confirm-gates <goal>.");
+        return workflowCommandError(ctx, "Could not start loop", err);
+    };
+    defer created.deinit(runner.allocator);
+    try appendCreated(ctx, "Started loop", created);
+}
+
+fn listLoopPresets(ctx: Context, runner: *assistant_runner_mod.AssistantRunner) error{OutOfMemory}!void {
+    var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(alloc, "Loop presets:\n");
+    for (assistant_runner_mod.loop_presets.list()) |preset| {
+        try out.print(alloc, "  {s} · {s}\n", .{ preset.name, preset.description });
+        const workflow = runner.previewPreset(alloc, preset.name) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try out.print(alloc, "    Unavailable: {s}\n", .{@errorName(err)});
+            continue;
+        };
+        if (workflow.loop_spec) |loop| try appendLoopHats(alloc, &out, loop);
+    }
+    try ctx.app.appendEntry(.literal, std.mem.trimEnd(u8, out.items, "\n"));
+}
+
+fn appendLoopHats(alloc: std.mem.Allocator, out: *std.ArrayList(u8), spec: assistant_store_mod.LoopSpec) error{OutOfMemory}!void {
+    for (spec.hats) |hat| {
+        try out.print(alloc, "    {s} ({s})\n", .{ hat.name, @tagName(hat.isolation.kind) });
+        for (hat.gates) |gate| {
+            try out.print(alloc, "      Gate {s}: {s}\n", .{ try assistant_store_mod.sanitizePublicText(alloc, gate.name), try assistant_store_mod.sanitizePublicText(alloc, gate.cmd) });
+        }
+    }
+}
+
+fn executeLoopImport(ctx: Context, runner: *assistant_runner_mod.AssistantRunner, arg: []const u8) error{OutOfMemory}!void {
+    var rest = arg;
+    const path = if (rest.len > 0 and (rest[0] == '"' or rest[0] == '\'')) takeQuoted(&rest) orelse return ctx.app.appendEntry(.literal, loop_usage) else takeWord(&rest);
+    if (path.len == 0 or (rest.len != 0 and !std.mem.eql(u8, rest, "--confirm-gates"))) return ctx.app.appendEntry(.literal, loop_usage);
+    const confirmed = rest.len != 0;
+    var imported = runner.readLoopImport(ctx.allocator, path, null) catch |err| return workflowCommandError(ctx, "Could not import loop", err);
+    defer imported.deinit();
+    var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(alloc, "Imported loop preview:\n");
+    try appendLoopHats(alloc, &out, imported.spec);
+    if (imported.gate_previews.len != 0 and !confirmed) {
+        try out.appendSlice(alloc, "Shell gates run repository code. Review the commands above, then repeat with --confirm-gates to arm the loop. Nothing was started.");
+        return ctx.app.appendEntry(.literal, out.items);
+    }
+    try ctx.app.appendEntry(.literal, std.mem.trimEnd(u8, out.items, "\n"));
+    const goal = try std.fmt.allocPrint(alloc, "Run imported workflow {s}", .{path});
+    const created = runner.createImportedLoop(.{ .goal = goal }, imported, confirmed) catch |err| return workflowCommandError(ctx, "Could not start imported loop", err);
+    defer created.deinit(runner.allocator);
+    try appendCreated(ctx, "Started imported loop", created);
+}
+
 fn executeWorkCommand(ctx: Context) error{OutOfMemory}!void {
     const runner = (try requireAssistant(ctx)) orelse return;
     if (ctx.open_work_list) |opener| {
@@ -1175,7 +1433,7 @@ fn executeOpenCommand(ctx: Context, target: []const u8) error{OutOfMemory}!void 
         try ctx.app.appendEntry(.literal, "[delegation unavailable]");
         return;
     };
-    defer tr.deinit(ctx.allocator);
+    defer tr.deinit(runner.allocator);
     _ = runner.store.markSeen(tr.id) catch {};
 
     var out: std.ArrayList(u8) = .empty;
@@ -1188,10 +1446,37 @@ fn executeOpenCommand(ctx: Context, target: []const u8) error{OutOfMemory}!void 
         tr.next_action,
         tr.location.describe(),
     });
+    if (tr.workflow.handoff_packet) |packet| {
+        try out.print(ctx.allocator, "\nHandoff packet: {s}", .{packet.goal});
+        if (packet.context) |context| try out.print(ctx.allocator, "\n  Context: {s}", .{context});
+        for (packet.refs) |ref| try out.print(ctx.allocator, "\n  Ref: {s}", .{ref});
+        if (packet.stop_condition.len != 0) try out.print(ctx.allocator, "\n  Stop condition: {s}", .{packet.stop_condition});
+        if (packet.state_file) |file| try out.print(ctx.allocator, "\n  State file: {s}", .{file});
+    }
+    if (tr.parent_id) |parent| try out.print(ctx.allocator, "\nParent: {s}", .{parent});
+    if (tr.lineage_root_id) |root| try out.print(ctx.allocator, "\nLineage: {s}", .{root});
+    if (tr.workflow.wake) |wake| {
+        const trigger = wake.trigger;
+        if (trigger.run_after_ms) |ms| try out.print(ctx.allocator, "\nRun after: {d} ms (UTC epoch)", .{ms});
+        if (trigger.barrier) |barrier| try out.print(ctx.allocator, "\nBarrier: {s} of {d} dependencies", .{ @tagName(barrier.mode), barrier.after.len });
+        if (trigger.watch) |probe| try out.print(ctx.allocator, "\nWatch: {s}", .{probe.cmd});
+    }
+    if (tr.workflow.loop_spec) |loop| {
+        try out.print(ctx.allocator, "\nLoop: {s}", .{loop.preset orelse "custom"});
+        try out.print(ctx.allocator, "\nState file: {s}", .{loop.state_file});
+        for (loop.hats) |hat| try out.print(ctx.allocator, "\n  Hat: {s} ({s})", .{ hat.name, @tagName(hat.isolation.kind) });
+    }
     for (tr.events) |ev| {
         try out.print(ctx.allocator, "\n  [{s}] {s}", .{ ev.kind.label(), ev.text });
+        if (ev.workflow) |workflow| switch (workflow) {
+            .wake_probe => |probe| try out.print(ctx.allocator, " (probe {d}, exit {?d})", .{ probe.probe_count, probe.exit_code }),
+            .hat_transition => |transition| try out.print(ctx.allocator, " ({s})", .{transition.event}),
+            else => {},
+        };
     }
-    try ctx.app.appendEntry(.literal, out.items);
+    const safe = try assistant_store_mod.sanitizePublicText(ctx.allocator, out.items);
+    defer ctx.allocator.free(safe);
+    try ctx.app.appendEntry(.literal, safe);
 }
 
 fn executeSteerCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
@@ -1200,7 +1485,7 @@ fn executeSteerCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
         try ctx.app.appendEntry(.literal, "Usage: /steer <#N|delegation-id> <instruction>");
         return;
     };
-    const receipt = runner.store.steer(parts.target, parts.body) catch |err| {
+    const receipt = runner.steerJob(parts.target, parts.body) catch |err| {
         const msg: []const u8 = switch (err) {
             error.DelegationUnavailable => "[delegation unavailable]",
             error.JobClosed => "Delegation is closed. Start a new delegation instead.",
@@ -1211,9 +1496,7 @@ fn executeSteerCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
         try ctx.app.appendEntry(.literal, msg);
         return;
     };
-    defer receipt.deinit(ctx.allocator);
-    runner.cancelActiveJob(receipt.id);
-    runner.signalWake();
+    defer receipt.deinit(runner.allocator);
     const formatted = try receipt.formatAlloc(ctx.allocator);
     defer ctx.allocator.free(formatted);
     try ctx.app.appendEntry(.literal, formatted);
@@ -2527,4 +2810,182 @@ test "documented slash commands and aliases parse, and help lists delegation com
     try std.testing.expect(std.mem.indexOf(u8, assistant_help_text, "\n  /work ") != null);
     try std.testing.expectEqual(Command.help, parse("/?").?);
     try std.testing.expectEqual(Command.clear, parse("/new").?);
+}
+
+fn expectCommandOutput(ctx: Context, command: []const u8, expected: []const u8) !void {
+    try std.testing.expect(try tryExecute(ctx, command) == .handled);
+    const actual = ctx.app.copyLatest() orelse return error.TestUnexpectedResult;
+    if (std.mem.indexOf(u8, actual, expected) == null) {
+        std.debug.print("{s}: expected {s} in {s}\n", .{ command, expected, actual });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "Assistant slash help uses hyphen-only spellings and documents wake, handoff and loop" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var ctx: Context = .{ .allocator = allocator, .app = &app, .session = &session, .provider_name = "test", .model_name = "test" };
+    try expectCommandOutput(ctx, "/help", "Show available commands");
+    for ([_][]const u8{ "/wake", "/handoff", "/loop" }) |name| {
+        try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, name) == null);
+    }
+    try expectCommandOutput(ctx, "/wake 1m audit", "Launch with");
+    var runner = assistant_runner_mod.AssistantRunner.initInMemory(allocator, std.testing.io, .{});
+    defer runner.deinit();
+    ctx.assistant_runner = &runner;
+    try expectCommandOutput(ctx, "/help", "/wake <duration|time> <goal> | list | now | snooze | watch | drop");
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "/handoff <goal>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "/loop <preset> <goal> | presets | import <path> [--confirm-gates]") != null);
+    for (command_registry) |spec| {
+        try std.testing.expect(std.mem.indexOfScalar(u8, spec.spelling(), '_') == null);
+        for (spec.aliases) |alias| try std.testing.expect(std.mem.indexOfScalar(u8, alias, '_') == null);
+    }
+    try std.testing.expect(parse("/show-tools true").? == .show_tools);
+    try std.testing.expect(parse("/loop code-assist Check cache").? == .loop);
+    for ([_][]const u8{ "/wake_now #1", "/show_tools", "/tool_cards" }) |invalid| {
+        try std.testing.expect(parse(invalid).? == .unknown);
+    }
+}
+
+test "Assistant slash wakes can be inspected, revised, snoozed, fired and dropped without a model turn" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var runner = assistant_runner_mod.AssistantRunner.initInMemory(allocator, io, .{ .workspace = tmp.dir });
+    defer runner.deinit();
+    runner.store.now_ms_override = 1_000;
+    const ctx: Context = .{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "test",
+        .model_name = "test",
+        .assistant_runner = &runner,
+    };
+    try expectCommandOutput(ctx, "/wake list", "No armed or overdue wakes");
+    try expectCommandOutput(ctx, "/wake 15m Inspect the cache", "[[delegation:dlg_1]]");
+    try expectCommandOutput(ctx, "/wake list", "Inspect the cache · wake · In 15m 0s");
+    try expectCommandOutput(ctx, "/steer #1 Ignore macOS", "not yet acknowledged");
+    try expectCommandOutput(ctx, "/open #1", "Handoff packet: Inspect the cache");
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Ignore macOS") != null);
+    try expectCommandOutput(ctx, "/wake snooze #1 30m", "Snoozed #1 for 30m 0s");
+    try expectCommandOutput(ctx, "/wake list", "In 30m 0s");
+    try expectCommandOutput(ctx, "/wake now #1", "Fired #1");
+    const job = (try runner.store.claimNextQueued()).?;
+    defer job.deinit(allocator);
+    try std.testing.expectEqualStrings("dlg_1", job.id);
+    try std.testing.expectEqual(1_801_000, job.workflow.wake.?.trigger.run_after_ms.?);
+    try expectCommandOutput(ctx, "/wake drop #1", "Only armed or overdue");
+    try expectCommandOutput(ctx, "/wake watch --cmd \"printf healthy\" Notify on change", "[[delegation:dlg_2]]");
+    try expectCommandOutput(ctx, "/wake watch 5s 'printf ready' -- Inspect readiness", "[[delegation:dlg_3]]");
+    try expectCommandOutput(ctx, "/wake watch 1s 'printf fast' -- Invalid", "at least 5s");
+    _ = try runner.tickWakes();
+    try expectCommandOutput(ctx, "/wake list", "Notify on change · watch · 1 probe");
+    try expectCommandOutput(ctx, "/open #2", "Watch: printf healthy");
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "probe 1, exit 0") != null);
+    try expectCommandOutput(ctx, "/wake drop #2", "Dropped #2");
+    try expectCommandOutput(ctx, "/cancel #3", "Cancelled #3");
+    try expectCommandOutput(ctx, "/wake list", "No armed or overdue wakes");
+    try session.appendHistory(.assistant, "The Linux case passed; macOS remains.");
+    try expectCommandOutput(ctx, "/handoff Verify the remaining cases", "Fresh-context handoff #4");
+    const handoff = (try runner.store.snapshotTranscript("#4")).?;
+    defer handoff.deinit(allocator);
+    try std.testing.expect(handoff.workflow.wake.?.trigger.fresh_context);
+    try std.testing.expectEqual(1_000, handoff.workflow.wake.?.trigger.run_after_ms.?);
+    try std.testing.expectEqualStrings("Verify the remaining cases", handoff.workflow.handoff_packet.?.goal);
+    try std.testing.expectEqualStrings("Latest assistant reply: The Linux case passed; macOS remains.", handoff.workflow.handoff_packet.?.context.?);
+}
+
+test "Assistant slash controls keep overdue wakes parked until explicitly fired or dropped" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var store = try assistant_store_mod.Store.openWithClock(allocator, io, tmp.dir, 1_000);
+        defer store.deinit();
+        const ref = try store.createJob(.{ .goal = "Check yesterday's release", .timer = .{ .at_ms = 2_000 } });
+        defer ref.deinit(allocator);
+    }
+    var runner = assistant_runner_mod.AssistantRunner.initWithStore(allocator, io, try assistant_store_mod.Store.openWithClock(allocator, io, tmp.dir, 120_000), .{ .workspace = tmp.dir });
+    defer runner.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    const ctx: Context = .{ .allocator = allocator, .app = &app, .session = &session, .provider_name = "test", .model_name = "test", .assistant_runner = &runner };
+    try expectCommandOutput(ctx, "/wake list", "Overdue by");
+    try expectCommandOutput(ctx, "/steer #1 Use staging", "not yet acknowledged");
+    try expectCommandOutput(ctx, "/open #1", "Use staging");
+    try std.testing.expect((try runner.store.claimNextQueued()) == null);
+    try expectCommandOutput(ctx, "/wake snooze #1 5m", "Snoozed #1");
+    try expectCommandOutput(ctx, "/wake list", "In 5m 0s");
+    try expectCommandOutput(ctx, "/cancel #1", "Cancelled #1");
+    try expectCommandOutput(ctx, "/wake list", "No armed or overdue wakes");
+}
+
+test "Assistant slash loops preview shell gates before arming and share inspect steer and cancel controls" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try tmp.dir.createDirPathOpen(io, "repo", .{});
+    defer repo.close(io);
+    const state = try tmp.dir.createDirPathOpen(io, "state", .{});
+    defer state.close(io);
+    for ([_][]const []const u8{ &.{ "git", "init", "-q" }, &.{ "git", "-c", "user.name=Simplex", "-c", "user.email=test@simplex.local", "commit", "--allow-empty", "-qm", "initial" } }) |argv| {
+        const command = try std.process.run(allocator, io, .{ .argv = argv, .cwd = .{ .dir = repo } });
+        defer allocator.free(command.stdout);
+        defer allocator.free(command.stderr);
+        try std.testing.expect(command.term == .exited and command.term.exited == 0);
+    }
+    try repo.writeFile(io, .{ .sub_path = "review flow.yml", .data =
+        \\hats:
+        \\  verify:
+        \\    triggers: [loop.start]
+        \\    publishes: [LOOP_COMPLETE]
+        \\    gates:
+        \\      - name: tests
+        \\        cmd: make test
+    });
+    var scripted = @import("../providers/provider.zig").ScriptedChatProvider.init(allocator, "test", &.{});
+    defer scripted.deinit();
+    var runner = try assistant_runner_mod.AssistantRunner.init(allocator, io, state, .{ .workspace = repo, .provider = scripted.chatProvider() });
+    defer runner.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    const ctx: Context = .{ .allocator = allocator, .app = &app, .session = &session, .provider_name = "test", .model_name = "test", .assistant_runner = &runner };
+    try expectCommandOutput(ctx, "/loop presets", "Builder (worktree)");
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "research") != null);
+    try expectCommandOutput(ctx, "/loop code_assist Ignore bad spelling", "UnknownLoopPreset");
+    try expectCommandOutput(ctx, "/loop code-assist Fix the cache", "[[delegation:dlg_1]]");
+    const running = (try runner.store.claimNextQueued()).?;
+    defer running.deinit(allocator);
+    try std.testing.expectEqualStrings("planner", running.activeHat().?.id);
+    try expectCommandOutput(ctx, "/steer #1 Focus on eviction", "not yet acknowledged");
+    try expectCommandOutput(ctx, "/open #1", "Loop: code-assist");
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Focus on eviction") != null);
+    try expectCommandOutput(ctx, "/cancel #1", "Cancelled #1");
+    try std.testing.expect(!runner.store.isRevCurrent(running.id, running.rev));
+    try expectCommandOutput(ctx, "/loop import \"review flow.yml\"", "Gate tests: make test");
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Nothing was started") != null);
+    try std.testing.expect((try runner.store.claimNextQueued()) == null);
+    try expectCommandOutput(ctx, "/loop import \"review flow.yml\" --confirm_gates", "Usage:");
+    try expectCommandOutput(ctx, "/loop import \"review flow.yml\" --confirm-gates", "[[delegation:dlg_2]]");
+    const imported = (try runner.store.claimNextQueued()).?;
+    defer imported.deinit(allocator);
+    try std.testing.expectEqualStrings("make test", imported.activeHat().?.gates[0].cmd);
+    try expectCommandOutput(ctx, "/loop soak Bake the release", "[[delegation:dlg_3]]");
+    try expectCommandOutput(ctx, "/cancel #4", "Cancelled #4");
+    try expectCommandOutput(ctx, "/wake list", "No armed or overdue wakes");
 }

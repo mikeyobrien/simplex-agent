@@ -771,10 +771,15 @@ pub const DelegationServer = struct {
             defer self.allocator.free(msg);
             return encodeDelegationResponse(self.allocator, .{ .err = .{ .message = msg } });
         };
-        const args: []const std.json.Value = if (obj.get("args")) |av|
-            (if (av == .array) av.array.items else &.{})
-        else
-            &.{};
+        const args: []const std.json.Value = if (obj.get("args")) |av| blk: {
+            if (av != .array) {
+                return encodeDelegationResponse(self.allocator, .{ .err = .{
+                    .message = @constCast("delegation arguments must be an array"),
+                    .is_type_error = true,
+                } });
+            }
+            break :blk av.array.items;
+        } else &.{};
 
         const result = try self.bridge.onCall(self.bridge.ctx, self.allocator, method, args);
         defer freeDelegationResult(self.allocator, result);

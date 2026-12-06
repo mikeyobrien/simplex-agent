@@ -304,6 +304,7 @@ pub const AuthorizedRef = struct {
     numeric_id: u64,
     title: []u8,
     state: JobState,
+    run_after_ms: ?i64 = null,
 
     pub fn deinit(self: AuthorizedRef, allocator: Allocator) void {
         allocator.free(self.id);
@@ -692,6 +693,7 @@ const JobRecord = struct {
     settled_order: ?u64 = null,
     settled_failed: bool = false,
     soft_budget_warned: bool = false,
+    last_snoozed_until_ms: ?i64 = null,
     last_probe_index: ?usize = null,
     last_probe_baseline_index: ?usize = null,
     last_probe_evidence_index: ?usize = null,
@@ -1034,7 +1036,7 @@ pub const Store = struct {
         };
     }
 
-    fn openWithClock(allocator: Allocator, io: Io, dir: Dir, now_ms: ?i64) !Store {
+    pub fn openWithClock(allocator: Allocator, io: Io, dir: Dir, now_ms: ?i64) !Store {
         return openWithMode(allocator, io, dir, now_ms, .allow_observer);
     }
 
@@ -1248,10 +1250,9 @@ pub const Store = struct {
         defer self.mutex.unlock(self.io);
 
         if (opts.workflow.soak_ladder) |ladder| {
-            if (opts.workflow.wake == null) {
-                if (opts.workflow.loop_spec != null) return error.InvalidLoopJob;
-                return self.createSoakLadderLocked(opts, ladder);
-            }
+            if (opts.workflow.wake != null and opts.workflow.wake.?.trigger.ladder != null) return self.createJobLocked(opts, true);
+            if (opts.workflow.loop_spec != null) return error.InvalidLoopJob;
+            return self.createSoakLadderLocked(opts, ladder);
         }
         return self.createJobLocked(opts, true);
     }
@@ -1288,13 +1289,13 @@ pub const Store = struct {
             if (index != 0) packet.parent_id = group_id;
             opts.workflow.handoff_packet = packet;
             opts.workflow.soak_ladder = if (index == 0) ladder else null;
-            opts.workflow.gates = rung.gates;
-            opts.workflow.wake = .{ .trigger = .{
-                .run_after_ms = timestamp +| rung.in_ms,
-                .watch = rung.watch,
-                .fresh_context = true,
-                .ladder = .{ .group_id = group_id, .rung_index = @intCast(index), .rung_count = @intCast(ladder.rungs.len) },
-            } };
+            opts.workflow.gates = if (rung.gates.len == 0) options.workflow.gates else rung.gates;
+            var wake = options.workflow.wake orelse WakeSpec{};
+            wake.trigger.run_after_ms = timestamp +| rung.in_ms;
+            wake.trigger.watch = rung.watch;
+            wake.trigger.fresh_context = true;
+            wake.trigger.ladder = .{ .group_id = group_id, .rung_index = @intCast(index), .rung_count = @intCast(ladder.rungs.len) };
+            opts.workflow.wake = wake;
             const ref = try self.createJobLocked(opts, false);
             if (index == 0) first = ref else ref.deinit(self.allocator);
         }
@@ -1528,7 +1529,7 @@ pub const Store = struct {
         self.next_numeric_id += 1;
         if (persist) self.bumpVersion();
 
-        return .{ .id = ref_id, .numeric_id = numeric_id, .title = ref_title, .state = rec.state };
+        return .{ .id = ref_id, .numeric_id = numeric_id, .title = ref_title, .state = rec.state, .run_after_ms = if (rec.workflow.wake) |wake| wake.trigger.run_after_ms else null };
     }
 
     const default_worker_runtime_ms = 2 * 60 * 60_000;
@@ -1703,7 +1704,9 @@ pub const Store = struct {
     const ProbeRecord = @FieldType(WorkflowEvent, "wake_probe");
 
     fn watchDeadline(job: *const JobRecord, watch: WatchProbeSpec) i64 {
-        return job.created_at_ms +| watch.timeout_ms;
+        const deadline = job.created_at_ms +| watch.timeout_ms;
+        if (job.last_snoozed_until_ms) |until| return @max(deadline, until +| watch.timeout_ms);
+        return deadline;
     }
 
     fn lastProbe(job: *const JobRecord) ?ProbeRecord {
@@ -1722,7 +1725,8 @@ pub const Store = struct {
             const deadline = watchDeadline(job, watch);
             if (tick.now_ms >= deadline) continue;
             if (lastProbe(job)) |previous| {
-                if (previous.next_probe_ms > tick.now_ms or previous.match != null) continue;
+                const next_probe = @max(previous.next_probe_ms, job.last_snoozed_until_ms orelse job.created_at_ms);
+                if (next_probe > tick.now_ms or previous.match != null) continue;
             }
             if (!filter.accept(filter.ctx, job.id, job.boundary.spec())) continue;
             switch (try self.wakePreconditionsLocked(job, last_activity_ms, &tick)) {
@@ -1842,7 +1846,20 @@ pub const Store = struct {
         cancel_loop,
     };
 
+    pub const WakeOwner = struct { id: []const u8, rev: u64 };
+
+    pub const WakeUpdate = struct {
+        id: []u8,
+        state: JobState,
+        run_after_ms: ?i64,
+    };
+
     pub fn controlWake(self: *Store, id: []const u8, guard: ?WorkGuard, action: WakeAction) !void {
+        const update = try self.controlWakeUpdate(id, guard, action, null);
+        self.allocator.free(update.id);
+    }
+
+    pub fn controlWakeUpdate(self: *Store, id: []const u8, guard: ?WorkGuard, action: WakeAction, owner: ?WakeOwner) !WakeUpdate {
         if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -1851,17 +1868,33 @@ pub const Store = struct {
         if (guard) |expected| {
             if (!std.meta.eql(expected, workGuard(job))) return error.StaleWorkTarget;
         }
+        if (owner) |expected| {
+            const parent = &self.jobs.items[self.findJobIndexLocked(expected.id) orelse return error.StaleDelegation];
+            if (!parent.authorized or parent.state != .running or parent.rev != expected.rev) return error.StaleDelegation;
+            if (!std.mem.eql(u8, job.parent_id orelse "", parent.id)) return error.WakeOwnerMismatch;
+        }
         const actions = workActions(job);
         const now_ms = self.nowMs();
         const event: WorkflowEvent = switch (action) {
-            .run_now => if (actions.run_now) .{ .wake_fired = .{ .reason = "Run now by request" } } else return error.StaleWorkTarget,
+            .run_now => blk: {
+                if (!actions.run_now) return error.StaleWorkTarget;
+                const trigger = job.workflow.wake.?.trigger;
+                if (trigger.ladder) |rung| {
+                    if (rung.rung_index > 0 and !ladderRungHealthy(self.previousRungLocked(rung) orelse return error.EarlierSoakCheckpointPending))
+                        return error.EarlierSoakCheckpointPending;
+                }
+                break :blk .{ .wake_fired = .{
+                    .reason = "Run now by request",
+                    .watch_evidence = if (job.last_probe_evidence_index) |index| job.events.items[index].workflow.?.wake_probe.evidence else null,
+                } };
+            },
             .snooze => |duration_ms| blk: {
                 if (!actions.snooze) return error.StaleWorkTarget;
                 if (duration_ms <= 0) return error.InvalidSnooze;
                 break :blk .{ .wake_snoozed = .{ .run_after_ms = now_ms +| duration_ms } };
             },
             .drop => if (actions.drop or (actions.cancel and job.state == .scheduled))
-                .{ .wake_disposition = .{ .action = .drop, .reason = "Wake dismissed by request" } }
+                .{ .wake_disposition = .{ .action = .drop, .reason = "Wake dismissed by request", .ladder_alert = job.workflow.wake.?.trigger.ladder != null } }
             else
                 return error.StaleWorkTarget,
             .cancel_loop => if (actions.cancel and job.workflow.loop_spec != null)
@@ -1870,8 +1903,11 @@ pub const Store = struct {
                 return error.StaleWorkTarget,
         };
         if ((action == .run_now or action == .snooze) and !try self.checkActiveBudgetLocked(job, now_ms, false)) return error.LineageCapReached;
+        const owned_id = try self.allocator.dupe(u8, job.id);
+        errdefer self.allocator.free(owned_id);
         try self.publishWorkflowEventLocked(job, event, now_ms, true, null);
         self.bumpVersion();
+        return .{ .id = owned_id, .state = job.state, .run_after_ms = if (action == .snooze) event.wake_snoozed.run_after_ms else null };
     }
 
     pub fn recordWorkflowEvent(self: *Store, id: []const u8, expected_rev: u64, event: WorkflowEvent) !bool {
@@ -2015,9 +2051,13 @@ pub const Store = struct {
 
     fn applyLadderAlertLocked(self: *Store, failed: *JobRecord, event: WorkflowEvent, now_ms: i64, persist: bool, replay_offset: ?u64) !void {
         const rung = (failed.workflow.wake orelse return error.CorruptDelegationStore).trigger.ladder orelse return error.CorruptDelegationStore;
+        const drop_group = event.wake_disposition.action == .drop;
         const clean = try sanitizePublicText(self.allocator, event.wake_disposition.reason);
         errdefer self.allocator.free(clean);
-        const cancel_event: WorkflowEvent = .{ .wake_disposition = .{ .action = .ladder_cancelled, .reason = "Cancelled after an earlier soak checkpoint alerted" } };
+        const cancel_event: WorkflowEvent = .{ .wake_disposition = .{
+            .action = .ladder_cancelled,
+            .reason = if (drop_group) "Soak ladder cancelled by request" else "Cancelled after an earlier soak checkpoint alerted",
+        } };
         const Update = struct { job: *JobRecord, event: WorkflowEvent, text: []u8 };
         var updates: std.ArrayList(Update) = .empty;
         defer updates.deinit(self.allocator);
@@ -2028,7 +2068,10 @@ pub const Store = struct {
         for (self.jobs.items) |*job| {
             const disposition = if (job == failed) event else blk: {
                 const other = (job.workflow.wake orelse continue).trigger.ladder orelse continue;
-                if (other.rung_index <= rung.rung_index or !std.mem.eql(u8, other.group_id, rung.group_id)) continue;
+                if (!std.mem.eql(u8, other.group_id, rung.group_id)) continue;
+                if (drop_group) {
+                    if (!job.state.isActive()) continue;
+                } else if (other.rung_index <= rung.rung_index) continue;
                 if (job.state == .handled) continue;
                 break :blk cancel_event;
             };
@@ -2047,20 +2090,24 @@ pub const Store = struct {
             .rev = failed.rev,
             .payload = event.wake_disposition,
         }) else replay_offset;
-        failed.clearOverdue(self.allocator);
-        self.allocator.free(failed.blocker_text);
-        failed.blocker_text = clean;
-        failed.cap_blocker = event.wake_disposition.cap;
-        failed.workflow.attention = .interrupting;
-        failed.announced = false;
-        failed.finished_at_ms = now_ms;
+        if (drop_group) {
+            self.allocator.free(clean);
+        } else {
+            failed.clearOverdue(self.allocator);
+            self.allocator.free(failed.blocker_text);
+            failed.blocker_text = clean;
+            failed.cap_blocker = event.wake_disposition.cap;
+            failed.workflow.attention = .interrupting;
+            failed.announced = false;
+            failed.finished_at_ms = now_ms;
+        }
         for (updates.items) |update| {
             const job = update.job;
             job.rev += 1;
             job.clearOverdue(self.allocator);
             job.updated_at_ms = now_ms;
-            self.setJobStateLocked(job, if (job == failed) .needs_you else .handled, now_ms);
-            if (job == failed) {
+            self.setJobStateLocked(job, if (job == failed and !drop_group) .needs_you else .handled, now_ms);
+            if (job == failed and !drop_group) {
                 self.settlement_order += 1;
                 job.settled_order = self.settlement_order;
                 job.settled_at_ms = now_ms;
@@ -2146,6 +2193,7 @@ pub const Store = struct {
             .wake_snoozed => |value| {
                 job.rev += 1;
                 job.workflow.wake.?.trigger.run_after_ms = value.run_after_ms;
+                job.last_snoozed_until_ms = value.run_after_ms;
                 job.clearOverdue(self.allocator);
                 job.announced = false;
                 self.setJobStateLocked(job, .scheduled, now_ms);
@@ -2328,7 +2376,14 @@ pub const Store = struct {
         job.boundary.status = .released;
     }
 
+    pub const CancelUpdate = struct { id: []u8, state: JobState };
+
     pub fn cancelJob(self: *Store, id_or_handle: []const u8) ![]u8 {
+        const update = try self.cancelJobUpdate(id_or_handle);
+        return update.id;
+    }
+
+    pub fn cancelJobUpdate(self: *Store, id_or_handle: []const u8) !CancelUpdate {
         if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -2339,19 +2394,19 @@ pub const Store = struct {
         if (j.state == .handled) return error.JobClosed;
 
         const now_ms = self.nowMs();
-        if (j.workflow.wake) |wake| {
-            if (wake.trigger.ladder != null and (j.state == .scheduled or j.state == .queued or j.state == .running)) {
-                try self.publishLadderAlertLocked(j, "Soak checkpoint cancelled by request", now_ms);
-                self.bumpVersion();
-                return self.allocator.dupe(u8, j.id);
-            }
-        }
-        if (j.state == .scheduled or (j.state == .needs_you and j.overdue_ms != null)) {
+        const is_ladder = j.workflow.wake != null and j.workflow.wake.?.trigger.ladder != null;
+        if ((is_ladder and j.state.isActive()) or j.state == .scheduled or (j.state == .needs_you and j.overdue_ms != null) or
+            (j.workflow.loop_spec != null and j.state.isActive()))
+        {
             const id = try self.allocator.dupe(u8, j.id);
             errdefer self.allocator.free(id);
-            try self.publishWorkflowEventLocked(j, .{ .wake_disposition = .{ .action = .drop, .reason = "Wake cancelled by request" } }, now_ms, true, null);
+            try self.publishWorkflowEventLocked(j, .{ .wake_disposition = .{
+                .action = .drop,
+                .reason = if (is_ladder) "Soak ladder cancelled by request" else if (j.workflow.loop_spec != null) "Loop cancelled by request" else "Wake cancelled by request",
+                .ladder_alert = is_ladder,
+            } }, now_ms, true, null);
             self.bumpVersion();
-            return id;
+            return .{ .id = id, .state = j.state };
         }
         j.rev += 1;
         self.setJobStateLocked(j, .failed, now_ms);
@@ -2371,7 +2426,7 @@ pub const Store = struct {
         try self.persistEventLocked(j.id, .status, now_ms, j.rev, "Cancelled by request.");
         try self.persistJobStateLocked(j);
         self.bumpVersion();
-        return try self.allocator.dupe(u8, j.id);
+        return .{ .id = try self.allocator.dupe(u8, j.id), .state = j.state };
     }
 
     pub fn isJobCancelledOrClosed(self: *Store, job_id: []const u8) bool {
@@ -3309,6 +3364,7 @@ pub const Store = struct {
                 .dependency_id = fired.dependency_id,
                 .dependency_outcomes = fired.dependency_outcomes,
                 .packet = j.workflow.handoff_packet,
+                .steering = j.last_steer_text,
             }, .{});
         } else try std.json.Stringify.valueAlloc(allocator, .{
             .kind = kind_label,
@@ -3425,7 +3481,7 @@ pub const Store = struct {
             .cancel = armed or (j.workflow.loop_spec != null and j.state.isActive() and !overdue),
             .drop = overdue,
             .answer = obligation == .answer,
-            .steer = !overdue and !(j.workflow.loop_spec != null and j.cap_blocker != null) and (j.state.isActive() or
+            .steer = !(j.workflow.loop_spec != null and j.cap_blocker != null) and (j.state.isActive() or
                 obligation == .review or (obligation == .failure and !pendingReadyJob(j))),
             .handle = obligation == .review or (obligation == .failure and !pendingReadyJob(j)),
         };

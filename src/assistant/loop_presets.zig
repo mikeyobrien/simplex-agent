@@ -75,7 +75,7 @@ fn readOverride(arena: Allocator, io: std.Io, path: []const u8) !?types.LoopSpec
     return try std.json.parseFromSliceLeaky(types.LoopSpec, arena, bytes, .{});
 }
 
-fn setBuilderGates(arena: Allocator, source: []const types.HatSpec, gates: []const types.GateSpec) ![]const types.HatSpec {
+pub fn setBuilderGates(arena: Allocator, source: []const types.HatSpec, gates: []const types.GateSpec) ![]const types.HatSpec {
     const hats = try arena.dupe(types.HatSpec, source);
     for (hats) |*hat| {
         if (std.mem.eql(u8, hat.id, "builder")) {

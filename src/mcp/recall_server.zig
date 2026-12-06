@@ -809,7 +809,7 @@ const park_tool_schema_json =
 ;
 
 const worker_tool_description =
-    "Run async JavaScript through the job's Simplex workspace tools: bash, readFile, writeFile, recall, mcp, and delegate.progress, delegate.question, delegate.split, and delegate.finish. Return a value to send it back as the tool result.";
+    "Run async JavaScript through the job's Simplex workspace tools: bash, readFile, writeFile, recall, mcp, and delegate.progress, delegate.question, delegate.split, delegate.finish, delegate.emit for active hats, and delegate.wake or delegate.handoff for non-hat workers. Return a value to send it back as the tool result.";
 
 const codemode_tool_description =
     "Run an async JavaScript function body in Simplex's QuickJS sandbox (supports top-level await, Promise.all, and Promise.allSettled) with async host functions: " ++

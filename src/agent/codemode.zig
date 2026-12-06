@@ -1118,7 +1118,9 @@ const HostContext = struct {
         const show = std.mem.eql(u8, method, "steer") or
             std.mem.eql(u8, method, "answer") or
             std.mem.eql(u8, method, "done") or
-            std.mem.eql(u8, method, "cancel");
+            std.mem.eql(u8, method, "cancel") or
+            std.mem.eql(u8, method, "wakeNow") or
+            std.mem.eql(u8, method, "snooze");
         if (!show) return;
         const target = if (args.len > 0 and args[0] == .string) args[0].string else "";
         const cmd = if (target.len > 0)

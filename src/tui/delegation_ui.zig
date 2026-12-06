@@ -1328,9 +1328,31 @@ pub fn renderTranscriptPeekOverlay(
             if (tp.work_entry) |entry| if (try side_rail.subtitle(tmp, entry, tp.wall_ms)) |detail| {
                 try appendInspectorLiteral(allocator, &lines, try store_mod.sanitizePublicText(tmp, detail), safe_cols);
             };
+            if (tr.workflow.wake) |wake| {
+                const trigger = wake.trigger;
+                if (trigger.watch) |probe| {
+                    const cmd = try store_mod.sanitizePublicText(tmp, probe.cmd);
+                    try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Watch: {s}", .{cmd}), safe_cols);
+                }
+                if (trigger.barrier) |barrier| {
+                    const ids = try std.mem.join(tmp, ", ", barrier.after);
+                    const safe = try store_mod.sanitizePublicText(tmp, ids);
+                    try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Barrier ({s}): {s}", .{ @tagName(barrier.mode), safe }), safe_cols);
+                }
+                if (trigger.idle_policy != .any) try appendInspectorLiteral(allocator, &lines, if (trigger.idle_policy == .when_idle) "Trigger: when idle" else "Trigger: on return", safe_cols);
+            }
+            if (tr.workflow.loop_spec) |loop| {
+                const label = try store_mod.sanitizePublicText(tmp, loop.preset orelse "custom");
+                try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Loop: {s}", .{label}), safe_cols);
+                try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "State file: {s}", .{loop.state_file}), safe_cols);
+            }
             if (tr.workflow.handoff_packet) |packet| {
                 try appendInspectorLiteral(allocator, &lines, "Handoff packet", safe_cols);
                 try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Goal: {s}", .{try store_mod.sanitizePublicText(tmp, packet.goal)}), safe_cols);
+                if (packet.context) |context| {
+                    const safe = try store_mod.sanitizePublicText(tmp, context);
+                    try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Context: {s}", .{safe}), safe_cols);
+                }
                 for (packet.refs) |ref| {
                     try appendInspectorLiteral(allocator, &lines, try std.fmt.allocPrint(tmp, "Ref: {s}", .{try store_mod.sanitizePublicText(tmp, ref)}), safe_cols);
                 }
@@ -1384,7 +1406,11 @@ pub fn renderTranscriptPeekOverlay(
                     for (shaped) |s| try lines.append(allocator, try allocator.dupe(u8, s));
                     try lines.append(allocator, try allocator.dupe(u8, ""));
                 } else {
-                    const raw_entry = try std.fmt.allocPrint(allocator, "[{s}] {s}", .{ ev.kind.label(), ev.text });
+                    const raw_entry = if (ev.workflow) |workflow| switch (workflow) {
+                        .wake_probe => |probe| try std.fmt.allocPrint(allocator, "[{s}] #{d} · exit {?d}{s}", .{ ev.kind.label(), probe.probe_count, probe.exit_code, if (probe.timed_out) " · timed out" else "" }),
+                        .hat_transition => |transition| try std.fmt.allocPrint(allocator, "[{s}] {s} · {s}", .{ ev.kind.label(), try store_mod.sanitizePublicText(tmp, transition.event), ev.text }),
+                        else => try std.fmt.allocPrint(allocator, "[{s}] {s}", .{ ev.kind.label(), ev.text }),
+                    } else try std.fmt.allocPrint(allocator, "[{s}] {s}", .{ ev.kind.label(), ev.text });
                     defer allocator.free(raw_entry);
                     const wrapped = try codeshape.formatLiteral(allocator, raw_entry, safe_cols);
                     defer codeshape.freeRows(allocator, wrapped);

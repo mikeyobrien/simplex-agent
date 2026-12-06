@@ -10,6 +10,7 @@ pub const WorkObligation = enum { answer, review, failure, overdue_wake };
 
 pub const HandoffPacket = struct {
     goal: []const u8,
+    context: ?[]const u8 = null,
     refs: []const []const u8 = &.{},
     stop_condition: []const u8 = "",
     state_file: ?[]const u8 = null,
