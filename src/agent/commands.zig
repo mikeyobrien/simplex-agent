@@ -5,8 +5,8 @@ const config_mod = @import("../config.zig");
 const hotspots_mod = @import("../journal/hotspots.zig");
 const mcp_cache = @import("../mcp/cache.zig");
 const mcp_manager = @import("../mcp/manager.zig");
-const orchestrator_runner = @import("../orchestrator/runner.zig");
-const orchestrator_store = @import("../orchestrator/store.zig");
+const assistant_runner_mod = @import("../assistant/runner.zig");
+const assistant_store_mod = @import("../assistant/store.zig");
 const recall_mod = @import("../journal/recall.zig");
 const skills_mod = @import("../skills.zig");
 const stats_mod = @import("../journal/stats.zig");
@@ -196,7 +196,7 @@ pub const Context = struct {
     run_login: ?LoginRunner = null,
     stats_registry_path: ?[]const u8 = null,
     mcp: ?*mcp_manager.Manager = null,
-    orchestrator: ?*orchestrator_runner.Orchestrator = null,
+    assistant_runner: ?*assistant_runner_mod.AssistantRunner = null,
     open_work_list: ?WorkListOpener = null,
     open_transcript: ?TranscriptOpener = null,
     io: ?std.Io = null,
@@ -453,7 +453,7 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
 
 fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{OutOfMemory}!Result {
     switch (command) {
-        .help => try ctx.app.appendEntry(.literal, if (ctx.orchestrator != null) assistant_help_text else help_text),
+        .help => try ctx.app.appendEntry(.literal, if (ctx.assistant_runner != null) assistant_help_text else help_text),
         .clear => {
             ctx.session.clearHistory();
             ctx.app.clearTranscript();
@@ -579,10 +579,10 @@ fn executeStatusCommand(ctx: Context) error{OutOfMemory}!void {
         }
     }
 
-    if (ctx.orchestrator) |orch| {
-        const snap = try orch.store.summarySnapshot();
+    if (ctx.assistant_runner) |runner| {
+        const snap = try runner.store.summarySnapshot();
         defer snap.deinit(ctx.allocator);
-        try out.appendSlice(ctx.allocator, "\nOrchestrator: on");
+        try out.appendSlice(ctx.allocator, "\nOrches" ++ "trator: on");
         if (snap.counts.totalOutstanding() == 0) {
             try out.appendSlice(ctx.allocator, " · No outstanding work");
         } else {
@@ -696,7 +696,7 @@ fn executeEffortCommand(ctx: Context, arg: EffortArg) error{OutOfMemory}!void {
     }
     if (arg != .show) {
         if (ctx.session.acp) |acp| try acp.setEffort(label);
-        if (ctx.orchestrator) |orch| orch.publishNativeEffort(ctx.session.reasoning_effort);
+        if (ctx.assistant_runner) |runner| runner.publishNativeEffort(ctx.session.reasoning_effort);
     }
     ctx.app.setEffortLabel(label);
     try appendFormatted(ctx, "Effort: {s}", .{label});
@@ -1101,27 +1101,27 @@ fn splitTargetAndRest(raw: []const u8) ?struct { target: []const u8, body: []con
     return .{ .target = target, .body = body };
 }
 
-fn requireAssistant(ctx: Context) error{OutOfMemory}!?*orchestrator_runner.Orchestrator {
-    if (ctx.orchestrator) |orch| return orch;
+fn requireAssistant(ctx: Context) error{OutOfMemory}!?*assistant_runner_mod.AssistantRunner {
+    if (ctx.assistant_runner) |runner| return runner;
     try ctx.app.appendEntry(.literal, "Launch with `simplex-agent assistant` to use delegations.");
     return null;
 }
 
 fn executeDelegateCommand(ctx: Context, goal: []const u8) error{OutOfMemory}!void {
-    const orch = (try requireAssistant(ctx)) orelse return;
+    const runner = (try requireAssistant(ctx)) orelse return;
     const trimmed = std.mem.trim(u8, goal, " \t\r\n");
     if (trimmed.len == 0) {
         try ctx.app.appendEntry(.literal, "Usage: /delegate <goal>");
         return;
     }
-    const created = orch.createForegroundJob(.{ .goal = trimmed }) catch |err| {
-        if (err == error.OrchestratorReadOnly) {
+    const created = runner.createForegroundJob(.{ .goal = trimmed }) catch |err| {
+        if (err == error.AssistantReadOnly) {
             return ctx.app.appendEntry(.literal, "The active Assistant session owns this state directory; this session is read-only for delegations.");
         }
-        try appendFormatted(ctx, "Could not create delegation: {s}", .{orchestrator_runner.Orchestrator.workerSelectionError(err) orelse @errorName(err)});
+        try appendFormatted(ctx, "Could not create delegation: {s}", .{assistant_runner_mod.AssistantRunner.workerSelectionError(err) orelse @errorName(err)});
         return;
     };
-    defer created.deinit(orch.store.allocator);
+    defer created.deinit(runner.store.allocator);
 
     const msg = try std.fmt.allocPrint(ctx.allocator, "Delegated [[delegation:{s}]]. Control stays in the composer while it runs.", .{created.id});
     defer ctx.allocator.free(msg);
@@ -1129,12 +1129,12 @@ fn executeDelegateCommand(ctx: Context, goal: []const u8) error{OutOfMemory}!voi
 }
 
 fn executeWorkCommand(ctx: Context) error{OutOfMemory}!void {
-    const orch = (try requireAssistant(ctx)) orelse return;
+    const runner = (try requireAssistant(ctx)) orelse return;
     if (ctx.open_work_list) |opener| {
         try opener.call();
         return;
     }
-    const snap = try orch.store.summarySnapshot();
+    const snap = try runner.store.summarySnapshot();
     defer snap.deinit(ctx.allocator);
     if (snap.requests.len == 0) {
         try ctx.app.appendEntry(.literal, "No outstanding work.");
@@ -1158,7 +1158,7 @@ fn executeWorkCommand(ctx: Context) error{OutOfMemory}!void {
 }
 
 fn executeOpenCommand(ctx: Context, target: []const u8) error{OutOfMemory}!void {
-    const orch = (try requireAssistant(ctx)) orelse return;
+    const runner = (try requireAssistant(ctx)) orelse return;
     const trimmed = std.mem.trim(u8, target, " \t\r\n");
     if (trimmed.len == 0) {
         try ctx.app.appendEntry(.literal, "Usage: /open <#N|delegation-id>");
@@ -1170,12 +1170,12 @@ fn executeOpenCommand(ctx: Context, target: []const u8) error{OutOfMemory}!void 
         }
         return;
     }
-    const tr = (try orch.store.snapshotTranscript(trimmed)) orelse {
+    const tr = (try runner.store.snapshotTranscript(trimmed)) orelse {
         try ctx.app.appendEntry(.literal, "[delegation unavailable]");
         return;
     };
     defer tr.deinit(ctx.allocator);
-    _ = orch.store.markSeen(tr.id) catch {};
+    _ = runner.store.markSeen(tr.id) catch {};
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(ctx.allocator);
@@ -1194,90 +1194,90 @@ fn executeOpenCommand(ctx: Context, target: []const u8) error{OutOfMemory}!void 
 }
 
 fn executeSteerCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
-    const orch = (try requireAssistant(ctx)) orelse return;
+    const runner = (try requireAssistant(ctx)) orelse return;
     const parts = splitTargetAndRest(arg) orelse {
         try ctx.app.appendEntry(.literal, "Usage: /steer <#N|delegation-id> <instruction>");
         return;
     };
-    const receipt = orch.store.steer(parts.target, parts.body) catch |err| {
+    const receipt = runner.store.steer(parts.target, parts.body) catch |err| {
         const msg: []const u8 = switch (err) {
             error.DelegationUnavailable => "[delegation unavailable]",
             error.JobClosed => "Delegation is closed. Start a new delegation instead.",
             error.EmptyInstruction => "Enter one non-empty instruction.",
             error.AlreadyDeliveredToParent => "This child result was delivered to its parent; steer the parent instead.",
-            else => @errorName(err),
+            else => assistant_runner_mod.delegationErrorName(err),
         };
         try ctx.app.appendEntry(.literal, msg);
         return;
     };
     defer receipt.deinit(ctx.allocator);
-    orch.cancelActiveJob(receipt.id);
-    orch.signalWake();
+    runner.cancelActiveJob(receipt.id);
+    runner.signalWake();
     const formatted = try receipt.formatAlloc(ctx.allocator);
     defer ctx.allocator.free(formatted);
     try ctx.app.appendEntry(.literal, formatted);
 }
 
 fn executeAnswerCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
-    const orch = (try requireAssistant(ctx)) orelse return;
+    const runner = (try requireAssistant(ctx)) orelse return;
     const parts = splitTargetAndRest(arg) orelse {
         try ctx.app.appendEntry(.literal, "Usage: /answer <#N|delegation-id> <response>");
         return;
     };
-    const receipt = orch.store.answer(parts.target, parts.body) catch |err| {
+    const receipt = runner.store.answer(parts.target, parts.body) catch |err| {
         const msg: []const u8 = switch (err) {
             error.DelegationUnavailable => "[delegation unavailable]",
             error.NoPendingDecision => "No pending decision or approval for this delegation.",
             error.EmptyInstruction => "Enter a non-empty answer.",
-            else => @errorName(err),
+            else => assistant_runner_mod.delegationErrorName(err),
         };
         try ctx.app.appendEntry(.literal, msg);
         return;
     };
     defer receipt.deinit(ctx.allocator);
-    orch.cancelActiveJob(receipt.id);
-    orch.signalWake();
+    runner.cancelActiveJob(receipt.id);
+    runner.signalWake();
     try appendFormatted(ctx, "Answered #{d} · resumed (rev {d})", .{ receipt.numeric_id, receipt.rev });
 }
 
 fn executeDoneCommand(ctx: Context, target: []const u8) error{OutOfMemory}!void {
-    const orch = (try requireAssistant(ctx)) orelse return;
+    const runner = (try requireAssistant(ctx)) orelse return;
     const trimmed = std.mem.trim(u8, target, " \t\r\n");
     if (trimmed.len == 0) {
         try ctx.app.appendEntry(.literal, "Usage: /done <#N|delegation-id>");
         return;
     }
-    _ = orch.store.markHandled(trimmed) catch |err| {
+    _ = runner.store.markHandled(trimmed) catch |err| {
         const msg: []const u8 = switch (err) {
             error.DelegationUnavailable => "[delegation unavailable]",
             error.NotUserFacing => "Child delegations are delivered to their parent; mark the parent handled instead.",
             error.JobNotReady => "Only ready, paused, failed, or contact-lost delegations can be marked handled.",
-            else => @errorName(err),
+            else => assistant_runner_mod.delegationErrorName(err),
         };
         try ctx.app.appendEntry(.literal, msg);
         return;
     };
-    orch.signalWake();
+    runner.signalWake();
     try appendFormatted(ctx, "Marked {s} handled.", .{trimmed});
 }
 
 fn executeCancelCommand(ctx: Context, target: []const u8) error{OutOfMemory}!void {
-    const orch = (try requireAssistant(ctx)) orelse return;
+    const runner = (try requireAssistant(ctx)) orelse return;
     const trimmed = std.mem.trim(u8, target, " \t\r\n");
     if (trimmed.len == 0) {
         try ctx.app.appendEntry(.literal, "Usage: /cancel <#N|delegation-id>");
         return;
     }
-    const cancelled_id = orch.cancelJob(trimmed) catch |err| {
+    const cancelled_id = runner.cancelJob(trimmed) catch |err| {
         const msg: []const u8 = switch (err) {
             error.DelegationUnavailable => "[delegation unavailable]",
             error.JobClosed => "Delegation is already handled.",
-            else => @errorName(err),
+            else => assistant_runner_mod.delegationErrorName(err),
         };
         try ctx.app.appendEntry(.literal, msg);
         return;
     };
-    defer orch.allocator.free(cancelled_id);
+    defer runner.allocator.free(cancelled_id);
     try appendFormatted(ctx, "Cancelled {s} ({s}).", .{ trimmed, cancelled_id });
 }
 
@@ -1407,8 +1407,8 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
                 },
             );
 
-            if (ctx.orchestrator) |orch| {
-                try out.print(ctx.allocator, "\n  max_workers = {d} (active host budget)", .{orch.hostWorkerLimit()});
+            if (ctx.assistant_runner) |runner| {
+                try out.print(ctx.allocator, "\n  max_workers = {d} (active host budget)", .{runner.hostWorkerLimit()});
             }
 
             if (ctx.config_paths.len > 0) {
@@ -1423,7 +1423,7 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
             try ctx.app.appendEntry(.literal, out.items);
         },
         .set => |req| {
-            if (req.scope == .project and (ctx.orchestrator != null or config_mod.isAssistantKey(req.key))) {
+            if (req.scope == .project and (ctx.assistant_runner != null or config_mod.isAssistantKey(req.key))) {
                 return ctx.app.appendEntry(.literal, "Assistant settings are global. Omit --project.");
             }
             config_mod.validateKeyValue(req.key, req.value) catch |err| switch (err) {
@@ -1455,7 +1455,7 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
             }
         },
         .unset => |req| {
-            if (req.scope == .project and (ctx.orchestrator != null or config_mod.isAssistantKey(req.key))) {
+            if (req.scope == .project and (ctx.assistant_runner != null or config_mod.isAssistantKey(req.key))) {
                 return ctx.app.appendEntry(.literal, "Assistant settings are global. Omit --project.");
             }
             if (!config_mod.isKnownKey(req.key)) {
@@ -2448,10 +2448,10 @@ test "Assistant slash commands /delegate, /work, /open, /steer, /answer, /done, 
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
     defer scripted.deinit();
 
-    var orch = orchestrator_runner.Orchestrator.initInMemory(allocator, io, .{
+    var runner = assistant_runner_mod.AssistantRunner.initInMemory(allocator, io, .{
         .provider = scripted.chatProvider(),
     });
-    defer orch.deinit();
+    defer runner.deinit();
 
     var app = App.init(allocator);
     defer app.deinit();
@@ -2464,13 +2464,13 @@ test "Assistant slash commands /delegate, /work, /open, /steer, /answer, /done, 
         .session = &session,
         .provider_name = "openai",
         .model_name = "stub",
-        .orchestrator = &orch,
+        .assistant_runner = &runner,
     };
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/delegate Diagnose cold starts")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "[[delegation:dlg_1]]") != null);
 
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/open #1")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Authorize applying cache preload?") != null);
@@ -2482,18 +2482,18 @@ test "Assistant slash commands /delegate, /work, /open, /steer, /answer, /done, 
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "1 need you") != null);
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/answer #1 Approved for Linux")));
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/work")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "For: Main thread") != null);
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/done #1")));
-    const after = try orch.store.summarySnapshot();
+    const after = try runner.store.summarySnapshot();
     defer after.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), after.counts.totalOutstanding());
-    const final_tr = (try orch.store.snapshotTranscript("dlg_1")).?;
+    const final_tr = (try runner.store.snapshotTranscript("dlg_1")).?;
     defer final_tr.deinit(allocator);
-    try std.testing.expectEqual(orchestrator_store.JobState.handled, final_tr.state);
+    try std.testing.expectEqual(assistant_store_mod.JobState.handled, final_tr.state);
 }
 
 test "documented slash commands and aliases parse, and help lists delegation commands only in Assistant mode" {

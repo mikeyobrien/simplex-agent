@@ -1,6 +1,6 @@
 const std = @import("std");
 const codeshape = @import("../codeshape/codeshape.zig");
-const store = @import("../orchestrator/store.zig");
+const store = @import("../assistant/store.zig");
 
 const Allocator = std.mem.Allocator;
 const WorkEntry = store.WorkEntry;

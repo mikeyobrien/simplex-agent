@@ -1,6 +1,6 @@
 const bash_mod = @import("bash.zig");
 const image = @import("../image.zig");
-const delegation_store = @import("../orchestrator/store.zig");
+const delegation_store = @import("../assistant/store.zig");
 const std = @import("std");
 const acp_client = @import("../acp/client.zig");
 const acp_turn = @import("../acp/turn.zig");

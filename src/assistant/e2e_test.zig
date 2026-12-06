@@ -11,7 +11,7 @@ const store_mod = @import("store.zig");
 const turn_worker_mod = @import("../agent/turn_worker.zig");
 
 const App = app_mod.App;
-const Orchestrator = runner_mod.Orchestrator;
+const AssistantRunner = runner_mod.AssistantRunner;
 const Screen = screen_mod.Screen;
 const Session = chat_mod.Session;
 const Store = store_mod.Store;
@@ -29,47 +29,47 @@ test "interaction check 1: sibling trace handback delivers to diagnosis job with
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
     defer scripted.deinit();
 
-    var orch = Orchestrator.initInMemory(allocator, io, .{
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
         .provider = scripted.chatProvider(),
     });
-    defer orch.deinit();
+    defer runner.deinit();
 
-    const diag = try orch.store.createJob(.{
+    const diag = try runner.store.createJob(.{
         .id_override = "dlg_7k2",
         .title = "Diagnose cold starts",
         .goal = "Diagnose Linux cold starts once traces arrive",
         .recipient_kind = .main_thread,
     });
     defer diag.deinit(allocator);
-    const claimed_diag = (try orch.store.claimNextQueued()).?;
+    const claimed_diag = (try runner.store.claimNextQueued()).?;
     defer claimed_diag.deinit(allocator);
-    _ = try orch.store.applyStepOutcome(claimed_diag.id, claimed_diag.rev, .{ .split = &.{.{
+    _ = try runner.store.applyStepOutcome(claimed_diag.id, claimed_diag.rev, .{ .split = &.{.{
         .title = "Find Linux traces",
         .goal = "Capture Linux cold-start traces",
         .next_action = "Use the traces as evidence in the diagnosis.",
     }} });
 
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
 
-    const mid_follow_ons = try orch.store.takePendingMainFollowOns();
+    const mid_follow_ons = try runner.store.takePendingMainFollowOns();
     defer {
         for (mid_follow_ons) |f| f.deinit(allocator);
         allocator.free(mid_follow_ons);
     }
     try std.testing.expectEqual(@as(usize, 0), mid_follow_ons.len);
 
-    const mid_snap = try orch.store.summarySnapshot();
+    const mid_snap = try runner.store.summarySnapshot();
     defer mid_snap.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), mid_snap.counts.needs_you);
 
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
 
-    const diag_tr = (try orch.store.snapshotTranscript("dlg_7k2")).?;
+    const diag_tr = (try runner.store.snapshotTranscript("dlg_7k2")).?;
     defer diag_tr.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.ready, diag_tr.state);
     try std.testing.expect(std.mem.indexOf(u8, diag_tr.outcome, "860ms") != null);
 
-    const final_follow_ons = try orch.store.takePendingMainFollowOns();
+    const final_follow_ons = try runner.store.takePendingMainFollowOns();
     defer {
         for (final_follow_ons) |f| f.deinit(allocator);
         allocator.free(final_follow_ons);
@@ -122,18 +122,18 @@ test "interaction check 2: slow background investigation never blocks inline ans
     };
 
     var bg_prov = SlowWorkerProvider{};
-    var orch = Orchestrator.initInMemory(allocator, io, .{
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
         .provider = bg_prov.chatProvider(),
         .max_workers = 1,
     });
-    defer orch.deinit();
+    defer runner.deinit();
 
-    const inv = try orch.store.createJob(.{
+    const inv = try runner.store.createJob(.{
         .title = "Investigate startup",
         .goal = "Investigate startup across all modes",
     });
     defer inv.deinit(allocator);
-    try orch.startWorkers();
+    try runner.startWorkers();
 
     const t0 = std.Io.Clock.awake.now(io).toMilliseconds();
     while (!bg_prov.started.load(.acquire)) {
@@ -151,7 +151,7 @@ test "interaction check 2: slow background investigation never blocks inline ans
     defer app.deinit();
     app.setColor(false);
     app.setAssistantMode(true);
-    app.attachDelegationStore(&orch.store);
+    app.attachDelegationStore(&runner.store);
 
     var session = Session.init(allocator);
     defer session.deinit();
@@ -169,7 +169,7 @@ test "interaction check 2: slow background investigation never blocks inline ans
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Zig 0.17.1") != null);
     try std.testing.expect(!bg_prov.release.load(.acquire));
 
-    const receipt = try orch.store.steer(inv.id, "Cold starts only");
+    const receipt = try runner.store.steer(inv.id, "Cold starts only");
     defer receipt.deinit(allocator);
     const receipt_str = try receipt.formatAlloc(allocator);
     defer allocator.free(receipt_str);
@@ -179,7 +179,7 @@ test "interaction check 2: slow background investigation never blocks inline ans
 
     const bg_wait = std.Io.Clock.awake.now(io).toMilliseconds();
     while (true) {
-        const tr = (try orch.store.snapshotTranscript(inv.id)).?;
+        const tr = (try runner.store.snapshotTranscript(inv.id)).?;
         defer tr.deinit(allocator);
         if (tr.state == .ready) {
             try std.testing.expectEqual(@as(u64, 1), tr.ack_rev);
@@ -190,7 +190,7 @@ test "interaction check 2: slow background investigation never blocks inline ans
         if (std.Io.Clock.awake.now(io).toMilliseconds() - bg_wait > 5000) return error.TimedOut;
         io.sleep(.fromMilliseconds(15), .awake) catch {};
     }
-    orch.stopWorkers();
+    runner.stopWorkers();
 }
 
 test "100-worker fan-out stays quiet in chat and Work inspector restores exact draft and cursor" {
@@ -215,25 +215,25 @@ test "100-worker fan-out stays quiet in chat and Work inspector restores exact d
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "w", &steps);
     defer scripted.deinit();
 
-    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
-    defer orch.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
 
-    const pkg = try orch.store.createJob(.{ .title = "Packages", .goal = "Check 100 packages" });
+    const pkg = try runner.store.createJob(.{ .title = "Packages", .goal = "Check 100 packages" });
     defer pkg.deinit(allocator);
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
 
     for (0..74) |_| {
-        try std.testing.expect(try orch.stepOnce());
+        try std.testing.expect(try runner.stepOnce());
     }
 
-    const deploy = try orch.store.createJob(.{ .title = "Deploy plan", .goal = "Check deploy window" });
+    const deploy = try runner.store.createJob(.{ .title = "Deploy plan", .goal = "Check deploy window" });
     defer deploy.deinit(allocator);
 
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
     app.setAssistantMode(true);
-    app.attachDelegationStore(&orch.store);
+    app.attachDelegationStore(&runner.store);
 
     const wide_win = Window{ .rows = 24, .cols = 96 };
     try app.prepareLayout(wide_win.cols);
@@ -248,7 +248,7 @@ test "100-worker fan-out stays quiet in chat and Work inspector restores exact d
     const saved_cursor = app.composer.cursor;
 
     for (0..28) |_| {
-        _ = try orch.stepOnce();
+        _ = try runner.stepOnce();
     }
     _ = app.refreshDelegations(1200);
 
@@ -662,16 +662,16 @@ test "foreground starts are clickable before codemode returns and replay once wi
     };
     var provider = provider_mod.ScriptedChatProvider.init(allocator, "test-model", &steps);
     defer provider.deinit();
-    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = provider.chatProvider() });
-    defer orch.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = provider.chatProvider() });
+    defer runner.deinit();
 
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
-    app.attachDelegationStore(&orch.store);
+    app.attachDelegationStore(&runner.store);
     var session = Session.init(allocator);
     defer session.deinit();
-    session.delegation = orch.foregroundBridge();
+    session.delegation = runner.foregroundBridge();
 
     const session_id = blk: {
         var writer = try event_log.SessionWriter.open(allocator, io, tmp.dir);
@@ -746,7 +746,7 @@ test "foreground starts are clickable before codemode returns and replay once wi
     defer fork.deinit(allocator);
     var reloaded = App.init(allocator);
     defer reloaded.deinit();
-    reloaded.attachDelegationStore(&orch.store);
+    reloaded.attachDelegationStore(&runner.store);
     var next_session = Session.init(allocator);
     defer next_session.deinit();
     try next_session.attachFork(&reloaded, fork);
@@ -772,15 +772,15 @@ test "background codemode start does not emit main-thread Queued rows" {
     };
     var provider = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
     defer provider.deinit();
-    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = provider.chatProvider() });
-    defer orch.deinit();
-    const parent = try orch.store.createJob(.{ .title = "Parent job", .goal = "Audit docs" });
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = provider.chatProvider() });
+    defer runner.deinit();
+    const parent = try runner.store.createJob(.{ .title = "Parent job", .goal = "Audit docs" });
     defer parent.deinit(allocator);
     var app = App.init(allocator);
     defer app.deinit();
-    app.attachDelegationStore(&orch.store);
-    try std.testing.expect(try orch.stepOnce());
-    const child = (try orch.store.snapshotTranscript("dlg_2")).?;
+    app.attachDelegationStore(&runner.store);
+    try std.testing.expect(try runner.stepOnce());
+    const child = (try runner.store.snapshotTranscript("dlg_2")).?;
     defer child.deinit(allocator);
     try std.testing.expectEqualStrings(parent.id, child.parent_id.?);
     try app.prepareLayout(50);
@@ -797,12 +797,12 @@ test "foreground delegate.steer and delegate.done emit visible nested ⋔ tool c
     var bg_provider = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &bg_steps);
     defer bg_provider.deinit();
 
-    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = bg_provider.chatProvider() });
-    defer orch.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = bg_provider.chatProvider() });
+    defer runner.deinit();
 
-    const ref = try orch.store.createJob(.{ .title = "Audit docs", .goal = "Inspect docs" });
+    const ref = try runner.store.createJob(.{ .title = "Audit docs", .goal = "Inspect docs" });
     defer ref.deinit(allocator);
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
 
     const args = try std.json.Stringify.valueAlloc(allocator, .{
         .reasoning = "Mark the finished delegation handled",
@@ -819,10 +819,10 @@ test "foreground delegate.steer and delegate.done emit visible nested ⋔ tool c
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
-    app.attachDelegationStore(&orch.store);
+    app.attachDelegationStore(&runner.store);
     var session = Session.init(allocator);
     defer session.deinit();
-    session.delegation = orch.foregroundBridge();
+    session.delegation = runner.foregroundBridge();
 
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
@@ -969,13 +969,13 @@ test "assistant state unifies parallel worktrees and foreground sessions across 
         try state.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Assistant personal instructions" });
         try alpha.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "uncommitted launch instructions" });
         defer alpha.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "ALPHA" }) catch {};
-        var orch = try Orchestrator.init(allocator, io, state, .{
+        var runner = try AssistantRunner.init(allocator, io, state, .{
             .provider = provider,
             .workspace = alpha,
             .max_workers = 2,
             .environ_map = &env,
         });
-        defer orch.deinit();
+        defer runner.deinit();
         var journal = try event_log.SessionWriter.openLazyAt(allocator, io, state, alpha, .{});
         defer journal.close();
         const user_off = try journal.append(.{ .user_request = .{ .text = "delegate across two repositories" } });
@@ -988,21 +988,21 @@ test "assistant state unifies parallel worktrees and foreground sessions across 
             \\ delegate.start({title:'Alpha job', goal:'Commit Alpha', isolation:'worktree', recipient:'user'});
             \\ delegate.start({title:'Beta job', goal:'Commit Beta', cwd:'../beta-repo/sub', isolation:'worktree', recipient:'user'});
             \\ return 'queued both';
-        , .{ .cancelled = &cancelled, .journal = &journal, .execution_offset = exec_off, .delegation = orch.foregroundBridge() });
+        , .{ .cancelled = &cancelled, .journal = &journal, .execution_offset = exec_off, .delegation = runner.foregroundBridge() });
         defer result.deinit(allocator);
         try std.testing.expect(!result.failed);
         try std.testing.expect(std.mem.indexOf(u8, result.value, "queued both") != null);
-        try orch.startWorkers();
+        try runner.startWorkers();
         const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 12000;
         while (true) {
-            const snap = try orch.store.summarySnapshot();
+            const snap = try runner.store.summarySnapshot();
             defer snap.deinit(allocator);
             if (snap.counts.failed > 0 or snap.counts.contact_lost > 0 or snap.counts.ready == 2) break;
             if (std.Io.Clock.awake.now(io).toMilliseconds() > deadline) return error.TimedOut;
             try io.sleep(.fromMilliseconds(10), .awake);
         }
         for ([_][]const u8{ "dlg_1", "dlg_2" }, [_][]const u8{ "committed ALPHA", "committed BETA" }) |id, expected| {
-            const tr = (try orch.store.snapshotTranscript(id)).?;
+            const tr = (try runner.store.snapshotTranscript(id)).?;
             defer tr.deinit(allocator);
             try std.testing.expectEqualStrings(expected, tr.outcome);
             try std.testing.expect(std.mem.startsWith(u8, tr.worktree_path, state_path));
@@ -1024,7 +1024,7 @@ test "assistant state unifies parallel worktrees and foreground sessions across 
 
     const state = try store_mod.openControlDir(allocator, io, third, null, opts.assistant_dir);
     defer state.close(io);
-    var restarted = try Orchestrator.init(allocator, io, state, .{ .provider = provider, .workspace = third });
+    var restarted = try AssistantRunner.init(allocator, io, state, .{ .provider = provider, .workspace = third });
     defer restarted.deinit();
     try std.testing.expect(restarted.isSchedulerOwner());
     const fork = (try event_log.loadLatestSessionFork(allocator, io, state)).?;
@@ -1117,23 +1117,23 @@ const ContainerFixture = struct {
         self.tmp.cleanup();
     }
 
-    fn orchestrator(self: *ContainerFixture, provider: provider_mod.ChatProvider) !Orchestrator {
-        return Orchestrator.init(allocator, io, self.state, .{ .provider = provider, .workspace = self.repo, .environ_map = &self.env, .max_workers = 1 });
+    fn initRunner(self: *ContainerFixture, provider: provider_mod.ChatProvider) !AssistantRunner {
+        return AssistantRunner.init(allocator, io, self.state, .{ .provider = provider, .workspace = self.repo, .environ_map = &self.env, .max_workers = 1 });
     }
 
-    fn delegate(self: *ContainerFixture, orch: *Orchestrator) !store_mod.AuthorizedRef {
+    fn delegate(self: *ContainerFixture, runner: *AssistantRunner) !store_mod.AuthorizedRef {
         const codemode = @import("../agent/codemode.zig");
         const cancel = std.atomic.Value(bool).init(false);
         const result = try codemode.execute(allocator, io,
             \\const result = delegate.start({ title: 'Container test', goal: 'Export isolated evidence', cwd: 'sub', isolation: { kind: 'container', profile: 'test' } });
             \\return result.id;
-        , .{ .workspace = self.repo, .cancelled = &cancel, .delegation = orch.foregroundBridge() });
+        , .{ .workspace = self.repo, .cancelled = &cancel, .delegation = runner.foregroundBridge() });
         defer result.deinit(allocator);
         if (result.failed) {
             std.debug.print("delegate.start: {s}\n", .{result.value});
             return error.DelegationFailed;
         }
-        return (try orch.store.lookupAuthorized(result.value)) orelse error.DelegationUnavailable;
+        return (try runner.store.lookupAuthorized(result.value)) orelse error.DelegationUnavailable;
     }
 };
 
@@ -1193,12 +1193,12 @@ test "container delegation routes worker tools and instructions only through run
     var fixture = try ContainerFixture.init();
     defer fixture.deinit();
     var worker: ContainerProvider = .{ .code = container_edit };
-    var orch = try fixture.orchestrator(worker.provider());
-    defer orch.deinit();
-    const ref = try fixture.delegate(&orch);
+    var runner = try fixture.initRunner(worker.provider());
+    defer runner.deinit();
+    const ref = try fixture.delegate(&runner);
     defer ref.deinit(allocator);
-    try std.testing.expect(try orch.stepOnce());
-    const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+    try std.testing.expect(try runner.stepOnce());
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
     defer tr.deinit(allocator);
     if (tr.state != .ready) std.debug.print("container outcome: {s} / {s}\n", .{ tr.outcome, tr.last_progress });
     try std.testing.expectEqual(.ready, tr.state);
@@ -1246,11 +1246,11 @@ fn exerciseContainerDisconnect(lose_contact: bool) !void {
     var saved_handle: [64]u8 = undefined;
     {
         var worker: ContainerProvider = .{ .code = "writeFile('resume.txt', 'retained'); await bash('hang-for-disconnect'); throw new Error('should be cancelled');" };
-        var orch = try fixture.orchestrator(worker.provider());
-        defer orch.deinit();
-        ref = try fixture.delegate(&orch);
+        var runner = try fixture.initRunner(worker.provider());
+        defer runner.deinit();
+        ref = try fixture.delegate(&runner);
         errdefer ref.deinit(allocator);
-        try orch.startWorkers();
+        try runner.startWorkers();
         const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5000;
         while (true) {
             if (fixture.tmp.dir.access(io, "fake-runtime/hanging", .{})) break else |err| {
@@ -1259,17 +1259,17 @@ fn exerciseContainerDisconnect(lose_contact: bool) !void {
             if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.WorkerDidNotStart;
             try io.sleep(.fromMilliseconds(5), .awake);
         }
-        const running = (try orch.store.snapshotTranscript(ref.id)).?;
+        const running = (try runner.store.snapshotTranscript(ref.id)).?;
         defer running.deinit(allocator);
         generation = running.boundary.generation;
         saved_handle = running.boundary.runtime.?.handle.container[0..64].*;
         if (lose_contact) try fixture.tmp.dir.writeFile(io, .{ .sub_path = "fake-runtime/offline", .data = "offline" });
-        try std.testing.expect(!orch.shutdownForExit(2500));
+        try std.testing.expect(!runner.shutdownForExit(2500));
     }
     defer ref.deinit(allocator);
 
     var worker: ContainerProvider = .{ .code = "if (readFile('resume.txt') !== 'retained') throw new Error('container state was lost'); return delegate.finish('reattached to retained container');" };
-    var restarted = try fixture.orchestrator(worker.provider());
+    var restarted = try fixture.initRunner(worker.provider());
     defer restarted.deinit();
     const disconnected = (try restarted.store.snapshotTranscript(ref.id)).?;
     defer disconnected.deinit(allocator);
@@ -1309,12 +1309,12 @@ test "container evidence verification refuses a corrupt patch without deleting t
     try fixture.tmp.dir.createDirPath(io, "fake-runtime");
     try fixture.tmp.dir.writeFile(io, .{ .sub_path = "fake-runtime/corrupt-patch", .data = "bad patch" });
     var worker: ContainerProvider = .{ .code = "writeFile('dirty.txt', 'unexported'); return delegate.finish('must not be ready');" };
-    var orch = try fixture.orchestrator(worker.provider());
-    defer orch.deinit();
-    const ref = try fixture.delegate(&orch);
+    var runner = try fixture.initRunner(worker.provider());
+    defer runner.deinit();
+    const ref = try fixture.delegate(&runner);
     defer ref.deinit(allocator);
-    try std.testing.expect(try orch.stepOnce());
-    const failed = (try orch.store.snapshotTranscript(ref.id)).?;
+    try std.testing.expect(try runner.stepOnce());
+    const failed = (try runner.store.snapshotTranscript(ref.id)).?;
     defer failed.deinit(allocator);
     try std.testing.expectEqual(.failed, failed.state);
     try std.testing.expect(failed.result == null);

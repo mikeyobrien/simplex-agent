@@ -310,7 +310,7 @@ fn formatToolSummary(allocator: Allocator, card: tools_mod.ToolCard, finished: b
 
 const WorkerHostObserver = struct {
     allocator: Allocator,
-    orchestrator: *Orchestrator,
+    assistant_runner: *AssistantRunner,
     job_id: []const u8,
 
     fn observer(self: *WorkerHostObserver) codemode_mod.HostObserver {
@@ -326,8 +326,8 @@ const WorkerHostObserver = struct {
         defer card.deinit(self.allocator);
         const summary = formatToolSummary(self.allocator, card, false) catch return;
         defer self.allocator.free(summary);
-        _ = self.orchestrator.store.heartbeat(self.job_id, summary) catch {};
-        self.orchestrator.signalWake();
+        _ = self.assistant_runner.store.heartbeat(self.job_id, summary) catch {};
+        self.assistant_runner.signalWake();
     }
 
     fn onFinish(raw_ctx: *anyopaque, card: tools_mod.ToolCard) void {
@@ -335,8 +335,8 @@ const WorkerHostObserver = struct {
         defer card.deinit(self.allocator);
         const summary = formatToolSummary(self.allocator, card, true) catch return;
         defer self.allocator.free(summary);
-        _ = self.orchestrator.store.appendEvent(self.job_id, .progress, summary) catch {};
-        self.orchestrator.signalWake();
+        _ = self.assistant_runner.store.appendEvent(self.job_id, .progress, summary) catch {};
+        self.assistant_runner.signalWake();
     }
 };
 
@@ -367,7 +367,7 @@ const OwnedWorkerMessage = struct {
 
 const WorkerActionState = struct {
     allocator: Allocator,
-    orchestrator: *Orchestrator,
+    assistant_runner: *AssistantRunner,
     job_id: []const u8,
     captured_rev: u64,
     can_split: bool,
@@ -420,22 +420,22 @@ const WorkerActionState = struct {
 
     fn isCurrent(raw: *anyopaque) bool {
         const self: *WorkerActionState = @ptrCast(@alignCast(raw));
-        return !self.orchestrator.shutdown.load(.acquire) and
-            self.orchestrator.store.isRevCurrent(self.job_id, self.captured_rev) and
-            !self.orchestrator.store.isJobCancelledOrClosed(self.job_id);
+        return !self.assistant_runner.shutdown.load(.acquire) and
+            self.assistant_runner.store.isRevCurrent(self.job_id, self.captured_rev) and
+            !self.assistant_runner.store.isJobCancelledOrClosed(self.job_id);
     }
 
     fn reportTool(raw: *anyopaque, reason: []const u8) void {
         const self: *WorkerActionState = @ptrCast(@alignCast(raw));
-        const orch = self.orchestrator;
+        const runner = self.assistant_runner;
         if (reason.len == 0) {
-            _ = orch.store.heartbeat(self.job_id, null) catch {};
+            _ = runner.store.heartbeat(self.job_id, null) catch {};
             return;
         }
         const note = std.fmt.allocPrint(self.allocator, "λ {s}", .{utf8SafePrefix(reason, 220)}) catch return;
         defer self.allocator.free(note);
-        _ = orch.store.appendEvent(self.job_id, .progress, note) catch {};
-        orch.signalWake();
+        _ = runner.store.appendEvent(self.job_id, .progress, note) catch {};
+        runner.signalWake();
     }
 
     fn hasOutcome(raw: *anyopaque) bool {
@@ -458,10 +458,10 @@ const WorkerActionState = struct {
             if (args.len < 1 or args[0] != .string) {
                 return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.progress(text) requires a string"), .is_type_error = true } };
             }
-            _ = self.orchestrator.store.appendEvent(self.job_id, .progress, args[0].string) catch {
+            _ = self.assistant_runner.store.appendEvent(self.job_id, .progress, args[0].string) catch {
                 return .{ .err = .{ .message = try allocator.dupe(u8, "failed to record progress") } };
             };
-            self.orchestrator.signalWake();
+            self.assistant_runner.signalWake();
             return .{ .json = try allocator.dupe(u8, "{\"ok\":true}") };
         }
         if (std.mem.eql(u8, method, "finish")) {
@@ -561,11 +561,15 @@ const WorkerActionState = struct {
             self.terminal_outcome = .{ .split = specs };
             return .{ .json = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"action\":\"split\",\"count\":{d}}}", .{built}) };
         }
-        return self.orchestrator.handleForegroundDelegateCall(allocator, method, args);
+        return self.assistant_runner.handleForegroundDelegateCall(allocator, method, args);
     }
 };
 
-pub const Orchestrator = struct {
+pub fn delegationErrorName(err: anyerror) []const u8 {
+    return if (err == error.AssistantReadOnly) "Orches" ++ "tratorReadOnly" else @errorName(err);
+}
+
+pub const AssistantRunner = struct {
     allocator: Allocator,
     io: Io,
     store: Store,
@@ -584,17 +588,17 @@ pub const Orchestrator = struct {
     foreground_uses_acp: bool = false,
     unconfirmed_disconnect: std.atomic.Value(bool) = .init(false),
 
-    pub fn init(allocator: Allocator, io: Io, assistant_dir: std.Io.Dir, options: RunnerOptions) !Orchestrator {
+    pub fn init(allocator: Allocator, io: Io, assistant_dir: std.Io.Dir, options: RunnerOptions) !AssistantRunner {
         var opts = options;
         opts.assistant_dir = assistant_dir;
         return initWithStore(allocator, io, try Store.open(allocator, io, assistant_dir), opts);
     }
 
-    pub fn initInMemory(allocator: Allocator, io: Io, opts: RunnerOptions) Orchestrator {
+    pub fn initInMemory(allocator: Allocator, io: Io, opts: RunnerOptions) AssistantRunner {
         return initWithStore(allocator, io, Store.initInMemory(allocator, io), opts);
     }
 
-    pub fn initWithStore(allocator: Allocator, io: Io, store: Store, opts: RunnerOptions) Orchestrator {
+    pub fn initWithStore(allocator: Allocator, io: Io, store: Store, opts: RunnerOptions) AssistantRunner {
         return .{
             .allocator = allocator,
             .io = io,
@@ -610,7 +614,7 @@ pub const Orchestrator = struct {
         };
     }
 
-    pub fn deinit(self: *Orchestrator) void {
+    pub fn deinit(self: *AssistantRunner) void {
         self.stopWorkers();
         if (!self.unconfirmed_disconnect.load(.acquire)) self.store.closeCleanly();
         self.store.deinit();
@@ -621,12 +625,12 @@ pub const Orchestrator = struct {
         self.threads.deinit(self.allocator);
     }
 
-    pub fn isSchedulerOwner(self: *const Orchestrator) bool {
+    pub fn isSchedulerOwner(self: *const AssistantRunner) bool {
         return self.store.is_scheduler_owner;
     }
 
     fn canClaimJob(ctx: *anyopaque, job_id: []const u8, boundary: store_mod.isolation.Boundary.Spec) bool {
-        const self: *Orchestrator = @ptrCast(@alignCast(ctx));
+        const self: *AssistantRunner = @ptrCast(@alignCast(ctx));
         const lane = self.budgets.lane(boundary);
         var in_use: usize = 0;
         for (self.active_jobs.items) |slot| {
@@ -636,7 +640,7 @@ pub const Orchestrator = struct {
         return in_use < self.budgets.limit(lane);
     }
 
-    fn claimWork(self: *Orchestrator, cancel_flag: *std.atomic.Value(bool)) !?WorkSnapshot {
+    fn claimWork(self: *AssistantRunner, cancel_flag: *std.atomic.Value(bool)) !?WorkSnapshot {
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
         if (self.shutdown.load(.acquire)) return null;
@@ -650,11 +654,11 @@ pub const Orchestrator = struct {
         return snap;
     }
 
-    pub fn hostWorkerLimit(self: *const Orchestrator) usize {
+    pub fn hostWorkerLimit(self: *const AssistantRunner) usize {
         return self.budgets.limit(.host);
     }
 
-    fn unregisterActiveJob(self: *Orchestrator, cancel_flag: *std.atomic.Value(bool)) void {
+    fn unregisterActiveJob(self: *AssistantRunner, cancel_flag: *std.atomic.Value(bool)) void {
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
         for (self.active_jobs.items, 0..) |slot, idx| {
@@ -665,7 +669,7 @@ pub const Orchestrator = struct {
         }
     }
 
-    pub fn cancelActiveJob(self: *Orchestrator, job_id: []const u8) void {
+    pub fn cancelActiveJob(self: *AssistantRunner, job_id: []const u8) void {
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
         for (self.active_jobs.items) |slot| {
@@ -675,7 +679,7 @@ pub const Orchestrator = struct {
         }
     }
 
-    fn cancelAllActiveJobs(self: *Orchestrator) void {
+    fn cancelAllActiveJobs(self: *AssistantRunner) void {
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
         for (self.active_jobs.items) |slot| {
@@ -683,14 +687,14 @@ pub const Orchestrator = struct {
         }
     }
 
-    pub fn cancelJob(self: *Orchestrator, id_or_handle: []const u8) ![]u8 {
+    pub fn cancelJob(self: *AssistantRunner, id_or_handle: []const u8) ![]u8 {
         const job_id = try self.store.cancelJob(id_or_handle);
         self.cancelActiveJob(job_id);
         self.signalWake();
         return job_id;
     }
 
-    pub fn sweepStaleJobs(self: *Orchestrator) !usize {
+    pub fn sweepStaleJobs(self: *AssistantRunner) !usize {
         if (!self.store.is_scheduler_owner) return 0;
         const stale_ids = try self.store.markStaleRunningJobs(self.opts.stale_contact_ms);
         defer {
@@ -704,7 +708,7 @@ pub const Orchestrator = struct {
         return stale_ids.len;
     }
 
-    pub fn publishNativeSelection(self: *Orchestrator, model: ?ModelRef, effort: ?ReasoningEffort) Allocator.Error!void {
+    pub fn publishNativeSelection(self: *AssistantRunner, model: ?ModelRef, effort: ?ReasoningEffort) Allocator.Error!void {
         const qualified: []u8 = if (model) |ref| try ref.allocQualified(self.allocator) else &.{};
         self.selection_mutex.lockUncancelable(self.io);
         defer self.selection_mutex.unlock(self.io);
@@ -713,14 +717,14 @@ pub const Orchestrator = struct {
         self.foreground_uses_acp = false;
     }
 
-    pub fn publishNativeEffort(self: *Orchestrator, effort: ?ReasoningEffort) void {
+    pub fn publishNativeEffort(self: *AssistantRunner, effort: ?ReasoningEffort) void {
         self.selection_mutex.lockUncancelable(self.io);
         defer self.selection_mutex.unlock(self.io);
         self.native_selection.effort = effort;
     }
 
     pub fn publishAcpSelection(ctx: *anyopaque, model: []const u8, effort: ?[]const u8) Allocator.Error!void {
-        const self: *Orchestrator = @ptrCast(@alignCast(ctx));
+        const self: *AssistantRunner = @ptrCast(@alignCast(ctx));
         const qualified = try (ModelRef{ .provider = .agy, .model = model }).allocQualified(self.allocator);
         self.selection_mutex.lockUncancelable(self.io);
         defer self.selection_mutex.unlock(self.io);
@@ -731,13 +735,13 @@ pub const Orchestrator = struct {
         };
     }
 
-    pub fn useAcpSelection(self: *Orchestrator) void {
+    pub fn useAcpSelection(self: *AssistantRunner) void {
         self.selection_mutex.lockUncancelable(self.io);
         defer self.selection_mutex.unlock(self.io);
         self.foreground_uses_acp = true;
     }
 
-    fn foregroundSelection(self: *Orchestrator, overrides: Overrides) Allocator.Error!Selection {
+    fn foregroundSelection(self: *AssistantRunner, overrides: Overrides) Allocator.Error!Selection {
         self.selection_mutex.lockUncancelable(self.io);
         defer self.selection_mutex.unlock(self.io);
         const selection = if (self.foreground_uses_acp) self.acp_selection else self.native_selection;
@@ -747,19 +751,19 @@ pub const Orchestrator = struct {
         };
     }
 
-    pub fn wakeFd(self: *const Orchestrator) ?std.posix.fd_t {
+    pub fn wakeFd(self: *const AssistantRunner) ?std.posix.fd_t {
         return self.wake_pipe.readFd();
     }
 
-    pub fn drainWake(self: *Orchestrator) void {
+    pub fn drainWake(self: *AssistantRunner) void {
         self.wake_pipe.drain();
     }
 
-    pub fn signalWake(self: *Orchestrator) void {
+    pub fn signalWake(self: *AssistantRunner) void {
         self.wake_pipe.notify();
     }
 
-    pub fn startWorkers(self: *Orchestrator) !void {
+    pub fn startWorkers(self: *AssistantRunner) !void {
         if (self.workers_started) return;
         if (!self.store.is_scheduler_owner) return;
         self.shutdown.store(false, .release);
@@ -778,7 +782,7 @@ pub const Orchestrator = struct {
         self.workers_started = true;
     }
 
-    pub fn stopWorkers(self: *Orchestrator) void {
+    pub fn stopWorkers(self: *AssistantRunner) void {
         if (!self.workers_started) return;
         self.shutdown.store(true, .release);
         self.cancelAllActiveJobs();
@@ -787,7 +791,7 @@ pub const Orchestrator = struct {
         self.workers_started = false;
     }
 
-    pub fn shutdownForExit(self: *Orchestrator, timeout_ms: u64) bool {
+    pub fn shutdownForExit(self: *AssistantRunner, timeout_ms: u64) bool {
         if (!self.workers_started) return false;
         self.shutdown.store(true, .release);
         self.cancelAllActiveJobs();
@@ -808,14 +812,14 @@ pub const Orchestrator = struct {
         return false;
     }
 
-    fn hasActiveNonlocalJob(self: *Orchestrator) bool {
+    fn hasActiveNonlocalJob(self: *AssistantRunner) bool {
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
         for (self.active_jobs.items) |slot| if (slot.lane != .host) return true;
         return false;
     }
 
-    fn workerLoop(self: *Orchestrator) void {
+    fn workerLoop(self: *AssistantRunner) void {
         _ = self.running_threads.fetchAdd(1, .release);
         defer _ = self.running_threads.fetchSub(1, .release);
         var idle_ticks: usize = 0;
@@ -834,7 +838,7 @@ pub const Orchestrator = struct {
         }
     }
 
-    pub fn foregroundBridge(self: *Orchestrator) DelegationBridge {
+    pub fn foregroundBridge(self: *AssistantRunner) DelegationBridge {
         return .{
             .ctx = self,
             .onCall = onForegroundDelegateCall,
@@ -847,12 +851,12 @@ pub const Orchestrator = struct {
         method: []const u8,
         args: []const std.json.Value,
     ) error{OutOfMemory}!DelegationCallResult {
-        const self: *Orchestrator = @ptrCast(@alignCast(raw_ctx));
+        const self: *AssistantRunner = @ptrCast(@alignCast(raw_ctx));
         return self.handleForegroundDelegateCall(allocator, method, args);
     }
 
     pub fn handleForegroundDelegateCall(
-        self: *Orchestrator,
+        self: *AssistantRunner,
         allocator: Allocator,
         method: []const u8,
         args: []const std.json.Value,
@@ -888,7 +892,7 @@ pub const Orchestrator = struct {
         return .{ .err = .{ .message = try allocator.dupe(u8, "unknown delegate method") } };
     }
 
-    fn handleDelegateModels(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) Allocator.Error!DelegationCallResult {
+    fn handleDelegateModels(self: *AssistantRunner, allocator: Allocator, args: []const std.json.Value) Allocator.Error!DelegationCallResult {
         const provider = codemode_mod.parseDelegationModelFilter(args) catch {
             return .{ .err = .{
                 .message = try allocator.dupe(u8, "delegate.models({ provider? }) accepts agy, bedrock, chatgpt, or openai"),
@@ -900,7 +904,7 @@ pub const Orchestrator = struct {
         return .{ .json = try std.json.Stringify.valueAlloc(allocator, models, .{}) };
     }
 
-    fn handleDelegateStart(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
+    fn handleDelegateStart(self: *AssistantRunner, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
         if (args.len < 1) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start(optsOrGoal) requires a goal string or options object"), .is_type_error = true } };
         }
@@ -983,7 +987,7 @@ pub const Orchestrator = struct {
             error.DelegationTargetUnavailable => return delegateStartTypeError(allocator, "cwd must name an accessible directory"),
             error.DelegationTargetUnresolved => return delegateStartTypeError(allocator, "could not resolve cwd to an absolute path"),
             error.OutOfMemory => return error.OutOfMemory,
-            error.OrchestratorReadOnly => return .{ .err = .{ .message = try allocator.dupe(u8, "The active Assistant session owns this state directory; this session is read-only for delegations.") } },
+            error.AssistantReadOnly => return .{ .err = .{ .message = try allocator.dupe(u8, "The active Assistant session owns this state directory; this session is read-only for delegations.") } },
             error.MissingRecipientDelegationId => return delegateStartTypeError(allocator, "recipient 'delegation' (alias 'job') requires recipientDelegationId"),
             error.UnknownRecipientDelegation => return .{ .err = .{
                 .message = try std.fmt.allocPrint(allocator, "unknown recipient '{s}': use 'main_thread', 'user', or an existing delegation ID", .{opts.recipient_job_id.?}),
@@ -1020,7 +1024,7 @@ pub const Orchestrator = struct {
         return .{ .err = .{ .message = try allocator.dupe(u8, message), .is_type_error = true } };
     }
 
-    fn handleDelegateStatus(self: *Orchestrator, allocator: Allocator) error{OutOfMemory}!DelegationCallResult {
+    fn handleDelegateStatus(self: *AssistantRunner, allocator: Allocator) error{OutOfMemory}!DelegationCallResult {
         const snap = try self.store.summarySnapshot();
         defer snap.deinit(allocator);
         const json = try std.json.Stringify.valueAlloc(allocator, .{
@@ -1037,7 +1041,7 @@ pub const Orchestrator = struct {
         return .{ .json = json };
     }
 
-    fn handleDelegateList(self: *Orchestrator, allocator: Allocator) error{OutOfMemory}!DelegationCallResult {
+    fn handleDelegateList(self: *AssistantRunner, allocator: Allocator) error{OutOfMemory}!DelegationCallResult {
         const snap = try self.store.summarySnapshot();
         defer snap.deinit(allocator);
 
@@ -1092,7 +1096,7 @@ pub const Orchestrator = struct {
         return .{ .json = try std.json.Stringify.valueAlloc(allocator, items, .{}) };
     }
 
-    fn handleDelegateOpen(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
+    fn handleDelegateOpen(self: *AssistantRunner, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
         if (args.len < 1 or args[0] != .string) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open(idOrHandle) requires a string"), .is_type_error = true } };
         }
@@ -1140,12 +1144,12 @@ pub const Orchestrator = struct {
         return .{ .json = json };
     }
 
-    fn handleDelegateSteer(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
+    fn handleDelegateSteer(self: *AssistantRunner, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
         if (args.len < 2 or args[0] != .string or args[1] != .string) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.steer(idOrHandle, instruction) requires two strings"), .is_type_error = true } };
         }
         const receipt = self.store.steer(args[0].string, args[1].string) catch |err| {
-            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "steer failed: {s}", .{@errorName(err)}) } };
+            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "steer failed: {s}", .{delegationErrorName(err)}) } };
         };
         defer receipt.deinit(allocator);
         self.cancelActiveJob(receipt.id);
@@ -1160,7 +1164,7 @@ pub const Orchestrator = struct {
         }, .{}) };
     }
 
-    fn handleDelegateAnswer(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
+    fn handleDelegateAnswer(self: *AssistantRunner, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
         if (args.len < 2 or args[0] != .string or args[1] != .string) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.answer(idOrHandle, response) requires two strings"), .is_type_error = true } };
         }
@@ -1168,7 +1172,7 @@ pub const Orchestrator = struct {
         return .{ .err = .{ .message = try allocator.dupe(u8, "Only the user can answer a pending worker question. Ask them to use /answer in the composer.") } };
     }
 
-    fn handleDelegateDone(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
+    fn handleDelegateDone(self: *AssistantRunner, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
         if (args.len < 1 or args[0] != .string) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.done(idOrHandle) requires a string"), .is_type_error = true } };
         }
@@ -1176,7 +1180,7 @@ pub const Orchestrator = struct {
             if (err == error.ReportRequired) {
                 return .{ .err = .{ .message = try allocator.dupe(u8, "Report the result in your final response with its exact [[delegation:id]] reference; the Work bar updates after the report.") } };
             }
-            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "done failed: {s}", .{@errorName(err)}) } };
+            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "done failed: {s}", .{delegationErrorName(err)}) } };
         };
         defer self.allocator.free(handled_id);
         self.signalWake();
@@ -1187,12 +1191,12 @@ pub const Orchestrator = struct {
         }, .{}) };
     }
 
-    fn handleDelegateCancel(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
+    fn handleDelegateCancel(self: *AssistantRunner, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
         if (args.len < 1 or args[0] != .string) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.cancel(idOrHandle) requires a string"), .is_type_error = true } };
         }
         const cancelled_id = self.cancelJob(args[0].string) catch |err| {
-            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "cancel failed: {s}", .{@errorName(err)}) } };
+            return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "cancel failed: {s}", .{delegationErrorName(err)}) } };
         };
         defer self.allocator.free(cancelled_id);
         return .{ .json = try std.json.Stringify.valueAlloc(allocator, .{
@@ -1202,7 +1206,7 @@ pub const Orchestrator = struct {
         }, .{}) };
     }
 
-    pub fn stepOnce(self: *Orchestrator) !bool {
+    pub fn stepOnce(self: *AssistantRunner) !bool {
         var job_cancel = std.atomic.Value(bool).init(false);
         const snap = (try self.claimWork(&job_cancel)) orelse return false;
         defer snap.deinit(self.allocator);
@@ -1219,7 +1223,7 @@ pub const Orchestrator = struct {
         return true;
     }
 
-    pub fn createForegroundJob(self: *Orchestrator, options: store_mod.CreateJobOptions) !store_mod.AuthorizedRef {
+    pub fn createForegroundJob(self: *AssistantRunner, options: store_mod.CreateJobOptions) !store_mod.AuthorizedRef {
         return self.createJobWithOverrides(options, .{});
     }
 
@@ -1242,8 +1246,8 @@ pub const Orchestrator = struct {
         };
     }
 
-    fn createJobWithOverrides(self: *Orchestrator, options: store_mod.CreateJobOptions, overrides: Overrides) !store_mod.AuthorizedRef {
-        if (!self.isSchedulerOwner()) return error.OrchestratorReadOnly;
+    fn createJobWithOverrides(self: *AssistantRunner, options: store_mod.CreateJobOptions, overrides: Overrides) !store_mod.AuthorizedRef {
+        if (!self.isSchedulerOwner()) return error.AssistantReadOnly;
         const boundary: store_mod.isolation.Boundary.Spec = options.boundary orelse .{ .kind = options.isolation };
         try self.toolBackend().checkAvailable(boundary);
         const selection = try self.foregroundSelection(overrides);
@@ -1303,7 +1307,7 @@ pub const Orchestrator = struct {
         return created;
     }
 
-    fn prepareBoundary(self: *Orchestrator, backend: ToolContext.Backend, snap: WorkSnapshot) !store_mod.isolation.Boundary {
+    fn prepareBoundary(self: *AssistantRunner, backend: ToolContext.Backend, snap: WorkSnapshot) !store_mod.isolation.Boundary {
         try backend.checkAvailable(snap.boundary.spec());
         if (snap.boundary.status == .prepared) return snap.boundary.clone(self.allocator);
         const key: ?ToolContext.GenerationKey = switch (snap.boundary.kind) {
@@ -1316,7 +1320,7 @@ pub const Orchestrator = struct {
         return prepared;
     }
 
-    fn failBoundary(self: *Orchestrator, snap: WorkSnapshot, err: anyerror) !void {
+    fn failBoundary(self: *AssistantRunner, snap: WorkSnapshot, err: anyerror) !void {
         const msg = switch (err) {
             error.BoundaryUnavailable => try unavailableBoundaryMessage(self.allocator, snap.boundary.spec()),
             error.ContainerBaseUnavailable => try self.allocator.dupe(u8, "Container isolation requires a Git target with an initial commit and a subdirectory present at that commit."),
@@ -1329,7 +1333,7 @@ pub const Orchestrator = struct {
         _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
     }
 
-    fn sleepInterruptible(self: *Orchestrator, total_ms: u64, job_cancel: *std.atomic.Value(bool), job_id: []const u8, rev: u64) bool {
+    fn sleepInterruptible(self: *AssistantRunner, total_ms: u64, job_cancel: *std.atomic.Value(bool), job_id: []const u8, rev: u64) bool {
         var remaining = total_ms;
         while (remaining > 0) {
             if (self.shutdown.load(.acquire) or job_cancel.load(.acquire)) return false;
@@ -1341,7 +1345,7 @@ pub const Orchestrator = struct {
         return !self.shutdown.load(.acquire) and !job_cancel.load(.acquire) and self.store.isRevCurrent(job_id, rev);
     }
 
-    fn toolBackend(self: *const Orchestrator) ToolContext.Backend {
+    fn toolBackend(self: *const AssistantRunner) ToolContext.Backend {
         return .{
             .allocator = self.allocator,
             .io = self.io,
@@ -1352,7 +1356,7 @@ pub const Orchestrator = struct {
         };
     }
 
-    fn runWorkSnapshot(self: *Orchestrator, snap: WorkSnapshot, job_cancel: *std.atomic.Value(bool)) !void {
+    fn runWorkSnapshot(self: *AssistantRunner, snap: WorkSnapshot, job_cancel: *std.atomic.Value(bool)) !void {
         const backend = self.toolBackend();
         const prepared = self.prepareBoundary(backend, snap) catch |err| return self.failBoundary(snap, err);
         defer prepared.deinit(self.allocator);
@@ -1539,7 +1543,7 @@ pub const Orchestrator = struct {
 
             var action_state = WorkerActionState{
                 .allocator = self.allocator,
-                .orchestrator = self,
+                .assistant_runner = self,
                 .job_id = snap.id,
                 .captured_rev = snap.rev,
                 .can_split = snap.can_split,
@@ -1548,7 +1552,7 @@ pub const Orchestrator = struct {
 
             var host_obs = WorkerHostObserver{
                 .allocator = self.allocator,
-                .orchestrator = self,
+                .assistant_runner = self,
                 .job_id = snap.id,
             };
 
@@ -1683,7 +1687,7 @@ pub const Orchestrator = struct {
         }
     }
 
-    fn runAcpAttempt(self: *Orchestrator, snap: WorkSnapshot, tools: *ToolContext, model: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
+    fn runAcpAttempt(self: *AssistantRunner, snap: WorkSnapshot, tools: *ToolContext, model: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
         const backend = self.opts.acp_workers orelse return error.AcpWorkersUnavailable;
         const loaded = try tools.loadInstructions(worker_system_prompt);
         defer loaded.deinit(self.allocator);
@@ -1699,13 +1703,13 @@ pub const Orchestrator = struct {
 
         var state = WorkerActionState{
             .allocator = self.allocator,
-            .orchestrator = self,
+            .assistant_runner = self,
             .job_id = snap.id,
             .captured_rev = snap.rev,
             .can_split = snap.can_split,
         };
         defer state.deinit();
-        var host_obs = WorkerHostObserver{ .allocator = self.allocator, .orchestrator = self, .job_id = snap.id };
+        var host_obs = WorkerHostObserver{ .allocator = self.allocator, .assistant_runner = self, .job_id = snap.id };
         const attempt = acp_worker.Attempt{
             .backend = backend,
             .io = self.io,
@@ -1755,7 +1759,7 @@ pub const Orchestrator = struct {
     };
 
     fn completeProviderBounded(
-        self: *Orchestrator,
+        self: *AssistantRunner,
         provider: ChatProvider,
         snap: WorkSnapshot,
         job_cancel: *const std.atomic.Value(bool),
@@ -1807,12 +1811,12 @@ pub const Orchestrator = struct {
         return future.await(self.io);
     }
 
-    fn completeProvider(self: *Orchestrator, provider: ChatProvider, request: provider_mod.ChatRequest, done: *Io.Event) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+    fn completeProvider(self: *AssistantRunner, provider: ChatProvider, request: provider_mod.ChatRequest, done: *Io.Event) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
         defer done.set(self.io);
         return provider.complete(self.allocator, self.io, request);
     }
 
-    fn applyOwnedWorkerOutcome(self: *Orchestrator, snap: WorkSnapshot, ctx: *ToolContext, outcome: WorkerActionState.OwnedStepOutcome) !void {
+    fn applyOwnedWorkerOutcome(self: *AssistantRunner, snap: WorkSnapshot, ctx: *ToolContext, outcome: WorkerActionState.OwnedStepOutcome) !void {
         switch (outcome) {
             .finish => |result| try self.finishWithEvidence(snap, ctx, result.summary, result.artifacts),
             .question => |text| {
@@ -1833,7 +1837,7 @@ pub const Orchestrator = struct {
         }
     }
 
-    fn applyPlainReply(self: *Orchestrator, snap: WorkSnapshot, ctx: *ToolContext, raw_text: []const u8) !void {
+    fn applyPlainReply(self: *AssistantRunner, snap: WorkSnapshot, ctx: *ToolContext, raw_text: []const u8) !void {
         const trimmed = std.mem.trim(u8, raw_text, " \t\r\n");
         if (trimmed.len == 0) {
             _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Empty worker reply" });
@@ -1901,7 +1905,7 @@ pub const Orchestrator = struct {
         try self.finishWithEvidence(snap, ctx, trimmed, &.{});
     }
 
-    fn finishWithEvidence(self: *Orchestrator, snap: WorkSnapshot, ctx: *const ToolContext, summary: []const u8, artifacts: []const []const u8) !void {
+    fn finishWithEvidence(self: *AssistantRunner, snap: WorkSnapshot, ctx: *const ToolContext, summary: []const u8, artifacts: []const []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const evidence = ctx.inspectChanges(arena.allocator(), artifacts) catch |err| {
@@ -1977,21 +1981,21 @@ test "runner executes real codemode bash/readFile in background worker and wakes
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
     defer scripted.deinit();
 
-    var orch = Orchestrator.initInMemory(allocator, io, .{
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
         .provider = scripted.chatProvider(),
         .workspace = tmp.dir,
     });
-    defer orch.deinit();
+    defer runner.deinit();
 
-    const job_ref = try orch.store.createJob(.{
+    const job_ref = try runner.store.createJob(.{
         .title = "Diagnose cold starts",
         .goal = "Read trace.txt and summarize cold vs warm init",
     });
     defer job_ref.deinit(allocator);
 
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
 
-    const tr = (try orch.store.snapshotTranscript(job_ref.id)).?;
+    const tr = (try runner.store.snapshotTranscript(job_ref.id)).?;
     defer tr.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
     try std.testing.expect(std.mem.indexOf(u8, tr.outcome, "cold_init_ms=860") != null);
@@ -2025,14 +2029,14 @@ test "delegation worker finishes after more than sixteen model steps" {
     var scripted = Scripted.init(allocator, "worker-model", &steps);
     defer scripted.deinit();
 
-    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
-    defer orch.deinit();
-    const job = try orch.store.createJob(.{ .goal = "Check 17 items" });
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
+    const job = try runner.store.createJob(.{ .goal = "Check 17 items" });
     defer job.deinit(allocator);
 
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
 
-    const tr = (try orch.store.snapshotTranscript(job.id)).?;
+    const tr = (try runner.store.snapshotTranscript(job.id)).?;
     defer tr.deinit(allocator);
     try std.testing.expectEqualStrings(outcome, tr.outcome);
     try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
@@ -2044,8 +2048,8 @@ test "delegate.start rejects invalid recipients and main-thread results queue fo
     const io = std.testing.io;
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &.{});
     defer scripted.deinit();
-    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
-    defer orch.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
 
     var cancelled = std.atomic.Value(bool).init(false);
     const started = try codemode_mod.execute(allocator, io,
@@ -2074,7 +2078,7 @@ test "delegate.start rejects invalid recipients and main-thread results queue fo
         \\}
         \\const failed = delegate.start({ goal: 'Fail another', recipient });
         \\return { ready: ready.id, failed: failed.id };
-    , .{ .cancelled = &cancelled, .delegation = orch.foregroundBridge() });
+    , .{ .cancelled = &cancelled, .delegation = runner.foregroundBridge() });
     defer started.deinit(allocator);
     if (started.failed) std.debug.print("{s}\n", .{started.value});
     try std.testing.expect(!started.failed);
@@ -2086,12 +2090,12 @@ test "delegate.start rejects invalid recipients and main-thread results queue fo
         .{ .id = ids.value.failed, .outcome = .{ .failed = "Work failed" }, .state = .failed, .summary = "Work failed" },
     };
     for (cases) |case| {
-        const work = (try orch.store.claimNextQueued()).?;
+        const work = (try runner.store.claimNextQueued()).?;
         defer work.deinit(allocator);
         try std.testing.expectEqualStrings(case.id, work.id);
-        try std.testing.expectEqual(store_mod.StepApplyResult.applied, try orch.store.applyStepOutcome(work.id, work.rev, case.outcome));
+        try std.testing.expectEqual(store_mod.StepApplyResult.applied, try runner.store.applyStepOutcome(work.id, work.rev, case.outcome));
     }
-    const follow_ons = try orch.store.takePendingMainFollowOns();
+    const follow_ons = try runner.store.takePendingMainFollowOns();
     defer {
         for (follow_ons) |follow_on| follow_on.deinit(allocator);
         allocator.free(follow_ons);
@@ -2112,8 +2116,8 @@ test "delegate.start rejects unsupported boundaries and reports readonly as advi
     const steps = [_]provider_mod.ScriptedChatProvider.Step{.{ .reply = "Audit complete" }};
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker", &steps);
     defer scripted.deinit();
-    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = scripted.chatProvider(), .workspace = tmp.dir });
-    defer orch.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = scripted.chatProvider(), .workspace = tmp.dir });
+    defer runner.deinit();
 
     var cancelled = std.atomic.Value(bool).init(false);
     const started = try codemode_mod.execute(allocator, io,
@@ -2142,12 +2146,12 @@ test "delegate.start rejects unsupported boundaries and reports readonly as advi
         \\const { exec, read_files, write_files, reattach } = entry.capabilities;
         \\if (!exec || !read_files || !write_files || reattach) throw new Error('incorrect advisory capabilities');
         \\return id;
-    , .{ .cancelled = &cancelled, .delegation = orch.foregroundBridge() });
+    , .{ .cancelled = &cancelled, .delegation = runner.foregroundBridge() });
     defer started.deinit(allocator);
     if (started.failed) std.debug.print("{s}\n", .{started.value});
     try std.testing.expect(!started.failed);
-    try std.testing.expect(try orch.stepOnce());
-    const audit = (try orch.store.snapshotTranscript("dlg_1")).?;
+    try std.testing.expect(try runner.stepOnce());
+    const audit = (try runner.store.snapshotTranscript("dlg_1")).?;
     defer audit.deinit(allocator);
     try std.testing.expectEqual(.ready, audit.state);
     const worker_prompt = scripted.recorded_requests.items[0][1].content;
@@ -2158,14 +2162,14 @@ test "runner fails an already queued remote boundary without calling the worker"
     const allocator = std.testing.allocator;
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker", &.{});
     defer scripted.deinit();
-    var orch = Orchestrator.initInMemory(allocator, std.testing.io, .{ .provider = scripted.chatProvider() });
-    defer orch.deinit();
-    const job = try orch.store.createJob(.{ .goal = "Use remote only", .boundary = .{ .kind = .remote, .profile = "team-dev" } });
+    var runner = AssistantRunner.initInMemory(allocator, std.testing.io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
+    const job = try runner.store.createJob(.{ .goal = "Use remote only", .boundary = .{ .kind = .remote, .profile = "team-dev" } });
     defer job.deinit(allocator);
 
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
     try std.testing.expectEqual(@as(usize, 0), scripted.recorded_requests.items.len);
-    const transcript = (try orch.store.snapshotTranscript(job.id)).?;
+    const transcript = (try runner.store.snapshotTranscript(job.id)).?;
     defer transcript.deinit(allocator);
     try std.testing.expectEqual(.failed, transcript.state);
     try std.testing.expectEqual(.remote, transcript.boundary.kind);
@@ -2178,8 +2182,8 @@ test "delegate.start routes to existing recipient IDs and list returns reusable 
     const io = std.testing.io;
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &.{});
     defer scripted.deinit();
-    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
-    defer orch.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
 
     var cancelled = std.atomic.Value(bool).init(false);
     const result = try codemode_mod.execute(allocator, io,
@@ -2196,7 +2200,7 @@ test "delegate.start routes to existing recipient IDs and list returns reusable 
         \\  if (entry.recipient !== expected) throw new Error('wrong recipient: ' + entry.recipient);
         \\}
         \\return delegate.open(target.id).recipient;
-    , .{ .cancelled = &cancelled, .delegation = orch.foregroundBridge() });
+    , .{ .cancelled = &cancelled, .delegation = runner.foregroundBridge() });
     defer result.deinit(allocator);
     if (result.failed) std.debug.print("{s}\n", .{result.value});
     try std.testing.expect(!result.failed);
@@ -2223,23 +2227,23 @@ test "runner executes 100-child fan-out, routes sibling evidence silently, and f
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
     defer scripted.deinit();
 
-    var orch = Orchestrator.initInMemory(allocator, io, .{
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
         .provider = scripted.chatProvider(),
     });
-    defer orch.deinit();
+    defer runner.deinit();
 
     var cancelled = std.atomic.Value(bool).init(false);
     const start_res = try codemode_mod.execute(allocator, io, "return delegate.start({ title: 'Package checks', goal: 'Check 100 packages' });", .{
         .cancelled = &cancelled,
-        .delegation = orch.foregroundBridge(),
+        .delegation = runner.foregroundBridge(),
     });
     defer start_res.deinit(allocator);
     try std.testing.expect(!start_res.failed);
     try std.testing.expect(std.mem.indexOf(u8, start_res.value, "dlg_1") != null);
 
-    while (try orch.stepOnce()) {}
+    while (try runner.stepOnce()) {}
 
-    const snap = try orch.store.summarySnapshot();
+    const snap = try runner.store.summarySnapshot();
     defer snap.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), snap.requests.len);
     try std.testing.expectEqual(@as(usize, 100), snap.requests[0].children_total);
@@ -2247,7 +2251,7 @@ test "runner executes 100-child fan-out, routes sibling evidence silently, and f
     try std.testing.expectEqual(store_mod.JobState.ready, snap.requests[0].effective_state);
     try std.testing.expect(std.mem.indexOf(u8, snap.requests[0].outcome, "All 100 packages passed") != null);
 
-    const follow_ons = try orch.store.takePendingMainFollowOns();
+    const follow_ons = try runner.store.takePendingMainFollowOns();
     defer {
         for (follow_ons) |f| f.deinit(allocator);
         allocator.free(follow_ons);
@@ -2258,15 +2262,15 @@ test "runner executes 100-child fan-out, routes sibling evidence silently, and f
 
 test "scheduler skips saturated host, container and remote lanes without losing queue order" {
     const allocator = std.testing.allocator;
-    var orch = Orchestrator.initInMemory(allocator, std.testing.io, .{
+    var runner = AssistantRunner.initInMemory(allocator, std.testing.io, .{
         .container_profiles = &.{.{ .name = "build", .image = "build:latest", .max_workers = .{ .count = 1 } }},
         .remote_profiles = &.{
             .{ .name = "build", .max_workers = .{ .count = 1 } },
             .{ .name = "other", .max_workers = .{ .count = 1 } },
         },
     });
-    defer orch.deinit();
-    orch.budgets.host_auto = 2;
+    defer runner.deinit();
+    runner.budgets.host_auto = 2;
 
     const boundaries = [_]store_mod.isolation.Boundary.Spec{
         .{ .kind = .shared },
@@ -2285,24 +2289,24 @@ test "scheduler skips saturated host, container and remote lanes without losing 
     }
     try jobs.ensureTotalCapacity(allocator, boundaries.len);
     for (boundaries) |boundary| {
-        jobs.appendAssumeCapacity(try orch.store.createJob(.{ .goal = "Queue test", .boundary = boundary }));
+        jobs.appendAssumeCapacity(try runner.store.createJob(.{ .goal = "Queue test", .boundary = boundary }));
     }
 
     var cancel: [boundaries.len]std.atomic.Value(bool) = @splat(.init(false));
     var claimed: [boundaries.len]?WorkSnapshot = @splat(null);
     defer for (&claimed, &cancel) |*snapshot, *flag| {
         if (snapshot.*) |snap| {
-            orch.unregisterActiveJob(flag);
+            runner.unregisterActiveJob(flag);
             snap.deinit(allocator);
         }
     };
 
     for ([_]usize{ 0, 1, 3, 5, 7 }) |idx| {
-        claimed[idx] = try orch.claimWork(&cancel[idx]);
+        claimed[idx] = try runner.claimWork(&cancel[idx]);
         try std.testing.expect(claimed[idx] != null);
         try std.testing.expectEqualStrings(jobs.items[idx].id, claimed[idx].?.id);
     }
-    try std.testing.expect((try orch.claimWork(&cancel[2])) == null);
+    try std.testing.expect((try runner.claimWork(&cancel[2])) == null);
 
     for ([_]struct { released: usize, next: usize }{
         .{ .released = 0, .next = 2 },
@@ -2310,11 +2314,11 @@ test "scheduler skips saturated host, container and remote lanes without losing 
         .{ .released = 5, .next = 6 },
     }) |pair| {
         const done = claimed[pair.released].?;
-        _ = try orch.store.applyStepOutcome(done.id, done.rev, .{ .finish = "Completed" });
-        orch.unregisterActiveJob(&cancel[pair.released]);
+        _ = try runner.store.applyStepOutcome(done.id, done.rev, .{ .finish = "Completed" });
+        runner.unregisterActiveJob(&cancel[pair.released]);
         done.deinit(allocator);
         claimed[pair.released] = null;
-        claimed[pair.next] = try orch.claimWork(&cancel[pair.next]);
+        claimed[pair.next] = try runner.claimWork(&cancel[pair.next]);
         try std.testing.expect(claimed[pair.next] != null);
         try std.testing.expectEqualStrings(jobs.items[pair.next].id, claimed[pair.next].?.id);
     }
@@ -2366,19 +2370,19 @@ test "runner discards stale pre-steer work in real background thread and deliver
     };
 
     var prov = SlowThenFast{ .io = io };
-    var orch = Orchestrator.initInMemory(allocator, io, .{
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
         .provider = prov.chatProvider(),
         .max_workers = 1,
     });
-    defer orch.deinit();
+    defer runner.deinit();
 
-    const ref = try orch.store.createJob(.{
+    const ref = try runner.store.createJob(.{
         .title = "Investigate cold starts",
         .goal = "Investigate cold starts across platforms",
     });
     defer ref.deinit(allocator);
 
-    try orch.startWorkers();
+    try runner.startWorkers();
 
     const wait_start = std.Io.Clock.awake.now(io).toMilliseconds();
     while (!prov.started.load(.acquire)) {
@@ -2386,7 +2390,7 @@ test "runner discards stale pre-steer work in real background thread and deliver
         io.sleep(.fromMilliseconds(10), .awake) catch {};
     }
 
-    const receipt = try orch.store.steer(ref.id, "Linux only");
+    const receipt = try runner.store.steer(ref.id, "Linux only");
     defer receipt.deinit(allocator);
     try std.testing.expectEqual(@as(u64, 1), receipt.rev);
     try std.testing.expectEqual(@as(u64, 0), receipt.ack_rev);
@@ -2395,7 +2399,7 @@ test "runner discards stale pre-steer work in real background thread and deliver
 
     const wait_done = std.Io.Clock.awake.now(io).toMilliseconds();
     while (true) {
-        const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+        const tr = (try runner.store.snapshotTranscript(ref.id)).?;
         defer tr.deinit(allocator);
         if (tr.state == .ready) {
             try std.testing.expectEqual(@as(u64, 1), tr.ack_rev);
@@ -2407,7 +2411,7 @@ test "runner discards stale pre-steer work in real background thread and deliver
         io.sleep(.fromMilliseconds(15), .awake) catch {};
     }
 
-    orch.stopWorkers();
+    runner.stopWorkers();
 }
 
 test "runner records live bash and reasoning progress events via HostObserver during worker execution" {
@@ -2428,21 +2432,21 @@ test "runner records live bash and reasoning progress events via HostObserver du
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
     defer scripted.deinit();
 
-    var orch = Orchestrator.initInMemory(allocator, io, .{
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
         .provider = scripted.chatProvider(),
         .workspace = tmp.dir,
     });
-    defer orch.deinit();
+    defer runner.deinit();
 
-    const ref = try orch.store.createJob(.{
+    const ref = try runner.store.createJob(.{
         .title = "Check workspace",
         .goal = "Run echo in workspace",
     });
     defer ref.deinit(allocator);
 
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
 
-    const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
     defer tr.deinit(allocator);
     var saw_reason = false;
     var saw_bash = false;
@@ -2469,16 +2473,16 @@ test "runner WorkerLoopGuard nudges at 3 repeats and aborts a stuck 6-repeat wor
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
     defer scripted.deinit();
 
-    var orch = Orchestrator.initInMemory(allocator, io, .{
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
         .provider = scripted.chatProvider(),
     });
-    defer orch.deinit();
+    defer runner.deinit();
 
-    const ref = try orch.store.createJob(.{ .title = "Stuck task", .goal = "Loop forever" });
+    const ref = try runner.store.createJob(.{ .title = "Stuck task", .goal = "Loop forever" });
     defer ref.deinit(allocator);
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
 
-    const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
     defer tr.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.failed, tr.state);
     try std.testing.expect(std.mem.indexOf(u8, tr.outcome, "6 times") != null);
@@ -2548,16 +2552,16 @@ test "runner compacts large earlier tool outputs after context-overflow error an
     };
 
     var prov = OverflowProvider{};
-    var orch = Orchestrator.initInMemory(allocator, io, .{
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
         .provider = prov.chatProvider(),
     });
-    defer orch.deinit();
+    defer runner.deinit();
 
-    const ref = try orch.store.createJob(.{ .title = "Long task", .goal = "Large output" });
+    const ref = try runner.store.createJob(.{ .title = "Long task", .goal = "Large output" });
     defer ref.deinit(allocator);
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
 
-    const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
     defer tr.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
     try std.testing.expectEqualStrings("Recovered after compaction", tr.outcome);
@@ -2574,18 +2578,18 @@ test "worker retries transient Unavailable and RateLimited provider errors befor
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
     defer scripted.deinit();
 
-    var orch = Orchestrator.initInMemory(allocator, io, .{
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
         .provider = scripted.chatProvider(),
         .max_transient_retries = 3,
         .transient_retry_base_ms = 1,
     });
-    defer orch.deinit();
+    defer runner.deinit();
 
-    const ref = try orch.store.createJob(.{ .title = "Transient retry", .goal = "Survive hiccups" });
+    const ref = try runner.store.createJob(.{ .title = "Transient retry", .goal = "Survive hiccups" });
     defer ref.deinit(allocator);
 
-    try std.testing.expect(try orch.stepOnce());
-    const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+    try std.testing.expect(try runner.stepOnce());
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
     defer tr.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
     try std.testing.expectEqualStrings("Recovered after transient provider errors.", tr.outcome);
@@ -2665,24 +2669,24 @@ test "silent SSE requests time out, retry once, and release the same worker slot
     var endpoint_buf: [64]u8 = undefined;
     var provider = try TestSseProvider.client(allocator, &server, &endpoint_buf);
     defer provider.deinit();
-    var orch = Orchestrator.initInMemory(allocator, io, .{
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
         .provider = provider.chatProvider(),
         .max_workers = 1,
         .stale_contact_ms = 3000,
         .provider_idle_timeout_ms = 250,
         .provider_request_timeout_ms = 15_000,
     });
-    defer orch.deinit();
+    defer runner.deinit();
     var serving = try io.concurrent(TestSseProvider.serve, .{ &backend, &server, io });
     defer serving.cancel(io) catch {};
-    const first = try orch.store.createJob(.{ .title = "Stalled", .goal = "Wait for provider" });
+    const first = try runner.store.createJob(.{ .title = "Stalled", .goal = "Wait for provider" });
     defer first.deinit(allocator);
-    try orch.startWorkers();
+    try runner.startWorkers();
 
     const deadline = Io.Clock.awake.now(io).toMilliseconds() + 2500;
     while (true) {
-        _ = try orch.sweepStaleJobs();
-        const tr = (try orch.store.snapshotTranscript(first.id)).?;
+        _ = try runner.sweepStaleJobs();
+        const tr = (try runner.store.snapshotTranscript(first.id)).?;
         defer tr.deinit(allocator);
         if (tr.state != .queued and tr.state != .running) {
             try std.testing.expectEqual(store_mod.JobState.failed, tr.state);
@@ -2698,10 +2702,10 @@ test "silent SSE requests time out, retry once, and release the same worker slot
         try io.sleep(.fromMilliseconds(10), .awake);
     }
 
-    const next = try orch.store.createJob(.{ .title = "Next job", .goal = "Use same worker" });
+    const next = try runner.store.createJob(.{ .title = "Next job", .goal = "Use same worker" });
     defer next.deinit(allocator);
     while (true) {
-        const tr = (try orch.store.snapshotTranscript(next.id)).?;
+        const tr = (try runner.store.snapshotTranscript(next.id)).?;
         defer tr.deinit(allocator);
         if (tr.state == .ready) {
             try std.testing.expectEqualStrings("Provider completed.", tr.outcome);
@@ -2724,23 +2728,23 @@ test "slow SSE with only partial-line bytes between deltas stays live past the i
     var provider = try TestSseProvider.client(allocator, &server, &endpoint_buf);
     defer provider.deinit();
     const idle_timeout_ms = 500;
-    var orch = Orchestrator.initInMemory(allocator, io, .{
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
         .provider = provider.chatProvider(),
         .max_workers = 1,
         .provider_idle_timeout_ms = idle_timeout_ms,
         .provider_request_timeout_ms = 4000,
     });
-    defer orch.deinit();
+    defer runner.deinit();
     var serving = try io.concurrent(TestSseProvider.serve, .{ &backend, &server, io });
     defer serving.cancel(io) catch {};
-    const job = try orch.store.createJob(.{ .title = "Slow stream", .goal = "Wait for the completed response" });
+    const job = try runner.store.createJob(.{ .title = "Slow stream", .goal = "Wait for the completed response" });
     defer job.deinit(allocator);
     const started_ms = Io.Clock.awake.now(io).toMilliseconds();
-    try orch.startWorkers();
+    try runner.startWorkers();
 
     var saw_live_heartbeat = false;
     while (true) {
-        const tr = (try orch.store.snapshotTranscript(job.id)).?;
+        const tr = (try runner.store.snapshotTranscript(job.id)).?;
         defer tr.deinit(allocator);
         const elapsed_ms = Io.Clock.awake.now(io).toMilliseconds() - started_ms;
         if (tr.state == .running and std.mem.eql(u8, tr.last_progress, "Streaming provider response…")) {
@@ -2777,17 +2781,17 @@ test "per-job cancelJob aborts an in-flight bash command promptly without hangin
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
     defer scripted.deinit();
 
-    var orch = Orchestrator.initInMemory(allocator, io, .{
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
         .provider = scripted.chatProvider(),
         .workspace = tmp.dir,
         .max_workers = 1,
     });
-    defer orch.deinit();
+    defer runner.deinit();
 
-    const ref = try orch.store.createJob(.{ .title = "Long bash", .goal = "Sleep 30s" });
+    const ref = try runner.store.createJob(.{ .title = "Long bash", .goal = "Sleep 30s" });
     defer ref.deinit(allocator);
 
-    try orch.startWorkers();
+    try runner.startWorkers();
     const t0 = std.Io.Clock.awake.now(io).toMilliseconds();
     while (true) {
         if (tmp.dir.openFile(io, "started.flag", .{})) |f| {
@@ -2798,16 +2802,16 @@ test "per-job cancelJob aborts an in-flight bash command promptly without hangin
         try io.sleep(.fromMilliseconds(15), .awake);
     }
 
-    const cancelled_id = try orch.cancelJob("#1");
+    const cancelled_id = try runner.cancelJob("#1");
     defer allocator.free(cancelled_id);
     try std.testing.expectEqualStrings(ref.id, cancelled_id);
 
     const cancel_t0 = std.Io.Clock.awake.now(io).toMilliseconds();
-    orch.stopWorkers();
+    runner.stopWorkers();
     const cancel_elapsed = std.Io.Clock.awake.now(io).toMilliseconds() - cancel_t0;
     try std.testing.expect(cancel_elapsed < 5000);
 
-    const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
     defer tr.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.failed, tr.state);
     try std.testing.expectEqualStrings("Cancelled.", tr.outcome);
@@ -2887,10 +2891,10 @@ test "worktree runner persists prepare intent and exports commit, patch, and art
 
     const state = try tmp.dir.createDirPathOpen(io, "assistant", .{});
     defer state.close(io);
-    var orch = try Orchestrator.init(allocator, io, state, .{ .provider = scripted.chatProvider(), .workspace = tmp.dir });
-    defer orch.deinit();
+    var runner = try AssistantRunner.init(allocator, io, state, .{ .provider = scripted.chatProvider(), .workspace = tmp.dir });
+    defer runner.deinit();
 
-    const ref = try orch.createForegroundJob(.{
+    const ref = try runner.createForegroundJob(.{
         .title = "Isolated edit",
         .goal = "Write wt_only.txt in worktree",
         .isolation = .worktree,
@@ -2912,8 +2916,8 @@ test "worktree runner persists prepare intent and exports commit, patch, and art
     defer allocator.free(commit.stderr);
     try std.testing.expect(commit.term == .exited and commit.term.exited == 0);
 
-    try std.testing.expect(try orch.stepOnce());
-    const tr = (try orch.store.snapshotTranscript(ref.id)).?;
+    try std.testing.expect(try runner.stepOnce());
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
     defer tr.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
     try std.testing.expectEqualStrings("simplex/dlg_1", tr.branch_name);
@@ -3000,12 +3004,12 @@ test "worktree setup after a state reset skips occupied branch names without mov
     const steps = [_]provider_mod.ScriptedChatProvider.Step{.{ .reply = "Finished after reset." }};
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker", &steps);
     defer scripted.deinit();
-    var orch = Orchestrator.initInMemory(allocator, io, .{ .assistant_dir = state, .provider = scripted.chatProvider(), .workspace = repo });
-    defer orch.deinit();
-    const ref = try orch.store.createJob(.{ .goal = "Resume work after reset", .isolation = .worktree });
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .assistant_dir = state, .provider = scripted.chatProvider(), .workspace = repo });
+    defer runner.deinit();
+    const ref = try runner.store.createJob(.{ .goal = "Resume work after reset", .isolation = .worktree });
     defer ref.deinit(allocator);
-    try std.testing.expect(try orch.stepOnce());
-    const transcript = (try orch.store.snapshotTranscript(ref.id)).?;
+    try std.testing.expect(try runner.stepOnce());
+    const transcript = (try runner.store.snapshotTranscript(ref.id)).?;
     defer transcript.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.ready, transcript.state);
     try std.testing.expectEqualStrings(old_path, transcript.worktree_path);
@@ -3028,26 +3032,26 @@ test "delegate.done clears contact_lost jobs while still refusing ready jobs" {
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
     defer scripted.deinit();
 
-    var orch = Orchestrator.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
-    defer orch.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
 
-    const lost_ref = try orch.store.createJob(.{ .title = "Lost worker", .goal = "Stall" });
+    const lost_ref = try runner.store.createJob(.{ .title = "Lost worker", .goal = "Stall" });
     defer lost_ref.deinit(allocator);
-    const claimed = (try orch.store.claimNextQueued()).?;
+    const claimed = (try runner.store.claimNextQueued()).?;
     defer claimed.deinit(allocator);
     try io.sleep(.fromMilliseconds(2), .awake);
-    const stale = try orch.store.markStaleRunningJobs(1);
+    const stale = try runner.store.markStaleRunningJobs(1);
     defer {
         for (stale) |id| allocator.free(id);
         allocator.free(stale);
     }
     try std.testing.expectEqual(@as(usize, 1), stale.len);
 
-    const ready_ref = try orch.store.createJob(.{ .title = "Finished worker", .goal = "Finish" });
+    const ready_ref = try runner.store.createJob(.{ .title = "Finished worker", .goal = "Finish" });
     defer ready_ref.deinit(allocator);
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
 
-    const bridge = orch.foregroundBridge();
+    const bridge = runner.foregroundBridge();
 
     const done_lost_args = [_]std.json.Value{.{ .string = "#1" }};
     const done_lost = try bridge.onCall(bridge.ctx, allocator, "done", &done_lost_args);
@@ -3069,7 +3073,7 @@ test "delegate.done clears contact_lost jobs while still refusing ready jobs" {
         else => return error.TestUnexpectedResult,
     }
 
-    const snap = try orch.store.summarySnapshot();
+    const snap = try runner.store.summarySnapshot();
     defer snap.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), snap.counts.contact_lost);
     try std.testing.expectEqual(@as(usize, 1), snap.counts.ready);
@@ -3153,21 +3157,21 @@ test "ACP worker rebuilds fresh sessions from the journal after a user answer an
         .provider_request_timeout_ms = 5_000,
     };
     {
-        var orch = try Orchestrator.init(allocator, io, assistant_dir, opts);
-        defer orch.deinit();
-        orch.useAcpSelection();
-        try Orchestrator.publishAcpSelection(&orch, "fixed-model", "low");
-        const job = try orch.createForegroundJob(.{ .goal = "Collect one evidence file" });
+        var runner = try AssistantRunner.init(allocator, io, assistant_dir, opts);
+        defer runner.deinit();
+        runner.useAcpSelection();
+        try AssistantRunner.publishAcpSelection(&runner, "fixed-model", "low");
+        const job = try runner.createForegroundJob(.{ .goal = "Collect one evidence file" });
         defer job.deinit(allocator);
-        try std.testing.expect(try orch.stepOnce());
-        const transcript = (try orch.store.snapshotTranscript(job.id)).?;
+        try std.testing.expect(try runner.stepOnce());
+        const transcript = (try runner.store.snapshotTranscript(job.id)).?;
         defer transcript.deinit(allocator);
         try std.testing.expectEqual(.needs_you, transcript.state);
-        const receipt = try orch.store.answer(job.id, "Yes, read the evidence");
+        const receipt = try runner.store.answer(job.id, "Yes, read the evidence");
         defer receipt.deinit(allocator);
     }
     args[1] = "resume";
-    var resumed = try Orchestrator.init(allocator, io, assistant_dir, opts);
+    var resumed = try AssistantRunner.init(allocator, io, assistant_dir, opts);
     defer resumed.deinit();
     try std.testing.expect(try resumed.stepOnce());
     const completed = (try resumed.store.snapshotTranscript("dlg_1")).?;

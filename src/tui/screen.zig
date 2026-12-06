@@ -865,7 +865,7 @@ test "inline image placements are reused, deleted off-screen, and rebuilt when v
 
 test "Assistant Work composes three breakpoints without leaking text past either pane" {
     const allocator = std.testing.allocator;
-    const store_mod = @import("../orchestrator/store.zig");
+    const store_mod = @import("../assistant/store.zig");
     var store = store_mod.Store.initInMemory(allocator, std.testing.io);
     defer store.deinit();
     const job = try store.createJob(.{ .goal = "Trace startup", .title = "Wide 字界👋🏽 emoji title that does not fit the rail" });

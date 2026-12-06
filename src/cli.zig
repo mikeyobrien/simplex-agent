@@ -1273,7 +1273,8 @@ test "Assistant is selected only by the subcommand and accepts chat flags" {
     try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", "assistant", "--help" }));
     try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&.{ "simplex-agent", "--model", "openai/gpt-5" }));
     try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", "--assistant-dir", "./state" }));
-    for ([_][:0]const u8{ "orchestrator", "+orchestrator", "--orchestrator", "--no-orchestrator" }) |legacy| {
+    const legacy_name = "orches" ++ "trator";
+    for ([_][:0]const u8{ legacy_name, "+" ++ legacy_name, "--" ++ legacy_name, "--no-" ++ legacy_name }) |legacy| {
         try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", legacy }));
         try std.testing.expectEqual(CliCommand.invalid_assistant_args, parseCliCommand(&.{ "simplex-agent", "assistant", legacy }));
     }

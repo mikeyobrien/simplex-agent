@@ -971,7 +971,7 @@ pub const Store = struct {
     }
 
     pub fn createJob(self: *Store, opts: CreateJobOptions) !AuthorizedRef {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1077,7 +1077,7 @@ pub const Store = struct {
     }
 
     pub fn appendEvent(self: *Store, id_or_handle: []const u8, kind: EventKind, raw_text: []const u8) !bool {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1103,7 +1103,7 @@ pub const Store = struct {
     }
 
     pub fn heartbeat(self: *Store, id_or_handle: []const u8, progress_text: ?[]const u8) !bool {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1123,7 +1123,7 @@ pub const Store = struct {
     }
 
     pub fn beginBoundaryPrepare(self: *Store, id: []const u8, rev: u64) !u64 {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1152,7 +1152,7 @@ pub const Store = struct {
     }
 
     pub fn finishBoundaryPrepare(self: *Store, id: []const u8, generation: u64, runtime: isolation.Boundary.Runtime) !void {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1169,7 +1169,7 @@ pub const Store = struct {
     }
 
     pub fn releaseBoundary(self: *Store, id: []const u8, generation: u64) !void {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1189,7 +1189,7 @@ pub const Store = struct {
     }
 
     pub fn cancelJob(self: *Store, id_or_handle: []const u8) ![]u8 {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1229,7 +1229,7 @@ pub const Store = struct {
     }
 
     pub fn markStaleRunningJobs(self: *Store, stale_after_ms: i64) ![][]u8 {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1386,7 +1386,7 @@ pub const Store = struct {
         captured_rev: u64,
         outcome: StepOutcome,
     ) !StepApplyResult {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1654,7 +1654,7 @@ pub const Store = struct {
     }
 
     pub fn steerAtRevision(self: *Store, id_or_handle: []const u8, guard: ?WorkGuard, raw_instruction: []const u8) !SteerReceipt {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1691,7 +1691,7 @@ pub const Store = struct {
     }
 
     fn answerLockedPath(self: *Store, id_or_handle: []const u8, expected_rev: ?u64, guard: ?WorkGuard, raw_answer: []const u8) !SteerReceipt {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1777,7 +1777,7 @@ pub const Store = struct {
     }
 
     pub fn markHandled(self: *Store, id_or_handle: []const u8) !bool {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1792,7 +1792,7 @@ pub const Store = struct {
     }
 
     pub fn markHandledByAgent(self: *Store, id_or_handle: []const u8) ![]u8 {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -1827,7 +1827,7 @@ pub const Store = struct {
     }
 
     pub fn revokeAccess(self: *Store, id_or_handle: []const u8) !bool {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -3099,7 +3099,7 @@ test "scheduler lock prevents second Store instance from clobbering running jobs
         const snap = (try observer.snapshotTranscript(ref.id)).?;
         defer snap.deinit(allocator);
         try std.testing.expectEqual(JobState.running, snap.state);
-        try std.testing.expectError(error.OrchestratorReadOnly, observer.createJob(.{ .goal = "Do not queue" }));
+        try std.testing.expectError(error.AssistantReadOnly, observer.createJob(.{ .goal = "Do not queue" }));
         try std.testing.expect(!(try observer.refreshObserver()));
         try std.testing.expect(try owner.heartbeat(ref.id, "Update from scheduler"));
         try std.testing.expect(try observer.refreshObserver());
@@ -3111,8 +3111,8 @@ test "scheduler lock prevents second Store instance from clobbering running jobs
         const entry = projection.find(ref.id).?;
         try std.testing.expectEqualStrings("/repos/app", entry.target_root);
         try std.testing.expect(!entry.actions.steer);
-        try std.testing.expectError(error.OrchestratorReadOnly, observer.steerAtRevision(ref.id, entry.guard, "Do not steer"));
-        try std.testing.expectError(error.OrchestratorReadOnly, observer.answerDecision(ref.id, entry.guard, "Do not answer"));
+        try std.testing.expectError(error.AssistantReadOnly, observer.steerAtRevision(ref.id, entry.guard, "Do not steer"));
+        try std.testing.expectError(error.AssistantReadOnly, observer.answerDecision(ref.id, entry.guard, "Do not answer"));
         observer.closeCleanly();
     }
 

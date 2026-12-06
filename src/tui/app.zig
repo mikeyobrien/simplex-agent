@@ -4,10 +4,10 @@ const std = @import("std");
 const annotations_mod = @import("annotations.zig");
 const codeshape = @import("../codeshape/codeshape.zig");
 const composer_mod = @import("composer.zig");
-const DelegationQueued = @import("../orchestrator/queued.zig").Queued;
+const DelegationQueued = @import("../assistant/queued.zig").Queued;
 const side_rail = @import("side_rail.zig");
 const delegation_ui = @import("delegation_ui.zig");
-const orchestrator_store = @import("../orchestrator/store.zig");
+const assistant_store_mod = @import("../assistant/store.zig");
 const scroll_mod = @import("scroll.zig");
 const slash_menu = @import("slash_menu.zig");
 const tool_card_mod = @import("tool_card.zig");
@@ -306,7 +306,7 @@ const ProjectRead = struct {
         const text = try self.allocator.alloc(u8, @intCast(stat.size));
         defer self.allocator.free(text);
         const len = try file.readPositionalAll(self.io, text, 0);
-        self.result = try orchestrator_store.sanitizePublicText(self.allocator, text[0..len]);
+        self.result = try assistant_store_mod.sanitizePublicText(self.allocator, text[0..len]);
     }
 };
 
@@ -371,7 +371,7 @@ pub const App = struct {
     scratch_len: usize = 0,
     highlight_scratch: std.ArrayList(u8) = .empty,
     assistant_mode: bool = false,
-    delegation_store: ?*orchestrator_store.Store = null,
+    delegation_store: ?*assistant_store_mod.Store = null,
     rendered_links: std.ArrayList(delegation_ui.RenderedLinkSpan) = .empty,
     focused_link: ?delegation_ui.LinkAnchor = null,
     overlay: delegation_ui.Overlay = .none,
@@ -382,10 +382,10 @@ pub const App = struct {
     work_row_width: usize = 0,
     work_cue_revision: u64 = 0,
     work_row_store_version: u64 = 0,
-    work_projection: ?orchestrator_store.WorkProjection = null,
+    work_projection: ?assistant_store_mod.WorkProjection = null,
     work_roots: [][]const u8 = &.{},
     work_return: ?delegation_ui.WorkListState = null,
-    work_undo: ?orchestrator_store.HandleReceipt = null,
+    work_undo: ?assistant_store_mod.HandleReceipt = null,
     work_overlay_geometry: ?struct { window: Window, revision: u64, color: bool } = null,
     task_cache_root: ?[]u8 = null,
     task_cache_text: ?[]u8 = null,
@@ -2849,7 +2849,7 @@ pub const App = struct {
         }
     }
 
-    pub fn attachDelegationStore(self: *App, store: ?*orchestrator_store.Store) void {
+    pub fn attachDelegationStore(self: *App, store: ?*assistant_store_mod.Store) void {
         self.finishProjectRead();
         self.clearWorkProjection();
         self.clearWorkUndo();
@@ -2928,7 +2928,7 @@ pub const App = struct {
         return true;
     }
 
-    fn selectedRailEntry(self: *const App) ?orchestrator_store.WorkEntry {
+    fn selectedRailEntry(self: *const App) ?assistant_store_mod.WorkEntry {
         const selected = self.rail.selected orelse return null;
         const work = self.work_projection orelse return null;
         for (work.entries) |entry| {
@@ -2937,7 +2937,7 @@ pub const App = struct {
         return null;
     }
 
-    fn selectRailJob(self: *App, window: Window, mode: side_rail.Mode, entry: orchestrator_store.WorkEntry) error{OutOfMemory}!bool {
+    fn selectRailJob(self: *App, window: Window, mode: side_rail.Mode, entry: assistant_store_mod.WorkEntry) error{OutOfMemory}!bool {
         _ = self.clearSelection();
         _ = self.dismissSlashMenu();
         const anchor = self.capturePreparedViewportAnchor(window);
@@ -3555,7 +3555,7 @@ pub const App = struct {
         } else try self.overlay.transcript_peek.setStatusBanner(self.allocator, message);
     }
 
-    fn handleWorkKey(self: *App, window: Window, store: *orchestrator_store.Store, wl: *delegation_ui.WorkListState, key: OverlayKey) error{OutOfMemory}!OverlayActionResult {
+    fn handleWorkKey(self: *App, window: Window, store: *assistant_store_mod.Store, wl: *delegation_ui.WorkListState, key: OverlayKey) error{OutOfMemory}!OverlayActionResult {
         const allocator = self.allocator;
         if (wl.input_mode != .none) {
             switch (key) {
@@ -3717,7 +3717,7 @@ pub const App = struct {
                     if ((byte == 'a' and entry.actions.answer) or (byte == 's' and entry.actions.steer)) {
                         wl.cancelInput(allocator);
                         wl.target_id = try allocator.dupe(u8, entry.id);
-                        const root = try orchestrator_store.sanitizePublicText(allocator, delegation_ui.repoLabel(entry.target_root, self.work_roots));
+                        const root = try assistant_store_mod.sanitizePublicText(allocator, delegation_ui.repoLabel(entry.target_root, self.work_roots));
                         defer allocator.free(root);
                         wl.target_label = try std.fmt.allocPrint(allocator, "#{d} · {s}", .{ entry.numeric_id, root });
                         wl.guard = entry.guard;
@@ -3747,7 +3747,7 @@ pub const App = struct {
         };
     }
 
-    fn handleInspectorDraftKey(self: *App, window: Window, store: *orchestrator_store.Store, peek: *delegation_ui.TranscriptPeekState, key: OverlayKey) error{OutOfMemory}!OverlayActionResult {
+    fn handleInspectorDraftKey(self: *App, window: Window, store: *assistant_store_mod.Store, peek: *delegation_ui.TranscriptPeekState, key: OverlayKey) error{OutOfMemory}!OverlayActionResult {
         switch (key) {
             .escape => peek.cancelInput(),
             .backspace => if (!removeWorkCharacter(&peek.input_buf)) return .{},
@@ -3779,7 +3779,7 @@ pub const App = struct {
         return self.workDirty(false);
     }
 
-    fn handleInspectorKey(self: *App, window: Window, store: *orchestrator_store.Store, peek: *delegation_ui.TranscriptPeekState, key: OverlayKey) error{OutOfMemory}!OverlayActionResult {
+    fn handleInspectorKey(self: *App, window: Window, store: *assistant_store_mod.Store, peek: *delegation_ui.TranscriptPeekState, key: OverlayKey) error{OutOfMemory}!OverlayActionResult {
         switch (key) {
             .escape => return .{ .dirty = self.closeOverlay(window) },
             .up => return .{ .dirty = self.handleOverlayScroll(window, -1) },
@@ -3822,7 +3822,7 @@ pub const App = struct {
                 const entry = projection.find(peek.delegation_id) orelse return .{};
                 if ((byte == 's' and entry.actions.steer) or (byte == 'a' and entry.actions.answer)) {
                     peek.cancelInput();
-                    const root = try orchestrator_store.sanitizePublicText(self.allocator, delegation_ui.repoLabel(entry.target_root, self.work_roots));
+                    const root = try assistant_store_mod.sanitizePublicText(self.allocator, delegation_ui.repoLabel(entry.target_root, self.work_roots));
                     defer self.allocator.free(root);
                     const label = try std.fmt.allocPrint(self.allocator, "#{d} · {s}", .{ entry.numeric_id, root });
                     if (peek.target_label) |old| self.allocator.free(old);
@@ -5394,7 +5394,7 @@ test "delegation suggestions require Assistant mode and stay closed after leavin
 
 test "Now stays on the selected review after a new blocker arrives and advances in prior order" {
     const allocator = std.testing.allocator;
-    var store = orchestrator_store.Store.initInMemory(allocator, std.testing.io);
+    var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
     defer store.deinit();
     for ([_][]const u8{ "First review", "Second review", "Third review" }) |title| {
         const job = try store.createJob(.{ .goal = title, .recipient_kind = .user });
@@ -5438,7 +5438,7 @@ test "Now stays on the selected review after a new blocker arrives and advances 
 
 test "a replacement child question keeps an unsent answer draft and never retargets it" {
     const allocator = std.testing.allocator;
-    var store = orchestrator_store.Store.initInMemory(allocator, std.testing.io);
+    var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
     defer store.deinit();
     const parent = try store.createJob(.{ .goal = "Parent" });
     defer parent.deinit(allocator);
@@ -5501,7 +5501,7 @@ test "Quick-Jump opens a canonical project with TASKS verification and Recent re
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const repo_root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
     const cwd = cwd_buffer[0..try nested.realPath(io, &cwd_buffer)];
-    var store = try orchestrator_store.Store.open(allocator, io, control_dir);
+    var store = try assistant_store_mod.Store.open(allocator, io, control_dir);
     defer store.deinit();
     const active = try store.createJob(.{ .goal = "API work", .cwd = cwd, .repo_root = repo_root });
     defer active.deinit(allocator);

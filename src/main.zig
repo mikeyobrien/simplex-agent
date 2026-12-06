@@ -36,9 +36,9 @@ const mcp_recall_server_mod = @import("mcp/recall_server.zig");
 const mcp_stdio_mod = @import("mcp/transport_stdio.zig");
 const metrics_mod = @import("metrics.zig");
 const openai_compat_mod = @import("providers/openai_compat.zig");
-const orchestrator_e2e_mod = @import("orchestrator/e2e_test.zig");
-const orchestrator_runner_mod = @import("orchestrator/runner.zig");
-const orchestrator_store_mod = @import("orchestrator/store.zig");
+const assistant_e2e_mod = @import("assistant/e2e_test.zig");
+const assistant_runner_mod = @import("assistant/runner.zig");
+const assistant_store_mod = @import("assistant/store.zig");
 const provider_mod = @import("providers/provider.zig");
 const screen_mod = @import("tui/screen.zig");
 const scroll_mod = @import("tui/scroll.zig");
@@ -94,7 +94,7 @@ const Runtime = struct {
     stats_registry_path: ?[]const u8 = null,
     prompt_history_path: ?[]const u8 = null,
     mcp_manager: ?*mcp_manager_mod.Manager = null,
-    orchestrator: ?*orchestrator_runner_mod.Orchestrator = null,
+    assistant_runner: ?*assistant_runner_mod.AssistantRunner = null,
     environ_map: ?*const std.process.Environ.Map = null,
     skills_override: ?skills_mod.DiscoverOptions = null,
     foreground_path: ?[]const u8 = null,
@@ -151,8 +151,8 @@ const Runtime = struct {
             timeout_ms = smooth_scroll_tick_ms;
         } else if (self.worker.isBusy()) {
             timeout_ms = @intCast(spinner_tick_ms);
-        } else if (self.orchestrator) |orch| {
-            if (!orch.isSchedulerOwner()) timeout_ms = 500;
+        } else if (self.assistant_runner) |runner| {
+            if (!runner.isSchedulerOwner()) timeout_ms = 500;
         }
         for ([_]?i64{ self.exit_armed_until_ms, self.app.workUndoDeadline() }) |deadline| {
             const deadline_ms = deadline orelse continue;
@@ -229,8 +229,8 @@ const Runtime = struct {
                 if (self.handleScroll(direction)) outcome.dirty = true;
             },
             .wake => {
-                if (self.orchestrator) |orch| {
-                    orch.drainWake();
+                if (self.assistant_runner) |runner| {
+                    runner.drainWake();
                     if (self.app.refreshDelegations(self.nowMs())) {
                         outcome.dirty = true;
                     }
@@ -260,7 +260,7 @@ const Runtime = struct {
                 }
             },
             .open_work_list => {
-                if (self.orchestrator != null) {
+                if (self.assistant_runner != null) {
                     try self.app.openWorkList(self.window);
                     outcome.dirty = true;
                 }
@@ -422,7 +422,7 @@ const Runtime = struct {
             .submit => {
                 const res = try self.app.handleOverlayKey(self.window, .enter);
                 if (res.mutated_store) {
-                    if (self.orchestrator) |orch| orch.signalWake();
+                    if (self.assistant_runner) |runner| runner.signalWake();
                 }
                 if (res.dirty) outcome.dirty = true;
                 return true;
@@ -452,7 +452,7 @@ const Runtime = struct {
                 if ((self.overlay_paste or event == .repeated_work_key) and !self.app.overlayAcceptsText()) return true;
                 const res = try self.app.handleOverlayKey(self.window, .{ .char = byte });
                 if (res.mutated_store) {
-                    if (self.orchestrator) |orch| orch.signalWake();
+                    if (self.assistant_runner) |runner| runner.signalWake();
                 }
                 if (res.dirty) outcome.dirty = true;
                 return true;
@@ -508,8 +508,8 @@ const Runtime = struct {
         if (self.app.stepScroll(self.window)) {
             outcome.dirty = true;
         }
-        if (self.orchestrator) |orch| {
-            if (orch.store.refreshObserver() catch false) {
+        if (self.assistant_runner) |runner| {
+            if (runner.store.refreshObserver() catch false) {
                 if (self.app.refreshDelegations(now_ms)) outcome.dirty = true;
             }
         }
@@ -673,13 +673,13 @@ const Runtime = struct {
     }
 
     fn showWorkerQuestions(self: *Runtime, outcome: *LoopOutcome) !void {
-        const orch = self.orchestrator orelse return;
-        const version = orch.store.currentVersion();
+        const runner = self.assistant_runner orelse return;
+        const version = runner.store.currentVersion();
         if (self.question_snapshot_version == version) return;
-        const questions = try orch.store.pendingQuestions();
+        const questions = try runner.store.pendingQuestions();
         defer {
-            for (questions) |question| question.deinit(orch.allocator);
-            orch.allocator.free(questions);
+            for (questions) |question| question.deinit(runner.allocator);
+            runner.allocator.free(questions);
         }
         for (questions) |question| {
             if (self.shown_questions.get(question.numeric_id) == question.rev) continue;
@@ -694,7 +694,7 @@ const Runtime = struct {
     }
 
     fn submitWorkerAnswer(self: *Runtime, outcome: *LoopOutcome) !bool {
-        const orch = self.orchestrator orelse return false;
+        const runner = self.assistant_runner orelse return false;
         const pending = std.mem.trim(u8, self.app.pendingText(), " \t\r\n");
         const prefix = "/answer";
         if (!std.mem.startsWith(u8, pending, prefix)) return false;
@@ -712,10 +712,10 @@ const Runtime = struct {
             return true;
         }
 
-        const questions = try orch.store.pendingQuestions();
+        const questions = try runner.store.pendingQuestions();
         defer {
-            for (questions) |question| question.deinit(orch.allocator);
-            orch.allocator.free(questions);
+            for (questions) |question| question.deinit(runner.allocator);
+            runner.allocator.free(questions);
         }
         if (!explicit and questions.len > 1) {
             try self.app.appendNotice("Which worker are you answering? Add its number: /answer #<worker number> <your decision>.");
@@ -728,7 +728,7 @@ const Runtime = struct {
                     if (number != question.numeric_id) continue;
                 } else if (!std.mem.eql(u8, first, question.id)) continue;
             } else if (questions.len != 1) break;
-            const receipt = orch.store.answerAtRevision(question.id, question.rev, body) catch |err| switch (err) {
+            const receipt = runner.store.answerAtRevision(question.id, question.rev, body) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 error.NoPendingDecision, error.DelegationUnavailable => break,
                 error.EmptyInstruction => {
@@ -737,8 +737,8 @@ const Runtime = struct {
                 },
                 else => return err,
             };
-            defer receipt.deinit(orch.allocator);
-            orch.signalWake();
+            defer receipt.deinit(runner.allocator);
+            runner.signalWake();
             try self.app.send();
             self.persistPromptHistory(submitted);
             const message = try std.fmt.allocPrint(self.allocator, "Sent your answer to worker #{d}.", .{receipt.numeric_id});
@@ -751,17 +751,17 @@ const Runtime = struct {
     }
 
     fn dispatchReadyHandoffs(self: *Runtime, outcome: *LoopOutcome) !void {
-        const orch = self.orchestrator orelse return;
+        const runner = self.assistant_runner orelse return;
         if (self.setupNotice() != null) return;
-        const events = try orch.store.pendingReadyHandoffs();
+        const events = try runner.store.pendingReadyHandoffs();
         defer {
-            for (events) |event| event.deinit(orch.allocator);
-            orch.allocator.free(events);
+            for (events) |event| event.deinit(runner.allocator);
+            runner.allocator.free(events);
         }
         for (events) |event| {
             if (self.worker.isBusy()) {
-                if (try self.worker.enqueueHandoff(&orch.store, event)) outcome.dirty = true;
-            } else if (try self.worker.startHandoff(self.io, self.session, self.app, self.provider, &orch.store, event)) {
+                if (try self.worker.enqueueHandoff(&runner.store, event)) outcome.dirty = true;
+            } else if (try self.worker.startHandoff(self.io, self.session, self.app, self.provider, &runner.store, event)) {
                 const now_ms = self.nowMs();
                 self.app.startBusyClock(now_ms);
                 self.last_spinner_ms = now_ms;
@@ -796,9 +796,9 @@ const Runtime = struct {
             .run_login = if (self.auth_path != null and self.environ_map != null) .{ .ctx = self, .run = Runtime.runLoginErased } else null,
             .stats_registry_path = self.stats_registry_path,
             .mcp = self.mcp_manager,
-            .orchestrator = self.orchestrator,
-            .open_work_list = if (self.orchestrator != null) .{ .ctx = self, .open = Runtime.openWorkListErased } else null,
-            .open_transcript = if (self.orchestrator != null) .{ .ctx = self, .open = Runtime.openTranscriptErased } else null,
+            .assistant_runner = self.assistant_runner,
+            .open_work_list = if (self.assistant_runner != null) .{ .ctx = self, .open = Runtime.openWorkListErased } else null,
+            .open_transcript = if (self.assistant_runner != null) .{ .ctx = self, .open = Runtime.openTranscriptErased } else null,
             .io = self.io,
             .environ_map = self.environ_map,
             .skills_override = self.skills_override,
@@ -932,7 +932,7 @@ const Runtime = struct {
     }
 
     fn loadCurrentConfig(self: *Runtime, env: *const std.process.Environ.Map) !config_mod.LoadedConfig {
-        if (self.orchestrator == null) return config_mod.loadForWorkspace(self.allocator, self.io, env);
+        if (self.assistant_runner == null) return config_mod.loadForWorkspace(self.allocator, self.io, env);
         const global_dir = try instructions_mod.resolveGlobalDir(self.allocator, env);
         defer if (global_dir) |dir| self.allocator.free(dir);
         return config_mod.load(self.allocator, self.io, .{ .global_dir = global_dir });
@@ -944,7 +944,7 @@ const Runtime = struct {
             const acp = self.acp_client orelse return error.Unavailable;
             try acp.connect();
             try acp.setModel(model.model);
-            if (self.orchestrator) |orch| orch.useAcpSelection();
+            if (self.assistant_runner) |runner| runner.useAcpSelection();
             self.session.use_acp = true;
             self.session.provider_name = "agy";
             if (acp.effortName()) |eff| self.app.setEffortLabel(eff);
@@ -966,7 +966,7 @@ const Runtime = struct {
                 active.* = replacement;
                 self.provider = active.chatProvider();
             }
-            if (self.orchestrator) |orch| try orch.publishNativeSelection(model, self.session.reasoning_effort);
+            if (self.assistant_runner) |runner| try runner.publishNativeSelection(model, self.session.reasoning_effort);
             self.session.use_acp = false;
             self.session.provider_name = active.providerName();
             self.app.setEffortLabel(if (self.session.reasoning_effort) |eff| eff.name() else null);
@@ -1313,7 +1313,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer if (configured_workspace_dir) |dir| dir.close(io);
 
     const assistant_dir = if (assistant_mode)
-        try orchestrator_store_mod.openControlDir(allocator, io, .cwd(), global_dir, opts.assistant_dir)
+        try assistant_store_mod.openControlDir(allocator, io, .cwd(), global_dir, opts.assistant_dir)
     else
         null;
     defer if (assistant_dir) |dir| dir.close(io);
@@ -1328,7 +1328,7 @@ pub fn main(init: std.process.Init) !u8 {
         try instructions_mod.loadForAssistant(
             allocator,
             io,
-            orchestrator_runner_mod.foreground_system_prompt,
+            assistant_runner_mod.foreground_system_prompt,
             global_dir,
             foreground_path,
             configured_workspace_dir != null,
@@ -1355,8 +1355,8 @@ pub fn main(init: std.process.Init) !u8 {
     const mcp_inventory = try mcp_mgr.formatPromptInventory(allocator);
     defer if (mcp_inventory) |inv| allocator.free(inv);
 
-    var maybe_orchestrator: ?orchestrator_runner_mod.Orchestrator = if (assistant_mode)
-        try orchestrator_runner_mod.Orchestrator.init(allocator, io, assistant_dir.?, .{
+    var maybe_assistant_runner: ?assistant_runner_mod.AssistantRunner = if (assistant_mode)
+        try assistant_runner_mod.AssistantRunner.init(allocator, io, assistant_dir.?, .{
             .acp_workers = if (self_exe) |exe| .{
                 .executable = exe,
                 .binary = init.environ_map.get("SIMPLEX_AGY_BIN") orelse "agy",
@@ -1376,7 +1376,7 @@ pub fn main(init: std.process.Init) !u8 {
         })
     else
         null;
-    defer if (maybe_orchestrator) |*orch| orch.deinit();
+    defer if (maybe_assistant_runner) |*runner| runner.deinit();
 
     const discovered_skills = skills_mod.discoverForPath(allocator, io, foreground_path, init.environ_map) catch skills_mod.Catalog{};
     defer discovered_skills.deinit(allocator);
@@ -1399,8 +1399,8 @@ pub fn main(init: std.process.Init) !u8 {
         .mcp_recall_exe = self_exe,
         .system_prompt_append = if (assistant_mode) instruction_prompt else mcp_inventory,
         .ensure_agent_profile = true,
-        .delegation_bridge = if (maybe_orchestrator) |*orch| orch.foregroundBridge() else null,
-        .config_observer = if (maybe_orchestrator) |*orch| .{ .ctx = orch, .onApplied = orchestrator_runner_mod.Orchestrator.publishAcpSelection } else null,
+        .delegation_bridge = if (maybe_assistant_runner) |*runner| runner.foregroundBridge() else null,
+        .config_observer = if (maybe_assistant_runner) |*runner| .{ .ctx = runner, .onApplied = assistant_runner_mod.AssistantRunner.publishAcpSelection } else null,
     });
     defer acp_client.deinit();
     acp_client.setEffort(opts.effort.name()) catch {};
@@ -1454,26 +1454,26 @@ pub fn main(init: std.process.Init) !u8 {
     session.max_steps = opts.max_steps;
     session.environ_map = init.environ_map;
     session.mcp = &mcp_mgr;
-    session.delegation = if (maybe_orchestrator) |*orch| orch.foregroundBridge() else null;
+    session.delegation = if (maybe_assistant_runner) |*runner| runner.foregroundBridge() else null;
     session.acp = &acp_client;
     session.use_acp = wants_agy;
-    if (maybe_orchestrator) |*orch| {
+    if (maybe_assistant_runner) |*runner| {
         if (wants_agy) {
-            orch.useAcpSelection();
+            runner.useAcpSelection();
         } else {
-            try orch.publishNativeSelection(if (active_provider.isReady()) model else null, session.reasoning_effort);
+            try runner.publishNativeSelection(if (active_provider.isReady()) model else null, session.reasoning_effort);
         }
-        app.attachDelegationStore(&orch.store);
-        app.setProjectWakeFd(orch.wake_pipe.write_fd);
-        if (!orch.isSchedulerOwner()) {
+        app.attachDelegationStore(&runner.store);
+        app.setProjectWakeFd(runner.wake_pipe.write_fd);
+        if (!runner.isSchedulerOwner()) {
             try app.appendNotice("Another Assistant session owns this state directory; this session can view but not modify delegations.");
         }
-        const digest = try orch.store.buildReturnDigest();
+        const digest = try runner.store.buildReturnDigest();
         defer digest.deinit(allocator);
         if (digest.text) |digest_text| {
             try app.appendNotice(digest_text);
         }
-        orch.startWorkers() catch |err| switch (err) {
+        runner.startWorkers() catch |err| switch (err) {
             error.WorkerPoolTooLarge, error.ThreadQuotaExceeded, error.SystemResources, error.OutOfMemory => {
                 var err_buf: [256]u8 = undefined;
                 var writer = std.Io.File.stderr().writer(io, &err_buf);
@@ -1557,7 +1557,7 @@ pub fn main(init: std.process.Init) !u8 {
             .stats_registry_path = stats_registry_path,
             .prompt_history_path = prompt_history_path,
             .mcp_manager = &mcp_mgr,
-            .orchestrator = if (maybe_orchestrator) |*orch| orch else null,
+            .assistant_runner = if (maybe_assistant_runner) |*runner| runner else null,
             .environ_map = init.environ_map,
             .terminal = &terminal,
             .app = &app,
@@ -1577,20 +1577,20 @@ pub fn main(init: std.process.Init) !u8 {
         }
         defer screen.clearImages(io) catch {};
 
-        if (runtime.orchestrator) |orch| orch.signalWake();
+        if (runtime.assistant_runner) |runner| runner.signalWake();
         try runtime.render();
 
-        const orch_wake_fd = if (runtime.orchestrator) |orch| orch.wakeFd() else null;
-        while (try terminal.nextEventWithExtraWake(worker.wakeFd(), orch_wake_fd, runtime.nextPollTimeoutMs())) |first_event| {
+        const assistant_wake_fd = if (runtime.assistant_runner) |runner| runner.wakeFd() else null;
+        while (try terminal.nextEventWithExtraWake(worker.wakeFd(), assistant_wake_fd, runtime.nextPollTimeoutMs())) |first_event| {
             const outcome = try runtime.processBatch(&terminal, first_event);
             if (outcome.quit) break;
             if (outcome.dirty) try runtime.render();
         }
     }
 
-    if (maybe_orchestrator) |*orch| {
-        if (orch.shutdownForExit(1500)) {
-            orch.store.closeCleanly();
+    if (maybe_assistant_runner) |*runner| {
+        if (runner.shutdownForExit(1500)) {
+            runner.store.closeCleanly();
             std.process.exit(0);
         }
     }
@@ -1646,12 +1646,12 @@ test "slash model and effort changes leave queued and steered workers pinned acr
     defer active.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var orch = try orchestrator_runner_mod.Orchestrator.init(allocator, io, tmp.dir, .{
+    var runner = try assistant_runner_mod.AssistantRunner.init(allocator, io, tmp.dir, .{
         .native_workers = .{ .environ_map = &env },
         .transient_retry_base_ms = 1,
         .provider_request_timeout_ms = 2000,
     });
-    defer orch.deinit();
+    defer runner.deinit();
     var app = App.init(allocator);
     defer app.deinit();
     app.setShowReasoning(true);
@@ -1672,7 +1672,7 @@ test "slash model and effort changes leave queued and steered workers pinned acr
         .last_spinner_ms = 0,
         .provider = active.chatProvider(),
         .active_provider = &active,
-        .orchestrator = &orch,
+        .assistant_runner = &runner,
         .environ_map = &env,
     };
     for ([_][]const u8{
@@ -1689,7 +1689,7 @@ test "slash model and effort changes leave queued and steered workers pinned acr
     }
     try std.testing.expect(!app.show_reasoning);
     for ([_][]const u8{ "dlg_1", "dlg_2" }, [_][]const u8{ "openai/vendor/a", "openai/vendor/b" }, [_][]const u8{ "low", "high" }) |id, model, effort| {
-        const queued = (try orch.store.snapshotTranscript(id)).?;
+        const queued = (try runner.store.snapshotTranscript(id)).?;
         defer queued.deinit(allocator);
         try std.testing.expectEqualStrings(model, queued.model_name);
         try std.testing.expectEqualStrings(effort, queued.reasoning_effort);
@@ -1738,13 +1738,13 @@ test "slash model and effort changes leave queued and steered workers pinned acr
         \\if (delegate.list().length !== 2) throw new Error('An invalid override queued a job');
         \\const job = delegate.start({ goal: 'Explicit override', model: 'openai/vendor/a', thinking: 'medium' });
         \\return job.id;
-    , .{ .cancelled = &cancelled, .delegation = orch.foregroundBridge() });
+    , .{ .cancelled = &cancelled, .delegation = runner.foregroundBridge() });
     defer checked.deinit(allocator);
     if (checked.failed) std.debug.print("{s}\n", .{checked.value});
     try std.testing.expect(!checked.failed);
     try std.testing.expectEqualStrings("dlg_3", checked.value);
     try catalog.await(io);
-    const overridden = (try orch.store.snapshotTranscript("dlg_3")).?;
+    const overridden = (try runner.store.snapshotTranscript("dlg_3")).?;
     defer overridden.deinit(allocator);
     try std.testing.expectEqualStrings("openai/vendor/a", overridden.model_name);
     try std.testing.expectEqualStrings("medium", overridden.reasoning_effort);
@@ -1752,11 +1752,11 @@ test "slash model and effort changes leave queued and steered workers pinned acr
     const expected = [_][2][]const u8{ .{ "vendor/a", "low" }, .{ "vendor/a", "low" }, .{ "vendor/b", "high" } };
     var server = try io.concurrent(Endpoint.serve, .{ &endpoint, &expected });
     defer server.cancel(io) catch {};
-    try std.testing.expect(try orch.stepOnce());
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
     try server.await(io);
     for ([_][]const u8{ "dlg_1", "dlg_2" }, [_][]const u8{ "openai/vendor/a", "openai/vendor/b" }, [_][]const u8{ "low", "high" }) |id, model, effort| {
-        const finished = (try orch.store.snapshotTranscript(id)).?;
+        const finished = (try runner.store.snapshotTranscript(id)).?;
         defer finished.deinit(allocator);
         try std.testing.expectEqual(.ready, finished.state);
         try std.testing.expectEqualStrings("Completed", finished.outcome);
@@ -2624,19 +2624,19 @@ test "native Assistant turn queues a delegation in Work and restores its card fr
         .{ .reply = "The startup trace is queued." },
     });
     defer provider.deinit();
-    var orch = orchestrator_runner_mod.Orchestrator.initInMemory(allocator, io, .{
+    var runner = assistant_runner_mod.AssistantRunner.initInMemory(allocator, io, .{
         .provider = provider.chatProvider(),
         .workspace = tmp.dir,
     });
-    defer orch.deinit();
+    defer runner.deinit();
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
     app.setAssistantMode(true);
-    app.attachDelegationStore(&orch.store);
+    app.attachDelegationStore(&runner.store);
     var session = Session.init(allocator);
     defer session.deinit();
-    session.delegation = orch.foregroundBridge();
+    session.delegation = runner.foregroundBridge();
     try session.attachJournal(&app, &journal);
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
@@ -2646,7 +2646,7 @@ test "native Assistant turn queues a delegation in Work and restores its card fr
         .allocator = allocator,
         .io = io,
         .provider = provider.chatProvider(),
-        .orchestrator = &orch,
+        .assistant_runner = &runner,
         .app = &app,
         .session = &session,
         .worker = &worker,
@@ -2671,10 +2671,10 @@ test "native Assistant turn queues a delegation in Work and restores its card fr
     try std.testing.expect((try runtime.handleEvent(.open_work_list)).dirty);
     const work_frame = try screen.renderFrame(&app, runtime.window);
     try std.testing.expect(std.mem.indexOf(u8, work_frame, "1 in background") != null);
-    const job = (try orch.store.claimNextQueued()) orelse return error.MissingDelegation;
+    const job = (try runner.store.claimNextQueued()) orelse return error.MissingDelegation;
     defer job.deinit(allocator);
-    _ = try orch.store.applyStepOutcome(job.id, job.rev, .{ .question = "Which platform should I trace?" });
-    orch.signalWake();
+    _ = try runner.store.applyStepOutcome(job.id, job.rev, .{ .question = "Which platform should I trace?" });
+    runner.signalWake();
     try std.testing.expect((try runtime.handleEvent(.wake)).dirty);
     const updated_work = try screen.renderFrame(&app, runtime.window);
     try std.testing.expect(std.mem.indexOf(u8, updated_work, "Trace startup") != null);
@@ -2711,20 +2711,20 @@ test "Ready wake sends one native handoff and shows it before the reply without 
     var fg_prov = provider_mod.ScriptedChatProvider.init(allocator, "fg-model", &fg_steps);
     defer fg_prov.deinit();
 
-    var orch = orchestrator_runner_mod.Orchestrator.initInMemory(allocator, io, .{
+    var runner = assistant_runner_mod.AssistantRunner.initInMemory(allocator, io, .{
         .provider = bg_prov.chatProvider(),
     });
-    defer orch.deinit();
+    defer runner.deinit();
 
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
     app.setAssistantMode(true);
-    app.attachDelegationStore(&orch.store);
+    app.attachDelegationStore(&runner.store);
 
     var session = Session.init(allocator);
     defer session.deinit();
-    session.delegation = orch.foregroundBridge();
+    session.delegation = runner.foregroundBridge();
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
     var screen = Screen.init(allocator);
@@ -2734,7 +2734,7 @@ test "Ready wake sends one native handoff and shows it before the reply without 
         .allocator = allocator,
         .io = io,
         .provider = fg_prov.chatProvider(),
-        .orchestrator = &orch,
+        .assistant_runner = &runner,
         .app = &app,
         .session = &session,
         .worker = &worker,
@@ -2743,7 +2743,7 @@ test "Ready wake sends one native handoff and shows it before the reply without 
         .last_spinner_ms = 0,
     };
 
-    const ref = try orch.store.createJob(.{
+    const ref = try runner.store.createJob(.{
         .title = "Diagnose cold starts",
         .goal = "Trace cold starts",
     });
@@ -2754,8 +2754,8 @@ test "Ready wake sends one native handoff and shows it before the reply without 
         try std.testing.expect(o.dirty);
     }
 
-    try std.testing.expect(try orch.stepOnce());
-    var wake_fds = [1]std.posix.pollfd{.{ .fd = orch.wakeFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try runner.stepOnce());
+    var wake_fds = [1]std.posix.pollfd{.{ .fd = runner.wakeFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
     try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake_fds, 0));
     const wake_out = try runtime.handleEvent(.wake);
     try std.testing.expect(wake_out.dirty);
@@ -2785,14 +2785,14 @@ test "Ready wake sends one native handoff and shows it before the reply without 
     try std.testing.expect(!app.hasOverlay());
     try std.testing.expectEqualStrings("what happened?", app.pendingText());
 
-    const before_report = (try orch.store.snapshotTranscript(ref.id)).?;
+    const before_report = (try runner.store.snapshotTranscript(ref.id)).?;
     defer before_report.deinit(allocator);
     try std.testing.expectEqual(.ready, before_report.state);
     try waitForRuntimeTurn(&runtime);
-    orch.signalWake();
+    runner.signalWake();
     _ = try runtime.handleEvent(.wake);
     try std.testing.expect(!worker.isBusy());
-    const after_report = (try orch.store.snapshotTranscript(ref.id)).?;
+    const after_report = (try runner.store.snapshotTranscript(ref.id)).?;
     defer after_report.deinit(allocator);
     try std.testing.expectEqual(.handled, after_report.state);
     try std.testing.expect(app.work_row_text == null);
@@ -2878,14 +2878,14 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
 
     var native = provider_mod.ScriptedChatProvider.init(allocator, "unused-native", &.{});
     defer native.deinit();
-    var orch = orchestrator_runner_mod.Orchestrator.initInMemory(allocator, io, .{ .provider = native.chatProvider() });
-    defer orch.deinit();
+    var runner = assistant_runner_mod.AssistantRunner.initInMemory(allocator, io, .{ .provider = native.chatProvider() });
+    defer runner.deinit();
     var journal = try event_log_mod.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .provider = "agy" });
     defer journal.close();
     var app = App.init(allocator);
     defer app.deinit();
     app.setAssistantMode(true);
-    app.attachDelegationStore(&orch.store);
+    app.attachDelegationStore(&runner.store);
     var session = Session.init(allocator);
     defer session.deinit();
     session.acp = &acp;
@@ -2901,7 +2901,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
         .io = io,
         .provider = native.chatProvider(),
         .acp_client = &acp,
-        .orchestrator = &orch,
+        .assistant_runner = &runner,
         .app = &app,
         .session = &session,
         .worker = &worker,
@@ -2922,22 +2922,22 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
     };
     _ = app.addPendingSlice("Unsent draft");
 
-    const first = try orch.store.createJob(.{ .title = "Cold start trace", .goal = "Measure cache initialization" });
+    const first = try runner.store.createJob(.{ .title = "Cold start trace", .goal = "Measure cache initialization" });
     defer first.deinit(allocator);
-    const job = (try orch.store.claimNextQueued()).?;
+    const job = (try runner.store.claimNextQueued()).?;
     defer job.deinit(allocator);
-    const initial_state: orchestrator_store_mod.JobState = if (scenario == .failed) .failed else .ready;
-    try std.testing.expectEqual(.applied, try orch.store.applyStepOutcome(job.id, job.rev, if (scenario == .failed)
+    const initial_state: assistant_store_mod.JobState = if (scenario == .failed) .failed else .ready;
+    try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(job.id, job.rev, if (scenario == .failed)
         .{ .failed = "Worker timed out." }
     else
         .{ .finish = "Cache init took 860ms." }));
 
-    const second = if (scenario == .busy) try orch.store.createJob(.{ .title = "Second trace", .goal = "Repeat the measurement" }) else null;
+    const second = if (scenario == .busy) try runner.store.createJob(.{ .title = "Second trace", .goal = "Repeat the measurement" }) else null;
     defer if (second) |ref| ref.deinit(allocator);
     if (second != null) {
-        const other = (try orch.store.claimNextQueued()).?;
+        const other = (try runner.store.claimNextQueued()).?;
         defer other.deinit(allocator);
-        try std.testing.expectEqual(.applied, try orch.store.applyStepOutcome(other.id, other.rev, .{ .finish = "Cache init took 860ms." }));
+        try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(other.id, other.rev, .{ .finish = "Cache init took 860ms." }));
     }
 
     const woke = try runtime.handleEvent(.wake);
@@ -2974,16 +2974,16 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
         .idle, .busy => .handled,
         else => initial_state,
     };
-    const reported = (try orch.store.snapshotTranscript(first.id)).?;
+    const reported = (try runner.store.snapshotTranscript(first.id)).?;
     defer reported.deinit(allocator);
     try std.testing.expectEqual(expected_state, reported.state);
     if (second) |ref| {
-        const other = (try orch.store.snapshotTranscript(ref.id)).?;
+        const other = (try runner.store.snapshotTranscript(ref.id)).?;
         defer other.deinit(allocator);
         try std.testing.expectEqual(.handled, other.state);
     }
     if (scenario == .failed) {
-        const work = try orch.store.summarySnapshot();
+        const work = try runner.store.summarySnapshot();
         defer work.deinit(allocator);
         try std.testing.expectEqual(1, work.counts.failed);
     }
@@ -3083,20 +3083,20 @@ test "a code example is not a foreground report and leaves the Ready item unhand
     var fg_prov = provider_mod.ScriptedChatProvider.init(allocator, "fg-model", &fg_steps);
     defer fg_prov.deinit();
 
-    var orch = orchestrator_runner_mod.Orchestrator.initInMemory(allocator, io, .{
+    var runner = assistant_runner_mod.AssistantRunner.initInMemory(allocator, io, .{
         .provider = bg_prov.chatProvider(),
     });
-    defer orch.deinit();
+    defer runner.deinit();
 
     var app = App.init(allocator);
     defer app.deinit();
     app.setColor(false);
     app.setAssistantMode(true);
-    app.attachDelegationStore(&orch.store);
+    app.attachDelegationStore(&runner.store);
 
     var session = Session.init(allocator);
     defer session.deinit();
-    session.delegation = orch.foregroundBridge();
+    session.delegation = runner.foregroundBridge();
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
     var screen = Screen.init(allocator);
@@ -3106,7 +3106,7 @@ test "a code example is not a foreground report and leaves the Ready item unhand
         .allocator = allocator,
         .io = io,
         .provider = fg_prov.chatProvider(),
-        .orchestrator = &orch,
+        .assistant_runner = &runner,
         .app = &app,
         .session = &session,
         .worker = &worker,
@@ -3115,19 +3115,19 @@ test "a code example is not a foreground report and leaves the Ready item unhand
         .last_spinner_ms = 0,
     };
 
-    const ref = try orch.store.createJob(.{
+    const ref = try runner.store.createJob(.{
         .title = "Diagnose cold starts",
         .goal = "Trace cold starts",
     });
     defer ref.deinit(allocator);
 
-    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
     _ = try runtime.handleEvent(.wake);
     try waitForRuntimeTurn(&runtime);
-    orch.signalWake();
+    runner.signalWake();
     _ = try runtime.handleEvent(.wake);
     try std.testing.expect(!worker.isBusy());
-    const after_report = (try orch.store.snapshotTranscript(ref.id)).?;
+    const after_report = (try runner.store.snapshotTranscript(ref.id)).?;
     defer after_report.deinit(allocator);
     try std.testing.expectEqual(.ready, after_report.state);
     try std.testing.expect(app.work_row_text == null);
@@ -3142,11 +3142,11 @@ test "worker questions surface once in chat and only explicit answers reach the 
     const fg_steps = [_]provider_mod.ScriptedChatProvider.Step{.{ .reply = "That's normal chat." }};
     var fg = provider_mod.ScriptedChatProvider.init(allocator, "foreground", &fg_steps);
     defer fg.deinit();
-    var orch = orchestrator_runner_mod.Orchestrator.initInMemory(allocator, io, .{ .provider = bg.chatProvider() });
-    defer orch.deinit();
+    var runner = assistant_runner_mod.AssistantRunner.initInMemory(allocator, io, .{ .provider = bg.chatProvider() });
+    defer runner.deinit();
     var app = App.init(allocator);
     defer app.deinit();
-    app.attachDelegationStore(&orch.store);
+    app.attachDelegationStore(&runner.store);
     var session = Session.init(allocator);
     defer session.deinit();
     var worker = TurnWorker.init(allocator);
@@ -3163,20 +3163,20 @@ test "worker questions surface once in chat and only explicit answers reach the 
         .screen = &screen,
         .window = .{ .rows = 20, .cols = 74 },
         .last_spinner_ms = 0,
-        .orchestrator = &orch,
+        .assistant_runner = &runner,
     };
     defer runtime.shown_questions.deinit(allocator);
 
-    const first = try orch.store.createJob(.{ .title = "Cache rollout", .goal = "Inspect startup" });
+    const first = try runner.store.createJob(.{ .title = "Cache rollout", .goal = "Inspect startup" });
     defer first.deinit(allocator);
-    const job = (try orch.store.claimNextQueued()).?;
+    const job = (try runner.store.claimNextQueued()).?;
     defer job.deinit(allocator);
-    _ = try orch.store.applyStepOutcome(job.id, job.rev, .{ .question = "Should we enable the cache on Linux?" });
-    const second = try orch.store.createJob(.{ .title = "Metrics rollout", .goal = "Inspect availability" });
+    _ = try runner.store.applyStepOutcome(job.id, job.rev, .{ .question = "Should we enable the cache on Linux?" });
+    const second = try runner.store.createJob(.{ .title = "Metrics rollout", .goal = "Inspect availability" });
     defer second.deinit(allocator);
-    const other = (try orch.store.claimNextQueued()).?;
+    const other = (try runner.store.claimNextQueued()).?;
     defer other.deinit(allocator);
-    _ = try orch.store.applyStepOutcome(other.id, other.rev, .{ .question = "Choose a metrics region." });
+    _ = try runner.store.applyStepOutcome(other.id, other.rev, .{ .question = "Choose a metrics region." });
 
     _ = app.addPendingSlice("What is the release date?");
     _ = try runtime.handleEvent(.wake);
@@ -3204,18 +3204,18 @@ test "worker questions surface once in chat and only explicit answers reach the 
     _ = app.addPendingSlice("/answer #1 Linux only");
     _ = try runtime.handleEvent(.submit);
     try std.testing.expectEqualStrings("", app.pendingText());
-    const answered = (try orch.store.snapshotTranscript(first.id)).?;
+    const answered = (try runner.store.snapshotTranscript(first.id)).?;
     defer answered.deinit(allocator);
     try std.testing.expectEqual(.queued, answered.state);
     try std.testing.expectEqualStrings("Linux only", answered.events[answered.events.len - 1].text);
-    const unanswered = (try orch.store.snapshotTranscript(second.id)).?;
+    const unanswered = (try runner.store.snapshotTranscript(second.id)).?;
     defer unanswered.deinit(allocator);
     try std.testing.expectEqual(.needs_you, unanswered.state);
     try std.testing.expectEqual(@as(usize, 1), fg.recorded_requests.items.len);
 
     _ = app.addPendingSlice("/answer us-east-1");
     _ = try runtime.handleEvent(.submit);
-    const only = (try orch.store.snapshotTranscript(second.id)).?;
+    const only = (try runner.store.snapshotTranscript(second.id)).?;
     defer only.deinit(allocator);
     try std.testing.expectEqual(.queued, only.state);
     try std.testing.expectEqualStrings("us-east-1", only.events[only.events.len - 1].text);
@@ -3267,9 +3267,9 @@ test {
     std.testing.refAllDecls(mcp_stdio_mod);
     std.testing.refAllDecls(metrics_mod);
     std.testing.refAllDecls(openai_compat_mod);
-    std.testing.refAllDecls(orchestrator_e2e_mod);
-    std.testing.refAllDecls(orchestrator_runner_mod);
-    std.testing.refAllDecls(orchestrator_store_mod);
+    std.testing.refAllDecls(assistant_e2e_mod);
+    std.testing.refAllDecls(assistant_runner_mod);
+    std.testing.refAllDecls(assistant_store_mod);
     std.testing.refAllDecls(provider_mod);
     std.testing.refAllDecls(screen_mod);
     std.testing.refAllDecls(scroll_mod);
@@ -3421,7 +3421,7 @@ test "image paste preserves normal text and submits clipboard and path attachmen
 test "Assistant rail clicks preserve the composer, select Work, and open guarded actions" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var store = orchestrator_store_mod.Store.initInMemory(allocator, io);
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
     defer store.deinit();
     var provider = provider_mod.ScriptedChatProvider.init(allocator, "foreground", &.{});
     defer provider.deinit();

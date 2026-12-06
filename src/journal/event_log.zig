@@ -7,7 +7,7 @@ const Dir = Io.Dir;
 const File = Io.File;
 const Crc32 = std.hash.Crc32;
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const DelegationQueued = @import("../orchestrator/queued.zig").Queued;
+const DelegationQueued = @import("../assistant/queued.zig").Queued;
 
 pub const Offset = u64;
 pub const WriteError = error{EventLogWriteFailed};

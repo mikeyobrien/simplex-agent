@@ -1136,7 +1136,7 @@ test "mcp serve codemode streams nested bash and recall cards over SIMPLEX_EVENT
 test "mcp serve codemode bridges delegate.start and delegate.done over SIMPLEX_DELEGATE_SOCKET" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    const orchestrator_mod = @import("../orchestrator/runner.zig");
+    const assistant_mod = @import("../assistant/runner.zig");
     const provider_mod = @import("../providers/provider.zig");
 
     var tmp = std.testing.tmpDir(.{});
@@ -1146,10 +1146,10 @@ test "mcp serve codemode bridges delegate.start and delegate.done over SIMPLEX_D
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
     defer scripted.deinit();
 
-    var orch = orchestrator_mod.Orchestrator.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
-    defer orch.deinit();
+    var runner = assistant_mod.AssistantRunner.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
 
-    const dlg_server = try event_bus.DelegationServer.init(allocator, io, orch.foregroundBridge());
+    const dlg_server = try event_bus.DelegationServer.init(allocator, io, runner.foregroundBridge());
     defer dlg_server.deinit();
 
     var dlg_client = try event_bus.DelegationClient.initFromPath(allocator, io, dlg_server.socketPath());
@@ -1190,10 +1190,10 @@ test "mcp serve codemode bridges delegate.start and delegate.done over SIMPLEX_D
     try std.testing.expectEqual(event_bus.EventKind.delegation_queued, events.items[0].kind);
     try std.testing.expectEqualStrings("dlg_1", events.items[0].queued.?.id);
 
-    const claimed = (try orch.store.claimNextQueued()).?;
+    const claimed = (try runner.store.claimNextQueued()).?;
     defer claimed.deinit(allocator);
     try io.sleep(.fromMilliseconds(2), .awake);
-    const stale = try orch.store.markStaleRunningJobs(1);
+    const stale = try runner.store.markStaleRunningJobs(1);
     defer {
         for (stale) |id| allocator.free(id);
         allocator.free(stale);
@@ -1208,7 +1208,7 @@ test "mcp serve codemode bridges delegate.start and delegate.done over SIMPLEX_D
     try std.testing.expect(std.mem.indexOf(u8, done_reply, "handled") != null);
     try std.testing.expect(std.mem.indexOf(u8, done_reply, "\"isError\":false") != null);
 
-    const snap = try orch.store.summarySnapshot();
+    const snap = try runner.store.summarySnapshot();
     defer snap.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), snap.counts.contact_lost);
 }

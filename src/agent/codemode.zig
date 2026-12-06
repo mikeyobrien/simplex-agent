@@ -1,7 +1,7 @@
 const bash_mod = @import("bash.zig");
 const std = @import("std");
 const event_log = @import("../journal/event_log.zig");
-const Boundary = @import("../orchestrator/isolation.zig").Boundary;
+const Boundary = @import("../assistant/isolation.zig").Boundary;
 const mcp_manager = @import("../mcp/manager.zig");
 const recall_mod = @import("../journal/recall.zig");
 const tool_card_mod = @import("../tui/tool_card.zig");
@@ -67,7 +67,7 @@ pub const ExecutionResult = struct {
     }
 };
 
-pub const DelegationQueued = @import("../orchestrator/queued.zig").Queued;
+pub const DelegationQueued = @import("../assistant/queued.zig").Queued;
 
 pub const HostObserver = struct {
     ctx: *anyopaque,

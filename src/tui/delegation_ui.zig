@@ -1,6 +1,6 @@
 const std = @import("std");
 const codeshape = @import("../codeshape/codeshape.zig");
-const store_mod = @import("../orchestrator/store.zig");
+const store_mod = @import("../assistant/store.zig");
 
 const Allocator = std.mem.Allocator;
 const JobState = store_mod.JobState;
@@ -1506,7 +1506,7 @@ test "Transcript Peek formats Markdown with CodeShape" {
 
 test "Work inspector pins the target and recorded boundary above a scrolling transcript" {
     const allocator = std.testing.allocator;
-    const isolation = @import("../orchestrator/isolation.zig");
+    const isolation = @import("../assistant/isolation.zig");
     const cases = [_]struct { boundary: isolation.Boundary.Spec, label: []const u8 }{
         .{ .boundary = .{ .kind = .worktree }, .label = "api · Worktree" },
         .{ .boundary = .{ .kind = .shared }, .label = "api · Shared" },
