@@ -54,6 +54,10 @@ Scripts run as async function bodies inside QuickJS. Async host functions return
 | `mcp.{servers, search, describe, call, resources, readResource}` | Async | Lazy MCP server, tool, and resource discovery/invocation without bloating the prompt schema. See [MCP integration](mcp.md). |
 | `delegate.*` *(Assistant mode)* | Sync | Foreground and worker orchestration API: `models`, `start`, `wake`, `wakeNow`, `snooze`, `handoff`, `loop`, `list`, `open`, `steer`, `answer`, `done`, `cancel`, `status`, `progress`, `split`, `question`, `emit`, `finish`. See [Wakes & Loops](wakes-and-loops.md). |
 
+### Why `readFile` and `writeFile` made the cut
+
+`readFile(path)` and `writeFile(path, content)` are intentionally **sandbox host helpers inside `codemode`**, not separate LLM tool schemas. They keep the top-level tool surface minimal while solving a real reliability failure observed during Terminal-Bench 2.1: writing multi-line source code or JSON via `bash("cat << 'EOF' ...")` inside a JSON-escaped JavaScript string introduces triple-escaping and shell-interpolation bugs. Routing file reads and writes directly through Zig file I/O (and the active container `ToolContext`) writes exact bytes, creates parent directories automatically, and skips spawning a subshell for routine file transforms.
+
 ## Event log, fork recovery, and recall
 
 Each session writes one append-only JSONL file under `.simplex/sessions/<uuidv7>.jsonl` with content-addressed lossless blobs under `.simplex/blobs/<sha256>`. Every line is a valid UTF-8 JSON object prefixed with `"crc32"` (`schema_version = 3`), making logs directly inspectable with `rg`, `jq`, or Python while enforcing end-to-end CRC32 verification.

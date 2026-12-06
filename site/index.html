@@ -418,7 +418,7 @@ return { status: probe.exitCode, serverLog: tail.stderr };</code></pre>
           </div>
 
           <div class="tabpanel" role="tabpanel" id="panel-cm-files" aria-labelledby="tab-cm-files" hidden>
-            <p class="panel-note">Direct UTF-8 reads and writes route through the active workspace or container <code>ToolContext</code> with zero shell-quoting hazards.</p>
+            <p class="panel-note"><strong>Why these made the cut:</strong> <code>readFile</code> and <code>writeFile</code> are sandbox host helpers (not separate LLM tool schemas). They eliminate triple-escaping and heredoc quoting bugs when writing code or JSON from inside JS strings, auto-create parent directories through the active workspace or container <code>ToolContext</code>, and skip spawning a subshell for routine file I/O.</p>
             <div class="code-block">
               <div class="code-header">
                 <span>js — direct file helpers</span>
