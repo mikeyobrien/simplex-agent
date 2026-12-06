@@ -160,30 +160,21 @@ const StdioSession = struct {
     }
 
     fn receive(self: *StdioSession, raw_line: []const u8) !void {
-        const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
-        if (trimmed.len == 0) return;
-        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{ .allocate = .alloc_always }) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => null,
-        };
-        errdefer if (parsed) |value| value.deinit();
-
-        var id: ?std.json.Value = null;
-        if (parsed) |value| {
-            if (value.value != .object) {
-                value.deinit();
-                return;
-            }
-            const obj = value.value.object;
-            if (obj.get("id")) |request_id| {
-                id = request_id;
-            } else {
-                defer value.deinit();
-                if (cancellationId(obj)) |request_id| self.cancel(request_id);
-                return;
-            }
+        switch (try parseIncomingLine(self.allocator, raw_line)) {
+            .ignore => {},
+            .parse_error => try self.enqueueRequest(null, null),
+            .cancel => |c| {
+                defer c.parsed.deinit();
+                self.cancel(c.id);
+            },
+            .request => |req| {
+                errdefer req.parsed.deinit();
+                try self.enqueueRequest(req.parsed, req.id);
+            },
         }
+    }
 
+    fn enqueueRequest(self: *StdioSession, parsed: ?std.json.Parsed(std.json.Value), id: ?std.json.Value) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.pending.items.len == max_pending_requests) return error.TooManyPendingRequests;
@@ -243,7 +234,7 @@ const StdioSession = struct {
         var ctx = self.ctx;
         ctx.cancelled = &request.cancelled;
         const parsed = request.parsed orelse return try buildErrorResponse(self.allocator, "null", -32700, "Parse error");
-        return handleRequestValue(self.allocator, self.io, ctx, parsed.value);
+        return handleRequestObject(self.allocator, self.io, ctx, parsed.value.object, request.id.?);
     }
 
     fn writeReply(self: *const StdioSession, fd: std.posix.fd_t, bytes: []const u8) !bool {
@@ -288,31 +279,69 @@ const StdioSession = struct {
                 .AGAIN, .INTR => continue,
                 else => return error.ReadFailed,
             };
-            var rest = buf[0..@intCast(n)];
-            while (rest.len > 0) {
-                const nl = std.mem.indexOfScalar(u8, rest, '\n');
-                const part = rest[0 .. nl orelse rest.len];
-                if (!oversized) {
-                    oversized = line.items.len + part.len > max_line_bytes;
-                    if (!oversized) try line.appendSlice(self.allocator, part);
-                }
-                if (nl) |end| {
-                    if (!oversized) try self.receive(line.items);
-                    oversized = false;
-                    line.clearRetainingCapacity();
-                    rest = rest[end + 1 ..];
-                } else break;
+            try self.consumeInputChunk(&line, &oversized, buf[0..@intCast(n)]);
+        }
+    }
+
+    fn consumeInputChunk(self: *StdioSession, line: *std.ArrayList(u8), oversized: *bool, chunk: []const u8) !void {
+        var rest = chunk;
+        while (rest.len > 0) {
+            const nl = std.mem.indexOfScalar(u8, rest, '\n');
+            const part = rest[0 .. nl orelse rest.len];
+            if (!oversized.*) {
+                oversized.* = line.items.len + part.len > max_line_bytes;
+                if (!oversized.*) try line.appendSlice(self.allocator, part);
             }
+            if (nl) |end| {
+                if (!oversized.*) try self.receive(line.items);
+                oversized.* = false;
+                line.clearRetainingCapacity();
+                rest = rest[end + 1 ..];
+            } else break;
         }
     }
 };
 
+const IncomingLine = union(enum) {
+    ignore,
+    parse_error,
+    cancel: struct {
+        parsed: std.json.Parsed(std.json.Value),
+        id: std.json.Value,
+    },
+    request: struct {
+        parsed: std.json.Parsed(std.json.Value),
+        id: std.json.Value,
+    },
+};
+
+fn parseIncomingLine(allocator: Allocator, raw_line: []const u8) error{OutOfMemory}!IncomingLine {
+    const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
+    if (trimmed.len == 0) return .ignore;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .parse_error,
+    };
+    if (parsed.value != .object) {
+        parsed.deinit();
+        return .ignore;
+    }
+    const obj = parsed.value.object;
+    if (obj.get("id")) |request_id| {
+        return .{ .request = .{ .parsed = parsed, .id = request_id } };
+    }
+    if (cancellationId(obj)) |request_id| {
+        return .{ .cancel = .{ .parsed = parsed, .id = request_id } };
+    }
+    parsed.deinit();
+    return .ignore;
+}
+
 fn cancellationId(obj: std.json.ObjectMap) ?std.json.Value {
-    const method = obj.get("method") orelse return null;
-    if (method != .string or !std.mem.eql(u8, method.string, "notifications/cancelled")) return null;
-    const params = obj.get("params") orelse return null;
-    if (params != .object) return null;
-    return params.object.get("requestId");
+    const method = jsonStringArg(obj, "method") orelse return null;
+    if (!std.mem.eql(u8, method, "notifications/cancelled")) return null;
+    const params = jsonObjectArg(obj, "params") orelse return null;
+    return params.get("requestId");
 }
 
 pub fn runStdio(
@@ -406,60 +435,53 @@ pub fn handleRequestLineWithContext(
     ctx: ServerContext,
     raw_line: []const u8,
 ) error{OutOfMemory}!?[]u8 {
-    const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
-    if (trimmed.len == 0) return null;
-
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
-        return try buildErrorResponse(allocator, "null", -32700, "Parse error");
+    return switch (try parseIncomingLine(allocator, raw_line)) {
+        .ignore => null,
+        .parse_error => try buildErrorResponse(allocator, "null", -32700, "Parse error"),
+        .cancel => |c| {
+            c.parsed.deinit();
+            return null;
+        },
+        .request => |req| {
+            defer req.parsed.deinit();
+            return handleRequestObject(allocator, io, ctx, req.parsed.value.object, req.id);
+        },
     };
-    defer parsed.deinit();
-
-    return handleRequestValue(allocator, io, ctx, parsed.value);
 }
 
-fn handleRequestValue(
+fn handleRequestObject(
     allocator: Allocator,
     io: Io,
     ctx: ServerContext,
-    value: std.json.Value,
+    obj: std.json.ObjectMap,
+    id_val: std.json.Value,
 ) error{OutOfMemory}!?[]u8 {
-    if (value != .object) return null;
-    const obj = value.object;
-    const id_val = obj.get("id") orelse return null;
     const id_json = try std.json.Stringify.valueAlloc(allocator, id_val, .{});
     defer allocator.free(id_json);
 
-    const method = if (obj.get("method")) |m| (if (m == .string) m.string else "") else "";
+    const method = jsonStringArg(obj, "method") orelse "";
     if (std.mem.eql(u8, method, "initialize")) {
         const build_options = @import("build_options");
-        return try stdio_rpc.encodeJson(allocator, .{
-            .jsonrpc = "2.0",
-            .id = stdio_rpc.RawJson{ .raw = id_json },
-            .result = .{
-                .protocolVersion = "2025-03-26",
-                .capabilities = .{ .tools = stdio_rpc.EmptyObject{} },
-                .serverInfo = .{
-                    .name = "simplex",
-                    .version = build_options.version,
-                },
+        return try buildResultResponse(allocator, id_json, .{
+            .protocolVersion = "2025-03-26",
+            .capabilities = .{ .tools = stdio_rpc.EmptyObject{} },
+            .serverInfo = .{
+                .name = "simplex",
+                .version = build_options.version,
             },
         });
     }
     if (std.mem.eql(u8, method, "ping")) {
-        return try stdio_rpc.encodeJson(allocator, .{
-            .jsonrpc = "2.0",
-            .id = stdio_rpc.RawJson{ .raw = id_json },
-            .result = stdio_rpc.EmptyObject{},
-        });
+        return try buildResultResponse(allocator, id_json, stdio_rpc.EmptyObject{});
     }
     if (std.mem.eql(u8, method, "tools/list")) {
         return try buildToolsListResponse(allocator, id_json, ctx);
     }
     if (std.mem.eql(u8, method, "tools/call")) {
-        const params = obj.get("params") orelse return try buildErrorResponse(allocator, id_json, -32602, "Missing params");
-        if (params != .object) return try buildErrorResponse(allocator, id_json, -32602, "Invalid params");
-        const tool_name = if (params.object.get("name")) |v| (if (v == .string) v.string else "") else "";
-        const args_obj: ?std.json.ObjectMap = if (params.object.get("arguments")) |v| (if (v == .object) v.object else null) else null;
+        const params_val = obj.get("params") orelse return try buildErrorResponse(allocator, id_json, -32602, "Missing params");
+        if (params_val != .object) return try buildErrorResponse(allocator, id_json, -32602, "Invalid params");
+        const tool_name = jsonStringArg(params_val.object, "name") orelse "";
+        const args_obj = jsonObjectArg(params_val.object, "arguments");
 
         const call_result = dispatchToolCall(allocator, io, ctx, tool_name, args_obj) catch |err| {
             const err_text = try std.fmt.allocPrint(allocator, "Tool call failed: {s}", .{@errorName(err)});
@@ -519,6 +541,11 @@ fn errorToolOutput(allocator: Allocator, message: []const u8) error{OutOfMemory}
 fn jsonStringArg(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const value = args.get(key) orelse return null;
     return if (value == .string) value.string else null;
+}
+
+fn jsonObjectArg(args: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
+    const value = args.get(key) orelse return null;
+    return if (value == .object) value.object else null;
 }
 
 fn jsonNonNegIntArg(args: std.json.ObjectMap, key: []const u8) ?u64 {
@@ -628,32 +655,35 @@ fn handleParkTool(
     };
 }
 
+fn parseRecallSearchOptions(args_obj: ?std.json.ObjectMap) recall.QueryOptions {
+    var opts = recall.QueryOptions{};
+    const args = args_obj orelse return opts;
+    if (jsonStringArg(args, "query")) |q| opts.query = q;
+    if (args.get("limit")) |v| {
+        if (v == .integer and v.integer > 0) opts.limit = @intCast(@min(v.integer, 25));
+    }
+    if (jsonStringArg(args, "session_id")) |sid| {
+        if (sid.len > 0) opts.session_id = sid;
+    }
+    if (jsonStringArg(args, "lineage_root_id")) |id| {
+        if (id.len > 0) opts.lineage_root_id = id;
+    }
+    if (jsonStringArg(args, "git_branch")) |branch| {
+        if (branch.len > 0) opts.git_branch = branch;
+    }
+    if (jsonStringArg(args, "kind")) |kind_str| {
+        if (kind_str.len > 0) opts.kind = parseEventKind(kind_str);
+    }
+    return opts;
+}
+
 fn handleRecallSearchTool(
     allocator: Allocator,
     io: Io,
     workspace: Dir,
     args_obj: ?std.json.ObjectMap,
 ) !ToolCallOutput {
-    var opts = recall.QueryOptions{};
-    if (args_obj) |args| {
-        if (jsonStringArg(args, "query")) |q| opts.query = q;
-        if (args.get("limit")) |v| {
-            if (v == .integer and v.integer > 0) opts.limit = @intCast(@min(v.integer, 25));
-        }
-        if (jsonStringArg(args, "session_id")) |sid| {
-            if (sid.len > 0) opts.session_id = sid;
-        }
-        if (jsonStringArg(args, "lineage_root_id")) |id| {
-            if (id.len > 0) opts.lineage_root_id = id;
-        }
-        if (jsonStringArg(args, "git_branch")) |branch| {
-            if (branch.len > 0) opts.git_branch = branch;
-        }
-        if (jsonStringArg(args, "kind")) |kind_str| {
-            if (kind_str.len > 0) opts.kind = parseEventKind(kind_str);
-        }
-    }
-    const hits = try recall.search(allocator, io, workspace, opts);
+    const hits = try recall.search(allocator, io, workspace, parseRecallSearchOptions(args_obj));
     defer {
         for (hits) |h| h.deinit(allocator);
         allocator.free(hits);
@@ -692,21 +722,37 @@ fn handleRecallSearchTool(
     return .{ .text = try std.json.Stringify.valueAlloc(allocator, rows, .{}) };
 }
 
+const SessionTargetResult = union(enum) {
+    ok: struct {
+        session_id: []const u8,
+        value: u64,
+    },
+    err: []const u8,
+};
+
+fn parseSessionTarget(comptime field_name: []const u8, args_obj: ?std.json.ObjectMap) SessionTargetResult {
+    const args = args_obj orelse return .{ .err = "Missing arguments: session_id and " ++ field_name };
+    const sid = jsonStringArg(args, "session_id") orelse "";
+    const value = jsonNonNegIntArg(args, field_name) orelse {
+        return .{ .err = "Expected string session_id and non-negative integer " ++ field_name };
+    };
+    if (sid.len == 0) {
+        return .{ .err = "Expected string session_id and non-negative integer " ++ field_name };
+    }
+    return .{ .ok = .{ .session_id = sid, .value = value } };
+}
+
 fn handleRecallReadEventTool(
     allocator: Allocator,
     io: Io,
     workspace: Dir,
     args_obj: ?std.json.ObjectMap,
 ) !ToolCallOutput {
-    const args = args_obj orelse return errorToolOutput(allocator, "Missing arguments: session_id and offset");
-    const sid = jsonStringArg(args, "session_id") orelse "";
-    const offset = jsonNonNegIntArg(args, "offset") orelse {
-        return errorToolOutput(allocator, "Expected string session_id and non-negative integer offset");
+    const target = switch (parseSessionTarget("offset", args_obj)) {
+        .ok => |t| t,
+        .err => |msg| return errorToolOutput(allocator, msg),
     };
-    if (sid.len == 0) {
-        return errorToolOutput(allocator, "Expected string session_id and non-negative integer offset");
-    }
-    const loaded = try recall.readEvent(allocator, io, workspace, sid, offset);
+    const loaded = try recall.readEvent(allocator, io, workspace, target.session_id, target.value);
     defer loaded.deinit(allocator);
     return .{ .text = try std.json.Stringify.valueAlloc(allocator, loaded.parsed.value, .{}) };
 }
@@ -717,15 +763,11 @@ fn handleRecallReadTurnTool(
     workspace: Dir,
     args_obj: ?std.json.ObjectMap,
 ) !ToolCallOutput {
-    const args = args_obj orelse return errorToolOutput(allocator, "Missing arguments: session_id and turn_id");
-    const sid = jsonStringArg(args, "session_id") orelse "";
-    const turn_id = jsonNonNegIntArg(args, "turn_id") orelse {
-        return errorToolOutput(allocator, "Expected string session_id and non-negative integer turn_id");
+    const target = switch (parseSessionTarget("turn_id", args_obj)) {
+        .ok => |t| t,
+        .err => |msg| return errorToolOutput(allocator, msg),
     };
-    if (sid.len == 0) {
-        return errorToolOutput(allocator, "Expected string session_id and non-negative integer turn_id");
-    }
-    const events = try recall.readTurn(allocator, io, workspace, sid, turn_id);
+    const events = try recall.readTurn(allocator, io, workspace, target.session_id, target.value);
     defer {
         for (events) |e| e.deinit(allocator);
         allocator.free(events);
@@ -740,19 +782,23 @@ fn parseEventKind(name: []const u8) ?std.meta.Tag(event_log.Event) {
     return std.meta.stringToEnum(std.meta.Tag(event_log.Event), name);
 }
 
+fn buildResultResponse(allocator: Allocator, id_json: []const u8, result: anytype) error{OutOfMemory}![]u8 {
+    return stdio_rpc.encodeJson(allocator, .{
+        .jsonrpc = "2.0",
+        .id = stdio_rpc.RawJson{ .raw = id_json },
+        .result = result,
+    });
+}
+
 fn buildToolTextResponse(allocator: Allocator, id_json: []const u8, text: []const u8, is_error: bool) error{OutOfMemory}![]u8 {
     const TextPart = struct {
         type: []const u8 = "text",
         text: []const u8,
     };
     const parts = [_]TextPart{.{ .text = text }};
-    return stdio_rpc.encodeJson(allocator, .{
-        .jsonrpc = "2.0",
-        .id = stdio_rpc.RawJson{ .raw = id_json },
-        .result = .{
-            .content = &parts,
-            .isError = is_error,
-        },
+    return buildResultResponse(allocator, id_json, .{
+        .content = &parts,
+        .isError = is_error,
     });
 }
 
@@ -795,12 +841,8 @@ fn buildToolsListResponse(
     );
     defer allocator.free(tools_array);
 
-    return stdio_rpc.encodeJson(allocator, .{
-        .jsonrpc = "2.0",
-        .id = stdio_rpc.RawJson{ .raw = id_json },
-        .result = .{
-            .tools = stdio_rpc.RawJson{ .raw = tools_array },
-        },
+    return buildResultResponse(allocator, id_json, .{
+        .tools = stdio_rpc.RawJson{ .raw = tools_array },
     });
 }
 

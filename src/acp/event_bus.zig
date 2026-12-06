@@ -1,5 +1,6 @@
 const std = @import("std");
 const codemode_mod = @import("../agent/codemode.zig");
+const stdio_rpc = @import("../stdio_rpc.zig");
 const tool_card_mod = @import("../tui/tool_card.zig");
 const WakePipe = @import("../tui/wake_pipe.zig").WakePipe;
 
@@ -47,6 +48,8 @@ var next_socket_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
 const max_clients: usize = 4;
 const max_line_bytes: usize = 256 * 1024;
 const event_write_timeout_ms: i32 = 1_000;
+const max_delegate_rpc_bytes: usize = 2 * 1024 * 1024;
+const delegate_rpc_timeout_ms: i32 = 30_000;
 
 const ClientSlot = struct {
     fd: std.posix.fd_t,
@@ -58,42 +61,14 @@ const ClientSlot = struct {
     }
 };
 
-fn setNonBlocking(fd: std.posix.fd_t) void {
-    const flags = std.c.fcntl(fd, std.posix.F.GETFL);
-    if (flags < 0) return;
-    const nonblock: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
-    _ = std.c.fcntl(fd, std.posix.F.SETFL, flags | nonblock);
-}
-
-fn unlinkPath(path: []const u8) void {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len >= path_buf.len) return;
-    @memcpy(path_buf[0..path.len], path);
-    path_buf[path.len] = 0;
-    const path_z: [*:0]const u8 = @ptrCast(path_buf[0..path.len :0]);
-    _ = std.c.unlink(path_z);
-}
-
-fn chmodOwnerOnly(path: []const u8) void {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len >= path_buf.len) return;
-    @memcpy(path_buf[0..path.len], path);
-    path_buf[path.len] = 0;
-    const path_z: [*:0]const u8 = @ptrCast(path_buf[0..path.len :0]);
-    _ = std.c.chmod(path_z, 0o600);
-}
-
-pub const EventServer = struct {
-    allocator: Allocator,
-    io: Io,
+const UnixListenerSocket = struct {
     path: []u8,
-    listen_fd: std.posix.fd_t,
-    clients: [max_clients]?ClientSlot = @splat(null),
+    fd: std.posix.fd_t,
 
-    pub fn init(allocator: Allocator, io: Io) !EventServer {
+    fn open(allocator: Allocator, io: Io, prefix: []const u8) !UnixListenerSocket {
         const pid = std.c.getpid();
         const seq = next_socket_seq.fetchAdd(1, .monotonic);
-        const path = try std.fmt.allocPrint(allocator, "/tmp/simplex-ev-{d}-{d}.sock", .{ pid, seq });
+        const path = try std.fmt.allocPrint(allocator, "/tmp/simplex-{s}-{d}-{d}.sock", .{ prefix, pid, seq });
         errdefer allocator.free(path);
 
         unlinkPath(path);
@@ -106,12 +81,54 @@ pub const EventServer = struct {
 
         chmodOwnerOnly(path);
         setNonBlocking(server.socket.handle);
+        return .{ .path = path, .fd = server.socket.handle };
+    }
 
+    fn close(allocator: Allocator, fd: std.posix.fd_t, path: []u8) void {
+        _ = std.c.close(fd);
+        unlinkPath(path);
+        allocator.free(path);
+    }
+};
+
+fn setNonBlocking(fd: std.posix.fd_t) void {
+    const flags = std.c.fcntl(fd, std.posix.F.GETFL);
+    if (flags < 0) return;
+    const nonblock: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+    _ = std.c.fcntl(fd, std.posix.F.SETFL, flags | nonblock);
+}
+
+fn toPathZ(buf: *[std.fs.max_path_bytes]u8, path: []const u8) ?[*:0]const u8 {
+    if (path.len >= buf.len) return null;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn unlinkPath(path: []const u8) void {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (toPathZ(&path_buf, path)) |path_z| _ = std.c.unlink(path_z);
+}
+
+fn chmodOwnerOnly(path: []const u8) void {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (toPathZ(&path_buf, path)) |path_z| _ = std.c.chmod(path_z, 0o600);
+}
+
+pub const EventServer = struct {
+    allocator: Allocator,
+    io: Io,
+    path: []u8,
+    listen_fd: std.posix.fd_t,
+    clients: [max_clients]?ClientSlot = @splat(null),
+
+    pub fn init(allocator: Allocator, io: Io) !EventServer {
+        const listener = try UnixListenerSocket.open(allocator, io, "ev");
         return .{
             .allocator = allocator,
             .io = io,
-            .path = path,
-            .listen_fd = server.socket.handle,
+            .path = listener.path,
+            .listen_fd = listener.fd,
         };
     }
 
@@ -122,9 +139,7 @@ pub const EventServer = struct {
                 slot.* = null;
             }
         }
-        _ = std.c.close(self.listen_fd);
-        unlinkPath(self.path);
-        self.allocator.free(self.path);
+        UnixListenerSocket.close(self.allocator, self.listen_fd, self.path);
     }
 
     pub fn socketPath(self: *const EventServer) []const u8 {
@@ -318,66 +333,42 @@ pub const EventSender = struct {
 };
 
 pub fn encodeDelegationQueuedLine(allocator: Allocator, queued: codemode_mod.DelegationQueued) error{OutOfMemory}![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-
-    var jw = std.json.Stringify{ .writer = &out.writer };
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("event") catch return error.OutOfMemory;
-    jw.write("delegation_queued") catch return error.OutOfMemory;
-    jw.objectField("id") catch return error.OutOfMemory;
-    jw.write(queued.id) catch return error.OutOfMemory;
-    jw.objectField("numeric_id") catch return error.OutOfMemory;
-    jw.write(queued.numeric_id) catch return error.OutOfMemory;
-    jw.objectField("title") catch return error.OutOfMemory;
-    jw.write(queued.title) catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    out.writer.writeByte('\n') catch return error.OutOfMemory;
-    return out.toOwnedSlice();
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .event = "delegation_queued",
+        .id = queued.id,
+        .numeric_id = queued.numeric_id,
+        .title = queued.title,
+    });
 }
 
 pub fn encodeEventLine(allocator: Allocator, kind: EventKind, card: ToolCard) error{OutOfMemory}![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-
-    var jw = std.json.Stringify{ .writer = &out.writer };
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("event") catch return error.OutOfMemory;
-    jw.write(switch (kind) {
-        .started => "nested_tool_started",
-        .finished => "nested_tool_finished",
-        .delegation_queued => "delegation_queued",
-    }) catch return error.OutOfMemory;
-    jw.objectField("tool_name") catch return error.OutOfMemory;
-    jw.write(card.tool_name) catch return error.OutOfMemory;
-    jw.objectField("reasoning") catch return error.OutOfMemory;
-    jw.write(card.reasoning) catch return error.OutOfMemory;
-    jw.objectField("command") catch return error.OutOfMemory;
-    jw.write(card.command) catch return error.OutOfMemory;
-    jw.objectField("output") catch return error.OutOfMemory;
-    jw.write(card.output) catch return error.OutOfMemory;
-    jw.objectField("state") catch return error.OutOfMemory;
-    jw.write(switch (card.state) {
-        .running => "running",
-        .success => "success",
-        .failed => "failed",
-    }) catch return error.OutOfMemory;
-    if (card.exit_code) |code| {
-        jw.objectField("exit_code") catch return error.OutOfMemory;
-        jw.write(code) catch return error.OutOfMemory;
-    }
-    jw.objectField("started_at_ms") catch return error.OutOfMemory;
-    jw.write(card.started_at_ms) catch return error.OutOfMemory;
-    jw.objectField("elapsed_ms") catch return error.OutOfMemory;
-    jw.write(card.elapsed_ms) catch return error.OutOfMemory;
-    jw.objectField("depth") catch return error.OutOfMemory;
-    jw.write(card.depth) catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    out.writer.writeByte('\n') catch return error.OutOfMemory;
-    return out.toOwnedSlice();
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .event = switch (kind) {
+            .started => "nested_tool_started",
+            .finished => "nested_tool_finished",
+            .delegation_queued => "delegation_queued",
+        },
+        .tool_name = card.tool_name,
+        .reasoning = card.reasoning,
+        .command = card.command,
+        .output = card.output,
+        .state = switch (card.state) {
+            .running => "running",
+            .success => "success",
+            .failed => "failed",
+        },
+        .exit_code = card.exit_code,
+        .started_at_ms = card.started_at_ms,
+        .elapsed_ms = card.elapsed_ms,
+        .depth = card.depth,
+    });
 }
 
 pub fn decodeEventLine(allocator: Allocator, io: Io, line: []const u8) !?NestedToolEvent {
+    return decodeEventLineAt(allocator, line, std.Io.Clock.awake.now(io).toMilliseconds());
+}
+
+fn decodeEventLineAt(allocator: Allocator, line: []const u8, fallback_started_at_ms: i64) !?NestedToolEvent {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
@@ -387,8 +378,7 @@ pub fn decodeEventLine(allocator: Allocator, io: Io, line: []const u8) !?NestedT
     if (std.mem.eql(u8, event_s, "delegation_queued")) {
         const id_s = getString(obj, "id") orelse return null;
         const title_s = getString(obj, "title") orelse "";
-        const num_val = obj.get("numeric_id") orelse return null;
-        if (num_val != .integer or num_val.integer < 0) return null;
+        const numeric_id = getNonNegInt(obj, "numeric_id") orelse return null;
         const id_copy = try allocator.dupe(u8, id_s);
         errdefer allocator.free(id_copy);
         const title_copy = try allocator.dupe(u8, title_s);
@@ -396,7 +386,7 @@ pub fn decodeEventLine(allocator: Allocator, io: Io, line: []const u8) !?NestedT
             .kind = .delegation_queued,
             .queued = .{
                 .id = id_copy,
-                .numeric_id = @intCast(num_val.integer),
+                .numeric_id = numeric_id,
                 .title = title_copy,
             },
         };
@@ -425,35 +415,13 @@ pub fn decodeEventLine(allocator: Allocator, io: Io, line: []const u8) !?NestedT
     else
         .success;
 
-    const exit_code: ?i32 = blk: {
-        if (obj.get("exit_code")) |v| {
-            if (v == .integer) {
-                break :blk std.math.cast(i32, v.integer);
-            }
-        }
-        break :blk null;
-    };
-
-    const started_at_ms: i64 = blk: {
-        if (obj.get("started_at_ms")) |v| {
-            if (v == .integer and v.integer > 0) break :blk v.integer;
-        }
-        break :blk std.Io.Clock.awake.now(io).toMilliseconds();
-    };
-
-    const elapsed_ms: u64 = blk: {
-        if (obj.get("elapsed_ms")) |v| {
-            if (v == .integer and v.integer >= 0) break :blk @intCast(v.integer);
-        }
-        break :blk 0;
-    };
-
-    const depth: u8 = blk: {
-        if (obj.get("depth")) |v| {
-            if (v == .integer and v.integer >= 0 and v.integer <= 255) break :blk @intCast(v.integer);
-        }
-        break :blk 1;
-    };
+    const exit_code: ?i32 = if (getInt(obj, "exit_code")) |n| std.math.cast(i32, n) else null;
+    const started_at_ms: i64 = if (getInt(obj, "started_at_ms")) |n|
+        if (n > 0) n else fallback_started_at_ms
+    else
+        fallback_started_at_ms;
+    const elapsed_ms: u64 = getNonNegInt(obj, "elapsed_ms") orelse 0;
+    const depth: u8 = if (getNonNegInt(obj, "depth")) |n| std.math.cast(u8, n) orelse 1 else 1;
 
     return .{
         .kind = kind,
@@ -476,8 +444,15 @@ fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return if (v == .string) v.string else null;
 }
 
-const max_delegate_rpc_bytes: usize = 2 * 1024 * 1024;
-const delegate_rpc_timeout_ms: i32 = 30_000;
+fn getInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .integer) v.integer else null;
+}
+
+fn getNonNegInt(obj: std.json.ObjectMap, key: []const u8) ?u64 {
+    const n = getInt(obj, key) orelse return null;
+    return if (n >= 0) @intCast(n) else null;
+}
 
 fn readLineWithTimeout(allocator: Allocator, io: Io, fd: std.posix.fd_t, timeout_ms: ?i64, stopping: ?*const std.atomic.Value(bool)) !?[]u8 {
     var buf: std.ArrayList(u8) = .empty;
@@ -535,46 +510,31 @@ fn readLineWithTimeout(allocator: Allocator, io: Io, fd: std.posix.fd_t, timeout
     return line;
 }
 
-fn encodeDelegationResponse(allocator: Allocator, result: codemode_mod.DelegationCallResult) error{OutOfMemory}![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
+fn encodeDelegationErrorLine(allocator: Allocator, message: []const u8, is_type_error: bool) error{OutOfMemory}![]u8 {
+    return stdio_rpc.encodeJsonLine(allocator, .{
+        .kind = "err",
+        .message = message,
+        .is_type_error = is_type_error,
+    });
+}
 
-    var jw = std.json.Stringify{ .writer = &out.writer };
-    jw.beginObject() catch return error.OutOfMemory;
-    switch (result) {
-        .json => |buf| {
-            jw.objectField("kind") catch return error.OutOfMemory;
-            jw.write("json") catch return error.OutOfMemory;
-            jw.objectField("json") catch return error.OutOfMemory;
-            jw.write(buf) catch return error.OutOfMemory;
-        },
-        .started => |started| {
-            jw.objectField("kind") catch return error.OutOfMemory;
-            jw.write("started") catch return error.OutOfMemory;
-            jw.objectField("json") catch return error.OutOfMemory;
-            jw.write(started.json) catch return error.OutOfMemory;
-            jw.objectField("queued") catch return error.OutOfMemory;
-            jw.beginObject() catch return error.OutOfMemory;
-            jw.objectField("id") catch return error.OutOfMemory;
-            jw.write(started.queued.id) catch return error.OutOfMemory;
-            jw.objectField("numeric_id") catch return error.OutOfMemory;
-            jw.write(started.queued.numeric_id) catch return error.OutOfMemory;
-            jw.objectField("title") catch return error.OutOfMemory;
-            jw.write(started.queued.title) catch return error.OutOfMemory;
-            jw.endObject() catch return error.OutOfMemory;
-        },
-        .err => |err_res| {
-            jw.objectField("kind") catch return error.OutOfMemory;
-            jw.write("err") catch return error.OutOfMemory;
-            jw.objectField("message") catch return error.OutOfMemory;
-            jw.write(err_res.message) catch return error.OutOfMemory;
-            jw.objectField("is_type_error") catch return error.OutOfMemory;
-            jw.write(err_res.is_type_error) catch return error.OutOfMemory;
-        },
-    }
-    jw.endObject() catch return error.OutOfMemory;
-    out.writer.writeByte('\n') catch return error.OutOfMemory;
-    return out.toOwnedSlice();
+fn encodeDelegationResponse(allocator: Allocator, result: codemode_mod.DelegationCallResult) error{OutOfMemory}![]u8 {
+    return switch (result) {
+        .json => |buf| stdio_rpc.encodeJsonLine(allocator, .{
+            .kind = "json",
+            .json = buf,
+        }),
+        .started => |started| stdio_rpc.encodeJsonLine(allocator, .{
+            .kind = "started",
+            .json = started.json,
+            .queued = .{
+                .id = started.queued.id,
+                .numeric_id = started.queued.numeric_id,
+                .title = started.queued.title,
+            },
+        }),
+        .err => |err_res| encodeDelegationErrorLine(allocator, err_res.message, err_res.is_type_error),
+    };
 }
 
 fn freeDelegationResult(allocator: Allocator, result: codemode_mod.DelegationCallResult) void {
@@ -588,32 +548,33 @@ fn freeDelegationResult(allocator: Allocator, result: codemode_mod.DelegationCal
     }
 }
 
+fn delegationErr(allocator: Allocator, message: []const u8) error{OutOfMemory}!codemode_mod.DelegationCallResult {
+    return .{ .err = .{ .message = try allocator.dupe(u8, message) } };
+}
+
 fn decodeDelegationResponse(allocator: Allocator, line: []const u8) error{OutOfMemory}!codemode_mod.DelegationCallResult {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .err = .{ .message = try allocator.dupe(u8, "invalid delegation bridge response") } },
+        else => return delegationErr(allocator, "invalid delegation bridge response"),
     };
     defer parsed.deinit();
-    if (parsed.value != .object) {
-        return .{ .err = .{ .message = try allocator.dupe(u8, "invalid delegation bridge response") } };
-    }
+    if (parsed.value != .object) return delegationErr(allocator, "invalid delegation bridge response");
     const obj = parsed.value.object;
-    const kind = getString(obj, "kind") orelse {
-        return .{ .err = .{ .message = try allocator.dupe(u8, "invalid delegation bridge response") } };
-    };
+    const kind = getString(obj, "kind") orelse return delegationErr(allocator, "invalid delegation bridge response");
+
     if (std.mem.eql(u8, kind, "json")) {
         const json_s = getString(obj, "json") orelse "null";
         return .{ .json = try allocator.dupe(u8, json_s) };
     }
     if (std.mem.eql(u8, kind, "started")) {
         const json_s = getString(obj, "json") orelse "{}";
-        const q_val = obj.get("queued") orelse return .{ .err = .{ .message = try allocator.dupe(u8, "missing queued metadata") } };
-        if (q_val != .object) return .{ .err = .{ .message = try allocator.dupe(u8, "invalid queued metadata") } };
+        const q_val = obj.get("queued") orelse return delegationErr(allocator, "missing queued metadata");
+        if (q_val != .object) return delegationErr(allocator, "invalid queued metadata");
         const q_obj = q_val.object;
         const id_s = getString(q_obj, "id") orelse "";
         const title_s = getString(q_obj, "title") orelse "";
-        const num_val = q_obj.get("numeric_id") orelse return .{ .err = .{ .message = try allocator.dupe(u8, "missing queued numeric_id") } };
-        if (num_val != .integer or num_val.integer < 0) return .{ .err = .{ .message = try allocator.dupe(u8, "invalid queued numeric_id") } };
+        const num_val = q_obj.get("numeric_id") orelse return delegationErr(allocator, "missing queued numeric_id");
+        if (num_val != .integer or num_val.integer < 0) return delegationErr(allocator, "invalid queued numeric_id");
         const json_copy = try allocator.dupe(u8, json_s);
         errdefer allocator.free(json_copy);
         const id_copy = try allocator.dupe(u8, id_s);
@@ -636,7 +597,53 @@ fn decodeDelegationResponse(allocator: Allocator, line: []const u8) error{OutOfM
             .is_type_error = is_type_error,
         } };
     }
-    return .{ .err = .{ .message = try allocator.dupe(u8, "unknown delegation bridge response") } };
+    return delegationErr(allocator, "unknown delegation bridge response");
+}
+
+const ParsedDelegationRequest = union(enum) {
+    valid: struct {
+        parsed: std.json.Parsed(std.json.Value),
+        method: []const u8,
+        args: []const std.json.Value,
+    },
+    invalid: struct {
+        message: []const u8,
+        is_type_error: bool = false,
+    },
+};
+
+fn parseDelegationRequest(allocator: Allocator, line: []const u8) error{OutOfMemory}!ParsedDelegationRequest {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .invalid = .{ .message = "invalid delegation request" } },
+    };
+    errdefer parsed.deinit();
+
+    if (parsed.value != .object) {
+        parsed.deinit();
+        return .{ .invalid = .{ .message = "invalid delegation request" } };
+    }
+    const obj = parsed.value.object;
+    const method = getString(obj, "method") orelse {
+        parsed.deinit();
+        return .{ .invalid = .{ .message = "missing delegation method" } };
+    };
+    const args: []const std.json.Value = if (obj.get("args")) |av| blk: {
+        if (av != .array) {
+            parsed.deinit();
+            return .{ .invalid = .{
+                .message = "delegation arguments must be an array",
+                .is_type_error = true,
+            } };
+        }
+        break :blk av.array.items;
+    } else &.{};
+
+    return .{ .valid = .{
+        .parsed = parsed,
+        .method = method,
+        .args = args,
+    } };
 }
 
 pub const DelegationServer = struct {
@@ -655,21 +662,8 @@ pub const DelegationServer = struct {
     }
 
     pub fn initBounded(allocator: Allocator, io: Io, bridge: codemode_mod.DelegationBridge, deadline_ms: ?i64) !*DelegationServer {
-        const pid = std.c.getpid();
-        const seq = next_socket_seq.fetchAdd(1, .monotonic);
-        const path = try std.fmt.allocPrint(allocator, "/tmp/simplex-dlg-{d}-{d}.sock", .{ pid, seq });
-        errdefer allocator.free(path);
-
-        unlinkPath(path);
-        const addr = try std.Io.net.UnixAddress.init(path);
-        const server = try addr.listen(io, .{ .kernel_backlog = 8 });
-        errdefer {
-            _ = std.c.close(server.socket.handle);
-            unlinkPath(path);
-        }
-
-        chmodOwnerOnly(path);
-        setNonBlocking(server.socket.handle);
+        const listener = try UnixListenerSocket.open(allocator, io, "dlg");
+        errdefer UnixListenerSocket.close(allocator, listener.fd, listener.path);
 
         const self = try allocator.create(DelegationServer);
         errdefer allocator.destroy(self);
@@ -679,8 +673,8 @@ pub const DelegationServer = struct {
             .io = io,
             .bridge = bridge,
             .deadline_ms = deadline_ms,
-            .path = path,
-            .listen_fd = server.socket.handle,
+            .path = listener.path,
+            .listen_fd = listener.fd,
             .wake = WakePipe.init(),
         };
         errdefer self.wake.deinit();
@@ -700,11 +694,9 @@ pub const DelegationServer = struct {
             t.join();
             self.thread = null;
         }
-        _ = std.c.close(self.listen_fd);
         self.wake.deinit();
-        unlinkPath(self.path);
         const allocator = self.allocator;
-        allocator.free(self.path);
+        UnixListenerSocket.close(allocator, self.listen_fd, self.path);
         allocator.destroy(self);
     }
 
@@ -752,40 +744,16 @@ pub const DelegationServer = struct {
     }
 
     fn dispatchRequest(self: *DelegationServer, line: []const u8) error{OutOfMemory}![]u8 {
-        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                const msg = try self.allocator.dupe(u8, "invalid delegation request");
-                defer self.allocator.free(msg);
-                return encodeDelegationResponse(self.allocator, .{ .err = .{ .message = msg } });
+        const req = try parseDelegationRequest(self.allocator, line);
+        return switch (req) {
+            .invalid => |inv| encodeDelegationErrorLine(self.allocator, inv.message, inv.is_type_error),
+            .valid => |valid| blk: {
+                defer valid.parsed.deinit();
+                const result = try self.bridge.onCall(self.bridge.ctx, self.allocator, valid.method, valid.args);
+                defer freeDelegationResult(self.allocator, result);
+                break :blk encodeDelegationResponse(self.allocator, result);
             },
         };
-        defer parsed.deinit();
-
-        if (parsed.value != .object) {
-            const msg = try self.allocator.dupe(u8, "invalid delegation request");
-            defer self.allocator.free(msg);
-            return encodeDelegationResponse(self.allocator, .{ .err = .{ .message = msg } });
-        }
-        const obj = parsed.value.object;
-        const method = getString(obj, "method") orelse {
-            const msg = try self.allocator.dupe(u8, "missing delegation method");
-            defer self.allocator.free(msg);
-            return encodeDelegationResponse(self.allocator, .{ .err = .{ .message = msg } });
-        };
-        const args: []const std.json.Value = if (obj.get("args")) |av| blk: {
-            if (av != .array) {
-                return encodeDelegationResponse(self.allocator, .{ .err = .{
-                    .message = @constCast("delegation arguments must be an array"),
-                    .is_type_error = true,
-                } });
-            }
-            break :blk av.array.items;
-        } else &.{};
-
-        const result = try self.bridge.onCall(self.bridge.ctx, self.allocator, method, args);
-        defer freeDelegationResult(self.allocator, result);
-        return encodeDelegationResponse(self.allocator, result);
     }
 };
 
@@ -842,32 +810,27 @@ pub const DelegationClient = struct {
     ) error{OutOfMemory}!codemode_mod.DelegationCallResult {
         const self: *DelegationClient = @ptrCast(@alignCast(raw_ctx));
 
-        var req_out: std.Io.Writer.Allocating = .init(allocator);
-        defer req_out.deinit();
-        var jw = std.json.Stringify{ .writer = &req_out.writer };
-        jw.beginObject() catch return error.OutOfMemory;
-        jw.objectField("method") catch return error.OutOfMemory;
-        jw.write(method) catch return error.OutOfMemory;
-        jw.objectField("args") catch return error.OutOfMemory;
-        jw.write(args) catch return error.OutOfMemory;
-        jw.endObject() catch return error.OutOfMemory;
-        req_out.writer.writeByte('\n') catch return error.OutOfMemory;
+        const req_line = try stdio_rpc.encodeJsonLine(allocator, .{
+            .method = method,
+            .args = args,
+        });
+        defer allocator.free(req_line);
 
         const addr = std.Io.net.UnixAddress.init(self.path) catch {
-            return .{ .err = .{ .message = try allocator.dupe(u8, "Assistant delegation bridge unavailable") } };
+            return delegationErr(allocator, "Assistant delegation bridge unavailable");
         };
         const stream = addr.connect(self.io) catch {
-            return .{ .err = .{ .message = try allocator.dupe(u8, "Assistant delegation bridge unavailable") } };
+            return delegationErr(allocator, "Assistant delegation bridge unavailable");
         };
         const fd = stream.socket.handle;
         defer _ = std.c.close(fd);
 
-        if (!EventSender.writeBytes(self.io, fd, req_out.written(), delegate_rpc_timeout_ms)) {
-            return .{ .err = .{ .message = try allocator.dupe(u8, "failed to reach Assistant delegation bridge") } };
+        if (!EventSender.writeBytes(self.io, fd, req_line, delegate_rpc_timeout_ms)) {
+            return delegationErr(allocator, "failed to reach Assistant delegation bridge");
         }
 
         const resp_line = (try readLineWithTimeout(allocator, self.io, fd, self.response_timeout_ms, null)) orelse {
-            return .{ .err = .{ .message = try allocator.dupe(u8, "Assistant delegation bridge closed without response") } };
+            return delegationErr(allocator, "Assistant delegation bridge closed without response");
         };
         defer allocator.free(resp_line);
 

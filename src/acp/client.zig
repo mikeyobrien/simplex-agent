@@ -15,6 +15,13 @@ const handshake_timeout_ms: i64 = 20_000;
 const config_timeout_ms: i64 = 15_000;
 const cancel_grace_ms: i64 = 2_500;
 
+const bridge_env_var_names = [_][]const u8{
+    event_bus.worker_env_var_name,
+    event_bus.env_var_name,
+    event_bus.delegate_env_var_name,
+    event_bus.shell_job_env_var_name,
+};
+
 pub const ClientError = stdio_rpc.Error || error{
     Timeout,
     Cancelled,
@@ -219,17 +226,11 @@ pub const AcpClient = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        if (self.last_error_msg) |old| {
-            self.allocator.free(old);
-            self.last_error_msg = null;
-        }
+        self.clearLastErrorLocked();
 
         var never_cancel = std.atomic.Value(bool).init(false);
         self.ensureSessionLocked(&never_cancel) catch |err| {
-            if (self.session_id) |old| {
-                self.allocator.free(old);
-                self.session_id = null;
-            }
+            self.clearSessionIdLocked();
             self.closeProcessLocked();
             return err;
         };
@@ -239,10 +240,7 @@ pub const AcpClient = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        if (self.last_error_msg) |old| {
-            self.allocator.free(old);
-            self.last_error_msg = null;
-        }
+        self.clearLastErrorLocked();
 
         const desired = try self.allocator.dupe(u8, new_model);
         errdefer self.allocator.free(desired);
@@ -334,10 +332,7 @@ pub const AcpClient = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        if (self.session_id) |s| {
-            self.allocator.free(s);
-            self.session_id = null;
-        }
+        self.clearSessionIdLocked();
         self.last_synced_history_len = 0;
         self.closeProcessLocked();
     }
@@ -408,10 +403,7 @@ pub const AcpClient = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        if (self.last_error_msg) |old| {
-            self.allocator.free(old);
-            self.last_error_msg = null;
-        }
+        self.clearLastErrorLocked();
 
         const started = std.Io.Clock.awake.now(self.io);
         try self.ensureSessionLocked(cancelled);
@@ -426,24 +418,14 @@ pub const AcpClient = struct {
         const req = try protocol.buildSessionPromptRequestWithImages(self.allocator, req_id, sid, prompt_text, images);
         defer self.allocator.free(req);
 
-        var text_buf: std.ArrayList(u8) = .empty;
-        defer text_buf.deinit(allocator);
-        var thought_buf: std.ArrayList(u8) = .empty;
-        defer thought_buf.deinit(allocator);
+        var acc: PromptAccumulator = .{
+            .allocator = allocator,
+            .started = started,
+            .observer = observer,
+        };
+        defer acc.deinit();
 
-        var ttft_ms: ?u64 = null;
-        const result_json = self.exchangePromptLocked(
-            allocator,
-            req,
-            req_id,
-            sid,
-            started,
-            cancelled,
-            observer,
-            &text_buf,
-            &thought_buf,
-            &ttft_ms,
-        ) catch |err| {
+        const result_json = self.exchangePromptLocked(req, req_id, sid, cancelled, &acc) catch |err| {
             if (self.worker == null and (err == error.ServerExited or err == error.WriteFailed)) self.closeProcessLocked();
             return err;
         };
@@ -452,24 +434,7 @@ pub const AcpClient = struct {
         const parsed = protocol.parsePromptResult(allocator, result_json) catch return error.InvalidResponse;
         defer parsed.deinit(allocator);
 
-        const elapsed_ms = elapsedSince(self.io, started);
-        const model_copy = try allocator.dupe(u8, self.modelName());
-        errdefer allocator.free(model_copy);
-        const text_copy = try text_buf.toOwnedSlice(allocator);
-        errdefer allocator.free(text_copy);
-        const reason_copy: ?[]u8 = if (thought_buf.items.len > 0) try thought_buf.toOwnedSlice(allocator) else null;
-        errdefer if (reason_copy) |r| allocator.free(r);
-        const stop_copy = try allocator.dupe(u8, parsed.stop_reason);
-
-        return .{
-            .model = model_copy,
-            .text = text_copy,
-            .reasoning = reason_copy,
-            .stop_reason = stop_copy,
-            .usage = parsed.usage,
-            .ttft_ms = ttft_ms,
-            .elapsed_ms = elapsed_ms,
-        };
+        return acc.toOutcome(self.io, self.modelName(), parsed);
     }
 
     fn ensureSessionLocked(self: *AcpClient, cancelled: *const std.atomic.Value(bool)) ClientError!void {
@@ -499,8 +464,7 @@ pub const AcpClient = struct {
                 self.allocator.free(res_json);
                 return;
             } else |_| {
-                self.allocator.free(existing_sid);
-                self.session_id = null;
+                self.clearSessionIdLocked();
             }
         }
 
@@ -528,45 +492,57 @@ pub const AcpClient = struct {
         try self.publishAppliedConfigLocked();
     }
 
-    fn buildMcpServerSpecsLocked(
-        self: *AcpClient,
-        specs_buf: *[1]protocol.McpServerSpec,
-        env_buf: *[3]protocol.McpEnvVar,
-        recall_args: []const []const u8,
-    ) []const protocol.McpServerSpec {
-        const exe_path = self.mcp_recall_exe orelse return &.{};
-        if (exe_path.len == 0) return &.{};
+    fn collectBridgeEnvVarsLocked(self: *const AcpClient, env_buf: *[3]protocol.McpEnvVar) []const protocol.McpEnvVar {
         if (self.worker_server) |server| {
             env_buf[0] = .{ .name = event_bus.worker_env_var_name, .value = server.socketPath() };
-            specs_buf[0] = .{ .name = "simplex", .command = exe_path, .args = recall_args, .env = env_buf[0..1] };
-            return specs_buf[0..1];
+            return env_buf[0..1];
         }
         var env_len: usize = 0;
         if (self.event_server) |*ev_srv| {
-            env_buf[env_len] = .{
-                .name = event_bus.env_var_name,
-                .value = ev_srv.socketPath(),
-            };
+            env_buf[env_len] = .{ .name = event_bus.env_var_name, .value = ev_srv.socketPath() };
             env_len += 1;
         }
         if (self.delegation_server) |dlg_srv| {
-            env_buf[env_len] = .{
-                .name = event_bus.delegate_env_var_name,
-                .value = dlg_srv.socketPath(),
-            };
+            env_buf[env_len] = .{ .name = event_bus.delegate_env_var_name, .value = dlg_srv.socketPath() };
             env_len += 1;
         }
         if (self.shell_job_server) |job_server| {
             env_buf[env_len] = .{ .name = event_bus.shell_job_env_var_name, .value = job_server.socketPath() };
             env_len += 1;
         }
+        return env_buf[0..env_len];
+    }
+
+    fn buildMcpServerSpecsLocked(
+        self: *const AcpClient,
+        specs_buf: *[1]protocol.McpServerSpec,
+        env_buf: *[3]protocol.McpEnvVar,
+        recall_args: []const []const u8,
+    ) []const protocol.McpServerSpec {
+        const exe_path = self.mcp_recall_exe orelse return &.{};
+        if (exe_path.len == 0) return &.{};
         specs_buf[0] = .{
             .name = "simplex",
             .command = exe_path,
             .args = recall_args,
-            .env = env_buf[0..env_len],
+            .env = self.collectBridgeEnvVarsLocked(env_buf),
         };
         return specs_buf[0..1];
+    }
+
+    fn buildSpawnEnvironLocked(self: *const AcpClient) Allocator.Error!?std.process.Environ.Map {
+        var env_buf: [3]protocol.McpEnvVar = undefined;
+        const bridge_vars = self.collectBridgeEnvVarsLocked(&env_buf);
+        if (bridge_vars.len == 0) return null;
+
+        var cloned = if (self.host_environ) |host|
+            try host.clone(self.allocator)
+        else
+            std.process.Environ.Map.init(self.allocator);
+        errdefer cloned.deinit();
+        for (bridge_env_var_names) |name| _ = cloned.swapRemove(name);
+        for (bridge_vars) |entry| try cloned.put(entry.name, entry.value);
+        return cloned;
     }
 
     fn applySessionMetaLocked(self: *AcpClient, meta: protocol.SessionMeta) error{OutOfMemory}!void {
@@ -665,30 +641,9 @@ pub const AcpClient = struct {
 
         if (self.worker == null and self.mcp_recall_exe != null) _ = self.ensureShellJobEndpoint() catch return error.SpawnFailed;
 
-        var spawn_env_opt: ?std.process.Environ.Map = null;
+        var spawn_env_opt = try self.buildSpawnEnvironLocked();
         defer if (spawn_env_opt) |*env| env.deinit();
-        var effective_env = self.host_environ;
-        if (self.worker_server != null or self.event_server != null or self.delegation_server != null or self.shell_job_server != null) {
-            var cloned = if (self.host_environ) |host|
-                try host.clone(self.allocator)
-            else
-                std.process.Environ.Map.init(self.allocator);
-            errdefer cloned.deinit();
-            _ = cloned.swapRemove(event_bus.worker_env_var_name);
-            _ = cloned.swapRemove(event_bus.env_var_name);
-            _ = cloned.swapRemove(event_bus.delegate_env_var_name);
-            _ = cloned.swapRemove(event_bus.shell_job_env_var_name);
-            if (self.worker_server) |srv| try cloned.put(event_bus.worker_env_var_name, srv.socketPath());
-            if (self.event_server) |*ev_srv| {
-                try cloned.put(event_bus.env_var_name, ev_srv.socketPath());
-            }
-            if (self.delegation_server) |dlg_srv| {
-                try cloned.put(event_bus.delegate_env_var_name, dlg_srv.socketPath());
-            }
-            if (self.shell_job_server) |srv| try cloned.put(event_bus.shell_job_env_var_name, srv.socketPath());
-            spawn_env_opt = cloned;
-            effective_env = &spawn_env_opt.?;
-        }
+        const effective_env: ?*const std.process.Environ.Map = if (spawn_env_opt) |*env| env else self.host_environ;
 
         self.stdio.spawn(self.io, .{
             .argv = argv.items,
@@ -826,12 +781,43 @@ pub const AcpClient = struct {
         return id;
     }
 
+    fn clearLastErrorLocked(self: *AcpClient) void {
+        if (self.last_error_msg) |old| {
+            self.allocator.free(old);
+            self.last_error_msg = null;
+        }
+    }
+
+    fn clearSessionIdLocked(self: *AcpClient) void {
+        if (self.session_id) |old| {
+            self.allocator.free(old);
+            self.session_id = null;
+        }
+    }
+
     fn setLastErrorLocked(self: *AcpClient, msg: []const u8) void {
         if (self.last_error_msg) |old| self.allocator.free(old);
         self.last_error_msg = self.allocator.dupe(u8, msg) catch null;
     }
 
-    fn handleServerRequestLocked(self: *AcpClient, id_json: []const u8, method: []const u8, params_json: []const u8, cancelled: *const std.atomic.Value(bool)) void {
+    fn sendBestEffortReplyLocked(self: *const AcpClient, reply_res: Allocator.Error![]u8, cancelled: *const std.atomic.Value(bool)) void {
+        const reply = reply_res catch return;
+        defer self.allocator.free(reply);
+        self.writeLocked(reply, cancelled) catch {};
+    }
+
+    fn handleServerRequestLocked(
+        self: *AcpClient,
+        id_json: []const u8,
+        method: []const u8,
+        params_json: []const u8,
+        cancelling: bool,
+        cancelled: *const std.atomic.Value(bool),
+    ) void {
+        if (cancelling) {
+            self.sendBestEffortReplyLocked(protocol.buildPermissionSelectedResponse(self.allocator, id_json, null), cancelled);
+            return;
+        }
         if (std.mem.eql(u8, method, "session/request_permission")) {
             const opt_id = if (self.worker == null)
                 protocol.selectPermissionOptionId(self.allocator, params_json) catch null
@@ -840,15 +826,9 @@ pub const AcpClient = struct {
             else
                 null;
             defer if (opt_id) |o| self.allocator.free(o);
-            if (protocol.buildPermissionSelectedResponse(self.allocator, id_json, opt_id)) |reply| {
-                defer self.allocator.free(reply);
-                self.writeLocked(reply, cancelled) catch {};
-            } else |_| {}
+            self.sendBestEffortReplyLocked(protocol.buildPermissionSelectedResponse(self.allocator, id_json, opt_id), cancelled);
         } else if (self.worker != null) {
-            if (protocol.buildUnsupportedClientRequest(self.allocator, id_json)) |reply| {
-                defer self.allocator.free(reply);
-                self.writeLocked(reply, cancelled) catch {};
-            } else |_| {}
+            self.sendBestEffortReplyLocked(protocol.buildUnsupportedClientRequest(self.allocator, id_json), cancelled);
         }
     }
 
@@ -857,6 +837,16 @@ pub const AcpClient = struct {
             return self.stdio.writeBefore(self.io, bytes, worker.deadline_ms, cancelled);
         }
         try self.stdio.writeAll(self.io, bytes);
+    }
+
+    fn popIncomingMessageLocked(self: *AcpClient) ClientError!?protocol.IncomingMessage {
+        while (try self.stdio.popLine(self.allocator)) |line| {
+            defer self.allocator.free(line);
+            const trimmed = std.mem.trim(u8, line, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            return protocol.parseIncomingLine(self.allocator, trimmed) catch continue;
+        }
+        return null;
     }
 
     fn exchangeSimpleLocked(
@@ -877,12 +867,7 @@ pub const AcpClient = struct {
         while (true) {
             if (cancelled.load(.acquire)) return error.Cancelled;
             if (std.Io.Clock.awake.now(self.io).toMilliseconds() >= deadline_ms) return error.Timeout;
-            if (try self.stdio.popLine(self.allocator)) |line| {
-                defer self.allocator.free(line);
-                const trimmed = std.mem.trim(u8, line, " \t\r\n");
-                if (trimmed.len == 0) continue;
-
-                const msg = protocol.parseIncomingLine(self.allocator, trimmed) catch continue;
+            if (try self.popIncomingMessageLocked()) |msg| {
                 switch (msg) {
                     .response => |r| {
                         if (r.id == expected_id) return r.result_json;
@@ -901,7 +886,7 @@ pub const AcpClient = struct {
                             self.allocator.free(sr.method);
                             self.allocator.free(sr.params_json);
                         }
-                        self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json, cancelled);
+                        self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json, false, cancelled);
                     },
                     .session_update => |u| {
                         defer u.deinit(self.allocator);
@@ -921,20 +906,15 @@ pub const AcpClient = struct {
 
     fn exchangePromptLocked(
         self: *AcpClient,
-        out_allocator: Allocator,
         payload: []const u8,
         expected_id: u64,
         session_id: []const u8,
-        started: std.Io.Timestamp,
         cancelled: *const std.atomic.Value(bool),
-        observer: ?PromptObserver,
-        text_buf: *std.ArrayList(u8),
-        thought_buf: *std.ArrayList(u8),
-        ttft_ms: *?u64,
+        acc: *PromptAccumulator,
     ) ClientError![]u8 {
         if (cancelled.load(.acquire)) return error.Cancelled;
         try self.writeLocked(payload, cancelled);
-        if (observer) |obs| {
+        if (acc.observer) |obs| {
             if (obs.onPromptSent) |on_sent| on_sent(obs.ctx);
         }
 
@@ -942,157 +922,128 @@ pub const AcpClient = struct {
         var active_id: u64 = expected_id;
 
         while (true) {
-            if (self.worker) |worker| {
-                if (worker.deadline_ms) |limit| {
-                    if (std.Io.Clock.awake.now(self.io).toMilliseconds() >= limit) return error.Timeout;
-                }
-                if (cancelled.load(.acquire)) {
-                    if (protocol.buildSessionCancelNotification(self.allocator, session_id)) |msg| {
-                        defer self.allocator.free(msg);
-                        const cancel_deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + 25;
-                        const write_deadline = if (worker.deadline_ms) |limit| @min(limit, cancel_deadline) else cancel_deadline;
-                        self.stdio.writeBefore(self.io, msg, write_deadline, null) catch {};
-                    } else |_| {}
-                    return error.Cancelled;
-                }
-            }
-            if (try self.stdio.popLine(self.allocator)) |line| {
-                defer self.allocator.free(line);
-                const trimmed = std.mem.trim(u8, line, " \t\r\n");
-                if (trimmed.len == 0) continue;
-
-                const msg = protocol.parseIncomingLine(self.allocator, trimmed) catch continue;
-                switch (msg) {
-                    .response => |r| {
-                        if (r.id == active_id) {
-                            if (cancel_sent_ms != null) {
-                                self.allocator.free(r.result_json);
-                                return error.Cancelled;
-                            }
-                            self.drainNestedEventsLocked(observer);
-                            return r.result_json;
-                        }
-                        self.allocator.free(r.result_json);
-                    },
-                    .rpc_error => |e| {
-                        defer e.err.deinit(self.allocator);
-                        if (e.id == null or e.id.? == active_id) {
-                            self.setLastErrorLocked(e.err.message);
-                            return if (cancel_sent_ms != null) error.Cancelled else error.RpcError;
-                        }
-                    },
-                    .server_request => |sr| {
-                        defer {
-                            self.allocator.free(sr.id_json);
-                            self.allocator.free(sr.method);
-                            self.allocator.free(sr.params_json);
-                        }
-                        if (cancel_sent_ms != null) {
-                            if (protocol.buildPermissionSelectedResponse(self.allocator, sr.id_json, null)) |reply| {
-                                defer self.allocator.free(reply);
-                                self.writeLocked(reply, cancelled) catch {};
-                            } else |_| {}
-                        } else {
-                            self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json, cancelled);
-                        }
-                    },
-                    .session_update => |u| {
-                        defer u.deinit(self.allocator);
-                        if (cancel_sent_ms != null) continue;
-                        if (self.worker != null and u == .config_options_update) continue;
-                        try self.applyPromptSessionUpdateLocked(
-                            out_allocator,
-                            u,
-                            started,
-                            observer,
-                            text_buf,
-                            thought_buf,
-                            ttft_ms,
-                        );
-                    },
-                    .other_notification => {},
+            if (self.worker) |worker| try self.checkWorkerPromptAbortLocked(worker, session_id, cancelled);
+            if (try self.popIncomingMessageLocked()) |msg| {
+                if (try self.handlePromptMessageLocked(msg, active_id, cancel_sent_ms != null, cancelled, acc)) |result_json| {
+                    return result_json;
                 }
                 continue;
             }
 
             if (self.worker == null and cancelled.load(.acquire)) {
-                const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-                if (cancel_sent_ms == null) {
-                    cancel_sent_ms = now_ms;
-                    if (protocol.buildSessionCancelNotification(self.allocator, session_id)) |cancel_msg| {
-                        defer self.allocator.free(cancel_msg);
-                        self.stdio.writeAll(self.io, cancel_msg) catch {};
-                    } else |_| {}
-                } else if (now_ms - cancel_sent_ms.? >= cancel_grace_ms) {
-                    self.closeProcessLocked();
-                    return error.Cancelled;
-                }
+                try self.handleForegroundCancelLocked(session_id, &cancel_sent_ms);
             }
 
             if (cancel_sent_ms == null and !cancelled.load(.acquire)) {
-                if (observer) |obs| {
-                    if (obs.pollSteerMessage) |poll_fn| {
-                        if (try poll_fn(obs.ctx, self.allocator)) |steer_text| {
-                            defer self.allocator.free(steer_text);
-                            const next_id = self.allocId();
-                            const steer_req = try protocol.buildSessionPromptRequest(self.allocator, next_id, session_id, steer_text);
-                            defer self.allocator.free(steer_req);
-                            try self.writeLocked(steer_req, cancelled);
-                            active_id = next_id;
-                            continue;
-                        }
-                    }
+                if (try self.pollSteerPromptLocked(session_id, cancelled, acc.observer)) |next_id| {
+                    active_id = next_id;
+                    continue;
                 }
             }
 
             try self.pollOnceLocked(25);
             if (cancel_sent_ms == null and !cancelled.load(.acquire) and !self.stdio.hasBufferedLine()) {
-                self.drainNestedEventsLocked(observer);
+                self.drainNestedEventsLocked(acc.observer);
             }
         }
     }
 
-    fn applyPromptSessionUpdateLocked(
-        self: *AcpClient,
-        out_allocator: Allocator,
-        update: protocol.SessionUpdate,
-        started: std.Io.Timestamp,
-        observer: ?PromptObserver,
-        text_buf: *std.ArrayList(u8),
-        thought_buf: *std.ArrayList(u8),
-        ttft_ms: *?u64,
-    ) error{OutOfMemory}!void {
-        switch (update) {
-            .agent_message_chunk => |chunk| {
-                if (ttft_ms.* == null and chunk.len > 0) ttft_ms.* = elapsedSince(self.io, started);
-                try text_buf.appendSlice(out_allocator, chunk);
-                if (observer) |obs| {
-                    if (obs.onMessageDelta) |cb| cb(obs.ctx, chunk);
-                }
-            },
-            .agent_thought_chunk => |chunk| {
-                if (ttft_ms.* == null and chunk.len > 0) ttft_ms.* = elapsedSince(self.io, started);
-                try thought_buf.appendSlice(out_allocator, chunk);
-                if (observer) |obs| {
-                    if (obs.onReasoningDelta) |cb| cb(obs.ctx, chunk);
-                }
-            },
-            .tool_call => |ev| {
-                if (observer) |obs| {
-                    if (obs.onToolUpdate) |cb| cb(obs.ctx, false, ev);
-                }
-            },
-            .tool_call_update => |ev| {
-                if (ev.status.isTerminal()) {
-                    self.drainNestedEventsLocked(observer);
-                }
-                if (observer) |obs| {
-                    if (obs.onToolUpdate) |cb| cb(obs.ctx, true, ev);
-                }
-            },
-            .config_options_update => |meta| try self.applyConfigMetaLocked(meta),
-            .other => {},
+    fn checkWorkerPromptAbortLocked(
+        self: *const AcpClient,
+        worker: Worker,
+        session_id: []const u8,
+        cancelled: *const std.atomic.Value(bool),
+    ) ClientError!void {
+        if (worker.deadline_ms) |limit| {
+            if (std.Io.Clock.awake.now(self.io).toMilliseconds() >= limit) return error.Timeout;
         }
+        if (cancelled.load(.acquire)) {
+            if (protocol.buildSessionCancelNotification(self.allocator, session_id)) |msg| {
+                defer self.allocator.free(msg);
+                const cancel_deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + 25;
+                const write_deadline = if (worker.deadline_ms) |limit| @min(limit, cancel_deadline) else cancel_deadline;
+                self.stdio.writeBefore(self.io, msg, write_deadline, null) catch {};
+            } else |_| {}
+            return error.Cancelled;
+        }
+    }
+
+    fn handlePromptMessageLocked(
+        self: *AcpClient,
+        msg: protocol.IncomingMessage,
+        active_id: u64,
+        cancelling: bool,
+        cancelled: *const std.atomic.Value(bool),
+        acc: *PromptAccumulator,
+    ) ClientError!?[]u8 {
+        switch (msg) {
+            .response => |r| {
+                if (r.id == active_id) {
+                    if (cancelling) {
+                        self.allocator.free(r.result_json);
+                        return error.Cancelled;
+                    }
+                    self.drainNestedEventsLocked(acc.observer);
+                    return r.result_json;
+                }
+                self.allocator.free(r.result_json);
+            },
+            .rpc_error => |e| {
+                defer e.err.deinit(self.allocator);
+                if (e.id == null or e.id.? == active_id) {
+                    self.setLastErrorLocked(e.err.message);
+                    return if (cancelling) error.Cancelled else error.RpcError;
+                }
+            },
+            .server_request => |sr| {
+                defer {
+                    self.allocator.free(sr.id_json);
+                    self.allocator.free(sr.method);
+                    self.allocator.free(sr.params_json);
+                }
+                self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json, cancelling, cancelled);
+            },
+            .session_update => |u| {
+                defer u.deinit(self.allocator);
+                if (cancelling) return null;
+                if (self.worker != null and u == .config_options_update) return null;
+                try acc.applyUpdate(self, u);
+            },
+            .other_notification => {},
+        }
+        return null;
+    }
+
+    fn handleForegroundCancelLocked(self: *AcpClient, session_id: []const u8, cancel_sent_ms: *?i64) ClientError!void {
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        if (cancel_sent_ms.* == null) {
+            cancel_sent_ms.* = now_ms;
+            if (protocol.buildSessionCancelNotification(self.allocator, session_id)) |cancel_msg| {
+                defer self.allocator.free(cancel_msg);
+                self.stdio.writeAll(self.io, cancel_msg) catch {};
+            } else |_| {}
+        } else if (now_ms - cancel_sent_ms.*.? >= cancel_grace_ms) {
+            self.closeProcessLocked();
+            return error.Cancelled;
+        }
+    }
+
+    fn pollSteerPromptLocked(
+        self: *AcpClient,
+        session_id: []const u8,
+        cancelled: *const std.atomic.Value(bool),
+        observer: ?PromptObserver,
+    ) ClientError!?u64 {
+        const obs = observer orelse return null;
+        const poll_fn = obs.pollSteerMessage orelse return null;
+        const steer_text = try poll_fn(obs.ctx, self.allocator) orelse return null;
+        defer self.allocator.free(steer_text);
+
+        const next_id = self.allocId();
+        const steer_req = try protocol.buildSessionPromptRequest(self.allocator, next_id, session_id, steer_text);
+        defer self.allocator.free(steer_req);
+        try self.writeLocked(steer_req, cancelled);
+        return next_id;
     }
 
     fn drainNestedEventsLocked(self: *AcpClient, observer: ?PromptObserver) void {
@@ -1133,6 +1084,75 @@ pub const AcpClient = struct {
     }
 };
 
+const PromptAccumulator = struct {
+    allocator: Allocator,
+    started: std.Io.Timestamp,
+    observer: ?PromptObserver,
+    text: std.ArrayList(u8) = .empty,
+    thought: std.ArrayList(u8) = .empty,
+    ttft_ms: ?u64 = null,
+
+    fn deinit(self: *PromptAccumulator) void {
+        self.text.deinit(self.allocator);
+        self.thought.deinit(self.allocator);
+    }
+
+    fn applyUpdate(self: *PromptAccumulator, client: *AcpClient, update: protocol.SessionUpdate) error{OutOfMemory}!void {
+        switch (update) {
+            .agent_message_chunk => |chunk| {
+                if (self.ttft_ms == null and chunk.len > 0) self.ttft_ms = elapsedSince(client.io, self.started);
+                try self.text.appendSlice(self.allocator, chunk);
+                if (self.observer) |obs| {
+                    if (obs.onMessageDelta) |cb| cb(obs.ctx, chunk);
+                }
+            },
+            .agent_thought_chunk => |chunk| {
+                if (self.ttft_ms == null and chunk.len > 0) self.ttft_ms = elapsedSince(client.io, self.started);
+                try self.thought.appendSlice(self.allocator, chunk);
+                if (self.observer) |obs| {
+                    if (obs.onReasoningDelta) |cb| cb(obs.ctx, chunk);
+                }
+            },
+            .tool_call => |ev| {
+                if (self.observer) |obs| {
+                    if (obs.onToolUpdate) |cb| cb(obs.ctx, false, ev);
+                }
+            },
+            .tool_call_update => |ev| {
+                if (ev.status.isTerminal()) {
+                    client.drainNestedEventsLocked(self.observer);
+                }
+                if (self.observer) |obs| {
+                    if (obs.onToolUpdate) |cb| cb(obs.ctx, true, ev);
+                }
+            },
+            .config_options_update => |meta| try client.applyConfigMetaLocked(meta),
+            .other => {},
+        }
+    }
+
+    fn toOutcome(self: *PromptAccumulator, io: Io, model: []const u8, parsed: protocol.PromptResponse) error{OutOfMemory}!PromptOutcome {
+        const elapsed_ms = elapsedSince(io, self.started);
+        const model_copy = try self.allocator.dupe(u8, model);
+        errdefer self.allocator.free(model_copy);
+        const text_copy = try self.text.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(text_copy);
+        const reason_copy: ?[]u8 = if (self.thought.items.len > 0) try self.thought.toOwnedSlice(self.allocator) else null;
+        errdefer if (reason_copy) |r| self.allocator.free(r);
+        const stop_copy = try self.allocator.dupe(u8, parsed.stop_reason);
+
+        return .{
+            .model = model_copy,
+            .text = text_copy,
+            .reasoning = reason_copy,
+            .stop_reason = stop_copy,
+            .usage = parsed.usage,
+            .ttft_ms = self.ttft_ms,
+            .elapsed_ms = elapsed_ms,
+        };
+    }
+};
+
 fn replaceStringList(allocator: Allocator, slot: *[][]u8, source: []const []const u8) error{OutOfMemory}!void {
     var list: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -1153,7 +1173,41 @@ fn elapsedSince(io: Io, started: std.Io.Timestamp) u64 {
     return if (ms > 0) @intCast(ms) else 0;
 }
 
-pub fn renderSimplexAgentProfile(allocator: Allocator, exe_path: []const u8) error{OutOfMemory}![]u8 {
+const simplex_agent_description = "Minimal Simplex ACP executor routed entirely through Simplex MCP tools (codemode, park, recall, and proxied MCP servers) with no built-in agy execution tools.";
+const worker_agent_description = "Simplex delegation worker with only the job-scoped Simplex MCP tools.";
+
+const simplex_agent_body =
+    \\You are Simplex running via ACP. All execution runs through the `simplex` MCP server via `call_mcp_tool` (`ServerName: "simplex"`), matching Simplex's native execution loop:
+    \\- `codemode`: `{"code": "<JS function body>", "reasoning": "<concise imperative Markdown summary>"}` — executes an async JavaScript function body in a fresh QuickJS sandbox (supporting top-level `await`, `Promise.all`, and `Promise.allSettled`):
+    \\  - `await bash(command, opts?)` -> `{ exitCode, timedOut, timeoutReason, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob }`. Large or binary outputs spill losslessly under `.simplex/blobs/`.
+    \\  - Set `background: true` to start a turn-owned shell job, or set `waitMs` to yield a job ID only if the command is still running after waiting. Use `jobs.list()`, `jobs.status(jobId)`, `jobs.tail(jobId, bytes?)`, `jobs.send(jobId, text, close?)`, or `jobs.kill(jobId)`. Jobs persist across codemode calls in this turn, not after turn end or cancel.
+    \\  - `readFile(path)` / `writeFile(path, content)` -> synchronous file helpers returning a string / `{ bytesWritten }`.
+    \\  - `await recall(query, limit = 5)` -> searches earlier workspace session logs under `.simplex/sessions/*.jsonl`. It is fast and local—reach for it early and often (bundled with `Promise.all` alongside file/shell inspection) whenever prior decisions, preferences, bugs, commands, or unfinished work might exist, then verify against current files.
+    \\  - `await mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}` -> lazily discovers and invokes configured MCP servers.
+    \\  - `delegate.{start(optsOrGoal), list(), status(), open(id), steer(id, instruction), done(id), cancel(id)}` -> available when Simplex Assistant is active to start, inspect, steer, cancel, or clear (`contact_lost`/`failed`/`paused`) background delegations.
+    \\  Return a value from the JS body to send it back as the tool result. Always include concise, imperative Markdown `reasoning` on every `codemode` call.
+    \\- `park`: `{"action": "add"|"clear"|"list", "message"?: string, "id"?: number, "reasoning"?: string}` — manages the turn's parking lot for mid-turn follow-up messages.
+    \\- `recall_search`: `{"query"?: string, "limit"?: number, "kind"?: string, "git_branch"?: string, "session_id"?: string, "lineage_root_id"?: string}` — searches past Simplex session logs in this workspace.
+    \\- `recall_read_event`: `{"session_id": string, "offset": number}` — reads a specific journal event.
+    \\- `recall_read_turn`: `{"session_id": string, "turn_id": number}` — reads all events in a turn.
+    \\
+    \\Do not use Antigravity built-in shell, file, or task tools (such as `run_command` or `manage_task`); use `simplex`'s `codemode` tool for all shell commands, file inspection/edits, builds, tests, session recall, and proxied MCP calls.
+    \\When a new user message arrives mid-turn while you are working on a task, decide whether to steer immediately or defer it with `simplex`'s `park` tool (`action="add"`, `message="..."`). Once you finish the current task, address every parked item and clear it with `park` (`action="clear"`, `id=...`) before ending your turn.
+    \\
+;
+
+const worker_agent_body =
+    \\All tools must go through the simplex MCP server. Use its codemode tool for the delegation workspace and approval workflow. Do not use agy built-in tools.
+    \\
+;
+
+fn renderAgentProfile(
+    allocator: Allocator,
+    name: []const u8,
+    description: []const u8,
+    exe_path: []const u8,
+    body: []const u8,
+) error{OutOfMemory}![]u8 {
     const quoted_exe = try std.json.Stringify.valueAlloc(allocator, exe_path, .{});
     defer allocator.free(quoted_exe);
 
@@ -1161,7 +1215,7 @@ pub fn renderSimplexAgentProfile(allocator: Allocator, exe_path: []const u8) err
         allocator,
         \\---
         \\name: {s}
-        \\description: Minimal Simplex ACP executor routed entirely through Simplex MCP tools (codemode, park, recall, and proxied MCP servers) with no built-in agy execution tools.
+        \\description: {s}
         \\tools: []
         \\mcpServers:
         \\  - name: simplex
@@ -1172,48 +1226,18 @@ pub fn renderSimplexAgentProfile(allocator: Allocator, exe_path: []const u8) err
         \\mainAgent: true
         \\subagent: false
         \\---
-        \\You are Simplex running via ACP. All execution runs through the `simplex` MCP server via `call_mcp_tool` (`ServerName: "simplex"`), matching Simplex's native execution loop:
-        \\- `codemode`: `{{"code": "<JS function body>", "reasoning": "<concise imperative Markdown summary>"}}` — executes an async JavaScript function body in a fresh QuickJS sandbox (supporting top-level `await`, `Promise.all`, and `Promise.allSettled`):
-        \\  - `await bash(command, opts?)` -> `{{ exitCode, timedOut, timeoutReason, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob }}`. Large or binary outputs spill losslessly under `.simplex/blobs/`.
-        \\  - Set `background: true` to start a turn-owned shell job, or set `waitMs` to yield a job ID only if the command is still running after waiting. Use `jobs.list()`, `jobs.status(jobId)`, `jobs.tail(jobId, bytes?)`, `jobs.send(jobId, text, close?)`, or `jobs.kill(jobId)`. Jobs persist across codemode calls in this turn, not after turn end or cancel.
-        \\  - `readFile(path)` / `writeFile(path, content)` -> synchronous file helpers returning a string / `{{ bytesWritten }}`.
-        \\  - `await recall(query, limit = 5)` -> searches earlier workspace session logs under `.simplex/sessions/*.jsonl`. It is fast and local—reach for it early and often (bundled with `Promise.all` alongside file/shell inspection) whenever prior decisions, preferences, bugs, commands, or unfinished work might exist, then verify against current files.
-        \\  - `await mcp.{{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}}` -> lazily discovers and invokes configured MCP servers.
-        \\  - `delegate.{{start(optsOrGoal), list(), status(), open(id), steer(id, instruction), done(id), cancel(id)}}` -> available when Simplex Assistant is active to start, inspect, steer, cancel, or clear (`contact_lost`/`failed`/`paused`) background delegations.
-        \\  Return a value from the JS body to send it back as the tool result. Always include concise, imperative Markdown `reasoning` on every `codemode` call.
-        \\- `park`: `{{"action": "add"|"clear"|"list", "message"?: string, "id"?: number, "reasoning"?: string}}` — manages the turn's parking lot for mid-turn follow-up messages.
-        \\- `recall_search`: `{{"query"?: string, "limit"?: number, "kind"?: string, "git_branch"?: string, "session_id"?: string, "lineage_root_id"?: string}}` — searches past Simplex session logs in this workspace.
-        \\- `recall_read_event`: `{{"session_id": string, "offset": number}}` — reads a specific journal event.
-        \\- `recall_read_turn`: `{{"session_id": string, "turn_id": number}}` — reads all events in a turn.
-        \\
-        \\Do not use Antigravity built-in shell, file, or task tools (such as `run_command` or `manage_task`); use `simplex`'s `codemode` tool for all shell commands, file inspection/edits, builds, tests, session recall, and proxied MCP calls.
-        \\When a new user message arrives mid-turn while you are working on a task, decide whether to steer immediately or defer it with `simplex`'s `park` tool (`action="add"`, `message="..."`). Once you finish the current task, address every parked item and clear it with `park` (`action="clear"`, `id=...`) before ending your turn.
-        \\
+        \\{s}
     ,
-        .{ simplex_agent_name, quoted_exe },
+        .{ name, description, quoted_exe, body },
     );
 }
 
+pub fn renderSimplexAgentProfile(allocator: Allocator, exe_path: []const u8) error{OutOfMemory}![]u8 {
+    return renderAgentProfile(allocator, simplex_agent_name, simplex_agent_description, exe_path, simplex_agent_body);
+}
+
 fn renderWorkerAgentProfile(allocator: Allocator, exe_path: []const u8) Allocator.Error![]u8 {
-    const quoted_exe = try std.json.Stringify.valueAlloc(allocator, exe_path, .{});
-    defer allocator.free(quoted_exe);
-    return std.fmt.allocPrint(allocator,
-        \\---
-        \\name: {s}
-        \\description: Simplex delegation worker with only the job-scoped Simplex MCP tools.
-        \\tools: []
-        \\mcpServers:
-        \\  - name: simplex
-        \\    command: {s}
-        \\    args:
-        \\      - mcp
-        \\      - serve
-        \\mainAgent: true
-        \\subagent: false
-        \\---
-        \\All tools must go through the simplex MCP server. Use its codemode tool for the delegation workspace and approval workflow. Do not use agy built-in tools.
-        \\
-    , .{ worker_agent_name, quoted_exe });
+    return renderAgentProfile(allocator, worker_agent_name, worker_agent_description, exe_path, worker_agent_body);
 }
 
 pub fn ensureSimplexAgentProfile(
