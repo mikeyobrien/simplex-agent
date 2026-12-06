@@ -1835,7 +1835,7 @@ test "MCP hotspots render and seed both skill commands with citations but no pay
     var sources: [2][128]u8 = undefined;
     var expected_sources: [2][]const u8 = undefined;
     for ([2][]const u8{ "first lookup", "second lookup" }, 0..) |query, i| {
-        var writer = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+        var writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .git_head = "abcdef123456" });
         defer writer.close();
         const req = try writer.append(.{ .user_request = .{ .text = "Read documentation" } });
         const reply = try writer.append(.{ .model_reply = .{ .model = "m", .kind = .codemode, .text = "private-codemode-source", .request = req } });
@@ -1856,7 +1856,7 @@ test "MCP hotspots render and seed both skill commands with citations but no pay
             .text_blob = blob,
         } });
         const entry = writer.log.?.entries.getLast();
-        expected_sources[i] = try std.fmt.bufPrint(&sources[i], "Source: {s}#{d} (offset {d})", .{ writer.currentSessionId(), entry.seq, failure });
+        expected_sources[i] = try std.fmt.bufPrint(&sources[i], "Source: {s}#{d} (git head \"abcdef123456\") (offset {d})", .{ writer.currentSessionId(), entry.seq, failure });
         const legacy_call = try writer.append(.{ .mcp_call = .{ .execution = exec, .server = "docs", .tool = "search" } });
         const legacy_result = try writer.append(.{ .mcp_result = .{ .call = legacy_call, .ok = true, .text = "private-legacy-success" } });
         const exec_result = try writer.append(.{ .execution_result = .{ .execution = exec, .value = "private-codemode-echo", .failed = false } });
