@@ -113,24 +113,23 @@ pub fn parseDelegationModelFilter(args: []const std.json.Value) error{InvalidPro
     const object = args[0].object;
     if (object.count() == 0) return null;
     if (object.count() != 1) return error.InvalidProviderFilter;
-    const value = object.get("provider") orelse return error.InvalidProviderFilter;
-    if (value != .string) return error.InvalidProviderFilter;
-    return ModelRef.Provider.parse(value.string) orelse error.InvalidProviderFilter;
+    const provider = object.get("provider") orelse return error.InvalidProviderFilter;
+    if (provider != .string) return error.InvalidProviderFilter;
+    return ModelRef.Provider.parse(provider.string) orelse error.InvalidProviderFilter;
 }
 
 pub fn parseDelegationIsolation(value: std.json.Value) error{InvalidIsolation}!Boundary.Spec {
     const spec: Boundary.Spec = switch (value) {
-        .string => |name| .{ .kind = Boundary.Kind.parse(name) orelse return error.InvalidIsolation },
+        .string => |shorthand| .{ .kind = Boundary.Kind.parse(shorthand) orelse return error.InvalidIsolation },
         .object => |object| blk: {
             const name = object.get("kind") orelse return error.InvalidIsolation;
             if (name != .string) return error.InvalidIsolation;
             const kind = std.meta.stringToEnum(Boundary.Kind, name.string) orelse return error.InvalidIsolation;
-            const profile = object.get("profile");
-            if (object.count() != @as(usize, if (profile != null) 2 else 1)) return error.InvalidIsolation;
-            if (profile) |field| {
-                if (field != .string) return error.InvalidIsolation;
-                break :blk .{ .kind = kind, .profile = field.string };
+            if (object.get("profile")) |profile| {
+                if (object.count() != 2 or profile != .string) return error.InvalidIsolation;
+                break :blk .{ .kind = kind, .profile = profile.string };
             }
+            if (object.count() != 1) return error.InvalidIsolation;
             break :blk .{ .kind = kind };
         },
         else => return error.InvalidIsolation,
@@ -178,6 +177,79 @@ pub fn extractCodemodeCode(allocator: std.mem.Allocator, arguments_json: []const
     if (code_val != .string) return null;
     if (std.mem.trim(u8, code_val.string, " \t\r\n").len == 0) return null;
     return try allocator.dupe(u8, code_val.string);
+}
+
+fn stringArg(args: []const std.json.Value, index: usize) ?[]const u8 {
+    if (index >= args.len or args[index] != .string) return null;
+    return args[index].string;
+}
+
+fn parseNonNegativeMs(val: std.json.Value) ?u64 {
+    return switch (val) {
+        .integer => |n| if (n >= 0) @intCast(n) else null,
+        .float => |f| if (f >= 0 and f < 0x1p64) @intFromFloat(f) else null,
+        else => null,
+    };
+}
+
+const BashCall = struct {
+    command: []const u8,
+    reasoning: []const u8 = "",
+    stdin_data: ?[]const u8 = null,
+    timeout_ms: ?u64 = null,
+    idle_timeout_ms: ?u64 = null,
+    wait_ms: ?u64 = null,
+};
+
+fn parseBashCall(args: []const std.json.Value) union(enum) { request: BashCall, invalid: []const u8 } {
+    var request: BashCall = .{
+        .command = stringArg(args, 0) orelse return .{ .invalid = "bash(command, opts?) requires a string command" },
+    };
+    if (args.len < 2) return .{ .request = request };
+
+    switch (args[1]) {
+        .string => |reasoning| request.reasoning = reasoning,
+        .null => {},
+        .object => |obj| {
+            if (obj.get("reasoning")) |value| {
+                if (value == .string) request.reasoning = value.string;
+            }
+            var background = false;
+            if (obj.get("background")) |value| {
+                if (value != .bool) return .{ .invalid = "bash opts.background must be boolean" };
+                background = value.bool;
+            }
+            if (obj.get("waitMs")) |value| {
+                if (value != .null) {
+                    request.wait_ms = parseNonNegativeMs(value) orelse
+                        return .{ .invalid = "bash opts.waitMs must be a non-negative number" };
+                }
+            }
+            if (obj.get("stdin")) |value| {
+                switch (value) {
+                    .string => |stdin| request.stdin_data = stdin,
+                    .null => {},
+                    else => return .{ .invalid = "bash opts.stdin must be a string" },
+                }
+            }
+            if (obj.get("timeoutMs")) |value| {
+                if (value != .null) {
+                    request.timeout_ms = parseNonNegativeMs(value) orelse
+                        return .{ .invalid = "bash opts.timeoutMs must be a non-negative number" };
+                }
+            }
+            if (obj.get("idleTimeoutMs")) |value| {
+                if (value != .null) {
+                    request.idle_timeout_ms = parseNonNegativeMs(value) orelse
+                        return .{ .invalid = "bash opts.idleTimeoutMs must be a non-negative number" };
+                }
+            }
+            if (background) request.wait_ms = 0;
+        },
+        else => return .{ .invalid = "bash second argument must be an options object or string" },
+    }
+    request.reasoning = std.mem.trim(u8, request.reasoning, " \t\r\n");
+    return .{ .request = request };
 }
 
 const CompletedCall = struct {
@@ -375,7 +447,11 @@ const HostContext = struct {
         out.*.fatal_error = fatal_none;
     }
 
-    fn setCallJson(self: *HostContext, out: *c.SimplexQjsCallOut, json: []u8) void {
+    fn setCallJson(self: *HostContext, out: *c.SimplexQjsCallOut, result: error{OutOfMemory}![]u8) void {
+        const json = result catch {
+            out.fatal_error = fatal_oom;
+            return;
+        };
         self.freeCallOut(out);
         out.*.json_ptr = json.ptr;
         out.*.json_len = json.len;
@@ -551,84 +627,13 @@ const HostContext = struct {
         self.cleanupAsync();
     }
 
-    fn parseNonNegativeMs(val: std.json.Value) ?u64 {
-        return switch (val) {
-            .integer => |n| if (n >= 0) @intCast(n) else null,
-            .float => |f| if (f >= 0 and f < 0x1p64) @intFromFloat(f) else null,
-            else => null,
-        };
-    }
-
     fn handleBash(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
-        if (args.len < 1 or args[0] != .string) {
-            self.setCallError(out, "bash(command, opts?) requires a string command", true);
-            return;
-        }
-        const command = args[0].string;
-        var reasoning_raw: []const u8 = "";
-        var stdin_data: ?[]const u8 = null;
-        var timeout_ms: ?u64 = null;
-        var idle_timeout_ms: ?u64 = null;
-        var wait_ms: ?u64 = null;
-        var background = false;
-
-        if (args.len >= 2) {
-            switch (args[1]) {
-                .string => |s| reasoning_raw = s,
-                .null => {},
-                .object => |obj| {
-                    if (obj.get("reasoning")) |r| {
-                        if (r == .string) reasoning_raw = r.string;
-                    }
-                    if (obj.get("background")) |value| {
-                        if (value != .bool) {
-                            self.setCallError(out, "bash opts.background must be boolean", true);
-                            return;
-                        }
-                        background = value.bool;
-                    }
-                    if (obj.get("waitMs")) |value| {
-                        if (value != .null) {
-                            wait_ms = parseNonNegativeMs(value) orelse {
-                                self.setCallError(out, "bash opts.waitMs must be a non-negative number", true);
-                                return;
-                            };
-                        }
-                    }
-                    if (obj.get("stdin")) |s| {
-                        switch (s) {
-                            .string => |str| stdin_data = str,
-                            .null => {},
-                            else => {
-                                self.setCallError(out, "bash opts.stdin must be a string", true);
-                                return;
-                            },
-                        }
-                    }
-                    if (obj.get("timeoutMs")) |t| {
-                        if (t != .null) {
-                            timeout_ms = parseNonNegativeMs(t) orelse {
-                                self.setCallError(out, "bash opts.timeoutMs must be a non-negative number", true);
-                                return;
-                            };
-                        }
-                    }
-                    if (obj.get("idleTimeoutMs")) |t| {
-                        if (t != .null) {
-                            idle_timeout_ms = parseNonNegativeMs(t) orelse {
-                                self.setCallError(out, "bash opts.idleTimeoutMs must be a non-negative number", true);
-                                return;
-                            };
-                        }
-                    }
-                },
-                else => {
-                    self.setCallError(out, "bash second argument must be an options object or string", true);
-                    return;
-                },
-            }
-        }
-        const reasoning = std.mem.trim(u8, reasoning_raw, " \t\r\n");
+        const request = switch (parseBashCall(args)) {
+            .request => |request| request,
+            .invalid => |message| return self.setCallError(out, message, true),
+        };
+        const command = request.command;
+        const reasoning = request.reasoning;
         const started = std.Io.Clock.awake.now(self.io);
 
         const call_offset: ?event_log.Offset = if (self.opts.journal) |writer| blk: {
@@ -652,15 +657,26 @@ const HostContext = struct {
             .workspace = self.effectiveWorkspace(),
             .blob_workspace = if (self.opts.journal) |journal| journal.workspace else self.opts.blob_workspace,
             .environ_map = self.opts.environ_map,
-            .stdin_data = stdin_data,
-            .timeout_ms = timeout_ms,
-            .idle_timeout_ms = idle_timeout_ms,
+            .stdin_data = request.stdin_data,
+            .timeout_ms = request.timeout_ms,
+            .idle_timeout_ms = request.idle_timeout_ms,
         };
-        if (background or wait_ms != null) {
-            self.handleManagedBash(command, opts, call_offset, if (background) 0 else wait_ms.?, out);
+        if (request.wait_ms) |wait_ms| {
+            self.handleManagedBash(command, opts, call_offset, wait_ms, out);
             return;
         }
 
+        self.runForegroundBash(command, opts, call_offset, started, out);
+    }
+
+    fn runForegroundBash(
+        self: *HostContext,
+        command: []const u8,
+        opts: bash_mod.BashOptions,
+        call_offset: ?event_log.Offset,
+        started: std.Io.Timestamp,
+        out: *c.SimplexQjsCallOut,
+    ) void {
         self.emitNestedBashStart(command, started.toMilliseconds());
         const bash_result = tools_mod.runBashWithOptions(
             self.allocator,
@@ -707,11 +723,7 @@ const HostContext = struct {
         self.emitNestedBashFinish(command, bash_result, elapsed_ms);
         _ = self.bash_calls.fetchAdd(1, .acq_rel);
 
-        const encoded = encodeBashResultJson(self.allocator, bash_result) catch {
-            out.*.fatal_error = fatal_oom;
-            return;
-        };
-        self.setCallJson(out, encoded);
+        self.setCallJson(out, encodeBashResultJson(self.allocator, bash_result));
     }
 
     fn handleManagedBash(
@@ -745,7 +757,7 @@ const HostContext = struct {
                     self.setCallError(out, "managed shell job failed", false);
                     return;
                 };
-                self.setJobJson(out, encodeBashResultJson(self.allocator, result));
+                self.setCallJson(out, encodeBashResultJson(self.allocator, result));
                 return;
             }
             const elapsed = elapsedSince(self.io, started);
@@ -753,11 +765,11 @@ const HostContext = struct {
             self.io.sleep(.fromMilliseconds(@intCast(@min(10, wait_ms - elapsed))), .awake) catch {};
         }
         job.markYielded(true);
-        self.setJobJson(out, std.json.Stringify.valueAlloc(self.allocator, job.info(), .{}));
+        self.setCallJson(out, std.json.Stringify.valueAlloc(self.allocator, job.info(), .{}));
     }
 
     fn handleRemoteBash(self: *HostContext, command: []const u8, opts: bash_mod.BashOptions, wait_ms: u64, out: *c.SimplexQjsCallOut) void {
-        const request = std.json.Stringify.valueAlloc(self.allocator, .{
+        const request = std.json.Stringify.valueAlloc(self.allocator, JobStartRequest{
             .command = command,
             .stdin = opts.stdin_data,
             .timeout_ms = opts.timeout_ms,
@@ -783,6 +795,10 @@ const HostContext = struct {
             self.setJobError(out, error.InvalidJobResponse);
             return;
         };
+        self.waitForRemoteJob(id, started, wait_ms, out);
+    }
+
+    fn waitForRemoteJob(self: *HostContext, id: u32, started: std.Io.Timestamp, wait_ms: u64, out: *c.SimplexQjsCallOut) void {
         const args = [_]std.json.Value{.{ .integer = id }};
         var resolved = false;
         defer if (!resolved) {
@@ -823,14 +839,6 @@ const HostContext = struct {
         }
     }
 
-    fn setJobJson(self: *HostContext, out: *c.SimplexQjsCallOut, result: anyerror![]u8) void {
-        const json = result catch |err| {
-            self.setJobError(out, err);
-            return;
-        };
-        self.setCallJson(out, json);
-    }
-
     fn handleJobs(self: *HostContext, method: []const u8, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
         if (self.opts.job_bridge) |bridge| {
             const reply = bridge.onCall(bridge.ctx, self.allocator, method, args) catch {
@@ -847,7 +855,11 @@ const HostContext = struct {
             }
             return;
         }
-        self.setJobJson(out, jobOperation(self.allocator, self.opts.jobs.?, method, args));
+        const json = jobOperation(self.allocator, self.opts.jobs.?, method, args) catch |err| {
+            self.setJobError(out, err);
+            return;
+        };
+        self.setCallJson(out, json);
     }
 
     fn callJob(self: *HostContext, method: []const u8, args: []const std.json.Value) ![]u8 {
@@ -866,11 +878,9 @@ const HostContext = struct {
     }
 
     fn handleReadFile(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
-        if (args.len < 1 or args[0] != .string or args[0].string.len == 0) {
-            self.setCallError(out, "readFile(path) requires a non-empty string path", true);
-            return;
-        }
-        const path = args[0].string;
+        const message = "readFile(path) requires a non-empty string path";
+        const path = stringArg(args, 0) orelse return self.setCallError(out, message, true);
+        if (path.len == 0) return self.setCallError(out, message, true);
         const blob_workspace = if (self.opts.journal) |journal| journal.workspace else self.opts.blob_workspace;
         const base_dir = (if (event_log.isValidBlobPath(path)) blob_workspace else null) orelse self.effectiveWorkspace() orelse std.Io.Dir.cwd();
         const file = (if (std.fs.path.isAbsolute(path))
@@ -912,20 +922,14 @@ const HostContext = struct {
         };
         defer self.allocator.free(safe);
 
-        const encoded = std.json.Stringify.valueAlloc(self.allocator, safe, .{}) catch {
-            out.*.fatal_error = fatal_oom;
-            return;
-        };
-        self.setCallJson(out, encoded);
+        self.setCallJson(out, std.json.Stringify.valueAlloc(self.allocator, safe, .{}));
     }
 
     fn handleWriteFile(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
-        if (args.len < 2 or args[0] != .string or args[0].string.len == 0 or args[1] != .string) {
-            self.setCallError(out, "writeFile(path, content) requires string path and content", true);
-            return;
-        }
-        const path = args[0].string;
-        const content = args[1].string;
+        const message = "writeFile(path, content) requires string path and content";
+        const path = stringArg(args, 0) orelse return self.setCallError(out, message, true);
+        if (path.len == 0) return self.setCallError(out, message, true);
+        const content = stringArg(args, 1) orelse return self.setCallError(out, message, true);
         const base_dir = self.effectiveWorkspace() orelse std.Io.Dir.cwd();
 
         if (std.fs.path.dirname(path)) |parent| {
@@ -970,19 +974,12 @@ const HostContext = struct {
             return;
         };
 
-        const encoded = std.fmt.allocPrint(self.allocator, "{{\"bytesWritten\":{d}}}", .{content.len}) catch {
-            out.*.fatal_error = fatal_oom;
-            return;
-        };
-        self.setCallJson(out, encoded);
+        self.setCallJson(out, std.fmt.allocPrint(self.allocator, "{{\"bytesWritten\":{d}}}", .{content.len}));
     }
 
     fn handleRecall(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
-        if (args.len < 1 or args[0] != .string) {
-            self.setCallError(out, "recall(query, limit) requires a string query", true);
-            return;
-        }
-        const query = args[0].string;
+        const query = stringArg(args, 0) orelse
+            return self.setCallError(out, "recall(query, limit) requires a string query", true);
         var limit: usize = 5;
         if (args.len >= 2) {
             switch (args[1]) {
@@ -1177,11 +1174,7 @@ const HostContext = struct {
 
     fn handleMcpServers(self: *HostContext, out: *c.SimplexQjsCallOut) void {
         const mgr = self.opts.mcp orelse {
-            const empty = self.allocator.dupe(u8, "[]") catch {
-                out.*.fatal_error = fatal_oom;
-                return;
-            };
-            self.setCallJson(out, empty);
+            self.setCallJson(out, self.allocator.dupe(u8, "[]"));
             return;
         };
         const list = mgr.serversSummary(self.allocator) catch {
@@ -1192,24 +1185,14 @@ const HostContext = struct {
             for (list) |s| s.deinit(self.allocator);
             self.allocator.free(list);
         }
-        const encoded = encodeMcpServersJson(self.allocator, list) catch {
-            out.*.fatal_error = fatal_oom;
-            return;
-        };
-        self.setCallJson(out, encoded);
+        self.setCallJson(out, encodeMcpServersJson(self.allocator, list));
     }
 
     fn handleMcpSearch(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
-        if (args.len < 1 or args[0] != .string) {
-            self.setCallError(out, "mcp.search(query, opts?) requires a string query", true);
-            return;
-        }
+        const query = stringArg(args, 0) orelse
+            return self.setCallError(out, "mcp.search(query, opts?) requires a string query", true);
         const mgr = self.opts.mcp orelse {
-            const empty = self.allocator.dupe(u8, "[]") catch {
-                out.*.fatal_error = fatal_oom;
-                return;
-            };
-            self.setCallJson(out, empty);
+            self.setCallJson(out, self.allocator.dupe(u8, "[]"));
             return;
         };
         var server_filter: ?[]const u8 = null;
@@ -1229,7 +1212,7 @@ const HostContext = struct {
                 else => {},
             }
         }
-        const hits = mgr.search(self.allocator, args[0].string, server_filter, if (limit == 0) 8 else limit) catch {
+        const hits = mgr.search(self.allocator, query, server_filter, if (limit == 0) 8 else limit) catch {
             out.*.fatal_error = fatal_oom;
             return;
         };
@@ -1237,24 +1220,17 @@ const HostContext = struct {
             for (hits) |h| h.deinit(self.allocator);
             self.allocator.free(hits);
         }
-        const encoded = encodeMcpSearchJson(self.allocator, hits) catch {
-            out.*.fatal_error = fatal_oom;
-            return;
-        };
-        self.setCallJson(out, encoded);
+        self.setCallJson(out, encodeMcpSearchJson(self.allocator, hits));
     }
 
     fn handleMcpDescribe(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
-        if (args.len < 2 or args[0] != .string or args[1] != .string) {
-            self.setCallError(out, "mcp.describe(server, tool) requires string server and tool names", true);
-            return;
-        }
+        const message = "mcp.describe(server, tool) requires string server and tool names";
+        const server = stringArg(args, 0) orelse return self.setCallError(out, message, true);
+        const tool = stringArg(args, 1) orelse return self.setCallError(out, message, true);
         const mgr = self.opts.mcp orelse {
             self.setCallError(out, "No MCP servers configured", false);
             return;
         };
-        const server = args[0].string;
-        const tool = args[1].string;
         const desc = mgr.describe(self.allocator, server, tool, &self.local_cancelled) catch |err| switch (err) {
             error.Cancelled => {
                 out.*.fatal_error = fatal_cancelled;
@@ -1272,20 +1248,13 @@ const HostContext = struct {
             },
         };
         defer desc.deinit(self.allocator);
-        const encoded = encodeMcpDescribeJson(self.allocator, desc) catch {
-            out.*.fatal_error = fatal_oom;
-            return;
-        };
-        self.setCallJson(out, encoded);
+        self.setCallJson(out, encodeMcpDescribeJson(self.allocator, desc));
     }
 
     fn handleMcpCall(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
-        if (args.len < 2 or args[0] != .string or args[1] != .string) {
-            self.setCallError(out, "mcp.call(server, tool, args?) requires string server and tool names", true);
-            return;
-        }
-        const server = args[0].string;
-        const tool = args[1].string;
+        const message = "mcp.call(server, tool, args?) requires string server and tool names";
+        const server = stringArg(args, 0) orelse return self.setCallError(out, message, true);
+        const tool = stringArg(args, 1) orelse return self.setCallError(out, message, true);
         var owned_args: ?[]u8 = null;
         defer if (owned_args) |buf| self.allocator.free(buf);
         const args_json: []const u8 = if (args.len >= 3 and args[2] != .null) blk: {
@@ -1301,18 +1270,22 @@ const HostContext = struct {
     }
 
     fn handleMcpResourceOperation(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut, read: bool) void {
+        const message = if (read)
+            "mcp.readResource(server, uri) requires non-empty server and URI strings"
+        else
+            "mcp.resources(server?) requires a non-empty server string when specified";
         const expected_args: usize = if (read) 2 else 1;
-        if (args.len != expected_args or args[0] != .string or args[0].string.len == 0 or
-            (read and (args[1] != .string or args[1].string.len == 0)))
-        {
-            const message = if (read)
-                "mcp.readResource(server, uri) requires non-empty server and URI strings"
-            else
-                "mcp.resources(server?) requires a non-empty server string when specified";
-            self.setCallError(out, message, true);
-            return;
+        if (args.len != expected_args) return self.setCallError(out, message, true);
+        const server = stringArg(args, 0) orelse return self.setCallError(out, message, true);
+        if (server.len == 0) return self.setCallError(out, message, true);
+
+        if (read) {
+            const uri = stringArg(args, 1) orelse return self.setCallError(out, message, true);
+            if (uri.len == 0) return self.setCallError(out, message, true);
+            self.runMcpOperation(server, .{ .read_resource = uri }, out);
+        } else {
+            self.runMcpOperation(server, .list_resources, out);
         }
-        self.runMcpOperation(args[0].string, if (read) .{ .read_resource = args[1].string } else .list_resources, out);
     }
 
     fn runMcpOperation(self: *HostContext, server: []const u8, operation: mcp_manager.Operation, out: *c.SimplexQjsCallOut) void {
@@ -1400,26 +1373,25 @@ const HostContext = struct {
                 self.setCallError(out, outcome.text, false);
                 return;
             }
-            const list = self.allocator.dupe(u8, outcome.content_json) catch {
-                out.*.fatal_error = fatal_oom;
-                return;
-            };
-            self.setCallJson(out, list);
+            self.setCallJson(out, self.allocator.dupe(u8, outcome.content_json));
             return;
         }
 
-        const encoded = encodeMcpCallJson(self.allocator, outcome, operation == .read_resource) catch {
-            out.*.fatal_error = fatal_oom;
-            return;
-        };
-        self.setCallJson(out, encoded);
+        self.setCallJson(out, encodeMcpCallJson(self.allocator, outcome, operation == .read_resource));
     }
+};
+
+const JobStartRequest = struct {
+    command: []const u8,
+    stdin: ?[]const u8,
+    timeout_ms: ?u64,
+    idle_timeout_ms: ?u64,
+    background: bool,
 };
 
 pub fn startJobRpc(allocator: std.mem.Allocator, scope: *bash_mod.JobScope, base_opts: bash_mod.BashOptions, args: []const std.json.Value) ![]u8 {
     if (args.len != 1 or args[0] != .string) return error.InvalidJobArguments;
-    const Request = struct { command: []const u8, stdin: ?[]const u8, timeout_ms: ?u64, idle_timeout_ms: ?u64, background: bool };
-    const request = try std.json.parseFromSlice(Request, allocator, args[0].string, .{});
+    const request = try std.json.parseFromSlice(JobStartRequest, allocator, args[0].string, .{});
     defer request.deinit();
     var opts = base_opts;
     opts.stdin_data = request.value.stdin;
@@ -1470,8 +1442,9 @@ pub fn jobOperation(allocator: std.mem.Allocator, scope: *bash_mod.JobScope, met
         return job.tailJson(allocator, limit);
     }
     if (std.mem.eql(u8, method, "send")) {
-        if (args.len < 2 or args[1] != .string or (args.len > 2 and args[2] != .bool)) return error.InvalidJobInput;
-        try job.send(args[1].string, args.len > 2 and args[2].bool);
+        const data = stringArg(args, 1) orelse return error.InvalidJobInput;
+        if (args.len > 2 and args[2] != .bool) return error.InvalidJobInput;
+        try job.send(data, args.len > 2 and args[2].bool);
     } else if (std.mem.eql(u8, method, "kill")) {
         job.stop.store(true, .release);
         while (job.info().state == .running) {
@@ -1507,35 +1480,19 @@ fn encodeBashResultJson(allocator: std.mem.Allocator, res: tools_mod.BashResult)
     const clean_err = try event_log.sanitizeUtf8Alloc(allocator, res.stderr);
     defer allocator.free(clean_err);
 
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    var jw: std.json.Stringify = .{ .writer = &out.writer };
-    jw.beginObject() catch return error.OutOfMemory;
-    jw.objectField("exitCode") catch return error.OutOfMemory;
-    jw.write(res.exit_code) catch return error.OutOfMemory;
-    jw.objectField("timedOut") catch return error.OutOfMemory;
-    jw.write(res.timed_out) catch return error.OutOfMemory;
-    jw.objectField("timeoutReason") catch return error.OutOfMemory;
-    const reason_str: ?[]const u8 = if (res.timeout_reason) |r| r.name() else null;
-    jw.write(reason_str) catch return error.OutOfMemory;
-    jw.objectField("stdout") catch return error.OutOfMemory;
-    jw.write(clean_out) catch return error.OutOfMemory;
-    jw.objectField("stderr") catch return error.OutOfMemory;
-    jw.write(clean_err) catch return error.OutOfMemory;
-    jw.objectField("stdoutBytes") catch return error.OutOfMemory;
-    jw.write(res.stdout_bytes) catch return error.OutOfMemory;
-    jw.objectField("stderrBytes") catch return error.OutOfMemory;
-    jw.write(res.stderr_bytes) catch return error.OutOfMemory;
-    jw.objectField("stdoutTruncated") catch return error.OutOfMemory;
-    jw.write(res.stdout_truncated) catch return error.OutOfMemory;
-    jw.objectField("stderrTruncated") catch return error.OutOfMemory;
-    jw.write(res.stderr_truncated) catch return error.OutOfMemory;
-    jw.objectField("stdoutBlob") catch return error.OutOfMemory;
-    jw.write(res.stdout_blob) catch return error.OutOfMemory;
-    jw.objectField("stderrBlob") catch return error.OutOfMemory;
-    jw.write(res.stderr_blob) catch return error.OutOfMemory;
-    jw.endObject() catch return error.OutOfMemory;
-    return out.toOwnedSlice();
+    return std.json.Stringify.valueAlloc(allocator, .{
+        .exitCode = res.exit_code,
+        .timedOut = res.timed_out,
+        .timeoutReason = if (res.timeout_reason) |reason| reason.name() else null,
+        .stdout = clean_out,
+        .stderr = clean_err,
+        .stdoutBytes = res.stdout_bytes,
+        .stderrBytes = res.stderr_bytes,
+        .stdoutTruncated = res.stdout_truncated,
+        .stderrTruncated = res.stderr_truncated,
+        .stdoutBlob = res.stdout_blob,
+        .stderrBlob = res.stderr_blob,
+    }, .{});
 }
 
 fn formatMcpCommandLabel(allocator: std.mem.Allocator, server: []const u8, tool: []const u8, args_json: []const u8) error{OutOfMemory}![]u8 {
@@ -2341,6 +2298,26 @@ test "async codemode detects stalled Promises and cancels all in-flight child ca
     });
     try std.testing.expectError(error.Cancelled, err);
     try std.testing.expect(elapsedSince(io, started) < 2000);
+}
+
+test "background Bash rejects an invalid wait even when background takes precedence" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var jobs: bash_mod.JobScope = .{ .allocator = allocator, .io = io, .cancelled = &cancelled };
+    defer jobs.deinit();
+
+    const result = try execute(allocator, io,
+        \\ try {
+        \\   await bash('printf unexpected', {background: true, waitMs: -1, stdin: false});
+        \\ } catch (error) {
+        \\   return [error.name, error.message, jobs.list().length];
+        \\ }
+        \\ return ['unexpected success'];
+    , .{ .cancelled = &cancelled, .jobs = &jobs });
+    defer result.deinit(allocator);
+    try std.testing.expect(!result.failed);
+    try std.testing.expectEqualStrings("[\"TypeError\",\"bash opts.waitMs must be a non-negative number\",0]", result.value);
 }
 
 test "background Bash survives codemode calls, tails live output, and completes after stdin EOF" {

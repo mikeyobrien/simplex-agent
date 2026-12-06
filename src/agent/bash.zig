@@ -352,15 +352,16 @@ const RunningBash = struct {
     idle_ms: u64,
 };
 
-fn spawnArgv(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, opts: BashOptions, interactive: bool) !RunningBash {
-    const workspace = opts.workspace;
-    const spawn_cwd: std.process.Child.Cwd = if (opts.workspace_path) |path|
-        .{ .path = path }
-    else if (workspace) |ws|
-        (if (ws.handle != std.Io.Dir.cwd().handle) .{ .dir = ws } else .inherit)
-    else
-        .inherit;
+fn childCwd(opts: BashOptions) std.process.Child.Cwd {
+    if (opts.workspace_path) |path| return .{ .path = path };
+    if (opts.workspace) |workspace| {
+        if (workspace.handle != std.Io.Dir.cwd().handle) return .{ .dir = workspace };
+    }
+    return .inherit;
+}
 
+fn spawnArgv(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, opts: BashOptions, interactive: bool) !RunningBash {
+    const spawn_cwd = childCwd(opts);
     var child_env = try buildChildEnviron(allocator, opts.environ_map);
     defer child_env.deinit();
 
@@ -460,9 +461,7 @@ fn collectBash(
                 drain_deadline = std.Io.Clock.awake.now(io);
             }
             if (leader_exited or finishing) {
-                if (child.stdin) |file| file.close(io);
-                child.stdin = null;
-                if (job) |j| j.noteStdinClosed();
+                closeStdin(io, &child, job);
             }
             if (leader_exited and !stdout_open and !stderr_open) break;
         } else if ((!stdout_open and !stderr_open) or elapsedMsSince(io, drain_deadline.?) >= 100) break;
@@ -478,29 +477,7 @@ fn collectBash(
         if (ready == 0 and finishing) break;
         var had_activity = false;
         if (stdin_slot) |slot| {
-            const rev = poll_fds[slot].revents;
-            const fd = child.stdin.?.handle;
-            var close_stdin = (rev & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0;
-            if (!close_stdin and (rev & std.posix.POLL.OUT) != 0) {
-                if (job) |j| {
-                    had_activity = j.writeInput(fd, &close_stdin);
-                } else {
-                    const rc = writeStdin(fd, stdin_bytes[stdin_offset..]);
-                    if (rc > 0) {
-                        stdin_offset += @intCast(rc);
-                        had_activity = true;
-                        close_stdin = stdin_offset == stdin_bytes.len;
-                    } else if (rc < 0) {
-                        const err = std.posix.errno(rc);
-                        close_stdin = err != .AGAIN and err != .INTR;
-                    }
-                }
-            }
-            if (close_stdin) {
-                child.stdin.?.close(io);
-                child.stdin = null;
-                if (job) |j| j.noteStdinClosed();
-            }
+            had_activity = serviceStdin(io, &child, poll_fds[slot].revents, job, stdin_bytes, &stdin_offset);
         }
         if (stdout_slot) |slot| {
             if (pipeReady(poll_fds[slot])) {
@@ -526,6 +503,19 @@ fn collectBash(
         else => 1,
     };
 
+    return finishCapture(allocator, io, blob_workspace, &stdout_cap, &stderr_cap, exit_code, timeout_reason, stopped);
+}
+
+fn finishCapture(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    blob_workspace: ?std.Io.Dir,
+    stdout_cap: *StreamCapture,
+    stderr_cap: *StreamCapture,
+    exit_code: i32,
+    timeout_reason: ?TimeoutReason,
+    stopped: bool,
+) !BashResult {
     const stdout_done = try stdout_cap.finish(allocator, io, blob_workspace);
     errdefer {
         allocator.free(stdout_done.text);
@@ -551,6 +541,46 @@ fn collectBash(
         .killed = stopped,
         .timeout_reason = timeout_reason,
     };
+}
+
+fn serviceStdin(
+    io: std.Io,
+    child: *std.process.Child,
+    events: i16,
+    job: ?*Job,
+    stdin_bytes: []const u8,
+    stdin_offset: *usize,
+) bool {
+    if ((events & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
+        closeStdin(io, child, job);
+        return false;
+    }
+    if ((events & std.posix.POLL.OUT) == 0) return false;
+
+    const fd = child.stdin.?.handle;
+    if (job) |j| {
+        var close = false;
+        const wrote = j.writeInput(fd, &close);
+        if (close) closeStdin(io, child, job);
+        return wrote;
+    }
+    const rc = writeStdin(fd, stdin_bytes[stdin_offset.*..]);
+    if (rc > 0) {
+        stdin_offset.* += @intCast(rc);
+        if (stdin_offset.* == stdin_bytes.len) closeStdin(io, child, null);
+        return true;
+    }
+    if (rc < 0) {
+        const err = std.posix.errno(rc);
+        if (err != .AGAIN and err != .INTR) closeStdin(io, child, null);
+    }
+    return false;
+}
+
+fn closeStdin(io: std.Io, child: *std.process.Child, job: ?*Job) void {
+    if (child.stdin) |file| file.close(io);
+    child.stdin = null;
+    if (job) |j| j.noteStdinClosed();
 }
 
 fn drainPipe(
@@ -675,11 +705,7 @@ pub const JobScope = struct {
         }
         for (self.jobs.items) |job| {
             job.thread.join();
-            if (job.result) |result| result.deinit(self.allocator);
-            job.input.deinit(self.allocator);
-            if (job.owns_blob_workspace) job.opts.blob_workspace.?.close(self.io);
-            self.allocator.free(job.command);
-            self.allocator.destroy(job);
+            job.destroy();
         }
         self.jobs.deinit(self.allocator);
     }
@@ -699,30 +725,9 @@ pub const JobScope = struct {
         if (active >= 16) return error.TooManyJobs;
         try self.jobs.ensureUnusedCapacity(self.allocator, 1);
         if (self.first_id == null) self.first_id = next_job_ids.fetchAdd(max_jobs, .monotonic);
-        const job = try self.allocator.create(Job);
-        errdefer self.allocator.destroy(job);
-        const copied_command = try self.allocator.dupe(u8, command);
-        errdefer self.allocator.free(copied_command);
-        job.* = .{
-            .scope = self,
-            .command = copied_command,
-            .id = self.first_id.? + @as(u32, @intCast(self.jobs.items.len)),
-            .opts = opts,
-            .journal_call = journal_call,
-        };
-        if (opts.workspace_path != null and opts.blob_workspace == null) {
-            job.opts.blob_workspace = try std.Io.Dir.cwd().openDir(self.io, opts.workspace_path.?, .{});
-            job.owns_blob_workspace = true;
-        }
-        errdefer if (job.owns_blob_workspace) job.opts.blob_workspace.?.close(self.io);
-        job.opts.workspace_path = null;
-        job.opts.stdin_data = null;
-        job.opts.environ_map = null;
-        errdefer job.input.deinit(self.allocator);
-        if (opts.stdin_data) |data| {
-            try job.input.appendSlice(self.allocator, data);
-            job.close_requested = true;
-        }
+        const id = self.first_id.? + @as(u32, @intCast(self.jobs.items.len));
+        const job = try Job.prepare(self, id, command, opts, journal_call);
+        errdefer job.destroy();
         job.running = try spawnBash(self.allocator, self.io, command, opts, true);
         errdefer terminateProcessGroup(&job.running.child, self.io);
         job.thread = try std.Thread.spawn(.{}, Job.run, .{job});
@@ -805,6 +810,43 @@ pub const Job = struct {
     input_offset: usize = 0,
     stdout: Tail = .{},
     stderr: Tail = .{},
+
+    fn prepare(scope: *JobScope, id: u32, command: []const u8, opts: BashOptions, journal_call: ?event_log.Offset) !*Job {
+        const job = try scope.allocator.create(Job);
+        errdefer scope.allocator.destroy(job);
+        const copied_command = try scope.allocator.dupe(u8, command);
+        errdefer scope.allocator.free(copied_command);
+        job.* = .{
+            .scope = scope,
+            .command = copied_command,
+            .id = id,
+            .opts = opts,
+            .journal_call = journal_call,
+        };
+        if (opts.workspace_path != null and opts.blob_workspace == null) {
+            job.opts.blob_workspace = try std.Io.Dir.cwd().openDir(scope.io, opts.workspace_path.?, .{});
+            job.owns_blob_workspace = true;
+        }
+        errdefer if (job.owns_blob_workspace) job.opts.blob_workspace.?.close(scope.io);
+        job.opts.workspace_path = null;
+        job.opts.stdin_data = null;
+        job.opts.environ_map = null;
+        errdefer job.input.deinit(scope.allocator);
+        if (opts.stdin_data) |data| {
+            try job.input.appendSlice(scope.allocator, data);
+            job.close_requested = true;
+        }
+        return job;
+    }
+
+    fn destroy(self: *Job) void {
+        const allocator = self.scope.allocator;
+        if (self.result) |result| result.deinit(allocator);
+        self.input.deinit(allocator);
+        if (self.owns_blob_workspace) self.opts.blob_workspace.?.close(self.scope.io);
+        allocator.free(self.command);
+        allocator.destroy(self);
+    }
 
     fn run(self: *Job) void {
         const io = self.scope.io;
