@@ -1,4 +1,5 @@
 const std = @import("std");
+const ReasoningEffort = @import("../providers/provider.zig").ReasoningEffort;
 pub const isolation = @import("isolation.zig");
 
 const Allocator = std.mem.Allocator;
@@ -191,6 +192,8 @@ pub const CreateJobOptions = struct {
     isolation: IsolationMode = .shared,
     target: ?isolation.Target = null,
     boundary: ?isolation.Boundary.Spec = null,
+    model_name: []const u8 = "",
+    reasoning_effort: ?ReasoningEffort = null,
     now_ms: ?i64 = null,
 };
 
@@ -260,6 +263,8 @@ pub const WorkSnapshot = struct {
     isolation: IsolationMode = .shared,
     target: ?isolation.Target,
     boundary: isolation.Boundary,
+    model_name: []u8,
+    reasoning_effort: ?ReasoningEffort,
     worktree_path: []u8,
     branch_name: []u8,
     rev: u64,
@@ -279,6 +284,7 @@ pub const WorkSnapshot = struct {
         self.boundary.deinit(allocator);
         if (self.cwd) |cwd| allocator.free(cwd);
         if (self.repo_root) |root| allocator.free(root);
+        allocator.free(self.model_name);
         allocator.free(self.worktree_path);
         allocator.free(self.branch_name);
         for (self.events) |ev| ev.deinit(allocator);
@@ -579,7 +585,7 @@ const JobRecord = struct {
     target: ?isolation.Target,
     boundary: isolation.Boundary,
     model_name: []u8,
-    reasoning_effort: []u8,
+    reasoning_effort: ?ReasoningEffort,
     rev: u64 = 0,
     ack_rev: u64 = 0,
     turns: u32 = 0,
@@ -626,7 +632,6 @@ const JobRecord = struct {
         if (self.target) |target| target.deinit(allocator);
         self.boundary.deinit(allocator);
         allocator.free(self.model_name);
-        allocator.free(self.reasoning_effort);
         allocator.free(self.waiting_reason);
         allocator.free(self.blocker_text);
         allocator.free(self.last_progress);
@@ -1021,6 +1026,8 @@ pub const Store = struct {
         errdefer if (owned_target) |value| value.deinit(self.allocator);
         const boundary = try isolation.Boundary.init(boundary_spec, self.allocator);
         errdefer boundary.deinit(self.allocator);
+        const model_name = try self.allocator.dupe(u8, opts.model_name);
+        errdefer self.allocator.free(model_name);
         var rec = JobRecord{
             .id = owned_id,
             .numeric_id = numeric_id,
@@ -1034,8 +1041,8 @@ pub const Store = struct {
             .location = opts.location,
             .target = owned_target,
             .boundary = boundary,
-            .model_name = &.{},
-            .reasoning_effort = &.{},
+            .model_name = model_name,
+            .reasoning_effort = opts.reasoning_effort,
             .created_at_ms = now_ms,
             .updated_at_ms = now_ms,
             .last_contact_ms = now_ms,
@@ -1179,28 +1186,6 @@ pub const Store = struct {
         if (job.boundary.runtime) |runtime| runtime.deinit(self.allocator);
         job.boundary.runtime = null;
         job.boundary.status = .released;
-    }
-
-    pub fn setJobModel(self: *Store, id_or_handle: []const u8, model_name: []const u8, reasoning_effort: []const u8) !bool {
-        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-
-        const idx = self.findJobIndexLocked(id_or_handle) orelse return false;
-        const j = &self.jobs.items[idx];
-        const clean_model = try sanitizePublicText(self.allocator, model_name);
-        defer self.allocator.free(clean_model);
-        const clean_effort = try sanitizePublicText(self.allocator, reasoning_effort);
-        defer self.allocator.free(clean_effort);
-        if (std.mem.eql(u8, j.model_name, clean_model) and std.mem.eql(u8, j.reasoning_effort, clean_effort)) {
-            return true;
-        }
-        try replaceOwned(self.allocator, &j.model_name, clean_model);
-        try replaceOwned(self.allocator, &j.reasoning_effort, clean_effort);
-        j.updated_at_ms = self.nowMs();
-        try self.persistJobStateLocked(j);
-        self.bumpVersion();
-        return true;
     }
 
     pub fn cancelJob(self: *Store, id_or_handle: []const u8) ![]u8 {
@@ -1355,7 +1340,12 @@ pub const Store = struct {
         const boundary = try j.boundary.clone(self.allocator);
         errdefer boundary.deinit(self.allocator);
 
+        const model_name = try self.allocator.dupe(u8, j.model_name);
+        errdefer self.allocator.free(model_name);
+
         return .{
+            .model_name = model_name,
+            .reasoning_effort = j.reasoning_effort,
             .id = try self.allocator.dupe(u8, j.id),
             .numeric_id = j.numeric_id,
             .parent_id = if (j.parent_id) |p| try self.allocator.dupe(u8, p) else null,
@@ -1451,11 +1441,15 @@ pub const Store = struct {
 
                 const target = job.target;
                 const boundary = job.boundary.spec();
+                const model_name = job.model_name;
+                const effort = job.reasoning_effort;
                 for (specs) |spec| {
                     const child = try self.createJobLocked(.{
                         .parent_id = parent_id_copy,
                         .target = target,
                         .boundary = boundary,
+                        .model_name = model_name,
+                        .reasoning_effort = effort,
                         .title = spec.title,
                         .goal = spec.goal,
                         .recipient_kind = .delegation,
@@ -1892,7 +1886,7 @@ pub const Store = struct {
             .worktree_path = try self.allocator.dupe(u8, j.boundary.worktreePath()),
             .branch_name = try self.allocator.dupe(u8, j.boundary.branchName()),
             .model_name = try self.allocator.dupe(u8, j.model_name),
-            .reasoning_effort = try self.allocator.dupe(u8, j.reasoning_effort),
+            .reasoning_effort = try self.allocator.dupe(u8, if (j.reasoning_effort) |effort| effort.name() else ""),
             .recipient = try self.allocator.dupe(u8, recipientValue(j)),
             .recipient_label = try self.formatRecipientLabelLocked(j),
             .next_action = try self.allocator.dupe(u8, j.next_action),
@@ -2334,7 +2328,7 @@ pub const Store = struct {
                 .own_state = j.state,
                 .location = j.location,
                 .model_name = try self.allocator.dupe(u8, j.model_name),
-                .reasoning_effort = try self.allocator.dupe(u8, j.reasoning_effort),
+                .reasoning_effort = try self.allocator.dupe(u8, if (j.reasoning_effort) |effort| effort.name() else ""),
                 .recipient = try self.allocator.dupe(u8, recipientValue(j)),
                 .recipient_label = try self.formatRecipientLabelLocked(j),
                 .next_action = try self.allocator.dupe(u8, j.next_action),
@@ -2503,6 +2497,8 @@ pub const Store = struct {
             .location = @tagName(j.location),
             .target = j.target,
             .boundary = j.boundary.spec(),
+            .model_name = j.model_name,
+            .reasoning_effort = j.reasoning_effort,
             .created_at_ms = j.created_at_ms,
         });
     }
@@ -2529,8 +2525,6 @@ pub const Store = struct {
             .last_progress = j.last_progress,
             .outcome = j.outcome,
             .last_steer_text = j.last_steer_text,
-            .model_name = j.model_name,
-            .reasoning_effort = j.reasoning_effort,
         });
     }
 
@@ -2658,8 +2652,8 @@ pub const Store = struct {
                 .location = location,
                 .target = null,
                 .boundary = .{ .kind = boundary.value.kind, .profile = null },
-                .model_name = try self.allocator.dupe(u8, ""),
-                .reasoning_effort = try self.allocator.dupe(u8, ""),
+                .model_name = try self.allocator.dupe(u8, getString(obj, "model_name") orelse ""),
+                .reasoning_effort = if (getString(obj, "reasoning_effort")) |effort| ReasoningEffort.parse(effort) else null,
                 .created_at_ms = created_at_ms,
                 .updated_at_ms = created_at_ms,
                 .last_contact_ms = created_at_ms,
@@ -2776,8 +2770,6 @@ pub const Store = struct {
             if (getString(obj, "last_progress")) |v| try replaceOwned(self.allocator, &j.last_progress, v);
             if (getString(obj, "outcome")) |v| try replaceOwned(self.allocator, &j.outcome, v);
             if (getString(obj, "last_steer_text")) |v| try replaceOwned(self.allocator, &j.last_steer_text, v);
-            if (getString(obj, "model_name")) |v| try replaceOwned(self.allocator, &j.model_name, v);
-            if (getString(obj, "reasoning_effort")) |v| try replaceOwned(self.allocator, &j.reasoning_effort, v);
             return;
         }
 
@@ -3395,6 +3387,42 @@ test "schema 2 replays target and result evidence independently of the released 
     try std.testing.expectEqualStrings("sha256-a1b2", result.evidence[1].patch.digest);
     try std.testing.expectEqualStrings("build-log", result.evidence[2].artifact);
     try std.testing.expectEqual(.outcome, transcript.events[transcript.events.len - 1].kind);
+}
+
+test "split children replay the same pinned model and effort as the parent" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var store = try Store.open(allocator, io, tmp.dir);
+        defer store.deinit();
+        const created = try store.createJob(.{
+            .goal = "Split the work",
+            .model_name = "openai/vendor/pinned",
+            .reasoning_effort = .medium,
+        });
+        defer created.deinit(allocator);
+        const parent = (try store.claimNextQueued()).?;
+        defer parent.deinit(allocator);
+        try std.testing.expectEqualStrings("openai/vendor/pinned", parent.model_name);
+        try std.testing.expectEqual(.medium, parent.reasoning_effort);
+        try std.testing.expectEqual(.applied, try store.applyStepOutcome(parent.id, parent.rev, .{ .split = &.{
+            .{ .title = "One", .goal = "First part" },
+            .{ .title = "Two", .goal = "Second part" },
+        } }));
+        store.closeCleanly();
+    }
+    var replay = try Store.open(allocator, io, tmp.dir);
+    defer replay.deinit();
+    for ([_][]const u8{ "dlg_2", "dlg_3" }) |id| {
+        const child = (try replay.claimNextQueued()).?;
+        defer child.deinit(allocator);
+        try std.testing.expectEqualStrings(id, child.id);
+        try std.testing.expectEqualStrings("dlg_1", child.parent_id.?);
+        try std.testing.expectEqualStrings("openai/vendor/pinned", child.model_name);
+        try std.testing.expectEqual(.medium, child.reasoning_effort);
+    }
 }
 
 test "a versionless journal is rejected without translation or truncation" {

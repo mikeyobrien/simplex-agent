@@ -1,4 +1,6 @@
 const std = @import("std");
+const cli_mod = @import("../cli.zig");
+const config_mod = @import("../config.zig");
 const codemode_mod = @import("../agent/codemode.zig");
 const instructions = @import("../instructions.zig");
 const ToolContext = @import("tool_context.zig");
@@ -11,6 +13,8 @@ const wake_pipe_mod = @import("../tui/wake_pipe.zig");
 
 const Allocator = std.mem.Allocator;
 const ChatProvider = provider_mod.ChatProvider;
+const ModelRef = config_mod.ModelRef;
+const ReasoningEffort = provider_mod.ReasoningEffort;
 const ChildSpec = store_mod.ChildSpec;
 const DelegationBridge = codemode_mod.DelegationBridge;
 const DelegationCallResult = codemode_mod.DelegationCallResult;
@@ -38,6 +42,7 @@ pub const foreground_system_prompt =
     "You can also use recipient: 'delegation' (alias 'job') with recipientDelegationId set to that ID. " ++
     "Use cwd to target a different directory (absolute or relative to the launch directory); omit it to work in the launch directory. " ++
     "Use isolation: 'worktree' for parallel code-editing delegations so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'readonly' for advisory audits (not enforced). " ++
+    "Workers inherit the foreground model and effort unless you specify model: 'provider/model' or thinking: 'high' (reasoning effort, not display). Use delegate.models({ provider }) to find exact IDs and accepted effort options. agy workers are not available yet; specify a native model when delegating from agy. " ++
     "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.done(id) (for contact_lost, failed, or paused delegations), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
     "Report delegation_ready results in your final response with their exact [[delegation:id]] reference. Ready delegations clear only after that report is displayed. Use delegate.steer(id, instruction) for rework. Report delegation_failed without hiding it. Worker questions appear directly for the user; never infer or submit approval. " ++
     "Cite delegations in prose using exact [[delegation:<id>]] tokens (never inside code spans when linking, never fabricate IDs). " ++
@@ -52,20 +57,29 @@ pub const worker_system_prompt =
     "Never output private reasoning, raw provider payloads, or unfiltered terminal escapes; do not perform unauthorized edits.";
 
 pub const RunnerOptions = struct {
-    provider: ChatProvider,
-    model_name: []const u8 = "",
+    provider: ?ChatProvider = null,
+    native_workers: ?cli_mod.NativeWorkers = null,
     workspace: ?std.Io.Dir = null,
     default_cwd: ?[]const u8 = null,
     assistant_dir: ?std.Io.Dir = null,
     environ_map: ?*const std.process.Environ.Map = null,
     mcp: ?*mcp_manager.Manager = null,
-    reasoning_effort: ?provider_mod.ReasoningEffort = null,
     max_workers: usize = default_max_workers,
     foreground_budget_ms: u64 = default_foreground_budget_ms,
     max_transient_retries: usize = default_max_transient_retries,
     transient_retry_base_ms: u64 = default_transient_retry_base_ms,
     stale_contact_ms: i64 = default_stale_contact_ms,
     provider_request_timeout_ms: i64 = default_provider_request_timeout_ms,
+};
+
+const Selection = struct {
+    model: []u8 = &.{},
+    effort: ?ReasoningEffort = null,
+};
+
+const Overrides = struct {
+    model: ?ModelRef = null,
+    effort: ?ReasoningEffort = null,
 };
 
 const ActiveJobSlot = struct {
@@ -528,9 +542,10 @@ pub const Orchestrator = struct {
     running_threads: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     active_jobs_mutex: Io.Mutex = .init,
     active_jobs: std.ArrayList(ActiveJobSlot) = .empty,
-    provider_mutex: Io.Mutex = .init,
-    model_name_owned: ?[]u8 = null,
-    serialize_provider_calls: bool = false,
+    selection_mutex: Io.Mutex = .init,
+    native_selection: Selection = .{},
+    acp_selection: Selection = .{},
+    foreground_uses_acp: bool = false,
 
     pub fn init(allocator: Allocator, io: Io, assistant_dir: std.Io.Dir, options: RunnerOptions) !Orchestrator {
         var opts = options;
@@ -557,7 +572,8 @@ pub const Orchestrator = struct {
         self.store.closeCleanly();
         self.store.deinit();
         self.wake_pipe.deinit();
-        if (self.model_name_owned) |m| self.allocator.free(m);
+        self.allocator.free(self.native_selection.model);
+        self.allocator.free(self.acp_selection.model);
         self.active_jobs.deinit(self.allocator);
         self.threads.deinit(self.allocator);
     }
@@ -625,31 +641,47 @@ pub const Orchestrator = struct {
         return stale_ids.len;
     }
 
-    pub fn setProvider(self: *Orchestrator, provider: ChatProvider) void {
-        self.provider_mutex.lockUncancelable(self.io);
-        defer self.provider_mutex.unlock(self.io);
-        self.opts.provider = provider;
+    pub fn publishNativeSelection(self: *Orchestrator, model: ?ModelRef, effort: ?ReasoningEffort) Allocator.Error!void {
+        const qualified: []u8 = if (model) |ref| try ref.allocQualified(self.allocator) else &.{};
+        self.selection_mutex.lockUncancelable(self.io);
+        defer self.selection_mutex.unlock(self.io);
+        self.allocator.free(self.native_selection.model);
+        self.native_selection = .{ .model = qualified, .effort = effort };
+        self.foreground_uses_acp = false;
     }
 
-    pub fn setReasoningEffort(self: *Orchestrator, effort: ?provider_mod.ReasoningEffort) void {
-        self.provider_mutex.lockUncancelable(self.io);
-        defer self.provider_mutex.unlock(self.io);
-        self.opts.reasoning_effort = effort;
+    pub fn publishNativeEffort(self: *Orchestrator, effort: ?ReasoningEffort) void {
+        self.selection_mutex.lockUncancelable(self.io);
+        defer self.selection_mutex.unlock(self.io);
+        self.native_selection.effort = effort;
     }
 
-    pub fn setModelName(self: *Orchestrator, name: []const u8) void {
-        self.provider_mutex.lockUncancelable(self.io);
-        defer self.provider_mutex.unlock(self.io);
-        const dup = self.allocator.dupe(u8, name) catch return;
-        if (self.model_name_owned) |old| self.allocator.free(old);
-        self.model_name_owned = dup;
+    pub fn publishAcpSelection(ctx: *anyopaque, model: []const u8, effort: ?[]const u8) Allocator.Error!void {
+        const self: *Orchestrator = @ptrCast(@alignCast(ctx));
+        const qualified = try (ModelRef{ .provider = .agy, .model = model }).allocQualified(self.allocator);
+        self.selection_mutex.lockUncancelable(self.io);
+        defer self.selection_mutex.unlock(self.io);
+        self.allocator.free(self.acp_selection.model);
+        self.acp_selection = .{
+            .model = qualified,
+            .effort = if (effort) |value| ReasoningEffort.parse(value) else null,
+        };
     }
 
-    fn currentModelNameAlloc(self: *Orchestrator) Allocator.Error![]u8 {
-        self.provider_mutex.lockUncancelable(self.io);
-        defer self.provider_mutex.unlock(self.io);
-        const src = self.model_name_owned orelse self.opts.model_name;
-        return self.allocator.dupe(u8, src);
+    pub fn useAcpSelection(self: *Orchestrator) void {
+        self.selection_mutex.lockUncancelable(self.io);
+        defer self.selection_mutex.unlock(self.io);
+        self.foreground_uses_acp = true;
+    }
+
+    fn foregroundSelection(self: *Orchestrator, overrides: Overrides) Allocator.Error!Selection {
+        self.selection_mutex.lockUncancelable(self.io);
+        defer self.selection_mutex.unlock(self.io);
+        const selection = if (self.foreground_uses_acp) self.acp_selection else self.native_selection;
+        return .{
+            .model = if (overrides.model) |model| try model.allocQualified(self.allocator) else try self.allocator.dupe(u8, selection.model),
+            .effort = overrides.effort orelse selection.effort,
+        };
     }
 
     pub fn wakeFd(self: *const Orchestrator) ?std.posix.fd_t {
@@ -755,6 +787,9 @@ pub const Orchestrator = struct {
         method: []const u8,
         args: []const std.json.Value,
     ) error{OutOfMemory}!DelegationCallResult {
+        if (std.mem.eql(u8, method, "models")) {
+            return self.handleDelegateModels(allocator, args);
+        }
         _ = self.store.refreshObserver() catch {};
         if (std.mem.eql(u8, method, "start")) {
             return self.handleDelegateStart(allocator, args);
@@ -783,11 +818,24 @@ pub const Orchestrator = struct {
         return .{ .err = .{ .message = try allocator.dupe(u8, "unknown delegate method") } };
     }
 
+    fn handleDelegateModels(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) Allocator.Error!DelegationCallResult {
+        const provider = codemode_mod.parseDelegationModelFilter(args) catch {
+            return .{ .err = .{
+                .message = try allocator.dupe(u8, "delegate.models({ provider? }) accepts agy, bedrock, chatgpt, or openai"),
+                .is_type_error = true,
+            } };
+        };
+        const models = if (self.opts.native_workers) |native| try native.listModels(allocator, self.io, provider) else &.{};
+        defer cli_mod.NativeWorkers.freeModels(allocator, models);
+        return .{ .json = try std.json.Stringify.valueAlloc(allocator, models, .{}) };
+    }
+
     fn handleDelegateStart(self: *Orchestrator, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
         if (args.len < 1) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start(optsOrGoal) requires a goal string or options object"), .is_type_error = true } };
         }
         var opts: store_mod.CreateJobOptions = .{ .goal = "" };
+        var overrides: Overrides = .{};
         switch (args[0]) {
             .string => |s| opts.goal = s,
             .object => |obj| {
@@ -798,6 +846,17 @@ pub const Orchestrator = struct {
                     return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start goal must be a string"), .is_type_error = true } };
                 }
                 opts.goal = gv.string;
+                if (obj.contains("provider")) return delegateStartTypeError(allocator, "specify the provider in model: 'provider/model'");
+                if (obj.get("model")) |value| {
+                    overrides.model = codemode_mod.parseDelegationModel(value) orelse
+                        return delegateStartTypeError(allocator, "model must be an exact provider/model ID from delegate.models()");
+                }
+                if (obj.get("thinking")) |value| {
+                    overrides.effort = if (value == .string) ReasoningEffort.parse(value.string) else null;
+                    if (overrides.effort == null) {
+                        return delegateStartTypeError(allocator, "thinking is a reasoning effort: use none, minimal, low, medium, high, or max (not a display toggle)");
+                    }
+                }
                 if (obj.get("title")) |tv| {
                     if (tv == .string) opts.title = tv.string;
                 }
@@ -849,7 +908,7 @@ pub const Orchestrator = struct {
         if (std.mem.trim(u8, opts.goal, " \t\r\n").len == 0) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start goal must not be empty"), .is_type_error = true } };
         }
-        const created = self.createForegroundJob(opts) catch |err| switch (err) {
+        const created = self.createJobWithOverrides(opts, overrides) catch |err| switch (err) {
             error.BoundaryUnavailable => return .{ .err = .{ .message = try unavailableBoundaryMessage(allocator, opts.boundary.?) } },
             error.DelegationTargetUnavailable => return delegateStartTypeError(allocator, "cwd must name an accessible directory"),
             error.DelegationTargetUnresolved => return delegateStartTypeError(allocator, "could not resolve cwd to an absolute path"),
@@ -860,7 +919,10 @@ pub const Orchestrator = struct {
                 .message = try std.fmt.allocPrint(allocator, "unknown recipient '{s}': use 'main_thread', 'user', or an existing delegation ID", .{opts.recipient_job_id.?}),
                 .is_type_error = true,
             } },
-            else => return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "delegate.start failed: {s}", .{@errorName(err)}) } },
+            else => {
+                const message = workerSelectionError(err) orelse @errorName(err);
+                return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "delegate.start failed: {s}", .{message}) } };
+            },
         };
         defer created.deinit(self.allocator);
 
@@ -1077,7 +1139,7 @@ pub const Orchestrator = struct {
 
         self.runWorkSnapshot(snap) catch |err| {
             if (self.shutdown.load(.acquire)) return false;
-            const msg = try std.fmt.allocPrint(self.allocator, "Worker failed ({s}).", .{@errorName(err)});
+            const msg = try std.fmt.allocPrint(self.allocator, "Worker failed: {s}", .{workerSelectionError(err) orelse @errorName(err)});
             defer self.allocator.free(msg);
             _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
         };
@@ -1086,8 +1148,38 @@ pub const Orchestrator = struct {
     }
 
     pub fn createForegroundJob(self: *Orchestrator, options: store_mod.CreateJobOptions) !store_mod.AuthorizedRef {
+        return self.createJobWithOverrides(options, .{});
+    }
+
+    pub fn workerSelectionError(err: anyerror) ?[]const u8 {
+        return switch (err) {
+            error.NoWorkerModel => "No foreground model is selected. Use /model <provider/model> or choose an explicit model from delegate.models().",
+            error.AcpWorkersUnavailable => "agy delegation workers are not available yet. Use delegate.models() to find a native model and pass it as model: 'provider/model'.",
+            error.WorkerModelNotAdvertised => "The exact model ID is not advertised by this provider. Choose an ID from delegate.models({ provider }).",
+            error.WorkerCatalogUnavailable => "Could not verify the model in the provider catalog. Check credentials and connectivity, then try delegate.models({ provider }).",
+            error.WorkerEffortUnavailable => "This worker backend does not expose reasoning effort overrides for this model. Omit thinking or pick a model with thinking options in delegate.models().",
+            error.MissingRegion => "Bedrock requires a region. Set AWS_REGION or use /config set region <region>.",
+            error.MissingBaseUrl => "OpenAI-compatible workers need an endpoint. Set OPENAI_API_KEY or use /config set base_url <url>.",
+            error.NotLoggedIn => "ChatGPT workers require authentication. Run /login first.",
+            else => null,
+        };
+    }
+
+    fn createJobWithOverrides(self: *Orchestrator, options: store_mod.CreateJobOptions, overrides: Overrides) !store_mod.AuthorizedRef {
+        if (!self.isSchedulerOwner()) return error.OrchestratorReadOnly;
         try ToolContext.Backend.checkAvailable(options.boundary orelse .{ .kind = options.isolation });
+        const selection = try self.foregroundSelection(overrides);
+        defer self.allocator.free(selection.model);
+        if (self.opts.native_workers) |native| {
+            const model = ModelRef.parse(selection.model) orelse return error.NoWorkerModel;
+            if (model.provider == .agy) return error.AcpWorkersUnavailable;
+            try native.preflight(self.allocator, self.io, model, overrides.model != null, overrides.effort != null);
+        } else if (overrides.model != null) {
+            return error.WorkerCatalogUnavailable;
+        }
         var opts = options;
+        opts.model_name = selection.model;
+        opts.reasoning_effort = selection.effort;
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const cwd = opts.cwd orelse self.opts.default_cwd orelse ".";
         const launch_dir = self.opts.workspace orelse std.Io.Dir.cwd();
@@ -1184,6 +1276,14 @@ pub const Orchestrator = struct {
         var tool_context = backend.attach(snap.target, prepared) catch |err| return self.failBoundary(snap, err);
         defer _ = tool_context.teardown();
 
+        var native = if (self.opts.native_workers) |factory| blk: {
+            const model = ModelRef.parse(snap.model_name) orelse return error.NoWorkerModel;
+            if (model.provider == .agy) return error.AcpWorkersUnavailable;
+            break :blk try factory.initProvider(self.allocator, self.io, model);
+        } else null;
+        defer if (native) |*active| active.deinit();
+        const provider = if (native) |*active| active.chatProvider() else self.opts.provider orelse return error.NoWorkerModel;
+
         var messages: std.ArrayList(OwnedWorkerMessage) = .empty;
         defer {
             for (messages.items) |m| m.deinit(self.allocator);
@@ -1230,13 +1330,9 @@ pub const Orchestrator = struct {
             defer self.allocator.free(wire);
             for (messages.items, 0..) |m, i| wire[i] = m.asWire();
 
-            const step_effort = self.currentReasoningEffort();
+            const step_effort = snap.reasoning_effort;
             const effort_name: []const u8 = if (step_effort) |e| e.name() else "";
-            const configured_model = try self.currentModelNameAlloc();
-            defer self.allocator.free(configured_model);
-            if (configured_model.len > 0 or effort_name.len > 0) {
-                _ = self.store.setJobModel(snap.id, configured_model, effort_name) catch {};
-            }
+            const configured_model = snap.model_name;
             const thinking_note = if (configured_model.len > 0 and effort_name.len > 0)
                 try std.fmt.allocPrint(self.allocator, "Thinking ({s} · {s})…", .{ configured_model, effort_name })
             else if (configured_model.len > 0)
@@ -1250,7 +1346,7 @@ pub const Orchestrator = struct {
             self.signalWake();
 
             var err_detail = provider_mod.ErrorDetail{};
-            const resp = self.completeProviderBounded(snap, &job_cancel, .{
+            const resp = self.completeProviderBounded(provider, snap, &job_cancel, .{
                 .messages = wire,
                 .tools = tools_mod.toolsForMode(.compact),
                 .reasoning_effort = step_effort,
@@ -1310,9 +1406,6 @@ pub const Orchestrator = struct {
                 return;
             }
             transient_retries = 0;
-            if (resp.model.len > 0) {
-                _ = self.store.setJobModel(snap.id, resp.model, effort_name) catch {};
-            }
 
             if (resp.tool_calls.len == 0) {
                 try self.applyPlainReply(snap, &tool_context, resp.text);
@@ -1475,13 +1568,14 @@ pub const Orchestrator = struct {
 
     fn completeProviderBounded(
         self: *Orchestrator,
+        provider: ChatProvider,
         snap: WorkSnapshot,
         job_cancel: *const std.atomic.Value(bool),
         request: provider_mod.ChatRequest,
     ) (provider_mod.ChatProvider.Error || error{ WorkerInterrupted, WorkerProviderTimeout, ConcurrencyUnavailable })!provider_mod.ChatResponse {
         const deadline = Io.Clock.awake.now(self.io).toMilliseconds() + self.opts.provider_request_timeout_ms;
         var done: Io.Event = .unset;
-        var future = try self.io.concurrent(completeProvider, .{ self, request, &done });
+        var future = try self.io.concurrent(completeProvider, .{ self, provider, request, &done });
         errdefer if (future.cancel(self.io)) |resp| resp.deinit(self.allocator) else |_| {};
         while (true) {
             if (self.shutdown.load(.acquire) or job_cancel.load(.acquire) or !self.store.isRevCurrent(snap.id, snap.rev)) {
@@ -1497,23 +1591,9 @@ pub const Orchestrator = struct {
         }
     }
 
-    fn completeProvider(self: *Orchestrator, request: provider_mod.ChatRequest, done: *Io.Event) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+    fn completeProvider(self: *Orchestrator, provider: ChatProvider, request: provider_mod.ChatRequest, done: *Io.Event) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
         defer done.set(self.io);
-        if (self.serialize_provider_calls) {
-            self.provider_mutex.lock(self.io) catch return error.Cancelled;
-            defer self.provider_mutex.unlock(self.io);
-            return self.opts.provider.complete(self.allocator, self.io, request);
-        }
-        self.provider_mutex.lockUncancelable(self.io);
-        const provider = self.opts.provider;
-        self.provider_mutex.unlock(self.io);
         return provider.complete(self.allocator, self.io, request);
-    }
-
-    fn currentReasoningEffort(self: *Orchestrator) ?provider_mod.ReasoningEffort {
-        self.provider_mutex.lockUncancelable(self.io);
-        defer self.provider_mutex.unlock(self.io);
-        return self.opts.reasoning_effort;
     }
 
     fn applyOwnedWorkerOutcome(self: *Orchestrator, snap: WorkSnapshot, ctx: *ToolContext, outcome: WorkerActionState.OwnedStepOutcome) !void {
@@ -2318,7 +2398,9 @@ test "silent provider stream reports a timeout and frees the worker before conta
         if (Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
         try io.sleep(.fromMilliseconds(10), .awake);
     }
-    orch.setProvider(scripted.chatProvider());
+    orch.stopWorkers();
+    orch.opts.provider = scripted.chatProvider();
+    try orch.startWorkers();
     const next = try orch.store.createJob(.{ .title = "Next job", .goal = "Use same worker" });
     defer next.deinit(allocator);
     const next_deadline = Io.Clock.awake.now(io).toMilliseconds() + 5000;

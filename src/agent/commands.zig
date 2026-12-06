@@ -769,7 +769,7 @@ fn executeEffortCommand(ctx: Context, arg: EffortArg) error{OutOfMemory}!void {
     const label = eff.name();
     if (ctx.session.use_acp) {
         if (ctx.session.acp) |acp| {
-            if (arg != .show) acp.setEffort(label) catch {};
+            if (arg != .show) try acp.setEffort(label);
             const raw_active = acp.effortName() orelse label;
             const active = if (ReasoningEffort.parse(raw_active)) |parsed_eff| parsed_eff.name() else raw_active;
             ctx.app.setEffortLabel(active);
@@ -781,11 +781,9 @@ fn executeEffortCommand(ctx: Context, arg: EffortArg) error{OutOfMemory}!void {
             return;
         }
     }
-    if (ctx.session.acp) |acp| {
-        acp.setEffort(label) catch {};
-    }
-    if (ctx.orchestrator) |orch| {
-        orch.setReasoningEffort(ctx.session.reasoning_effort);
+    if (arg != .show) {
+        if (ctx.session.acp) |acp| try acp.setEffort(label);
+        if (ctx.orchestrator) |orch| orch.publishNativeEffort(ctx.session.reasoning_effort);
     }
     ctx.app.setEffortLabel(label);
     try appendFormatted(ctx, "Effort: {s}", .{label});
@@ -1177,7 +1175,7 @@ fn executeDelegateCommand(ctx: Context, goal: []const u8) error{OutOfMemory}!voi
         if (err == error.OrchestratorReadOnly) {
             return ctx.app.appendEntry(.literal, "The active Assistant session owns this state directory; this session is read-only for delegations.");
         }
-        try appendFormatted(ctx, "Could not create delegation: {s}", .{@errorName(err)});
+        try appendFormatted(ctx, "Could not create delegation: {s}", .{orchestrator_runner.Orchestrator.workerSelectionError(err) orelse @errorName(err)});
         return;
     };
     defer created.deinit(orch.store.allocator);
@@ -1595,13 +1593,10 @@ fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) e
         .tool_card_lines => ctx.app.setToolReasoningLines(if (maybe_value) |val| config_mod.parseToolCardLines(val) else null),
         .thinking => ctx.app.setShowReasoning(if (maybe_value) |val| (config_mod.parseBoolSetting(val) orelse false) else false),
         .show_tools => ctx.app.setShowTools(if (maybe_value) |val| (config_mod.parseBoolSetting(val) orelse false) else false),
-        .effort => {
-            ctx.session.reasoning_effort = if (maybe_value) |val| switch (config_mod.parseEffortSetting(val)) {
-                .level => |effort| effort,
-                .default, .invalid => config_mod.default_effort,
-            } else config_mod.default_effort;
-            ctx.app.setEffortLabel((ctx.session.reasoning_effort orelse config_mod.default_effort).name());
-        },
+        .effort => try executeEffortCommand(ctx, if (maybe_value) |val| switch (config_mod.parseEffortSetting(val)) {
+            .level => |effort| .{ .level = effort },
+            .default, .invalid => .default,
+        } else .default),
         .model => {
             if (maybe_value) |val| {
                 if (ctx.set_model) |model_setter| {

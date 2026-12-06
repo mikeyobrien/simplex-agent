@@ -352,7 +352,7 @@ pub const App = struct {
     exit_armed: bool = false,
     cwd_label: ?[]u8 = null,
     model_label: ?[]u8 = null,
-    effort_label: ?[]const u8 = null,
+    effort_label: ?[]u8 = null,
     meta_revision: u64 = 0,
     spinner_revision: u64 = 0,
     composer: Composer = .{},
@@ -414,6 +414,7 @@ pub const App = struct {
         if (self.work_row_text) |wr| self.allocator.free(wr);
         if (self.cwd_label) |label| self.allocator.free(label);
         if (self.model_label) |label| self.allocator.free(label);
+        if (self.effort_label) |label| self.allocator.free(label);
         self.clearImages();
         self.pending_images.deinit(self.allocator);
         self.composer.deinit(self.allocator);
@@ -599,7 +600,9 @@ pub const App = struct {
             null;
         if (self.effort_label == null and next == null) return;
         if (self.effort_label != null and next != null and std.mem.eql(u8, self.effort_label.?, next.?)) return;
-        self.effort_label = next;
+        const owned = if (next) |label| self.allocator.dupe(u8, label) catch return else null;
+        if (self.effort_label) |old| self.allocator.free(old);
+        self.effort_label = owned;
         self.meta_revision += 1;
     }
 

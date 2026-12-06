@@ -239,7 +239,7 @@ const Runtime = struct {
                     try self.app.setModelLabel(self.currentModelName());
                     if (self.session.use_acp) {
                         if (self.acp_client) |acp| {
-                            if (acp.effortName()) |eff| self.app.setEffortLabel(eff);
+                            self.app.setEffortLabel(acp.effortName());
                         }
                     }
                     outcome.dirty = true;
@@ -944,19 +944,7 @@ const Runtime = struct {
             const acp = self.acp_client orelse return error.Unavailable;
             try acp.connect();
             try acp.setModel(model.model);
-            if (self.orchestrator) |orch| {
-                if (self.active_provider) |active| {
-                    if (!active.isReady()) {
-                        const raw_pref = if (self.loaded_config) |cfg| cfg.model else null;
-                        const pref = if (config_mod.ModelRef.parse(raw_pref orelse "")) |ref| ref.model else null;
-                        const resolved = if (self.environ_map) |env|
-                            try active.resolveWorkerModel(self.allocator, env, pref)
-                        else
-                            try active.ensureDefaultModel(self.allocator, pref);
-                        if (resolved) orch.setModelName(active.displayModelLabel());
-                    }
-                }
-            }
+            if (self.orchestrator) |orch| orch.useAcpSelection();
             self.session.use_acp = true;
             self.session.provider_name = "agy";
             if (acp.effortName()) |eff| self.app.setEffortLabel(eff);
@@ -977,9 +965,8 @@ const Runtime = struct {
                 active.deinit();
                 active.* = replacement;
                 self.provider = active.chatProvider();
-                if (self.orchestrator) |orch| orch.setProvider(self.provider);
             }
-            if (self.orchestrator) |orch| orch.setModelName(active.displayModelLabel());
+            if (self.orchestrator) |orch| try orch.publishNativeSelection(model, self.session.reasoning_effort);
             self.session.use_acp = false;
             self.session.provider_name = active.providerName();
             self.app.setEffortLabel(if (self.session.reasoning_effort) |eff| eff.name() else null);
@@ -1293,11 +1280,6 @@ pub fn main(init: std.process.Init) !u8 {
     const self_exe = std.process.executablePathAlloc(io, allocator) catch null;
     defer if (self_exe) |p| allocator.free(p);
 
-    if (assistant_mode and wants_agy) {
-        const preferred = if (config_mod.ModelRef.parse(loaded_config.model orelse "")) |ref| ref.model else null;
-        _ = try active_provider.resolveWorkerModel(allocator, init.environ_map, preferred);
-    }
-
     const configured_workspace_dir = if (assistant_mode) blk: {
         const path = loaded_config.assistant_workspace orelse break :blk null;
         if (std.fs.path.isAbsolute(path)) {
@@ -1356,12 +1338,15 @@ pub fn main(init: std.process.Init) !u8 {
 
     var maybe_orchestrator: ?orchestrator_runner_mod.Orchestrator = if (assistant_mode)
         try orchestrator_runner_mod.Orchestrator.init(allocator, io, assistant_dir.?, .{
-            .provider = provider,
-            .model_name = active_provider.displayModelLabel(),
+            .native_workers = .{
+                .environ_map = init.environ_map,
+                .global_dir = global_dir,
+                .auth_path = auth_path,
+                .region_override = chat_flags.region,
+            },
             .workspace = .cwd(),
             .environ_map = init.environ_map,
             .default_cwd = cwd_path,
-            .reasoning_effort = opts.effort,
         })
     else
         null;
@@ -1389,6 +1374,7 @@ pub fn main(init: std.process.Init) !u8 {
         .system_prompt_append = if (assistant_mode) instruction_prompt else mcp_inventory,
         .ensure_agent_profile = true,
         .delegation_bridge = if (maybe_orchestrator) |*orch| orch.foregroundBridge() else null,
+        .config_observer = if (maybe_orchestrator) |*orch| .{ .ctx = orch, .onApplied = orchestrator_runner_mod.Orchestrator.publishAcpSelection } else null,
     });
     defer acp_client.deinit();
     acp_client.setEffort(opts.effort.name()) catch {};
@@ -1446,6 +1432,11 @@ pub fn main(init: std.process.Init) !u8 {
     session.acp = &acp_client;
     session.use_acp = wants_agy;
     if (maybe_orchestrator) |*orch| {
+        if (wants_agy) {
+            orch.useAcpSelection();
+        } else {
+            try orch.publishNativeSelection(if (active_provider.isReady()) model else null, session.reasoning_effort);
+        }
         app.attachDelegationStore(&orch.store);
         app.setProjectWakeFd(orch.wake_pipe.write_fd);
         if (!orch.isSchedulerOwner()) {
@@ -1572,6 +1563,171 @@ pub fn main(init: std.process.Init) !u8 {
         std.process.exit(0);
     }
     return 0;
+}
+
+test "slash model and effort changes leave queued and steered workers pinned across provider retries" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Endpoint = struct {
+        fn serve(server: *std.Io.net.Server, expected: []const [2][]const u8) !void {
+            for (expected, 0..) |tuple, index| {
+                const stream = try server.accept(io);
+                defer stream.close(io);
+                var read_buf: [8192]u8 = undefined;
+                var write_buf: [2048]u8 = undefined;
+                var reader = stream.reader(io, &read_buf);
+                var writer = stream.writer(io, &write_buf);
+                var http = std.http.Server.init(&reader.interface, &writer.interface);
+                var request = try http.receiveHead();
+                try std.testing.expectEqualStrings("/v1/chat/completions", request.head.target);
+                var body_buf: [4096]u8 = undefined;
+                const body = try request.readerExpectNone(&body_buf).allocRemaining(allocator, .limited(32 * 1024));
+                defer allocator.free(body);
+                const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+                defer parsed.deinit();
+                try std.testing.expectEqualStrings(tuple[0], parsed.value.object.get("model").?.string);
+                try std.testing.expectEqualStrings(tuple[1], parsed.value.object.get("reasoning_effort").?.string);
+                if (index == 0) {
+                    try request.respond("{}", .{ .status = .service_unavailable, .keep_alive = false });
+                } else {
+                    try request.respond(
+                        \\{"model":"response-alias","choices":[{"message":{"role":"assistant","content":"Completed"},"finish_reason":"stop"}]}
+                    , .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+                }
+            }
+        }
+    };
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var endpoint = try addr.listen(io, .{ .reuse_address = true });
+    defer endpoint.deinit(io);
+    var url_buf: [80]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1", .{endpoint.socket.address.getPort()});
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_BASE_URL", url);
+    try env.put("SIMPLEX_WORKER_MODEL", "must-not-be-used");
+    const cfg: config_mod.LoadedConfig = .{};
+    var active = try cli_mod.initNativeProvider(allocator, io, &env, &cfg, null, .openai, "vendor/a", null);
+    defer active.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var orch = try orchestrator_runner_mod.Orchestrator.init(allocator, io, tmp.dir, .{
+        .native_workers = .{ .environ_map = &env },
+        .transient_retry_base_ms = 1,
+        .provider_request_timeout_ms = 2000,
+    });
+    defer orch.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setShowReasoning(true);
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 20, .cols = 80 },
+        .last_spinner_ms = 0,
+        .provider = active.chatProvider(),
+        .active_provider = &active,
+        .orchestrator = &orch,
+        .environ_map = &env,
+    };
+    for ([_][]const u8{
+        "/model openai/vendor/a",
+        "/effort low",
+        "/delegate First job",
+        "/model openai/vendor/b",
+        "/effort high",
+        "/delegate Second job",
+        "/thinking off",
+        "/steer #1 Revised goal",
+    }) |command| {
+        try std.testing.expect(try commands_mod.tryExecute(runtime.buildCommandContext(), command) == .handled);
+    }
+    try std.testing.expect(!app.show_reasoning);
+    for ([_][]const u8{ "dlg_1", "dlg_2" }, [_][]const u8{ "openai/vendor/a", "openai/vendor/b" }, [_][]const u8{ "low", "high" }) |id, model, effort| {
+        const queued = (try orch.store.snapshotTranscript(id)).?;
+        defer queued.deinit(allocator);
+        try std.testing.expectEqualStrings(model, queued.model_name);
+        try std.testing.expectEqualStrings(effort, queued.reasoning_effort);
+    }
+    const Catalog = struct {
+        fn serve(server: *std.Io.net.Server) !void {
+            for (0..3) |_| {
+                const stream = try server.accept(io);
+                defer stream.close(io);
+                var read_buf: [2048]u8 = undefined;
+                var write_buf: [2048]u8 = undefined;
+                var reader = stream.reader(io, &read_buf);
+                var writer = stream.writer(io, &write_buf);
+                var http = std.http.Server.init(&reader.interface, &writer.interface);
+                var request = try http.receiveHead();
+                try std.testing.expectEqual(.GET, request.head.method);
+                try std.testing.expectEqualStrings("/v1/models", request.head.target);
+                try request.respond(
+                    \\{"data":[{"id":"vendor/a"},{"id":"vendor/b"}]}
+                , .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+            }
+        }
+    };
+    var catalog = try io.concurrent(Catalog.serve, .{&endpoint});
+    defer catalog.cancel(io) catch {};
+    var cancelled = std.atomic.Value(bool).init(false);
+    const checked = try codemode_mod.execute(allocator, io,
+        \\const models = delegate.models({ provider: 'openai' });
+        \\if (models.map(({id}) => id).join() !== 'openai/vendor/a,openai/vendor/b') throw new Error(JSON.stringify(models));
+        \\if (!models.every(entry => entry.provider === 'openai' && entry.thinking.includes('medium'))) throw new Error(JSON.stringify(models));
+        \\for (const [overrides, hint] of [
+        \\  [{ model: 'vendor/a' }, 'exact provider/model ID'],
+        \\  [{ model: 'OPENAI/vendor/a' }, 'exact provider/model ID'],
+        \\  [{ model: 'openai/vendor/unknown' }, 'not advertised'],
+        \\  [{ model: 'agy/gemini' }, 'not available yet'],
+        \\  [{ thinking: false }, 'not a display toggle'],
+        \\  [{ thinking: 'extreme' }, 'reasoning effort'],
+        \\]) {
+        \\  try {
+        \\    delegate.start({ goal: 'Invalid job', ...overrides });
+        \\    throw new Error('Accepted invalid overrides: ' + JSON.stringify(overrides));
+        \\  } catch (e) {
+        \\    if (!e.message.includes(hint)) throw e;
+        \\  }
+        \\}
+        \\if (delegate.list().length !== 2) throw new Error('An invalid override queued a job');
+        \\const job = delegate.start({ goal: 'Explicit override', model: 'openai/vendor/a', thinking: 'medium' });
+        \\return job.id;
+    , .{ .cancelled = &cancelled, .delegation = orch.foregroundBridge() });
+    defer checked.deinit(allocator);
+    if (checked.failed) std.debug.print("{s}\n", .{checked.value});
+    try std.testing.expect(!checked.failed);
+    try std.testing.expectEqualStrings("dlg_3", checked.value);
+    try catalog.await(io);
+    const overridden = (try orch.store.snapshotTranscript("dlg_3")).?;
+    defer overridden.deinit(allocator);
+    try std.testing.expectEqualStrings("openai/vendor/a", overridden.model_name);
+    try std.testing.expectEqualStrings("medium", overridden.reasoning_effort);
+
+    const expected = [_][2][]const u8{ .{ "vendor/a", "low" }, .{ "vendor/a", "low" }, .{ "vendor/b", "high" } };
+    var server = try io.concurrent(Endpoint.serve, .{ &endpoint, &expected });
+    defer server.cancel(io) catch {};
+    try std.testing.expect(try orch.stepOnce());
+    try std.testing.expect(try orch.stepOnce());
+    try server.await(io);
+    for ([_][]const u8{ "dlg_1", "dlg_2" }, [_][]const u8{ "openai/vendor/a", "openai/vendor/b" }, [_][]const u8{ "low", "high" }) |id, model, effort| {
+        const finished = (try orch.store.snapshotTranscript(id)).?;
+        defer finished.deinit(allocator);
+        try std.testing.expectEqual(.ready, finished.state);
+        try std.testing.expectEqualStrings("Completed", finished.outcome);
+        try std.testing.expectEqualStrings(model, finished.model_name);
+        try std.testing.expectEqualStrings(effort, finished.reasoning_effort);
+    }
 }
 
 test "escape clears selection, discards annotations, jumps back to bottom, and never quits" {

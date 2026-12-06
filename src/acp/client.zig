@@ -61,6 +61,11 @@ pub const default_agy_args = [_][]const u8{
     "--dangerously-skip-permissions",
 };
 
+pub const ConfigObserver = struct {
+    ctx: *anyopaque,
+    onApplied: *const fn (*anyopaque, []const u8, ?[]const u8) Allocator.Error!void,
+};
+
 pub const Config = struct {
     binary: []const u8 = "agy",
     extra_args: []const []const u8 = &default_agy_args,
@@ -71,6 +76,7 @@ pub const Config = struct {
     ensure_agent_profile: bool = false,
     agent_profile_dir: ?[]const u8 = null,
     delegation_bridge: ?codemode_mod.DelegationBridge = null,
+    config_observer: ?ConfigObserver = null,
 };
 
 pub const AcpClient = struct {
@@ -87,6 +93,7 @@ pub const AcpClient = struct {
     stdio: stdio_rpc.Transport = .{},
     event_server: ?event_bus.EventServer = null,
     delegation_bridge: ?codemode_mod.DelegationBridge = null,
+    config_observer: ?ConfigObserver = null,
     delegation_server: ?*event_bus.DelegationServer = null,
     shell_job_server: ?*event_bus.DelegationServer = null,
     shell_turn_mutex: Io.Mutex = .init,
@@ -138,6 +145,7 @@ pub const AcpClient = struct {
             .ensure_agent_profile = cfg.ensure_agent_profile,
             .agent_profile_dir = profile_dir,
             .delegation_bridge = cfg.delegation_bridge,
+            .config_observer = cfg.config_observer,
             .current_model = default_model,
         };
     }
@@ -171,7 +179,7 @@ pub const AcpClient = struct {
     }
 
     pub fn effortName(self: *const AcpClient) ?[]const u8 {
-        if (self.current_effort) |e| return e;
+        if (self.session_id != null) return self.current_effort;
         return self.desired_effort;
     }
 
@@ -219,46 +227,43 @@ pub const AcpClient = struct {
             self.last_error_msg = null;
         }
 
+        const desired = try self.allocator.dupe(u8, new_model);
+        errdefer self.allocator.free(desired);
         if (self.stdio.isOpen() and self.session_id != null) {
             if (!self.isAdvertisedModelLocked(new_model)) {
-                self.setLastErrorLocked("model is not advertised by agy ACP (run /model to list options)");
+                self.setLastErrorLocked("model is not advertised by agy ACP (run /models agy to list options)");
                 return error.InvalidModel;
             }
             var never_cancel = std.atomic.Value(bool).init(false);
             try self.applyConfigOptionLocked("model", new_model, &never_cancel);
+            if (!std.mem.eql(u8, new_model, self.current_model)) {
+                self.setLastErrorLocked("agy ACP did not apply the requested model (run /models agy to list options)");
+                return error.InvalidModel;
+            }
         }
-
-        const copy = try self.allocator.dupe(u8, new_model);
-        errdefer self.allocator.free(copy);
-        const cur_copy = try self.allocator.dupe(u8, new_model);
         if (self.desired_model) |old| self.allocator.free(old);
-        self.desired_model = copy;
-        self.allocator.free(self.current_model);
-        self.current_model = cur_copy;
+        self.desired_model = desired;
     }
 
     pub fn setEffort(self: *AcpClient, effort_name: []const u8) error{OutOfMemory}!void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
+        const desired = try self.allocator.dupe(u8, effort_name);
         if (self.stdio.isOpen() and self.session_id != null) {
-            const wire_effort = self.resolveAdvertisedEffortLocked(effort_name) orelse return;
+            const wire_effort = self.resolveAdvertisedEffortLocked(effort_name) orelse {
+                self.allocator.free(desired);
+                return;
+            };
             var never_cancel = std.atomic.Value(bool).init(false);
-            self.applyConfigOptionLocked("thought_level", wire_effort, &never_cancel) catch return;
-
-            const cur_copy = try self.allocator.dupe(u8, wire_effort);
-            errdefer self.allocator.free(cur_copy);
-            const des_copy = try self.allocator.dupe(u8, effort_name);
-            if (self.current_effort) |old| self.allocator.free(old);
-            self.current_effort = cur_copy;
-            if (self.desired_effort) |old| self.allocator.free(old);
-            self.desired_effort = des_copy;
-            return;
+            self.applyConfigOptionLocked("thought_level", wire_effort, &never_cancel) catch |err| {
+                self.allocator.free(desired);
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return;
+            };
         }
-
-        const copy = try self.allocator.dupe(u8, effort_name);
         if (self.desired_effort) |old| self.allocator.free(old);
-        self.desired_effort = copy;
+        self.desired_effort = desired;
     }
 
     pub fn listModels(self: *AcpClient, allocator: Allocator) error{OutOfMemory}!?[][]u8 {
@@ -466,6 +471,7 @@ pub const AcpClient = struct {
 
         try self.applySessionMetaLocked(meta);
         try self.applyDesiredOptionsLocked(cancelled);
+        try self.publishAppliedConfigLocked();
     }
 
     fn buildMcpServerSpecsLocked(
@@ -530,18 +536,14 @@ pub const AcpClient = struct {
                     return error.InvalidModel;
                 }
                 try self.applyConfigOptionLocked("model", dm, cancelled);
-                const applied = try self.allocator.dupe(u8, dm);
-                self.allocator.free(self.current_model);
-                self.current_model = applied;
+                if (!std.mem.eql(u8, dm, self.current_model)) return error.InvalidModel;
             }
         }
         if (self.desired_effort) |de| {
             if (self.resolveAdvertisedEffortLocked(de)) |wire_effort| {
-                if (self.applyConfigOptionLocked("thought_level", wire_effort, cancelled)) |_| {
-                    const applied = try self.allocator.dupe(u8, wire_effort);
-                    if (self.current_effort) |old| self.allocator.free(old);
-                    self.current_effort = applied;
-                } else |_| {}
+                self.applyConfigOptionLocked("thought_level", wire_effort, cancelled) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                };
             }
         }
     }
@@ -630,7 +632,41 @@ pub const AcpClient = struct {
         const req = try protocol.buildSetConfigOptionRequest(self.allocator, req_id, sid, config_id, value);
         defer self.allocator.free(req);
         const res = try self.exchangeSimpleLocked(req, req_id, config_timeout_ms, cancelled);
-        self.allocator.free(res);
+        defer self.allocator.free(res);
+        const meta = protocol.parseConfigResult(self.allocator, res) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidResponse,
+        };
+        defer meta.deinit(self.allocator);
+        try self.applyConfigMetaLocked(meta);
+    }
+
+    fn applyConfigMetaLocked(self: *AcpClient, meta: protocol.SessionMeta) Allocator.Error!void {
+        const model = if (meta.current_model.len > 0) try self.allocator.dupe(u8, meta.current_model) else null;
+        errdefer if (model) |value| self.allocator.free(value);
+        const effort = if (meta.current_effort) |value| try self.allocator.dupe(u8, value) else null;
+        errdefer if (effort) |value| self.allocator.free(value);
+        if (meta.has_config_options) {
+            try replaceStringList(self.allocator, &self.available_efforts, meta.available_efforts);
+        }
+        if (meta.available_models.len > 0) try replaceStringList(self.allocator, &self.available_models, meta.available_models);
+        const applied_model = model orelse self.current_model;
+        const applied_effort = if (meta.has_config_options) effort else self.current_effort;
+        if (self.config_observer) |observer| try observer.onApplied(observer.ctx, applied_model, applied_effort);
+        if (model) |value| {
+            self.allocator.free(self.current_model);
+            self.current_model = value;
+        }
+        if (meta.has_config_options) {
+            if (self.current_effort) |old| self.allocator.free(old);
+            self.current_effort = effort;
+        }
+    }
+
+    fn publishAppliedConfigLocked(self: *const AcpClient) Allocator.Error!void {
+        if (self.config_observer) |observer| {
+            try observer.onApplied(observer.ctx, self.current_model, self.current_effort);
+        }
     }
 
     fn isAdvertisedModelLocked(self: *const AcpClient, model: []const u8) bool {
@@ -737,7 +773,10 @@ pub const AcpClient = struct {
                         }
                         self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json);
                     },
-                    .session_update => |u| u.deinit(self.allocator),
+                    .session_update => |u| {
+                        defer u.deinit(self.allocator);
+                        if (u == .config_options_update) try self.applyConfigMetaLocked(u.config_options_update);
+                    },
                     .other_notification => {},
                 }
                 continue;
@@ -906,6 +945,7 @@ pub const AcpClient = struct {
                     if (obs.onToolUpdate) |cb| cb(obs.ctx, true, ev);
                 }
             },
+            .config_options_update => |meta| try self.applyConfigMetaLocked(meta),
             .other => {},
         }
     }
@@ -1049,6 +1089,8 @@ pub fn ensureSimplexAgentProfile(
 pub const fake_acp_server_py =
     \\import json, sys, time
     \\sid = "fake-acp-session-1"
+    \\model = "gemini-4-neon"
+    \\effort = "high"
     \\for raw in sys.stdin:
     \\    raw = raw.strip()
     \\    if not raw:
@@ -1070,7 +1112,13 @@ pub const fake_acp_server_py =
     \\            ]
     \\        }}), flush=True)
     \\    elif method == "session/set_config_option":
-    \\        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[]}}), flush=True)
+    \\        params = msg["params"]
+    \\        if params["configId"] == "model": model = params["value"]
+    \\        if params["configId"] == "thought_level": effort = params["value"]
+    \\        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[
+    \\            {"id":"model","currentValue":model,"options":[{"value":"gemini-4-neon"},{"value":"claude-opus-5-5"}]},
+    \\            {"id":"thought_level","currentValue":effort,"options":[{"value":"low"},{"value":"high"}]}
+    \\        ]}}), flush=True)
     \\    elif method == "session/prompt":
     \\        parts = msg["params"]["prompt"]
     \\        if "--no-images" in sys.argv:
@@ -1336,6 +1384,8 @@ test "AcpClient syncs real effort, forwards systemPrompt append, and fails fast 
         \\import json, sys
         \\sid = "fake-acp-session-2"
         \\seen_append = ""
+        \\model = "gemini-4-neon"
+        \\effort = "high"
         \\for raw in sys.stdin:
         \\    raw = raw.strip()
         \\    if not raw:
@@ -1355,8 +1405,18 @@ test "AcpClient syncs real effort, forwards systemPrompt append, and fails fast 
         \\            ]
         \\        }}), flush=True)
         \\    elif method == "session/set_config_option":
-        \\        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[]}}), flush=True)
+        \\        params = msg["params"]
+        \\        if params["configId"] == "model":
+        \\            model = params["value"]
+        \\            effort = "high"
+        \\        else:
+        \\            effort = params["value"]
+        \\        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[
+        \\            {"id":"model","currentValue":model,"options":[{"value":"gemini-4-neon"},{"value":"claude-opus-5-5"}]},
+        \\            {"id":"thought_level","currentValue":effort,"options":[{"value":"low"},{"value":"high"}]}
+        \\        ]}}), flush=True)
         \\    elif method == "session/prompt":
+        \\        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","currentValue":"gemini-4-neon"},{"id":"thought_level","currentValue":"low"}]}}}), flush=True)
         \\        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"APPEND=" + seen_append}}}}), flush=True)
         \\        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
     ;
@@ -1374,6 +1434,21 @@ test "AcpClient syncs real effort, forwards systemPrompt append, and fails fast 
     defer host_env.deinit();
     try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
 
+    const Applied = struct {
+        model: [64]u8 = undefined,
+        effort: [16]u8 = undefined,
+        model_len: usize = 0,
+        effort_len: usize = 0,
+        fn onApplied(ctx: *anyopaque, model: []const u8, effort: ?[]const u8) Allocator.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const effort_name = effort orelse "";
+            self.model_len = model.len;
+            self.effort_len = effort_name.len;
+            @memcpy(self.model[0..model.len], model);
+            @memcpy(self.effort[0..effort_name.len], effort_name);
+        }
+    };
+    var applied: Applied = .{};
     const args = [_][]const u8{script_path};
     var client = try AcpClient.init(allocator, io, .{
         .binary = "python3",
@@ -1381,6 +1456,7 @@ test "AcpClient syncs real effort, forwards systemPrompt append, and fails fast 
         .cwd = dir_path,
         .host_environ = &host_env,
         .system_prompt_append = "Configured MCP servers: demo_srv",
+        .config_observer = .{ .ctx = &applied, .onApplied = Applied.onApplied },
     });
     defer client.deinit();
 
@@ -1399,11 +1475,15 @@ test "AcpClient syncs real effort, forwards systemPrompt append, and fails fast 
 
     try client.setModel("claude-opus-5-5");
     try std.testing.expectEqualStrings("claude-opus-5-5", client.modelName());
+    try std.testing.expectEqualStrings("claude-opus-5-5", applied.model[0..applied.model_len]);
+    try std.testing.expectEqualStrings("high", applied.effort[0..applied.effort_len]);
 
     var cancelled = std.atomic.Value(bool).init(false);
     const out = try client.prompt(allocator, "ping", &cancelled, null);
     defer out.deinit(allocator);
     try std.testing.expectEqualStrings("APPEND=Configured MCP servers: demo_srv", out.text);
+    try std.testing.expectEqualStrings("gemini-4-neon", applied.model[0..applied.model_len]);
+    try std.testing.expectEqualStrings("low", applied.effort[0..applied.effort_len]);
 }
 
 test "AcpClient sends images only to agents that advertise image prompts and preserves text prompts" {

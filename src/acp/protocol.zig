@@ -20,6 +20,7 @@ pub const McpServerSpec = struct {
 };
 
 pub const SessionMeta = struct {
+    has_config_options: bool = false,
     session_id: []u8,
     current_model: []u8,
     available_models: [][]u8 = &.{},
@@ -84,12 +85,14 @@ pub const SessionUpdate = union(enum) {
     agent_thought_chunk: []u8,
     tool_call: ToolEvent,
     tool_call_update: ToolEvent,
+    config_options_update: SessionMeta,
     other,
 
     pub fn deinit(self: SessionUpdate, allocator: Allocator) void {
         switch (self) {
             .agent_message_chunk, .agent_thought_chunk => |t| allocator.free(t),
             .tool_call, .tool_call_update => |ev| ev.deinit(allocator),
+            .config_options_update => |meta| meta.deinit(allocator),
             .other => {},
         }
     }
@@ -477,6 +480,9 @@ fn parseSessionUpdate(allocator: Allocator, val: std.json.Value) error{OutOfMemo
     if (std.mem.eql(u8, kind_val.string, "tool_call_update")) {
         return .{ .tool_call_update = try parseToolEvent(allocator, obj) };
     }
+    if (std.mem.eql(u8, kind_val.string, "config_option_update")) {
+        return .{ .config_options_update = try parseSessionMeta(allocator, obj, "", "") };
+    }
     return .other;
 }
 
@@ -699,7 +705,18 @@ pub fn parseSessionNewResult(allocator: Allocator, result_json: []const u8) !Ses
     const sid_s = getStringField(obj, "sessionId") orelse return error.InvalidResponse;
     if (sid_s.len == 0) return error.InvalidResponse;
 
-    var current_model: []const u8 = "agy";
+    return parseSessionMeta(allocator, obj, sid_s, "agy");
+}
+
+pub fn parseConfigResult(allocator: Allocator, result_json: []const u8) !SessionMeta {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result_json, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidResponse;
+    return parseSessionMeta(allocator, parsed.value.object, "", "");
+}
+
+fn parseSessionMeta(allocator: Allocator, obj: std.json.ObjectMap, sid_s: []const u8, default_model: []const u8) error{OutOfMemory}!SessionMeta {
+    var current_model = default_model;
     var models_list: std.ArrayList([]u8) = .empty;
     errdefer {
         for (models_list.items) |m| allocator.free(m);
@@ -718,8 +735,10 @@ pub fn parseSessionNewResult(allocator: Allocator, result_json: []const u8) !Ses
         modes_list.deinit(allocator);
     }
 
+    var has_config_options = false;
     if (obj.get("configOptions")) |co_val| {
         if (co_val == .array) {
+            has_config_options = true;
             for (co_val.array.items) |opt| {
                 if (opt != .object) continue;
                 const id_s = getStringField(opt.object, "id") orelse continue;
@@ -758,12 +777,23 @@ pub fn parseSessionNewResult(allocator: Allocator, result_json: []const u8) !Ses
     const mode_copy = if (current_mode) |m| try allocator.dupe(u8, m) else null;
     errdefer if (mode_copy) |m| allocator.free(m);
 
+    const models = try models_list.toOwnedSlice(allocator);
+    errdefer {
+        for (models) |model| allocator.free(model);
+        allocator.free(models);
+    }
+    const efforts = try efforts_list.toOwnedSlice(allocator);
+    errdefer {
+        for (efforts) |effort| allocator.free(effort);
+        allocator.free(efforts);
+    }
     return .{
+        .has_config_options = has_config_options,
         .session_id = sid_copy,
         .current_model = model_copy,
-        .available_models = try models_list.toOwnedSlice(allocator),
+        .available_models = models,
         .current_effort = effort_copy,
-        .available_efforts = try efforts_list.toOwnedSlice(allocator),
+        .available_efforts = efforts,
         .current_mode = mode_copy,
         .available_modes = try modes_list.toOwnedSlice(allocator),
     };

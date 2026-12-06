@@ -57,7 +57,7 @@ pub const ChatGptProvider = struct {
     ) ChatProvider.Error!ChatResponse {
         if (self.config.model.len == 0) {
             if (request.error_detail) |d| {
-                d.set("ChatGPT provider requires a model (run /model or set SIMPLEX_WORKER_MODEL)");
+                d.set("ChatGPT provider requires a model (select /model chatgpt/<model>)");
             }
             return error.InvalidResponse;
         }

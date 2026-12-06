@@ -95,6 +95,29 @@ pub const DelegationBridge = struct {
     ) error{OutOfMemory}!DelegationCallResult,
 };
 
+const ModelRef = @import("../config.zig").ModelRef;
+
+pub fn parseDelegationModel(value: std.json.Value) ?ModelRef {
+    if (value != .string) return null;
+    const text = value.string;
+    if (!std.mem.eql(u8, text, std.mem.trim(u8, text, " \t\r\n"))) return null;
+    for (text) |ch| if (std.ascii.isControl(ch)) return null;
+    const ref = ModelRef.parse(text) orelse return null;
+    if (!std.mem.startsWith(u8, text, @tagName(ref.provider))) return null;
+    return ref;
+}
+
+pub fn parseDelegationModelFilter(args: []const std.json.Value) error{InvalidProviderFilter}!?ModelRef.Provider {
+    if (args.len == 0) return null;
+    if (args.len != 1 or args[0] != .object) return error.InvalidProviderFilter;
+    const object = args[0].object;
+    if (object.count() == 0) return null;
+    if (object.count() != 1) return error.InvalidProviderFilter;
+    const value = object.get("provider") orelse return error.InvalidProviderFilter;
+    if (value != .string) return error.InvalidProviderFilter;
+    return ModelRef.Provider.parse(value.string) orelse error.InvalidProviderFilter;
+}
+
 pub fn parseDelegationIsolation(value: std.json.Value) error{InvalidIsolation}!Boundary.Spec {
     const spec: Boundary.Spec = switch (value) {
         .string => |name| .{ .kind = Boundary.Kind.parse(name) orelse return error.InvalidIsolation },

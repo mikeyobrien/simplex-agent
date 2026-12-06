@@ -382,6 +382,7 @@ static const char *host_prelude =
     "readResource:function(){return ha('mcp.readResource',Array.prototype.slice.call(arguments));}"
     "};"
     "globalThis.delegate={"
+    "models:function(){return h('delegate.models',Array.prototype.slice.call(arguments));},"
     "start:function(){return h('delegate.start',Array.prototype.slice.call(arguments));},"
     "list:function(){return h('delegate.list',[]);},"
     "open:function(){return h('delegate.open',Array.prototype.slice.call(arguments));},"

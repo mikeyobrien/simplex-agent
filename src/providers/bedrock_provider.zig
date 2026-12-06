@@ -134,13 +134,13 @@ pub const BedrockProvider = struct {
         };
     }
 
-    fn wantsMantleFirst(self: *BedrockProvider, io: std.Io) bool {
+    pub fn routesToMantle(self: *BedrockProvider, io: std.Io, model: []const u8) bool {
         if (self.config.api_mode == .mantle) return true;
         if (self.config.api_mode == .converse) return false;
         if (self.config.runtime_endpoint) |ep| {
             if (std.mem.indexOf(u8, ep, "bedrock-mantle") != null) return true;
         }
-        return self.isKnownMantleModel(io, self.config.model);
+        return self.isKnownMantleModel(io, model);
     }
 
     pub fn complete(
@@ -160,7 +160,7 @@ pub const BedrockProvider = struct {
         };
         defer auth.deinit(allocator);
 
-        if (self.wantsMantleFirst(io)) {
+        if (self.routesToMantle(io, self.config.model)) {
             return self.completeMantle(allocator, io, auth, request);
         }
 

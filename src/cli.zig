@@ -509,53 +509,6 @@ pub const ActiveProvider = struct {
         try self.setModel(new_model);
     }
 
-    pub fn ensureDefaultModel(
-        self: *ActiveProvider,
-        allocator: std.mem.Allocator,
-        preferred_model: ?[]const u8,
-    ) error{OutOfMemory}!bool {
-        if (!self.isConfiguredProvider()) return false;
-        if (self.modelName().len > 0) return true;
-        const models = try ActiveProvider.listModelsErased(self, allocator) orelse return false;
-        defer {
-            for (models) |m| allocator.free(m);
-            allocator.free(models);
-        }
-        if (preferred_model) |pref| {
-            if (pref.len > 0) {
-                for (models) |m| {
-                    if (std.mem.eql(u8, m, pref)) {
-                        try self.setModel(m);
-                        return true;
-                    }
-                }
-            }
-        }
-        for (models) |m| {
-            if (m.len > 0) {
-                try self.setModel(m);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    pub fn resolveWorkerModel(
-        self: *ActiveProvider,
-        allocator: std.mem.Allocator,
-        environ_map: *const std.process.Environ.Map,
-        preferred_model: ?[]const u8,
-    ) error{OutOfMemory}!bool {
-        if (!self.isConfiguredProvider()) return false;
-        if (environ_map.get("SIMPLEX_WORKER_MODEL")) |explicit| {
-            if (explicit.len > 0) {
-                try self.setModel(explicit);
-                return true;
-            }
-        }
-        return self.ensureDefaultModel(allocator, preferred_model);
-    }
-
     pub fn listModelsErased(ctx: *anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
         const self: *ActiveProvider = @ptrCast(@alignCast(ctx));
         return switch (self.inner) {
@@ -585,6 +538,87 @@ pub const ActiveProvider = struct {
             .chatgpt => |*p| p.deinit(),
             .bedrock => |*p| p.deinit(),
         }
+    }
+};
+
+pub const NativeWorkers = struct {
+    environ_map: *const std.process.Environ.Map,
+    global_dir: ?[]const u8 = null,
+    auth_path: ?[]const u8 = null,
+    region_override: ?[]const u8 = null,
+
+    pub const ModelEntry = struct {
+        id: []const u8,
+        provider: ModelRef.Provider,
+        thinking: []const provider_mod.ReasoningEffort,
+    };
+
+    pub fn initProvider(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, model: ModelRef) !ActiveProvider {
+        const cfg = try config_mod.load(allocator, io, .{ .global_dir = self.global_dir });
+        defer cfg.deinit(allocator);
+        return initNativeProvider(allocator, io, self.environ_map, &cfg, self.auth_path, model.provider, model.model, self.region_override);
+    }
+
+    pub fn preflight(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, model: ModelRef, explicit_model: bool, explicit_effort: bool) !void {
+        var active = try self.initProvider(allocator, io, model);
+        defer active.deinit();
+        if (!active.isReady()) return error.NoWorkerModel;
+        const needs_catalog = explicit_model or (explicit_effort and model.provider == .bedrock);
+        if (!needs_catalog) return;
+        const ids = try ActiveProvider.listModelsErased(&active, allocator) orelse return error.WorkerCatalogUnavailable;
+        defer freeModelIds(allocator, ids);
+        for (ids) |id| {
+            if (!std.mem.eql(u8, model.model, id)) continue;
+            if (explicit_effort and supportedEfforts(&active, model.model).len == 0) return error.WorkerEffortUnavailable;
+            return;
+        }
+        return error.WorkerModelNotAdvertised;
+    }
+
+    pub fn listModels(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, filter: ?ModelRef.Provider) error{OutOfMemory}![]ModelEntry {
+        if (filter == .agy) return &.{};
+        var entries: std.ArrayList(ModelEntry) = .empty;
+        errdefer {
+            for (entries.items) |entry| allocator.free(entry.id);
+            entries.deinit(allocator);
+        }
+        const cfg = try config_mod.load(allocator, io, .{ .global_dir = self.global_dir });
+        defer cfg.deinit(allocator);
+        for ([_]ModelRef.Provider{ .bedrock, .chatgpt, .openai }) |provider| {
+            if (filter != null and filter != provider) continue;
+            var active = initNativeProvider(allocator, io, self.environ_map, &cfg, self.auth_path, provider, "", self.region_override) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            defer active.deinit();
+            const ids = try ActiveProvider.listModelsErased(&active, allocator) orelse continue;
+            defer freeModelIds(allocator, ids);
+            for (ids) |id| {
+                const ref: ModelRef = .{ .provider = provider, .model = id };
+                const qualified = try ref.allocQualified(allocator);
+                errdefer allocator.free(qualified);
+                try entries.append(allocator, .{ .id = qualified, .provider = provider, .thinking = supportedEfforts(&active, id) });
+            }
+        }
+        return entries.toOwnedSlice(allocator);
+    }
+
+    pub fn freeModels(allocator: std.mem.Allocator, entries: []const ModelEntry) void {
+        for (entries) |entry| allocator.free(entry.id);
+        allocator.free(entries);
+    }
+
+    fn freeModelIds(allocator: std.mem.Allocator, ids: [][]u8) void {
+        for (ids) |id| allocator.free(id);
+        allocator.free(ids);
+    }
+
+    fn supportedEfforts(active: *ActiveProvider, model: []const u8) []const provider_mod.ReasoningEffort {
+        return switch (active.inner) {
+            .openai, .chatgpt => std.enums.values(provider_mod.ReasoningEffort),
+            .bedrock => |*bedrock| if (bedrock.routesToMantle(active.io, model)) std.enums.values(provider_mod.ReasoningEffort) else &.{},
+            .unconfigured => &.{},
+        };
     }
 };
 
@@ -1220,72 +1254,6 @@ test "selectProviderWithOptions uses the entire model reference at each preceden
     defer explicit.deinit();
     try std.testing.expectEqualStrings("openai", explicit.providerName());
     try std.testing.expectEqualStrings("vendor/gpt-5", explicit.modelName());
-}
-
-test "resolveWorkerModel discovers an advertised model for fallback providers and honors SIMPLEX_WORKER_MODEL" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-
-    const StubModels = struct {
-        server: std.Io.net.Server,
-        io: std.Io,
-
-        fn serveTwo(self: *@This()) void {
-            for (0..2) |_| {
-                var stream = self.server.accept(self.io) catch return;
-                defer stream.close(self.io);
-                var read_buf: [2048]u8 = undefined;
-                var write_buf: [2048]u8 = undefined;
-                var reader = stream.reader(self.io, &read_buf);
-                var writer = stream.writer(self.io, &write_buf);
-                var http = std.http.Server.init(&reader.interface, &writer.interface);
-                var req = http.receiveHead() catch return;
-                req.respond("{\"data\":[{\"id\":\"worker-default\"},{\"id\":\"gpt-6.2-sol\"}]}", .{
-                    .status = .ok,
-                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
-                }) catch return;
-            }
-        }
-    };
-
-    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var stub = StubModels{
-        .server = try addr.listen(io, .{ .reuse_address = true }),
-        .io = io,
-    };
-    defer stub.server.deinit(io);
-    const thread = try std.Thread.spawn(.{}, StubModels.serveTwo, .{&stub});
-    defer thread.join();
-
-    var url_buf: [64]u8 = undefined;
-    const base_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1", .{stub.server.socket.address.getPort()});
-
-    var env = std.process.Environ.Map.init(allocator);
-    defer env.deinit();
-    try env.put("SIMPLEX_BASE_URL", base_url);
-
-    const agy_gemini_cfg = config_mod.LoadedConfig{
-        .model = @constCast("agy/gemini-4-neon"),
-    };
-    var fallback_default = try selectProviderWithOptions(allocator, io, &env, &agy_gemini_cfg, null, .{});
-    defer fallback_default.deinit();
-    try std.testing.expectEqualStrings("", fallback_default.modelName());
-    try std.testing.expect(try fallback_default.resolveWorkerModel(allocator, &env, ModelRef.parse(agy_gemini_cfg.model.?).?.model));
-    try std.testing.expectEqualStrings("worker-default", fallback_default.modelName());
-
-    const agy_matching_cfg = config_mod.LoadedConfig{
-        .model = @constCast("agy/gpt-6.2-sol"),
-    };
-    var fallback_pref = try selectProviderWithOptions(allocator, io, &env, &agy_matching_cfg, null, .{});
-    defer fallback_pref.deinit();
-    try std.testing.expect(try fallback_pref.resolveWorkerModel(allocator, &env, ModelRef.parse(agy_matching_cfg.model.?).?.model));
-    try std.testing.expectEqualStrings("gpt-6.2-sol", fallback_pref.modelName());
-
-    try env.put("SIMPLEX_WORKER_MODEL", "explicit-worker-model");
-    var override_prov = try selectProviderWithOptions(allocator, io, &env, &agy_gemini_cfg, null, .{});
-    defer override_prov.deinit();
-    try std.testing.expect(try override_prov.resolveWorkerModel(allocator, &env, ModelRef.parse(agy_gemini_cfg.model.?).?.model));
-    try std.testing.expectEqualStrings("explicit-worker-model", override_prov.modelName());
 }
 
 test "assistant directory flag takes precedence over the environment" {
