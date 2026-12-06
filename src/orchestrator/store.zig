@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const isolation = @import("isolation.zig");
 
 const Allocator = std.mem.Allocator;
 const Crc32 = std.hash.Crc32;
@@ -21,26 +22,8 @@ pub const scheduler_lock_file_name = "scheduler.lock";
 pub const max_title_len: usize = 72;
 pub const max_children_per_split: usize = 200;
 
-pub const IsolationMode = enum {
-    shared,
-    readonly,
-    worktree,
-
-    pub fn name(self: IsolationMode) []const u8 {
-        return switch (self) {
-            .shared => "shared",
-            .readonly => "read-only",
-            .worktree => "worktree",
-        };
-    }
-
-    pub fn parse(raw: []const u8) ?IsolationMode {
-        if (std.ascii.eqlIgnoreCase(raw, "shared")) return .shared;
-        if (std.ascii.eqlIgnoreCase(raw, "read-only") or std.ascii.eqlIgnoreCase(raw, "readonly") or std.ascii.eqlIgnoreCase(raw, "read_only")) return .readonly;
-        if (std.ascii.eqlIgnoreCase(raw, "worktree")) return .worktree;
-        return null;
-    }
-};
+pub const IsolationMode = isolation.Boundary.Kind;
+pub const schema_version: u32 = 2;
 
 pub const RecipientKind = enum {
     main_thread,
@@ -206,6 +189,8 @@ pub const CreateJobOptions = struct {
     cwd: ?[]const u8 = null,
     repo_root: ?[]const u8 = null,
     isolation: IsolationMode = .shared,
+    target: ?isolation.Target = null,
+    boundary: ?isolation.Boundary.Spec = null,
     now_ms: ?i64 = null,
 };
 
@@ -217,6 +202,7 @@ pub const ChildSpec = struct {
 
 pub const StepOutcome = union(enum) {
     finish: []const u8,
+    finish_with_evidence: struct { generation: u64, summary: []const u8, evidence: []const isolation.Evidence },
     question: []const u8,
     split: []const ChildSpec,
     progress: []const u8,
@@ -272,6 +258,8 @@ pub const WorkSnapshot = struct {
     cwd: ?[]u8 = null,
     repo_root: ?[]u8 = null,
     isolation: IsolationMode = .shared,
+    target: ?isolation.Target,
+    boundary: isolation.Boundary,
     worktree_path: []u8,
     branch_name: []u8,
     rev: u64,
@@ -287,6 +275,8 @@ pub const WorkSnapshot = struct {
         allocator.free(self.goal);
         if (self.recipient_job_id) |r| allocator.free(r);
         allocator.free(self.next_action);
+        if (self.target) |target| target.deinit(allocator);
+        self.boundary.deinit(allocator);
         if (self.cwd) |cwd| allocator.free(cwd);
         if (self.repo_root) |root| allocator.free(root);
         allocator.free(self.worktree_path);
@@ -373,6 +363,8 @@ pub const TranscriptSnapshot = struct {
     cwd: ?[]u8 = null,
     repo_root: ?[]u8 = null,
     isolation: IsolationMode = .shared,
+    target: ?isolation.Target,
+    boundary: isolation.Boundary,
     worktree_path: []u8,
     branch_name: []u8,
     model_name: []u8,
@@ -384,6 +376,7 @@ pub const TranscriptSnapshot = struct {
     blocker_text: []u8,
     last_progress: []u8,
     outcome: []u8,
+    result: ?isolation.Result,
     last_steer_text: []u8,
     rev: u64,
     ack_rev: u64,
@@ -406,10 +399,13 @@ pub const TranscriptSnapshot = struct {
         allocator.free(self.recipient);
         allocator.free(self.recipient_label);
         allocator.free(self.next_action);
+        if (self.target) |target| target.deinit(allocator);
+        self.boundary.deinit(allocator);
         allocator.free(self.waiting_reason);
         allocator.free(self.blocker_text);
         allocator.free(self.last_progress);
         allocator.free(self.outcome);
+        if (self.result) |result| result.deinit(allocator);
         allocator.free(self.last_steer_text);
         for (self.events) |ev| ev.deinit(allocator);
         allocator.free(self.events);
@@ -580,11 +576,8 @@ const JobRecord = struct {
     next_action: []u8,
     state: JobState = .queued,
     location: ExecutionLocation = .local,
-    cwd: ?[]u8 = null,
-    repo_root: ?[]u8 = null,
-    isolation: IsolationMode = .shared,
-    worktree_path: []u8,
-    branch_name: []u8,
+    target: ?isolation.Target,
+    boundary: isolation.Boundary,
     model_name: []u8,
     reasoning_effort: []u8,
     rev: u64 = 0,
@@ -604,8 +597,24 @@ const JobRecord = struct {
     blocker_text: []u8,
     last_progress: []u8,
     outcome: []u8,
+    result: ?isolation.Result = null,
     last_steer_text: []u8,
     events: std.ArrayList(TranscriptEvent) = .empty,
+
+    fn canReleaseBoundary(self: *const JobRecord) bool {
+        return switch (self.state) {
+            .ready, .failed, .handled => true,
+            else => false,
+        };
+    }
+
+    fn cwdAlloc(self: *const JobRecord, allocator: Allocator) Allocator.Error!?[]u8 {
+        return if (self.target) |target| try target.workingDir(allocator) else null;
+    }
+
+    fn repoRootAlloc(self: *const JobRecord, allocator: Allocator) Allocator.Error!?[]u8 {
+        return if (self.target) |target| try allocator.dupe(u8, target.repo) else null;
+    }
 
     fn deinit(self: *JobRecord, allocator: Allocator) void {
         allocator.free(self.id);
@@ -614,16 +623,15 @@ const JobRecord = struct {
         allocator.free(self.goal);
         if (self.recipient_job_id) |r| allocator.free(r);
         allocator.free(self.next_action);
-        if (self.cwd) |cwd| allocator.free(cwd);
-        if (self.repo_root) |root| allocator.free(root);
-        allocator.free(self.worktree_path);
-        allocator.free(self.branch_name);
+        if (self.target) |target| target.deinit(allocator);
+        self.boundary.deinit(allocator);
         allocator.free(self.model_name);
         allocator.free(self.reasoning_effort);
         allocator.free(self.waiting_reason);
         allocator.free(self.blocker_text);
         allocator.free(self.last_progress);
         allocator.free(self.outcome);
+        if (self.result) |result| result.deinit(allocator);
         allocator.free(self.last_steer_text);
         for (self.events.items) |ev| ev.deinit(allocator);
         self.events.deinit(allocator);
@@ -1002,10 +1010,17 @@ pub const Store = struct {
         const owned_next = try sanitizePublicText(self.allocator, if (opts.next_action.len > 0) opts.next_action else default_next);
         errdefer self.allocator.free(owned_next);
 
-        const owned_cwd = if (opts.cwd) |cwd| try self.allocator.dupe(u8, cwd) else null;
-        errdefer if (owned_cwd) |cwd| self.allocator.free(cwd);
-        const owned_root = if (opts.repo_root) |root| try self.allocator.dupe(u8, root) else null;
-        errdefer if (owned_root) |root| self.allocator.free(root);
+        const target = opts.target orelse if (opts.cwd orelse opts.repo_root) |cwd|
+            try isolation.Target.fromPaths(opts.repo_root orelse cwd, cwd)
+        else
+            null;
+        if (target) |value| if (!value.valid()) return error.InvalidDelegationTarget;
+        const boundary_spec = opts.boundary orelse isolation.Boundary.Spec{ .kind = opts.isolation };
+        if (!boundary_spec.valid()) return error.InvalidBoundarySpec;
+        const owned_target = if (target) |value| try value.clone(self.allocator) else null;
+        errdefer if (owned_target) |value| value.deinit(self.allocator);
+        const boundary = try isolation.Boundary.init(boundary_spec, self.allocator);
+        errdefer boundary.deinit(self.allocator);
         var rec = JobRecord{
             .id = owned_id,
             .numeric_id = numeric_id,
@@ -1017,11 +1032,8 @@ pub const Store = struct {
             .next_action = owned_next,
             .state = .queued,
             .location = opts.location,
-            .cwd = owned_cwd,
-            .repo_root = owned_root,
-            .isolation = opts.isolation,
-            .worktree_path = &.{},
-            .branch_name = &.{},
+            .target = owned_target,
+            .boundary = boundary,
             .model_name = &.{},
             .reasoning_effort = &.{},
             .created_at_ms = now_ms,
@@ -1103,19 +1115,70 @@ pub const Store = struct {
         return true;
     }
 
-    pub fn setJobWorktree(self: *Store, id_or_handle: []const u8, worktree_path: []const u8, branch_name: []const u8) !bool {
+    pub fn beginBoundaryPrepare(self: *Store, id: []const u8, rev: u64) !u64 {
         if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        const idx = self.findJobIndexLocked(id_or_handle) orelse return false;
-        const j = &self.jobs.items[idx];
-        try replaceOwned(self.allocator, &j.worktree_path, worktree_path);
-        try replaceOwned(self.allocator, &j.branch_name, branch_name);
-        j.updated_at_ms = self.nowMs();
-        try self.persistJobStateLocked(j);
+        const idx = self.findJobIndexLocked(id) orelse return error.DelegationUnavailable;
+        const job = &self.jobs.items[idx];
+        if (!job.authorized or job.state != .running or job.rev != rev) return error.StaleWorkTarget;
+        if (job.boundary.kind == .shared or job.boundary.kind == .readonly) return error.BoundaryNeedsNoPreparation;
+        switch (job.boundary.status) {
+            .prepared, .preparing => return job.boundary.generation,
+            .unprepared, .released => {},
+        }
+        const generation = try std.math.add(u64, job.boundary.generation, 1);
+        try self.persistBoundaryLocked(job.id, "boundary_prepare_intent", generation, null);
+        job.boundary.generation = generation;
+        job.boundary.status = .preparing;
         self.bumpVersion();
-        return true;
+        return generation;
+    }
+
+    pub fn setJobWorktree(self: *Store, id: []const u8, generation: u64, path: []const u8, branch: []const u8) !void {
+        return self.finishBoundaryPrepare(id, generation, .{
+            .handle = .{ .worktree = .{ .path = path, .branch = branch } },
+            .capabilities = .{ .exec = true, .read_files = true, .write_files = true, .reattach = true },
+            .enforcement = .checkout_only,
+        });
+    }
+
+    pub fn finishBoundaryPrepare(self: *Store, id: []const u8, generation: u64, runtime: isolation.Boundary.Runtime) !void {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id) orelse return error.DelegationUnavailable;
+        const job = &self.jobs.items[idx];
+        if (job.boundary.generation != generation or job.boundary.status != .preparing) return error.StaleBoundaryGeneration;
+        if (!runtime.handle.validFor(job.boundary.kind)) return error.InvalidBoundaryHandle;
+        const owned = try runtime.clone(self.allocator);
+        errdefer owned.deinit(self.allocator);
+        try self.persistBoundaryLocked(job.id, "boundary_prepared", generation, owned);
+        job.boundary.runtime = owned;
+        job.boundary.status = .prepared;
+        self.bumpVersion();
+    }
+
+    pub fn releaseBoundary(self: *Store, id: []const u8, generation: u64) !void {
+        if (!self.is_scheduler_owner) return error.OrchestratorReadOnly;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id) orelse return error.DelegationUnavailable;
+        const job = &self.jobs.items[idx];
+        if (job.boundary.generation != generation or job.boundary.status != .prepared) return error.StaleBoundaryGeneration;
+        if (!job.canReleaseBoundary()) return error.BoundaryInUse;
+        try self.persistBoundaryLocked(job.id, "boundary_released", generation, null);
+        self.publishBoundaryRelease(job);
+        self.bumpVersion();
+    }
+
+    fn publishBoundaryRelease(self: *Store, job: *JobRecord) void {
+        if (job.boundary.runtime) |runtime| runtime.deinit(self.allocator);
+        job.boundary.runtime = null;
+        job.boundary.status = .released;
     }
 
     pub fn setJobModel(self: *Store, id_or_handle: []const u8, model_name: []const u8, reasoning_effort: []const u8) !bool {
@@ -1287,6 +1350,11 @@ pub const Store = struct {
             cloned += 1;
         }
 
+        const target = if (j.target) |value| try value.clone(self.allocator) else null;
+        errdefer if (target) |value| value.deinit(self.allocator);
+        const boundary = try j.boundary.clone(self.allocator);
+        errdefer boundary.deinit(self.allocator);
+
         return .{
             .id = try self.allocator.dupe(u8, j.id),
             .numeric_id = j.numeric_id,
@@ -1296,11 +1364,13 @@ pub const Store = struct {
             .recipient_kind = j.recipient_kind,
             .recipient_job_id = if (j.recipient_job_id) |r| try self.allocator.dupe(u8, r) else null,
             .next_action = try self.allocator.dupe(u8, j.next_action),
-            .cwd = if (j.cwd) |cwd| try self.allocator.dupe(u8, cwd) else null,
-            .repo_root = if (j.repo_root) |root| try self.allocator.dupe(u8, root) else null,
-            .isolation = j.isolation,
-            .worktree_path = try self.allocator.dupe(u8, j.worktree_path),
-            .branch_name = try self.allocator.dupe(u8, j.branch_name),
+            .cwd = try j.cwdAlloc(self.allocator),
+            .repo_root = try j.repoRootAlloc(self.allocator),
+            .isolation = j.boundary.kind,
+            .target = target,
+            .boundary = boundary,
+            .worktree_path = try self.allocator.dupe(u8, j.boundary.worktreePath()),
+            .branch_name = try self.allocator.dupe(u8, j.boundary.branchName()),
             .rev = j.rev,
             .turns = j.turns,
             .can_split = j.parent_id == null and !has_children,
@@ -1322,27 +1392,26 @@ pub const Store = struct {
         const idx = self.findJobIndexLocked(job_id) orelse return .not_found;
         const job = &self.jobs.items[idx];
         if (job.state != .running) return .discarded;
+        if (outcome == .finish_with_evidence and outcome.finish_with_evidence.generation != job.boundary.generation) return .discarded;
         const now_ms = self.nowMs();
 
         if (job.rev != captured_rev) {
-            if (captured_rev < job.ack_rev) return .discarded;
+            if (captured_rev < job.ack_rev or captured_rev > job.rev) return .discarded;
             const j = job;
             const msg = try std.fmt.allocPrint(
                 self.allocator,
                 "Scope changed during step (rev {d} -> {d}); discarding pre-steer result and reconsidering.",
                 .{ captured_rev, j.rev },
             );
-            errdefer self.allocator.free(msg);
-            try j.events.append(self.allocator, .{
-                .kind = .status,
-                .timestamp_ms = now_ms,
-                .rev = j.rev,
-                .text = msg,
-            });
+            {
+                errdefer self.allocator.free(msg);
+                try j.events.ensureUnusedCapacity(self.allocator, 1);
+                try self.persistEventLocked(j.id, .status, now_ms, j.rev, msg);
+                j.events.appendAssumeCapacity(.{ .kind = .status, .timestamp_ms = now_ms, .rev = j.rev, .text = msg });
+            }
             j.state = .queued;
             j.updated_at_ms = now_ms;
             j.last_contact_ms = now_ms;
-            try self.persistEventLocked(j.id, .status, now_ms, j.rev, msg);
             try self.persistJobStateLocked(j);
             self.bumpVersion();
             return .stale_requeued;
@@ -1350,30 +1419,11 @@ pub const Store = struct {
 
         switch (outcome) {
             .finish => |raw_text| {
-                const clean = try sanitizePublicText(self.allocator, raw_text);
-                defer self.allocator.free(clean);
-                {
-                    const j = &self.jobs.items[idx];
-                    try replaceOwned(self.allocator, &j.outcome, clean);
-                    try replaceOwned(self.allocator, &j.last_progress, clean);
-                    try replaceOwned(self.allocator, &j.waiting_reason, "");
-                    j.state = .ready;
-                    j.finished_at_ms = now_ms;
-                    j.updated_at_ms = now_ms;
-                    j.last_contact_ms = now_ms;
-                    j.announced = switch (j.recipient_kind) {
-                        .main_thread => false,
-                        .delegation, .user => true,
-                    };
-                    try j.events.append(self.allocator, .{
-                        .kind = .outcome,
-                        .timestamp_ms = now_ms,
-                        .rev = j.rev,
-                        .text = try self.allocator.dupe(u8, clean),
-                    });
-                    try self.persistEventLocked(j.id, .outcome, now_ms, j.rev, clean);
-                    try self.persistJobStateLocked(j);
-                }
+                if (!try self.finishJobLocked(job, job.boundary.generation, raw_text, &.{}, now_ms)) return .discarded;
+                try self.deliverToRecipientJobLocked(idx, now_ms);
+            },
+            .finish_with_evidence => |result| {
+                if (!try self.finishJobLocked(job, result.generation, result.summary, result.evidence, now_ms)) return .discarded;
                 try self.deliverToRecipientJobLocked(idx, now_ms);
             },
             .question => |raw_text| {
@@ -1399,15 +1449,13 @@ pub const Store = struct {
                 const parent_id_copy = try self.allocator.dupe(u8, self.jobs.items[idx].id);
                 defer self.allocator.free(parent_id_copy);
 
-                const cwd = job.cwd;
-                const repo_root = job.repo_root;
-                const isolation = job.isolation;
+                const target = job.target;
+                const boundary = job.boundary.spec();
                 for (specs) |spec| {
                     const child = try self.createJobLocked(.{
                         .parent_id = parent_id_copy,
-                        .cwd = cwd,
-                        .repo_root = repo_root,
-                        .isolation = isolation,
+                        .target = target,
+                        .boundary = boundary,
                         .title = spec.title,
                         .goal = spec.goal,
                         .recipient_kind = .delegation,
@@ -1484,6 +1532,51 @@ pub const Store = struct {
 
         self.bumpVersion();
         return .applied;
+    }
+
+    fn finishJobLocked(self: *Store, job: *JobRecord, generation: u64, raw_summary: []const u8, evidence: []const isolation.Evidence, timestamp: i64) !bool {
+        if (!job.boundary.canFinish()) return false;
+        for (evidence) |item| if (!item.valid()) return error.InvalidResultEvidence;
+
+        const summary = try sanitizePublicText(self.allocator, raw_summary);
+        defer self.allocator.free(summary);
+        const result: isolation.Result = .{ .rev = job.rev, .generation = generation, .summary = summary, .evidence = evidence };
+        try self.publishJobResult(job, result, timestamp, true);
+        return true;
+    }
+
+    fn publishJobResult(self: *Store, job: *JobRecord, result: isolation.Result, timestamp: i64, persist: bool) !void {
+        const owned = try result.clone(self.allocator);
+        errdefer owned.deinit(self.allocator);
+        const outcome = try self.allocator.dupe(u8, result.summary);
+        errdefer self.allocator.free(outcome);
+        const progress = try self.allocator.dupe(u8, result.summary);
+        errdefer self.allocator.free(progress);
+        const event_text = try self.allocator.dupe(u8, result.summary);
+        errdefer self.allocator.free(event_text);
+        try job.events.ensureUnusedCapacity(self.allocator, 1);
+        if (persist) try self.appendRecordLocked(.{
+            .schema = schema_version,
+            .record = "job_result",
+            .id = job.id,
+            .timestamp_ms = timestamp,
+            .result = result,
+        });
+
+        if (job.result) |previous| previous.deinit(self.allocator);
+        job.result = owned;
+        self.allocator.free(job.outcome);
+        job.outcome = outcome;
+        self.allocator.free(job.last_progress);
+        job.last_progress = progress;
+        self.allocator.free(job.waiting_reason);
+        job.waiting_reason = &.{};
+        job.state = .ready;
+        job.finished_at_ms = timestamp;
+        job.updated_at_ms = timestamp;
+        job.last_contact_ms = timestamp;
+        job.announced = job.recipient_kind != .main_thread;
+        job.events.appendAssumeCapacity(.{ .kind = .outcome, .timestamp_ms = timestamp, .rev = result.rev, .text = event_text });
     }
 
     fn deliverToRecipientJobLocked(self: *Store, source_idx: usize, now_ms: i64) !void {
@@ -1577,35 +1670,7 @@ pub const Store = struct {
             return error.AlreadyDeliveredToParent;
         }
 
-        if (guard != null) return self.applyWorkInstructionLocked(j, .steer_sent, trimmed);
-
-        const now_ms = self.nowMs();
-        j.rev += 1;
-        j.updated_at_ms = now_ms;
-        j.announced = false;
-        try replaceOwned(self.allocator, &j.last_steer_text, trimmed);
-        if (j.state == .ready or j.state == .paused or j.state == .contact_lost or j.state == .failed) {
-            j.state = .queued;
-            try replaceOwned(self.allocator, &j.waiting_reason, "");
-            if (j.finished_at_ms != null) j.finished_at_ms = null;
-        }
-
-        try j.events.append(self.allocator, .{
-            .kind = .steer_sent,
-            .timestamp_ms = now_ms,
-            .rev = j.rev,
-            .text = try self.allocator.dupe(u8, trimmed),
-        });
-        try self.persistEventLocked(j.id, .steer_sent, now_ms, j.rev, trimmed);
-        try self.persistJobStateLocked(j);
-        self.bumpVersion();
-
-        return .{
-            .id = try self.allocator.dupe(u8, j.id),
-            .numeric_id = j.numeric_id,
-            .rev = j.rev,
-            .ack_rev = j.ack_rev,
-        };
+        return self.applyWorkInstructionLocked(j, .steer_sent, trimmed);
     }
 
     pub fn answer(self: *Store, id_or_handle: []const u8, raw_answer: []const u8) !SteerReceipt {
@@ -1639,30 +1704,7 @@ pub const Store = struct {
         const trimmed = std.mem.trim(u8, clean, " \t\r\n");
         if (trimmed.len == 0) return error.EmptyInstruction;
 
-        if (guard != null) return self.applyWorkInstructionLocked(j, .answer, trimmed);
-
-        const now_ms = self.nowMs();
-        j.rev += 1;
-        j.state = .queued;
-        j.updated_at_ms = now_ms;
-        j.announced = false;
-        try replaceOwned(self.allocator, &j.blocker_text, "");
-        try j.events.append(self.allocator, .{
-            .kind = .answer,
-            .timestamp_ms = now_ms,
-            .rev = j.rev,
-            .text = try self.allocator.dupe(u8, trimmed),
-        });
-        try self.persistEventLocked(j.id, .answer, now_ms, j.rev, trimmed);
-        try self.persistJobStateLocked(j);
-        self.bumpVersion();
-
-        return .{
-            .id = try self.allocator.dupe(u8, j.id),
-            .numeric_id = j.numeric_id,
-            .rev = j.rev,
-            .ack_rev = j.ack_rev,
-        };
+        return self.applyWorkInstructionLocked(j, .answer, trimmed);
     }
 
     fn applyWorkInstructionLocked(self: *Store, j: *JobRecord, kind: EventKind, text: []const u8) !SteerReceipt {
@@ -1679,16 +1721,15 @@ pub const Store = struct {
         const instruction = if (kind == .steer_sent) try self.allocator.dupe(u8, text) else null;
         errdefer if (instruction) |owned| self.allocator.free(owned);
         try j.events.ensureUnusedCapacity(self.allocator, 1);
-        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+        try self.appendRecordLocked(.{
+            .schema = schema_version,
             .record = "work_instruction",
             .id = j.id,
             .kind = @tagName(kind),
             .timestamp_ms = now_ms,
             .rev = receipt.rev,
             .text = text,
-        }, .{});
-        defer self.allocator.free(payload);
-        try self.appendChecksummedJsonLocked(payload);
+        });
         self.publishWorkInstruction(j, kind, now_ms, event_text, instruction);
         self.bumpVersion();
         return receipt;
@@ -1828,6 +1869,13 @@ pub const Store = struct {
             cloned += 1;
         }
 
+        const target = if (j.target) |value| try value.clone(self.allocator) else null;
+        errdefer if (target) |value| value.deinit(self.allocator);
+        const boundary = try j.boundary.clone(self.allocator);
+        errdefer boundary.deinit(self.allocator);
+        const result = if (j.result) |value| try value.clone(self.allocator) else null;
+        errdefer if (result) |value| value.deinit(self.allocator);
+
         return .{
             .id = try self.allocator.dupe(u8, j.id),
             .numeric_id = j.numeric_id,
@@ -1836,11 +1884,13 @@ pub const Store = struct {
             .goal = try self.allocator.dupe(u8, j.goal),
             .state = j.state,
             .location = j.location,
-            .cwd = if (j.cwd) |cwd| try self.allocator.dupe(u8, cwd) else null,
-            .repo_root = if (j.repo_root) |root| try self.allocator.dupe(u8, root) else null,
-            .isolation = j.isolation,
-            .worktree_path = try self.allocator.dupe(u8, j.worktree_path),
-            .branch_name = try self.allocator.dupe(u8, j.branch_name),
+            .cwd = try j.cwdAlloc(self.allocator),
+            .repo_root = try j.repoRootAlloc(self.allocator),
+            .isolation = j.boundary.kind,
+            .target = target,
+            .boundary = boundary,
+            .worktree_path = try self.allocator.dupe(u8, j.boundary.worktreePath()),
+            .branch_name = try self.allocator.dupe(u8, j.boundary.branchName()),
             .model_name = try self.allocator.dupe(u8, j.model_name),
             .reasoning_effort = try self.allocator.dupe(u8, j.reasoning_effort),
             .recipient = try self.allocator.dupe(u8, recipientValue(j)),
@@ -1849,6 +1899,7 @@ pub const Store = struct {
             .waiting_reason = try self.allocator.dupe(u8, j.waiting_reason),
             .blocker_text = try self.allocator.dupe(u8, j.blocker_text),
             .last_progress = try self.allocator.dupe(u8, j.last_progress),
+            .result = result,
             .outcome = try self.allocator.dupe(u8, j.outcome),
             .last_steer_text = try self.allocator.dupe(u8, j.last_steer_text),
             .rev = j.rev,
@@ -2087,9 +2138,9 @@ pub const Store = struct {
                     .numeric_id = j.numeric_id,
                     .parent_id = if (j.parent_id) |id| try allocator.dupe(u8, id) else null,
                     .title = try copyWorkText(allocator, j.title),
-                    .target_root = try allocator.dupe(u8, j.repo_root orelse j.cwd orelse ""),
+                    .target_root = try allocator.dupe(u8, if (j.target) |target| target.repo else ""),
                     .location = j.location,
-                    .isolation = j.isolation,
+                    .isolation = j.boundary.kind,
                     .guard = guard,
                     .actions = if (self.is_scheduler_owner) workActions(j) else .{},
                     .obligation = obligation,
@@ -2160,7 +2211,8 @@ pub const Store = struct {
         const owned = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(owned);
         try j.events.ensureUnusedCapacity(self.allocator, 1);
-        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+        try self.appendRecordLocked(.{
+            .schema = schema_version,
             .record = "work_disposition",
             .id = j.id,
             .state = @tagName(state),
@@ -2168,9 +2220,7 @@ pub const Store = struct {
             .timestamp_ms = timestamp,
             .marker = j.events.items.len + 1,
             .text = text,
-        }, .{});
-        defer self.allocator.free(payload);
-        try self.appendChecksummedJsonLocked(payload);
+        });
         applyHandleTransition(j, state, kind, timestamp, owned);
         self.bumpVersion();
     }
@@ -2229,7 +2279,7 @@ pub const Store = struct {
                 try child_list.append(self.allocator, .{
                     .id = try self.allocator.dupe(u8, k.id),
                     .numeric_id = k.numeric_id,
-                    .repo_root = if (k.repo_root) |root| try self.allocator.dupe(u8, root) else null,
+                    .repo_root = try k.repoRootAlloc(self.allocator),
                     .title = try self.allocator.dupe(u8, k.title),
                     .state = k.state,
                     .blocker_text = try self.allocator.dupe(u8, k.blocker_text),
@@ -2278,8 +2328,8 @@ pub const Store = struct {
                 .id = try self.allocator.dupe(u8, j.id),
                 .numeric_id = j.numeric_id,
                 .title = try self.allocator.dupe(u8, j.title),
-                .cwd = if (j.cwd) |cwd| try self.allocator.dupe(u8, cwd) else null,
-                .repo_root = if (j.repo_root) |root| try self.allocator.dupe(u8, root) else null,
+                .cwd = try j.cwdAlloc(self.allocator),
+                .repo_root = try j.repoRootAlloc(self.allocator),
                 .effective_state = effective_state,
                 .own_state = j.state,
                 .location = j.location,
@@ -2422,8 +2472,25 @@ pub const Store = struct {
         try file.sync(self.io);
     }
 
+    fn appendRecordLocked(self: *Store, record: anytype) !void {
+        const payload = try std.json.Stringify.valueAlloc(self.allocator, record, .{});
+        defer self.allocator.free(payload);
+        try self.appendChecksummedJsonLocked(payload);
+    }
+
+    fn persistBoundaryLocked(self: *Store, id: []const u8, kind: []const u8, generation: u64, runtime: ?isolation.Boundary.Runtime) !void {
+        try self.appendRecordLocked(.{
+            .schema = schema_version,
+            .record = kind,
+            .id = id,
+            .generation = generation,
+            .runtime = runtime,
+        });
+    }
+
     fn persistJobCreatedLocked(self: *Store, j: *const JobRecord) !void {
-        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+        try self.appendRecordLocked(.{
+            .schema = schema_version,
             .record = "job_created",
             .id = j.id,
             .numeric_id = j.numeric_id,
@@ -2434,17 +2501,15 @@ pub const Store = struct {
             .recipient_job_id = j.recipient_job_id,
             .next_action = j.next_action,
             .location = @tagName(j.location),
-            .cwd = j.cwd,
-            .repo_root = j.repo_root,
-            .isolation = j.isolation.name(),
+            .target = j.target,
+            .boundary = j.boundary.spec(),
             .created_at_ms = j.created_at_ms,
-        }, .{});
-        defer self.allocator.free(payload);
-        try self.appendChecksummedJsonLocked(payload);
+        });
     }
 
     fn persistJobStateLocked(self: *Store, j: *const JobRecord) !void {
-        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+        try self.appendRecordLocked(.{
+            .schema = schema_version,
             .record = "job_state",
             .id = j.id,
             .state = @tagName(j.state),
@@ -2464,46 +2529,39 @@ pub const Store = struct {
             .last_progress = j.last_progress,
             .outcome = j.outcome,
             .last_steer_text = j.last_steer_text,
-            .worktree_path = j.worktree_path,
-            .branch_name = j.branch_name,
             .model_name = j.model_name,
             .reasoning_effort = j.reasoning_effort,
-        }, .{});
-        defer self.allocator.free(payload);
-        try self.appendChecksummedJsonLocked(payload);
+        });
     }
 
     fn persistHeartbeatLocked(self: *Store, job_id: []const u8, timestamp_ms: i64, last_progress: ?[]const u8) !void {
-        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+        try self.appendRecordLocked(.{
+            .schema = schema_version,
             .record = "job_heartbeat",
             .id = job_id,
             .timestamp_ms = timestamp_ms,
             .last_progress = last_progress,
-        }, .{});
-        defer self.allocator.free(payload);
-        try self.appendChecksummedJsonLocked(payload);
+        });
     }
 
     fn persistEventLocked(self: *Store, job_id: []const u8, kind: EventKind, timestamp_ms: i64, rev: u64, text: []const u8) !void {
-        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+        try self.appendRecordLocked(.{
+            .schema = schema_version,
             .record = "job_event",
             .id = job_id,
             .kind = @tagName(kind),
             .timestamp_ms = timestamp_ms,
             .rev = rev,
             .text = text,
-        }, .{});
-        defer self.allocator.free(payload);
-        try self.appendChecksummedJsonLocked(payload);
+        });
     }
 
     fn persistShutdownMarkerLocked(self: *Store, now_ms: i64) !void {
-        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+        try self.appendRecordLocked(.{
+            .schema = schema_version,
             .record = "shutdown_clean",
             .timestamp_ms = now_ms,
-        }, .{});
-        defer self.allocator.free(payload);
-        try self.appendChecksummedJsonLocked(payload);
+        });
     }
 
     fn replayAndTruncatePartialTail(self: *Store) !void {
@@ -2558,6 +2616,7 @@ pub const Store = struct {
         defer parsed.deinit();
         if (parsed.value != .object) return error.CorruptDelegationStore;
         const obj = parsed.value.object;
+        if (getInt(obj, "schema") != schema_version) return error.UnsupportedDelegationSchema;
         const rec_val = obj.get("record") orelse return error.CorruptDelegationStore;
         if (rec_val != .string) return error.CorruptDelegationStore;
         const rec_kind = rec_val.string;
@@ -2574,13 +2633,18 @@ pub const Store = struct {
             const title = getString(obj, "title") orelse "Delegated request";
             const goal = getString(obj, "goal") orelse "";
             const parent_id = getOptionalString(obj, "parent_id");
-            const recipient_kind = RecipientKind.parse(getString(obj, "recipient_kind") orelse "main_thread") orelse .main_thread;
+            const recipient_kind = std.meta.stringToEnum(RecipientKind, getString(obj, "recipient_kind") orelse return error.CorruptDelegationStore) orelse return error.CorruptDelegationStore;
             const recipient_job_id = getOptionalString(obj, "recipient_job_id");
             const next_action = getString(obj, "next_action") orelse "";
-            const loc_str = getString(obj, "location") orelse "local";
-            const location: ExecutionLocation = if (std.mem.eql(u8, loc_str, "remote")) .remote else .local;
-            const isolation = if (getString(obj, "isolation")) |iso| IsolationMode.parse(iso) orelse .shared else .shared;
+            const location = std.meta.stringToEnum(ExecutionLocation, getString(obj, "location") orelse return error.CorruptDelegationStore) orelse return error.CorruptDelegationStore;
             const created_at_ms = getInt(obj, "created_at_ms") orelse 0;
+
+            const target = try parseField(?isolation.Target, self.allocator, obj, "target");
+            defer target.deinit();
+            if (target.value) |value| if (!value.valid()) return error.CorruptDelegationStore;
+            const boundary = try parseField(isolation.Boundary.Spec, self.allocator, obj, "boundary");
+            defer boundary.deinit();
+            if (!boundary.value.valid()) return error.CorruptDelegationStore;
 
             var rec = JobRecord{
                 .id = try self.allocator.dupe(u8, id),
@@ -2592,11 +2656,8 @@ pub const Store = struct {
                 .recipient_job_id = if (recipient_job_id) |r| try self.allocator.dupe(u8, r) else null,
                 .next_action = try self.allocator.dupe(u8, next_action),
                 .location = location,
-                .cwd = if (getOptionalString(obj, "cwd")) |cwd| try self.allocator.dupe(u8, cwd) else null,
-                .repo_root = if (getOptionalString(obj, "repo_root")) |root| try self.allocator.dupe(u8, root) else null,
-                .isolation = isolation,
-                .worktree_path = try self.allocator.dupe(u8, ""),
-                .branch_name = try self.allocator.dupe(u8, ""),
+                .target = null,
+                .boundary = .{ .kind = boundary.value.kind, .profile = null },
                 .model_name = try self.allocator.dupe(u8, ""),
                 .reasoning_effort = try self.allocator.dupe(u8, ""),
                 .created_at_ms = created_at_ms,
@@ -2609,6 +2670,8 @@ pub const Store = struct {
                 .last_steer_text = try self.allocator.dupe(u8, ""),
             };
             errdefer rec.deinit(self.allocator);
+            rec.target = if (target.value) |value| try value.clone(self.allocator) else null;
+            rec.boundary = try isolation.Boundary.init(boundary.value, self.allocator);
             try rec.events.append(self.allocator, .{
                 .kind = .request,
                 .timestamp_ms = created_at_ms,
@@ -2617,6 +2680,47 @@ pub const Store = struct {
             });
             try self.jobs.append(self.allocator, rec);
             if (numeric_id >= self.next_numeric_id) self.next_numeric_id = numeric_id + 1;
+            return;
+        }
+
+        if (std.mem.startsWith(u8, rec_kind, "boundary_")) {
+            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
+            const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
+            const job = &self.jobs.items[idx];
+            const generation = std.math.cast(u64, getInt(obj, "generation") orelse return error.CorruptDelegationStore) orelse return error.CorruptDelegationStore;
+            const parsed_runtime = try parseField(?isolation.Boundary.Runtime, self.allocator, obj, "runtime");
+            defer parsed_runtime.deinit();
+            if (std.mem.eql(u8, rec_kind, "boundary_prepare_intent")) {
+                if (job.state != .running or job.boundary.kind == .shared or job.boundary.kind == .readonly or
+                    (job.boundary.status != .unprepared and job.boundary.status != .released) or
+                    generation == 0 or generation - 1 != job.boundary.generation or parsed_runtime.value != null) return error.CorruptDelegationStore;
+                job.boundary.generation = generation;
+                job.boundary.status = .preparing;
+            } else if (std.mem.eql(u8, rec_kind, "boundary_prepared")) {
+                const runtime = parsed_runtime.value orelse return error.CorruptDelegationStore;
+                if (generation != job.boundary.generation or job.boundary.status != .preparing or
+                    !runtime.handle.validFor(job.boundary.kind)) return error.CorruptDelegationStore;
+                job.boundary.runtime = try runtime.clone(self.allocator);
+                job.boundary.status = .prepared;
+            } else if (std.mem.eql(u8, rec_kind, "boundary_released")) {
+                if (generation != job.boundary.generation or job.boundary.status != .prepared or
+                    !job.canReleaseBoundary() or parsed_runtime.value != null) return error.CorruptDelegationStore;
+                self.publishBoundaryRelease(job);
+            } else return error.CorruptDelegationStore;
+            return;
+        }
+
+        if (std.mem.eql(u8, rec_kind, "job_result")) {
+            const id = getString(obj, "id") orelse return error.CorruptDelegationStore;
+            const idx = self.findJobIndexLocked(id) orelse return error.CorruptDelegationStore;
+            const job = &self.jobs.items[idx];
+            const timestamp = getInt(obj, "timestamp_ms") orelse return error.CorruptDelegationStore;
+            const result = try parseField(isolation.Result, self.allocator, obj, "result");
+            defer result.deinit();
+            if (job.state != .running or result.value.rev != job.rev or result.value.generation != job.boundary.generation or
+                !job.boundary.canFinish()) return error.CorruptDelegationStore;
+            for (result.value.evidence) |item| if (!item.valid()) return error.CorruptDelegationStore;
+            try self.publishJobResult(job, result.value, timestamp, false);
             return;
         }
 
@@ -2672,8 +2776,6 @@ pub const Store = struct {
             if (getString(obj, "last_progress")) |v| try replaceOwned(self.allocator, &j.last_progress, v);
             if (getString(obj, "outcome")) |v| try replaceOwned(self.allocator, &j.outcome, v);
             if (getString(obj, "last_steer_text")) |v| try replaceOwned(self.allocator, &j.last_steer_text, v);
-            if (getString(obj, "worktree_path")) |v| try replaceOwned(self.allocator, &j.worktree_path, v);
-            if (getString(obj, "branch_name")) |v| try replaceOwned(self.allocator, &j.branch_name, v);
             if (getString(obj, "model_name")) |v| try replaceOwned(self.allocator, &j.model_name, v);
             if (getString(obj, "reasoning_effort")) |v| try replaceOwned(self.allocator, &j.reasoning_effort, v);
             return;
@@ -2709,8 +2811,16 @@ pub const Store = struct {
             });
             return;
         }
+        return error.CorruptDelegationStore;
     }
 };
+
+fn parseField(comptime T: type, allocator: Allocator, obj: std.json.ObjectMap, key: []const u8) !std.json.Parsed(T) {
+    return std.json.parseFromValue(T, allocator, obj.get(key) orelse return error.CorruptDelegationStore, .{}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.CorruptDelegationStore,
+    };
+}
 
 fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const val = obj.get(key) orelse return null;
@@ -3210,4 +3320,225 @@ test "failed journal writes publish neither a handle nor an answer" {
     const transcript = (try store.snapshotTranscript(question.id)).?;
     defer transcript.deinit(allocator);
     for (transcript.events) |event| try std.testing.expect(event.kind != .answer);
+}
+
+const test_base_commit = "0123456789012345678901234567890123456789";
+const test_worktree_path = "/assistant/worktrees/dlg_1";
+const test_worktree_branch = "simplex/dlg_1";
+
+test "schema 2 replays target and result evidence independently of the released runtime" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var store = try Store.open(allocator, io, tmp.dir);
+        defer store.deinit();
+        const job = try store.createJob(.{
+            .goal = "Export results",
+            .target = .{ .repo = "/repos/app", .subdir = "api", .baseCommit = test_base_commit },
+            .boundary = .{ .kind = .remote, .profile = "team-dev" },
+        });
+        defer job.deinit(allocator);
+        const work = (try store.claimNextQueued()).?;
+        defer work.deinit(allocator);
+        try std.testing.expectEqualStrings("/repos/app/api", work.cwd.?);
+        const generation = try store.beginBoundaryPrepare(job.id, work.rev);
+        try std.testing.expectEqual(@as(u64, 1), generation);
+        try std.testing.expectEqual(.discarded, try store.applyStepOutcome(job.id, work.rev, .{ .finish = "Unprepared" }));
+        try store.finishBoundaryPrepare(job.id, generation, .{
+            .handle = .{ .remote = "worker-1" },
+            .capabilities = .{ .exec = true, .reattach = true },
+            .enforcement = .enforced,
+        });
+        try std.testing.expectEqual(.applied, try store.applyStepOutcome(job.id, work.rev, .{ .finish_with_evidence = .{
+            .generation = generation,
+            .summary = "Export complete",
+            .evidence = &.{
+                .{ .git_commit = test_base_commit },
+                .{ .patch = .{ .baseCommit = test_base_commit, .digest = "sha256-a1b2" } },
+                .{ .artifact = "build-log" },
+            },
+        } }));
+        try store.releaseBoundary(job.id, generation);
+        store.closeCleanly();
+    }
+
+    const log = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(64 * 1024));
+    defer allocator.free(log);
+    var lines = std.mem.tokenizeScalar(u8, log, '\n');
+    while (lines.next()) |line| try std.testing.expect(std.mem.indexOf(u8, line, "\"schema\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"repo_root\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"worktree_path\"") == null);
+
+    var replay = try Store.open(allocator, io, tmp.dir);
+    defer replay.deinit();
+    const transcript = (try replay.snapshotTranscript("dlg_1")).?;
+    defer transcript.deinit(allocator);
+    try std.testing.expectEqual(.ready, transcript.state);
+    try std.testing.expectEqualStrings("/repos/app", transcript.target.?.repo);
+    try std.testing.expectEqualStrings("api", transcript.target.?.subdir);
+    try std.testing.expectEqualStrings(test_base_commit, transcript.target.?.baseCommit.?);
+    try std.testing.expectEqual(.remote, transcript.boundary.kind);
+    try std.testing.expectEqualStrings("team-dev", transcript.boundary.profile.?);
+    try std.testing.expectEqual(.released, transcript.boundary.status);
+    try std.testing.expectEqual(@as(u64, 1), transcript.boundary.generation);
+    try std.testing.expect(transcript.boundary.runtime == null);
+    const result = transcript.result.?;
+    try std.testing.expectEqual(@as(u64, 0), result.rev);
+    try std.testing.expectEqual(@as(u64, 1), result.generation);
+    try std.testing.expectEqualStrings("Export complete", result.summary);
+    try std.testing.expectEqual(@as(usize, 3), result.evidence.len);
+    try std.testing.expectEqualStrings(test_base_commit, result.evidence[0].git_commit);
+    try std.testing.expectEqualStrings(test_base_commit, result.evidence[1].patch.baseCommit);
+    try std.testing.expectEqualStrings("sha256-a1b2", result.evidence[1].patch.digest);
+    try std.testing.expectEqualStrings("build-log", result.evidence[2].artifact);
+    try std.testing.expectEqual(.outcome, transcript.events[transcript.events.len - 1].kind);
+}
+
+test "a versionless journal is rejected without translation or truncation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const original = "{\"record\":\"shutdown_clean\",\"timestamp_ms\":0}";
+    {
+        var store = try Store.open(allocator, io, tmp.dir);
+        defer store.deinit();
+        try store.appendChecksummedJsonLocked(original);
+    }
+    const before = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(4096));
+    defer allocator.free(before);
+    try std.testing.expectError(error.UnsupportedDelegationSchema, Store.open(allocator, io, tmp.dir));
+    const after = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(4096));
+    defer allocator.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "torn handle append replays the same durable prepare intent without running work" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var intent_end: u64 = undefined;
+    {
+        var store = try Store.open(allocator, io, tmp.dir);
+        defer store.deinit();
+        const job = try store.createJob(.{ .goal = "Prepare checkout", .isolation = .worktree });
+        defer job.deinit(allocator);
+        const work = (try store.claimNextQueued()).?;
+        defer work.deinit(allocator);
+        try std.testing.expectError(error.StaleBoundaryGeneration, store.setJobWorktree(job.id, 1, test_worktree_path, test_worktree_branch));
+        const generation = try store.beginBoundaryPrepare(job.id, work.rev);
+        intent_end = try store.file.?.length(io);
+        try store.setJobWorktree(job.id, generation, test_worktree_path, test_worktree_branch);
+        try store.file.?.setLength(io, (try store.file.?.length(io)) - 1);
+    }
+
+    var replay = try Store.open(allocator, io, tmp.dir);
+    defer replay.deinit();
+    const transcript = (try replay.snapshotTranscript("dlg_1")).?;
+    defer transcript.deinit(allocator);
+    try std.testing.expectEqual(.contact_lost, transcript.state);
+    try std.testing.expectEqual(.preparing, transcript.boundary.status);
+    try std.testing.expectEqual(@as(u64, 1), transcript.boundary.generation);
+    try std.testing.expect(transcript.boundary.runtime == null);
+    try std.testing.expect((try replay.claimNextQueued()) == null);
+    const log = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(64 * 1024));
+    defer allocator.free(log);
+    try std.testing.expect(std.mem.indexOf(u8, log[0..@intCast(intent_end)], "boundary_prepare_intent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "boundary_prepared") == null);
+
+    const receipt = try replay.steer("dlg_1", "Reconcile the interrupted prepare");
+    defer receipt.deinit(allocator);
+    const resumed = (try replay.claimNextQueued()).?;
+    defer resumed.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 1), try replay.beginBoundaryPrepare(resumed.id, resumed.rev));
+}
+
+test "reusing a prepared generation after restart does not authorize pre-steer evidence" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var store = try Store.open(allocator, io, tmp.dir);
+        defer store.deinit();
+        const job = try store.createJob(.{ .goal = "Prepare checkout", .isolation = .worktree });
+        defer job.deinit(allocator);
+        const work = (try store.claimNextQueued()).?;
+        defer work.deinit(allocator);
+        try std.testing.expectEqual(@as(u64, 1), try store.beginBoundaryPrepare(job.id, work.rev));
+        try store.setJobWorktree(job.id, 1, test_worktree_path, test_worktree_branch);
+        const steer = try store.steer(job.id, "New scope, same checkout");
+        defer steer.deinit(allocator);
+        try std.testing.expectEqual(.stale_requeued, try store.applyStepOutcome(job.id, work.rev, .{ .finish = "Old scope" }));
+    }
+
+    var replay = try Store.open(allocator, io, tmp.dir);
+    defer replay.deinit();
+    const work = (try replay.claimNextQueued()).?;
+    defer work.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 1), work.rev);
+    try std.testing.expectEqual(.prepared, work.boundary.status);
+    try std.testing.expectEqualStrings(test_worktree_path, work.worktree_path);
+    try std.testing.expectEqualStrings(test_worktree_branch, work.branch_name);
+    try std.testing.expectEqual(.checkout_only, work.boundary.enforcement());
+    try std.testing.expectEqual(@as(u64, 1), try replay.beginBoundaryPrepare(work.id, work.rev));
+    const stale: StepOutcome = .{ .finish_with_evidence = .{
+        .generation = 1,
+        .summary = "Obsolete result",
+        .evidence = &.{.{ .artifact = "stale-log" }},
+    } };
+    try std.testing.expectEqual(.discarded, try replay.applyStepOutcome(work.id, 0, stale));
+    var current = stale;
+    current.finish_with_evidence.generation = 0;
+    try std.testing.expectEqual(.discarded, try replay.applyStepOutcome(work.id, work.rev, current));
+    current.finish_with_evidence.generation = 1;
+    current.finish_with_evidence.summary = "Current result";
+    current.finish_with_evidence.evidence = &.{.{ .artifact = "fresh-log" }};
+    try std.testing.expectEqual(.applied, try replay.applyStepOutcome(work.id, work.rev, current));
+    const transcript = (try replay.snapshotTranscript(work.id)).?;
+    defer transcript.deinit(allocator);
+    try std.testing.expectEqualStrings("Current result", transcript.outcome);
+    try std.testing.expectEqualStrings("fresh-log", transcript.result.?.evidence[0].artifact);
+}
+
+test "a failed isolation journal append does not publish an intent, handle, or result" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.open(allocator, io, tmp.dir);
+    defer store.deinit();
+    const job = try store.createJob(.{ .goal = "Prepare checkout", .isolation = .worktree });
+    defer job.deinit(allocator);
+    const work = (try store.claimNextQueued()).?;
+    defer work.deinit(allocator);
+
+    store.journal_write_failed = true;
+    try std.testing.expectError(error.JournalUnavailable, store.beginBoundaryPrepare(job.id, work.rev));
+    const before_intent = (try store.snapshotTranscript(job.id)).?;
+    defer before_intent.deinit(allocator);
+    try std.testing.expectEqual(.unprepared, before_intent.boundary.status);
+    try std.testing.expectEqual(@as(u64, 0), before_intent.boundary.generation);
+
+    store.journal_write_failed = false;
+    const generation = try store.beginBoundaryPrepare(job.id, work.rev);
+    store.journal_write_failed = true;
+    try std.testing.expectError(error.JournalUnavailable, store.setJobWorktree(job.id, generation, test_worktree_path, test_worktree_branch));
+    const before_handle = (try store.snapshotTranscript(job.id)).?;
+    defer before_handle.deinit(allocator);
+    try std.testing.expectEqual(.preparing, before_handle.boundary.status);
+    try std.testing.expect(before_handle.boundary.runtime == null);
+
+    store.journal_write_failed = false;
+    try store.setJobWorktree(job.id, generation, test_worktree_path, test_worktree_branch);
+    store.journal_write_failed = true;
+    try std.testing.expectError(error.JournalUnavailable, store.applyStepOutcome(job.id, work.rev, .{ .finish = "Not durable" }));
+    const before_result = (try store.snapshotTranscript(job.id)).?;
+    defer before_result.deinit(allocator);
+    try std.testing.expectEqual(.running, before_result.state);
+    try std.testing.expect(before_result.result == null);
 }

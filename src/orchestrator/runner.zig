@@ -1080,14 +1080,37 @@ pub const Orchestrator = struct {
             for (project_dirs) |path| self.allocator.free(path);
             self.allocator.free(project_dirs);
         }
-        opts.repo_root = project_dirs[0];
+        var target = try store_mod.isolation.Target.fromPaths(project_dirs[0], opts.cwd.?);
+        const git_marker = try std.fs.path.join(self.allocator, &.{ target.repo, ".git" });
+        defer self.allocator.free(git_marker);
+        const has_git = if (std.Io.Dir.cwd().access(self.io, git_marker, .{})) true else |err| switch (err) {
+            error.FileNotFound => false,
+            else => return err,
+        };
+        const head = if (has_git) try std.process.run(self.allocator, self.io, .{
+            .argv = &.{ "git", "rev-parse", "--verify", "HEAD^{commit}" },
+            .cwd = .{ .dir = dir },
+            .environ_map = self.opts.environ_map,
+        }) else null;
+        defer if (head) |result| {
+            self.allocator.free(result.stdout);
+            self.allocator.free(result.stderr);
+        };
+        if (head) |result| {
+            if (result.term == .exited and result.term.exited == 0) target.baseCommit = std.mem.trim(u8, result.stdout, "\r\n");
+        }
+        opts.target = target;
         const created = try self.store.createJob(opts);
         self.signalWake();
         return created;
     }
 
     fn prepareJobWorktree(self: *Orchestrator, snap: WorkSnapshot, target: ?std.Io.Dir) !?PreparedWorktree {
-        if (snap.isolation != .worktree) return null;
+        switch (snap.isolation) {
+            .shared, .readonly => return null,
+            .container, .remote => return error.BoundaryUnavailable,
+            .worktree => {},
+        }
         const ws = target orelse return error.WorkspaceRequiredForWorktree;
         const state_dir = self.opts.assistant_dir orelse return error.AssistantDirectoryRequiredForWorktree;
 
@@ -1103,6 +1126,8 @@ pub const Orchestrator = struct {
             };
         }
 
+        const base_commit = if (snap.target) |value| value.baseCommit orelse return error.WorktreeBaseUnavailable else "HEAD";
+        const generation = try self.store.beginBoundaryPrepare(snap.id, snap.rev);
         const worktrees = try state_dir.createDirPathOpen(self.io, "worktrees", .{ .permissions = .fromMode(0o700) });
         defer worktrees.close(self.io);
         var parent_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1119,9 +1144,9 @@ pub const Orchestrator = struct {
         };
         var child = try std.process.spawn(self.io, .{
             .argv = if (missing_path and !std.mem.eql(u8, branch["simplex/".len..], snap.id))
-                &.{ "git", "worktree", "add", "--force", "-b", branch, path, "HEAD" }
+                &.{ "git", "worktree", "add", "--force", "-b", branch, path, base_commit }
             else
-                &.{ "git", "worktree", "add", "-b", branch, path, "HEAD" },
+                &.{ "git", "worktree", "add", "-b", branch, path, base_commit },
             .cwd = spawn_cwd,
             .environ_map = self.opts.environ_map,
             .stdin = .ignore,
@@ -1132,7 +1157,7 @@ pub const Orchestrator = struct {
         const term = try child.wait(self.io);
         if (term != .exited or term.exited != 0) return error.WorktreeCreateFailed;
 
-        _ = try self.store.setJobWorktree(snap.id, path, branch);
+        try self.store.setJobWorktree(snap.id, generation, path, branch);
         return .{
             .dir = try worktrees.openDir(self.io, snap.id, .{}),
             .path = path,
@@ -1686,7 +1711,7 @@ fn formatWorkerContext(allocator: Allocator, snap: WorkSnapshot, worktree_path: 
     if (snap.cwd) |cwd| try out.print(allocator, "Target directory: {s}\n", .{cwd});
     try out.print(allocator, "Isolation: {s}\n", .{@tagName(snap.isolation)});
     if (snap.isolation == .readonly) {
-        try out.appendSlice(allocator, "Readonly isolation is active: do not modify repository files.\n");
+        try out.appendSlice(allocator, "Readonly isolation is advisory: do not modify repository files.\n");
     } else if (worktree_path.len > 0) {
         try out.print(allocator, "Managed worktree: {s} (branch {s}) — your cwd is already inside this isolated worktree.\n", .{ worktree_path, branch_name });
     }
@@ -2427,12 +2452,27 @@ test "worktree isolation runs worker inside a dedicated git worktree without pol
     });
     defer orch.deinit();
 
-    const ref = try orch.store.createJob(.{
+    const ref = try orch.createForegroundJob(.{
         .title = "Isolated edit",
         .goal = "Write wt_only.txt in worktree",
         .isolation = .worktree,
     });
     defer ref.deinit(allocator);
+
+    const newer = try std.process.run(allocator, io, .{
+        .argv = &.{ "git", "rm", "README.md" },
+        .cwd = .{ .dir = tmp.dir },
+    });
+    defer allocator.free(newer.stdout);
+    defer allocator.free(newer.stderr);
+    try std.testing.expect(newer.term == .exited and newer.term.exited == 0);
+    const commit = try std.process.run(allocator, io, .{
+        .argv = &.{ "git", "commit", "-m", "Remove README" },
+        .cwd = .{ .dir = tmp.dir },
+    });
+    defer allocator.free(commit.stdout);
+    defer allocator.free(commit.stderr);
+    try std.testing.expect(commit.term == .exited and commit.term.exited == 0);
 
     try std.testing.expect(try orch.stepOnce());
     const tr = (try orch.store.snapshotTranscript(ref.id)).?;
@@ -2446,6 +2486,9 @@ test "worktree isolation runs worker inside a dedicated git worktree without pol
     const isolated_data = try tmp.dir.readFileAlloc(io, "assistant/worktrees/dlg_1/wt_only.txt", allocator, .limited(64));
     defer allocator.free(isolated_data);
     try std.testing.expectEqualStrings("isolated", isolated_data);
+    const original_readme = try tmp.dir.readFileAlloc(io, "assistant/worktrees/dlg_1/README.md", allocator, .limited(64));
+    defer allocator.free(original_readme);
+    try std.testing.expectEqualStrings("base\n", original_readme);
 }
 
 test "worktree setup after a state reset skips occupied branch names without moving old refs" {
