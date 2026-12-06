@@ -3036,6 +3036,7 @@ test {
     std.testing.refAllDecls(codeshape_highlight_mod);
     std.testing.refAllDecls(codeshape_table_mod);
     std.testing.refAllDecls(codemode_mod);
+    _ = @import("agent/workspace_diff.zig");
     std.testing.refAllDecls(commands_mod);
     std.testing.refAllDecls(composer_mod);
     std.testing.refAllDecls(config_mod);
