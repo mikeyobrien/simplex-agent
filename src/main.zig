@@ -1251,12 +1251,19 @@ fn runWakeCommand(allocator: std.mem.Allocator, io: std.Io, env: *const std.proc
     const max_workers = try cli_mod.resolveMaxWorkers(.{}, env, &config);
     const auth_path = chatgpt_oauth_mod.resolveAuthPath(allocator, env) catch null;
     defer if (auth_path) |path| allocator.free(path);
+    const configured_workspace_dir = if (config.assistant_workspace) |path| blk: {
+        if (std.fs.path.isAbsolute(path)) {
+            if (std.Io.Dir.openDirAbsolute(io, path, .{})) |dir| break :blk dir else |_| {}
+        }
+        break :blk null;
+    } else null;
+    defer if (configured_workspace_dir) |dir| dir.close(io);
     const executable = try std.process.executablePathAlloc(io, allocator);
     defer allocator.free(executable);
     store_transferred = true;
     try os_timer.runDue(allocator, io, store, .{
         .assistant_dir = assistant_dir,
-        .workspace = assistant_dir,
+        .workspace = configured_workspace_dir orelse assistant_dir,
         .environ_map = env,
         .native_workers = .{ .environ_map = env, .global_dir = global_dir, .auth_path = auth_path },
         .acp_workers = .{ .executable = executable, .binary = env.get("SIMPLEX_AGY_BIN") orelse "agy" },

@@ -8,40 +8,40 @@ const Dir = std.Io.Dir;
 const Io = std.Io;
 
 pub const default_interval_seconds = 60;
-const pass_ms = 30_000;
-const shutdown_grace_ms = 5_000;
 const launchd_label = "dev.simplex.wake";
 const launchd_file = launchd_label ++ ".plist";
 const systemd_service = "simplex-wake.service";
 const systemd_timer = "simplex-wake.timer";
 
 pub fn runDue(allocator: Allocator, io: Io, store: Store, options: runner_mod.RunnerOptions) !void {
-    try runDueFor(allocator, io, store, options, pass_ms);
+    try runDueFor(allocator, io, store, options, null);
 }
 
-fn runDueFor(allocator: Allocator, io: Io, store: Store, options: runner_mod.RunnerOptions, budget_ms: i64) !void {
+pub fn runDueFor(allocator: Allocator, io: Io, store: Store, options: runner_mod.RunnerOptions, budget_ms: ?i64) !void {
     var runner = runner_mod.AssistantRunner.initWithStore(allocator, io, store, options);
     defer runner.deinit();
 
-    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(budget_ms), .clock = .awake });
+    const deadline = if (budget_ms) |ms|
+        Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(ms), .clock = .awake })
+    else
+        null;
     var done: Io.Event = .unset;
-    const watchdog = try std.Thread.spawn(.{}, stopAtDeadline, .{ &runner, &done, deadline });
-    defer {
+    const watchdog = if (deadline) |limit|
+        try std.Thread.spawn(.{}, stopAtDeadline, .{ &runner, &done, limit })
+    else
+        null;
+    defer if (watchdog) |thread| {
         done.set(io);
-        watchdog.join();
-    }
-    while (deadline.durationFromNow(io).raw.nanoseconds > 0) {
+        thread.join();
+    };
+    while (deadline == null or deadline.?.durationFromNow(io).raw.nanoseconds > 0) {
         if (!try runner.stepScheduled()) break;
     }
 }
 
 fn stopAtDeadline(runner: *runner_mod.AssistantRunner, done: *Io.Event, deadline: Io.Clock.Timestamp) void {
-    const io = runner.io;
-    done.waitTimeout(io, .{ .deadline = deadline }) catch {
+    done.waitTimeout(runner.io, .{ .deadline = deadline }) catch {
         runner.requestShutdown();
-        done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(shutdown_grace_ms), .clock = .awake } }) catch {
-            std.process.exit(1);
-        };
     };
 }
 
@@ -355,4 +355,33 @@ test "a due pass at its deadline interrupts the probe and leaves it armed for an
     defer transcript.deinit(allocator);
     try std.testing.expectEqual(.scheduled, transcript.state);
     for (transcript.events) |entry| try std.testing.expect(entry.kind != .wake_probe);
+}
+
+test "default due pass finishes scheduled probes cleanly without an artificial deadline" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    const store = blk: {
+        var seeded = (try Store.openScheduler(allocator, io, tmp.dir)).?;
+        errdefer seeded.deinit();
+        const created = try seeded.createJob(.{ .goal = "Finish a due probe cleanly", .workflow = .{ .wake = .{ .target = .main, .trigger = .{ .watch = .{
+            .cmd = "touch completed",
+            .interval_ms = 5000,
+            .timeout_ms = 60_000,
+            .expect_exit = 0,
+        } } } } });
+        created.deinit(allocator);
+        break :blk seeded;
+    };
+    try runDue(allocator, io, store, .{ .assistant_dir = tmp.dir, .workspace = tmp.dir, .environ_map = &env });
+    try tmp.dir.access(io, "completed", .{});
+    var attached = (try Store.openScheduler(allocator, io, tmp.dir)).?;
+    defer attached.deinit();
+    const transcript = (try attached.snapshotTranscript("#1")).?;
+    defer transcript.deinit(allocator);
+    try std.testing.expectEqual(.ready, transcript.state);
 }

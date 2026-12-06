@@ -448,11 +448,11 @@ Ship four small, inspectable presets in `src/assistant/loop_presets.zig` (overri
 | `soak` | Tiered canary ladder (`+5m` → `+30m` → `+2h`) | `readonly` | Watch probe + health check gates | Post-deploy monitoring with auto-cancel & escalation on alert |
 
 **Optional `ralph.yml` import path:**
-- Provide `/loop import <path>` (and `simplex-agent loop import <path>`) to translate standard `ralph.yml` specifications (`event_loop.starting_event`, `event_loop.completion_promise`, `event_loop.max_iterations`, `hats.<id>.{triggers, publishes, default_publishes, instructions}`, and `backpressure`/`gates`) into Simplex's native `LoopSpec`.
+- Provide `/loop import <path> [--confirm-gates]` to translate standard `ralph.yml` specifications (`event_loop.starting_event`, `event_loop.completion_promise`, `event_loop.max_iterations`, `hats.<id>.{triggers, publishes, default_publishes, instructions}`, and `backpressure`/`gates`) into Simplex's native `LoopSpec`. Import paths are scoped to the target workspace (traversal and symlinks escaping the workspace are rejected).
 - **Import safety rules:**
   - Imported hats default to `worktree`; the importer also accepts `readonly`. It rejects shared host execution, remote and container profiles. Native loop specs can select an available user-configured container profile.
   - `ralph_import.parse` and `ralph_import.read` return an owned preview, not an armed loop. The supported YAML subset includes nested maps, block and inline lists, quoted scalars, and block instructions; unsupported fields, YAML aliases, tags and duplicate keys are rejected.
-  - Imported gates are restricted to simple allowlisted build/test/lint invocations. Shell operators, substitutions, and arbitrary executables are rejected; this is not an OS sandbox. Build tools can still execute repository-controlled code. Show the exact `gate_previews` and obtain explicit user confirmation before calling `AssistantRunner.createImportedLoop(..., confirmed_gates)` with that same preview.
+  - Imported gates are restricted to simple allowlisted build/test/lint invocations. Shell operators, substitutions, and arbitrary executables are rejected; this is not an OS sandbox. Build tools can still execute repository-controlled code. Show the exact `gate_previews` and obtain explicit user confirmation via `/loop import <path> --confirm-gates` before calling `AssistantRunner.createImportedLoop(..., confirmed_gates)` with that same preview. Codemode `delegate.loop()` cannot self-confirm imported or preset-override shell gates.
 
 **Runner API for W7:**
 - `loop_presets.list()` and `lookup(name)` return built-in metadata. `AssistantRunner.createPresetLoop(options, name, preset_options)` resolves preset overrides and arms a native loop or the existing soak ladder. Project overrides take precedence over user overrides; gate-bearing overrides require confirmation. `preset_options.gates` supplies explicit gates; an empty slice disables auto-detection. Soak uses a caller-supplied probe and/or health gates when provided; without them it schedules advisory check-ins.
@@ -490,8 +490,8 @@ Simplex stays honest about process liveness (consistent with `ExecutionLocation.
   - `simplex-agent wake install-timer [--assistant-dir <dir>] [--interval <seconds>] [--unit-dir <dir>]` / `wake uninstall-timer [--unit-dir <dir>]` — writes and activates a user-scoped `launchd` agent (`~/Library/LaunchAgents/dev.simplex.wake.plist` on macOS) or `systemd --user` timer and service (`~/.config/systemd/user/simplex-wake.{timer,service}` on Linux, respecting `XDG_CONFIG_HOME`). The default interval is 60 seconds. With `--unit-dir`, unit files are written or removed in that directory without contacting the user service manager. The installed timer uses the absolute executable and Assistant state paths; workers use the timer's environment and persisted configuration, not credentials exported only in an interactive shell.
 - **Zero schema rewrite:** `wake --due` opens the **exact same `~/.simplex/assistant/delegations.jsonl`** and `scheduler.lock`:
   1. Attempts a non-blocking lock on `scheduler.lock`. If an interactive `simplex-agent assistant` already holds the lock, `wake --due` exits `0` immediately (zero double-firing).
-  2. Otherwise, acquires `scheduler.lock`, runs due zero-token watch probes, executes due `target: "worker"` jobs (and due hat iterations) for up to 30 seconds before requesting cancellation, persists completed evidence/results, and queues any `target: "main"` or `needs_you` items for the next interactive attach (optionally emitting a desktop notification).
-  3. Closes the Store and releases `scheduler.lock`. Interrupted workers are paused on clean shutdown; if cancellation does not settle within five more seconds, the process exits with an error and the next attach reconciles the journal.
+  2. Otherwise, acquires `scheduler.lock`, runs due zero-token watch probes, executes due `target: "worker"` jobs (and due hat iterations) to completion under their configured probe/gate/runtime timeouts, persists completed evidence/results, and queues any `target: "main"` or `needs_you` items for the next interactive attach (optionally emitting a desktop notification).
+  3. Always closes the Store cleanly (`store.closeCleanly()`) and releases `scheduler.lock`. Any interrupted workers are paused cleanly on shutdown rather than terminated via an abrupt process exit.
 
 ---
 
@@ -605,7 +605,7 @@ All new commands follow Simplex's strict hyphen-separated naming convention (no 
 | `/handoff` | `<goal>` | Zero-delay fresh-context handoff (`inMs: 0, fresh: true`) summarizing current context into a compact packet. |
 | `/loop` | `<preset> <goal>` | Start a built-in Hat Loop (`code-assist`, `review`, `research`, `soak`). |
 | `/loop presets` | — | List built-in and user-configured loop presets with their hats, isolation, and gates. |
-| `/loop import` | `<path>` | Parse a `ralph.yml` spec, preview hats/isolation/gates, and arm after user confirmation. |
+| `/loop import` | `<path> [--confirm-gates]` | Parse a workspace-scoped `ralph.yml` spec, preview hats/isolation/gates, and arm after explicit user confirmation. |
 | `/steer` | `<#N\|id> <instruction>` | *(Existing)* Also revises armed `scheduled` wake packets and running loops mid-flight. |
 | `/open` | `<#N\|id>` | *(Existing)* Also inspects `HandoffPacket`, triggers, probe log, gate evaluations, and lineage links. |
 | `/cancel` | `<#N\|id>` | *(Existing)* Also disarms `scheduled` wakes, watch probes, and cancels entire soak ladders / active loops. |

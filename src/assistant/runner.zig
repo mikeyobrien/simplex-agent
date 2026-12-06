@@ -53,7 +53,7 @@ pub const foreground_system_prompt =
     "Use isolation: 'worktree' for parallel code-editing delegations so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'readonly' for advisory audits (not enforced). " ++
     "For user-configured containers use isolation: {kind: 'container', profile: '<configured name>'}; never substitute a host boundary. " ++
     "Workers inherit the foreground model and effort unless you specify model: 'provider/model' or thinking: 'high' (reasoning effort, not display). Use delegate.models({ provider }) to find exact IDs and accepted effort options. agy worker selections are verified in a fresh ACP session before execution. " ++
-    "Use delegate.wake({goal, inMs, at, after, when}), delegate.wakeNow(id), delegate.snooze(id, inMs), delegate.handoff({goal, refs, stopCondition, stateFile}), or delegate.loop({preset, goal}) for scheduled work. Only pass confirmedGates for explicitly user-confirmed imported or override gates. " ++
+    "Use delegate.wake({goal, inMs, at, after, when}), delegate.wakeNow(id), delegate.snooze(id, inMs), delegate.handoff({goal, refs, stopCondition, stateFile}), or delegate.loop({preset, goal}) for scheduled work. Imported or preset-override shell gates cannot be confirmed from codemode; ask the user to review and run /loop import <path> --confirm-gates or /loop <preset> --confirm-gates <goal>. " ++
     "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.done(id) (for contact_lost, failed, or paused delegations), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
     "Report delegation_ready results in your final response with their exact [[delegation:id]] reference. Ready delegations clear only after that report is displayed. Use delegate.steer(id, instruction) for rework. Report delegation_failed without hiding it. Worker questions appear directly for the user; never infer or submit approval. " ++
     "Cite delegations in prose using exact [[delegation:<id>]] tokens (never inside code spans when linking, never fabricate IDs). " ++
@@ -1293,7 +1293,10 @@ pub const AssistantRunner = struct {
         if (args.len != 1 or args[0] != .object) return delegateError(allocator, "Expected one loop options object", true);
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        const input = parseLoopOptions(arena.allocator(), args[0].object) catch |err| return optionError(allocator, "loop", err);
+        const input = parseLoopOptions(arena.allocator(), args[0].object) catch |err| {
+            if (err == error.GateConfirmationRequiresUser) return workflowError(allocator, "loop", err);
+            return optionError(allocator, "loop", err);
+        };
         return self.startDelegateLoop(allocator, arena.allocator(), input) catch |err| workflowError(allocator, "loop", err);
     }
 
@@ -1304,7 +1307,7 @@ pub const AssistantRunner = struct {
         defer if (imported) |*preview| preview.deinit();
         if (input.import_path) |path| {
             imported = try self.readLoopImport(arena, path, opts.cwd);
-            opts.workflow.loop_spec = try imported.?.arm(input.confirmed_gates);
+            opts.workflow.loop_spec = try imported.?.arm(false);
         } else if (input.preset) |preset| {
             const definition = loop_presets.lookup(preset) orelse return error.UnknownLoopPreset;
             if (input.hats) |hats| {
@@ -1312,7 +1315,7 @@ pub const AssistantRunner = struct {
                 opts.workflow.loop_spec = .{ .preset = preset, .hats = hats, .state_file = "" };
             } else opts = try self.loadPresetOptions(arena, opts, preset, .{
                 .gates = input.gates,
-                .confirmed_override_gates = input.confirmed_gates,
+                .confirmed_override_gates = false,
             });
         }
         if (input.hats) |hats| {
@@ -1557,7 +1560,7 @@ pub const AssistantRunner = struct {
             _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
         };
         self.signalWake();
-        return true;
+        return !self.shutdown.load(.acquire);
     }
 
     pub fn createForegroundJob(self: *AssistantRunner, options: store_mod.CreateJobOptions) !store_mod.AuthorizedRef {
@@ -1588,7 +1591,7 @@ pub const AssistantRunner = struct {
         const dir = try launch.openDir(self.io, options.cwd orelse self.opts.default_cwd orelse ".", .{});
         defer dir.close(self.io);
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cwd = path_buf[0..try dir.realPath(self.io, &path_buf)];
+        const cwd = try alloc.dupe(u8, path_buf[0..try dir.realPath(self.io, &path_buf)]);
         const global = if (self.opts.environ_map) |env| try instructions.resolveGlobalDir(alloc, env) else null;
         const workflow = try loop_presets.load(alloc, self.io, cwd, global, preset, options.goal, preset_options);
         var opts = options;
@@ -2545,12 +2548,12 @@ const LoopOptions = struct {
     hats: ?[]const store_mod.HatSpec,
     gates: ?[]const store_mod.GateSpec,
     caps: workflow_options.LoopCaps,
-    confirmed_gates: bool,
     state_file: ?[]const u8,
 };
 
 fn parseLoopOptions(arena: Allocator, obj: std.json.ObjectMap) !LoopOptions {
-    try workflow_options.checkKeys(obj, &.{ "goal", "title", "cwd", "preset", "import", "importPath", "hats", "gates", "caps", "confirmedGates", "stateFile", "attention" });
+    if (obj.contains("confirmedGates")) return error.GateConfirmationRequiresUser;
+    try workflow_options.checkKeys(obj, &.{ "goal", "title", "cwd", "preset", "import", "importPath", "hats", "gates", "caps", "stateFile", "attention" });
     const import_path = try workflow_options.field([]const u8, arena, obj, "import");
     const other_path = try workflow_options.field([]const u8, arena, obj, "importPath");
     if (import_path != null and other_path != null) return error.InvalidWorkflowOptions;
@@ -2575,7 +2578,6 @@ fn parseLoopOptions(arena: Allocator, obj: std.json.ObjectMap) !LoopOptions {
         .hats = if (obj.get("hats")) |value| try workflow_options.hats(arena, value) else null,
         .gates = try workflow_options.gates(arena, obj, "gates"),
         .caps = caps,
-        .confirmed_gates = try workflow_options.field(bool, arena, obj, "confirmedGates") orelse false,
         .state_file = try workflow_options.field([]const u8, arena, obj, "stateFile"),
     };
 }
@@ -2615,7 +2617,9 @@ fn optionError(allocator: Allocator, method: []const u8, err: anyerror) Allocato
 fn workflowError(allocator: Allocator, method: []const u8, err: anyerror) Allocator.Error!DelegationCallResult {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     const message = AssistantRunner.workerSelectionError(err) orelse switch (err) {
-        error.ImportedGatesNeedConfirmation => "ImportedGatesNeedConfirmation: preview the shell gates and obtain explicit user confirmation before passing confirmedGates: true",
+        error.ImportedGatesNeedConfirmation => "ImportedGatesNeedConfirmation: imported shell gates require explicit user confirmation via /loop import <path> --confirm-gates",
+        error.PresetOverrideGatesNeedConfirmation => "PresetOverrideGatesNeedConfirmation: preset override shell gates require explicit user confirmation via /loop <preset> --confirm-gates <goal>",
+        error.GateConfirmationRequiresUser => "GateConfirmationRequiresUser: codemode cannot confirm imported or override shell gates; ask the user to review and run /loop import <path> --confirm-gates or /loop <preset> --confirm-gates <goal>",
         error.StaleWorkTarget => "Only armed or overdue wakes support this action",
         error.WakeOwnerMismatch => "A worker can only control wakes it scheduled",
         else => delegationErrorName(err),
@@ -5192,6 +5196,12 @@ test "QuickJS loop options and emit use the same hat engine across the ACP socke
         \\      - name: tests
         \\        cmd: make test
     });
+    try repo.writeFile(io, .{ .sub_path = "clean.yml", .data =
+        \\hats:
+        \\  verify:
+        \\    triggers: [loop.start]
+        \\    publishes: [LOOP_COMPLETE]
+    });
     var worker = provider_mod.ScriptedChatProvider.init(allocator, "worker", &.{});
     defer worker.deinit();
     var runner = try AssistantRunner.init(allocator, io, state, .{ .workspace = repo, .provider = worker.chatProvider() });
@@ -5212,10 +5222,12 @@ test "QuickJS loop options and emit use the same hat engine across the ACP socke
         \\delegate.cancel(review.id);
         \\let blocked=false; try {delegate.loop({import:'ralph.yml',goal:'Imported'});} catch (e) {blocked=/ImportedGatesNeedConfirmation/.test(e.message);}
         \\if (!blocked) throw Error('unconfirmed import armed');
+        \\let selfConfirmed=false; try {delegate.loop({importPath:'ralph.yml',goal:'Imported',confirmedGates:true});} catch (e) {selfConfirmed=/GateConfirmationRequiresUser/.test(e.message);}
+        \\if (!selfConfirmed) throw Error('codemode self-confirmed imported gates');
         \\let limited=false; try {delegate.loop({preset:'review',goal:'Unbounded',caps:{maxIterations:51}});} catch (e) {limited=e instanceof TypeError;}
         \\if (!limited) throw Error('invalid loop cap accepted');
-        \\const imported=delegate.loop({importPath:'ralph.yml',goal:'Imported',confirmedGates:true});
-        \\if (imported.numeric_id !== 4 || imported.hats[0].gates[0].cmd !== 'make test') throw Error('gate confirmation ignored');
+        \\const imported=delegate.loop({importPath:'clean.yml',goal:'Imported without gates'});
+        \\if (imported.numeric_id !== 4 || imported.hats[0].gates.length !== 0) throw Error('gate-free import failed');
         \\delegate.cancel(imported.id);
         \\delegate.loop({goal:'Custom', stateFile:'hat.md', hats:[{id:'finish',triggers:['loop.start'],publishes:['LOOP_COMPLETE']}]});
     );
@@ -5254,4 +5266,79 @@ test "QuickJS loop options and emit use the same hat engine across the ACP socke
     defer complete.deinit(allocator);
     try std.testing.expectEqual(.ready, complete.state);
     try std.testing.expectEqualStrings("Verified through ACP", complete.outcome);
+}
+
+test "createPresetLoop persists the resolved target cwd without dangling stack memory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const subdir = try tmp.dir.createDirPathOpen(io, "nested/project", .{});
+    defer subdir.close(io);
+    var expected_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const expected_cwd = expected_buf[0..try subdir.realPath(io, &expected_buf)];
+
+    var worker = provider_mod.ScriptedChatProvider.init(allocator, "worker", &.{.{ .reply = "Done" }});
+    defer worker.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .workspace = tmp.dir, .provider = worker.chatProvider() });
+    defer runner.deinit();
+    const created = try runner.createPresetLoop(.{ .goal = "Review nested project", .cwd = "nested/project" }, "review", .{});
+    defer created.deinit(allocator);
+
+    const transcript = (try runner.store.snapshotTranscript(created.id)).?;
+    defer transcript.deinit(allocator);
+    try std.testing.expect(transcript.cwd != null);
+    try std.testing.expectEqualStrings(expected_cwd, transcript.cwd.?);
+}
+
+test "codemode delegate.loop cannot confirm preset override shell gates" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".git");
+    const loops_dir = try tmp.dir.createDirPathOpen(io, ".simplex/loops", .{});
+    defer loops_dir.close(io);
+    try loops_dir.writeFile(io, .{
+        .sub_path = "review.json",
+        .data =
+        \\{"state_file":"","hats":[{"id":"builder","name":"Builder","triggers":["loop.start"],"publishes":["LOOP_COMPLETE"],"isolation":{"kind":"worktree"},"instructions":"Check.","gates":[{"name":"tests","cmd":"make test"}]}]}
+        ,
+    });
+    var worker = provider_mod.ScriptedChatProvider.init(allocator, "worker", &.{.{ .reply = "Done" }});
+    defer worker.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .workspace = tmp.dir, .provider = worker.chatProvider() });
+    defer runner.deinit();
+    try runWorkflowJs(runner.foregroundBridge(),
+        \\let needsConfirm=false; try {delegate.loop({preset:'review',goal:'Run override'});} catch (e) {needsConfirm=/PresetOverrideGatesNeedConfirmation/.test(e.message);}
+        \\if (!needsConfirm) throw Error('unconfirmed preset override armed');
+        \\let refused=false; try {delegate.loop({preset:'review',goal:'Run override',confirmedGates:true});} catch (e) {refused=/GateConfirmationRequiresUser/.test(e.message);}
+        \\if (!refused) throw Error('codemode self-confirmed preset override gates');
+    );
+}
+
+test "readLoopImport rejects traversal and symlinks outside the target workspace" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sample =
+        \\hats:
+        \\  builder:
+        \\    triggers: [loop.start]
+        \\    publishes: [LOOP_COMPLETE]
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.yml", .data = sample });
+    const workspace = try tmp.dir.createDirPathOpen(io, "workspace", .{});
+    defer workspace.close(io);
+    try workspace.writeFile(io, .{ .sub_path = "inside.yml", .data = sample });
+    try workspace.symLink(io, "../outside.yml", "escape.yml", .{});
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .workspace = workspace });
+    defer runner.deinit();
+    try std.testing.expectError(error.InvalidRalphPath, runner.readLoopImport(allocator, "../outside.yml", null));
+    try std.testing.expectError(error.InvalidRalphPath, runner.readLoopImport(allocator, "escape.yml", null));
+    var imported = try runner.readLoopImport(allocator, "inside.yml", null);
+    defer imported.deinit();
+    try std.testing.expectEqualStrings("LOOP_COMPLETE", imported.spec.completion_event);
 }

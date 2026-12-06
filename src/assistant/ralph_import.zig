@@ -29,9 +29,29 @@ pub const Import = struct {
 };
 
 pub fn read(allocator: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !Import {
-    const source = try dir.readFileAlloc(io, path, allocator, .limited(max_bytes + 1));
+    try validateImportPath(path);
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try dir.realPath(io, &root_buf)];
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved = file_buf[0..try dir.realPathFile(io, path, &file_buf)];
+    if (!isWithinDir(root, resolved)) return error.InvalidRalphPath;
+    const source = try std.Io.Dir.cwd().readFileAlloc(io, resolved, allocator, .limited(max_bytes + 1));
     defer allocator.free(source);
     return parse(allocator, source);
+}
+
+fn validateImportPath(path: []const u8) !void {
+    if (path.len == 0 or path.len > 1024 or std.fs.path.isAbsolute(path)) return error.InvalidRalphPath;
+    for (path) |byte| if (std.ascii.isControl(byte) or byte == '\\') return error.InvalidRalphPath;
+    var components = std.mem.splitScalar(u8, path, '/');
+    while (components.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return error.InvalidRalphPath;
+    }
+}
+
+fn isWithinDir(root: []const u8, candidate: []const u8) bool {
+    if (!std.mem.startsWith(u8, candidate, root) or candidate.len == root.len) return false;
+    return std.mem.endsWith(u8, root, std.fs.path.sep_str) or candidate[root.len] == std.fs.path.sep;
 }
 
 pub fn parse(allocator: Allocator, source: []const u8) !Import {
@@ -457,4 +477,29 @@ test "Ralph import refuses raw shell syntax, YAML indirection, and privileged is
     const host = try std.mem.replaceOwned(u8, allocator, fixture, "isolation: read-only", "isolation: shared");
     defer allocator.free(host);
     try std.testing.expectError(error.UnsafeImportedIsolation, parse(allocator, host));
+}
+
+test "Ralph file reader rejects traversal, absolute paths, and symlinks outside the workspace" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.yml", .data = fixture });
+    const workspace = try tmp.dir.createDirPathOpen(io, "workspace", .{});
+    defer workspace.close(io);
+    try workspace.writeFile(io, .{ .sub_path = "inside.yml", .data = fixture });
+    try workspace.symLink(io, "../outside.yml", "escape.yml", .{});
+
+    var outside_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const outside_abs = outside_buf[0..try tmp.dir.realPathFile(io, "outside.yml", &outside_buf)];
+
+    try std.testing.expectError(error.InvalidRalphPath, read(allocator, io, workspace, ""));
+    try std.testing.expectError(error.InvalidRalphPath, read(allocator, io, workspace, "../outside.yml"));
+    try std.testing.expectError(error.InvalidRalphPath, read(allocator, io, workspace, "sub/../inside.yml"));
+    try std.testing.expectError(error.InvalidRalphPath, read(allocator, io, workspace, outside_abs));
+    try std.testing.expectError(error.InvalidRalphPath, read(allocator, io, workspace, "escape.yml"));
+
+    var imported = try read(allocator, io, workspace, "inside.yml");
+    defer imported.deinit();
+    try std.testing.expectEqualStrings("DONE", imported.spec.completion_event);
 }
