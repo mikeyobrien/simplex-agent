@@ -15,6 +15,58 @@ const OpenAiCompatProvider = openai_compat_mod.OpenAiCompatProvider;
 
 const ModelRef = config_mod.ModelRef;
 
+const cli_help_text =
+    \\simplex-agent - terminal AI chat
+    \\
+    \\Usage:
+    \\  simplex-agent                              Start interactive chat
+    \\  simplex-agent assistant [chat flags]       Start Simplex Assistant with a cross-repo Work list
+    \\  simplex-agent assistant --max-workers <n>  Override each Assistant worker budget (positive integer)
+    \\  simplex-agent assistant --assistant-dir <path>  Override the Assistant state directory
+    \\  simplex-agent wake --due [--assistant-dir <dir>]
+    \\  simplex-agent wake install-timer [--assistant-dir <dir>] [--interval <seconds>] [--unit-dir <dir>]
+    \\  simplex-agent wake uninstall-timer [--unit-dir <dir>]
+    \\  simplex-agent --version / -V               Show version and exit
+    \\  simplex-agent --help / -h                  Show this help message and exit
+    \\  simplex-agent --layout <mode>              Set layout (plain, clauses, codeshape, calm)
+    \\  simplex-agent --thinking / --no-thinking   Show or hide model thinking
+    \\  simplex-agent --tool-cards <mode>          Set tool cards (compact, codeshape)
+    \\  simplex-agent --tool-card-lines <n>        Max collapsed tool-card lines in codeshape mode (0 = unlimited)
+    \\  simplex-agent --effort <level>             Set reasoning effort (none, minimal, low, medium, high, max)
+    \\  simplex-agent -m, --model <provider/model>  Select provider and model (agy, bedrock, chatgpt, openai)
+    \\  simplex-agent --region <region>            Set AWS region for Bedrock
+    \\  simplex-agent -p, --prompt <text>          Run a single prompt headlessly and exit
+    \\  simplex-agent --max-steps <n>              Max model steps per turn (0 = unlimited)
+    \\  simplex-agent mcp serve                    Run Simplex stdio MCP server (codemode, recall, proxied MCPs)
+    \\  simplex-agent config [set|unset] [...]     Show or edit .simplex/config.json
+    \\  simplex-agent login                        Sign in with ChatGPT OAuth
+    \\  simplex-agent login --no-browser           Print OAuth URL without opening browser
+    \\  simplex-agent status                       Show ChatGPT OAuth status
+    \\  simplex-agent logout                       Remove stored ChatGPT credentials
+    \\
+    \\Environment:
+    \\  SIMPLEX_MODEL=<provider/model>
+    \\  SIMPLEX_BASE_URL=https://...
+    \\  SIMPLEX_API_KEY=<token>
+    \\  AWS_REGION / SIMPLEX_BEDROCK_REGION=us-east-1
+    \\  AWS_BEARER_TOKEN_BEDROCK / AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY / AWS_PROFILE
+    \\  SIMPLEX_BEDROCK_MAX_TOKENS=8192
+    \\  SIMPLEX_BEDROCK_ENDPOINT=https://...
+    \\  SIMPLEX_AGY_BIN=/path/to/agy
+    \\  SIMPLEX_LAYOUT=plain|clauses|codeshape|calm
+    \\  SIMPLEX_THINKING=on|off
+    \\  SIMPLEX_TOOL_CARDS=compact|codeshape
+    \\  SIMPLEX_TOOL_CARD_LINES=<n>
+    \\  SIMPLEX_EFFORT=none|minimal|low|medium|high|max
+    \\  SIMPLEX_MAX_STEPS=<n>
+    \\  SIMPLEX_MAX_WORKERS=<n>                 Override each Assistant worker budget
+    \\  SIMPLEX_ASSISTANT_DIR=/path/to/state    Override ~/.simplex/assistant (or --assistant-dir <path>)
+    \\  SIMPLEX_HOME=/path/to/global/simplex/dir
+    \\  SIMPLEX_AGENTS_FILE=/path/to/extra/AGENTS.md
+    \\  SIMPLEX_WORKER_AGENTS_FILE=/path/to/worker/AGENTS.md
+    \\
+;
+
 pub fn resolveModel(
     flags: ChatFlags,
     environ_map: *const std.process.Environ.Map,
@@ -154,11 +206,12 @@ fn loadBedrockAuth(environ_map: *const std.process.Environ.Map) bedrock_provider
 }
 
 fn hasBedrockEnvSignal(environ_map: *const std.process.Environ.Map) bool {
-    if (environ_map.get("AWS_BEARER_TOKEN_BEDROCK") != null) return true;
-    if (environ_map.get("SIMPLEX_BEDROCK_API_KEY") != null) return true;
-    if (environ_map.get("SIMPLEX_BEDROCK_REGION") != null) return true;
-    if (environ_map.get("SIMPLEX_BEDROCK_ENDPOINT") != null) return true;
-    return false;
+    return firstEnvValue(environ_map, &.{
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "SIMPLEX_BEDROCK_API_KEY",
+        "SIMPLEX_BEDROCK_REGION",
+        "SIMPLEX_BEDROCK_ENDPOINT",
+    }) != null;
 }
 
 pub fn loadOAuthConfig(environ_map: *const std.process.Environ.Map) chatgpt_oauth_mod.OAuthConfig {
@@ -221,6 +274,15 @@ pub const EffectiveOptions = struct {
     assistant_dir: ?[]const u8 = null,
 };
 
+fn parseAuthSubcommand(sub: []const u8, rest: []const [:0]const u8) ?CliCommand {
+    if (std.mem.eql(u8, sub, "login")) {
+        return if (hasFlag(rest, "--no-browser")) .login_no_browser else .login;
+    }
+    if (std.mem.eql(u8, sub, "logout")) return .logout;
+    if (std.mem.eql(u8, sub, "status")) return .status;
+    return null;
+}
+
 pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
     if (args.len <= 1) return .chat;
     const first = args[1];
@@ -240,11 +302,7 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
         if (args.len == 3 and std.mem.eql(u8, args[2], "serve")) return .mcp_serve;
         return .help;
     }
-    if (std.mem.eql(u8, first, "login")) {
-        return if (hasFlag(args[2..], "--no-browser")) .login_no_browser else .login;
-    }
-    if (std.mem.eql(u8, first, "logout")) return .logout;
-    if (std.mem.eql(u8, first, "status")) return .status;
+    if (parseAuthSubcommand(first, args[2..])) |auth_cmd| return auth_cmd;
     if (std.mem.eql(u8, first, "version") or std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "-V")) {
         return .version;
     }
@@ -252,12 +310,7 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
         return .help;
     }
     if (std.mem.eql(u8, first, "auth") and args.len >= 3) {
-        const sub = args[2];
-        if (std.mem.eql(u8, sub, "login")) {
-            return if (hasFlag(args[3..], "--no-browser")) .login_no_browser else .login;
-        }
-        if (std.mem.eql(u8, sub, "logout")) return .logout;
-        if (std.mem.eql(u8, sub, "status")) return .status;
+        if (parseAuthSubcommand(args[2], args[3..])) |auth_cmd| return auth_cmd;
     }
     if (parseChatFlags(args[1..])) |flags| {
         if (flags.assistant_dir == null) return .chat;
@@ -323,19 +376,48 @@ pub fn parseWakeFlags(args: []const [:0]const u8) ?WakeFlags {
             flags.unit_dir = path;
         } else if (consumeFlagValue(args, &i, "--interval")) |raw| {
             if (flags.action != .install or flags.interval_seconds != null) return null;
-            const seconds = if (std.mem.endsWith(u8, raw, "s")) raw[0 .. raw.len - 1] else raw;
-            if (seconds.len == 0) return null;
-            for (seconds) |byte| if (!std.ascii.isDigit(byte)) return null;
-            const value = std.fmt.parseInt(u32, seconds, 10) catch return null;
-            if (value == 0) return null;
-            flags.interval_seconds = value;
+            flags.interval_seconds = parseWakeIntervalSeconds(raw) orelse return null;
         } else return null;
     }
     return flags;
 }
 
+fn parseWakeIntervalSeconds(raw: []const u8) ?u32 {
+    const seconds = if (std.mem.endsWith(u8, raw, "s")) raw[0 .. raw.len - 1] else raw;
+    if (seconds.len == 0) return null;
+    for (seconds) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const value = std.fmt.parseInt(u32, seconds, 10) catch return null;
+    return if (value > 0) value else null;
+}
+
 fn validDirectoryFlag(path: []const u8) bool {
     return std.mem.trim(u8, path, " \t\r\n").len != 0 and !std.mem.startsWith(u8, path, "--");
+}
+
+const BoolFlagMatch = union(enum) {
+    not_matched,
+    invalid,
+    value: bool,
+};
+
+fn parseThinkingFlag(arg: []const u8) BoolFlagMatch {
+    if (std.mem.eql(u8, arg, "--thinking") or std.mem.eql(u8, arg, "--reasoning")) {
+        return .{ .value = true };
+    }
+    if (std.mem.eql(u8, arg, "--no-thinking") or std.mem.eql(u8, arg, "--no-reasoning")) {
+        return .{ .value = false };
+    }
+    for ([_][]const u8{ "--thinking=", "--reasoning=" }) |prefix| {
+        if (std.mem.startsWith(u8, arg, prefix)) {
+            const parsed = config_mod.parseBoolSetting(arg[prefix.len..]) orelse return .invalid;
+            return .{ .value = parsed };
+        }
+    }
+    return .not_matched;
+}
+
+fn parseTrimmedUsize(raw: []const u8) ?usize {
+    return std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10) catch null;
 }
 
 pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
@@ -378,9 +460,7 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
             continue;
         }
         if (consumeFlagValue(args, &i, "--max-steps")) |raw| {
-            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-            const parsed = std.fmt.parseInt(usize, trimmed, 10) catch return null;
-            flags.max_steps = parsed;
+            flags.max_steps = parseTrimmedUsize(raw) orelse return null;
             continue;
         }
         if (consumeFlagValue(args, &i, "--max-workers")) |raw| {
@@ -392,25 +472,38 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
             flags.assistant_dir = raw;
             continue;
         }
-        if (std.mem.eql(u8, args[i], "--thinking") or std.mem.eql(u8, args[i], "--reasoning")) {
-            flags.show_reasoning = true;
-            continue;
+        switch (parseThinkingFlag(args[i])) {
+            .value => |enabled| {
+                flags.show_reasoning = enabled;
+                continue;
+            },
+            .invalid => return null,
+            .not_matched => return null,
         }
-        if (std.mem.eql(u8, args[i], "--no-thinking") or std.mem.eql(u8, args[i], "--no-reasoning")) {
-            flags.show_reasoning = false;
-            continue;
-        }
-        if (std.mem.startsWith(u8, args[i], "--thinking=")) {
-            flags.show_reasoning = config_mod.parseBoolSetting(args[i]["--thinking=".len..]) orelse return null;
-            continue;
-        }
-        if (std.mem.startsWith(u8, args[i], "--reasoning=")) {
-            flags.show_reasoning = config_mod.parseBoolSetting(args[i]["--reasoning=".len..]) orelse return null;
-            continue;
-        }
-        return null;
     }
     return flags;
+}
+
+fn firstEnvValue(environ_map: *const std.process.Environ.Map, names: []const []const u8) ?[]const u8 {
+    for (names) |name| {
+        if (environ_map.get(name)) |value| return value;
+    }
+    return null;
+}
+
+fn parseEnvOption(
+    comptime T: type,
+    environ_map: *const std.process.Environ.Map,
+    names: []const []const u8,
+    comptime parse_fn: fn ([]const u8) ?T,
+) ?T {
+    const raw = firstEnvValue(environ_map, names) orelse return null;
+    return parse_fn(raw);
+}
+
+fn positiveOrNull(value: ?usize) ?usize {
+    const n = value orelse return null;
+    return if (n > 0) n else null;
 }
 
 pub fn resolveEffectiveOptions(
@@ -418,27 +511,17 @@ pub fn resolveEffectiveOptions(
     environ_map: *const std.process.Environ.Map,
     cfg: *const config_mod.LoadedConfig,
 ) EffectiveOptions {
-    const layout = flags.layout orelse blk: {
-        if (environ_map.get("SIMPLEX_LAYOUT")) |raw| {
-            if (codeshape_mod.LayoutMode.parse(raw)) |mode| break :blk mode;
-        }
-        break :blk cfg.layout orelse .codeshape;
-    };
+    const layout = flags.layout orelse
+        parseEnvOption(codeshape_mod.LayoutMode, environ_map, &.{"SIMPLEX_LAYOUT"}, codeshape_mod.LayoutMode.parse) orelse
+        cfg.layout orelse .codeshape;
 
-    const tool_reasoning = flags.tool_reasoning orelse blk: {
-        if (environ_map.get("SIMPLEX_TOOL_CARDS") orelse environ_map.get("SIMPLEX_TOOL_REASONING")) |raw| {
-            if (tool_card_mod.ToolReasoningMode.parse(raw)) |mode| break :blk mode;
-        }
-        break :blk cfg.tool_cards orelse .compact;
-    };
+    const tool_reasoning = flags.tool_reasoning orelse
+        parseEnvOption(tool_card_mod.ToolReasoningMode, environ_map, &.{ "SIMPLEX_TOOL_CARDS", "SIMPLEX_TOOL_REASONING" }, tool_card_mod.ToolReasoningMode.parse) orelse
+        cfg.tool_cards orelse .compact;
 
-    const raw_lines = flags.tool_reasoning_lines orelse blk: {
-        if (environ_map.get("SIMPLEX_TOOL_CARD_LINES") orelse environ_map.get("SIMPLEX_TOOL_REASONING_LINES")) |raw| {
-            if (config_mod.parseToolCardLines(raw)) |limit| break :blk limit;
-        }
-        break :blk cfg.tool_card_lines;
-    };
-    const tool_reasoning_lines: ?usize = if (raw_lines) |n| (if (n > 0) n else null) else null;
+    const raw_lines = flags.tool_reasoning_lines orelse
+        parseEnvOption(usize, environ_map, &.{ "SIMPLEX_TOOL_CARD_LINES", "SIMPLEX_TOOL_REASONING_LINES" }, config_mod.parseToolCardLines) orelse
+        cfg.tool_card_lines;
 
     const effort: provider_mod.ReasoningEffort = if (flags.effort) |flag_effort|
         switch (flag_effort) {
@@ -454,30 +537,21 @@ pub fn resolveEffectiveOptions(
     else
         cfg.effort orelse config_mod.default_effort;
 
-    const show_reasoning = flags.show_reasoning orelse blk: {
-        if (environ_map.get("SIMPLEX_THINKING") orelse environ_map.get("SIMPLEX_REASONING")) |raw| {
-            if (config_mod.parseBoolSetting(raw)) |enabled| break :blk enabled;
-        }
-        break :blk cfg.thinking orelse false;
-    };
+    const show_reasoning = flags.show_reasoning orelse
+        parseEnvOption(bool, environ_map, &.{ "SIMPLEX_THINKING", "SIMPLEX_REASONING" }, config_mod.parseBoolSetting) orelse
+        cfg.thinking orelse false;
 
-    const raw_max_steps = flags.max_steps orelse blk: {
-        if (environ_map.get("SIMPLEX_MAX_STEPS")) |raw| {
-            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-            if (std.fmt.parseInt(usize, trimmed, 10)) |parsed| break :blk parsed else |_| {}
-        }
-        break :blk null;
-    };
-    const max_steps: ?usize = if (raw_max_steps) |n| (if (n > 0) n else null) else null;
+    const raw_max_steps = flags.max_steps orelse
+        parseEnvOption(usize, environ_map, &.{"SIMPLEX_MAX_STEPS"}, parseTrimmedUsize);
 
     return .{
         .layout = layout,
         .tool_reasoning = tool_reasoning,
-        .tool_reasoning_lines = tool_reasoning_lines,
+        .tool_reasoning_lines = positiveOrNull(raw_lines),
         .show_reasoning = show_reasoning,
         .show_tools = cfg.show_tools orelse false,
         .effort = effort,
-        .max_steps = max_steps,
+        .max_steps = positiveOrNull(raw_max_steps),
         .assistant_dir = flags.assistant_dir orelse environ_map.get("SIMPLEX_ASSISTANT_DIR"),
     };
 }
@@ -533,9 +607,7 @@ pub const ActiveProvider = struct {
                 .ptr = self,
                 .vtable = &.{ .complete = unconfiguredComplete },
             },
-            .openai => |*p| p.chatProvider(),
-            .chatgpt => |*p| p.chatProvider(),
-            .bedrock => |*p| p.chatProvider(),
+            inline else => |*p| p.chatProvider(),
         };
     }
 
@@ -564,9 +636,7 @@ pub const ActiveProvider = struct {
     pub fn modelName(self: *const ActiveProvider) []const u8 {
         return switch (self.inner) {
             .unconfigured => "",
-            .openai => |*p| p.config.model,
-            .chatgpt => |*p| p.config.model,
-            .bedrock => |*p| p.config.model,
+            inline else => |*p| p.config.model,
         };
     }
 
@@ -581,9 +651,7 @@ pub const ActiveProvider = struct {
         self.owned_model = duped;
         switch (self.inner) {
             .unconfigured => {},
-            .openai => |*p| p.config.model = duped,
-            .chatgpt => |*p| p.config.model = duped,
-            .bedrock => |*p| p.config.model = duped,
+            inline else => |*p| p.config.model = duped,
         }
     }
 
@@ -596,15 +664,7 @@ pub const ActiveProvider = struct {
         const self: *ActiveProvider = @ptrCast(@alignCast(ctx));
         return switch (self.inner) {
             .unconfigured => null,
-            .openai => |*p| p.fetchModels(allocator, self.io) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => null,
-            },
-            .chatgpt => |*p| p.fetchModels(allocator, self.io) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => null,
-            },
-            .bedrock => |*p| p.fetchModels(allocator, self.io) catch |err| switch (err) {
+            inline else => |*p| p.fetchModels(allocator, self.io) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => null,
             },
@@ -772,7 +832,7 @@ pub fn selectProviderWithOptions(
                     error.NotLoggedIn => "Not logged in to ChatGPT. Run `simplex-agent login` first.\n",
                     else => return err,
                 };
-                try printStderr(io, message);
+                try writeStderr(io, message);
                 return err;
             };
         }
@@ -882,20 +942,157 @@ fn initBedrockProvider(
     };
 }
 
-fn printStdout(io: std.Io, text: []const u8) !void {
-    const stdout = std.Io.File.stdout();
+fn writeToFile(io: std.Io, file: std.Io.File, text: []const u8) !void {
     var buf: [1024]u8 = undefined;
-    var writer = stdout.writer(io, &buf);
+    var writer = file.writer(io, &buf);
     try writer.interface.writeAll(text);
     try writer.interface.flush();
 }
 
-fn printStderr(io: std.Io, text: []const u8) !void {
-    const stderr = std.Io.File.stderr();
-    var buf: [1024]u8 = undefined;
-    var writer = stderr.writer(io, &buf);
-    try writer.interface.writeAll(text);
-    try writer.interface.flush();
+pub fn writeStdout(io: std.Io, text: []const u8) !void {
+    try writeToFile(io, std.Io.File.stdout(), text);
+}
+
+pub fn writeStderr(io: std.Io, text: []const u8) !void {
+    try writeToFile(io, std.Io.File.stderr(), text);
+}
+
+fn resolveConfigPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    scope: config_mod.Scope,
+) ![]u8 {
+    return switch (scope) {
+        .global => try config_mod.resolveGlobalConfigPath(allocator, environ_map) orelse return error.MissingHomeDirectory,
+        .project => try config_mod.resolveProjectConfigPath(allocator, io),
+    };
+}
+
+fn runConfigShow(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+) !void {
+    const cfg = config_mod.loadForWorkspace(allocator, io, environ_map) catch |err| switch (err) {
+        error.InvalidMaxWorkers => {
+            try writeStderr(io, "Config max_workers must be a positive integer (including profile limits).\n");
+            return err;
+        },
+        else => return err,
+    };
+    defer cfg.deinit(allocator);
+    const opts = resolveEffectiveOptions(.{}, environ_map, &cfg);
+    const max_workers = resolveMaxWorkers(.{}, environ_map, &cfg) catch |err| {
+        try writeStderr(io, "SIMPLEX_MAX_WORKERS must be a positive integer.\n");
+        return err;
+    };
+
+    var lines_buf: [24]u8 = undefined;
+    const lines_label = if (opts.tool_reasoning_lines) |limit|
+        std.fmt.bufPrint(&lines_buf, "{d}", .{limit}) catch "unlimited"
+    else
+        "unlimited";
+
+    const resolved_region = try resolveRegionAlloc(allocator, io, environ_map, &cfg, null);
+    defer if (resolved_region) |r| allocator.free(r);
+    const has_api_key = resolveExplicitApiKey(environ_map, &cfg) != null;
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try out.print(
+        allocator,
+        "layout = {s}\nthinking = {s}\nshow_tools = {s}\ntool_cards = {s}\ntool_card_lines = {s}\neffort = {s}\nmodel = {s}\nbase_url = {s}\nregion = {s}\napi_key = {s}\nassistant.workspace = {s}\n",
+        .{
+            opts.layout.name(),
+            if (opts.show_reasoning) "on" else "off",
+            if (opts.show_tools) "true" else "false",
+            opts.tool_reasoning.name(),
+            lines_label,
+            opts.effort.name(),
+            environ_map.get("SIMPLEX_MODEL") orelse cfg.model orelse "(unset)",
+            resolveExplicitBaseUrl(environ_map, &cfg) orelse "(unset)",
+            resolved_region orelse "(unset)",
+            if (has_api_key) "(set)" else "(unset)",
+            cfg.assistant_workspace orelse "(unset)",
+        },
+    );
+    if (max_workers) |count| {
+        try out.print(allocator, "max_workers = {d}\n", .{count});
+    } else {
+        try out.appendSlice(allocator, "max_workers = auto / profile\n");
+    }
+    if (cfg.paths.len > 0) {
+        try out.appendSlice(allocator, "\nLoaded files:\n");
+        for (cfg.paths) |path| {
+            try out.print(allocator, "  {s}\n", .{path});
+        }
+    } else {
+        try out.appendSlice(allocator, "\nLoaded files: (none)\n");
+    }
+    try writeStdout(io, out.items);
+}
+
+fn runConfigEdit(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    is_set: bool,
+    sub_args: []const [:0]const u8,
+) !void {
+    var idx: usize = 1;
+    var scope: config_mod.Scope = .global;
+    if (idx < sub_args.len and (std.mem.eql(u8, sub_args[idx], "--project") or std.mem.eql(u8, sub_args[idx], "--local"))) {
+        scope = .project;
+        idx += 1;
+    } else if (idx < sub_args.len and std.mem.eql(u8, sub_args[idx], "--global")) {
+        scope = .global;
+        idx += 1;
+    }
+
+    const needed: usize = if (is_set) 2 else 1;
+    if (sub_args.len - idx != needed) {
+        try writeStderr(io, "Usage: simplex-agent config set [--project] <key> <value> | unset [--project] <key>\n");
+        return error.InvalidArguments;
+    }
+
+    const key = sub_args[idx];
+    if (scope == .project and config_mod.isAssistantKey(key)) {
+        try writeStderr(io, "Assistant settings are global. Omit --project.\n");
+        return error.InvalidArguments;
+    }
+    const maybe_val: ?[]const u8 = if (is_set) sub_args[idx + 1] else null;
+    const target_path = try resolveConfigPath(allocator, io, environ_map, scope);
+    defer allocator.free(target_path);
+
+    config_mod.setKeyInFile(allocator, io, target_path, key, maybe_val) catch |err| switch (err) {
+        error.UnknownKey => {
+            const msg = try std.fmt.allocPrint(allocator, "Unknown config key \"{s}\". Known keys: layout, thinking, show_tools, tool_cards, tool_card_lines, effort, model, base_url, region, api_key, assistant.workspace, max_workers.\n", .{key});
+            defer allocator.free(msg);
+            try writeStderr(io, msg);
+            return err;
+        },
+        error.InvalidValue => {
+            const msg = try std.fmt.allocPrint(allocator, "Invalid value \"{s}\" for key \"{s}\".\n", .{ maybe_val orelse "", key });
+            defer allocator.free(msg);
+            try writeStderr(io, msg);
+            return err;
+        },
+        error.InvalidMaxWorkers => {
+            try writeStderr(io, "Fix invalid max_workers in config.json before editing another setting.\n");
+            return err;
+        },
+        else => return err,
+    };
+    const msg = if (maybe_val) |val|
+        if (std.mem.eql(u8, key, "api_key"))
+            try std.fmt.allocPrint(allocator, "Saved api_key = (redacted) ({s})\n", .{target_path})
+        else
+            try std.fmt.allocPrint(allocator, "Saved {s} = {s} ({s})\n", .{ key, val, target_path })
+    else
+        try std.fmt.allocPrint(allocator, "Unset {s} ({s})\n", .{ key, target_path });
+    defer allocator.free(msg);
+    try writeStdout(io, msg);
 }
 
 pub fn runConfigCommand(
@@ -905,133 +1102,16 @@ pub fn runConfigCommand(
     sub_args: []const [:0]const u8,
 ) !void {
     if (sub_args.len == 0 or (sub_args.len == 1 and std.mem.eql(u8, sub_args[0], "show"))) {
-        const cfg = config_mod.loadForWorkspace(allocator, io, environ_map) catch |err| switch (err) {
-            error.InvalidMaxWorkers => {
-                try printStderr(io, "Config max_workers must be a positive integer (including profile limits).\n");
-                return err;
-            },
-            else => return err,
-        };
-        defer cfg.deinit(allocator);
-        const opts = resolveEffectiveOptions(.{}, environ_map, &cfg);
-        const max_workers = resolveMaxWorkers(.{}, environ_map, &cfg) catch |err| {
-            try printStderr(io, "SIMPLEX_MAX_WORKERS must be a positive integer.\n");
-            return err;
-        };
-
-        var lines_buf: [24]u8 = undefined;
-        const lines_label = if (opts.tool_reasoning_lines) |limit|
-            std.fmt.bufPrint(&lines_buf, "{d}", .{limit}) catch "unlimited"
-        else
-            "unlimited";
-
-        const resolved_region = try resolveRegionAlloc(allocator, io, environ_map, &cfg, null);
-        defer if (resolved_region) |r| allocator.free(r);
-        const has_api_key = resolveExplicitApiKey(environ_map, &cfg) != null;
-
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(allocator);
-        const header = try std.fmt.allocPrint(
-            allocator,
-            "layout = {s}\nthinking = {s}\nshow_tools = {s}\ntool_cards = {s}\ntool_card_lines = {s}\neffort = {s}\nmodel = {s}\nbase_url = {s}\nregion = {s}\napi_key = {s}\nassistant.workspace = {s}\n",
-            .{
-                opts.layout.name(),
-                if (opts.show_reasoning) "on" else "off",
-                if (opts.show_tools) "true" else "false",
-                opts.tool_reasoning.name(),
-                lines_label,
-                opts.effort.name(),
-                environ_map.get("SIMPLEX_MODEL") orelse cfg.model orelse "(unset)",
-                resolveExplicitBaseUrl(environ_map, &cfg) orelse "(unset)",
-                resolved_region orelse "(unset)",
-                if (has_api_key) "(set)" else "(unset)",
-                cfg.assistant_workspace orelse "(unset)",
-            },
-        );
-        defer allocator.free(header);
-        try out.appendSlice(allocator, header);
-        if (max_workers) |count| {
-            try out.print(allocator, "max_workers = {d}\n", .{count});
-        } else {
-            try out.appendSlice(allocator, "max_workers = auto / profile\n");
-        }
-        if (cfg.paths.len > 0) {
-            try out.appendSlice(allocator, "\nLoaded files:\n");
-            for (cfg.paths) |path| {
-                try out.appendSlice(allocator, "  ");
-                try out.appendSlice(allocator, path);
-                try out.append(allocator, '\n');
-            }
-        } else {
-            try out.appendSlice(allocator, "\nLoaded files: (none)\n");
-        }
-        try printStdout(io, out.items);
-        return;
+        return runConfigShow(allocator, io, environ_map);
     }
-
     const action = sub_args[0];
-    if (std.mem.eql(u8, action, "set") or std.mem.eql(u8, action, "unset")) {
-        var idx: usize = 1;
-        var scope: config_mod.Scope = .global;
-        if (idx < sub_args.len and (std.mem.eql(u8, sub_args[idx], "--project") or std.mem.eql(u8, sub_args[idx], "--local"))) {
-            scope = .project;
-            idx += 1;
-        } else if (idx < sub_args.len and std.mem.eql(u8, sub_args[idx], "--global")) {
-            scope = .global;
-            idx += 1;
-        }
-
-        const is_set = std.mem.eql(u8, action, "set");
-        const needed: usize = if (is_set) 2 else 1;
-        if (sub_args.len - idx != needed) {
-            try printStderr(io, "Usage: simplex-agent config set [--project] <key> <value> | unset [--project] <key>\n");
-            return error.InvalidArguments;
-        }
-
-        const key = sub_args[idx];
-        if (scope == .project and config_mod.isAssistantKey(key)) {
-            try printStderr(io, "Assistant settings are global. Omit --project.\n");
-            return error.InvalidArguments;
-        }
-        const maybe_val: ?[]const u8 = if (is_set) sub_args[idx + 1] else null;
-        const target_path = switch (scope) {
-            .global => try config_mod.resolveGlobalConfigPath(allocator, environ_map) orelse return error.MissingHomeDirectory,
-            .project => try config_mod.resolveProjectConfigPath(allocator, io),
-        };
-        defer allocator.free(target_path);
-
-        config_mod.setKeyInFile(allocator, io, target_path, key, maybe_val) catch |err| switch (err) {
-            error.UnknownKey => {
-                const msg = try std.fmt.allocPrint(allocator, "Unknown config key \"{s}\". Known keys: layout, thinking, show_tools, tool_cards, tool_card_lines, effort, model, base_url, region, api_key, assistant.workspace, max_workers.\n", .{key});
-                defer allocator.free(msg);
-                try printStderr(io, msg);
-                return err;
-            },
-            error.InvalidValue => {
-                const msg = try std.fmt.allocPrint(allocator, "Invalid value \"{s}\" for key \"{s}\".\n", .{ maybe_val orelse "", key });
-                defer allocator.free(msg);
-                try printStderr(io, msg);
-                return err;
-            },
-            error.InvalidMaxWorkers => {
-                try printStderr(io, "Fix invalid max_workers in config.json before editing another setting.\n");
-                return err;
-            },
-            else => return err,
-        };
-        const msg = if (maybe_val) |val|
-            if (std.mem.eql(u8, key, "api_key"))
-                try std.fmt.allocPrint(allocator, "Saved api_key = (redacted) ({s})\n", .{target_path})
-            else
-                try std.fmt.allocPrint(allocator, "Saved {s} = {s} ({s})\n", .{ key, val, target_path })
-        else
-            try std.fmt.allocPrint(allocator, "Unset {s} ({s})\n", .{ key, target_path });
-        defer allocator.free(msg);
-        try printStdout(io, msg);
-        return;
+    if (std.mem.eql(u8, action, "set")) {
+        return runConfigEdit(allocator, io, environ_map, true, sub_args);
     }
-
-    try printStderr(io, "Usage: simplex-agent config [show | set [--project] <key> <value> | unset [--project] <key>]\n");
+    if (std.mem.eql(u8, action, "unset")) {
+        return runConfigEdit(allocator, io, environ_map, false, sub_args);
+    }
+    try writeStderr(io, "Usage: simplex-agent config [show | set [--project] <key> <value> | unset [--project] <key>]\n");
     return error.InvalidArguments;
 }
 
@@ -1047,10 +1127,7 @@ pub const ConfigStore = struct {
         maybe_value: ?[]const u8,
     ) anyerror![]u8 {
         const self: *ConfigStore = @ptrCast(@alignCast(ctx));
-        const path = switch (scope) {
-            .global => try config_mod.resolveGlobalConfigPath(allocator, self.environ_map) orelse return error.MissingHomeDirectory,
-            .project => try config_mod.resolveProjectConfigPath(allocator, self.io),
-        };
+        const path = try resolveConfigPath(allocator, self.io, self.environ_map, scope);
         errdefer allocator.free(path);
         try config_mod.setKeyInFile(allocator, self.io, path, key, maybe_value);
         return path;
@@ -1064,61 +1141,11 @@ pub fn runAuthCommand(
     command: CliCommand,
 ) !void {
     if (command == .version) {
-        try printStdout(io, "simplex-agent " ++ build_options.version ++ "\n");
+        try writeStdout(io, "simplex-agent " ++ build_options.version ++ "\n");
         return;
     }
     if (command == .help) {
-        try printStdout(io,
-            \\simplex-agent - terminal AI chat
-            \\
-            \\Usage:
-            \\  simplex-agent                              Start interactive chat
-            \\  simplex-agent assistant [chat flags]       Start Simplex Assistant with a cross-repo Work list
-            \\  simplex-agent assistant --max-workers <n>  Override each Assistant worker budget (positive integer)
-            \\  simplex-agent assistant --assistant-dir <path>  Override the Assistant state directory
-            \\  simplex-agent wake --due [--assistant-dir <dir>]
-            \\  simplex-agent wake install-timer [--assistant-dir <dir>] [--interval <seconds>] [--unit-dir <dir>]
-            \\  simplex-agent wake uninstall-timer [--unit-dir <dir>]
-            \\  simplex-agent --version / -V               Show version and exit
-            \\  simplex-agent --help / -h                  Show this help message and exit
-            \\  simplex-agent --layout <mode>              Set layout (plain, clauses, codeshape, calm)
-            \\  simplex-agent --thinking / --no-thinking   Show or hide model thinking
-            \\  simplex-agent --tool-cards <mode>          Set tool cards (compact, codeshape)
-            \\  simplex-agent --tool-card-lines <n>        Max collapsed tool-card lines in codeshape mode (0 = unlimited)
-            \\  simplex-agent --effort <level>             Set reasoning effort (none, minimal, low, medium, high, max)
-            \\  simplex-agent -m, --model <provider/model>  Select provider and model (agy, bedrock, chatgpt, openai)
-            \\  simplex-agent --region <region>            Set AWS region for Bedrock
-            \\  simplex-agent -p, --prompt <text>          Run a single prompt headlessly and exit
-            \\  simplex-agent --max-steps <n>              Max model steps per turn (0 = unlimited)
-            \\  simplex-agent mcp serve                    Run Simplex stdio MCP server (codemode, recall, proxied MCPs)
-            \\  simplex-agent config [set|unset] [...]     Show or edit .simplex/config.json
-            \\  simplex-agent login                        Sign in with ChatGPT OAuth
-            \\  simplex-agent login --no-browser           Print OAuth URL without opening browser
-            \\  simplex-agent status                       Show ChatGPT OAuth status
-            \\  simplex-agent logout                       Remove stored ChatGPT credentials
-            \\
-            \\Environment:
-            \\  SIMPLEX_MODEL=<provider/model>
-            \\  SIMPLEX_BASE_URL=https://...
-            \\  SIMPLEX_API_KEY=<token>
-            \\  AWS_REGION / SIMPLEX_BEDROCK_REGION=us-east-1
-            \\  AWS_BEARER_TOKEN_BEDROCK / AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY / AWS_PROFILE
-            \\  SIMPLEX_BEDROCK_MAX_TOKENS=8192
-            \\  SIMPLEX_BEDROCK_ENDPOINT=https://...
-            \\  SIMPLEX_AGY_BIN=/path/to/agy
-            \\  SIMPLEX_LAYOUT=plain|clauses|codeshape|calm
-            \\  SIMPLEX_THINKING=on|off
-            \\  SIMPLEX_TOOL_CARDS=compact|codeshape
-            \\  SIMPLEX_TOOL_CARD_LINES=<n>
-            \\  SIMPLEX_EFFORT=none|minimal|low|medium|high|max
-            \\  SIMPLEX_MAX_STEPS=<n>
-            \\  SIMPLEX_MAX_WORKERS=<n>                 Override each Assistant worker budget
-            \\  SIMPLEX_ASSISTANT_DIR=/path/to/state    Override ~/.simplex/assistant (or --assistant-dir <path>)
-            \\  SIMPLEX_HOME=/path/to/global/simplex/dir
-            \\  SIMPLEX_AGENTS_FILE=/path/to/extra/AGENTS.md
-            \\  SIMPLEX_WORKER_AGENTS_FILE=/path/to/worker/AGENTS.md
-            \\
-        );
+        try writeStdout(io, cli_help_text);
         return;
     }
 
@@ -1144,16 +1171,16 @@ pub fn runAuthCommand(
             else
                 try std.fmt.allocPrint(allocator, "Signed in to ChatGPT. Credentials saved to {s}\n", .{auth_path});
             defer allocator.free(summary);
-            try printStdout(io, summary);
+            try writeStdout(io, summary);
         },
         .logout => {
             const removed = try chatgpt_oauth_mod.deleteCredentials(io, auth_path);
             if (removed) {
                 const msg = try std.fmt.allocPrint(allocator, "Removed ChatGPT credentials at {s}\n", .{auth_path});
                 defer allocator.free(msg);
-                try printStdout(io, msg);
+                try writeStdout(io, msg);
             } else {
-                try printStdout(io, "Not signed in.\n");
+                try writeStdout(io, "Not signed in.\n");
             }
         },
         .status => {
@@ -1173,9 +1200,9 @@ pub fn runAuthCommand(
                     },
                 );
                 defer allocator.free(msg);
-                try printStdout(io, msg);
+                try writeStdout(io, msg);
             } else {
-                try printStdout(io, "ChatGPT OAuth: not signed in. Run `simplex-agent login`.\n");
+                try writeStdout(io, "ChatGPT OAuth: not signed in. Run `simplex-agent login`.\n");
             }
         },
         .chat, .assistant, .wake, .invalid_assistant_args, .invalid_max_workers, .config, .mcp_serve, .version, .help => unreachable,
