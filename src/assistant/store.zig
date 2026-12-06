@@ -1212,9 +1212,19 @@ pub const Store = struct {
         iterations: u32 = 0,
         runtime_ms: i64 = 0,
 
+        pub fn remainingRuntimeMs(self: LineageBudget, now_ms: i64) ?i64 {
+            var left: ?i64 = null;
+            if (self.caps.max_runtime_ms) |limit| left = limit -| self.runtime_ms;
+            if (self.caps.expires_at_ms) |expiry| {
+                const expiry_left = expiry -| now_ms;
+                left = if (left) |cur| @min(cur, expiry_left) else expiry_left;
+            }
+            return left;
+        }
+
         fn exceeded(self: LineageBudget, now_ms: i64, reschedule: bool, iteration: bool) ?CapKind {
-            if (now_ms >= (self.caps.expires_at_ms orelse unreachable)) return .expiry;
-            if (self.runtime_ms >= self.caps.max_runtime_ms) return .runtime;
+            if (self.caps.expires_at_ms) |expiry| if (now_ms >= expiry) return .expiry;
+            if (self.caps.max_runtime_ms) |limit| if (self.runtime_ms >= limit) return .runtime;
             if (reschedule and self.reschedules >= self.caps.max_reschedules) return .reschedules;
             if (iteration and self.iterations >= self.caps.max_iterations) return .iterations;
             return null;
@@ -1222,9 +1232,7 @@ pub const Store = struct {
     };
 
     fn lineageBudgetLocked(self: *const Store, root: *const JobRecord, now_ms: i64) LineageBudget {
-        var budget: LineageBudget = .{ .caps = root.workflow.caps orelse .{
-            .expires_at_ms = root.created_at_ms +| RunawayCaps.default_ttl_ms,
-        } };
+        var budget: LineageBudget = .{ .caps = root.workflow.caps orelse .{} };
         for (self.jobs.items) |*job| {
             if (!std.mem.eql(u8, root.id, job.rootId())) continue;
             if (job.workflow.caps) |caps| budget.caps = budget.caps.tighten(caps);
@@ -1351,25 +1359,23 @@ pub const Store = struct {
         if (reschedule or iteration or workflow_input.wake != null or workflow_input.loop_spec != null or
             workflow_input.caps != null or workflow_input.gates.len != 0)
         {
-            const root_created = if (root) |job| job.created_at_ms else now_ms;
             const ceilings: RunawayCaps = .{
                 .max_reschedules = 64,
                 .max_iterations = 50,
-                .max_runtime_ms = 86_400_000,
-                .expires_at_ms = root_created +| RunawayCaps.max_ttl_ms,
+                .max_runtime_ms = null,
+                .expires_at_ms = null,
             };
-            var requested = workflow_input.caps orelse if (root != null) ceilings else if (activeLoop(workflow_input)) |loop| RunawayCaps{
+            const requested = workflow_input.caps orelse if (root != null) ceilings else if (activeLoop(workflow_input)) |loop| RunawayCaps{
                 .max_iterations = loop.max_iterations,
                 .max_runtime_ms = loop.max_runtime_ms,
             } else RunawayCaps{};
-            if (root == null and requested.expires_at_ms == null) requested.expires_at_ms = root_created +| RunawayCaps.default_ttl_ms;
             var budget: LineageBudget = if (root) |job| self.lineageBudgetLocked(job, now_ms) else .{ .caps = ceilings };
             budget.caps = budget.caps.tighten(requested);
             if (workflow_input.loop_spec) |loop| {
                 budget.caps.max_iterations = @min(budget.caps.max_iterations, loop.max_iterations);
-                budget.caps.max_runtime_ms = @min(budget.caps.max_runtime_ms, loop.max_runtime_ms);
+                budget.caps.max_runtime_ms = RunawayCaps.tightenOpt(budget.caps.max_runtime_ms, loop.max_runtime_ms);
             }
-            if (budget.caps.max_runtime_ms < 0) return error.InvalidLineageCaps;
+            if (budget.caps.max_runtime_ms) |limit| if (limit < 0) return error.InvalidLineageCaps;
             if (parent) |job| {
                 if (job.cap_blocker != null) return error.LineageCapReached;
                 if (budget.exceeded(now_ms, reschedule, iteration)) |cap| {
@@ -1394,8 +1400,12 @@ pub const Store = struct {
         }
 
         if (softDeadline(workflow_input)) |deadline| {
-            const hard_limit = if (workflow_input.caps) |caps| caps.max_runtime_ms else default_worker_runtime_ms;
-            if (deadline <= 0 or deadline >= @min(default_worker_runtime_ms, hard_limit)) return error.InvalidSoftDeadline;
+            if (deadline <= 0) return error.InvalidSoftDeadline;
+            if (workflow_input.caps) |caps| {
+                if (caps.max_runtime_ms) |hard_limit| {
+                    if (deadline >= hard_limit) return error.InvalidSoftDeadline;
+                }
+            }
         }
         if (workflow_input.wake) |wake| {
             const trigger = wake.trigger;
@@ -1532,7 +1542,6 @@ pub const Store = struct {
         return .{ .id = ref_id, .numeric_id = numeric_id, .title = ref_title, .state = rec.state, .run_after_ms = if (rec.workflow.wake) |wake| wake.trigger.run_after_ms else null };
     }
 
-    const default_worker_runtime_ms = 2 * 60 * 60_000;
     const max_barrier_dependencies = 32;
     const default_idle_ms = 5 * 60_000;
 
@@ -2013,7 +2022,7 @@ pub const Store = struct {
         const reason = switch (cap) {
             .reschedules => try std.fmt.allocPrint(self.allocator, "Reschedule limit reached ({d}/{d})", .{ budget.reschedules, budget.caps.max_reschedules }),
             .iterations => try std.fmt.allocPrint(self.allocator, "Iteration limit reached ({d}/{d})", .{ budget.iterations, budget.caps.max_iterations }),
-            .runtime => try std.fmt.allocPrint(self.allocator, "Lineage runtime limit reached ({d}/{d} ms)", .{ budget.runtime_ms, budget.caps.max_runtime_ms }),
+            .runtime => try std.fmt.allocPrint(self.allocator, "Lineage runtime limit reached ({d}/{d} ms)", .{ budget.runtime_ms, budget.caps.max_runtime_ms.? }),
             .expiry => try self.allocator.dupe(u8, "Wake lineage expired"),
         };
         defer self.allocator.free(reason);

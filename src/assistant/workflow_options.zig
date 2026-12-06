@@ -115,7 +115,7 @@ pub fn watch(arena: Allocator, value: Value) Error!types.WatchProbeSpec {
         probeTimeoutMs: u64 = 15_000,
     }, arena, value);
     if (!nonempty(input.cmd) or input.cmd.len > 4096 or input.intervalMs < types.WatchProbeSpec.min_interval_ms or
-        input.timeoutMs <= 0 or input.timeoutMs > types.RunawayCaps.max_ttl_ms or
+        input.timeoutMs <= 0 or input.timeoutMs > max_timestamp_ms or
         input.probeTimeoutMs == 0 or input.probeTimeoutMs > 86_400_000) return error.InvalidWatchProbe;
     if (input.expectExit) |code| if (code < 0 or code > 255) return error.InvalidWatchProbe;
     return .{
@@ -160,15 +160,15 @@ pub fn caps(arena: Allocator, value: Value, now_ms: i64, inherited: bool) Error!
         maxRuntimeMs: ?i64 = null,
         expiresAtMs: ?i64 = null,
     }, arena, value);
-    const defaults: types.RunawayCaps = if (inherited) .{ .max_reschedules = 64, .max_iterations = 50, .max_runtime_ms = 86_400_000 } else .{};
+    const defaults: types.RunawayCaps = if (inherited) .{ .max_reschedules = 64, .max_iterations = 50 } else .{};
     var result = defaults;
     result.max_reschedules = input.maxReschedules orelse defaults.max_reschedules;
     result.max_iterations = input.maxIterations orelse defaults.max_iterations;
     result.max_runtime_ms = input.maxRuntimeMs orelse defaults.max_runtime_ms;
     result.expires_at_ms = input.expiresAtMs;
-    if (result.max_reschedules > 64 or result.max_iterations == 0 or result.max_iterations > 50 or
-        result.max_runtime_ms <= 0 or result.max_runtime_ms > 86_400_000) return error.InvalidLineageCaps;
-    if (result.expires_at_ms) |expiry| if (expiry <= now_ms or expiry > now_ms +| types.RunawayCaps.max_ttl_ms) return error.InvalidLineageCaps;
+    if (result.max_reschedules > 64 or result.max_iterations == 0 or result.max_iterations > 50) return error.InvalidLineageCaps;
+    if (result.max_runtime_ms) |ms| if (ms <= 0) return error.InvalidLineageCaps;
+    if (result.expires_at_ms) |expiry| if (expiry <= now_ms or expiry > max_timestamp_ms) return error.InvalidLineageCaps;
     return result;
 }
 
@@ -179,7 +179,7 @@ pub const LoopCaps = struct {
 
     pub fn validate(self: LoopCaps) Error!void {
         if (self.maxIterations) |n| if (n == 0 or n > 50) return error.InvalidLineageCaps;
-        if (self.maxRuntimeMs) |ms| if (ms <= 0 or ms > 86_400_000) return error.InvalidLineageCaps;
+        if (self.maxRuntimeMs) |ms| if (ms <= 0) return error.InvalidLineageCaps;
         if (self.softDeadlineMs) |ms| if (ms <= 0) return error.InvalidLineageCaps;
     }
 };
@@ -228,14 +228,16 @@ pub fn hats(arena: Allocator, value: Value) Error![]const types.HatSpec {
     return specs;
 }
 
+const max_timestamp_ms: i64 = 253_402_300_799_999;
+
 pub fn delay(ms: i64) Error!i64 {
-    if (ms < 0 or ms > types.RunawayCaps.max_ttl_ms) return error.InvalidWakeTime;
+    if (ms < 0 or ms > max_timestamp_ms) return error.InvalidWakeTime;
     return ms;
 }
 
 pub fn absoluteTime(value: Value) Error!i64 {
     return switch (value) {
-        .integer => |ms| if (ms >= 0 and ms <= 253_402_300_799_999) ms else error.InvalidWakeTime,
+        .integer => |ms| if (ms >= 0 and ms <= max_timestamp_ms) ms else error.InvalidWakeTime,
         .string => |text| parseIsoTime(text) orelse error.InvalidWakeTime,
         else => error.InvalidWakeTime,
     };

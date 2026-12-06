@@ -174,7 +174,7 @@ When multiple trigger conditions are supplied on the same wake (for example, `ru
   - **Foreground → Fresh Session Brief (`target: "main", fresh: true`):** Records a handoff marker in the Assistant session journal and starts a clean foreground turn/session brief seeded from the `HandoffPacket`, keeping prior turns discoverable via `recall()` and `/open`.
 
 ### Mode 5: Soft Budget Alarms (`softDeadlineMs`)
-- **Spec:** Optional `softDeadlineMs` on `delegate.start` / `delegate.wake` / `delegate.loop` (must be `< max_runtime_ms` and `< default_provider_turn_cap_ms` = 2h in `src/assistant/runner.zig`).
+- **Spec:** Optional `softDeadlineMs` on `delegate.start` / `delegate.wake` / `delegate.loop` (must be `> 0`, and `< max_runtime_ms` when an explicit `max_runtime_ms` cap is set; otherwise unbounded runs accept any positive soft deadline).
 - **Behavior:** While a worker is `running`, `AssistantRunner.runWorkSnapshot` checks elapsed runtime before each subsequent provider step. The first time `elapsed_ms >= softDeadlineMs`:
   - Records a `soft_deadline` event in `delegations.jsonl` and updates the Work rail progress line (`soft budget reached · wrapping up`).
   - Injects a single advisory wrap-up message into the worker's next step (never killing a running tool call):
@@ -214,8 +214,8 @@ Prompt instructions alone cannot prevent an agent from infinitely rescheduling i
 |---|---|---|---|---|
 | `max_reschedules` | `8` | `64` (config override) | Lineage chain | Rejects new reschedule; transitions job to `needs_you` (`"Reschedule limit reached (8/8)"`). |
 | `max_iterations` | `12` | `50` | Hat loop / retry lineage | Stops loop cleanly, preserves worktree/evidence, escalates to `needs_you`. |
-| `max_runtime_ms` | `7_200_000` (2h) | `86_400_000` (24h) | Cumulative active runtime across lineage | Blocks further auto-requeue; escalates to `needs_you`. |
-| `expires_at_ms` | `created + 7d` | `created + 30d` | Absolute wall-clock TTL | Disarms expired wake; records `wake_disposition: "expired"` and surfaces in Work list. |
+| `max_runtime_ms` | `null` (unbounded) | Optional positive ms (no artificial ceiling) | Cumulative active runtime across lineage | When set, blocks further auto-requeue; escalates to `needs_you`. |
+| `expires_at_ms` | `null` (unbounded) | Optional future timestamp | Absolute wall-clock TTL | When set, disarms expired wake; records `wake_disposition: "expired"` and surfaces in Work list. |
 
 Every child wake created by a worker via `delegate.wake` / `delegate.handoff` automatically inherits the parent's `lineage_root_id`, increments `reschedule_count`, and inherits the **tighter** of parent and child caps (a worker can tighten a cap, never raise it above its parent's cap).
 
@@ -390,7 +390,7 @@ pub const LoopSpec = struct {
     state_file: []const u8,              // shared handoff file, e.g. .simplex/loops/<id>.md
     hats: []const HatSpec,
     max_iterations: u32 = 12,
-    max_runtime_ms: i64 = 2 * 60 * 60 * 1000,
+    max_runtime_ms: ?i64 = null,
     soft_deadline_ms: ?i64 = null,
 };
 ```

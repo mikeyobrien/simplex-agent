@@ -479,11 +479,11 @@ fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 const max_delegate_rpc_bytes: usize = 2 * 1024 * 1024;
 const delegate_rpc_timeout_ms: i32 = 30_000;
 
-fn readLineWithTimeout(allocator: Allocator, io: Io, fd: std.posix.fd_t, timeout_ms: i64, stopping: ?*const std.atomic.Value(bool)) !?[]u8 {
+fn readLineWithTimeout(allocator: Allocator, io: Io, fd: std.posix.fd_t, timeout_ms: ?i64, stopping: ?*const std.atomic.Value(bool)) !?[]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
     var chunk: [4096]u8 = undefined;
-    const deadline_ms = std.Io.Clock.awake.now(io).toMilliseconds() + timeout_ms;
+    const deadline_ms: ?i64 = if (timeout_ms) |limit| std.Io.Clock.awake.now(io).toMilliseconds() + limit else null;
 
     while (true) {
         if (stopping) |flag| if (flag.load(.acquire)) {
@@ -495,17 +495,19 @@ fn readLineWithTimeout(allocator: Allocator, io: Io, fd: std.posix.fd_t, timeout
             buf.deinit(allocator);
             return line;
         }
-        const remaining = deadline_ms - std.Io.Clock.awake.now(io).toMilliseconds();
-        if (remaining <= 0) {
-            buf.deinit(allocator);
-            return null;
-        }
+        const wait_ms: i32 = if (deadline_ms) |deadline| blk: {
+            const remaining = deadline - std.Io.Clock.awake.now(io).toMilliseconds();
+            if (remaining <= 0) {
+                buf.deinit(allocator);
+                return null;
+            }
+            break :blk @intCast(@min(remaining, 100));
+        } else 100;
         var pfds = [1]std.posix.pollfd{.{
             .fd = fd,
             .events = std.posix.POLL.IN,
             .revents = 0,
         }};
-        const wait_ms: i32 = @intCast(@min(remaining, 100));
         const ready = std.posix.poll(&pfds, wait_ms) catch 0;
         if (ready == 0) continue;
 
@@ -791,12 +793,22 @@ pub const DelegationClient = struct {
     allocator: Allocator,
     io: Io,
     path: []u8,
+    response_timeout_ms: ?i64 = delegate_rpc_timeout_ms,
 
     pub fn initFromPath(allocator: Allocator, io: Io, path: []const u8) error{OutOfMemory}!DelegationClient {
         return .{
             .allocator = allocator,
             .io = io,
             .path = try allocator.dupe(u8, path),
+        };
+    }
+
+    pub fn initUnboundedFromPath(allocator: Allocator, io: Io, path: []const u8) error{OutOfMemory}!DelegationClient {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .path = try allocator.dupe(u8, path),
+            .response_timeout_ms = null,
         };
     }
 
@@ -854,7 +866,7 @@ pub const DelegationClient = struct {
             return .{ .err = .{ .message = try allocator.dupe(u8, "failed to reach Assistant delegation bridge") } };
         }
 
-        const resp_line = (try readLineWithTimeout(allocator, self.io, fd, delegate_rpc_timeout_ms, null)) orelse {
+        const resp_line = (try readLineWithTimeout(allocator, self.io, fd, self.response_timeout_ms, null)) orelse {
             return .{ .err = .{ .message = try allocator.dupe(u8, "Assistant delegation bridge closed without response") } };
         };
         defer allocator.free(resp_line);

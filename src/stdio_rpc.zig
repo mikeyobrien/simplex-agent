@@ -116,16 +116,19 @@ pub const Transport = struct {
         }
     }
 
-    pub fn writeBefore(self: *const Transport, io: Io, bytes: []const u8, deadline_ms: i64, cancelled: ?*const std.atomic.Value(bool)) error{ ServerExited, WriteFailed, Timeout, Cancelled }!void {
+    pub fn writeBefore(self: *const Transport, io: Io, bytes: []const u8, deadline_ms: ?i64, cancelled: ?*const std.atomic.Value(bool)) error{ ServerExited, WriteFailed, Timeout, Cancelled }!void {
         const child = self.child orelse return error.ServerExited;
         const fd = (child.stdin orelse return error.WriteFailed).handle;
         var offset: usize = 0;
         while (offset < bytes.len) {
             if (cancelled) |flag| if (flag.load(.acquire)) return error.Cancelled;
-            const remaining = deadline_ms - Io.Clock.awake.now(io).toMilliseconds();
-            if (remaining <= 0) return error.Timeout;
+            const poll_ms: i32 = if (deadline_ms) |deadline| blk: {
+                const remaining = deadline - Io.Clock.awake.now(io).toMilliseconds();
+                if (remaining <= 0) return error.Timeout;
+                break :blk @intCast(@min(remaining, 25));
+            } else 25;
             var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-            if ((posix.poll(&fds, @intCast(@min(remaining, 25))) catch return error.WriteFailed) == 0) continue;
+            if ((posix.poll(&fds, poll_ms) catch return error.WriteFailed) == 0) continue;
             if ((fds[0].revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0) return error.WriteFailed;
             const n = std.c.write(fd, bytes.ptr + offset, bytes.len - offset);
             if (n < 0) switch (std.c.errno(n)) {

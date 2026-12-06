@@ -144,7 +144,7 @@ pub const LoopSpec = struct {
     state_file: []const u8,
     hats: []const HatSpec,
     max_iterations: u32 = 12,
-    max_runtime_ms: i64 = 7_200_000,
+    max_runtime_ms: ?i64 = null,
     soft_deadline_ms: ?i64 = null,
 
     pub fn route(self: LoopSpec, event: []const u8) ?HatSpec {
@@ -165,8 +165,8 @@ pub const LoopSpec = struct {
     }
 
     pub fn validate(self: LoopSpec) !void {
-        if (self.hats.len == 0 or self.hats.len > 32 or self.max_iterations == 0 or self.max_iterations > 50 or
-            self.max_runtime_ms <= 0 or self.max_runtime_ms > 86_400_000) return error.InvalidLoopLimits;
+        if (self.hats.len == 0 or self.hats.len > 32 or self.max_iterations == 0 or self.max_iterations > 50) return error.InvalidLoopLimits;
+        if (self.max_runtime_ms) |limit| if (limit <= 0) return error.InvalidLoopLimits;
         if (!validEvent(self.start_event) or !validEvent(self.completion_event) or
             std.mem.eql(u8, self.start_event, self.completion_event) or self.route(self.start_event) == null or
             self.route(self.completion_event) != null) return error.InvalidLoopRouting;
@@ -216,19 +216,20 @@ pub const LoopSpec = struct {
 pub const RunawayCaps = struct {
     max_reschedules: u32 = 8,
     max_iterations: u32 = 12,
-    max_runtime_ms: i64 = 7_200_000,
+    max_runtime_ms: ?i64 = null,
     expires_at_ms: ?i64 = null,
-
-    pub const default_ttl_ms = 7 * 24 * 60 * 60 * 1000;
-    pub const max_ttl_ms = 30 * 24 * 60 * 60 * 1000;
 
     pub fn tighten(self: RunawayCaps, other: RunawayCaps) RunawayCaps {
         return .{
             .max_reschedules = @min(self.max_reschedules, other.max_reschedules),
             .max_iterations = @min(self.max_iterations, other.max_iterations),
-            .max_runtime_ms = @min(self.max_runtime_ms, other.max_runtime_ms),
-            .expires_at_ms = if (self.expires_at_ms) |expiry| @min(expiry, other.expires_at_ms orelse expiry) else other.expires_at_ms,
+            .max_runtime_ms = tightenOpt(self.max_runtime_ms, other.max_runtime_ms),
+            .expires_at_ms = tightenOpt(self.expires_at_ms, other.expires_at_ms),
         };
+    }
+
+    pub fn tightenOpt(a: ?i64, b: ?i64) ?i64 {
+        return if (a) |va| if (b) |vb| @min(va, vb) else va else b;
     }
 };
 

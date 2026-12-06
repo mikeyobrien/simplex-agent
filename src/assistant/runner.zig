@@ -37,9 +37,8 @@ pub const default_foreground_budget_ms: u64 = 15_000;
 pub const default_max_transient_retries: usize = 3;
 pub const default_transient_retry_base_ms: u64 = 1_000;
 pub const default_provider_idle_timeout_ms: i64 = 120 * 1000;
-pub const default_provider_turn_cap_ms: i64 = 2 * 60 * 60 * 1000;
 const provider_heartbeat_interval_ms: i64 = 2 * 1000;
-const default_acp_timeout_ms: i64 = 8 * 60 * 1000;
+const acp_heartbeat_interval_ms: i64 = 30 * 1000;
 pub const default_stale_contact_ms: i64 = 10 * 60 * 1000;
 
 pub const foreground_system_prompt =
@@ -454,6 +453,11 @@ const WorkerActionState = struct {
         defer self.allocator.free(note);
         _ = runner.store.appendEvent(self.job_id, .progress, note) catch {};
         runner.signalWake();
+    }
+
+    fn heartbeat(raw: *anyopaque) void {
+        const self: *WorkerActionState = @ptrCast(@alignCast(raw));
+        _ = self.assistant_runner.store.heartbeat(self.job_id, null) catch {};
     }
 
     fn takeSoftWarning(raw: *anyopaque, allocator: Allocator) Allocator.Error!?[]u8 {
@@ -1136,6 +1140,9 @@ pub const AssistantRunner = struct {
                 }
                 opts.goal = gv.string;
                 opts.workflow = parseWorkflow(arena.allocator(), obj, opts.goal) catch |err| return optionError(allocator, "start", err);
+                if (obj.get("caps")) |value| {
+                    opts.workflow.caps = workflow_options.caps(arena.allocator(), value, self.store.nowMs(), false) catch |err| return optionError(allocator, "start", err);
+                }
                 if (obj.contains("provider")) return delegateStartTypeError(allocator, "specify the provider in model: 'provider/model'");
                 if (obj.get("model")) |value| {
                     overrides.model = codemode_mod.parseDelegationModel(value) orelse
@@ -1907,10 +1914,11 @@ pub const AssistantRunner = struct {
 
             var err_detail = provider_mod.ErrorDetail{};
             if (turn_deadline_ms == null) {
-                const turn_cap_ms = self.opts.provider_request_timeout_ms orelse default_provider_turn_cap_ms;
-                turn_deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + turn_cap_ms;
+                if (self.opts.provider_request_timeout_ms) |turn_cap_ms| {
+                    turn_deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + turn_cap_ms;
+                }
             }
-            const resp = self.completeProviderBounded(provider, snap, job_cancel, turn_deadline_ms.?, .{
+            const resp = self.completeProviderBounded(provider, snap, job_cancel, turn_deadline_ms, .{
                 .messages = wire,
                 .tools = tools_mod.toolsForMode(.compact),
                 .reasoning_effort = step_effort,
@@ -2175,6 +2183,10 @@ pub const AssistantRunner = struct {
         };
         defer state.deinit();
         var host_obs = WorkerHostObserver{ .allocator = self.allocator, .assistant_runner = self, .job_id = snap.id };
+        const heartbeat_interval_ms: i64 = if (self.opts.stale_contact_ms > 0)
+            @min(acp_heartbeat_interval_ms, @max(@divFloor(self.opts.stale_contact_ms, 4), 25))
+        else
+            acp_heartbeat_interval_ms;
         const attempt = acp_worker.Attempt{
             .backend = backend,
             .io = self.io,
@@ -2184,7 +2196,11 @@ pub const AssistantRunner = struct {
             .system_prompt = system_prompt,
             .prompt = prompt,
             .job_cancel = cancelled,
-            .deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + (self.opts.provider_request_timeout_ms orelse default_acp_timeout_ms),
+            .deadline_ms = if (self.opts.provider_request_timeout_ms) |timeout_ms|
+                Io.Clock.awake.now(self.io).toMilliseconds() + timeout_ms
+            else
+                null,
+            .heartbeat_interval_ms = heartbeat_interval_ms,
             .observer = host_obs.observer(),
             .delegation = state.bridge(),
             .hooks = .{
@@ -2193,6 +2209,7 @@ pub const AssistantRunner = struct {
                 .report_tool = WorkerActionState.reportTool,
                 .has_outcome = WorkerActionState.hasOutcome,
                 .take_soft_warning = WorkerActionState.takeSoftWarning,
+                .heartbeat = WorkerActionState.heartbeat,
             },
         };
         const result = attempt.run(self.allocator);
@@ -2229,11 +2246,11 @@ pub const AssistantRunner = struct {
         provider: ChatProvider,
         snap: WorkSnapshot,
         job_cancel: *const std.atomic.Value(bool),
-        turn_deadline_ms: i64,
+        turn_deadline_ms: ?i64,
         request: provider_mod.ChatRequest,
     ) (provider_mod.ChatProvider.Error || error{ WorkerInterrupted, WorkerProviderIdleTimeout, WorkerProviderTurnCap, ConcurrencyUnavailable })!provider_mod.ChatResponse {
         const started_ms = Io.Clock.awake.now(self.io).toMilliseconds();
-        if (started_ms >= turn_deadline_ms) return error.WorkerProviderTurnCap;
+        if (turn_deadline_ms) |deadline| if (started_ms >= deadline) return error.WorkerProviderTurnCap;
 
         var progress = ProviderProgress{ .io = self.io };
         const sink: provider_mod.StreamSink = .{ .ctx = &progress, .onDelta = ProviderProgress.onDelta };
@@ -2254,12 +2271,17 @@ pub const AssistantRunner = struct {
                 return error.WorkerInterrupted;
             }
             const now_ms = Io.Clock.awake.now(self.io).toMilliseconds();
-            const turn_left_ms = turn_deadline_ms - now_ms;
-            if (turn_left_ms <= 0) return error.WorkerProviderTurnCap;
+            var wait_ms: i64 = 25;
+            if (turn_deadline_ms) |deadline| {
+                const turn_left_ms = deadline - now_ms;
+                if (turn_left_ms <= 0) return error.WorkerProviderTurnCap;
+                wait_ms = @min(wait_ms, turn_left_ms);
+            }
             if (done.isSet()) break;
             const activity_ms = progress.last_activity_ms.load(.acquire);
             const idle_left_ms = self.opts.provider_idle_timeout_ms - (now_ms - @max(started_ms, activity_ms));
             if (idle_left_ms <= 0) return error.WorkerProviderIdleTimeout;
+            wait_ms = @min(wait_ms, idle_left_ms);
 
             if (activity_ms != std.math.minInt(i64) and (heartbeat_at_ms == null or
                 (activity_ms > heartbeat_at_ms.? and now_ms - heartbeat_at_ms.? >= provider_heartbeat_interval_ms)))
@@ -2268,7 +2290,7 @@ pub const AssistantRunner = struct {
                 self.signalWake();
                 heartbeat_at_ms = now_ms;
             }
-            done.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@min(turn_left_ms, idle_left_ms, 25)) } }) catch |err| switch (err) {
+            done.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(wait_ms) } }) catch |err| switch (err) {
                 error.Timeout => continue,
                 error.Canceled => return error.WorkerInterrupted,
             };
@@ -2386,12 +2408,12 @@ pub const AssistantRunner = struct {
         for (specs) |spec| {
             if (cancelled.load(.acquire) or !self.store.isRevCurrent(snap.id, snap.rev)) break;
             const budget = self.store.lineageBudget(snap.id) orelse return false;
-            const expiry_left_ms = (budget.caps.expires_at_ms orelse unreachable) -| self.store.nowMs();
-            const runtime_left_ms = @min(budget.caps.max_runtime_ms -| budget.runtime_ms, expiry_left_ms);
-            if (runtime_left_ms <= 0) break;
+            const runtime_left_ms = budget.remainingRuntimeMs(self.store.nowMs());
+            if (runtime_left_ms) |left| if (left <= 0) break;
             _ = try self.store.heartbeat(snap.id, "Checking completion gates…");
             self.signalWake();
-            const result = gates.evaluate(arena, ctx, spec, cancelled, @intCast(runtime_left_ms)) catch |err| switch (err) {
+            const gate_budget_ms: ?u64 = if (runtime_left_ms) |left| @intCast(left) else null;
+            const result = gates.evaluate(arena, ctx, spec, cancelled, gate_budget_ms) catch |err| switch (err) {
                 error.Cancelled => break,
                 else => return err,
             };
@@ -2636,8 +2658,7 @@ const LoopRuntimeGuard = struct {
     fn watch(self: *LoopRuntimeGuard) void {
         while (!self.done.load(.acquire) and !self.cancelled.load(.acquire)) {
             const budget = self.runner.store.lineageBudget(self.snap.id) orelse return;
-            const now = self.runner.store.nowMs();
-            const left = @min(budget.caps.max_runtime_ms -| budget.runtime_ms, budget.caps.expires_at_ms.? -| now);
+            const left = budget.remainingRuntimeMs(self.runner.store.nowMs()) orelse return;
             if (left <= 0) {
                 const still_active = self.runner.store.enforceLoopRuntime(self.snap.id, self.snap.rev) catch return;
                 if (!still_active) {
@@ -5155,7 +5176,7 @@ test "QuickJS handoffs carry worker context and enforce inherited wake lineage a
         \\if (workflow.gates[0].timeout_ms !== 7000 || workflow.gates[0].on_fail !== 'Retry' || workflow.max_gate_retries !== 0 ||
         \\    workflow.attention !== 'interrupting' || workflow.soft_deadline_ms !== 5000 || workflow.handoff_packet.refs[0] !== 'start.md') throw Error('start options lost');
         \\delegate.cancel(start.id);
-        \\for (const opts of [{gates:[{name:'bad',cmd:' '}]}, {softDeadlineMs:7200000}, {attention:'loud'}, {packet:{refs:42}}]) {
+        \\for (const opts of [{gates:[{name:'bad',cmd:' '}]}, {softDeadlineMs:0}, {softDeadlineMs:5000, caps:{maxRuntimeMs:5000}}, {attention:'loud'}, {packet:{refs:42}}]) {
         \\  let refused=false; try {delegate.start({goal:'Invalid',...opts});} catch (_) {refused=true;}
         \\  if (!refused) throw Error('accepted bad start');
         \\}
@@ -5341,4 +5362,53 @@ test "readLoopImport rejects traversal and symlinks outside the target workspace
     var imported = try runner.readLoopImport(allocator, "inside.yml", null);
     defer imported.deinit();
     try std.testing.expectEqualStrings("LOOP_COMPLETE", imported.spec.completion_event);
+}
+
+test "delegations and wakes default to unbounded runtime and expiry while honoring explicit caps" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var worker = provider_mod.ScriptedChatProvider.init(allocator, "worker", &.{
+        .{ .reply = "Finished after two weeks" },
+    });
+    defer worker.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .workspace = dir.dir, .provider = worker.chatProvider() });
+    defer runner.deinit();
+    const start_ms: i64 = 1_000;
+    const two_weeks_ms: i64 = 14 * 24 * 60 * 60 * 1000;
+    const three_days_ms: i64 = 3 * 24 * 60 * 60 * 1000;
+    runner.store.now_ms_override = start_ms;
+
+    try runWorkflowJs(runner.foregroundBridge(),
+        \\const longWake = delegate.wake({goal:'Run after two weeks', inMs: 14 * 24 * 60 * 60 * 1000});
+        \\if (longWake.run_after_ms !== 1000 + 14 * 24 * 60 * 60 * 1000) throw Error('bad long wake schedule');
+        \\const multiDay = delegate.start({goal:'Multi-day explicit cap', caps:{maxRuntimeMs: 3 * 24 * 60 * 60 * 1000}, softDeadlineMs: 24 * 60 * 60 * 1000});
+        \\delegate.cancel(multiDay.id);
+        \\const expiring = delegate.wake({goal:'Explicit expiry', inMs: 10_000, caps:{expiresAtMs: 6_000}});
+        \\if (!expiring.id) throw Error('missing expiring wake');
+    );
+
+    const long_budget = runner.store.lineageBudget("dlg_1").?;
+    try std.testing.expectEqual(@as(?i64, null), long_budget.caps.max_runtime_ms);
+    try std.testing.expectEqual(@as(?i64, null), long_budget.caps.expires_at_ms);
+    try std.testing.expectEqual(@as(?i64, null), long_budget.remainingRuntimeMs(start_ms + two_weeks_ms));
+
+    const multi_day_budget = runner.store.lineageBudget("dlg_2").?;
+    try std.testing.expectEqual(@as(?i64, three_days_ms), multi_day_budget.caps.max_runtime_ms);
+    try std.testing.expectEqual(@as(?i64, null), multi_day_budget.caps.expires_at_ms);
+
+    runner.store.now_ms_override = start_ms + two_weeks_ms;
+    try std.testing.expect(try runner.stepOnce());
+    try std.testing.expect(!try runner.stepOnce());
+
+    const long_done = (try runner.store.snapshotTranscript("#1")).?;
+    defer long_done.deinit(allocator);
+    try std.testing.expectEqual(.ready, long_done.state);
+    try std.testing.expectEqualStrings("Finished after two weeks", long_done.outcome);
+
+    const expired = (try runner.store.snapshotTranscript("#3")).?;
+    defer expired.deinit(allocator);
+    try std.testing.expectEqual(.needs_you, expired.state);
+    try std.testing.expectEqualStrings("Wake lineage expired", expired.blocker_text);
 }

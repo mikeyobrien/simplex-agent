@@ -76,10 +76,11 @@ pub const GateRunSummary = struct {
     }
 };
 
-pub fn evaluate(arena: Allocator, ctx: *const ToolContext, spec: wake_types.GateSpec, cancelled: *const Cancel, runtime_left_ms: u64) !GateOutcome {
+pub fn evaluate(arena: Allocator, ctx: *const ToolContext, spec: wake_types.GateSpec, cancelled: *const Cancel, runtime_left_ms: ?u64) !GateOutcome {
     const io = ctx.backend.io;
     const started = std.Io.Clock.awake.now(io);
-    const result = ctx.runCommand(spec.cmd, cancelled, @min(spec.timeout_ms, runtime_left_ms)) catch |err| switch (err) {
+    const timeout_ms = if (runtime_left_ms) |left| @min(spec.timeout_ms, left) else spec.timeout_ms;
+    const result = ctx.runCommand(spec.cmd, cancelled, timeout_ms) catch |err| switch (err) {
         error.OutOfMemory, error.Cancelled => return err,
         else => return .{ .spec = spec, .duration_ms = elapsedMs(io, started), .execution_error = @errorName(err) },
     };

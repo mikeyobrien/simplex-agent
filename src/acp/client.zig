@@ -75,7 +75,7 @@ pub const ConfigObserver = struct {
 
 pub const Worker = struct {
     bridge: codemode_mod.DelegationBridge,
-    deadline_ms: i64,
+    deadline_ms: ?i64 = null,
     advisory_only: bool = false,
 };
 
@@ -318,7 +318,6 @@ pub const AcpClient = struct {
             .agent_profile_dir = self.agent_profile_dir,
             .worker = .{
                 .bridge = .{ .ctx = self, .onCall = rejectAdvisoryTool },
-                .deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + 120_000,
                 .advisory_only = true,
             },
         });
@@ -871,7 +870,10 @@ pub const AcpClient = struct {
         try self.writeLocked(payload, cancelled);
 
         const rpc_deadline_ms = std.Io.Clock.awake.now(self.io).toMilliseconds() + @max(timeout_ms, 100);
-        const deadline_ms = if (self.worker) |worker| @min(worker.deadline_ms, rpc_deadline_ms) else rpc_deadline_ms;
+        const deadline_ms = if (self.worker) |worker|
+            if (worker.deadline_ms) |limit| @min(limit, rpc_deadline_ms) else rpc_deadline_ms
+        else
+            rpc_deadline_ms;
         while (true) {
             if (cancelled.load(.acquire)) return error.Cancelled;
             if (std.Io.Clock.awake.now(self.io).toMilliseconds() >= deadline_ms) return error.Timeout;
@@ -941,11 +943,15 @@ pub const AcpClient = struct {
 
         while (true) {
             if (self.worker) |worker| {
-                if (std.Io.Clock.awake.now(self.io).toMilliseconds() >= worker.deadline_ms) return error.Timeout;
+                if (worker.deadline_ms) |limit| {
+                    if (std.Io.Clock.awake.now(self.io).toMilliseconds() >= limit) return error.Timeout;
+                }
                 if (cancelled.load(.acquire)) {
                     if (protocol.buildSessionCancelNotification(self.allocator, session_id)) |msg| {
                         defer self.allocator.free(msg);
-                        self.stdio.writeBefore(self.io, msg, @min(worker.deadline_ms, std.Io.Clock.awake.now(self.io).toMilliseconds() + 25), null) catch {};
+                        const cancel_deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + 25;
+                        const write_deadline = if (worker.deadline_ms) |limit| @min(limit, cancel_deadline) else cancel_deadline;
+                        self.stdio.writeBefore(self.io, msg, write_deadline, null) catch {};
                     } else |_| {}
                     return error.Cancelled;
                 }
@@ -1781,7 +1787,7 @@ const WorkerTest = struct {
         }
     };
 
-    fn initWorker(binary: []const u8, args: []const []const u8, cwd: []const u8, env: *const std.process.Environ.Map, timeout_ms: i64, live_exe: ?[]const u8, live_bridge: ?*LiveBridge) !AcpClient {
+    fn initWorker(binary: []const u8, args: []const []const u8, cwd: []const u8, env: *const std.process.Environ.Map, timeout_ms: ?i64, live_exe: ?[]const u8, live_bridge: ?*LiveBridge) !AcpClient {
         return AcpClient.init(allocator, io, .{
             .binary = binary,
             .extra_args = args,
@@ -1795,7 +1801,7 @@ const WorkerTest = struct {
                     .{ .ctx = bridge, .onCall = LiveBridge.call }
                 else
                     .{ .ctx = &unused_bridge_ctx, .onCall = unexpectedBridgeCall },
-                .deadline_ms = Io.Clock.awake.now(io).toMilliseconds() + timeout_ms,
+                .deadline_ms = if (timeout_ms) |ms| Io.Clock.awake.now(io).toMilliseconds() + ms else null,
             },
         });
     }
@@ -2031,4 +2037,50 @@ test "live agy keeps concurrent foreground and worker selections isolated across
     try std.testing.expect(std.mem.indexOf(u8, reply.text, "ACP_OK") != null);
     try std.testing.expectEqualStrings(foreground_model, reply.model);
     try std.testing.expectEqualStrings(foreground_session, foreground.sessionId().?);
+}
+
+test "unbounded ACP worker runs without a wall-clock deadline while honoring cancellation and explicit deadlines" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "worker.py", .data = worker_test_server_py });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+
+    var unbounded = try WorkerTest.initWorker("python3", &.{ "worker.py", "worker" }, path, &env, null, null, null);
+    defer unbounded.deinit();
+    try std.testing.expectEqual(@as(?i64, null), unbounded.worker.?.deadline_ms);
+    try unbounded.pinWorkerSelection("model-a", "low");
+
+    var never_cancel = WorkerTest.Flag.init(false);
+    const ok = try unbounded.prompt(allocator, "hello", &never_cancel, null);
+    defer ok.deinit(allocator);
+    try std.testing.expectEqualStrings("model-a/low", ok.text);
+
+    var held = WorkerTest.PendingPrompt{ .client = &unbounded, .text = "hold" };
+    defer held.deinit();
+    const hold_thread = try std.Thread.spawn(.{}, WorkerTest.PendingPrompt.run, .{&held});
+    var joined = false;
+    defer if (!joined) {
+        held.cancel.store(true, .release);
+        held.release.store(true, .release);
+        hold_thread.join();
+    };
+    try WorkerTest.awaitReady(&held.sent, 5_000);
+    io.sleep(.fromMilliseconds(60), .awake) catch {};
+    held.cancel.store(true, .release);
+    held.release.store(true, .release);
+    hold_thread.join();
+    joined = true;
+    try std.testing.expectError(error.Cancelled, held.result);
+
+    var bounded = try WorkerTest.initWorker("python3", &.{ "worker.py", "worker" }, path, &env, 10_000, null, null);
+    defer bounded.deinit();
+    try std.testing.expect(bounded.worker.?.deadline_ms != null);
+    try bounded.pinWorkerSelection("model-a", "low");
+    bounded.worker.?.deadline_ms = Io.Clock.awake.now(io).toMilliseconds() + 60;
+    try std.testing.expectError(error.Timeout, bounded.prompt(allocator, "hold", &never_cancel, null));
 }

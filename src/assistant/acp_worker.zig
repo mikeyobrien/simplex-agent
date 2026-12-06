@@ -54,7 +54,8 @@ pub const Attempt = struct {
     effort: ?[]const u8,
     system_prompt: []const u8,
     prompt: []const u8,
-    deadline_ms: i64,
+    deadline_ms: ?i64 = null,
+    heartbeat_interval_ms: i64 = 30_000,
     job_cancel: *const Flag,
     observer: codemode.HostObserver,
     delegation: codemode.DelegationBridge,
@@ -66,6 +67,7 @@ pub const Attempt = struct {
         report_tool: *const fn (*anyopaque, []const u8) void,
         has_outcome: *const fn (*anyopaque) bool,
         take_soft_warning: *const fn (*anyopaque, Allocator) Allocator.Error!?[]u8,
+        heartbeat: ?*const fn (*anyopaque) void = null,
     };
 
     pub fn run(self: Attempt, allocator: Allocator) !acp.PromptOutcome {
@@ -122,7 +124,8 @@ const Bridge = struct {
     }
 
     fn expired(self: *const Bridge) bool {
-        return Io.Clock.awake.now(self.attempt.io).toMilliseconds() >= self.attempt.deadline_ms;
+        const deadline_ms = self.attempt.deadline_ms orelse return false;
+        return Io.Clock.awake.now(self.attempt.io).toMilliseconds() >= deadline_ms;
     }
 
     fn isActive(self: *const Bridge) bool {
@@ -132,10 +135,18 @@ const Bridge = struct {
     }
 
     fn watch(self: *Bridge) void {
+        var last_heartbeat_ms = Io.Clock.awake.now(self.attempt.io).toMilliseconds();
         while (!self.done.load(.acquire)) {
             if (!self.isActive() or self.outcome_ready.load(.acquire)) {
                 self.cancelled.store(true, .release);
                 return;
+            }
+            if (self.attempt.hooks.heartbeat) |send_heartbeat| {
+                const now_ms = Io.Clock.awake.now(self.attempt.io).toMilliseconds();
+                if (self.attempt.heartbeat_interval_ms > 0 and now_ms - last_heartbeat_ms >= self.attempt.heartbeat_interval_ms) {
+                    send_heartbeat(self.attempt.hooks.ctx);
+                    last_heartbeat_ms = now_ms;
+                }
             }
             self.attempt.io.sleep(.fromMilliseconds(25), .awake) catch {};
         }

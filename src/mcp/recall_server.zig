@@ -329,7 +329,7 @@ pub fn runStdio(
 
     if (environ_map.get(event_bus.worker_env_var_name)) |path| {
         if (path.len == 0) return error.WorkerBridgeUnavailable;
-        var client = try event_bus.DelegationClient.initFromPath(allocator, io, path);
+        var client = try event_bus.DelegationClient.initUnboundedFromPath(allocator, io, path);
         defer client.deinit();
         return serveStdioSession(allocator, io, shutdown, .{ .workspace = workspace, .worker = client.bridge() });
     }

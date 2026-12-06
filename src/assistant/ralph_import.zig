@@ -117,14 +117,17 @@ pub fn parse(allocator: Allocator, source: []const u8) !Import {
         };
     }
     if (global.len != 0 and previews.items.len == 0) return error.ReadonlyLoopGates;
-    const seconds = try positive(i64, event_loop.get("max_runtime_seconds"), 7200);
+    const max_runtime_ms: ?i64 = if (event_loop.get("max_runtime_seconds")) |value| blk: {
+        const seconds = try positive(i64, value, 1);
+        break :blk std.math.mul(i64, seconds, 1000) catch return error.InvalidLoopLimits;
+    } else null;
     result.spec = .{
         .hats = hats,
         .state_file = (try optionalText(event_loop, "state_file")) orelse "",
         .start_event = (try optionalText(event_loop, "starting_event")) orelse "loop.start",
         .completion_event = (try optionalText(event_loop, "completion_promise")) orelse "LOOP_COMPLETE",
         .max_iterations = try positive(u32, event_loop.get("max_iterations"), 12),
-        .max_runtime_ms = std.math.mul(i64, seconds, 1000) catch return error.InvalidLoopLimits,
+        .max_runtime_ms = max_runtime_ms,
     };
     try result.spec.validate();
     result.gate_previews = previews.items;
