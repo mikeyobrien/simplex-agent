@@ -10,6 +10,8 @@ pub const Grapheme = highlight.Grapheme;
 pub const nextGrapheme = highlight.nextGrapheme;
 pub const graphemeExtenderTailLen = highlight.graphemeExtenderTailLen;
 pub const escapeSequenceLen = highlight.escapeSequenceLen;
+pub const Osc8Kind = highlight.Osc8Kind;
+pub const classifyOsc8 = highlight.classifyOsc8;
 pub const nextColumnEnd = highlight.nextColumnEnd;
 pub const renderedProseWidth = highlight.renderedProseWidth;
 pub const stripAnsi = highlight.stripAnsi;
@@ -189,7 +191,7 @@ pub fn formatProseStyled(
 ) error{OutOfMemory}![][]u8 {
     const safe_viewport = @max(viewport_width, 1);
     const prefix_cols = @max(displayWidth(options.first_prefix), displayWidth(options.rest_prefix));
-    const inner_viewport = if (safe_viewport > prefix_cols) safe_viewport - prefix_cols else 1;
+    const inner_viewport = @max(1, safe_viewport -| prefix_cols);
     const prose_viewport = @max(1, @min(safe_viewport, options.prose_measure orelse safe_viewport));
     const prose_width = @max(1, prose_viewport -| prefix_cols);
     const target_width = @min(default_target_width, prose_width);
@@ -232,8 +234,6 @@ pub fn formatProseStyled(
     const highlight_opts: highlight.HighlightOptions = .{
         .calm_prose = options.layout.calmProseColors(),
     };
-    const has_prefix = options.first_prefix.len > 0 or options.rest_prefix.len > 0;
-    var emitted_index: usize = 0;
     for (shaped_rows.items) |*row| {
         const body = if (options.color)
             try highlight.highlightRowWithOptions(allocator, row, highlight_opts)
@@ -245,13 +245,13 @@ pub fn formatProseStyled(
             allocator,
             &rendered,
             body,
-            if (has_prefix) options.first_prefix else "",
-            if (has_prefix) options.rest_prefix else "",
+            options.first_prefix,
+            options.rest_prefix,
+            prefix_cols,
             switch (row.kind) {
                 .prose, .heading, .list, .parenthetical => prose_viewport,
                 else => safe_viewport,
             },
-            &emitted_index,
         );
     }
 
@@ -264,35 +264,24 @@ fn appendViewportFittedRows(
     body: []const u8,
     first_prefix: []const u8,
     rest_prefix: []const u8,
+    prefix_cols: usize,
     safe_viewport: usize,
-    emitted_index: *usize,
 ) error{OutOfMemory}!void {
-    const has_prefix = first_prefix.len > 0 or rest_prefix.len > 0;
-    if (!has_prefix) {
-        if (displayWidth(body) <= safe_viewport) {
-            try out.append(allocator, try allocator.dupe(u8, body));
-            emitted_index.* += 1;
-            return;
-        }
-        try appendAnsiWrapped(allocator, out, body, safe_viewport);
-        emitted_index.* += 1;
-        return;
-    }
-
-    const prefix_cols = @max(displayWidth(first_prefix), displayWidth(rest_prefix));
+    const prefix = if (out.items.len == 0) first_prefix else rest_prefix;
     if (safe_viewport <= prefix_cols) {
-        const prefix = if (emitted_index.* == 0) first_prefix else rest_prefix;
         const clipped = prefix[0..nextColumnEnd(prefix, safe_viewport)];
         try out.append(allocator, try allocator.dupe(u8, clipped));
-        emitted_index.* += 1;
         return;
     }
 
     const inner_viewport = safe_viewport - prefix_cols;
     if (displayWidth(body) <= inner_viewport) {
-        const prefix = if (emitted_index.* == 0) first_prefix else rest_prefix;
         try out.append(allocator, try std.mem.concat(allocator, u8, &.{ prefix, body }));
-        emitted_index.* += 1;
+        return;
+    }
+
+    if (first_prefix.len == 0 and rest_prefix.len == 0) {
+        try appendAnsiWrapped(allocator, out, body, inner_viewport);
         return;
     }
 
@@ -303,29 +292,9 @@ fn appendViewportFittedRows(
     }
     try appendAnsiWrapped(allocator, &chunks, body, inner_viewport);
     for (chunks.items) |chunk| {
-        const prefix = if (emitted_index.* == 0) first_prefix else rest_prefix;
-        try out.append(allocator, try std.mem.concat(allocator, u8, &.{ prefix, chunk }));
-        emitted_index.* += 1;
+        const chunk_prefix = if (out.items.len == 0) first_prefix else rest_prefix;
+        try out.append(allocator, try std.mem.concat(allocator, u8, &.{ chunk_prefix, chunk }));
     }
-}
-
-pub const Osc8Kind = enum {
-    none,
-    open,
-    close,
-};
-
-pub fn classifyOsc8(seq: []const u8) Osc8Kind {
-    if (!std.mem.startsWith(u8, seq, "\x1b]8;")) return .none;
-    const without_prefix = seq[4..];
-    const body = if (std.mem.endsWith(u8, without_prefix, "\x1b\\"))
-        without_prefix[0 .. without_prefix.len - 2]
-    else if (std.mem.endsWith(u8, without_prefix, "\x07"))
-        without_prefix[0 .. without_prefix.len - 1]
-    else
-        without_prefix;
-    const sep = std.mem.indexOfScalar(u8, body, ';') orelse return .none;
-    return if (body[sep + 1 ..].len == 0) .close else .open;
 }
 
 pub fn hasUnclosedHyperlink(line: []const u8) bool {
@@ -371,7 +340,6 @@ fn appendAnsiWrapped(
 
     var index: usize = 0;
     var used_cols: usize = 0;
-    var saw_ansi = false;
     var active_hyperlink: ?[]const u8 = null;
 
     while (index < line.len) {
@@ -388,7 +356,6 @@ fn appendAnsiWrapped(
                     } else if (std.mem.startsWith(u8, seq, "\x1b[")) {
                         try active_ansi.appendSlice(allocator, seq);
                     }
-                    saw_ansi = true;
                 },
             }
             index += esc_len;
@@ -404,7 +371,7 @@ fn appendAnsiWrapped(
             if (active_hyperlink != null) {
                 try current.appendSlice(allocator, "\x1b]8;;\x1b\\");
             }
-            if (saw_ansi and active_ansi.items.len > 0) {
+            if (active_ansi.items.len > 0) {
                 try current.appendSlice(allocator, "\x1b[0m");
             }
             try out.append(allocator, try current.toOwnedSlice(allocator));
@@ -1327,61 +1294,32 @@ fn splitClauses(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemor
     for (tokens) |token| {
         const remaining_cols = total_cols -| consumed_cols;
         if (current.items.len > 0 and !token.is_atomic) {
-            if (clauseTrigger(token.text)) |trigger| {
-                const min_prefix = if (trigger == .coord) min_coord_prefix_cols else min_subord_prefix_cols;
-                if (current_cols >= min_prefix and remaining_cols >= min_remaining_cols) {
-                    const next_depth = if (trigger == .subord)
-                        @min(depth + 1, max_subordinate_depth)
-                    else
-                        1;
-                    try segments.append(allocator, .{
-                        .text = try current.toOwnedSlice(allocator),
-                        .depth = depth,
-                    });
-                    depth = next_depth;
-                    current_cols = 0;
-                }
-            }
-        }
-
-        if (isStandaloneDash(token.text) and current.items.len > 0) {
-            try current.appendSlice(allocator, " —");
-            const next_depth = @max(depth, 1);
-            try segments.append(allocator, .{
-                .text = try current.toOwnedSlice(allocator),
-                .depth = depth,
-            });
-            depth = next_depth;
-            current_cols = 0;
-            consumed_cols += displayWidth(token.text) + 1;
-            continue;
-        }
-
-        if (current.items.len > 0) try current.append(allocator, ' ');
-        try current.appendSlice(allocator, token.text);
-        const token_cols = displayWidth(token.text) + 1;
-        current_cols += token_cols;
-        consumed_cols += token_cols;
-
-        if (!token.is_atomic and endsWithClausePunctuation(token.text)) {
-            const after_cols = total_cols -| consumed_cols;
-            if (current_cols >= min_punct_prefix_cols and after_cols >= min_punct_remaining_cols) {
-                const next_depth = @max(depth, 1);
-                try segments.append(allocator, .{
-                    .text = try current.toOwnedSlice(allocator),
-                    .depth = depth,
-                });
+            if (clauseDepthAfterConnector(token.text, depth, current_cols, remaining_cols)) |next_depth| {
+                try finishClause(allocator, &segments, &current, depth);
                 depth = next_depth;
                 current_cols = 0;
             }
         }
+
+        const trailing_dash = current.items.len > 0 and isStandaloneDash(token.text);
+        if (current.items.len > 0) try current.append(allocator, ' ');
+        try current.appendSlice(allocator, if (trailing_dash) "—" else token.text);
+        const token_cols = displayWidth(token.text) + 1;
+        current_cols += token_cols;
+        consumed_cols += token_cols;
+
+        const after_cols = total_cols -| consumed_cols;
+        const break_after_punctuation = !token.is_atomic and endsWithClausePunctuation(token.text) and
+            current_cols >= min_punct_prefix_cols and after_cols >= min_punct_remaining_cols;
+        if (trailing_dash or break_after_punctuation) {
+            try finishClause(allocator, &segments, &current, depth);
+            depth = @max(depth, 1);
+            current_cols = 0;
+        }
     }
 
     if (current.items.len > 0) {
-        try segments.append(allocator, .{
-            .text = try current.toOwnedSlice(allocator),
-            .depth = depth,
-        });
+        try finishClause(allocator, &segments, &current, depth);
     }
 
     var index = segments.items.len;
@@ -1401,6 +1339,26 @@ fn splitClauses(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemor
     }
 
     return segments.toOwnedSlice(allocator);
+}
+
+fn finishClause(
+    allocator: std.mem.Allocator,
+    segments: *std.ArrayList(ClauseSegment),
+    current: *std.ArrayList(u8),
+    depth: usize,
+) error{OutOfMemory}!void {
+    try segments.append(allocator, .{
+        .text = try current.toOwnedSlice(allocator),
+        .depth = depth,
+    });
+}
+
+fn clauseDepthAfterConnector(word: []const u8, depth: usize, prefix_cols: usize, remaining_cols: usize) ?usize {
+    if (remaining_cols < min_remaining_cols) return null;
+    const trigger = clauseTrigger(word) orelse return null;
+    const min_prefix = if (trigger == .coord) min_coord_prefix_cols else min_subord_prefix_cols;
+    if (prefix_cols < min_prefix) return null;
+    return if (trigger == .subord) @min(depth + 1, max_subordinate_depth) else 1;
 }
 
 const ClauseTrigger = enum {
@@ -1738,23 +1696,19 @@ fn wrapTextWithWidths(
         lines.deinit(allocator);
     }
 
-    var line_tokens: std.ArrayList(Token) = .empty;
-    defer line_tokens.deinit(allocator);
-
-    for (tokens) |token| {
+    var line_start: usize = 0;
+    for (tokens, 0..) |token, index| {
+        const pending = tokens[line_start..index];
         const limit = if (lines.items.len == 0) first_width else rest_width;
-        if (line_tokens.items.len > 0 and joinedWidth(line_tokens.items) + 1 + renderedProseWidth(token.text) > limit) {
-            const cut = findSoftCutIndex(line_tokens.items);
-            try lines.append(allocator, try joinTokens(allocator, line_tokens.items[0..cut]));
-            const remaining_count = line_tokens.items.len - cut;
-            std.mem.copyForwards(Token, line_tokens.items[0..remaining_count], line_tokens.items[cut..]);
-            line_tokens.items.len = remaining_count;
+        if (pending.len > 0 and joinedWidth(pending) + 1 + renderedProseWidth(token.text) > limit) {
+            const cut = findSoftCutIndex(pending);
+            try lines.append(allocator, try joinTokens(allocator, pending[0..cut]));
+            line_start += cut;
         }
-        try line_tokens.append(allocator, token);
     }
 
-    if (line_tokens.items.len > 0) {
-        try lines.append(allocator, try joinTokens(allocator, line_tokens.items));
+    if (line_start < tokens.len) {
+        try lines.append(allocator, try joinTokens(allocator, tokens[line_start..]));
     }
 
     return lines.toOwnedSlice(allocator);

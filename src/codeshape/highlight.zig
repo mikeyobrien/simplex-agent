@@ -149,6 +149,25 @@ pub fn escapeSequenceLen(text: []const u8, start: usize) usize {
     return 0;
 }
 
+pub const Osc8Kind = enum {
+    none,
+    open,
+    close,
+};
+
+pub fn classifyOsc8(seq: []const u8) Osc8Kind {
+    if (!std.mem.startsWith(u8, seq, "\x1b]8;")) return .none;
+    const without_prefix = seq[4..];
+    const body = if (std.mem.endsWith(u8, without_prefix, "\x1b\\"))
+        without_prefix[0 .. without_prefix.len - 2]
+    else if (std.mem.endsWith(u8, without_prefix, "\x07"))
+        without_prefix[0 .. without_prefix.len - 1]
+    else
+        without_prefix;
+    const sep = std.mem.indexOfScalar(u8, body, ';') orelse return .none;
+    return if (body[sep + 1 ..].len == 0) .close else .open;
+}
+
 pub const RowScan = struct {
     cols: usize,
     unclosed_osc8: bool,
@@ -251,72 +270,42 @@ pub fn nextGrapheme(text: []const u8, start: usize) Grapheme {
 }
 
 pub fn displayWidth(text: []const u8) usize {
-    var cols: usize = 0;
-    var index: usize = 0;
-    while (index < text.len) {
-        const b = text[index];
-        if (b < 0x80) {
-            if (b == 0x1b) {
-                const esc_len = escapeSequenceLen(text, index);
-                if (esc_len > 0) {
-                    index += esc_len;
-                    continue;
-                }
-                cols += 1;
-                index += 1;
-                continue;
-            }
-            if (b != 0) cols += 1;
-            index += 1;
-            continue;
-        }
-        const g = nextGrapheme(text, index);
-        cols += g.width;
-        index += g.len;
-    }
-    return cols;
+    return scanDisplay(text, false).cols;
 }
 
 pub fn scanDisplayRow(text: []const u8) RowScan {
-    var cols: usize = 0;
-    var in_hyperlink = false;
+    return scanDisplay(text, true);
+}
+
+fn scanDisplay(text: []const u8, comptime track_hyperlinks: bool) RowScan {
+    var result: RowScan = .{ .cols = 0, .unclosed_osc8 = false };
     var index: usize = 0;
     while (index < text.len) {
-        const b = text[index];
-        if (b < 0x80) {
-            if (b == 0x1b) {
-                const esc_len = escapeSequenceLen(text, index);
-                if (esc_len > 0) {
-                    const seq = text[index .. index + esc_len];
-                    if (seq.len >= 4 and seq[1] == ']' and seq[2] == '8' and seq[3] == ';') {
-                        const rest = seq[4..];
-                        if (std.mem.indexOfScalar(u8, rest, ';')) |semi| {
-                            const url = rest[semi + 1 ..];
-                            const clean_end = if (std.mem.endsWith(u8, url, "\x1b\\"))
-                                url.len - 2
-                            else if (std.mem.endsWith(u8, url, "\x07"))
-                                url.len - 1
-                            else
-                                url.len;
-                            in_hyperlink = clean_end > 0;
-                        }
+        const byte = text[index];
+        if (byte == 0x1b) {
+            const esc_len = escapeSequenceLen(text, index);
+            if (esc_len > 0) {
+                if (track_hyperlinks) {
+                    switch (classifyOsc8(text[index .. index + esc_len])) {
+                        .open => result.unclosed_osc8 = true,
+                        .close => result.unclosed_osc8 = false,
+                        .none => {},
                     }
-                    index += esc_len;
-                    continue;
                 }
-                cols += 1;
-                index += 1;
+                index += esc_len;
                 continue;
             }
-            if (b != 0) cols += 1;
-            index += 1;
-            continue;
         }
-        const g = nextGrapheme(text, index);
-        cols += g.width;
-        index += g.len;
+        if (byte < 0x80) {
+            if (byte != 0) result.cols += 1;
+            index += 1;
+        } else {
+            const grapheme = nextGrapheme(text, index);
+            result.cols += grapheme.width;
+            index += grapheme.len;
+        }
     }
-    return .{ .cols = cols, .unclosed_osc8 = in_hyperlink };
+    return result;
 }
 
 pub fn stripInlineCodeDelimiters(span: []const u8) []const u8 {
@@ -1030,12 +1019,7 @@ pub fn highlightProseWithOptions(
 
         if (byte == '`') {
             if (findClosingBacktick(text, index)) |close_end| {
-                const inner = stripInlineCodeDelimiters(text[index..close_end]);
-                try out.appendSlice(allocator, palette.inline_code_bg);
-                try out.appendSlice(allocator, palette.inline_code);
-                try out.appendSlice(allocator, inner);
-                try out.appendSlice(allocator, palette.default_fg);
-                try out.appendSlice(allocator, palette.default_bg);
+                try appendInlineCode(allocator, &out, text[index..close_end]);
                 index = close_end;
                 first_word = false;
                 continue;
@@ -1122,12 +1106,9 @@ pub fn highlightProseWithOptions(
                 }
             }
             const word = text[start..index];
-            if (!opts.calm_prose) {
-                if (wordColor(word, first_word)) |color| {
-                    try appendColored(allocator, &out, color, word);
-                } else {
-                    try out.appendSlice(allocator, word);
-                }
+            const color = if (opts.calm_prose) null else wordColor(word, first_word);
+            if (color) |fg| {
+                try appendColored(allocator, &out, fg, word);
             } else {
                 try out.appendSlice(allocator, word);
             }
@@ -1301,6 +1282,18 @@ fn appendColored(
     try out.appendSlice(allocator, palette.default_fg);
 }
 
+fn appendInlineCode(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    span: []const u8,
+) error{OutOfMemory}!void {
+    try out.appendSlice(allocator, palette.inline_code_bg);
+    try out.appendSlice(allocator, palette.inline_code);
+    try out.appendSlice(allocator, stripInlineCodeDelimiters(span));
+    try out.appendSlice(allocator, palette.default_fg);
+    try out.appendSlice(allocator, palette.default_bg);
+}
+
 fn appendHyperlink(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -1313,12 +1306,7 @@ fn appendHyperlink(
     try out.appendSlice(allocator, palette.underline);
 
     if (label.len >= 2 and label[0] == '`' and findClosingBacktick(label, 0) == label.len) {
-        const inner = stripInlineCodeDelimiters(label);
-        try out.appendSlice(allocator, palette.inline_code_bg);
-        try out.appendSlice(allocator, palette.inline_code);
-        try out.appendSlice(allocator, inner);
-        try out.appendSlice(allocator, palette.default_fg);
-        try out.appendSlice(allocator, palette.default_bg);
+        try appendInlineCode(allocator, out, label);
     } else {
         try out.appendSlice(allocator, palette.entity);
         try out.appendSlice(allocator, label);
@@ -1443,6 +1431,21 @@ fn isPunctuationGlyph(glyph: []const u8) bool {
         return std.mem.containsAtLeastScalar(u8, ".,;:!?()[]", 1, glyph[0]);
     }
     return std.mem.eql(u8, glyph, "—") or std.mem.eql(u8, glyph, "–") or std.mem.eql(u8, glyph, "…");
+}
+
+test "display scan ignores decoration and keeps links open until a valid OSC 8 close" {
+    const open = "\x1b]8;id=sample;https://example.com\x07";
+    const malformed = "\x1b]8;no-separator\x07";
+    const row = open ++ "A\x00\x1b[1m界" ++ malformed ++ "\x1b?";
+
+    const scan = scanDisplayRow(row);
+    try std.testing.expectEqual(@as(usize, 5), scan.cols);
+    try std.testing.expectEqual(@as(usize, 5), displayWidth(row));
+    try std.testing.expect(scan.unclosed_osc8);
+
+    const closed = scanDisplayRow(row ++ "\x1b]8;;\x1b\\");
+    try std.testing.expectEqual(@as(usize, 5), closed.cols);
+    try std.testing.expect(!closed.unclosed_osc8);
 }
 
 test "measures double-width CJK and emoji glyphs as two terminal cells" {
