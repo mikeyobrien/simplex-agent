@@ -40,12 +40,29 @@ pub const Scope = enum {
     }
 };
 
+pub const McpCounts = struct {
+    succeeded: u64 = 0,
+    failed: u64 = 0,
+    unresolved: u64 = 0,
+
+    pub fn total(self: McpCounts) u64 {
+        return self.succeeded + self.failed + self.unresolved;
+    }
+
+    fn add(self: *McpCounts, other: McpCounts) void {
+        self.succeeded += other.succeeded;
+        self.failed += other.failed;
+        self.unresolved += other.unresolved;
+    }
+};
+
 pub const WindowCounts = struct {
     sessions: u64 = 0,
     turns: u64 = 0,
     bash_succeeded: u64 = 0,
     bash_failed: u64 = 0,
     bash_unknown: u64 = 0,
+    mcp: McpCounts = .{},
     exec_succeeded: u64 = 0,
     exec_failed: u64 = 0,
     recall_queries: u64 = 0,
@@ -78,6 +95,7 @@ pub const WindowCounts = struct {
         self.bash_succeeded += other.bash_succeeded;
         self.bash_failed += other.bash_failed;
         self.bash_unknown += other.bash_unknown;
+        self.mcp.add(other.mcp);
         self.exec_succeeded += other.exec_succeeded;
         self.exec_failed += other.exec_failed;
         self.recall_queries += other.recall_queries;
@@ -115,6 +133,17 @@ pub const BreakdownEntry = struct {
     }
 };
 
+pub const McpServerCounts = struct {
+    lifetime: McpCounts = .{},
+    last_30d: McpCounts = .{},
+    last_7d: McpCounts = .{},
+};
+
+pub const McpServerEntry = struct {
+    name: []u8,
+    counts: McpServerCounts,
+};
+
 pub const Report = struct {
     scope: Scope,
     workspaces_counted: usize = 0,
@@ -127,6 +156,7 @@ pub const Report = struct {
     providers: []BreakdownEntry = &.{},
     models: []BreakdownEntry = &.{},
     efforts: []BreakdownEntry = &.{},
+    mcp_servers: []McpServerEntry = &.{},
 
     pub fn deinit(self: Report, allocator: Allocator) void {
         for (self.providers) |e| e.deinit(allocator);
@@ -135,6 +165,8 @@ pub const Report = struct {
         if (self.models.len > 0) allocator.free(self.models);
         for (self.efforts) |e| e.deinit(allocator);
         if (self.efforts.len > 0) allocator.free(self.efforts);
+        for (self.mcp_servers) |server| allocator.free(server.name);
+        allocator.free(self.mcp_servers);
     }
 };
 
@@ -302,14 +334,16 @@ const BreakdownMaps = struct {
     providers: std.StringHashMapUnmanaged(BreakdownBucket) = .empty,
     models: std.StringHashMapUnmanaged(BreakdownBucket) = .empty,
     efforts: std.StringHashMapUnmanaged(BreakdownBucket) = .empty,
+    mcp_servers: std.StringHashMapUnmanaged(McpServerCounts) = .empty,
 
     fn deinit(self: *BreakdownMaps, allocator: Allocator) void {
         freeMap(&self.providers, allocator);
         freeMap(&self.models, allocator);
         freeMap(&self.efforts, allocator);
+        freeMap(&self.mcp_servers, allocator);
     }
 
-    fn freeMap(map: *std.StringHashMapUnmanaged(BreakdownBucket), allocator: Allocator) void {
+    fn freeMap(map: anytype, allocator: Allocator) void {
         var it = map.keyIterator();
         while (it.next()) |k| allocator.free(k.*);
         map.deinit(allocator);
@@ -332,6 +366,50 @@ const BreakdownMaps = struct {
         gop.value_ptr.replies += 1;
         gop.value_ptr.tokens_in += tokens_in;
         gop.value_ptr.tokens_out += tokens_out;
+    }
+
+    fn addMcp(
+        self: *BreakdownMaps,
+        allocator: Allocator,
+        name: []const u8,
+        counts: McpCounts,
+        in_30d: bool,
+        in_7d: bool,
+    ) !void {
+        const gop = try self.mcp_servers.getOrPut(allocator, name);
+        if (!gop.found_existing) {
+            errdefer _ = self.mcp_servers.remove(name);
+            gop.key_ptr.* = try allocator.dupe(u8, name);
+            gop.value_ptr.* = .{};
+        }
+        gop.value_ptr.lifetime.add(counts);
+        if (in_30d) gop.value_ptr.last_30d.add(counts);
+        if (in_7d) gop.value_ptr.last_7d.add(counts);
+    }
+
+    fn sortedMcpServers(self: *const BreakdownMaps, allocator: Allocator) ![]McpServerEntry {
+        const list = try allocator.alloc(McpServerEntry, self.mcp_servers.count());
+        var filled: usize = 0;
+        errdefer {
+            for (list[0..filled]) |item| allocator.free(item.name);
+            allocator.free(list);
+        }
+        var it = self.mcp_servers.iterator();
+        while (it.next()) |kv| : (filled += 1) {
+            list[filled] = .{
+                .name = try allocator.dupe(u8, kv.key_ptr.*),
+                .counts = kv.value_ptr.*,
+            };
+        }
+        std.mem.sort(McpServerEntry, list, {}, struct {
+            fn lessThan(_: void, a: McpServerEntry, b: McpServerEntry) bool {
+                const a_total = a.counts.lifetime.total();
+                const b_total = b.counts.lifetime.total();
+                if (a_total != b_total) return a_total > b_total;
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.lessThan);
+        return list;
     }
 
     fn toSortedSlice(
@@ -409,6 +487,7 @@ pub fn collect(
     report.providers = try BreakdownMaps.toSortedSlice(&maps.providers, allocator);
     report.models = try BreakdownMaps.toSortedSlice(&maps.models, allocator);
     report.efforts = try BreakdownMaps.toSortedSlice(&maps.efforts, allocator);
+    report.mcp_servers = try maps.sortedMcpServers(allocator);
     return report;
 }
 
@@ -555,6 +634,35 @@ fn accumulateSession(
                 } else {
                     delta.bash_failed = 1;
                 }
+            },
+            .mcp_call, .mcp_result => {
+                const call_offset = switch (entry.kind) {
+                    .mcp_call => if (entry.result == null) entry.offset else continue,
+                    .mcp_result => entry.parent orelse continue,
+                    else => unreachable,
+                };
+                const call = log.read(allocator, call_offset) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => continue,
+                };
+                defer call.deinit();
+
+                if (entry.kind == .mcp_result) {
+                    const result = log.read(allocator, entry.offset) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => continue,
+                    };
+                    defer result.deinit();
+                    const mcp_result = result.value.event.mcp_result;
+                    if (mcp_result.ok and !mcp_result.is_error) {
+                        delta.mcp.succeeded = 1;
+                    } else {
+                        delta.mcp.failed = 1;
+                    }
+                } else {
+                    delta.mcp.unresolved = 1;
+                }
+                try maps.addMcp(allocator, call.value.event.mcp_call.server, delta.mcp, in_30d, in_7d);
             },
             .execution_result => {
                 const rec = log.read(allocator, entry.offset) catch continue;
@@ -874,4 +982,161 @@ test "collect(.session) reads an actively locked SessionWriter journal" {
     try std.testing.expectEqual(@as(u64, 30), rep.lifetime.tokens_out);
     try std.testing.expectEqual(@as(usize, 1), rep.providers.len);
     try std.testing.expectEqualStrings("agy", rep.providers[0].name);
+}
+
+const McpFixture = struct {
+    server: []const u8,
+    call_ms: i64,
+    tool: []const u8 = "PRIVATE_MCP_TOOL",
+    result: ?struct { timestamp_ms: i64, ok: bool, is_error: bool = false } = null,
+};
+
+fn seedMcpSession(workspace: Dir, sid: []const u8, calls: []const McpFixture) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var log = try event_log.Log.openSession(allocator, io, workspace, sid);
+    defer log.close();
+
+    const session = try log.append(.{
+        .session = 0,
+        .timestamp_ms = calls[0].call_ms,
+        .event = .{ .session_start = .{ .session_id = sid } },
+    });
+    const reply = try log.append(.{
+        .session = session,
+        .timestamp_ms = calls[0].call_ms,
+        .event = .{ .model_reply = .{ .model = "", .kind = .codemode, .text = "" } },
+    });
+    const execution = try log.append(.{
+        .session = session,
+        .timestamp_ms = calls[0].call_ms,
+        .event = .{ .execution = .{ .reply = reply } },
+    });
+    const offsets = try allocator.alloc(event_log.Offset, calls.len);
+    defer allocator.free(offsets);
+    for (calls, offsets) |call, *offset| {
+        offset.* = try log.append(.{
+            .session = session,
+            .timestamp_ms = call.call_ms,
+            .event = .{ .mcp_call = .{
+                .execution = execution,
+                .server = call.server,
+                .tool = call.tool,
+                .call_id = "shared-codemode-id",
+                .arguments_json = "{\"token\":\"PRIVATE_MCP_ARGS\"}",
+            } },
+        });
+    }
+    var i = calls.len;
+    while (i > 0) {
+        i -= 1;
+        if (calls[i].result) |result| {
+            _ = try log.append(.{
+                .session = session,
+                .timestamp_ms = result.timestamp_ms,
+                .event = .{ .mcp_result = .{
+                    .call = offsets[i],
+                    .ok = result.ok,
+                    .is_error = result.is_error,
+                    .text = "PRIVATE_MCP_RESULT",
+                    .text_blob = "PRIVATE_MCP_BLOB",
+                } },
+            });
+        }
+    }
+}
+
+test "stats counts linked MCP successes, failures, and unresolved calls per scope and window without rendering payloads" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const now_ms = 1_764_800_000_000;
+    const cutoff_7d = now_ms - window_7d_ms;
+    const cutoff_30d = now_ms - window_30d_ms;
+    var ws_a = std.testing.tmpDir(.{});
+    defer ws_a.cleanup();
+    var ws_b = std.testing.tmpDir(.{});
+    defer ws_b.cleanup();
+    var unregistered = std.testing.tmpDir(.{});
+    defer unregistered.cleanup();
+
+    var path_a_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_a = path_a_buf[0..try ws_a.dir.realPath(io, &path_a_buf)];
+    var path_b_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_b = path_b_buf[0..try ws_b.dir.realPath(io, &path_b_buf)];
+    const registry = try std.fs.path.join(allocator, &.{ path_a, "workspaces.json" });
+    defer allocator.free(registry);
+    try registerWorkspace(allocator, io, registry, path_a);
+    try registerWorkspace(allocator, io, registry, path_b);
+
+    try seedMcpSession(ws_a.dir, "active", &.{
+        .{ .server = "alpha", .call_ms = cutoff_30d - 1, .result = .{ .timestamp_ms = cutoff_7d, .ok = true } },
+        .{ .server = "alpha", .call_ms = cutoff_7d },
+        .{ .server = "beta", .call_ms = cutoff_7d - 1, .tool = "resources/list", .result = .{ .timestamp_ms = cutoff_7d - 1, .ok = false } },
+        .{ .server = "gamma", .call_ms = now_ms - 1, .result = .{ .timestamp_ms = now_ms, .ok = true, .is_error = true } },
+        .{ .server = "future", .call_ms = now_ms + 1, .result = .{ .timestamp_ms = now_ms + 1, .ok = true } },
+    });
+    try seedMcpSession(ws_a.dir, "older", &.{
+        .{ .server = "alpha", .call_ms = cutoff_30d - 1, .result = .{ .timestamp_ms = cutoff_30d - 1, .ok = true } },
+    });
+    try seedMcpSession(ws_b.dir, "active", &.{
+        .{ .server = "alpha", .call_ms = cutoff_30d, .result = .{ .timestamp_ms = cutoff_30d, .ok = false, .is_error = true } },
+        .{ .server = "beta", .call_ms = now_ms, .tool = "resources/read", .result = .{ .timestamp_ms = now_ms, .ok = true } },
+    });
+    try seedMcpSession(unregistered.dir, "active", &.{.{ .server = "unregistered", .call_ms = now_ms }});
+
+    const cases = [_]struct { scope: Scope, expected: McpServerCounts }{
+        .{ .scope = .session, .expected = .{
+            .lifetime = .{ .succeeded = 2, .failed = 2, .unresolved = 1 },
+            .last_30d = .{ .succeeded = 1, .failed = 2, .unresolved = 1 },
+            .last_7d = .{ .succeeded = 1, .failed = 1, .unresolved = 1 },
+        } },
+        .{ .scope = .project, .expected = .{
+            .lifetime = .{ .succeeded = 3, .failed = 2, .unresolved = 1 },
+            .last_30d = .{ .succeeded = 1, .failed = 2, .unresolved = 1 },
+            .last_7d = .{ .succeeded = 1, .failed = 1, .unresolved = 1 },
+        } },
+        .{ .scope = .global, .expected = .{
+            .lifetime = .{ .succeeded = 4, .failed = 3, .unresolved = 1 },
+            .last_30d = .{ .succeeded = 2, .failed = 3, .unresolved = 1 },
+            .last_7d = .{ .succeeded = 2, .failed = 1, .unresolved = 1 },
+        } },
+    };
+    for (cases) |case| {
+        const report = try collect(allocator, io, ws_a.dir, .{
+            .scope = case.scope,
+            .active_session_id = "active",
+            .registry_path = registry,
+            .now_ms = now_ms,
+        });
+        defer report.deinit(allocator);
+        try std.testing.expectEqual(case.expected.lifetime, report.lifetime.mcp);
+        try std.testing.expectEqual(case.expected.last_30d, report.last_30d.mcp);
+        try std.testing.expectEqual(case.expected.last_7d, report.last_7d.mcp);
+        try std.testing.expectEqual(@as(usize, 4), report.mcp_servers.len);
+        try std.testing.expectEqualStrings("alpha", report.mcp_servers[0].name);
+        try std.testing.expectEqual(McpCounts{ .succeeded = 1, .unresolved = 1 }, report.mcp_servers[0].counts.last_7d);
+
+        if (case.scope == .global) {
+            const servers = report.mcp_servers;
+            try std.testing.expectEqualDeep(McpServerCounts{
+                .lifetime = .{ .succeeded = 2, .failed = 1, .unresolved = 1 },
+                .last_30d = .{ .succeeded = 1, .failed = 1, .unresolved = 1 },
+                .last_7d = .{ .succeeded = 1, .unresolved = 1 },
+            }, servers[0].counts);
+            try std.testing.expectEqualStrings("beta", servers[1].name);
+            try std.testing.expectEqual(McpCounts{ .succeeded = 1 }, servers[1].counts.last_7d);
+            try std.testing.expectEqualStrings("future", servers[2].name);
+            try std.testing.expectEqual(McpCounts{}, servers[2].counts.last_30d);
+            try std.testing.expectEqualStrings("gamma", servers[3].name);
+            try std.testing.expectEqual(McpCounts{ .failed = 1 }, servers[3].counts.last_7d);
+
+            const card = try @import("stats_render.zig").formatStats(allocator, report, false);
+            defer allocator.free(card);
+            for ([_][]const u8{ "PRIVATE_MCP_", "unregistered", "shared-codemode-id", "resources/list", "resources/read" }) |hidden| {
+                try std.testing.expect(std.mem.indexOf(u8, card, hidden) == null);
+            }
+            try std.testing.expect(std.mem.indexOf(u8, card, "alpha") != null);
+            try std.testing.expect(std.mem.indexOf(u8, card, "4✓ 3✗ 1?") != null);
+        }
+    }
 }

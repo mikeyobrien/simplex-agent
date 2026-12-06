@@ -4,6 +4,7 @@ const stats = @import("stats.zig");
 
 const Allocator = std.mem.Allocator;
 const BreakdownEntry = stats.BreakdownEntry;
+const McpCounts = stats.McpCounts;
 const Report = stats.Report;
 const Scope = stats.Scope;
 const WindowCounts = stats.WindowCounts;
@@ -232,6 +233,10 @@ pub fn formatStats(allocator: Allocator, report: Report, color: bool) error{OutO
     try appendMetricsSection(allocator, &card, report);
     try card.divider();
     try appendReliabilitySection(allocator, &card, report);
+    if (report.lifetime.mcp.total() > 0) {
+        try card.divider();
+        try appendMcpSection(allocator, &card, report);
+    }
     try card.divider();
     try appendThroughputSection(allocator, &card, report);
 
@@ -424,6 +429,99 @@ fn appendReliabilitySection(allocator: Allocator, card: *CardBuilder, report: Re
     try appendStatBarRow(allocator, card, "Bash", report.lifetime.bash_succeeded, bash_total, bash_det);
     try appendStatBarRow(allocator, card, "Codemode", report.lifetime.exec_succeeded, exec_total, exec_det);
     try appendStatBarRow(allocator, card, "Recall", report.lifetime.recall_hits, report.lifetime.recall_queries, rec_det);
+    const mcp = report.lifetime.mcp;
+    if (mcp.total() > 0) {
+        try appendStatBarRow(allocator, card, "MCP", mcp.succeeded, mcp.total(), "success");
+    }
+}
+
+const mcp_column_width = 11;
+const mcp_windows = [_][]const u8{ "Total", "30d", "7d" };
+
+fn appendMcpSection(allocator: Allocator, card: *CardBuilder, report: Report) !void {
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(allocator);
+    try appendMetricLabel(allocator, &line, "MCP servers", card.color);
+    for (mcp_windows) |window| {
+        try appendColoredRight(allocator, &line, mcp_column_width, window, pal.muted, false, card.color);
+    }
+    try card.row(line.items);
+
+    try appendMcpRow(allocator, card, "All servers", .{ report.lifetime.mcp, report.last_30d.mcp, report.last_7d.mcp });
+    for (report.mcp_servers) |server| {
+        const name = try codeshape.stripAnsi(allocator, server.name);
+        defer allocator.free(name);
+        const label = singleLineMcpName(name);
+        const counts = server.counts;
+        try appendMcpRow(allocator, card, label, .{ counts.lifetime, counts.last_30d, counts.last_7d });
+    }
+
+    line.clearRetainingCapacity();
+    try appendMetricLabel(allocator, &line, "✓ Success · ✗ Failed · ? Unresolved", card.color);
+    try card.row(line.items);
+}
+
+fn singleLineMcpName(name: []u8) []const u8 {
+    var write_index: usize = 0;
+    var read_index: usize = 0;
+    while (read_index < name.len) : (read_index += 1) {
+        const byte = name[read_index];
+        if (byte == 0xc2 and read_index + 1 < name.len and name[read_index + 1] >= 0x80 and name[read_index + 1] <= 0x9f) {
+            read_index += 1;
+            name[write_index] = ' ';
+        } else {
+            name[write_index] = if (std.ascii.isControl(byte)) ' ' else byte;
+        }
+        write_index += 1;
+    }
+    const label = std.mem.trim(u8, name[0..write_index], " ");
+    return if (label.len > 0) label else "(unnamed)";
+}
+
+fn appendMcpRow(allocator: Allocator, card: *CardBuilder, label: []const u8, windows: [3]McpCounts) !void {
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(allocator);
+    const label_width = codeshape.displayWidth(label);
+    const inline_label = if (label_width <= mcp_column_width) label else "";
+    try appendMetricLabel(allocator, &line, inline_label, card.color);
+    try line.appendNTimes(allocator, ' ', mcp_column_width - codeshape.displayWidth(inline_label));
+
+    var fits = true;
+    for (windows) |counts| {
+        const start = line.items.len;
+        try line.append(allocator, ' ');
+        try appendMcpCell(allocator, &line, counts, card.color);
+        if (codeshape.displayWidth(line.items[start..]) > mcp_column_width) fits = false;
+    }
+    if (!fits or inline_label.len == 0) try appendMcpNameRow(allocator, card, label, label_width);
+    if (fits) return card.row(line.items);
+
+    for (mcp_windows, windows) |window, counts| {
+        line.clearRetainingCapacity();
+        try appendMetricLabel(allocator, &line, "  ", card.color);
+        try line.print(allocator, "{s:<5}", .{window});
+        try appendMcpCell(allocator, &line, counts, card.color);
+        try card.row(line.items);
+    }
+}
+
+fn appendMcpNameRow(allocator: Allocator, card: *CardBuilder, label: []const u8, width: usize) !void {
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(allocator);
+    const max_width = card_inner_cols - 2;
+    const truncated = width > max_width;
+    const end = if (truncated) codeshape.nextColumnEnd(label, max_width - 1) else label.len;
+    try appendMetricLabel(allocator, &line, label[0..end], card.color);
+    if (truncated) try line.appendSlice(allocator, "…");
+    try card.row(line.items);
+}
+
+fn appendMcpCell(allocator: Allocator, line: *std.ArrayList(u8), counts: McpCounts, color: bool) !void {
+    if (counts.total() == 0) {
+        try appendColoredRight(allocator, line, mcp_column_width - 1, "-", pal.muted, false, color);
+    } else {
+        try appendOutcomeCell(allocator, line, mcp_column_width - 1, counts.succeeded, counts.failed, counts.unresolved, color);
+    }
 }
 
 fn appendThroughputSection(allocator: Allocator, card: *CardBuilder, report: Report) !void {
@@ -667,6 +765,7 @@ test "formatStats renders aligned plain and colored cards with breakdowns, throu
     try std.testing.expect(std.mem.indexOf(u8, card, "chatgpt") != null);
     try std.testing.expect(std.mem.indexOf(u8, card, "medium") != null);
     try std.testing.expect(std.mem.indexOf(u8, card, "XP") == null);
+    try std.testing.expect(std.mem.indexOf(u8, card, "MCP") == null);
 
     var lines_it = std.mem.splitScalar(u8, card, '\n');
     while (lines_it.next()) |line| {
@@ -687,4 +786,45 @@ test "formatStats renders aligned plain and colored cards with breakdowns, throu
     defer allocator.free(proj_card);
     try std.testing.expect(std.mem.indexOf(u8, proj_card, "Stats · Project") != null);
     try std.testing.expect(std.mem.indexOf(u8, proj_card, "1 project") == null);
+}
+
+test "MCP stats render all windows without clipping long server names or large outcome counts" {
+    const allocator = std.testing.allocator;
+    var servers = [_]stats.McpServerEntry{
+        .{
+            .name = @constCast("\x1b[31m資料-\nproduction\x1b[0m"),
+            .counts = .{
+                .lifetime = .{ .succeeded = 100, .failed = 20, .unresolved = 3 },
+                .last_30d = .{ .succeeded = 5 },
+                .last_7d = .{ .succeeded = 1 },
+            },
+        },
+        .{
+            .name = @constCast("backup"),
+            .counts = .{ .lifetime = .{ .unresolved = 1 }, .last_30d = .{ .unresolved = 1 } },
+        },
+    };
+    const report: Report = .{
+        .scope = .project,
+        .lifetime = .{ .mcp = .{ .succeeded = 100, .failed = 20, .unresolved = 4 } },
+        .last_30d = .{ .mcp = .{ .succeeded = 5, .unresolved = 1 } },
+        .last_7d = .{ .mcp = .{ .succeeded = 1 } },
+        .mcp_servers = &servers,
+    };
+    const plain = try formatStats(allocator, report, false);
+    defer allocator.free(plain);
+    for ([_][]const u8{ "MCP servers", "資料- production", "100✓ 20✗ 3?", "0✓ 0✗ 1?", "80%  success", "? Unresolved" }) |label| {
+        try std.testing.expect(std.mem.indexOf(u8, plain, label) != null);
+    }
+    try std.testing.expect(std.mem.indexOfScalar(u8, plain, 0x1b) == null);
+
+    const colored = try formatStats(allocator, report, true);
+    defer allocator.free(colored);
+    const stripped = try codeshape.stripAnsi(allocator, colored);
+    defer allocator.free(stripped);
+    try std.testing.expectEqualStrings(plain, stripped);
+    var lines = std.mem.splitScalar(u8, colored, '\n');
+    while (lines.next()) |line| {
+        try std.testing.expectEqual(card_inner_cols + 2, codeshape.displayWidth(line));
+    }
 }
