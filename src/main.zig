@@ -2195,7 +2195,7 @@ test "Enter completes slash commands without bypassing busy-turn command rules" 
     try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
     try std.testing.expectEqualStrings("/help ", app.pendingText());
     app.clearPending();
-    for ("/shw_tls") |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    for ("/shw-tls") |byte| _ = try runtime.handleEvent(.{ .char = byte });
     try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
     try std.testing.expectEqualStrings("Nested tool cards: on", app.copyLatest().?);
     try std.testing.expectEqualStrings("", app.pendingText());

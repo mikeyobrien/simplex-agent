@@ -210,7 +210,7 @@ const CommandName = enum {
     clear,
     layout,
     thinking,
-    show_tools,
+    @"show-tools",
     @"tool-cards",
     effort,
     config,
@@ -253,8 +253,8 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .clear, .description = "Clear transcript and start a fresh conversation", .aliases = &.{"new"} },
     .{ .name = .layout, .args = "[mode]", .description = "Show or switch layout (plain, clauses, codeshape, calm)" },
     .{ .name = .thinking, .args = "[on|off]", .description = "Toggle or set model thinking display", .aliases = &.{"reasoning"} },
-    .{ .name = .show_tools, .args = "[true|false]", .description = "Toggle or set nested codemode tool cards (default: hidden)" },
-    .{ .name = .@"tool-cards", .args = "[mode]", .description = "Show or switch tool cards (compact, codeshape)", .aliases = &.{ "tool_cards", "tool-reasoning", "tool_reasoning" } },
+    .{ .name = .@"show-tools", .args = "[true|false]", .description = "Toggle or set nested codemode tool cards (default: hidden)" },
+    .{ .name = .@"tool-cards", .args = "[mode]", .description = "Show or switch tool cards (compact, codeshape)", .aliases = &.{"tool-reasoning"} },
     .{ .name = .effort, .args = "[level]", .description = "Show or switch reasoning effort (none, minimal, low, medium, high, max)" },
     .{ .name = .config, .args = "[set|unset] [--project] <k> [v]", .description = "Show or edit .simplex/config.json" },
     .{ .name = .login, .description = "Sign in with ChatGPT OAuth and switch to chatgpt" },
@@ -348,7 +348,7 @@ pub fn parse(input: []const u8) ?Command {
             break :blk .{ .invalid_tool_reasoning = arg };
         },
         .thinking => if (parseToggleArg(arg)) |setting| .{ .reasoning = setting } else .{ .invalid_reasoning = arg },
-        .show_tools => if (parseToggleArg(arg)) |setting| .{ .show_tools = setting } else .{ .invalid_show_tools = arg },
+        .@"show-tools" => if (parseToggleArg(arg)) |setting| .{ .show_tools = setting } else .{ .invalid_show_tools = arg },
         .effort => if (arg.len == 0) .{ .effort = .show } else switch (config_mod.parseEffortSetting(arg)) {
             .default => .{ .effort = .default },
             .level => |effort| .{ .effort = .{ .level = effort } },
@@ -496,7 +496,7 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
             try appendFormatted(ctx, "Nested tool cards: {s}", .{if (ctx.app.show_tools) "on" else "off"});
         },
         .invalid_show_tools => |raw| {
-            try appendFormatted(ctx, "Unknown show_tools setting \"{s}\". Choose: true, false, on, off, toggle", .{raw});
+            try appendFormatted(ctx, "Unknown show-tools setting \"{s}\". Choose: true, false, on, off, toggle", .{raw});
         },
         .effort => |arg| try executeEffortCommand(ctx, arg),
         .invalid_effort => |raw| {
@@ -1592,8 +1592,10 @@ test "parses slash commands case-insensitively and leaves regular prompts untouc
     try std.testing.expectEqual(Command{ .tool_reasoning = .codeshape }, parse("/tool-cards codeshape").?);
     try std.testing.expectEqual(Command{ .tool_reasoning = .compact }, parse("/tool-cards compact").?);
     try std.testing.expectEqual(Command{ .tool_reasoning = .codeshape }, parse("/tool-reasoning codeshape").?);
-    try std.testing.expectEqual(Command{ .tool_reasoning = .compact }, parse("/tool_reasoning single_line").?);
+    try std.testing.expectEqual(Command{ .tool_reasoning = .compact }, parse("/tool-reasoning single_line").?);
     try std.testing.expectEqual(Command{ .tool_reasoning = null }, parse("/tool-cards").?);
+    try std.testing.expectEqualStrings("tool_cards", parse("/tool_cards compact").?.unknown);
+    try std.testing.expectEqualStrings("tool_reasoning", parse("/tool_reasoning compact").?.unknown);
     try std.testing.expectEqual(Command{ .reasoning = .toggle }, parse("/thinking").?);
     try std.testing.expectEqual(Command{ .reasoning = .on }, parse("/thinking on").?);
     try std.testing.expectEqual(Command{ .reasoning = .off }, parse("/reasoning off").?);
@@ -1894,17 +1896,19 @@ test "/help shows how to create skills and what bare /learn does" {
     try std.testing.expect(std.mem.indexOf(u8, help, "no prompt: distill this session") != null);
 }
 
-test "/show_tools parses boolean aliases and toggles without an argument" {
-    try std.testing.expectEqual(Command{ .show_tools = .on }, parse("/show_tools true").?);
-    try std.testing.expectEqual(Command{ .show_tools = .off }, parse("/show_tools false").?);
-    try std.testing.expectEqual(Command{ .show_tools = .on }, parse(" /SHOW_TOOLS On ").?);
-    try std.testing.expectEqual(Command{ .show_tools = .off }, parse("/show_tools off").?);
-    try std.testing.expectEqual(Command{ .show_tools = .toggle }, parse("/show_tools").?);
-    try std.testing.expectEqual(Command{ .show_tools = .toggle }, parse("/show_tools toggle").?);
-    try std.testing.expectEqualStrings("true false", parse("/show_tools true false").?.invalid_show_tools);
+test "/show-tools parses boolean aliases and toggles without an argument" {
+    try std.testing.expectEqual(Command{ .show_tools = .on }, parse("/show-tools true").?);
+    try std.testing.expectEqual(Command{ .show_tools = .off }, parse("/show-tools false").?);
+    try std.testing.expectEqual(Command{ .show_tools = .on }, parse(" /SHOW-TOOLS On ").?);
+    try std.testing.expectEqual(Command{ .show_tools = .off }, parse("/show-tools off").?);
+    try std.testing.expectEqual(Command{ .show_tools = .toggle }, parse("/show-tools").?);
+    try std.testing.expectEqual(Command{ .show_tools = .toggle }, parse("/show-tools toggle").?);
+    try std.testing.expectEqualStrings("true false", parse("/show-tools true false").?.invalid_show_tools);
+    try std.testing.expectEqualStrings("show_tools", parse("/show_tools").?.unknown);
+    try std.testing.expectEqualStrings("show_tools", parse("/show_tools true").?.unknown);
 }
 
-test "/show_tools reports changes and rejects invalid values without changing the live setting" {
+test "/show-tools reports changes and rejects invalid values without changing the live setting" {
     const allocator = std.testing.allocator;
     var app = App.init(allocator);
     defer app.deinit();
@@ -1920,18 +1924,23 @@ test "/show_tools reports changes and rejects invalid values without changing th
 
     try std.testing.expect((try tryExecute(ctx, "/status")) == .handled);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Nested tool cards: off") != null);
-    try std.testing.expect((try tryExecute(ctx, "/show_tools true")) == .handled);
+    try std.testing.expect((try tryExecute(ctx, "/show-tools true")) == .handled);
     try std.testing.expectEqualStrings("Nested tool cards: on", app.copyLatest().?);
-    try std.testing.expect((try tryExecute(ctx, "/show_tools maybe")) == .handled);
+    try std.testing.expect((try tryExecute(ctx, "/show-tools maybe")) == .handled);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Unknown show-tools setting") != null);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Choose: true, false") != null);
     try std.testing.expect((try tryExecute(ctx, "/config")) == .handled);
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "show_tools = true") != null);
-    try std.testing.expect((try tryExecute(ctx, "/show_tools false")) == .handled);
+    try std.testing.expect((try tryExecute(ctx, "/show-tools false")) == .handled);
     try std.testing.expectEqualStrings("Nested tool cards: off", app.copyLatest().?);
-    try std.testing.expect((try tryExecute(ctx, "/show_tools")) == .handled);
+    try std.testing.expect((try tryExecute(ctx, "/show-tools")) == .handled);
     try std.testing.expectEqualStrings("Nested tool cards: on", app.copyLatest().?);
     try std.testing.expect((try tryExecute(ctx, "/help")) == .handled);
-    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "/show_tools [true|false]") != null);
+    const help = app.copyLatest().?;
+    try std.testing.expect(std.mem.indexOf(u8, help, "/show-tools [true|false]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "/show_tools") == null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "/tool_cards") == null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "/tool_reasoning") == null);
     try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
 }
 

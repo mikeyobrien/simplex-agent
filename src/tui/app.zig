@@ -5369,8 +5369,11 @@ test "narrow slash menu clips names, scrolls to the selection, and leaves transc
     try std.testing.expectEqualStrings("─────────", app.rowText(window, 5));
 
     app.clearPending();
+    for ("/show-t") |byte| app.addPendingByte(byte);
+    try std.testing.expectEqualStrings("→ /show-t", app.rowText(window, 2));
+    app.clearPending();
     for ("/show_t") |byte| app.addPendingByte(byte);
-    try std.testing.expectEqualStrings("→ /show_t", app.rowText(window, 2));
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
 }
 
 test "delegation suggestions require Assistant mode and stay closed after leaving Work" {

@@ -85,7 +85,7 @@ fn matchScore(query: []const u8, name: []const u8) ?i32 {
             streak = 0;
             if (offset != 0) score += @intCast(2 * gap);
         }
-        if (index == 0 or name[index - 1] == '-' or name[index - 1] == '_') score -= 10;
+        if (index == 0 or name[index - 1] == '-') score -= 10;
         score += @intCast(index);
         offset = index + 1;
     }
