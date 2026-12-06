@@ -3,6 +3,7 @@ const app_mod = @import("../tui/app.zig");
 const chat_mod = @import("chat.zig");
 const config_mod = @import("../config.zig");
 const hotspots_mod = @import("../journal/hotspots.zig");
+const mcp_cache = @import("../mcp/cache.zig");
 const mcp_manager = @import("../mcp/manager.zig");
 const orchestrator_runner = @import("../orchestrator/runner.zig");
 const orchestrator_store = @import("../orchestrator/store.zig");
@@ -22,6 +23,14 @@ pub const ReasoningArg = enum {
     toggle,
     on,
     off,
+
+    fn resolve(self: ReasoningArg, current: bool) bool {
+        return switch (self) {
+            .toggle => !current,
+            .on => true,
+            .off => false,
+        };
+    }
 };
 
 pub const EffortArg = union(enum) {
@@ -390,50 +399,32 @@ fn parseToggleArg(arg: []const u8) ?ReasoningArg {
 
 const known_keys_hint = "layout, thinking, show_tools, tool_cards, tool_card_lines, effort, model, base_url, region, api_key, assistant.workspace";
 
-fn consumeConfigScope(tokens: []const []const u8, idx: *usize) config_mod.Scope {
-    if (idx.* < tokens.len) {
-        if (std.mem.eql(u8, tokens[idx.*], "--project") or std.mem.eql(u8, tokens[idx.*], "--local")) {
-            idx.* += 1;
-            return .project;
-        }
-        if (std.mem.eql(u8, tokens[idx.*], "--global")) {
-            idx.* += 1;
-            return .global;
-        }
-    }
-    return .global;
-}
-
 fn parseConfigAction(arg: []const u8) ConfigAction {
-    var tokens: [5][]const u8 = undefined;
-    var count: usize = 0;
-    var it = std.mem.tokenizeAny(u8, arg, " \t");
-    while (it.next()) |tok| {
-        if (count >= tokens.len) return .usage;
-        tokens[count] = tok;
-        count += 1;
+    var tokens = std.mem.tokenizeAny(u8, arg, " \t");
+    const action = tokens.next() orelse return .show;
+    if (std.ascii.eqlIgnoreCase(action, "show")) {
+        return if (tokens.next() == null) .show else .usage;
     }
 
-    if (count == 0 or (count == 1 and std.ascii.eqlIgnoreCase(tokens[0], "show"))) {
-        return .show;
+    const is_set = std.ascii.eqlIgnoreCase(action, "set");
+    if (!is_set and !std.ascii.eqlIgnoreCase(action, "unset")) return .usage;
+
+    var scope: config_mod.Scope = .global;
+    var key = tokens.next() orelse return .usage;
+    if (std.mem.eql(u8, key, "--project") or std.mem.eql(u8, key, "--local")) {
+        scope = .project;
+        key = tokens.next() orelse return .usage;
+    } else if (std.mem.eql(u8, key, "--global")) {
+        key = tokens.next() orelse return .usage;
     }
 
-    const slice = tokens[0..count];
-    if (std.ascii.eqlIgnoreCase(slice[0], "set")) {
-        var idx: usize = 1;
-        const scope = consumeConfigScope(slice, &idx);
-        if (count - idx != 2) return .usage;
-        return .{ .set = .{ .scope = scope, .key = slice[idx], .value = slice[idx + 1] } };
+    if (is_set) {
+        const value = tokens.next() orelse return .usage;
+        if (tokens.next() != null) return .usage;
+        return .{ .set = .{ .scope = scope, .key = key, .value = value } };
     }
-
-    if (std.ascii.eqlIgnoreCase(slice[0], "unset")) {
-        var idx: usize = 1;
-        const scope = consumeConfigScope(slice, &idx);
-        if (count - idx != 1) return .usage;
-        return .{ .unset = .{ .scope = scope, .key = slice[idx] } };
-    }
-
-    return .usage;
+    if (tokens.next() != null) return .usage;
+    return .{ .unset = .{ .scope = scope, .key = key } };
 }
 
 fn appendFormatted(ctx: Context, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
@@ -462,10 +453,7 @@ pub fn tryExecute(ctx: Context, input: []const u8) error{OutOfMemory}!Result {
 
 fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{OutOfMemory}!Result {
     switch (command) {
-        .help => {
-            try ctx.app.appendEntry(.literal, if (ctx.orchestrator != null) assistant_help_text else help_text);
-            return .handled;
-        },
+        .help => try ctx.app.appendEntry(.literal, if (ctx.orchestrator != null) assistant_help_text else help_text),
         .clear => {
             ctx.session.clearHistory();
             ctx.app.clearTranscript();
@@ -477,82 +465,44 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
                     .layout = ctx.app.layout_mode.name(),
                 }) catch {};
             }
-            return .handled;
         },
         .quit => return .quit,
-        .status => {
-            try executeStatusCommand(ctx);
-            return .handled;
-        },
-        .login => {
-            try executeLoginCommand(ctx);
-            return .handled;
-        },
-        .models => |maybe_filter| {
-            try executeModelsCommand(ctx, maybe_filter);
-            return .handled;
-        },
+        .status => try executeStatusCommand(ctx),
+        .login => try executeLoginCommand(ctx),
+        .models => |maybe_filter| try executeModelsCommand(ctx, maybe_filter),
         .layout => |maybe_mode| {
             if (maybe_mode) |mode| ctx.app.setLayoutMode(mode);
             try appendFormatted(ctx, "Layout: {s}", .{ctx.app.layout_mode.name()});
-            return .handled;
         },
         .invalid_layout => |raw| {
             try appendFormatted(ctx, "Unknown layout \"{s}\". Choose: plain, clauses, codeshape, calm", .{raw});
-            return .handled;
         },
         .tool_reasoning => |maybe_mode| {
-            if (maybe_mode) |mode| {
-                ctx.app.setToolReasoningMode(mode);
-                ctx.session.tools = tools_mod.toolsForMode(mode);
-            }
+            if (maybe_mode) |mode| setToolCardMode(ctx, mode);
             try appendFormatted(ctx, "Tool cards: {s}", .{ctx.app.tool_reasoning_mode.name()});
-            return .handled;
         },
         .invalid_tool_reasoning => |raw| {
             try appendFormatted(ctx, "Unknown tool cards mode \"{s}\". Choose: compact, codeshape", .{raw});
-            return .handled;
         },
         .reasoning => |arg| {
-            const next = switch (arg) {
-                .toggle => !ctx.app.show_reasoning,
-                .on => true,
-                .off => false,
-            };
-            ctx.app.setShowReasoning(next);
+            ctx.app.setShowReasoning(arg.resolve(ctx.app.show_reasoning));
             try appendFormatted(ctx, "Thinking: {s}", .{if (ctx.app.show_reasoning) "on" else "off"});
-            return .handled;
         },
         .invalid_reasoning => |raw| {
             try appendFormatted(ctx, "Unknown thinking setting \"{s}\". Choose: on, off, toggle", .{raw});
-            return .handled;
         },
         .show_tools => |arg| {
-            const next = switch (arg) {
-                .toggle => !ctx.app.show_tools,
-                .on => true,
-                .off => false,
-            };
-            ctx.app.setShowTools(next);
+            ctx.app.setShowTools(arg.resolve(ctx.app.show_tools));
             try appendFormatted(ctx, "Nested tool cards: {s}", .{if (ctx.app.show_tools) "on" else "off"});
-            return .handled;
         },
         .invalid_show_tools => |raw| {
             try appendFormatted(ctx, "Unknown show_tools setting \"{s}\". Choose: true, false, on, off, toggle", .{raw});
-            return .handled;
         },
-        .effort => |arg| {
-            try executeEffortCommand(ctx, arg);
-            return .handled;
-        },
+        .effort => |arg| try executeEffortCommand(ctx, arg),
         .invalid_effort => |raw| {
             try appendFormatted(ctx, "Unknown effort \"{s}\". Choose: none, minimal, low, medium, high, max", .{raw});
-            return .handled;
         },
-        .config => |action| {
-            try handleConfigCommand(ctx, action);
-            return .handled;
-        },
+        .config => |action| try handleConfigCommand(ctx, action),
         .acp_reset => {
             if (ctx.session.acp) |acp| {
                 acp.resetSession();
@@ -560,70 +510,35 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
             } else {
                 try ctx.app.appendEntry(.literal, "ACP client is unavailable.");
             }
-            return .handled;
         },
-        .acp_usage => {
-            try ctx.app.appendEntry(.literal, "Usage: /acp reset");
-            return .handled;
-        },
-        .model => |maybe_model| {
-            try executeModelCommand(ctx, maybe_model);
-            return .handled;
-        },
-        .recall => |query| {
-            try executeRecallCommand(ctx, query);
-            return .handled;
-        },
-        .hotspots => |maybe_arg| return executeHotspotsCommand(ctx, raw_input, maybe_arg),
-        .stats => |scope| {
-            try executeStatsCommand(ctx, scope);
-            return .handled;
-        },
+        .acp_usage => try ctx.app.appendEntry(.literal, "Usage: /acp reset"),
+        .model => |maybe_model| try executeModelCommand(ctx, maybe_model),
+        .recall => |query| try executeRecallCommand(ctx, query),
+        .hotspots => |maybe_arg| return executeHotspotsCommand(ctx, raw_input, parseHotspotsAction(maybe_arg)),
+        .stats => |scope| try executeStatsCommand(ctx, scope),
         .invalid_stats => |raw| {
             try appendFormatted(ctx, "Unknown stats scope \"{s}\". Choose: session, project, global", .{raw});
-            return .handled;
         },
-        .mcp => |action| {
-            try executeMcpCommand(ctx, action);
-            return .handled;
-        },
-        .skills => |skill_cmd| {
-            return executeSkillCommand(ctx, skill_cmd, raw_input);
-        },
+        .mcp => |action| try executeMcpCommand(ctx, action),
+        .skills => |skill_cmd| return executeSkillCommand(ctx, skill_cmd, raw_input),
         .learn => |request| return executeLearnCommand(ctx, raw_input, request),
-        .delegate => |goal| {
-            try executeDelegateCommand(ctx, goal);
-            return .handled;
-        },
-        .work => {
-            try executeWorkCommand(ctx);
-            return .handled;
-        },
-        .open => |target| {
-            try executeOpenCommand(ctx, target);
-            return .handled;
-        },
-        .steer => |arg| {
-            try executeSteerCommand(ctx, arg);
-            return .handled;
-        },
-        .answer => |arg| {
-            try executeAnswerCommand(ctx, arg);
-            return .handled;
-        },
-        .done => |target| {
-            try executeDoneCommand(ctx, target);
-            return .handled;
-        },
-        .cancel => |target| {
-            try executeCancelCommand(ctx, target);
-            return .handled;
-        },
+        .delegate => |goal| try executeDelegateCommand(ctx, goal),
+        .work => try executeWorkCommand(ctx),
+        .open => |target| try executeOpenCommand(ctx, target),
+        .steer => |arg| try executeSteerCommand(ctx, arg),
+        .answer => |arg| try executeAnswerCommand(ctx, arg),
+        .done => |target| try executeDoneCommand(ctx, target),
+        .cancel => |target| try executeCancelCommand(ctx, target),
         .unknown => |name| {
             try appendFormatted(ctx, "Unknown command: /{s}. Type /help for available commands.", .{name});
-            return .handled;
         },
     }
+    return .handled;
+}
+
+fn setToolCardMode(ctx: Context, mode: ToolReasoningMode) void {
+    ctx.app.setToolReasoningMode(mode);
+    ctx.session.tools = tools_mod.toolsForMode(mode);
 }
 
 fn executeStatusCommand(ctx: Context) error{OutOfMemory}!void {
@@ -693,16 +608,6 @@ fn executeStatusCommand(ctx: Context) error{OutOfMemory}!void {
     try ctx.app.appendEntry(.literal, out.items);
 }
 
-fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
-
 fn executeLoginCommand(ctx: Context) error{OutOfMemory}!void {
     const runner = ctx.run_login orelse {
         try ctx.app.appendEntry(.literal, "In-session login is unavailable. Run `simplex-agent login` from the shell.");
@@ -722,41 +627,49 @@ fn executeLoginCommand(ctx: Context) error{OutOfMemory}!void {
 fn modelMatchesFilter(entry: []const u8, filter: []const u8) bool {
     const model = config_mod.ModelRef.parse(entry) orelse return false;
     const prefix = if (std.mem.indexOfScalar(u8, filter, '/') != null) entry else @tagName(model.provider);
-    return (filter.len <= prefix.len and std.ascii.eqlIgnoreCase(prefix[0..filter.len], filter)) or
-        containsAsciiIgnoreCase(model.model, filter);
+    return std.ascii.startsWithIgnoreCase(prefix, filter) or std.ascii.findIgnoreCase(model.model, filter) != null;
+}
+
+fn formatModelList(
+    allocator: std.mem.Allocator,
+    active_model: []const u8,
+    entries: []const []const u8,
+    maybe_filter: ?[]const u8,
+) error{OutOfMemory}!std.ArrayList(u8) {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    if (entries.len == 0) {
+        try out.print(allocator, "No models listed. Active model: {s} (use /model <provider/model> to switch)", .{active_model});
+        return out;
+    }
+
+    try out.print(allocator, "Available models (active: {s}):", .{active_model});
+    var matched = false;
+    for (entries) |entry| {
+        if (maybe_filter) |filter| {
+            if (!modelMatchesFilter(entry, filter)) continue;
+        }
+        try out.print(allocator, "\n  {s}", .{entry});
+        matched = true;
+    }
+    if (!matched) {
+        out.clearRetainingCapacity();
+        try out.print(allocator, "No models matching \"{s}\". Run /models to see all {d} available models.", .{ maybe_filter.?, entries.len });
+    }
+    return out;
 }
 
 fn executeModelsCommand(ctx: Context, maybe_filter: ?[]const u8) error{OutOfMemory}!void {
-    const active_model = try activeModelLabel(ctx);
+    const active_model = try formatActiveModel(ctx.allocator, ctx.provider_name, ctx.model_name);
     defer ctx.allocator.free(active_model);
-    if (ctx.list_models) |lister| {
-        if (try lister.call(ctx.allocator)) |entries| {
-            defer {
-                for (entries) |entry| ctx.allocator.free(entry);
-                ctx.allocator.free(entries);
-            }
-            if (entries.len > 0) {
-                var out: std.ArrayList(u8) = .empty;
-                defer out.deinit(ctx.allocator);
-                try out.print(ctx.allocator, "Available models (active: {s}):", .{active_model});
-                var matched: usize = 0;
-                for (entries) |entry| {
-                    if (maybe_filter) |filter| {
-                        if (!modelMatchesFilter(entry, filter)) continue;
-                    }
-                    try out.print(ctx.allocator, "\n  {s}", .{entry});
-                    matched += 1;
-                }
-                if (matched == 0) {
-                    try appendFormatted(ctx, "No models matching \"{s}\". Run /models to see all {d} available models.", .{ maybe_filter.?, entries.len });
-                    return;
-                }
-                try ctx.app.appendEntry(.literal, out.items);
-                return;
-            }
-        }
-    }
-    try appendFormatted(ctx, "No models listed. Active model: {s} (use /model <provider/model> to switch)", .{active_model});
+    const entries = if (ctx.list_models) |lister| try lister.call(ctx.allocator) else null;
+    defer if (entries) |owned| {
+        for (owned) |entry| ctx.allocator.free(entry);
+        ctx.allocator.free(owned);
+    };
+    var listing = try formatModelList(ctx.allocator, active_model, entries orelse &.{}, maybe_filter);
+    defer listing.deinit(ctx.allocator);
+    try ctx.app.appendEntry(.literal, listing.items);
 }
 
 fn executeEffortCommand(ctx: Context, arg: EffortArg) error{OutOfMemory}!void {
@@ -789,29 +702,30 @@ fn executeEffortCommand(ctx: Context, arg: EffortArg) error{OutOfMemory}!void {
     try appendFormatted(ctx, "Effort: {s}", .{label});
 }
 
-fn activeModelLabel(ctx: Context) error{OutOfMemory}![]u8 {
-    const provider = config_mod.ModelRef.Provider.parse(ctx.provider_name);
-    if (provider != null and !std.mem.eql(u8, ctx.model_name, "no model")) {
-        const model = config_mod.ModelRef{ .provider = provider.?, .model = ctx.model_name };
-        return model.allocQualified(ctx.allocator);
+fn formatActiveModel(allocator: std.mem.Allocator, provider_name: []const u8, model_name: []const u8) error{OutOfMemory}![]u8 {
+    if (config_mod.ModelRef.Provider.parse(provider_name)) |provider| {
+        if (!std.mem.eql(u8, model_name, "no model")) {
+            const model: config_mod.ModelRef = .{ .provider = provider, .model = model_name };
+            return model.allocQualified(allocator);
+        }
     }
-    return ctx.allocator.dupe(u8, ctx.model_name);
+    return allocator.dupe(u8, model_name);
+}
+
+fn parseModelSelection(input: []const u8, default_provider: []const u8) ?config_mod.ModelRef {
+    if (std.mem.indexOfScalar(u8, input, '/') != null) return config_mod.ModelRef.parse(input);
+    const provider = config_mod.ModelRef.Provider.parse(default_provider) orelse return null;
+    return .{ .provider = provider, .model = input };
 }
 
 fn executeModelCommand(ctx: Context, maybe_model: ?[]const u8) error{OutOfMemory}!void {
     const new_model = maybe_model orelse {
-        const active_model = try activeModelLabel(ctx);
+        const active_model = try formatActiveModel(ctx.allocator, ctx.provider_name, ctx.model_name);
         defer ctx.allocator.free(active_model);
         try appendFormatted(ctx, "Model: {s}", .{active_model});
         return;
     };
-    const selection = if (std.mem.indexOfScalar(u8, new_model, '/') != null)
-        config_mod.ModelRef.parse(new_model)
-    else if (config_mod.ModelRef.Provider.parse(ctx.provider_name)) |provider|
-        config_mod.ModelRef{ .provider = provider, .model = new_model }
-    else
-        null;
-    const model = selection orelse {
+    const model = parseModelSelection(new_model, ctx.provider_name) orelse {
         try ctx.app.appendEntry(.literal, "Use /model <provider/model> with provider agy, bedrock, chatgpt, or openai.");
         return;
     };
@@ -914,22 +828,37 @@ fn executeRecallCommand(ctx: Context, query: []const u8) error{OutOfMemory}!void
 
 const hotspot_min_sessions = 2;
 
-fn executeHotspotsCommand(ctx: Context, raw_input: []const u8, maybe_arg: ?[]const u8) error{OutOfMemory}!Result {
-    const skill_name: ?[]const u8 = if (maybe_arg) |arg| blk: {
-        var tokens = std.mem.tokenizeAny(u8, arg, " \t\r\n");
-        const action = tokens.next() orelse "";
-        const maybe_name = tokens.next();
-        if (!std.ascii.eqlIgnoreCase(action, "promote") or maybe_name == null or tokens.next() != null) {
-            try ctx.app.appendEntry(.literal, "Usage: /hotspots [promote <skill-name>]");
-            return .handled;
-        }
-        const name = maybe_name.?;
-        if (!hotspots_mod.isValidSkillName(name)) {
+const HotspotsAction = union(enum) {
+    list,
+    promote: []const u8,
+    invalid_skill_name,
+    usage,
+};
+
+fn parseHotspotsAction(maybe_arg: ?[]const u8) HotspotsAction {
+    const arg = maybe_arg orelse return .list;
+    var tokens = std.mem.tokenizeAny(u8, arg, " \t\r\n");
+    const action = tokens.next() orelse return .usage;
+    if (!std.ascii.eqlIgnoreCase(action, "promote")) return .usage;
+    const name = tokens.next() orelse return .usage;
+    if (tokens.next() != null) return .usage;
+    if (!hotspots_mod.isValidSkillName(name)) return .invalid_skill_name;
+    return .{ .promote = name };
+}
+
+fn executeHotspotsCommand(ctx: Context, raw_input: []const u8, action: HotspotsAction) error{OutOfMemory}!Result {
+    const skill_name = switch (action) {
+        .list => null,
+        .promote => |name| name,
+        .invalid_skill_name => {
             try ctx.app.appendEntry(.literal, "Invalid skill name. Use 1–64 lowercase letters, digits, hyphens, or underscores.");
             return .handled;
-        }
-        break :blk name;
-    } else null;
+        },
+        .usage => {
+            try ctx.app.appendEntry(.literal, "Usage: /hotspots [promote <skill-name>]");
+            return .handled;
+        },
+    };
 
     const journal = ctx.session.journal orelse {
         try ctx.app.appendEntry(.literal, "Event log is unavailable.");
@@ -950,43 +879,43 @@ fn executeHotspotsCommand(ctx: Context, raw_input: []const u8, maybe_arg: ?[]con
             try appendFormatted(ctx, "No recurring patterns found across {d} sessions; no skill was written.", .{report.sessions_scanned});
             return .handled;
         }
-        const request = try std.fmt.allocPrint(ctx.allocator,
-            \\Synthesize one actionable workspace skill with the exact name {s} from the recurring hotspots below.
-            \\Update an existing workspace skill of that name if it covers the same workflow. Otherwise, create .simplex/skills/{s}/SKILL.md relative to the working directory, not in global skill directories or journal storage. Ask before replacing or shadowing an unrelated skill of the same name.
-            \\Use only the patterns that support a coherent workflow. Record only the cited session IDs and available git heads used as evidence in provenance_sessions and provenance_git_heads frontmatter. Use block-style YAML lists with two-space indentation and unquoted git hashes. If the evidence is insufficient, explain what is missing instead of writing a skill.
-        , .{ name, name });
-        defer ctx.allocator.free(request);
-        return expandSkillAuthoringPrompt(ctx.allocator, raw_input, request, report);
+        return .{ .prompt = try formatSkillAuthoringPrompt(ctx.allocator, raw_input, .{ .promote = name }, report) };
     }
 
-    var out: std.ArrayList(u8) = .empty;
+    var out = try formatHotspotsList(ctx.allocator, report);
     defer out.deinit(ctx.allocator);
-    if (report.totalPatterns() == 0) {
-        try out.print(ctx.allocator, "No recurring patterns found across {d} sessions.", .{report.sessions_scanned});
-    } else {
-        for (report.bash_fix_loops, 0..) |item, idx| {
-            if (out.items.len > 0) try out.appendSlice(ctx.allocator, "\n");
-            try out.print(ctx.allocator, "fix {d}. {s} -> {s} ({d} sessions)", .{ idx + 1, item.failing_command, item.fix_command, item.session_count });
-        }
-        for (report.recall_queries, 0..) |item, idx| {
-            if (out.items.len > 0) try out.appendSlice(ctx.allocator, "\n");
-            try out.print(ctx.allocator, "recall {d}. \"{s}\" ({d} sessions)", .{ idx + 1, item.sample_query, item.session_count });
-        }
-        for (report.retrieved_events, 0..) |item, idx| {
-            if (out.items.len > 0) try out.appendSlice(ctx.allocator, "\n");
-            try out.print(ctx.allocator, "hit {d}. [{s}] {s} ({d} sessions)", .{ idx + 1, @tagName(item.kind), item.snippet, item.session_count });
-        }
-        for (report.mcp_errors, 0..) |item, idx| {
-            if (idx == 0 and out.items.len > 0) try out.append(ctx.allocator, '\n');
-            try hotspots_mod.appendMcpErrorEvidence(ctx.allocator, &out, item);
-        }
-    }
-
     const noun = if (report.totalPatterns() == 1) "pattern" else "patterns";
     const reasoning = try std.fmt.allocPrint(ctx.allocator, "hotspots across {d} sessions ({d} {s})", .{ report.sessions_scanned, report.totalPatterns(), noun });
     defer ctx.allocator.free(reasoning);
     try appendRecallCard(ctx, reasoning, "", out.items, .success, elapsedMsSince(journal.io, started));
     return .handled;
+}
+
+fn formatHotspotsList(allocator: std.mem.Allocator, report: hotspots_mod.HotspotReport) error{OutOfMemory}!std.ArrayList(u8) {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    if (report.totalPatterns() == 0) {
+        try out.print(allocator, "No recurring patterns found across {d} sessions.", .{report.sessions_scanned});
+    } else {
+        for (report.bash_fix_loops, 0..) |item, idx| {
+            if (out.items.len > 0) try out.appendSlice(allocator, "\n");
+            try out.print(allocator, "fix {d}. {s} -> {s} ({d} sessions)", .{ idx + 1, item.failing_command, item.fix_command, item.session_count });
+        }
+        for (report.recall_queries, 0..) |item, idx| {
+            if (out.items.len > 0) try out.appendSlice(allocator, "\n");
+            try out.print(allocator, "recall {d}. \"{s}\" ({d} sessions)", .{ idx + 1, item.sample_query, item.session_count });
+        }
+        for (report.retrieved_events, 0..) |item, idx| {
+            if (out.items.len > 0) try out.appendSlice(allocator, "\n");
+            try out.print(allocator, "hit {d}. [{s}] {s} ({d} sessions)", .{ idx + 1, @tagName(item.kind), item.snippet, item.session_count });
+        }
+        for (report.mcp_errors, 0..) |item, idx| {
+            if (idx == 0 and out.items.len > 0) try out.append(allocator, '\n');
+            try hotspots_mod.appendMcpErrorEvidence(allocator, &out, item);
+        }
+    }
+
+    return out;
 }
 
 fn executeStatsCommand(ctx: Context, scope: stats_mod.Scope) error{OutOfMemory}!void {
@@ -1048,15 +977,22 @@ fn executeLearnCommand(ctx: Context, raw_input: []const u8, request: ?[]const u8
     else
         null;
     defer if (report) |r| r.deinit(ctx.allocator);
-    return expandSkillAuthoringPrompt(ctx.allocator, raw_input, request, report);
+    const intent: SkillAuthoringIntent = if (request) |text| .{ .request = text } else .distill_session;
+    return .{ .prompt = try formatSkillAuthoringPrompt(ctx.allocator, raw_input, intent, report) };
 }
 
-fn expandSkillAuthoringPrompt(
+const SkillAuthoringIntent = union(enum) {
+    distill_session,
+    request: []const u8,
+    promote: []const u8,
+};
+
+fn formatSkillAuthoringPrompt(
     allocator: std.mem.Allocator,
     raw_input: []const u8,
-    request: ?[]const u8,
+    intent: SkillAuthoringIntent,
     report: ?hotspots_mod.HotspotReport,
-) error{OutOfMemory}!Result {
+) error{OutOfMemory}!ExpandedPrompt {
     const instructions =
         \\Create or update one reusable Simplex SKILL.md. Use relevant conversation context and recall() when useful and available.
         \\Check existing skills first: .agents/skills and .simplex/skills from the workspace root to the working directory, ~/.agents/skills, $SIMPLEX_HOME/skills (default ~/.simplex/skills), and any SIMPLEX_SKILLS_DIRS. Update a matching skill in place if it fits the intended scope.
@@ -1070,10 +1006,17 @@ fn expandSkillAuthoringPrompt(
     var model_text: std.ArrayList(u8) = .empty;
     errdefer model_text.deinit(allocator);
     try model_text.appendSlice(allocator, instructions);
-    if (request) |text| {
-        try model_text.print(allocator, "\n\nSkill request:\n{s}", .{text});
-    } else {
-        try model_text.appendSlice(allocator, "\n\nDistill a repeatable workflow from this session or recent work. If none is clear, ask what to capture instead of writing a skill.");
+    switch (intent) {
+        .distill_session => try model_text.appendSlice(allocator, "\n\nDistill a repeatable workflow from this session or recent work. If none is clear, ask what to capture instead of writing a skill."),
+        .request => |text| try model_text.print(allocator, "\n\nSkill request:\n{s}", .{text}),
+        .promote => |name| {
+            try model_text.appendSlice(allocator, "\n\nSkill request:\n");
+            try model_text.print(allocator,
+                \\Synthesize one actionable workspace skill with the exact name {s} from the recurring hotspots below.
+                \\Update an existing workspace skill of that name if it covers the same workflow. Otherwise, create .simplex/skills/{s}/SKILL.md relative to the working directory, not in global skill directories or journal storage. Ask before replacing or shadowing an unrelated skill of the same name.
+                \\Use only the patterns that support a coherent workflow. Record only the cited session IDs and available git heads used as evidence in provenance_sessions and provenance_git_heads frontmatter. Use block-style YAML lists with two-space indentation and unquoted git hashes. If the evidence is insufficient, explain what is missing instead of writing a skill.
+            , .{ name, name });
+        },
     }
     if (report) |r| {
         if (r.totalPatterns() > 0) {
@@ -1083,7 +1026,7 @@ fn expandSkillAuthoringPrompt(
             try model_text.appendSlice(allocator, evidence);
         }
     }
-    return .{ .prompt = .{ .display_text = display_text, .model_text = try model_text.toOwnedSlice(allocator) } };
+    return .{ .display_text = display_text, .model_text = try model_text.toOwnedSlice(allocator) };
 }
 
 fn executeSkillCommand(
@@ -1343,14 +1286,12 @@ fn executeMcpCommand(ctx: Context, action: McpAction) error{OutOfMemory}!void {
         try ctx.app.appendEntry(.literal, "Usage: /mcp [status | tools [server] | refresh [server] | stop [server]]");
         return;
     }
-    const mgr = ctx.mcp orelse {
-        try ctx.app.appendEntry(.literal, "No MCP servers configured. Add servers in .simplex/mcp.json or ~/.simplex/mcp.json.");
-        return;
-    };
-    if (mgr.serverCount() == 0) {
+    if (ctx.mcp == null or ctx.mcp.?.serverCount() == 0) {
         try ctx.app.appendEntry(.literal, "No MCP servers configured. Add servers in .simplex/mcp.json or ~/.simplex/mcp.json.");
         return;
     }
+
+    const mgr = ctx.mcp.?;
 
     switch (action) {
         .status => {
@@ -1359,23 +1300,9 @@ fn executeMcpCommand(ctx: Context, action: McpAction) error{OutOfMemory}!void {
                 for (list) |s| s.deinit(ctx.allocator);
                 ctx.allocator.free(list);
             }
-            var out: std.ArrayList(u8) = .empty;
+            var out = try formatMcpStatus(ctx.allocator, list);
             defer out.deinit(ctx.allocator);
-            try out.appendSlice(ctx.allocator, "MCP servers:\n");
-            for (list) |s| {
-                if (s.tool_count) |tc| {
-                    const noun = if (tc == 1) "tool" else "tools";
-                    try out.print(ctx.allocator, "  {s}  [{s} · {s} · {s}]  {d} {s}", .{ s.name, s.status.name(), s.lifecycle.name(), s.transport.name(), tc, noun });
-                } else {
-                    try out.print(ctx.allocator, "  {s}  [{s} · {s} · {s}]  uncached", .{ s.name, s.status.name(), s.lifecycle.name(), s.transport.name() });
-                }
-                if (s.last_error) |err_msg| {
-                    try out.print(ctx.allocator, "  ({s})", .{err_msg});
-                }
-                try out.append(ctx.allocator, '\n');
-            }
-            const trimmed = std.mem.trimEnd(u8, out.items, "\n");
-            try ctx.app.appendEntry(.literal, trimmed);
+            try ctx.app.appendEntry(.literal, std.mem.trimEnd(u8, out.items, "\n"));
         },
         .tools => |server_filter| {
             const hits = try mgr.search(ctx.allocator, "", server_filter, 64);
@@ -1387,17 +1314,8 @@ fn executeMcpCommand(ctx: Context, action: McpAction) error{OutOfMemory}!void {
                 try ctx.app.appendEntry(.literal, "No cached MCP tools found. Run `/mcp refresh` to populate metadata cache.");
                 return;
             }
-            var out: std.ArrayList(u8) = .empty;
+            var out = try formatMcpTools(ctx.allocator, hits);
             defer out.deinit(ctx.allocator);
-            try out.appendSlice(ctx.allocator, "Cached MCP tools:\n");
-            for (hits) |h| {
-                const desc = if (h.description.len > 64) h.description[0..64] else h.description;
-                if (desc.len > 0) {
-                    try out.print(ctx.allocator, "  {s}.{s} — {s}\n", .{ h.server, h.tool, desc });
-                } else {
-                    try out.print(ctx.allocator, "  {s}.{s}\n", .{ h.server, h.tool });
-                }
-            }
             try ctx.app.appendEntry(.literal, std.mem.trimEnd(u8, out.items, "\n"));
         },
         .refresh => |server_filter| {
@@ -1420,6 +1338,40 @@ fn executeMcpCommand(ctx: Context, action: McpAction) error{OutOfMemory}!void {
     }
 }
 
+fn formatMcpStatus(allocator: std.mem.Allocator, servers: []const mcp_manager.ServerSummary) error{OutOfMemory}!std.ArrayList(u8) {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "MCP servers:\n");
+    for (servers) |s| {
+        if (s.tool_count) |tc| {
+            const noun = if (tc == 1) "tool" else "tools";
+            try out.print(allocator, "  {s}  [{s} · {s} · {s}]  {d} {s}", .{ s.name, s.status.name(), s.lifecycle.name(), s.transport.name(), tc, noun });
+        } else {
+            try out.print(allocator, "  {s}  [{s} · {s} · {s}]  uncached", .{ s.name, s.status.name(), s.lifecycle.name(), s.transport.name() });
+        }
+        if (s.last_error) |err_msg| {
+            try out.print(allocator, "  ({s})", .{err_msg});
+        }
+        try out.append(allocator, '\n');
+    }
+    return out;
+}
+
+fn formatMcpTools(allocator: std.mem.Allocator, hits: []const mcp_cache.SearchHit) error{OutOfMemory}!std.ArrayList(u8) {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "Cached MCP tools:\n");
+    for (hits) |h| {
+        const desc = if (h.description.len > 64) h.description[0..64] else h.description;
+        if (desc.len > 0) {
+            try out.print(allocator, "  {s}.{s} — {s}\n", .{ h.server, h.tool, desc });
+        } else {
+            try out.print(allocator, "  {s}.{s}\n", .{ h.server, h.tool });
+        }
+    }
+    return out;
+}
+
 fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!void {
     switch (action) {
         .usage => {
@@ -1439,9 +1391,9 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
                 "unlimited";
             const effort_label = (ctx.session.reasoning_effort orelse config_mod.default_effort).name();
 
-            const active_model = try activeModelLabel(ctx);
+            const active_model = try formatActiveModel(ctx.allocator, ctx.provider_name, ctx.model_name);
             defer ctx.allocator.free(active_model);
-            const body = try std.fmt.allocPrint(
+            try out.print(
                 ctx.allocator,
                 "Config:\n  layout = {s}\n  thinking = {s}\n  show_tools = {s}\n  tool_cards = {s}\n  tool_card_lines = {s}\n  effort = {s}\n  model = {s}",
                 .{
@@ -1454,8 +1406,6 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
                     active_model,
                 },
             );
-            defer ctx.allocator.free(body);
-            try out.appendSlice(ctx.allocator, body);
 
             if (ctx.config_paths.len > 0) {
                 try out.appendSlice(ctx.allocator, "\nFiles:");
@@ -1585,8 +1535,7 @@ fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) e
         .tool_cards => {
             if (maybe_value) |val| {
                 if (ToolReasoningMode.parse(val)) |mode| {
-                    ctx.app.setToolReasoningMode(mode);
-                    ctx.session.tools = tools_mod.toolsForMode(mode);
+                    setToolCardMode(ctx, mode);
                 }
             }
         },
@@ -1658,6 +1607,9 @@ test "parses slash commands case-insensitively and leaves regular prompts untouc
     const cfg_unset = parse("/config unset model").?.config.unset;
     try std.testing.expectEqual(config_mod.Scope.global, cfg_unset.scope);
     try std.testing.expectEqualStrings("model", cfg_unset.key);
+    try std.testing.expectEqual(ConfigAction.show, parse("/config SHOW").?.config);
+    try std.testing.expectEqual(ConfigAction.usage, parse("/config unset --global model extra").?.config);
+    try std.testing.expectEqual(ConfigAction.usage, parse("/config set --global model").?.config);
 
     const model_cmd = parse("/model gpt-5.3-codex").?;
     try std.testing.expectEqualStrings("gpt-5.3-codex", model_cmd.model.?);
@@ -1727,6 +1679,26 @@ fn seedSkillHotspotSession(workspace: std.Io.Dir, query: []const u8, include_fix
         _ = try writer.append(.{ .bash_result = .{ .call = fail, .exit_code = 1, .stdout = "", .stderr = "missing QuickJS" } });
         const fix = try writer.append(.{ .bash_call = .{ .execution = exec, .command = "zig build test" } });
         _ = try writer.append(.{ .bash_result = .{ .call = fix, .exit_code = 0, .stdout = "tests passed", .stderr = "" } });
+    }
+}
+
+test "/hotspots validates promotion syntax and skill names before requiring a journal" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    const ctx: Context = .{ .allocator = allocator, .app = &app, .session = &session, .provider_name = "test", .model_name = "test" };
+
+    for ([_]struct { input: []const u8, notice: []const u8 }{
+        .{ .input = "/hotspots promote", .notice = "Usage: /hotspots [promote <skill-name>]" },
+        .{ .input = "/hotspots promote build-check extra", .notice = "Usage: /hotspots [promote <skill-name>]" },
+        .{ .input = "/hotspots promote Build-Check", .notice = "Invalid skill name. Use 1–64 lowercase letters, digits, hyphens, or underscores." },
+        .{ .input = "/hotspots PROMOTE\r\nbuild-check", .notice = "Event log is unavailable." },
+        .{ .input = "/hotspots", .notice = "Event log is unavailable." },
+    }) |case| {
+        try std.testing.expect((try tryExecute(ctx, case.input)) == .handled);
+        try std.testing.expectEqualStrings(case.notice, app.copyLatest().?);
     }
 }
 
@@ -2361,6 +2333,15 @@ test "models filter, login command, api_key redaction, and provider/model persis
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/model us.anthropic.claude-sonnet-4-6")));
     try std.testing.expectEqualStrings("bedrock/us.anthropic.claude-sonnet-4-6", fake.saved_model[0..fake.saved_model_len]);
+
+    _ = try tryExecute(ctx, "/models OPENAI/VEN");
+    try std.testing.expectEqualStrings("Available models (active: no model):\n  openai/vendor/qwen3-coder", app.copyLatest().?);
+
+    _ = try tryExecute(ctx, "/models vendor/QWEN");
+    try std.testing.expectEqualStrings("Available models (active: no model):\n  openai/vendor/qwen3-coder", app.copyLatest().?);
+
+    _ = try tryExecute(ctx, "/models ai/vendor");
+    try std.testing.expectEqualStrings("No models matching \"ai/vendor\". Run /models to see all 3 available models.", app.copyLatest().?);
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/config set api_key sk-secret-value")));
     try std.testing.expectEqualStrings("sk-secret-value", fake.saved_api_key[0..fake.saved_api_key_len]);
