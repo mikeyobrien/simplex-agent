@@ -2,6 +2,7 @@ const std = @import("std");
 const store = @import("store.zig");
 const ToolContext = @import("tool_context.zig");
 const wake_types = @import("wake_types.zig");
+const worker_context = @import("worker_context.zig");
 
 const Allocator = std.mem.Allocator;
 const Cancel = std.atomic.Value(bool);
@@ -63,14 +64,8 @@ pub const GateRunSummary = struct {
             if (result.spec.on_fail.len != 0) try text.print(arena, "on_fail: {s}\n", .{try store.sanitizePublicText(arena, result.spec.on_fail)});
             if (result.stdout_blob) |path| try text.print(arena, "Full stdout: {s}\n", .{path});
             if (result.stderr_blob) |path| try text.print(arena, "Full stderr: {s}\n", .{path});
-            const data = try std.json.Stringify.valueAlloc(arena, .{ .stdout = result.stdout, .stderr = result.stderr }, .{ .escape_unicode = true });
-            try text.appendSlice(arena, "<untrusted-gate-output>\n");
-            for (data) |byte| switch (byte) {
-                '<' => try text.appendSlice(arena, "\\u003c"),
-                '>' => try text.appendSlice(arena, "\\u003e"),
-                else => try text.append(arena, byte),
-            };
-            try text.appendSlice(arena, "\n</untrusted-gate-output>\n");
+            try worker_context.appendUntrustedJson(&text, arena, "untrusted-gate-output", .{ .stdout = result.stdout, .stderr = result.stderr });
+            try text.append(arena, '\n');
         }
         return if (text.items.len == 0) null else text.items;
     }
