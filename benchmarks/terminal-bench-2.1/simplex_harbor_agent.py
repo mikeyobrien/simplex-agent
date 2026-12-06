@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import tempfile
 from pathlib import Path
 
@@ -48,8 +47,7 @@ class _SimplexBaseAgent(BaseAgent):
             model = model.split("/", 1)[1]
 
         env: dict[str, str] = {
-            "SIMPLEX_PROVIDER": self.provider,
-            "SIMPLEX_MODEL": model,
+            "SIMPLEX_MODEL": f"{self.provider}/{model}",
             "SIMPLEX_EFFORT": os.environ.get("SIMPLEX_EFFORT", self.default_effort),
             "SIMPLEX_HOME": "/tmp/simplex-home",
             "NO_COLOR": "1",
@@ -71,7 +69,7 @@ class _SimplexBaseAgent(BaseAgent):
             'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"; '
             'mkdir -p /tmp/simplex-home; '
             'PROMPT_CONTENT="$(cat /tmp/simplex_prompt.txt)"; '
-            f'/usr/local/bin/simplex-agent --provider {shlex.quote(self.provider)} --prompt "$PROMPT_CONTENT"'
+            '/usr/local/bin/simplex-agent --prompt "$PROMPT_CONTENT"'
         )
         res = None
         try:

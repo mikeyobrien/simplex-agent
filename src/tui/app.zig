@@ -5359,7 +5359,7 @@ test "narrow slash menu clips names, scrolls to the selection, and leaves transc
     try std.testing.expect(std.mem.startsWith(u8, app.rowText(window, 2), "  (1/"));
     try std.testing.expect(app.moveSlashSelection(window, true));
     try std.testing.expectEqualStrings("→ /quit", app.rowText(window, 1));
-    try std.testing.expectEqualStrings("  (22/22)", app.rowText(window, 2));
+    try std.testing.expectEqualStrings("  (21/21)", app.rowText(window, 2));
     try std.testing.expectEqualStrings("─────────", app.rowText(window, 3));
     try std.testing.expectEqualStrings("> /", app.rowText(window, 4));
     try std.testing.expectEqualStrings("─────────", app.rowText(window, 5));

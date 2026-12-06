@@ -10,7 +10,7 @@ Build once from the repository root. Set `SIMPLEX_BASE_URL`, `SIMPLEX_MODEL`, an
 zig build
 simplex="$PWD/zig-out/bin/simplex-agent"
 export SIMPLEX_BASE_URL=http://localhost:8000/v1
-export SIMPLEX_MODEL=inkling-2-mini
+export SIMPLEX_MODEL=openai/inkling-2-mini
 git rev-parse --short HEAD
 ```
 

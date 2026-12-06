@@ -86,6 +86,7 @@ const Runtime = struct {
     active_provider: ?*ActiveProvider = null,
     acp_client: ?*acp_client_mod.AcpClient = null,
     loaded_config: ?*const config_mod.LoadedConfig = null,
+    region_override: ?[]const u8 = null,
     auth_path: ?[]const u8 = null,
     instruction_paths: []const []const u8 = &.{},
     config_paths: []const []const u8 = &.{},
@@ -791,7 +792,6 @@ const Runtime = struct {
             .config_paths = self.config_paths,
             .set_model = if (has_provider_ctl) .{ .ctx = self, .set = Runtime.setModelErased } else null,
             .list_models = if (has_provider_ctl) .{ .ctx = self, .list = Runtime.listModelsErased } else null,
-            .switch_provider = if (has_provider_ctl) .{ .ctx = self, .switchTo = Runtime.switchProviderErased } else null,
             .set_config = if (self.config_store) |s| .{ .ctx = s, .set = ConfigStore.setErased } else null,
             .run_login = if (self.auth_path != null and self.environ_map != null) .{ .ctx = self, .run = Runtime.runLoginErased } else null,
             .stats_registry_path = self.stats_registry_path,
@@ -931,86 +931,115 @@ const Runtime = struct {
         return "no model";
     }
 
-    fn setModelErased(ctx: *anyopaque, new_model: []const u8) anyerror!void {
-        const self: *Runtime = @ptrCast(@alignCast(ctx));
-        if (self.session.use_acp) {
-            if (self.acp_client) |acp| {
-                try acp.setModel(new_model);
-                return;
-            }
-        }
-        if (self.active_provider) |p| {
-            try p.setModel(new_model);
-            if (self.orchestrator) |orch| orch.setModelName(p.displayModelLabel());
-        }
+    fn loadCurrentConfig(self: *Runtime, env: *const std.process.Environ.Map) !config_mod.LoadedConfig {
+        if (self.orchestrator == null) return config_mod.loadForWorkspace(self.allocator, self.io, env);
+        const global_dir = try instructions_mod.resolveGlobalDir(self.allocator, env);
+        defer if (global_dir) |dir| self.allocator.free(dir);
+        return config_mod.load(self.allocator, self.io, .{ .global_dir = global_dir });
     }
 
-    fn listModelsErased(ctx: *anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
+    fn setModelErased(ctx: *anyopaque, model: config_mod.ModelRef) anyerror!void {
         const self: *Runtime = @ptrCast(@alignCast(ctx));
-        if (self.session.use_acp) {
-            if (self.acp_client) |acp| {
-                const models = try acp.listModels(allocator);
-                self.app.setModelLabel(acp.modelName()) catch {};
-                return models;
-            }
-            return null;
-        }
-        if (self.active_provider) |p| return ActiveProvider.listModelsErased(p, allocator);
-        return null;
-    }
-
-    fn switchProviderErased(ctx: *anyopaque, allocator: std.mem.Allocator, raw_target: []const u8) anyerror![]u8 {
-        const self: *Runtime = @ptrCast(@alignCast(ctx));
-        const target = std.mem.trim(u8, raw_target, " \t\r\n");
-        if (cli_mod.isAgyProviderName(target)) {
+        if (model.provider == .agy) {
             const acp = self.acp_client orelse return error.Unavailable;
             try acp.connect();
+            try acp.setModel(model.model);
             if (self.orchestrator) |orch| {
                 if (self.active_provider) |active| {
                     if (!active.isReady()) {
-                        const pref_model = if (self.loaded_config) |cfg| cfg.model else null;
+                        const raw_pref = if (self.loaded_config) |cfg| cfg.model else null;
+                        const pref = if (config_mod.ModelRef.parse(raw_pref orelse "")) |ref| ref.model else null;
                         const resolved = if (self.environ_map) |env|
-                            try active.resolveWorkerModel(self.allocator, env, pref_model)
+                            try active.resolveWorkerModel(self.allocator, env, pref)
                         else
-                            try active.ensureDefaultModel(self.allocator, pref_model);
+                            try active.ensureDefaultModel(self.allocator, pref);
                         if (resolved) orch.setModelName(active.displayModelLabel());
                     }
                 }
             }
             self.session.use_acp = true;
             self.session.provider_name = "agy";
-            try self.app.setModelLabel(acp.modelName());
             if (acp.effortName()) |eff| self.app.setEffortLabel(eff);
-            return std.fmt.allocPrint(allocator, "Switched provider to agy · Model: {s}", .{acp.modelName()});
-        }
-        if (!std.ascii.eqlIgnoreCase(target, "chatgpt") and
-            !std.ascii.eqlIgnoreCase(target, "openai") and
-            !cli_mod.isBedrockProviderName(target))
-        {
-            return error.InvalidProvider;
-        }
-        const active = self.active_provider orelse return error.Unavailable;
-        if (!std.ascii.eqlIgnoreCase(active.providerName(), target)) {
-            const env = self.environ_map orelse return error.Unavailable;
-            var fresh_cfg = config_mod.loadForWorkspace(self.allocator, self.io, env) catch null;
-            defer if (fresh_cfg) |*c| c.deinit(self.allocator);
-            const cfg = if (fresh_cfg) |*c| c else (self.loaded_config orelse return error.Unavailable);
-            const replacement = try cli_mod.selectProviderWithOptions(self.allocator, self.io, env, cfg, self.auth_path, .{
-                .provider_override = target,
-            });
-            active.deinit();
-            active.* = replacement;
-            self.provider = active.chatProvider();
-            if (self.orchestrator) |orch| {
-                orch.setProvider(self.provider);
-                orch.setModelName(active.displayModelLabel());
+        } else {
+            const active = self.active_provider orelse return error.Unavailable;
+            if (std.mem.eql(u8, active.providerName(), @tagName(model.provider))) {
+                try active.setModel(model.model);
+            } else {
+                const env = self.environ_map orelse return error.Unavailable;
+                const fresh = self.loadCurrentConfig(env) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+                defer if (fresh) |cfg| cfg.deinit(self.allocator);
+                const empty: config_mod.LoadedConfig = .{};
+                const cfg = if (fresh) |*loaded| loaded else self.loaded_config orelse &empty;
+                const replacement = try cli_mod.initNativeProvider(self.allocator, self.io, env, cfg, self.auth_path, model.provider, model.model, self.region_override);
+                active.deinit();
+                active.* = replacement;
+                self.provider = active.chatProvider();
+                if (self.orchestrator) |orch| orch.setProvider(self.provider);
             }
+            if (self.orchestrator) |orch| orch.setModelName(active.displayModelLabel());
+            self.session.use_acp = false;
+            self.session.provider_name = active.providerName();
+            self.app.setEffortLabel(if (self.session.reasoning_effort) |eff| eff.name() else null);
         }
-        self.session.use_acp = false;
-        self.session.provider_name = active.providerName();
-        try self.app.setModelLabel(active.displayModelLabel());
-        if (self.session.reasoning_effort) |eff| self.app.setEffortLabel(eff.name());
-        return std.fmt.allocPrint(allocator, "Switched provider to {s} · Model: {s}", .{ active.providerName(), active.displayModelLabel() });
+        try self.app.setModelLabel(self.currentModelName());
+    }
+
+    fn appendModelCatalog(
+        allocator: std.mem.Allocator,
+        entries: *std.ArrayList([]u8),
+        provider: config_mod.ModelRef.Provider,
+        ids: ?[][]u8,
+    ) error{OutOfMemory}!void {
+        const models = ids orelse return;
+        defer {
+            for (models) |id| allocator.free(id);
+            allocator.free(models);
+        }
+        for (models) |id| {
+            if (id.len == 0) continue;
+            const model = config_mod.ModelRef{ .provider = provider, .model = id };
+            const qualified = try model.allocQualified(allocator);
+            errdefer allocator.free(qualified);
+            try entries.append(allocator, qualified);
+        }
+    }
+
+    fn listModelsErased(ctx: *anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        var entries: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (entries.items) |entry| allocator.free(entry);
+            entries.deinit(allocator);
+        }
+        if (self.acp_client) |acp| {
+            try appendModelCatalog(allocator, &entries, .agy, try acp.listModels(allocator));
+        }
+        const fresh = if (self.environ_map) |env| self.loadCurrentConfig(env) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        } else null;
+        defer if (fresh) |cfg| cfg.deinit(self.allocator);
+        const empty: config_mod.LoadedConfig = .{};
+        const cfg = if (fresh) |*loaded| loaded else self.loaded_config orelse &empty;
+        for ([_]config_mod.ModelRef.Provider{ .bedrock, .chatgpt, .openai }) |provider| {
+            if (self.active_provider) |active| {
+                if (std.mem.eql(u8, @tagName(provider), active.providerName())) {
+                    try appendModelCatalog(allocator, &entries, provider, try ActiveProvider.listModelsErased(active, allocator));
+                    continue;
+                }
+            }
+            const env = self.environ_map orelse continue;
+            var temporary = cli_mod.initNativeProvider(self.allocator, self.io, env, cfg, self.auth_path, provider, "", self.region_override) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            defer temporary.deinit();
+            try appendModelCatalog(allocator, &entries, provider, try ActiveProvider.listModelsErased(&temporary, allocator));
+        }
+        return try entries.toOwnedSlice(allocator);
     }
 
     fn runLoginErased(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
@@ -1039,68 +1068,36 @@ const Runtime = struct {
         );
         defer creds.deinit(allocator);
 
-        const switched = Runtime.switchProviderErased(self, allocator, "chatgpt") catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => null,
-        };
-        defer if (switched) |s| allocator.free(s);
-
-        if (self.config_store) |store| {
-            if (ConfigStore.setErased(store, allocator, .global, "provider", "chatgpt")) |p| {
-                allocator.free(p);
-            } else |_| {}
-            const synced_model: ?[]const u8 = if (self.app.model_label) |lbl| (if (lbl.len > 0 and !std.mem.eql(u8, lbl, "no model")) lbl else null) else null;
-            if (ConfigStore.setErased(store, allocator, .global, "model", synced_model)) |p| {
-                allocator.free(p);
-            } else |_| {}
-        }
-
         if (creds.email) |email| {
-            return std.fmt.allocPrint(allocator, "Signed in to ChatGPT as {s}. Run /models and /model <name> to select a model.", .{email});
+            return std.fmt.allocPrint(allocator, "Signed in to ChatGPT as {s}. Run /models chatgpt and /model chatgpt/<model> to select a model.", .{email});
         }
-        return allocator.dupe(u8, "Signed in to ChatGPT. Run /models and /model <name> to select a model.");
+        return allocator.dupe(u8, "Signed in to ChatGPT. Run /models chatgpt and /model chatgpt/<model> to select a model.");
     }
 };
 
 fn applyStartupAgyModel(
     allocator: std.mem.Allocator,
     acp_client: *acp_client_mod.AcpClient,
-    explicit_model: ?[]const u8,
-    loaded_config: *const config_mod.LoadedConfig,
+    model: []const u8,
+    explicit: bool,
 ) acp_client_mod.ClientError!?[]u8 {
-    if (explicit_model) |model| {
-        try acp_client.setModel(model);
-        return null;
-    }
-    if (loaded_config.model) |cfg_model| {
-        if (cli_mod.configModelMatchesProvider(loaded_config.provider, "agy")) {
-            acp_client.setModel(cfg_model) catch |err| switch (err) {
-                error.InvalidModel => {
-                    return try std.fmt.allocPrint(
-                        allocator,
-                        "Configured model \"{s}\" is not advertised by agy ACP; using {s}.",
-                        .{ cfg_model, acp_client.modelName() },
-                    );
-                },
-                else => return err,
-            };
-        }
-    }
+    acp_client.setModel(model) catch |err| {
+        if (err != error.InvalidModel or explicit) return err;
+        return try std.fmt.allocPrint(allocator, "Configured model \"{s}\" is not advertised by agy ACP; using {s}.", .{ model, acp_client.modelName() });
+    };
     return null;
 }
 
 fn providerSetupNotice(active: *const ActiveProvider) ?[]const u8 {
     if (active.isReady()) return null;
     if (!active.isConfiguredProvider()) {
-        return "No provider or model configured.\n" ++
-            "Configure a provider before sending prompts:\n" ++
-            "  Bedrock: /provider bedrock (uses AWS_REGION or ~/.aws/config, plus `aws login` or AWS_BEARER_TOKEN_BEDROCK)\n" ++
-            "  OpenAI / compatible: export OPENAI_API_KEY=... (or /config set base_url <url> & /config set api_key <key>), then /provider openai\n" ++
-            "  ChatGPT: /login (or `simplex-agent login`)\n" ++
-            "  ACP: /provider agy\n" ++
-            "Then run /models [filter] and /model <name>.";
+        return "No provider or model configured. Run /models [filter], then select /model <provider/model>.\n" ++
+            "  Bedrock: configure AWS_REGION or ~/.aws/config, plus AWS credentials\n" ++
+            "  OpenAI / compatible: set OPENAI_API_KEY or /config set base_url <url> and /config set api_key <key>\n" ++
+            "  ChatGPT: sign in with /login (or `simplex-agent login`)\n" ++
+            "  ACP: install agy (or set SIMPLEX_AGY_BIN)";
     }
-    return "No model selected for the active provider. Run /models [filter] to list available models, then /model <name>.";
+    return "No model selected for the active provider. Run /models [filter], then /model <provider/model>.";
 }
 
 fn runHeadlessPrompt(
@@ -1250,7 +1247,14 @@ pub fn main(init: std.process.Init) !u8 {
     const auth_path = chatgpt_oauth_mod.resolveAuthPath(allocator, init.environ_map) catch null;
     defer if (auth_path) |path| allocator.free(path);
 
-    const wants_agy = cli_mod.wantsAgyProvider(chat_flags, init.environ_map, &loaded_config);
+    const model = cli_mod.resolveModel(chat_flags, init.environ_map, &loaded_config) catch {
+        var err_buf: [256]u8 = undefined;
+        var writer = std.Io.File.stderr().writer(io, &err_buf);
+        try writer.interface.writeAll("SIMPLEX_MODEL must be a qualified provider/model reference.\n");
+        try writer.interface.flush();
+        return 1;
+    };
+    const wants_agy = if (model) |ref| ref.provider == .agy else false;
 
     var active_provider = cli_mod.selectProviderWithOptions(
         allocator,
@@ -1259,12 +1263,11 @@ pub fn main(init: std.process.Init) !u8 {
         &loaded_config,
         auth_path,
         .{
-            .provider_override = chat_flags.provider,
-            .model_override = if (wants_agy) null else chat_flags.model,
+            .model = model,
             .region_override = chat_flags.region,
         },
     ) catch |err| switch (err) {
-        error.MissingRegion, error.MissingBaseUrl, error.NotLoggedIn, error.InvalidProvider => return 1,
+        error.MissingRegion, error.MissingBaseUrl, error.NotLoggedIn => return 1,
         else => return err,
     };
     defer active_provider.deinit();
@@ -1291,7 +1294,8 @@ pub fn main(init: std.process.Init) !u8 {
     defer if (self_exe) |p| allocator.free(p);
 
     if (assistant_mode and wants_agy) {
-        _ = try active_provider.resolveWorkerModel(allocator, init.environ_map, loaded_config.model);
+        const preferred = if (config_mod.ModelRef.parse(loaded_config.model orelse "")) |ref| ref.model else null;
+        _ = try active_provider.resolveWorkerModel(allocator, init.environ_map, preferred);
     }
 
     const configured_workspace_dir = if (assistant_mode) blk: {
@@ -1399,8 +1403,8 @@ pub fn main(init: std.process.Init) !u8 {
             }
             return 1;
         };
-        const explicit_agy_model = chat_flags.model orelse init.environ_map.get("SIMPLEX_MODEL") orelse init.environ_map.get("SIMPLE_AGENT_MODEL");
-        agy_model_notice = applyStartupAgyModel(allocator, &acp_client, explicit_agy_model, &loaded_config) catch |err| {
+        const explicit = chat_flags.model != null or init.environ_map.get("SIMPLEX_MODEL") != null;
+        agy_model_notice = applyStartupAgyModel(allocator, &acp_client, model.?.model, explicit) catch |err| {
             if (acp_client.lastErrorMessage()) |detail| {
                 std.log.err("failed to connect to agy ACP ({s}): {s}", .{ @errorName(err), detail });
             } else {
@@ -1518,6 +1522,7 @@ pub fn main(init: std.process.Init) !u8 {
             .active_provider = &active_provider,
             .acp_client = &acp_client,
             .loaded_config = &loaded_config,
+            .region_override = chat_flags.region,
             .auth_path = auth_path,
             .instruction_paths = loaded_instructions.paths,
             .foreground_path = foreground_path,
@@ -1697,6 +1702,8 @@ test "switching to agy provider connects eagerly, exposes real model, and preser
     var host_env = std.process.Environ.Map.init(allocator);
     defer host_env.deinit();
     try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+    try host_env.put("SIMPLEX_HOME", dir_path);
+    var config_store = ConfigStore{ .io = io, .environ_map = &host_env };
 
     var failing_acp = try acp_client_mod.AcpClient.init(allocator, io, .{
         .binary = "/nonexistent/simplex-missing-agy",
@@ -1736,6 +1743,7 @@ test "switching to agy provider connects eagerly, exposes real model, and preser
         .io = io,
         .provider = concrete.chatProvider(),
         .acp_client = &failing_acp,
+        .config_store = &config_store,
         .app = &app,
         .session = &session,
         .worker = &worker,
@@ -1744,18 +1752,28 @@ test "switching to agy provider connects eagerly, exposes real model, and preser
         .last_spinner_ms = 0,
     };
 
-    try std.testing.expectError(error.SpawnFailed, Runtime.switchProviderErased(&runtime, allocator, "agy"));
+    try std.testing.expectError(error.SpawnFailed, Runtime.setModelErased(&runtime, config_mod.ModelRef.parse("agy/claude-opus-5-5").?));
     try std.testing.expect(!session.use_acp);
     try std.testing.expectEqualStrings("openai", session.provider_name.?);
     try std.testing.expectEqualStrings("gpt-5", app.model_label.?);
 
     runtime.acp_client = &working_acp;
-    const msg = try Runtime.switchProviderErased(&runtime, allocator, "agy");
-    defer allocator.free(msg);
+    _ = try commands_mod.tryExecute(runtime.buildCommandContext(), "/model agy/does-not-exist");
+    try std.testing.expect(!session.use_acp);
+    try std.testing.expectEqualStrings("gpt-5", app.model_label.?);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "InvalidModel") != null);
+
+    _ = try commands_mod.tryExecute(runtime.buildCommandContext(), "/model agy/claude-opus-5-5");
     try std.testing.expect(session.use_acp);
     try std.testing.expectEqualStrings("agy", session.provider_name.?);
-    try std.testing.expectEqualStrings("gemini-4-neon", app.model_label.?);
-    try std.testing.expectEqualStrings("Switched provider to agy · Model: gemini-4-neon", msg);
+    try std.testing.expectEqualStrings("claude-opus-5-5", app.model_label.?);
+    try std.testing.expectEqualStrings("Model set to agy/claude-opus-5-5", app.copyLatest().?);
+
+    _ = try commands_mod.tryExecute(runtime.buildCommandContext(), "/model gemini-4-neon");
+    const loaded = try config_mod.load(allocator, io, .{ .global_dir = dir_path });
+    defer loaded.deinit(allocator);
+    try std.testing.expectEqualStrings("agy/gemini-4-neon", loaded.model.?);
+    try std.testing.expectEqualStrings("gemini-4-neon", working_acp.modelName());
 }
 
 test "double Ctrl-C when idle arms exit with timeout, clears draft, disarms on other keys, and exits on second press" {
@@ -2333,7 +2351,7 @@ test "Runtime /skill:<name> shows concise invocation in TUI, sends expanded SKIL
     try std.testing.expectEqualStrings("/skill:audit inspect scroll.zig", app.pendingText());
 }
 
-test "unconfigured runtime blocks prompt submission with setup notice until provider and model are selected" {
+test "unconfigured runtime blocks prompts and /model switches providers atomically without stale-model notices" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2374,21 +2392,25 @@ test "unconfigured runtime blocks prompt submission with setup notice until prov
     try std.testing.expect(!worker.isBusy());
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "No provider or model configured") != null);
 
+    try empty_env.put("SIMPLEX_BASE_URL", "http://127.0.0.1:8000/v1");
+    _ = try commands_mod.tryExecute(runtime.buildCommandContext(), "/model openai/vendor/initial");
+    try std.testing.expectEqualStrings("openai", runtime.currentProviderName());
+    try std.testing.expectEqualStrings("vendor/initial", runtime.currentModelName());
+    try std.testing.expectEqualStrings("Model set to openai/vendor/initial", app.copyLatest().?);
+
+    _ = try commands_mod.tryExecute(runtime.buildCommandContext(), "/model bedrock/us.anthropic.claude-sonnet-4-6");
+    try std.testing.expectEqualStrings("openai", runtime.currentProviderName());
+    try std.testing.expectEqualStrings("vendor/initial", runtime.currentModelName());
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "MissingRegion") != null);
+
     try empty_env.put("AWS_REGION", "us-east-1");
     try empty_env.put("AWS_BEARER_TOKEN_BEDROCK", "test-key");
-    const switched = try Runtime.switchProviderErased(&runtime, allocator, "bedrock");
-    defer allocator.free(switched);
-    try std.testing.expectEqualStrings("Switched provider to bedrock · Model: no model", switched);
-
-    _ = app.addPendingSlice("still no model");
-    const blocked_model = try runtime.handleEvent(.submit);
-    try std.testing.expect(blocked_model.dirty and !blocked_model.quit);
-    try std.testing.expect(!worker.isBusy());
-    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "No model selected") != null);
-
-    try Runtime.setModelErased(&runtime, "us.anthropic.claude-sonnet-4-6");
+    _ = try commands_mod.tryExecute(runtime.buildCommandContext(), "/model bedrock/us.anthropic.claude-sonnet-4-6");
     try std.testing.expect(runtime.setupNotice() == null);
+    try std.testing.expectEqualStrings("bedrock", runtime.currentProviderName());
+    try std.testing.expectEqualStrings("bedrock", session.provider_name.?);
     try std.testing.expectEqualStrings("us.anthropic.claude-sonnet-4-6", runtime.currentModelName());
+    try std.testing.expectEqualStrings("Model set to bedrock/us.anthropic.claude-sonnet-4-6", app.copyLatest().?);
 }
 
 test "native Assistant turn queues a delegation in Work and restores its card from the journal" {
@@ -3100,22 +3122,11 @@ test "applyStartupAgyModel falls back to default model for stale config model bu
     const default_model = try allocator.dupe(u8, client.modelName());
     defer allocator.free(default_model);
 
-    const stale_cfg = config_mod.LoadedConfig{
-        .provider = @constCast("agy"),
-        .model = @constCast("gpt-6.2-sol"),
-    };
-    const notice = (try applyStartupAgyModel(allocator, &client, null, &stale_cfg)).?;
+    const notice = (try applyStartupAgyModel(allocator, &client, "gpt-6.2-sol", false)).?;
     defer allocator.free(notice);
     try std.testing.expect(std.mem.indexOf(u8, notice, "gpt-6.2-sol") != null);
     try std.testing.expectEqualStrings(default_model, client.modelName());
-
-    const other_provider_cfg = config_mod.LoadedConfig{
-        .provider = @constCast("chatgpt"),
-        .model = @constCast("gpt-6.2-sol"),
-    };
-    try std.testing.expectEqual(@as(?[]u8, null), try applyStartupAgyModel(allocator, &client, null, &other_provider_cfg));
-
-    try std.testing.expectError(error.InvalidModel, applyStartupAgyModel(allocator, &client, "bogus-explicit-model", &stale_cfg));
+    try std.testing.expectError(error.InvalidModel, applyStartupAgyModel(allocator, &client, "bogus-explicit-model", true));
 }
 
 test "image paste preserves normal text and submits clipboard and path attachments losslessly" {

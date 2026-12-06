@@ -64,46 +64,48 @@ Zig downloads pinned dependencies on the first build with an empty cache and reu
 
 ## Providers & model selection
 
-Configure a provider and select a model via environment variables, CLI flags, `.simplex/config.json` (`simplex-agent config`), or interactively inside the TUI (`/provider`, `/models`, `/model <id>`).
+Select a provider and model together with `--model provider/model`, `SIMPLEX_MODEL=provider/model`, or the `model` key in `.simplex/config.json` (for example, `simplex-agent config set model openai/gpt-5.3-codex`). The first `/` separates the provider from the model ID; any additional slashes belong to the ID. Configure connection settings separately (`base_url`, `region`, `api_key`).
 
-### Amazon Bedrock (`--provider bedrock`)
+In the TUI, `/models [filter]` lists qualified entries across configured providers. Filter by provider prefix (`/models bedrock`) or model substring (`/models sonnet`). `/model provider/model` switches both at once and saves the selection; `/model <slug>` stays on the active provider.
+
+### Amazon Bedrock
 
 Unified provider covering both Bedrock Runtime (`ConverseStream`: Anthropic Claude, Amazon Nova, Meta Llama, Cohere, Mistral, and cross-region inference profiles `us.*`/`eu.*`/`global.*`) and Bedrock Mantle (OpenAI-compatible open-weight models including GPT-OSS, Qwen, GLM, DeepSeek, and Kimi). `/models` merges both catalogs and routes each model automatically. Authenticates with `AWS_BEARER_TOKEN_BEDROCK` or standard AWS IAM/CLI credentials (`aws login`, `AWS_PROFILE`, env keys) via SigV4, with explicit `maxTokens` (`SIMPLEX_BEDROCK_MAX_TOKENS`, default `8192`).
 
 ```sh
 export AWS_REGION=us-east-1
 export AWS_BEARER_TOKEN_BEDROCK=your-bedrock-api-key   # or standard AWS IAM/CLI credentials
-simplex-agent --provider bedrock
-# Inside the TUI: /models then /model <id> (or pass -m <model-id>)
+simplex-agent --model bedrock/us.anthropic.claude-sonnet-4-6
+# Inside the TUI: /models bedrock, then /model bedrock/<model-id>
 ```
 
-### OpenAI & OpenAI-compatible endpoints (`--provider openai`)
+### OpenAI & OpenAI-compatible endpoints
 
 ```sh
 # OpenAI API (defaults to https://api.openai.com/v1 when OPENAI_API_KEY is set)
 export OPENAI_API_KEY=your-api-key
-simplex-agent   # then /models and /model <id>
+simplex-agent   # then /models openai and /model openai/<model-id>
 
 # Local or third-party servers (vLLM, Ollama, OpenRouter, etc.)
 export SIMPLEX_BASE_URL=http://localhost:8000/v1
-export SIMPLEX_MODEL=your-model-name
+export SIMPLEX_MODEL=openai/your-model-name
 export SIMPLEX_API_KEY=your-api-key   # optional for local servers
 ```
 
-### ChatGPT OAuth (`--provider chatgpt`)
+### ChatGPT OAuth
 
 ```sh
 simplex-agent login        # or run /login inside the TUI
-simplex-agent --provider chatgpt
-# Inside the TUI: /models [filter] then /model <id> (persists automatically)
+simplex-agent --model chatgpt/gpt-6.2-sol
+# Inside the TUI: /models chatgpt, then /model chatgpt/<model-id>
 ```
 
-### ACP frontend (`--provider agy`)
+### ACP frontend
 
 Runs Simplex as a TUI frontend for an external ACP agent while routing execution through `simplex-agent mcp serve` so tool calls, prose formatting, and session telemetry stay unified.
 
 ```sh
-simplex-agent --provider agy   # override binary via SIMPLEX_AGY_BIN
+simplex-agent --model agy/gemini-4-neon   # override binary via SIMPLEX_AGY_BIN
 ```
 
 ### Background shell jobs
@@ -117,7 +119,7 @@ Use `jobs.list()` and `jobs.status(jobId)` to inspect jobs. `jobs.tail(jobId, by
 ```sh
 simplex-agent                                      # Interactive TUI
 simplex-agent -p "summarize git status"            # Single-turn headless run
-simplex-agent --provider bedrock -m <model-id>     # Explicit provider and model
+simplex-agent -m bedrock/<model-id>                # Explicit provider and model
 simplex-agent --effort high                        # none|minimal|low|medium|high|max
 simplex-agent --layout calm                        # plain|clauses|codeshape|calm
 simplex-agent mcp serve                            # Expose Simplex codemode & recall over stdio MCP
@@ -147,7 +149,7 @@ A draft can hold up to eight images and 20 MiB total. The transcript shows attac
 
 | Command | Action |
 | --- | --- |
-| `/provider`, `/models`, `/model <id>` | Switch provider, browse catalogs, and select a model |
+| `/models [filter]`, `/model <provider/model>` | Browse catalogs and switch provider and model together |
 | `/effort <level>`, `/thinking [on\|off]` | Adjust reasoning effort and model thinking visibility |
 | `/layout <mode>`, `/tool-cards <mode>` | Switch prose (`codeshape`, `calm`, `clauses`, `plain`) and tool-card (`compact`, `codeshape`) layouts |
 | `/show_tools [true\|false]` | Show or hide nested codemode tool cards (hidden by default); omit the value to toggle |

@@ -20,7 +20,6 @@ pub const Key = enum {
     thinking,
     show_tools,
     effort,
-    provider,
     model,
     base_url,
     region,
@@ -41,6 +40,38 @@ pub const Key = enum {
     }
 };
 
+pub const ModelRef = struct {
+    pub const Provider = enum {
+        agy,
+        bedrock,
+        chatgpt,
+        openai,
+
+        pub fn parse(name: []const u8) ?Provider {
+            for (std.enums.values(Provider)) |provider| {
+                if (std.ascii.eqlIgnoreCase(name, @tagName(provider))) return provider;
+            }
+            return null;
+        }
+    };
+
+    provider: Provider,
+    model: []const u8,
+
+    pub fn parse(value: []const u8) ?ModelRef {
+        const text = std.mem.trim(u8, value, " \t\r\n");
+        const slash = std.mem.indexOfScalar(u8, text, '/') orelse return null;
+        const provider = Provider.parse(text[0..slash]) orelse return null;
+        const model = text[slash + 1 ..];
+        if (model.len == 0 or std.ascii.isWhitespace(model[0])) return null;
+        return .{ .provider = provider, .model = model };
+    }
+
+    pub fn allocQualified(self: ModelRef, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ @tagName(self.provider), self.model });
+    }
+};
+
 pub const max_tool_card_lines: usize = 64;
 pub const default_effort: ReasoningEffort = .high;
 
@@ -54,7 +85,6 @@ pub const RawConfig = struct {
     tool_reasoning_lines: ?usize = null,
     reasoning: ?bool = null,
     effort: ?[]const u8 = null,
-    provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
     base_url: ?[]const u8 = null,
     region: ?[]const u8 = null,
@@ -69,7 +99,6 @@ pub const LoadedConfig = struct {
     thinking: ?bool = null,
     show_tools: ?bool = null,
     effort: ?ReasoningEffort = null,
-    provider: ?[]u8 = null,
     model: ?[]u8 = null,
     base_url: ?[]u8 = null,
     region: ?[]u8 = null,
@@ -78,7 +107,6 @@ pub const LoadedConfig = struct {
     paths: [][]u8 = &.{},
 
     pub fn deinit(self: LoadedConfig, allocator: std.mem.Allocator) void {
-        if (self.provider) |v| allocator.free(v);
         if (self.model) |v| allocator.free(v);
         if (self.base_url) |v| allocator.free(v);
         if (self.region) |v| allocator.free(v);
@@ -255,13 +283,9 @@ pub fn validateKeyValue(key: []const u8, value: []const u8) UpdateError!void {
         .tool_card_lines => parseToolCardLines(value) != null,
         .thinking, .show_tools => parseBoolSetting(value) != null,
         .effort => parseEffortSetting(value) != .invalid,
-        .provider => std.ascii.eqlIgnoreCase(value, "chatgpt") or
-            std.ascii.eqlIgnoreCase(value, "openai") or
-            std.ascii.eqlIgnoreCase(value, "bedrock") or
-            std.ascii.eqlIgnoreCase(value, "agy") or
-            std.ascii.eqlIgnoreCase(value, "agy-acp"),
         .assistant_workspace => std.fs.path.isAbsolute(value),
-        .model, .base_url, .region, .api_key => std.mem.trim(u8, value, " \t\r\n").len > 0,
+        .model => ModelRef.parse(value) != null,
+        .base_url, .region, .api_key => std.mem.trim(u8, value, " \t\r\n").len > 0,
     };
     if (!valid) return error.InvalidValue;
 }
@@ -305,8 +329,11 @@ pub fn setKeyInFile(
             .level => |effort| effort,
             .default, .invalid => null,
         } else null,
-        .provider => try replaceOwned(allocator, &current.provider, maybe_value),
-        .model => try replaceOwned(allocator, &current.model, maybe_value),
+        .model => {
+            const canonical = if (maybe_value) |val| try ModelRef.parse(val).?.allocQualified(allocator) else null;
+            if (current.model) |old| allocator.free(old);
+            current.model = canonical;
+        },
         .base_url => try replaceOwned(allocator, &current.base_url, maybe_value),
         .region => try replaceOwned(allocator, &current.region, maybe_value),
         .api_key => try replaceOwned(allocator, &current.api_key, maybe_value),
@@ -335,7 +362,6 @@ fn writeConfigFile(
         .thinking = cfg.thinking,
         .show_tools = cfg.show_tools,
         .effort = if (cfg.effort) |e| e.name() else null,
-        .provider = cfg.provider,
         .model = cfg.model,
         .base_url = cfg.base_url,
         .region = cfg.region,
@@ -402,11 +428,12 @@ fn mergeLayer(
             .invalid => {},
         }
     }
-    if (src.provider) |val| {
-        if (val.len > 0) try replaceOwned(allocator, &dst.provider, val);
-    }
     if (src.model) |val| {
-        if (val.len > 0) try replaceOwned(allocator, &dst.model, val);
+        if (ModelRef.parse(val)) |model| {
+            const canonical = try model.allocQualified(allocator);
+            if (dst.model) |old| allocator.free(old);
+            dst.model = canonical;
+        }
     }
     if (src.base_url) |val| {
         if (val.len > 0) try replaceOwned(allocator, &dst.base_url, val);
@@ -499,7 +526,7 @@ test "merges global, repo-root, workspace, and local .simplex/config.json layers
 
     try tmp.dir.writeFile(io, .{
         .sub_path = "home/.simplex/config.json",
-        .data = "{\"layout\":\"ordinary\",\"tool_reasoning\":\"single_line\",\"model\":\"global-model\",\"provider\":\"openai\"}\n",
+        .data = "{\"layout\":\"ordinary\",\"tool_reasoning\":\"single_line\",\"model\":\"openai/global-model\"}\n",
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = "repo/.simplex/config.json",
@@ -507,11 +534,11 @@ test "merges global, repo-root, workspace, and local .simplex/config.json layers
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = "repo/sub/.simplex/config.json",
-        .data = "{\"model\":\"sub-model\"}\n",
+        .data = "{\"model\":\"bedrock/sub-model\"}\n",
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = "repo/sub/.simplex/config.local.json",
-        .data = "{\"provider\":\"chatgpt\"}\n",
+        .data = "{\"model\":\"chatgpt/local-model\"}\n",
     });
 
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -532,8 +559,7 @@ test "merges global, repo-root, workspace, and local .simplex/config.json layers
     try std.testing.expectEqual(@as(usize, 4), loaded.paths.len);
     try std.testing.expectEqual(LayoutMode.codeshape, loaded.layout.?);
     try std.testing.expectEqual(ToolReasoningMode.codeshape, loaded.tool_cards.?);
-    try std.testing.expectEqualStrings("sub-model", loaded.model.?);
-    try std.testing.expectEqualStrings("chatgpt", loaded.provider.?);
+    try std.testing.expectEqualStrings("chatgpt/local-model", loaded.model.?);
 }
 
 test "setKeyInFile persists valid keys, preserves sibling keys, unsets cleanly, and rejects invalid values" {
@@ -558,7 +584,7 @@ test "setKeyInFile persists valid keys, preserves sibling keys, unsets cleanly, 
     try setKeyInFile(allocator, io, cfg_path, "thinking", "on");
     try setKeyInFile(allocator, io, cfg_path, "show_tools", "true");
     try setKeyInFile(allocator, io, cfg_path, "effort", "max");
-    try setKeyInFile(allocator, io, cfg_path, "model", "gpt-6.2-sol");
+    try setKeyInFile(allocator, io, cfg_path, "model", "ChatGPT/gpt-6.2-sol");
     try std.testing.expectError(error.InvalidValue, setKeyInFile(allocator, io, cfg_path, "tool_cards", "bogus"));
     try std.testing.expectError(error.InvalidValue, setKeyInFile(allocator, io, cfg_path, "tool_card_lines", "999"));
     try std.testing.expectError(error.InvalidValue, setKeyInFile(allocator, io, cfg_path, "thinking", "maybe"));
@@ -572,7 +598,7 @@ test "setKeyInFile persists valid keys, preserves sibling keys, unsets cleanly, 
     try std.testing.expectEqual(true, after_set.thinking.?);
     try std.testing.expectEqual(true, after_set.show_tools.?);
     try std.testing.expectEqual(ReasoningEffort.max, after_set.effort.?);
-    try std.testing.expectEqualStrings("gpt-6.2-sol", after_set.model.?);
+    try std.testing.expectEqualStrings("chatgpt/gpt-6.2-sol", after_set.model.?);
 
     try setKeyInFile(allocator, io, cfg_path, "model", null);
     try setKeyInFile(allocator, io, cfg_path, "tool_card_lines", null);
@@ -592,4 +618,23 @@ test "setKeyInFile persists valid keys, preserves sibling keys, unsets cleanly, 
     try std.testing.expect(after_unset_show_tools.show_tools == null);
     try std.testing.expect(after_unset.effort == null);
     try std.testing.expect(after_unset.model == null);
+    try std.testing.expectError(error.InvalidValue, validateKeyValue("model", "gpt-6.2-sol"));
+    try std.testing.expectError(error.UnknownKey, validateKeyValue("provider", "chatgpt"));
+}
+
+test "qualified model references split only at the first slash" {
+    const cases = .{
+        .{ "agy/gemini-4-neon", ModelRef.Provider.agy, "gemini-4-neon" },
+        .{ "chatgpt/gpt-6.2-sol", ModelRef.Provider.chatgpt, "gpt-6.2-sol" },
+        .{ "bedrock/us.anthropic.claude-sonnet-4-6", ModelRef.Provider.bedrock, "us.anthropic.claude-sonnet-4-6" },
+        .{ "OPENAI/vendor/namespace/model", ModelRef.Provider.openai, "vendor/namespace/model" },
+    };
+    inline for (cases) |case| {
+        const model = ModelRef.parse(case[0]).?;
+        try std.testing.expectEqual(case[1], model.provider);
+        try std.testing.expectEqualStrings(case[2], model.model);
+    }
+    for ([_][]const u8{ "gpt-5", "openai/", "/gpt-5", "auto/gpt-5", "unknown/gpt-5" }) |invalid| {
+        try std.testing.expect(ModelRef.parse(invalid) == null);
+    }
 }

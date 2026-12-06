@@ -71,7 +71,7 @@ def main():
 
             def get_prompt(repo, *flags):
                 count = len(requests)
-                result = run(repo, *flags, '--provider', 'openai', '--model', 'fixture', '-p', 'hello')
+                result = run(repo, *flags, '--model', 'openai/fixture', '-p', 'hello')
                 assert result.returncode == 0, result.stderr
                 assert len(requests) == count + 1, result.stdout
                 return next(msg['content'] for msg in requests[-1]['messages'] if msg['role'] == 'system')

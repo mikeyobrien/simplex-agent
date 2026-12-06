@@ -13,27 +13,15 @@ const BedrockProvider = bedrock_provider_mod.BedrockProvider;
 const ChatGptProvider = chatgpt_provider_mod.ChatGptProvider;
 const OpenAiCompatProvider = openai_compat_mod.OpenAiCompatProvider;
 
-pub fn configModelMatchesProvider(cfg_provider: ?[]const u8, target_provider: []const u8) bool {
-    const configured = cfg_provider orelse return true;
-    if (std.ascii.eqlIgnoreCase(configured, "auto")) return true;
-    if (isAgyProviderName(target_provider)) return isAgyProviderName(configured);
-    if (isBedrockProviderName(target_provider)) return isBedrockProviderName(configured);
-    return std.ascii.eqlIgnoreCase(configured, target_provider);
-}
+const ModelRef = config_mod.ModelRef;
 
-fn resolveExplicitModel(
+pub fn resolveModel(
+    flags: ChatFlags,
     environ_map: *const std.process.Environ.Map,
     cfg: *const config_mod.LoadedConfig,
-    model_override: ?[]const u8,
-    target_provider: []const u8,
-) []const u8 {
-    if (model_override) |m| return m;
-    if (environ_map.get("SIMPLEX_MODEL")) |m| return m;
-    if (environ_map.get("SIMPLE_AGENT_MODEL")) |m| return m;
-    if (cfg.model) |m| {
-        if (configModelMatchesProvider(cfg.provider, target_provider)) return m;
-    }
-    return "";
+) error{InvalidModel}!?ModelRef {
+    const raw = flags.model orelse environ_map.get("SIMPLEX_MODEL") orelse cfg.model orelse return null;
+    return ModelRef.parse(raw) orelse error.InvalidModel;
 }
 
 fn resolveExplicitBaseUrl(
@@ -212,7 +200,6 @@ pub const ChatFlags = struct {
     tool_reasoning_lines: ?usize = null,
     show_reasoning: ?bool = null,
     effort: ?EffortFlag = null,
-    provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
     region: ?[]const u8 = null,
     prompt: ?[]const u8 = null,
@@ -308,13 +295,8 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
             };
             continue;
         }
-        if (consumeFlagValue(args, &i, "--provider")) |raw| {
-            if (!isValidProviderName(raw)) return null;
-            flags.provider = raw;
-            continue;
-        }
         if (consumeFlagValue(args, &i, "--model") orelse consumeFlagValue(args, &i, "-m")) |raw| {
-            if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return null;
+            if (ModelRef.parse(raw) == null) return null;
             flags.model = raw;
             continue;
         }
@@ -606,58 +588,38 @@ pub const ActiveProvider = struct {
     }
 };
 
-pub fn isAgyProviderName(name: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(name, "agy") or std.ascii.eqlIgnoreCase(name, "agy-acp");
-}
-
-pub fn isBedrockProviderName(name: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(name, "bedrock");
-}
-
-pub fn isValidProviderName(name: []const u8) bool {
-    return isAgyProviderName(name) or
-        isBedrockProviderName(name) or
-        std.ascii.eqlIgnoreCase(name, "chatgpt") or
-        std.ascii.eqlIgnoreCase(name, "openai") or
-        std.ascii.eqlIgnoreCase(name, "auto");
-}
-
-pub fn wantsAgyProvider(
-    flags: ChatFlags,
-    environ_map: *const std.process.Environ.Map,
-    cfg: *const config_mod.LoadedConfig,
-) bool {
-    const raw = flags.provider orelse environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider orelse return false;
-    return isAgyProviderName(raw);
-}
-
 pub const SelectOptions = struct {
-    provider_override: ?[]const u8 = null,
-    model_override: ?[]const u8 = null,
+    model: ?ModelRef = null,
     region_override: ?[]const u8 = null,
 };
 
-pub fn selectProvider(
+pub fn initNativeProvider(
     allocator: std.mem.Allocator,
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
     cfg: *const config_mod.LoadedConfig,
     auth_path: ?[]const u8,
+    provider: ModelRef.Provider,
+    model: []const u8,
+    region_override: ?[]const u8,
 ) !ActiveProvider {
-    return selectProviderWithOptions(allocator, io, environ_map, cfg, auth_path, .{});
-}
-
-pub fn selectProviderWithOverride(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    environ_map: *const std.process.Environ.Map,
-    cfg: *const config_mod.LoadedConfig,
-    auth_path: ?[]const u8,
-    provider_override: ?[]const u8,
-) !ActiveProvider {
-    return selectProviderWithOptions(allocator, io, environ_map, cfg, auth_path, .{
-        .provider_override = provider_override,
-    });
+    switch (provider) {
+        .agy => return error.Unavailable,
+        .openai => {
+            const base_url = resolveExplicitBaseUrl(environ_map, cfg) orelse return error.MissingBaseUrl;
+            return initOpenAiProvider(allocator, io, environ_map, cfg, base_url, model);
+        },
+        .bedrock => {
+            const region = try resolveRegionAlloc(allocator, io, environ_map, cfg, region_override) orelse return error.MissingRegion;
+            defer allocator.free(region);
+            return initBedrockProvider(allocator, io, environ_map, cfg, region, model);
+        },
+        .chatgpt => {
+            const path = auth_path orelse return error.NotLoggedIn;
+            const creds = try chatgpt_oauth_mod.loadCredentials(allocator, io, path) orelse return error.NotLoggedIn;
+            return initChatGptProvider(allocator, io, environ_map, path, creds, model);
+        },
+    }
 }
 
 pub fn selectProviderWithOptions(
@@ -668,106 +630,37 @@ pub fn selectProviderWithOptions(
     auth_path: ?[]const u8,
     options: SelectOptions,
 ) !ActiveProvider {
-    const raw_requested = options.provider_override orelse environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider;
-    const requested: ?[]const u8 = if (raw_requested) |name|
-        if (isAgyProviderName(name) or std.ascii.eqlIgnoreCase(name, "auto")) null else name
-    else
-        null;
-
-    const explicit_base_url = resolveExplicitBaseUrl(environ_map, cfg);
-    const resolved_region = try resolveRegionAlloc(allocator, io, environ_map, cfg, options.region_override);
-    defer if (resolved_region) |r| allocator.free(r);
-
-    if (requested) |name| {
-        if (isBedrockProviderName(name)) {
-            const region = resolved_region orelse {
-                try printStderr(io, "Bedrock requires a region. Set AWS_REGION (or --region / `simplex-agent config set region <region>`).\n");
-                return error.MissingRegion;
+    const selection = options.model orelse try resolveModel(.{}, environ_map, cfg);
+    if (selection) |selected| {
+        if (selected.provider != .agy) {
+            return initNativeProvider(allocator, io, environ_map, cfg, auth_path, selected.provider, selected.model, options.region_override) catch |err| {
+                const message = switch (err) {
+                    error.MissingRegion => "Bedrock requires a region. Set AWS_REGION (or --region / `simplex-agent config set region <region>`).\n",
+                    error.MissingBaseUrl => "OpenAI-compatible provider requires SIMPLEX_BASE_URL (or OPENAI_API_KEY / `simplex-agent config set base_url <url>`).\n",
+                    error.NotLoggedIn => "Not logged in to ChatGPT. Run `simplex-agent login` first.\n",
+                    else => return err,
+                };
+                try printStderr(io, message);
+                return err;
             };
-            return try initBedrockProvider(
-                allocator,
-                io,
-                environ_map,
-                cfg,
-                region,
-                resolveExplicitModel(environ_map, cfg, options.model_override, "bedrock"),
-            );
-        }
-        if (std.ascii.eqlIgnoreCase(name, "chatgpt")) {
-            if (auth_path) |path| {
-                if (try chatgpt_oauth_mod.loadCredentials(allocator, io, path)) |creds| {
-                    return try initChatGptProvider(
-                        allocator,
-                        io,
-                        environ_map,
-                        path,
-                        creds,
-                        resolveExplicitModel(environ_map, cfg, options.model_override, "chatgpt"),
-                    );
-                }
-            }
-            try printStderr(io, "Not logged in to ChatGPT. Run `simplex-agent login` first.\n");
-            return error.NotLoggedIn;
-        }
-        if (std.ascii.eqlIgnoreCase(name, "openai")) {
-            const base_url = explicit_base_url orelse {
-                try printStderr(io, "OpenAI-compatible provider requires SIMPLEX_BASE_URL (or OPENAI_API_KEY / `simplex-agent config set base_url <url>`).\n");
-                return error.MissingBaseUrl;
-            };
-            return try initOpenAiProvider(
-                allocator,
-                io,
-                environ_map,
-                cfg,
-                base_url,
-                resolveExplicitModel(environ_map, cfg, options.model_override, "openai"),
-            );
-        }
-        return error.InvalidProvider;
-    }
-
-    if (explicit_base_url) |base_url| {
-        return try initOpenAiProvider(
-            allocator,
-            io,
-            environ_map,
-            cfg,
-            base_url,
-            resolveExplicitModel(environ_map, cfg, options.model_override, "openai"),
-        );
-    }
-
-    if (resolved_region) |region| {
-        if (hasBedrockEnvSignal(environ_map)) {
-            return try initBedrockProvider(
-                allocator,
-                io,
-                environ_map,
-                cfg,
-                region,
-                resolveExplicitModel(environ_map, cfg, options.model_override, "bedrock"),
-            );
         }
     }
 
+    if (resolveExplicitBaseUrl(environ_map, cfg)) |base_url| {
+        return initOpenAiProvider(allocator, io, environ_map, cfg, base_url, "");
+    }
+    if (hasBedrockEnvSignal(environ_map)) {
+        if (try resolveRegionAlloc(allocator, io, environ_map, cfg, options.region_override)) |region| {
+            defer allocator.free(region);
+            return initBedrockProvider(allocator, io, environ_map, cfg, region, "");
+        }
+    }
     if (auth_path) |path| {
         if (try chatgpt_oauth_mod.loadCredentials(allocator, io, path)) |creds| {
-            return try initChatGptProvider(
-                allocator,
-                io,
-                environ_map,
-                path,
-                creds,
-                resolveExplicitModel(environ_map, cfg, options.model_override, "chatgpt"),
-            );
+            return initChatGptProvider(allocator, io, environ_map, path, creds, "");
         }
     }
-
-    return .{
-        .allocator = allocator,
-        .io = io,
-        .inner = .unconfigured,
-    };
+    return .{ .allocator = allocator, .io = io, .inner = .unconfigured };
 }
 
 fn initOpenAiProvider(
@@ -806,6 +699,7 @@ fn initChatGptProvider(
     creds: chatgpt_oauth_mod.Credentials,
     model: []const u8,
 ) error{OutOfMemory}!ActiveProvider {
+    errdefer creds.deinit(allocator);
     const owned_model = if (model.len > 0) try allocator.dupe(u8, model) else null;
     const endpoint = environ_map.get("SIMPLEX_CHATGPT_ENDPOINT") orelse chatgpt_provider_mod.default_endpoint;
     return .{
@@ -897,7 +791,7 @@ pub fn runConfigCommand(
         defer out.deinit(allocator);
         const header = try std.fmt.allocPrint(
             allocator,
-            "layout = {s}\nthinking = {s}\nshow_tools = {s}\ntool_cards = {s}\ntool_card_lines = {s}\neffort = {s}\nprovider = {s}\nmodel = {s}\nbase_url = {s}\nregion = {s}\napi_key = {s}\nassistant.workspace = {s}\n",
+            "layout = {s}\nthinking = {s}\nshow_tools = {s}\ntool_cards = {s}\ntool_card_lines = {s}\neffort = {s}\nmodel = {s}\nbase_url = {s}\nregion = {s}\napi_key = {s}\nassistant.workspace = {s}\n",
             .{
                 opts.layout.name(),
                 if (opts.show_reasoning) "on" else "off",
@@ -905,7 +799,6 @@ pub fn runConfigCommand(
                 opts.tool_reasoning.name(),
                 lines_label,
                 opts.effort.name(),
-                environ_map.get("SIMPLEX_PROVIDER") orelse cfg.provider orelse "(unset)",
                 environ_map.get("SIMPLEX_MODEL") orelse cfg.model orelse "(unset)",
                 resolveExplicitBaseUrl(environ_map, &cfg) orelse "(unset)",
                 resolved_region orelse "(unset)",
@@ -962,7 +855,7 @@ pub fn runConfigCommand(
 
         config_mod.setKeyInFile(allocator, io, target_path, key, maybe_val) catch |err| switch (err) {
             error.UnknownKey => {
-                const msg = try std.fmt.allocPrint(allocator, "Unknown config key \"{s}\". Known keys: layout, thinking, show_tools, tool_cards, tool_card_lines, effort, provider, model, base_url, region, api_key, assistant.workspace.\n", .{key});
+                const msg = try std.fmt.allocPrint(allocator, "Unknown config key \"{s}\". Known keys: layout, thinking, show_tools, tool_cards, tool_card_lines, effort, model, base_url, region, api_key, assistant.workspace.\n", .{key});
                 defer allocator.free(msg);
                 try printStderr(io, msg);
                 return err;
@@ -1038,8 +931,7 @@ pub fn runAuthCommand(
             \\  simplex-agent --tool-cards <mode>          Set tool cards (compact, codeshape)
             \\  simplex-agent --tool-card-lines <n>        Max collapsed tool-card lines in codeshape mode (0 = unlimited)
             \\  simplex-agent --effort <level>             Set reasoning effort (none, minimal, low, medium, high, max)
-            \\  simplex-agent --provider <name>            Set provider (agy, bedrock, chatgpt, openai, auto)
-            \\  simplex-agent -m, --model <id>             Set model ID
+            \\  simplex-agent -m, --model <provider/model>  Select provider and model (agy, bedrock, chatgpt, openai)
             \\  simplex-agent --region <region>            Set AWS region for Bedrock
             \\  simplex-agent -p, --prompt <text>          Run a single prompt headlessly and exit
             \\  simplex-agent --max-steps <n>              Max model steps per turn (0 = unlimited)
@@ -1051,8 +943,7 @@ pub fn runAuthCommand(
             \\  simplex-agent logout                       Remove stored ChatGPT credentials
             \\
             \\Environment:
-            \\  SIMPLEX_PROVIDER=agy|bedrock|chatgpt|openai|auto
-            \\  SIMPLEX_MODEL=<model-id>
+            \\  SIMPLEX_MODEL=<provider/model>
             \\  SIMPLEX_BASE_URL=https://...
             \\  SIMPLEX_API_KEY=<token>
             \\  AWS_REGION / SIMPLEX_BEDROCK_REGION=us-east-1
@@ -1166,16 +1057,16 @@ test "parses --tool-cards, --thinking, --layout, and legacy alias CLI flags for 
     try std.testing.expectEqual(provider_mod.ReasoningEffort.high, parseChatFlags(effort_args[1..]).?.effort.?.level);
 
     const provider_args = [_][:0]const u8{ "simplex-agent", "--provider", "agy" };
-    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&provider_args));
-    try std.testing.expectEqualStrings("agy", parseChatFlags(provider_args[1..]).?.provider.?);
+    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&provider_args));
+    try std.testing.expect(parseChatFlags(&.{ "--model", "gpt-5" }) == null);
 
     const mcp_serve_args = [_][:0]const u8{ "simplex-agent", "mcp", "serve" };
     try std.testing.expectEqual(CliCommand.mcp_serve, parseCliCommand(&mcp_serve_args));
 
-    const prompt_args = [_][:0]const u8{ "simplex-agent", "--provider", "openai", "-p", "solve task" };
+    const prompt_args = [_][:0]const u8{ "simplex-agent", "--model", "openai/vendor/model", "-p", "solve task" };
     try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&prompt_args));
     const parsed_prompt = parseChatFlags(prompt_args[1..]).?;
-    try std.testing.expectEqualStrings("openai", parsed_prompt.provider.?);
+    try std.testing.expectEqualStrings("openai/vendor/model", parsed_prompt.model.?);
     try std.testing.expectEqualStrings("solve task", parsed_prompt.prompt.?);
 
     const version_args = [_][:0]const u8{ "simplex-agent", "--version" };
@@ -1183,12 +1074,11 @@ test "parses --tool-cards, --thinking, --layout, and legacy alias CLI flags for 
     const short_version_args = [_][:0]const u8{ "simplex-agent", "-V" };
     try std.testing.expectEqual(CliCommand.version, parseCliCommand(&short_version_args));
 
-    const bedrock_args = [_][:0]const u8{ "simplex-agent", "--provider", "bedrock", "--region", "us-east-1", "-m", "us.anthropic.claude-sonnet-4-6" };
+    const bedrock_args = [_][:0]const u8{ "simplex-agent", "--region", "us-east-1", "-m", "bedrock/us.anthropic.claude-sonnet-4-6" };
     try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&bedrock_args));
     const parsed_bedrock = parseChatFlags(bedrock_args[1..]).?;
-    try std.testing.expectEqualStrings("bedrock", parsed_bedrock.provider.?);
     try std.testing.expectEqualStrings("us-east-1", parsed_bedrock.region.?);
-    try std.testing.expectEqualStrings("us.anthropic.claude-sonnet-4-6", parsed_bedrock.model.?);
+    try std.testing.expectEqualStrings("bedrock/us.anthropic.claude-sonnet-4-6", parsed_bedrock.model.?);
 }
 
 test "selectProviderWithOptions returns unconfigured when no provider or model is configured and selects Bedrock cleanly" {
@@ -1248,14 +1138,14 @@ test "selectProviderWithOptions returns unconfigured when no provider or model i
     defer aws_cfg_env.deinit();
     try aws_cfg_env.put("AWS_CONFIG_FILE", cfg_file);
     var bedrock_default = try selectProviderWithOptions(allocator, io, &aws_cfg_env, &empty_cfg, null, .{
-        .provider_override = "bedrock",
+        .model = ModelRef.parse("bedrock/test-model").?,
     });
     defer bedrock_default.deinit();
     try std.testing.expectEqualStrings("us-west-2", bedrock_default.inner.bedrock.config.region);
 
     try aws_cfg_env.put("AWS_PROFILE", "work");
     var bedrock_profile = try selectProviderWithOptions(allocator, io, &aws_cfg_env, &empty_cfg, null, .{
-        .provider_override = "bedrock",
+        .model = ModelRef.parse("bedrock/test-model").?,
     });
     defer bedrock_profile.deinit();
     try std.testing.expectEqualStrings("eu-central-1", bedrock_profile.inner.bedrock.config.region);
@@ -1287,14 +1177,14 @@ test "parseChatFlags and resolveEffectiveOptions handle --max-steps and SIMPLEX_
 }
 
 test "Assistant is selected only by the subcommand and accepts chat flags" {
-    const args = [_][:0]const u8{ "simplex-agent", "assistant", "--model", "gpt-5", "--effort", "high", "-p", "hi" };
+    const args = [_][:0]const u8{ "simplex-agent", "assistant", "--model", "openai/gpt-5", "--effort", "high", "-p", "hi" };
     try std.testing.expectEqual(CliCommand.assistant, parseCliCommand(&args));
     const flags = parseChatFlags(args[2..]).?;
-    try std.testing.expectEqualStrings("gpt-5", flags.model.?);
+    try std.testing.expectEqualStrings("openai/gpt-5", flags.model.?);
     try std.testing.expectEqualStrings("hi", flags.prompt.?);
     try std.testing.expectEqual(CliCommand.assistant, parseCliCommand(&.{ "simplex-agent", "assistant" }));
     try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", "assistant", "--help" }));
-    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&.{ "simplex-agent", "--model", "gpt-5" }));
+    try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&.{ "simplex-agent", "--model", "openai/gpt-5" }));
     try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", "--assistant-dir", "./state" }));
     for ([_][:0]const u8{ "orchestrator", "+orchestrator", "--orchestrator", "--no-orchestrator" }) |legacy| {
         try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", legacy }));
@@ -1302,7 +1192,7 @@ test "Assistant is selected only by the subcommand and accepts chat flags" {
     }
 }
 
-test "selectProviderWithOptions ignores config model from a different provider while honoring explicit overrides" {
+test "selectProviderWithOptions uses the entire model reference at each precedence level" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1311,8 +1201,7 @@ test "selectProviderWithOptions ignores config model from a different provider w
     try openai_env.put("SIMPLEX_BASE_URL", "http://127.0.0.1:8000/v1");
 
     const agy_cfg = config_mod.LoadedConfig{
-        .provider = @constCast("agy"),
-        .model = @constCast("gemini-3-pro"),
+        .model = @constCast("agy/gemini-3-pro"),
     };
 
     var fallback = try selectProviderWithOptions(allocator, io, &openai_env, &agy_cfg, null, .{});
@@ -1320,12 +1209,17 @@ test "selectProviderWithOptions ignores config model from a different provider w
     try std.testing.expectEqualStrings("openai", fallback.providerName());
     try std.testing.expectEqualStrings("", fallback.modelName());
 
+    try openai_env.put("SIMPLEX_MODEL", "bedrock/env-model");
+    const from_env = (try resolveModel(.{}, &openai_env, &agy_cfg)).?;
+    try std.testing.expectEqual(ModelRef.Provider.bedrock, from_env.provider);
+    try std.testing.expectEqualStrings("env-model", from_env.model);
+
     var explicit = try selectProviderWithOptions(allocator, io, &openai_env, &agy_cfg, null, .{
-        .provider_override = "openai",
-        .model_override = "gpt-5",
+        .model = try resolveModel(.{ .model = "openai/vendor/gpt-5" }, &openai_env, &agy_cfg),
     });
     defer explicit.deinit();
-    try std.testing.expectEqualStrings("gpt-5", explicit.modelName());
+    try std.testing.expectEqualStrings("openai", explicit.providerName());
+    try std.testing.expectEqualStrings("vendor/gpt-5", explicit.modelName());
 }
 
 test "resolveWorkerModel discovers an advertised model for fallback providers and honors SIMPLEX_WORKER_MODEL" {
@@ -1371,28 +1265,26 @@ test "resolveWorkerModel discovers an advertised model for fallback providers an
     try env.put("SIMPLEX_BASE_URL", base_url);
 
     const agy_gemini_cfg = config_mod.LoadedConfig{
-        .provider = @constCast("agy"),
-        .model = @constCast("gemini-4-neon"),
+        .model = @constCast("agy/gemini-4-neon"),
     };
     var fallback_default = try selectProviderWithOptions(allocator, io, &env, &agy_gemini_cfg, null, .{});
     defer fallback_default.deinit();
     try std.testing.expectEqualStrings("", fallback_default.modelName());
-    try std.testing.expect(try fallback_default.resolveWorkerModel(allocator, &env, agy_gemini_cfg.model));
+    try std.testing.expect(try fallback_default.resolveWorkerModel(allocator, &env, ModelRef.parse(agy_gemini_cfg.model.?).?.model));
     try std.testing.expectEqualStrings("worker-default", fallback_default.modelName());
 
     const agy_matching_cfg = config_mod.LoadedConfig{
-        .provider = @constCast("agy"),
-        .model = @constCast("gpt-6.2-sol"),
+        .model = @constCast("agy/gpt-6.2-sol"),
     };
     var fallback_pref = try selectProviderWithOptions(allocator, io, &env, &agy_matching_cfg, null, .{});
     defer fallback_pref.deinit();
-    try std.testing.expect(try fallback_pref.resolveWorkerModel(allocator, &env, agy_matching_cfg.model));
+    try std.testing.expect(try fallback_pref.resolveWorkerModel(allocator, &env, ModelRef.parse(agy_matching_cfg.model.?).?.model));
     try std.testing.expectEqualStrings("gpt-6.2-sol", fallback_pref.modelName());
 
     try env.put("SIMPLEX_WORKER_MODEL", "explicit-worker-model");
     var override_prov = try selectProviderWithOptions(allocator, io, &env, &agy_gemini_cfg, null, .{});
     defer override_prov.deinit();
-    try std.testing.expect(try override_prov.resolveWorkerModel(allocator, &env, agy_gemini_cfg.model));
+    try std.testing.expect(try override_prov.resolveWorkerModel(allocator, &env, ModelRef.parse(agy_gemini_cfg.model.?).?.model));
     try std.testing.expectEqualStrings("explicit-worker-model", override_prov.modelName());
 }
 
