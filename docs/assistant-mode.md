@@ -1,6 +1,8 @@
 # Assistant mode: delegations above the composer
 
-**Status: proposed design.** In Assistant mode, the user can keep talking to Simplex while work runs elsewhere. The main thread owns the conversation; a delegation owns a piece of work. The row above the composer answers one question: **does anything need my attention?**
+**Status: shipped.** Start with `simplex-agent assistant`. In Assistant mode, the user keeps talking to Simplex while delegated work, scheduled wakes, and multi-hat loops run elsewhere. The main thread owns the conversation; a delegation owns a piece of work. The Work rail (`src/tui/side_rail.zig`) and Work inspector (`src/tui/delegation_ui.zig`) answer one question: **does anything need my attention?**
+
+See also [Assistant & Isolation Boundaries](assistant-and-isolation.md) for role-scoped `AGENTS.md`, isolation boundaries, container profiles, and `agy` ACP workers, and [Scheduled Wakes, Backpressure Gates & Hat Loops](wakes-and-loops.md) for timers, watch probes, gates, and hat workflows.
 
 [Research and prior art](assistant/research.md) — timing evidence, related workflows, firsthand accounts, and proposed UX checks. See the [verified SGX field notes](assistant/sgx-field-notes.md) for product comparisons and firsthand accounts.
 
@@ -10,9 +12,11 @@ A decision model is recommended for routing; a regular LLM can make the same dec
 
 A user can ask an unrelated question, request status, or steer a running task from the main thread. “Cold starts only” targets the relevant investigation; if two jobs fit, ask which one. Distinguish **instruction sent** from **worker acknowledged**. A result produced before a scope change must not silently count as the revised result. The main assistant can request rework against the new scope, including from another delegation, while keeping it under the original request.
 
-## One row, from one job to hundreds
+## Work rail & compact attention summary
 
-Reserve at most one non-wrapping row immediately above the chat input. Show a single job by name. With multiple jobs, summarize attention and activity instead of stacking progress lines. Hide the row when there is no outstanding work or unread result. Illustrative layouts (the composer stays below each):
+In the shipped TUI (Option D left Work rail in `src/tui/side_rail.zig`), **Work** docks on the left at **98 columns** and expands to the wide rail at **118 columns** to show **Needs You**, live progress, armed wakes/loops, and recent outcomes. It hides automatically when no work is active or waiting on you. Press **`Ctrl+B`** to pin or collapse the rail, or **`Ctrl+W`** (or `/work`) to open the full grouped Work inspector at any width. Clicking a job in the wide rail opens a quick peek; **`Esc`** closes it without losing your draft.
+
+Below rail width (or in compact summaries), the attention summary follows the same single-line hierarchy without stacking progress lines:
 
 ~~~text
 Single:   Work · Investigating cold starts · running 2h ›
@@ -60,6 +64,23 @@ For a routine main-thread completion, the assistant reports the result with its 
 **Decision: accepted for Assistant v1.** Reading a transcript is passive. Steering is one explicitly targeted instruction: send or cancel, then return to reading. No persistent worker composer or extra confirmation for an in-scope instruction. The main thread remains the conversation.
 
 Assistant can cite a job in prose with `[[delegation:dlg_7k2]]`. Render a known, authorized reference as **↳ #7 Diagnose cold starts**. Click, tap, or activate it from transcript navigation to read the worker’s public transcript. **Back to message** (or Escape) returns to the exact reference without disturbing the chat draft. Reading is not approval or rework. To change this job, explicitly choose **Steer #7**. One instruction is sent, its field closes, and the transcript stays read-only; no second chat opens. See the [link contract and interaction checks](assistant/delegation-transcripts.md) and the [clickable prototype](assistant/delegation-transcripts.html).
+
+## Assistant slash commands
+
+Assistant mode registers these commands in `src/agent/commands.zig` (all available without spending a model turn for routine control):
+
+| Command | Action |
+| --- | --- |
+| `/delegate <goal>` | Start a background delegation |
+| `/work` (`Ctrl+W`) | Open the grouped delegation Work inspector |
+| `/open <#N\|id>` | Inspect a delegation, wake packet, or loop transcript |
+| `/steer <#N\|id> <instruction>` | Revise an armed wake or steer a running delegation or loop |
+| `/answer <#N\|id> <response>` | Answer a pending decision or approval on a delegation |
+| `/done <#N\|id>` | Accept and mark a finished delegation handled |
+| `/cancel <#N\|id>` | Cancel a delegation or loop, or disarm a wake |
+| `/recap [space\|global]` | Summarize where you left off for an Area, project, or globally |
+| `/area ...`, `/areas`, `/project ...` | Manage ongoing Assistant Areas (Spaces) and pinned projects |
+| `/wake ...`, `/handoff <goal>`, `/loop ...` | Schedule wakes/watch probes, run fresh-context handoffs, or start Hat Loops (see [Wakes & Loops](wakes-and-loops.md)) |
 
 ## Interaction checks
 

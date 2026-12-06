@@ -1,0 +1,852 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Simplex Agent — One-fold terminal coding agent in Zig</title>
+  <meta name="description" content="A one-fold terminal coding agent written in Zig around the Bitter Lesson: QuickJS codemode sandbox, lossless CRC32 JSONL event journal, cross-repo Assistant mode, scheduled wakes, deterministic backpressure gates, and Ralph Hat Loops.">
+  <meta name="theme-color" content="#080b10">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div id="copy-status" class="sr-only" aria-live="polite"></div>
+
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="brand" href="#quickstart" aria-label="Simplex Agent home">
+        <span class="brand-mark" aria-hidden="true">λ</span>
+        <span>simplex-agent</span>
+      </a>
+
+      <nav id="primary-nav" class="nav-links" aria-label="Primary sections">
+        <a href="#quickstart" class="active">Quick Start</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#codemode">Codemode</a>
+        <a href="#assistant">Assistant</a>
+        <a href="#wakes-loops">Wakes &amp; Loops</a>
+        <a href="#journal">Journal</a>
+        <a href="#rex-docs">Rex &amp; Docs</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="btn btn-sm" href="https://github.com/mikeyobrien/simplex-agent" target="_blank" rel="noopener noreferrer">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+        <button id="menu-toggle" class="menu-toggle" type="button" aria-expanded="false" aria-controls="primary-nav" aria-label="Toggle navigation menu">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="20" y2="17"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- 1. Hero & Quick Start -->
+    <section id="quickstart" class="hero">
+      <div class="container">
+        <div class="hero-eyebrow">
+          <span>Bitter-Lesson Harness</span>
+          <span aria-hidden="true">·</span>
+          <span>Zig 0.17.1 + QuickJS</span>
+        </div>
+
+        <h1>One-fold terminal coding agent built to scale with compute.</h1>
+        <p class="hero-lead">
+          <em>Simplex</em> (Latin for &ldquo;one-fold&rdquo;) replaces sprawling tool schemas with two model-facing tools
+          (<code>codemode</code> and <code>park</code>), a ~300-word base prompt, an embedded QuickJS sandbox,
+          one lossless CRC32 event journal, and a cross-repo Assistant control plane for isolated workers, scheduled wakes,
+          deterministic backpressure gates, and Ralph Hat Loops.
+        </p>
+
+        <div class="hero-cta">
+          <a class="btn btn-primary" href="#quickstart-tabs">Get Started</a>
+          <a class="btn" href="https://github.com/mikeyobrien/simplex-agent" target="_blank" rel="noopener noreferrer">View Repository</a>
+          <a class="btn" href="https://github.com/mikeyobrien/simplex-agent/blob/main/benchmarks/terminal-bench-2.1/README.md" target="_blank" rel="noopener noreferrer">Terminal-Bench 2.1 Results</a>
+        </div>
+
+        <div class="stat-strip" aria-label="Key benchmarks and design invariants">
+          <div class="stat-card">
+            <div class="stat-value emerald">59.77% (52/87)</div>
+            <div class="stat-label">#1 of 20 harnesses on Terminal-Bench 2.1 (strict 1.0&times; timeouts, 0 integrity violations)</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value accent">2 Tools</div>
+            <div class="stat-label"><code>codemode</code> + <code>park</code> with ~300-word base prompt &amp; lazy MCP discovery</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value">4 Backends</div>
+            <div class="stat-label">Bedrock (ConverseStream + Mantle), OpenAI-compat, ChatGPT OAuth, ACP (<code>agy</code>)</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value">1 Binary</div>
+            <div class="stat-label">Native Zig TUI, QuickJS runtime, CRC32 JSONL journal, and OS wake runner</div>
+          </div>
+        </div>
+
+        <div id="quickstart-tabs" class="tabs-shell" data-tabs>
+          <div class="tablist" role="tablist" aria-label="Quick Start and Provider Setup">
+            <button class="tab-btn" role="tab" id="tab-install" aria-controls="panel-install" aria-selected="true" tabindex="0">Install Script</button>
+            <button class="tab-btn" role="tab" id="tab-source" aria-controls="panel-source" aria-selected="false" tabindex="-1">Build from Source</button>
+            <button class="tab-btn" role="tab" id="tab-bedrock" aria-controls="panel-bedrock" aria-selected="false" tabindex="-1">Bedrock</button>
+            <button class="tab-btn" role="tab" id="tab-openai" aria-controls="panel-openai" aria-selected="false" tabindex="-1">OpenAI / Local</button>
+            <button class="tab-btn" role="tab" id="tab-chatgpt" aria-controls="panel-chatgpt" aria-selected="false" tabindex="-1">ChatGPT OAuth</button>
+            <button class="tab-btn" role="tab" id="tab-acp" aria-controls="panel-acp" aria-selected="false" tabindex="-1">ACP (agy)</button>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-install" aria-labelledby="tab-install">
+            <p class="panel-note">Install the latest prebuilt binary (macOS arm64/amd64, Linux arm64/amd64) with SHA-256 verification, then launch repo-local or cross-repo Assistant mode.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>sh — install &amp; run</span>
+                <button class="copy-btn" type="button" data-copy-target="code-install" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-install">curl -fsSL https://raw.githubusercontent.com/mikeyobrien/simplex-agent/main/install.sh | sh
+
+# Repo-local interactive TUI
+simplex-agent
+
+# Cross-repo Assistant with Work rail, delegations, wakes, and loops
+simplex-agent assistant
+
+# Single-turn headless run
+simplex-agent -p "summarize git status"</code></pre>
+            </div>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-source" aria-labelledby="tab-source" hidden>
+            <p class="panel-note">Requires Zig 0.17.1. Dependencies are pinned in <code>build.zig.zon</code>; the compiled binary is written to <code>zig-out/bin/simplex-agent</code>.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>sh — build, lint, test</span>
+                <button class="copy-btn" type="button" data-copy-target="code-source" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-source">git clone https://github.com/mikeyobrien/simplex-agent.git
+cd simplex-agent
+
+zig build lint-check
+zig build test
+zig build
+./zig-out/bin/simplex-agent</code></pre>
+            </div>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-bedrock" aria-labelledby="tab-bedrock" hidden>
+            <p class="panel-note">Unified provider covering Bedrock Runtime (<code>ConverseStream</code>: Claude, Nova, Llama, cross-region profiles) and Bedrock Mantle (open-weight models). Uses <code>AWS_BEARER_TOKEN_BEDROCK</code> or standard AWS IAM/CLI SigV4 credentials.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>sh — Amazon Bedrock</span>
+                <button class="copy-btn" type="button" data-copy-target="code-bedrock" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-bedrock">export AWS_REGION=us-east-1
+export AWS_BEARER_TOKEN_BEDROCK=your-bedrock-api-key   # or aws login / AWS_PROFILE
+simplex-agent --model bedrock/us.anthropic.claude-sonnet-4-6
+
+# Inside the TUI:
+# /models bedrock
+# /model bedrock/&lt;model-id&gt;</code></pre>
+            </div>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-openai" aria-labelledby="tab-openai" hidden>
+            <p class="panel-note">Works with OpenAI directly or any OpenAI-compatible HTTP server (vLLM, Ollama, OpenRouter) via <code>POST /v1/chat/completions</code>.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>sh — OpenAI &amp; local endpoints</span>
+                <button class="copy-btn" type="button" data-copy-target="code-openai" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-openai"># OpenAI API (defaults to https://api.openai.com/v1 when OPENAI_API_KEY is set)
+export OPENAI_API_KEY=your-api-key
+simplex-agent
+
+# Local vLLM / Ollama server
+export SIMPLEX_BASE_URL=http://localhost:8000/v1
+export SIMPLEX_MODEL=openai/your-model-name
+simplex-agent</code></pre>
+            </div>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-chatgpt" aria-labelledby="tab-chatgpt" hidden>
+            <p class="panel-note">Authenticate with ChatGPT OAuth via CLI or <code>/login</code> inside the TUI using the Responses adapter.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>sh — ChatGPT OAuth</span>
+                <button class="copy-btn" type="button" data-copy-target="code-chatgpt" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-chatgpt">simplex-agent login        # or /login inside the TUI (use --no-browser over SSH)
+simplex-agent --model chatgpt/gpt-6.2-sol
+simplex-agent status       # inspect credential status</code></pre>
+            </div>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-acp" aria-labelledby="tab-acp" hidden>
+            <p class="panel-note">Runs Simplex as a TUI frontend for an external ACP agent while routing tools through <code>simplex-agent mcp serve</code>. Also supported for Assistant workers on <code>shared</code>, <code>readonly</code>, and <code>worktree</code> boundaries.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>sh — ACP frontend &amp; MCP bridge</span>
+                <button class="copy-btn" type="button" data-copy-target="code-acp" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-acp">simplex-agent --model agy/gemini-4-neon   # override binary via SIMPLEX_AGY_BIN
+simplex-agent assistant --model agy/gemini-4-neon
+
+# Standalone stdio MCP bridge (codemode, recall, proxied MCPs)
+simplex-agent mcp serve</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Architecture & Modules -->
+    <section id="architecture" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Architecture &amp; Modules</div>
+          <h2>Single Zig process, strict host boundaries, durable state</h2>
+          <p class="section-desc">
+            Models never touch the OS directly and assistant prose is never executed. Every structured tool call crosses
+            a Zig host boundary, appends durably to a CRC32 JSONL log before execution, and routes side effects through an
+            explicit workspace or container <code>ToolContext</code>.
+          </p>
+        </div>
+
+        <div class="diagram-card" role="region" aria-label="Simplex Agent system architecture diagram">
+          <svg viewBox="0 0 980 340" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="arch-title arch-desc">
+            <title id="arch-title">Simplex Agent Architecture</title>
+            <desc id="arch-desc">Single Zig process connecting the Terminal UI and Option D Work Rail to the Turn Loop, four model providers, the QuickJS Codemode sandbox, Zig host functions, append-only CRC32 event journal, and Assistant isolated workers.</desc>
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#4f6482"/>
+              </marker>
+            </defs>
+
+            <!-- Column 1: TUI -->
+            <rect x="16" y="24" width="200" height="292" rx="12" fill="#0f1520" stroke="#32435c"/>
+            <text x="32" y="50" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="11" font-weight="700">TERMINAL UI (src/tui/)</text>
+            <rect x="30" y="66" width="172" height="58" rx="8" fill="#141d2b" stroke="#26354a"/>
+            <text x="42" y="88" fill="#e6edf5" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="600">CodeShape Prose</text>
+            <text x="42" y="108" fill="#98a6b8" font-family="ui-monospace, monospace" font-size="11">codeshape · calm · cards</text>
+
+            <rect x="30" y="138" width="172" height="72" rx="8" fill="#141d2b" stroke="#26354a"/>
+            <text x="42" y="160" fill="#e6edf5" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="600">Option D Work Rail</text>
+            <text x="42" y="179" fill="#98a6b8" font-family="ui-monospace, monospace" font-size="11">side_rail · Ctrl+B / Ctrl+W</text>
+            <text x="42" y="197" fill="#34d399" font-family="ui-monospace, monospace" font-size="10">Needs You · Wakes · Loops</text>
+
+            <rect x="30" y="224" width="172" height="76" rx="8" fill="#141d2b" stroke="#26354a"/>
+            <text x="42" y="246" fill="#e6edf5" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="600">Composer &amp; Slash Menu</text>
+            <text x="42" y="266" fill="#98a6b8" font-family="ui-monospace, monospace" font-size="11">/wake /handoff /loop /mcp</text>
+            <text x="42" y="284" fill="#98a6b8" font-family="ui-monospace, monospace" font-size="11">Clipboard images (Kitty)</text>
+
+            <!-- Column 2: Turn Loop + Providers -->
+            <rect x="256" y="24" width="224" height="148" rx="12" fill="#0f1520" stroke="#38bdf8" stroke-opacity="0.65"/>
+            <text x="272" y="50" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="11" font-weight="700">AGENT LOOP (src/agent/)</text>
+            <text x="272" y="74" fill="#e6edf5" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="600">turn_worker + turn_policy</text>
+            <text x="272" y="96" fill="#98a6b8" font-family="ui-monospace, monospace" font-size="11">• LoopGuard (no step cap)</text>
+            <text x="272" y="116" fill="#98a6b8" font-family="ui-monospace, monospace" font-size="11">• Proactive/overflow compact</text>
+            <text x="272" y="136" fill="#98a6b8" font-family="ui-monospace, monospace" font-size="11">• Tools: codemode + park</text>
+            <text x="272" y="156" fill="#98a6b8" font-family="ui-monospace, monospace" font-size="11">• BlockStreamBuffer</text>
+
+            <rect x="256" y="192" width="224" height="124" rx="12" fill="#0f1520" stroke="#32435c"/>
+            <text x="272" y="218" fill="#a78bfa" font-family="ui-monospace, monospace" font-size="11" font-weight="700">PROVIDERS (src/providers/)</text>
+            <text x="272" y="242" fill="#e6edf5" font-family="ui-monospace, monospace" font-size="11">bedrock  ConverseStream/Mantle</text>
+            <text x="272" y="262" fill="#e6edf5" font-family="ui-monospace, monospace" font-size="11">openai   Chat Completions HTTP</text>
+            <text x="272" y="282" fill="#e6edf5" font-family="ui-monospace, monospace" font-size="11">chatgpt  OAuth Responses</text>
+            <text x="272" y="302" fill="#e6edf5" font-family="ui-monospace, monospace" font-size="11">agy      ACP + mcp serve</text>
+
+            <!-- Column 3: QuickJS Sandbox -->
+            <rect x="520" y="24" width="206" height="292" rx="12" fill="#0f1520" stroke="#34d399" stroke-opacity="0.65"/>
+            <text x="536" y="50" fill="#34d399" font-family="ui-monospace, monospace" font-size="11" font-weight="700">QUICKJS SANDBOX</text>
+            <text x="536" y="70" fill="#98a6b8" font-family="ui-monospace, monospace" font-size="10">qjs_shim.c · codemode.zig</text>
+
+            <rect x="534" y="84" width="178" height="44" rx="7" fill="#141d2b" stroke="#26354a"/>
+            <text x="546" y="103" fill="#e6edf5" font-family="ui-monospace, monospace" font-size="11">bash() + jobs.*</text>
+            <text x="546" y="120" fill="#738297" font-family="ui-monospace, monospace" font-size="10">async · Promise.all · stdin</text>
+
+            <rect x="534" y="138" width="178" height="40" rx="7" fill="#141d2b" stroke="#26354a"/>
+            <text x="546" y="162" fill="#e6edf5" font-family="ui-monospace, monospace" font-size="11">readFile / writeFile</text>
+
+            <rect x="534" y="188" width="178" height="44" rx="7" fill="#141d2b" stroke="#26354a"/>
+            <text x="546" y="207" fill="#e6edf5" font-family="ui-monospace, monospace" font-size="11">recall() + mcp.*</text>
+            <text x="546" y="224" fill="#738297" font-family="ui-monospace, monospace" font-size="10">BM25 · lazy schemas/resources</text>
+
+            <rect x="534" y="242" width="178" height="58" rx="7" fill="#141d2b" stroke="#26354a"/>
+            <text x="546" y="262" fill="#e6edf5" font-family="ui-monospace, monospace" font-size="11">delegate.*</text>
+            <text x="546" y="279" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="10">start · wake · handoff · loop</text>
+            <text x="546" y="293" fill="#738297" font-family="ui-monospace, monospace" font-size="10">steer · emit · finish · split</text>
+
+            <!-- Column 4: Journal & Assistant -->
+            <rect x="764" y="24" width="200" height="134" rx="12" fill="#0f1520" stroke="#32435c"/>
+            <text x="780" y="50" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="11" font-weight="700">EVENT JOURNAL</text>
+            <text x="780" y="72" fill="#e6edf5" font-family="ui-monospace, monospace" font-size="11">event_log · record_codec</text>
+            <text x="780" y="92" fill="#e6edf5" font-family="ui-monospace, monospace" font-size="11">fork · recall · stats</text>
+            <text x="780" y="114" fill="#98a6b8" font-family="ui-monospace, monospace" font-size="10">.simplex/sessions/*.jsonl</text>
+            <text x="780" y="132" fill="#98a6b8" font-family="ui-monospace, monospace" font-size="10">.simplex/blobs/&lt;sha256&gt;</text>
+
+            <rect x="764" y="176" width="200" height="140" rx="12" fill="#0f1520" stroke="#f59e0b" stroke-opacity="0.6"/>
+            <text x="780" y="202" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="11" font-weight="700">ASSISTANT WORKERS</text>
+            <text x="780" y="224" fill="#e6edf5" font-family="ui-monospace, monospace" font-size="11">store · runner · gates</text>
+            <text x="780" y="244" fill="#e6edf5" font-family="ui-monospace, monospace" font-size="11">worker_context · os_timer</text>
+            <text x="780" y="266" fill="#98a6b8" font-family="ui-monospace, monospace" font-size="10">worktree · container · agy</text>
+            <text x="780" y="286" fill="#98a6b8" font-family="ui-monospace, monospace" font-size="10">delegations.jsonl (v2/v3)</text>
+            <text x="780" y="304" fill="#34d399" font-family="ui-monospace, monospace" font-size="10">launchd / systemd timers</text>
+
+            <!-- Connectors -->
+            <line x1="216" y1="98" x2="254" y2="98" stroke="#4f6482" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+            <line x1="368" y1="172" x2="368" y2="190" stroke="#4f6482" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+            <line x1="480" y1="98" x2="518" y2="98" stroke="#4f6482" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+            <line x1="726" y1="104" x2="762" y2="104" stroke="#4f6482" stroke-width="1.6" marker-end="url(#arrow)"/>
+            <line x1="726" y1="256" x2="762" y2="256" stroke="#4f6482" stroke-width="1.6" marker-end="url(#arrow)"/>
+          </svg>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Module</th>
+                <th>Responsibility</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>src/agent/turn_policy.zig</code></td>
+                <td>Allocation-free <code>LoopGuard</code> (1-cycle repeats, 2-cycle oscillations, JS error streaks), proactive/overflow history compaction, empty-reply retries, and <code>BlockStreamBuffer</code>.</td>
+              </tr>
+              <tr>
+                <td><code>src/assistant/worker_context.zig</code></td>
+                <td>Worker system prompt assembly, untrusted JSON framing (<code>appendUntrustedJson</code>), watch-probe and soft-budget evidence formatting, and plain-reply hat action parsing.</td>
+              </tr>
+              <tr>
+                <td><code>src/journal/record_codec.zig</code></td>
+                <td>CRC32-prefixed JSONL line encoding, end-to-end verification, and streaming file scan (64 MiB max payload, 128 KiB read chunks).</td>
+              </tr>
+              <tr>
+                <td><code>src/journal/fork.zig</code></td>
+                <td>Latest-session fork snapshot loader (<code>loadLatestSessionFork</code>) reconstructing prior conversation entries cleanly across restarts or forks.</td>
+              </tr>
+              <tr>
+                <td><code>src/assistant/acp_worker.zig</code></td>
+                <td>Bounded <code>agy</code> ACP worker sessions for <code>shared</code>, <code>readonly</code>, and <code>worktree</code> boundaries with pinned <code>(model, effort)</code> and a job-scoped MCP bridge.</td>
+              </tr>
+              <tr>
+                <td><code>src/assistant/gates.zig</code> &amp; <code>loop_presets.zig</code></td>
+                <td>Deterministic shell backpressure gates outside the LLM, built-in Hat Loop presets (<code>code-assist</code>, <code>review</code>, <code>research</code>, <code>soak</code>), and <code>ralph_import.zig</code> for <code>ralph.yml</code>.</td>
+              </tr>
+              <tr>
+                <td><code>src/assistant/os_timer.zig</code></td>
+                <td>Headless OS wake execution (<code>simplex-agent wake --due</code>) and user timer lifecycle (<code>install-timer</code> / <code>uninstall-timer</code> for <code>launchd</code> and <code>systemd</code>).</td>
+              </tr>
+              <tr>
+                <td><code>src/codeshape/</code>, <code>src/mcp/</code>, <code>src/tui/</code></td>
+                <td>Clause-shaped prose renderer + syntax highlighting, lazy stdio/HTTP MCP manager + <code>mcp serve</code>, TUI composer, slash menu, Option D Work rail (<code>side_rail.zig</code>), and inspector (<code>delegation_ui.zig</code>).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. QuickJS Codemode Sandbox -->
+    <section id="codemode" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">QuickJS Codemode Sandbox</div>
+          <h2>Compose commands, branch on output, return only signal</h2>
+          <p class="section-desc">
+            Scripts execute as async function bodies in a fresh QuickJS context (<code>src/quickjs/qjs_shim.c</code>,
+            <code>src/agent/codemode.zig</code>) with zero direct OS or network access. Async host calls
+            (<code>bash</code>, <code>recall</code>, <code>mcp.*</code>) return Promises for <code>Promise.all</code>
+            concurrency; synchronous helpers (<code>jobs.*</code>, <code>readFile</code>, <code>writeFile</code>,
+            <code>delegate.*</code>) return immediately.
+          </p>
+        </div>
+
+        <div class="tabs-shell" data-tabs>
+          <div class="tablist" role="tablist" aria-label="QuickJS Codemode examples">
+            <button class="tab-btn" role="tab" id="tab-cm-bash" aria-controls="panel-cm-bash" aria-selected="true" tabindex="0">Bash + Promise.all</button>
+            <button class="tab-btn" role="tab" id="tab-cm-jobs" aria-controls="panel-cm-jobs" aria-selected="false" tabindex="-1">Background Jobs</button>
+            <button class="tab-btn" role="tab" id="tab-cm-files" aria-controls="panel-cm-files" aria-selected="false" tabindex="-1">readFile / writeFile</button>
+            <button class="tab-btn" role="tab" id="tab-cm-recall" aria-controls="panel-cm-recall" aria-selected="false" tabindex="-1">Journal Recall</button>
+            <button class="tab-btn" role="tab" id="tab-cm-mcp" aria-controls="panel-cm-mcp" aria-selected="false" tabindex="-1">Lazy MCP</button>
+            <button class="tab-btn" role="tab" id="tab-cm-delegate" aria-controls="panel-cm-delegate" aria-selected="false" tabindex="-1">delegate.*</button>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-cm-bash" aria-labelledby="tab-cm-bash">
+            <p class="panel-note">Run read-only probes in parallel, branch on exit codes, and keep large logs out of the model context (outputs &gt; 32 KiB spill losslessly to <code>.simplex/blobs/&lt;sha256&gt;</code>).</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>js — codemode script</span>
+                <button class="copy-btn" type="button" data-copy-target="code-cm-bash" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-cm-bash">const [diff, lint, test] = await Promise.all([
+  bash("git diff --stat"),
+  bash("zig build lint-check"),
+  bash("zig build test"),
+]);
+
+return {
+  diff: diff.stdout.trim(),
+  lintOk: lint.exitCode === 0,
+  testOk: test.exitCode === 0,
+  failureTail: test.exitCode === 0 ? "" : test.stderr.slice(-1200),
+};</code></pre>
+            </div>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-cm-jobs" aria-labelledby="tab-cm-jobs" hidden>
+            <p class="panel-note">Start long-running processes in the background, stream tails, send stdin, and terminate process groups cleanly across codemode calls in the same turn.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>js — background job lifecycle</span>
+                <button class="copy-btn" type="button" data-copy-target="code-cm-jobs" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-cm-jobs">const started = await bash("python3 -m http.server 8123", { background: true });
+await bash("sleep 0.2");
+
+const probe = await bash("curl -fsS http://127.0.0.1:8123/");
+const tail = jobs.tail(started.jobId, 4096);
+jobs.kill(started.jobId);
+
+return { status: probe.exitCode, serverLog: tail.stderr };</code></pre>
+            </div>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-cm-files" aria-labelledby="tab-cm-files" hidden>
+            <p class="panel-note">Direct UTF-8 reads and writes route through the active workspace or container <code>ToolContext</code> with zero shell-quoting hazards.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>js — direct file helpers</span>
+                <button class="copy-btn" type="button" data-copy-target="code-cm-files" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-cm-files">const cfg = JSON.parse(readFile(".simplex/config.json"));
+cfg.layout = "calm";
+writeFile(".simplex/config.json", JSON.stringify(cfg, null, 2) + "\n");
+
+return { updated: true, layout: cfg.layout };</code></pre>
+            </div>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-cm-recall" aria-labelledby="tab-cm-recall" hidden>
+            <p class="panel-note">Search raw workspace session history via code-aware BM25 (splitting <code>camelCase</code> and <code>snake_case</code>) with optional lineage filtering and zero write-time summarization.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>js — workspace journal recall</span>
+                <button class="copy-btn" type="button" data-copy-target="code-cm-recall" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-cm-recall">const hits = await recall("bedrock sigv4", 5);
+const lineageHits = await recall("validator findings", 3, {
+  lineage_root_id: "dlg_22",
+});
+
+return {
+  workspaceMatches: hits.map((h) => ({ session: h.sessionId, score: h.score })),
+  lineageCount: lineageHits.length,
+};</code></pre>
+            </div>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-cm-mcp" aria-labelledby="tab-cm-mcp" hidden>
+            <p class="panel-note">Discover configured MCP servers, search cached tool descriptions, inspect one schema, and call tools or read resources on demand—keeping unused schemas out of the prompt.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>js — lazy MCP discovery</span>
+                <button class="copy-btn" type="button" data-copy-target="code-cm-mcp" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-cm-mcp">const servers = await mcp.servers();
+const matches = await mcp.search("issues", { limit: 3 });
+const schema = await mcp.describe(matches[0].server, matches[0].tool);
+const resources = await mcp.resources(matches[0].server);
+const result = await mcp.call(matches[0].server, matches[0].tool, { state: "open" });
+
+return { serverCount: servers.length, schema, resourceCount: resources.length, result };</code></pre>
+            </div>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-cm-delegate" aria-labelledby="tab-cm-delegate" hidden>
+            <p class="panel-note">In Assistant mode, foreground and worker scripts use <code>delegate.*</code> to inspect models, dispatch isolated workers, arm wakes, hand off fresh context, or emit hat-loop events.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>js — Assistant orchestration API</span>
+                <button class="copy-btn" type="button" data-copy-target="code-cm-delegate" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-cm-delegate">// Foreground: inspect available worker models &amp; start an isolated worktree job
+const catalog = delegate.models();
+const job = delegate.start({
+  title: "Refactor parser",
+  goal: "Extract token validation and verify with zig build test",
+  isolation: "worktree",
+  gates: [{ name: "tests", cmd: "zig build test" }],
+});
+
+// Worker side: report milestones, fan out, ask approval, or emit hat events
+delegate.progress("Validation tests passing");
+delegate.emit("build.ready", { summary: "Updated parser and tests" });</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Assistant Mode (Worktrees & Containers) -->
+    <section id="assistant" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Simplex Assistant</div>
+          <h2>One foreground conversation, isolated background workers across repos</h2>
+          <p class="section-desc">
+            Launch <code>simplex-agent assistant</code> to keep one continuous conversation and one durable Work queue
+            under <code>~/.simplex/assistant/</code> while dispatching workers into explicit repositories, managed Git
+            worktrees, local containers, or bounded <code>agy</code> ACP sessions.
+          </p>
+        </div>
+
+        <div class="grid-3" style="margin-bottom: 1.35rem;">
+          <div class="card">
+            <h3>Option D Work Rail</h3>
+            <p>Docks on the left at <strong>98 cols</strong> and expands at <strong>118 cols</strong> to show <em>Needs You</em>, active progress, armed wakes/loops, and recent outcomes. Hides when idle.</p>
+            <div class="pill-row">
+              <span class="pill cyan">Ctrl+B pin/collapse</span>
+              <span class="pill cyan">Ctrl+W inspector</span>
+              <span class="pill">Esc quick peek</span>
+            </div>
+          </div>
+          <div class="card">
+            <h3>Role-Scoped <code>AGENTS.md</code></h3>
+            <p>Assistant loads global + personal instructions (never launch-dir noise). Workers load target repo layers via <code>worker_context.zig</code> and never inherit Assistant&rsquo;s personal rules.</p>
+            <div class="pill-row">
+              <span class="pill emerald">SIMPLEX_AGENTS_FILE</span>
+              <span class="pill emerald">SIMPLEX_WORKER_AGENTS_FILE</span>
+            </div>
+          </div>
+          <div class="card">
+            <h3><code>agy</code> ACP Workers</h3>
+            <p>Shipped in <code>src/assistant/acp_worker.zig</code> with pinned <code>(model, effort)</code> and a job-scoped <code>mcp serve</code> bridge. Never silently downgrades boundaries.</p>
+            <div class="pill-row">
+              <span class="pill violet">shared · readonly · worktree</span>
+              <span class="pill amber">container = native only</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Boundary</th>
+                <th>Execution Runtime</th>
+                <th>Enforcement &amp; Evidence</th>
+                <th>Backends</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong><code>shared</code></strong></td>
+                <td>Target checkout directory</td>
+                <td>Runs directly in the target repo; shares working tree with user.</td>
+                <td>Native &amp; <code>agy</code> ACP</td>
+              </tr>
+              <tr>
+                <td><strong><code>readonly</code></strong></td>
+                <td>Target checkout directory</td>
+                <td>Advisory read-only contract (explicitly flagged as <code>advisory</code>); ideal for Planner, Validator, and Review hats.</td>
+                <td>Native &amp; <code>agy</code> ACP</td>
+              </tr>
+              <tr>
+                <td><strong><code>worktree</code></strong></td>
+                <td>Managed Git worktree under <code>~/.simplex/assistant/worktrees/&lt;dlg_id&gt;/</code></td>
+                <td>Isolated branch at pinned <code>baseCommit</code>; unexported changes are preserved by default on teardown.</td>
+                <td>Native &amp; <code>agy</code> ACP</td>
+              </tr>
+              <tr>
+                <td><strong><code>container</code></strong></td>
+                <td>Named profile in global <code>config.json</code> (Podman / Docker CLI)</td>
+                <td>No host bind-mounts, no host env forwarding, <code>network: "none"</code> by default; exports verified Git packs &amp; patches (up to 16 MiB) into Assistant blobs.</td>
+                <td>Native only</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. Scheduled Wakes, Backpressure Gates & Ralph Hat Loops -->
+    <section id="wakes-loops" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Wakes, Gates &amp; Loops</div>
+          <h2>Time-aware automation with deterministic backpressure</h2>
+          <p class="section-desc">
+            Every armed timer, watch probe, completion gate, and multi-hat workflow lives in the same CRC32
+            <code>delegations.jsonl</code> control plane—visible in the Work rail with pre-fire steering, runaway caps,
+            and advisory authority tagging (a wake can never escalate into user approval).
+          </p>
+        </div>
+
+        <div class="tabs-shell" data-tabs>
+          <div class="tablist" role="tablist" aria-label="Wakes, Gates, Loops, and OS Timers">
+            <button class="tab-btn" role="tab" id="tab-wl-wakes" aria-controls="panel-wl-wakes" aria-selected="true" tabindex="0">Scheduled Wakes</button>
+            <button class="tab-btn" role="tab" id="tab-wl-gates" aria-controls="panel-wl-gates" aria-selected="false" tabindex="-1">Backpressure Gates</button>
+            <button class="tab-btn" role="tab" id="tab-wl-loops" aria-controls="panel-wl-loops" aria-selected="false" tabindex="-1">Ralph Hat Loops</button>
+            <button class="tab-btn" role="tab" id="tab-wl-timers" aria-controls="panel-wl-timers" aria-selected="false" tabindex="-1">OS Wake Timers</button>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-wl-wakes" aria-labelledby="tab-wl-wakes">
+            <p class="panel-note">Seven wake modes share one schema: wall-clock timers, dependency barriers (<code>all</code>/<code>any</code>), zero-token shell watch probes, zero-delay fresh-context handoffs, soft budget alarms, tiered soak ladders (<code>+5m &rarr; +30m &rarr; +2h</code>), and idle-aware wakes.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>slash commands &amp; codemode — wakes and handoffs</span>
+                <button class="copy-btn" type="button" data-copy-target="code-wl-wakes" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-wl-wakes"># Assistant TUI slash commands (zero model tokens)
+/wake 15m check CI status and summarize failures
+/wake 09:00 morning PR triage
+/wake watch --cmd "gh pr checks 42" report when CI settles
+/wake watch 30s "curl -sf http://localhost:8080/health" -- verify staging rollout
+/wake list
+/wake now #9
+/wake snooze #9 30m
+/wake drop #9
+/handoff continue migration from .simplex/handoff-state.md</code></pre>
+            </div>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-wl-gates" aria-labelledby="tab-wl-gates" hidden>
+            <p class="panel-note">Deterministic shell checks run outside the LLM inside the job&rsquo;s attached <code>ToolContext</code> before <code>delegate.finish()</code> or <code>delegate.emit()</code> is accepted. Failed gates feed bounded output directly back to the worker with zero foreground interruption.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>js — deterministic completion backpressure gates</span>
+                <button class="copy-btn" type="button" data-copy-target="code-wl-gates" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-wl-gates">delegate.start({
+  title: "Fix journal recovery edge case",
+  goal: "Handle truncated tail records cleanly and keep all tests passing",
+  isolation: "worktree",
+  maxGateRetries: 3,
+  gates: [
+    { name: "lint",  cmd: "zig build lint-check" },
+    { name: "tests", cmd: "zig build test" },
+    { name: "build", cmd: "zig build" },
+  ],
+});</code></pre>
+            </div>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-wl-loops" aria-labelledby="tab-wl-loops" hidden>
+            <p class="panel-note">Event-driven multi-hat pipelines with per-hat isolation boundaries, model/thinking pinning, shared handoff files, built-in presets (<code>code-assist</code>, <code>review</code>, <code>research</code>, <code>soak</code>), and explicit-confirmation <code>ralph.yml</code> import.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>slash commands &amp; codemode — Hat Loops</span>
+                <button class="copy-btn" type="button" data-copy-target="code-wl-loops" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-wl-loops"># Built-in presets in Assistant TUI
+/loop presets
+/loop code-assist Implement structured export and verify tests
+/loop review Audit auth token refresh paths
+/loop research Compare SQLite WAL vs JSONL scan throughput
+/loop import ./ralph.yml --confirm-gates
+
+# Programmatic start from codemode
+delegate.loop({
+  preset: "code-assist",
+  goal: "Update docs and create GitHub Pages site",
+  caps: { maxIterations: 8, maxRuntimeMs: 3600000 },
+});</code></pre>
+            </div>
+          </div>
+
+          <div class="tabpanel" role="tabpanel" id="panel-wl-timers" aria-labelledby="tab-wl-timers" hidden>
+            <p class="panel-note"><code>src/assistant/os_timer.zig</code> runs due wakes even when the TUI is closed by installing a native user timer (<code>launchd</code> on macOS, <code>systemd --user</code> on Linux) that acquires <code>scheduler.lock</code> safely.</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>sh — OS-triggered wake CLI</span>
+                <button class="copy-btn" type="button" data-copy-target="code-wl-timers" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-wl-timers"># Run any overdue wakes once headlessly
+simplex-agent wake --due
+
+# Install native OS user timer (default 60s interval)
+simplex-agent wake install-timer --interval 60
+
+# Inspect / remove OS wake timer
+simplex-agent wake uninstall-timer</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. Event Journal & Recall -->
+    <section id="journal" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Event Journal &amp; Recall</div>
+          <h2>Lossless CRC32 JSONL storage with zero write-time summarization</h2>
+          <p class="section-desc">
+            Every session owns one append-only file under <code>.simplex/sessions/&lt;uuidv7&gt;.jsonl</code> with
+            content-addressed blobs in <code>.simplex/blobs/&lt;sha256&gt;</code>. Raw records stay directly greppable
+            with standard UNIX tools while enforcing strict durability and crash recovery.
+          </p>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <h3>Durable Codec &amp; Recovery</h3>
+            <p><code>src/journal/record_codec.zig</code> prefixes every JSONL record with an inline <code>crc32</code> checksum (<code>schema_version = 3</code>). Interrupted tail writes truncate cleanly without moving prior offsets; mid-log corruption halts recovery explicitly.</p>
+            <ul class="card-list">
+              <li>Per-session exclusive writer lock (concurrent sessions never block)</li>
+              <li>Startup <code>workspaceUnknownBashCalls</code> flags incomplete shell calls without auto-retrying</li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <h3>Lossless Blobs &amp; Fork Loader</h3>
+            <p>Outputs larger than 32 KiB or containing non-UTF-8 bytes stream directly to <code>.simplex/blobs/&lt;sha256&gt;</code> in O(32 KiB) memory, keeping inline JSON previews bounded and valid UTF-8.</p>
+            <ul class="card-list">
+              <li><code>src/journal/fork.zig</code> loads clean latest-session snapshots</li>
+              <li>Attached clipboard images also store exact bytes under <code>.simplex/blobs/</code></li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <h3>BM25 + Hybrid Recall</h3>
+            <p><code>src/journal/recall.zig</code> searches raw sessions offline with code-aware BM25 (splitting <code>camelCase</code>/<code>snake_case</code>), structured filters, strict abstention, and optional <code>/embeddings</code> hybrid RRF boost.</p>
+            <ul class="card-list">
+              <li><code>/recall &lt;query&gt;</code> in the TUI or <code>await recall(...)</code> in codemode</li>
+              <li><code>/hotspots</code> and <code>/stats [session|project|global]</code> for read-only telemetry</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. Rex Integration & Documentation Hub -->
+    <section id="rex-docs" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Rex Integration &amp; Documentation</div>
+          <h2>Resilient terminal reload &amp; deep-dive repository docs</h2>
+          <p class="section-desc">
+            Simplex integrates with the Rex terminal for split-pane file navigation and safe in-place binary reloads
+            without dropping scrollback, focus, or scheduler locks.
+          </p>
+        </div>
+
+        <div class="grid-2" style="margin-bottom: 1.6rem;">
+          <div class="card">
+            <h3>Safe In-Place Reload in Rex</h3>
+            <p><code>scripts/rex-reload-simplex.lua</code> replaces a running <code>simplex-agent</code> binary in the same shell-backed Rex block while preserving safety invariants:</p>
+            <ul class="card-list">
+              <li>Waits for active turns (<code>Working</code> indicator) to settle before sending <code>/quit</code>.</li>
+              <li>Retries <code>Enter</code> if <code>/quit</code> was buffered in the composer while a turn wound down.</li>
+              <li>Tolerates transient shell <code>precmd</code> children and verifies old PID exit before launch.</li>
+              <li>Never force-kills with <code>SIGTERM</code>, preserving journal flushes and <code>scheduler.lock</code> cleanup.</li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <h3>Reload Command &amp; Workflow</h3>
+            <p style="margin-bottom: 0.85rem;">Build your changes, then reload the target Rex pane cleanly or bind <code>reload_simplex</code> in <code>~/.config/rex/init.lua</code>:</p>
+            <div class="code-block">
+              <div class="code-header">
+                <span>sh — Rex in-place reload</span>
+                <button class="copy-btn" type="button" data-copy-target="code-rex-reload" data-label="Copy">Copy</button>
+              </div>
+              <pre><code id="code-rex-reload">zig build
+rex do scripts/rex-reload-simplex.lua block=&lt;id&gt; bin=./zig-out/bin/simplex-agent</code></pre>
+            </div>
+            <div class="pill-row">
+              <a class="pill cyan" href="https://github.com/mikeyobrien/simplex-agent/blob/main/docs/rex-reload.md" target="_blank" rel="noopener noreferrer">docs/rex-reload.md</a>
+              <a class="pill" href="https://github.com/mikeyobrien/simplex-agent/blob/main/docs/rex-integration.md" target="_blank" rel="noopener noreferrer">docs/rex-integration.md</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="doc-grid" aria-label="Repository documentation links">
+          <a class="doc-card" href="https://github.com/mikeyobrien/simplex-agent/blob/main/README.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-path">README.md</span>
+            <span class="doc-title">Project Overview &amp; CLI Reference</span>
+            <span class="doc-desc">Install, providers, Assistant quickstart, slash commands, skills, and benchmarks.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mikeyobrien/simplex-agent/blob/main/VISION.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-path">VISION.md</span>
+            <span class="doc-title">Project Vision</span>
+            <span class="doc-desc">Why one-fold design scales with compute across Native and ACP modes.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mikeyobrien/simplex-agent/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-path">docs/architecture.md</span>
+            <span class="doc-title">Architecture &amp; Module Map</span>
+            <span class="doc-desc">Core durability invariants, QuickJS host functions, and Zig module layout.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mikeyobrien/simplex-agent/blob/main/docs/assistant-mode.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-path">docs/assistant-mode.md</span>
+            <span class="doc-title">Assistant Mode &amp; Work Rail</span>
+            <span class="doc-desc">Attention-first Option D rail, delegation routing, steering, and transcript links.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mikeyobrien/simplex-agent/blob/main/docs/assistant-and-isolation.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-path">docs/assistant-and-isolation.md</span>
+            <span class="doc-title">Isolation Boundaries &amp; ACP Workers</span>
+            <span class="doc-desc">Role-scoped AGENTS.md, worktrees, container profiles, concurrency, and agy workers.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mikeyobrien/simplex-agent/blob/main/docs/wakes-and-loops.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-path">docs/wakes-and-loops.md</span>
+            <span class="doc-title">Wakes, Backpressure Gates &amp; Loops</span>
+            <span class="doc-desc">7 wake modes, zero-token probes, Ralph Hat Loops, ralph.yml import, and OS timers.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mikeyobrien/simplex-agent/blob/main/docs/mcp.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-path">docs/mcp.md</span>
+            <span class="doc-title">Lazy MCP Integration</span>
+            <span class="doc-desc">On-demand MCP discovery inside codemode and stdio simplex-agent mcp serve.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mikeyobrien/simplex-agent/blob/main/docs/codeshape.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-path">docs/codeshape.md</span>
+            <span class="doc-title">CodeShape Prose Renderer</span>
+            <span class="doc-desc">Clause-shaped terminal typography designed to protect human attention.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mikeyobrien/simplex-agent/blob/main/docs/loop-guard.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-path">docs/loop-guard.md</span>
+            <span class="doc-title">Loop Guard &amp; Turn Policy</span>
+            <span class="doc-desc">Why Simplex avoids fixed step caps and catches doom loops in turn_policy.zig.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mikeyobrien/simplex-agent/blob/main/docs/recall-efficiency.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-path">docs/recall-efficiency.md</span>
+            <span class="doc-title">Recall Efficiency</span>
+            <span class="doc-desc">Structured journal filters and bounded reads in src/journal/recall.zig.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mikeyobrien/simplex-agent/blob/main/docs/rex-reload.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-path">docs/rex-reload.md</span>
+            <span class="doc-title">Rex In-Place Reload</span>
+            <span class="doc-desc">Safe reload script, resilience guarantees, and ~/.config/rex/init.lua action.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mikeyobrien/simplex-agent/blob/main/benchmarks/terminal-bench-2.1/README.md" target="_blank" rel="noopener noreferrer">
+            <span class="doc-path">benchmarks/terminal-bench-2.1/</span>
+            <span class="doc-title">Terminal-Bench 2.1 Evaluation</span>
+            <span class="doc-desc">Full 87-task methodology, per-task results.json, and Harbor adapter.</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-row">
+      <div>
+        <strong>simplex-agent</strong> &middot; MIT License &middot; Written in Zig 0.17.1 &middot; Zero-CDN static documentation site
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/mikeyobrien/simplex-agent" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/mikeyobrien/simplex-agent/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/mikeyobrien/simplex-agent/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">Architecture</a>
+        <a href="https://github.com/mikeyobrien/simplex-agent/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

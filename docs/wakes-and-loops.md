@@ -1,10 +1,10 @@
 # Scheduled Wakes, Fresh-Context Handoffs, Backpressure Gates & Hat Loops
 
-**Status:** Proposed design (v1 in-process scheduler + v2 OS-triggered wake sharing one schema).
+**Status:** Shipped (v1 in-process scheduler, v2 OS-triggered wakes via `simplex-agent wake --due` / `install-timer`, deterministic backpressure gates, and Ralph Hat Loops sharing one backward-compatible schema).
 
 Simplex Assistant already separates the live foreground conversation from background delegated workers (`src/assistant/store.zig`, `src/assistant/runner.zig`), pins per-worker `(model, effort)` and isolation boundaries (`src/assistant/isolation.zig`, `src/assistant/tool_context.zig`), and surfaces active work in the Option D left Work rail (`src/tui/side_rail.zig`).
 
-This design extends that single control plane (`~/.simplex/assistant/delegations.jsonl`) with four interlocking capabilities:
+Assistant extends that single control plane (`~/.simplex/assistant/delegations.jsonl`) with four interlocking capabilities:
 
 1. **Scheduled wakes & deterministic probes** — timers, dependency barriers, zero-token watch probes, soft budget alarms, tiered soak ladders, and idle/return-to-desk handoffs.
 2. **Fresh-context handoffs** — intentional zero-delay phase compaction via self-contained handoff packets with full lineage across `/open` and `recall()`.
@@ -495,7 +495,7 @@ Simplex stays honest about process liveness (consistent with `ExecutionLocation.
 
 ---
 
-## 7. Proposed Codemode API & Slash Commands
+## 7. Codemode API & Slash Commands
 
 ### 7.1 Codemode JS API (`src/quickjs/qjs_shim.c`, `src/agent/codemode.zig`, `src/assistant/runner.zig`)
 
@@ -600,7 +600,7 @@ All new commands follow Simplex's strict hyphen-separated naming convention (no 
 | `/wake list` | — | Print armed timers, watch probes, barriers, ladders, and overdue wakes with countdowns. |
 | `/wake now` | `<#N\|id>` | Fire a scheduled, watching, or overdue wake immediately. |
 | `/wake snooze` | `<#N\|id> <duration>` | Push back a scheduled or overdue wake (e.g., `/wake snooze #9 30m`). |
-| `/wake watch` | `<interval> <cmd> -- <goal>` | Arm a zero-token deterministic watch probe (e.g., `/wake watch 30s "gh pr checks 42" -- report CI status`). |
+| `/wake watch` | `--cmd "<cmd>" <goal>` or `<interval> <cmd> -- <goal>` | Arm a zero-token deterministic watch probe (default 30s with `--cmd`, minimum 5s with explicit interval; e.g., `/wake watch 30s "gh pr checks 42" -- report CI status`). |
 | `/wake drop` | `<#N\|id>` | Drop an overdue or scheduled wake (clean alias to `/cancel`). |
 | `/handoff` | `<goal>` | Zero-delay fresh-context handoff (`inMs: 0, fresh: true`) summarizing current context into a compact packet. |
 | `/loop` | `<preset> <goal>` | Start a built-in Hat Loop (`code-assist`, `review`, `research`, `soak`). |
@@ -612,15 +612,15 @@ All new commands follow Simplex's strict hyphen-separated naming convention (no 
 
 ---
 
-## 8. File Map & Incremental Implementation Plan
+## 8. File Map & Verification
 
-| Layer | Existing Files Extended | New Files |
+| Layer | Core Files | Dedicated Wakes / Loops Modules |
 |---|---|---|
-| **Store & Schema** | `src/assistant/store.zig`, `src/journal/event_log.zig`, `src/journal/recall.zig` | — |
-| **Runner, Probes, Gates & Loops** | `src/assistant/runner.zig`, `src/assistant/tool_context.zig`, `src/assistant/container_tools.zig` | `src/assistant/gates.zig`, `src/assistant/loop_presets.zig`, `src/assistant/ralph_import.zig` |
+| **Store & Schema** | `src/assistant/store.zig`, `src/journal/event_log.zig`, `src/journal/recall.zig` | `src/assistant/wake_types.zig`, `src/assistant/workflow_options.zig` |
+| **Runner, Probes, Gates & Loops** | `src/assistant/runner.zig`, `src/assistant/tool_context.zig`, `src/assistant/container_tools.zig` | `src/assistant/worker_context.zig`, `src/assistant/gates.zig`, `src/assistant/loop_presets.zig`, `src/assistant/ralph_import.zig` |
 | **Codemode & Slash Commands** | `src/quickjs/qjs_shim.c`, `src/agent/codemode.zig`, `src/agent/commands.zig`, `src/agent/turn_worker.zig` | — |
 | **TUI Work Rail & Inspector** | `src/tui/side_rail.zig`, `src/tui/delegation_ui.zig`, `src/tui/app.zig`, `src/main.zig` | — |
-| **v2 OS Wake CLI** | `src/cli.zig`, `src/main.zig` | `src/assistant/os_timer.zig` |
+| **v2 OS Wake CLI & Tests** | `src/cli.zig`, `src/main.zig` | `src/assistant/os_timer.zig`, `src/wake_cli_test.zig` |
 
 ### Behavior-Focused Verification Strategy
 Every milestone step is verified through observable behavior with fakes (no tautological assertions):

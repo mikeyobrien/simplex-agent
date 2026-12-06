@@ -1,9 +1,9 @@
 # Reload Simplex in a Rex pane
 
 Build or install the replacement first (`zig build` for the worktree binary).
-Run this from the checkout, targeting a **local, shell-backed** Rex block with
+Run [scripts/rex-reload-simplex.lua](../scripts/rex-reload-simplex.lua) from the checkout, targeting a **local, shell-backed** Rex block with
 Simplex running in the foreground. Leave Simplex idle at an **empty composer**
-with no overlay open, and do not type into the pane during the reload.
+with no overlay open, and do not type into the pane during the reload. See also [Rex Integration](rex-integration.md).
 
 ```sh
 rex do scripts/rex-reload-simplex.lua block=<id> bin=./zig-out/bin/simplex-agent
@@ -39,6 +39,15 @@ The command is entered into the existing shell after shutdown. Rex does not
 replace the block, move focus, or clear scrollback. The result reports
 `old_pid` and `launch_sent`; use `rex capture -b <id>` to check the replacement
 actually started (e.g. after changing flags or environment).
+
+## Reload resilience
+
+`scripts/rex-reload-simplex.lua` guards against race conditions during in-place reloads:
+
+- **Active-turn settlement:** inspects the pane for a running turn (`Working` indicator) and waits for it to become idle before sending `/quit`.
+- **Buffered `/quit` retry:** if `/quit` lands in the composer while a turn is still winding down, retries `Enter` once the turn settles instead of sending duplicate commands.
+- **Transient shell `precmd` tolerance:** waits for the old `simplex-agent` PID to exit and tolerates short-lived shell prompt/`precmd` child processes while the shell regains the foreground.
+- **Clean shutdown only:** never falls back to `SIGTERM` or launches a second instance on timeout, preserving Simplex's journal flush and scheduler lock cleanup.
 
 ## Optional `init.lua` action
 

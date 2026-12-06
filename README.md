@@ -3,6 +3,7 @@
 [![CI](https://github.com/mikeyobrien/simplex-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/mikeyobrien/simplex-agent/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/mikeyobrien/simplex-agent)](https://github.com/mikeyobrien/simplex-agent/releases)
 [![License](https://img.shields.io/github/license/mikeyobrien/simplex-agent)](LICENSE)
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-0ea5e9)](https://mikeyobrien.github.io/simplex-agent/)
 
 A one-fold terminal coding agent written in Zig, built around Rich Sutton's [Bitter Lesson](http://www.incompleteideas.net/IncIdeas/BitterLesson.html).
 
@@ -15,13 +16,15 @@ The Bitter Lesson observes that general methods scale with compute while hand-en
 
 ## Why one-fold
 
-1. **Code mode, two tools, ~300-word prompt.** Out of the box, Simplex exposes just two tools (`codemode` and `park`) and a ~300-word base system prompt (plus your workspace's `AGENTS.md`). Inside `codemode`, the model writes code in an embedded JavaScript sandbox with `bash(command)`, `recall(query, limit)`, and lazy `mcp.{servers, search, describe, call}` discovery. It composes commands, branches on output, and returns only what matters in one turn. Assistant prose is never executed.
+1. **Code mode, two tools, ~300-word prompt.** Out of the box, Simplex exposes just two tools (`codemode` and `park`) and a ~300-word base system prompt (plus your workspace's `AGENTS.md`). Inside `codemode`, the model writes JavaScript in an embedded QuickJS sandbox with `bash(command, opts?)`, background `jobs.{list, status, tail, send, kill}`, direct `readFile` / `writeFile`, `recall(query, limit?, opts?)`, lazy `mcp.{servers, search, describe, call, resources, readResource}` discovery, and (in Assistant mode) `delegate.*` orchestration APIs. It composes commands, runs async host calls concurrently via `Promise.all`, branches on output, and returns only what matters in one turn. Assistant prose is never executed.
 
    ```js
    // Search workspace history, inspect changes, and return stderr only on failure
-   const prior = recall("bedrock sigv4", 3);
-   const diff = bash("git diff --stat");
-   const check = bash("zig build test");
+   const [prior, diff] = await Promise.all([
+     recall("bedrock sigv4", 3),
+     bash("git diff --stat"),
+   ]);
+   const check = await bash("zig build test");
    return {
      priorCount: prior.length,
      diff: diff.stdout,
@@ -117,11 +120,17 @@ Use `jobs.list()` and `jobs.status(jobId)` to inspect jobs. `jobs.tail(jobId, by
 ## Usage
 
 ```sh
-simplex-agent                                      # Interactive TUI
+simplex-agent                                      # Interactive TUI (repo-local)
+simplex-agent assistant [chat flags]               # Cross-repo Assistant with Work rail & delegations
 simplex-agent -p "summarize git status"            # Single-turn headless run
 simplex-agent -m bedrock/<model-id>                # Explicit provider and model
 simplex-agent --effort high                        # none|minimal|low|medium|high|max
 simplex-agent --layout calm                        # plain|clauses|codeshape|calm
+simplex-agent wake --due                           # Fire overdue OS-scheduled wakes headlessly
+simplex-agent wake install-timer                   # Install OS wake timer (launchd / systemd)
+simplex-agent wake uninstall-timer                 # Remove installed OS wake timer
+simplex-agent area <list|show|new|add|rm> [...]    # Manage Assistant Areas (Spaces)
+simplex-agent project <list|show|add|rm> [...]     # Pin, unpin, or list Assistant projects
 simplex-agent mcp serve                            # Expose Simplex codemode & recall over stdio MCP
 simplex-agent config                               # Inspect or edit .simplex/config.json
 simplex-agent --help                               # Full CLI and environment reference
@@ -137,7 +146,9 @@ Assistant's foreground workspace defaults to its state directory. To use a dedic
 
 The launch directory is the default delegation target. In `delegate.start({ title, goal, cwd, isolation })`, use an absolute `cwd` or a path relative to the launch directory to target another repo. Workers load the shared global instructions and target checkout's repo and subdirectory layers, not Assistant's personal instructions or explicit extra. A worker-specific extra can be set with `SIMPLEX_WORKER_AGENTS_FILE`. With `isolation: "worktree"`, the worker reads instructions from the managed checkout it runs in. **Work** docks on the left at 98 columns and expands at 118 columns to show Needs You, live progress, and recent outcomes. It hides when no work is active or waiting on you. Use `Ctrl+B` to pin or collapse it, or `Ctrl+W` to open the full Work inspector at any width. Click a job in the wide rail for a quick peek; `Esc` closes it without losing your draft. The full inspector shows repository names when work spans multiple repositories.
 
-Plain `simplex-agent` remains repo-local. See [Assistant & Isolation Boundaries](docs/assistant-and-isolation.md) for the role and workspace model.
+Assistant also ships with **Scheduled Wakes** (wall-clock timers, dependency barriers, zero-token watch probes, soft budget alarms, and soak ladders), **Deterministic Backpressure Gates** (shell checks enforced outside the LLM before completion), **Ralph Hat Loops** (`code-assist`, `review`, `research`, `soak`, plus `ralph.yml` import), **OS wake timers** (`simplex-agent wake --due` / `install-timer`), **local container profiles** (`podman`/`docker`), and **`agy` ACP workers** (`shared`, `readonly`, and `worktree` boundaries with pinned model/effort and a worker-scoped MCP bridge).
+
+Plain `simplex-agent` remains repo-local. See [Assistant Mode](docs/assistant-mode.md), [Assistant & Isolation Boundaries](docs/assistant-and-isolation.md), and [Scheduled Wakes, Backpressure Gates & Hat Loops](docs/wakes-and-loops.md).
 
 ### Sending images
 
@@ -165,12 +176,13 @@ In Assistant mode, these commands also work without a model turn:
 | Command | Action |
 | --- | --- |
 | `/wake 15m <goal>`, `/wake 09:00 <goal>`, `/wake list` | Schedule a wake or list armed and overdue wakes; clock times use local time |
-| `/wake watch --cmd "<cmd>" <goal>` | Arm a shell probe that wakes on change (30-second interval) |
+| `/wake watch --cmd "<cmd>" <goal>` / `/wake watch <interval> <cmd> -- <goal>` | Arm a zero-token shell probe that wakes on change (default 30s, minimum 5s) |
 | `/wake now #N`, `/wake snooze #N 30m`, `/wake drop #N` | Fire, delay, or disarm a wake |
 | `/handoff <goal>` | Schedule an immediate fresh-context worker handoff |
 | `/loop presets`, `/loop <preset> <goal>` | Inspect or start a loop (for example, `code-assist` or `review`) |
 | `/loop import <path> [--confirm-gates]` | Preview a Ralph workflow; imported shell gates require explicit confirmation |
-| `/open #N`, `/steer #N <instruction>`, `/cancel #N` | Inspect, revise, or cancel a delegation, wake, or loop |
+| `/work`, `/recap [space\|global]` | Open the grouped Work inspector (`Ctrl+W`) or recap an Area/project |
+| `/open #N`, `/steer #N <instruction>`, `/answer #N <reply>`, `/done #N`, `/cancel #N` | Inspect, revise, answer, accept, or cancel a delegation, wake, or loop |
 
 Type `/` at the start of the composer to open the command picker. Keep typing to filter, and use ↑/↓ (or Ctrl+P/Ctrl+N) to choose a command. Tab inserts it with a trailing space so you can add arguments; Enter completes and runs it under the usual submission rules. Esc closes the picker without changing the draft or cancelling a running turn.
 
@@ -194,12 +206,18 @@ See [benchmarks/terminal-bench-2.1/README.md](benchmarks/terminal-bench-2.1/READ
 
 | Document | Topic |
 | --- | --- |
+| [Documentation Site](https://mikeyobrien.github.io/simplex-agent/) | Interactive overview, Quick Start, architecture, and workflow reference |
 | [VISION.md](VISION.md) | Native and ACP execution modes |
-| [docs/architecture.md](docs/architecture.md) | Process boundaries and core invariants |
+| [docs/architecture.md](docs/architecture.md) | Process boundaries, host APIs, module map, and core invariants |
+| [docs/assistant-mode.md](docs/assistant-mode.md) | Assistant mode, Work rail, delegations, and transcript inspection |
+| [docs/assistant-and-isolation.md](docs/assistant-and-isolation.md) | Role-scoped `AGENTS.md`, isolation boundaries, container profiles, and ACP workers |
+| [docs/wakes-and-loops.md](docs/wakes-and-loops.md) | Scheduled wakes, fresh handoffs, backpressure gates, hat loops, and OS timers |
 | [docs/codeshape.md](docs/codeshape.md) | CodeShape terminal prose renderer |
 | [docs/mcp.md](docs/mcp.md) | Lazy MCP discovery inside `codemode` |
-| [docs/loop-guard.md](docs/loop-guard.md) | Why Simplex avoids fixed step caps |
+| [docs/loop-guard.md](docs/loop-guard.md) | Why Simplex avoids fixed step caps (`src/agent/turn_policy.zig`) |
 | [docs/recall-efficiency.md](docs/recall-efficiency.md) | Journal search and bounded reads |
+| [docs/rex-integration.md](docs/rex-integration.md) | Rex terminal split-pane file link integration |
+| [docs/rex-reload.md](docs/rex-reload.md) | Safe in-place Simplex reload inside a Rex pane |
 | [docs/eval.md](docs/eval.md) | Local harness evaluation |
 | [benchmarks/terminal-bench-2.1/README.md](benchmarks/terminal-bench-2.1/README.md) | Full 87-task Terminal-Bench 2.1 evaluation & Harbor adapter |
 

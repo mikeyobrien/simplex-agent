@@ -18,7 +18,7 @@ However, unbounded native `codemode` execution exposes a distinct failure mode w
 3. **Zero false positives on legitimate polling or retries** where the command stays identical but the observed output changes (e.g., waiting for a build or test server).
 4. **Nudge before abort.** Give the model a chance to recover with a concise, actionable hint before terminating the turn.
 5. **Optional hard budget for headless/eval runs** (`--max-steps` / `SIMPLEX_MAX_STEPS`), defaulting to unlimited.
-6. **Minimal state and zero heap churn.** Fixed-size stack ring buffer inside `ActiveTurn.runLoop` (`src/agent/turn_worker.zig`).
+6. **Minimal state and zero heap churn.** Fixed-size stack ring buffer implemented in `src/agent/turn_policy.zig` and owned by `ActiveTurn.runLoop` (`src/agent/turn_worker.zig`).
 
 ## Architecture
 
@@ -26,7 +26,7 @@ Loop protection is split into two orthogonal layers: a **repetition guard** (alw
 
 ### Layer 1: Repetition & Error-Streak Guard (`LoopGuard`)
 
-Add a small, allocation-free `LoopGuard` struct owned by `ActiveTurn.runLoop` in `src/agent/turn_worker.zig` (once `Session.finishTurn` is removed per `TASKS.md`, `runLoop` is the single native turn loop).
+The allocation-free `LoopGuard`, `StepSig`, and `GuardAction` types—alongside proactive/overflow compaction and empty-reply retry policy—live in [src/agent/turn_policy.zig](../src/agent/turn_policy.zig) and are driven by `ActiveTurn.runLoop` in [src/agent/turn_worker.zig](../src/agent/turn_worker.zig).
 
 #### Fingerprinting
 

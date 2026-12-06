@@ -1,57 +1,97 @@
 # simplex architecture
 
-The proposed design uses one Zig process to host the terminal chat, the agent loop, an embedded QuickJS runtime, and a purpose-built append-only event log. The terminal is the entry point. The model runs behind a configurable HTTP endpoint. The model sees one named tool, `codemode`. Scripts can use two host functions: `bash` and `recall`. See the [project vision](../VISION.md).
+Simplex uses a single Zig process to host the terminal UI, the agent loop, an embedded QuickJS codemode runtime, lazy MCP discovery, cross-repo Assistant orchestration, and a purpose-built append-only CRC32 event journal. The terminal is the entry point; models run behind configurable providers, see two structured tools (`codemode` and `park`), and execute workspace actions exclusively through QuickJS host APIs. See the [project vision](../VISION.md).
 
 ## Architecture invariants
 
-- **The chat model drives the agent loop directly.** At each step the configured model either answers the user or calls the named `codemode` tool. Only structured tool calls can request execution; assistant text cannot. Zig durably records each accepted model reply before acting on it. Replay reads those recorded replies and their outcomes without invoking the model or running the tools again.
-- **An acknowledged append is durable.** Each session owns one append-only JSONL file (`.simplex/sessions/<uuidv7>.jsonl`) with an exclusive writer lock, so multiple sessions can run concurrently in the same workspace without contention. `append(event)` returns success only after writing the complete checksummed JSON line and completing the platform’s durable flush, including any directory updates needed to make a newly created log recoverable. A write or flush error propagates to the caller.
+- **The chat model drives the agent loop directly.** At each step the configured model either answers the user or calls a structured tool (`codemode` or `park`). Only structured tool calls can request execution; assistant prose cannot. Zig durably records each accepted model reply before acting on it. Replay reads those recorded replies and their outcomes without invoking the model or running tools again.
+- **An acknowledged append is durable.** Each session owns one append-only JSONL file (`.simplex/sessions/<uuidv7>.jsonl`) with an exclusive writer lock, so multiple sessions can run concurrently in the same workspace without contention. `append(event)` returns success only after writing the complete checksummed JSON line and completing the platform's durable flush, including any directory updates needed to make a newly created log recoverable. A write or flush error propagates to the caller.
 - **Recovery preserves order.** After a crash or power loss, every acknowledged event is recoverable at its original byte offset. An interrupted final append (missing its trailing `\n`) leaves earlier records intact and is truncated before accepting new appends. Corruption within any terminated record (bad CRC32, malformed JSON, or invalid causal link) stops recovery with an error. A complete event can survive even if its caller never received the acknowledgment.
-- **Bash execution is bracketed by durable events and captured losslessly.** The agent acknowledges the call record before starting the command and acknowledges its linked result record before returning the result. Outputs larger than 32 KiB or containing non-UTF-8 bytes are spilled losslessly to content-addressed files under `.simplex/blobs/<sha256>` while keeping inline JSON previews valid UTF-8 and bounded to 32 KiB. On recovery, a call without a result in an inactive session has an unknown outcome. The command may already have changed the workspace. Recovery reports the session ID and original call offset for inspection and never automatically retries it. This is not an exactly-once guarantee for shell effects: inspect the workspace before deliberately issuing a new command.
+- **Tool execution is bracketed by durable events and captured losslessly.** The agent acknowledges call records (`bash_call`, `mcp_call`, `recall_call`) before starting execution and acknowledges their linked result records before returning results. Outputs larger than 32 KiB or containing non-UTF-8 bytes are spilled losslessly to content-addressed files under `.simplex/blobs/<sha256>` while keeping inline JSON previews valid UTF-8 and bounded to 32 KiB. On recovery, a call without a result in an inactive session has an unknown outcome. Recovery reports the session ID and original call offset for inspection and never automatically retries it.
 - **Search indexes are rebuildable.** Raw per-session JSONL logs and `.simplex/blobs/` are the source of truth with zero write-time summarization or compression. Any index can lag or be rebuilt from recorded events without changing their offsets or delaying append acknowledgment.
 
-## Chat model and embeddings
+## Providers and execution backends
 
-The chat model receives the current conversation, including previous tool results. A response with no tool calls is an answer. A response with exactly one structured `codemode` call requests execution. The tool’s JSON arguments are `{ "code": "<JavaScript source>" }`: `code` is a required, non-blank string, with no other fields. Use the existing provider function-tool interface so the contract works with both OpenAI-compatible Chat Completions and the ChatGPT Responses adapter.
+Simplex supports four provider backends through a unified `provider/model` selection model (`src/providers/provider.zig`):
 
-For OpenAI-compatible providers, send messages, tool definitions, and tool results to the `POST /v1/chat/completions` endpoint. Configure the server’s base URL, including `/v1`, the model name it serves, and an optional bearer token. For example, a local Ollama server uses `http://localhost:11434/v1`. Both Ollama and vLLM support this interface. [Ollama compatibility](https://docs.ollama.com/api/openai-compatibility) · [vLLM compatibility](https://docs.vllm.ai/en/latest/serving/openai_compatible_server/)
+| Provider | Backend | Transport / Auth |
+| --- | --- | --- |
+| `bedrock` | `src/providers/bedrock_provider.zig` | Amazon Bedrock Runtime (`ConverseStream`) and Bedrock Mantle (OpenAI-compatible open-weight models) merged in `/models`. Uses `AWS_BEARER_TOKEN_BEDROCK` or AWS IAM/CLI credentials via SigV4. |
+| `openai` | `src/providers/openai_compat.zig` | OpenAI API and OpenAI-compatible HTTP servers (vLLM, Ollama, OpenRouter, etc.) via `POST /v1/chat/completions`. [Ollama compatibility](https://docs.ollama.com/api/openai-compatibility) · [vLLM compatibility](https://docs.vllm.ai/en/latest/serving/openai_compatible_server/) |
+| `chatgpt` | `src/providers/chatgpt_provider.zig` + `chatgpt_oauth.zig` | ChatGPT OAuth Responses adapter (`simplex-agent login` / `/login`). |
+| `agy` | `src/acp/` + `src/assistant/acp_worker.zig` | External ACP agent frontend routing execution through `simplex-agent mcp serve`; also supported as Assistant delegated workers on `shared`, `readonly`, and `worktree` boundaries. |
 
-For optional semantic hybrid boost, send embedding requests to `/embeddings` under the same base URL. Configure the embedding model separately and allow its base URL to be overridden so chat and embeddings can run on different machines. Lexical and structured recall over raw JSONL logs works offline with no embedding server.
+For optional semantic hybrid boost in `recall()`, embedding requests go to `/embeddings` with configurable model and base URL. Lexical and structured recall over raw JSONL logs works offline with no embedding server.
 
-## Agent loop
+## Model-facing tools & agent loop
 
-1. When the user presses Enter, Zig appends the message to the event log and sends the current session’s conversation to the chat endpoint.
-2. Wait for the provider’s complete reply before validating or dispatching calls; a streaming transport may assemble deltas but must not execute them. A reply with no tool calls is displayed in one update once durable, using the default [CodeShape prose layout](codeshape.md). Tags, fenced examples, and other assistant text never request execution. Optional prose alongside a tool call is not an execution input.
-3. Validate the whole set of calls before any script starts. Reject an unknown name, invalid arguments, or more than one call without executing any of them. Send a validation error for each rejected call if its ID can be unambiguously correlated. If an ID is missing, empty, duplicated in the reply, or already used in the turn, stop with an invalid-response error rather than guessing which call a result belongs to.
-4. Zig records the accepted reply and execution, then runs `code` as a function body in a fresh QuickJS context. The script can inspect host results, branch, and make more calls. The sandbox has no direct filesystem or network access; effects go through the host functions. Persist the script’s return value or execution error before sending it as a tool result under the original provider call ID. For example, a script can return just the first error from a long build output. A required log write failure stops the turn; do not offer the model an automatic retry.
-5. The loop continues until the model answers. The terminal handles one turn at a time. Ctrl-C cancels active work, including the running shell process group.
+The chat model receives the conversation history and two tool definitions (`src/agent/tools.zig`):
 
-## JavaScript host functions
-
-Both functions are synchronous from JavaScript. Only `bash` is required for the bootstrap; `recall` follows. Zig owns the subprocesses, HTTP requests, and storage.
-
-| Call | Behavior |
+| Tool | Purpose |
 | --- | --- |
-| `bash(command)` | Run `bash -c` in the workspace with the invoking user’s permissions. Each call starts a fresh shell and returns `{exit_code, stdout, stderr, stdout_bytes, stderr_bytes, stdout_truncated, stderr_truncated}` plus `stdout_blob`/`stderr_blob` whenever output exceeds 32 KiB or contains non-UTF-8 bytes so nothing is ever lost. |
-| `recall(query, limit = 5)` | Search earlier events across all workspace sessions using code-aware lexical BM25 + structured filters (and optional hybrid dense embeddings when configured), with turn/window zoom-in and lossless blob reads. |
+| `codemode` | Executes a JavaScript function body (`{ "code": "<JS source>" }`) in a fresh QuickJS sandbox with controlled host globals. |
+| `park` | Records a short status note or parks follow-up context without running side effects. |
 
-## Event log and recall
+Turn execution (`src/agent/turn_worker.zig` + `src/agent/turn_policy.zig`):
 
-Keep one append-only JSONL file per session under the Git-ignored `.simplex/sessions/<uuidv7>.jsonl` directory, with content-addressed lossless blobs under `.simplex/blobs/<sha256>`. Each launch (and `/clear`) creates a fresh UUIDv7 session file so multiple `simplex-agent` instances can run concurrently in the same repository without lock contention. Every line is a valid UTF-8 JSON object with an inline `"crc32"` field (`schema_version = 3`), making the raw log directly searchable with `rg`, `jq`, `python3`, or SQLite via `bash` while retaining strict end-to-end corruption detection. Store event text independently of the terminal’s display buffers. The Bash runner streams outputs larger than 32 KiB (or containing non-UTF-8 bytes) directly to `.simplex/blobs/<sha256>` with O(32 KiB) memory and links `stdout_blob`/`stderr_blob` and exact byte counts in `bash_result`. The log is local and can contain sensitive prompts, commands, and captured output.
+1. When the user submits a prompt, Zig appends it to the event log and sends the conversation to the active provider.
+2. Wait for the provider's complete reply before validating or dispatching tool calls; streaming deltas assemble incrementally and display prose with [CodeShape](codeshape.md), never executing assistant text or fenced code blocks.
+3. Validate the full call batch before executing any script. Reject unknown tool names or malformed arguments without side effects.
+4. Zig records the accepted reply, then runs `code` in a fresh QuickJS context (`src/quickjs/qjs_shim.c`, `src/agent/codemode.zig`). The sandbox has no direct filesystem or network access; all effects cross Zig host boundaries. Persist the return value or execution error before sending the tool result under the original call ID.
+5. `src/agent/turn_policy.zig` enforces the allocation-free [LoopGuard](loop-guard.md) (1-cycle repeats, 2-cycle oscillations, JS error streaks), proactive/overflow history compaction, and empty-reply retries without imposing a fixed step cap in interactive mode.
+6. The terminal handles one foreground turn at a time; `Ctrl-C` cancels active work, including any running shell process groups. In [Assistant mode](assistant-mode.md), long-running work runs concurrently in isolated background workers.
 
-The storage API in `src/event_log.zig` uses `.simplex/sessions/<uuidv7>.jsonl`. Offsets are byte positions within the session file; `session_start` sits at offset `0` and carries workspace metadata (`session_id`, `cwd`, `provider`, `model`, `effort`, `git_branch`, `git_head`). Each writer holds an exclusive non-blocking lock only on its own session file; peer sessions open sibling files read-only without blocking. After a write or flush error a writer marks `needs_recovery` and refuses further appends. On startup, `workspaceUnknownBashCalls` probes inactive session files with a non-blocking shared lock (skipping live peers) and reports unresolved `bash_call` session IDs and offsets for inspection without running commands. Until codemode lands, the terminal records the existing provider-native Bash and parking replies as `tool_calls`. Store the model name, reply kind, exact reply text, reasoning, token usage, elapsed time, and structured tool calls. Link each execution to its reply, the script result to that execution, and each Bash result to its call, with inherited `turn_id` and monotonic `seq`. The terminal shows reply text only after the complete reply has been logged, and stops the turn if a required write fails.
+## QuickJS host functions
 
-`src/recall.zig` implements Bitter-Lesson-native retrieval over `.simplex/sessions/*.jsonl` with zero write-time summarization: code-aware lexical BM25 (splitting `camelCase` and `snake_case`), structured filters (`session_id`, `exclude_session_id`, `kind`, `git_branch`, `after_ms`, `before_ms`), strict abstention on misses, and full-fidelity zoom-in (`readWindow`, `readTurn`, and `readBashOutput` resolving `.simplex/blobs/<sha256>`). An optional `Embedder` hook supports hybrid dense RRF fusion with a strict cosine floor when `/embeddings` is configured, degrading cleanly to lexical BM25 when offline. Recall calls and results are excluded from indexing so retrieving an event never duplicates or poisons future searches. Users can also query workspace history directly via `/recall [query]`.
+Scripts run as async function bodies inside QuickJS. Async host functions return Promises and support concurrent execution via `Promise.all` with synchronized journal appends; synchronous host functions return values directly.
+
+| Call | Sync / Async | Behavior |
+| --- | --- | --- |
+| `bash(command, opts?)` | Async | Run `bash -c` in the attached workspace/runtime. Supports `{ background, waitMs, timeoutMs, idleTimeoutMs, stdin }`. Returns `{ exitCode, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob?, stderrBlob? }` (or `{ jobId, ... }` when backgrounded). Outputs > 32 KiB or non-UTF-8 spill losslessly to `.simplex/blobs/<sha256>`. |
+| `jobs.{list, status, tail, send, kill}` | Sync | Inspect, stream tail output from, send stdin to, or terminate turn-scoped background shell jobs started via `bash(..., { background: true })`. |
+| `readFile(path)` / `writeFile(path, content)` | Sync | Direct UTF-8 file read/write routed through the active workspace or container `ToolContext` without shell escaping. |
+| `recall(query, limit = 5, opts?)` | Async | Search earlier workspace session events with code-aware BM25 + structured filters (`lineage_root_id`, etc.) and optional hybrid embeddings. |
+| `mcp.{servers, search, describe, call, resources, readResource}` | Async | Lazy MCP server, tool, and resource discovery/invocation without bloating the prompt schema. See [MCP integration](mcp.md). |
+| `delegate.*` *(Assistant mode)* | Sync | Foreground and worker orchestration API: `models`, `start`, `wake`, `wakeNow`, `snooze`, `handoff`, `loop`, `list`, `open`, `steer`, `answer`, `done`, `cancel`, `status`, `progress`, `split`, `question`, `emit`, `finish`. See [Wakes & Loops](wakes-and-loops.md). |
+
+## Event log, fork recovery, and recall
+
+Each session writes one append-only JSONL file under `.simplex/sessions/<uuidv7>.jsonl` with content-addressed lossless blobs under `.simplex/blobs/<sha256>`. Every line is a valid UTF-8 JSON object prefixed with `"crc32"` (`schema_version = 3`), making logs directly inspectable with `rg`, `jq`, or Python while enforcing end-to-end CRC32 verification.
+
+- **`src/journal/record_codec.zig`** encodes, CRC32-verifies, and streaming-scans JSONL records (up to 64 MiB payload, 128 KiB read chunks).
+- **`src/journal/event_log.zig`** manages per-session exclusive writer locks, durable flushes, `needs_recovery` error gating, and `workspaceUnknownBashCalls` startup probing across inactive peer sessions.
+- **`src/journal/fork.zig`** loads the latest session snapshot (`loadLatestSessionFork`) to reconstruct prior conversation context cleanly when forking or resuming.
+- **`src/journal/recall.zig`** implements Bitter-Lesson-native retrieval over `.simplex/sessions/*.jsonl` with zero write-time summarization: code-aware lexical BM25 (splitting `camelCase` and `snake_case`), structured filters (`session_id`, `exclude_session_id`, `kind`, `git_branch`, `after_ms`, `before_ms`), strict abstention on misses, and full-fidelity zoom-in (`readWindow`, `readTurn`, `readBashOutput` resolving `.simplex/blobs/<sha256>`). Recall calls and results are excluded from indexing so retrieval never duplicates or poisons future searches. See [Recall efficiency](recall-efficiency.md).
+
+## Module map
+
+| Module / Directory | Responsibility |
+| --- | --- |
+| `src/main.zig`, `src/cli.zig`, `src/config.zig` | Entry point, CLI flags/subcommands (`assistant`, `wake`, `area`, `project`, `mcp serve`, `config`, `login`), layered config resolution. |
+| `src/agent/turn_worker.zig`, `src/agent/turn_policy.zig` | Native turn loop, `LoopGuard`, proactive/overflow history compaction, empty-reply retries, `BlockStreamBuffer`. |
+| `src/agent/codemode.zig`, `src/quickjs/qjs_shim.c` | Embedded QuickJS runtime, async/sync host dispatch, `bash`/`jobs`/`readFile`/`writeFile`/`recall`/`mcp`/`delegate` bindings. |
+| `src/agent/bash.zig`, `src/agent/commands.zig`, `src/agent/tools.zig` | Shell runner + background `JobScope`, slash command registry, tool definitions. |
+| `src/journal/event_log.zig`, `record_codec.zig`, `fork.zig`, `recall.zig`, `stats.zig`, `hotspots.zig` | Append-only CRC32 JSONL journal, streaming codec, latest-session fork loader, BM25/hybrid recall, read-only session telemetry and hotspot mining. |
+| `src/assistant/store.zig`, `runner.zig`, `wake_types.zig`, `workflow_options.zig` | Cross-repo Assistant durable store (`delegations.jsonl`, schema v2/v3), worker scheduler, wake triggers, and option parsers. |
+| `src/assistant/worker_context.zig` | Worker system prompt assembly, untrusted JSON framing, watch-probe and soft-budget evidence formatting, plain-reply hat action parsing. |
+| `src/assistant/isolation.zig`, `container_boundary.zig`, `container_tools.zig`, `tool_context.zig` | Isolation boundaries (`shared`, `readonly`, `worktree`, `container`) and runtime-attached `ToolContext`. |
+| `src/assistant/acp_worker.zig` | Bounded `agy` ACP worker execution for `shared`, `readonly`, and `worktree` boundaries with pinned model/effort and scoped MCP bridge. |
+| `src/assistant/gates.zig`, `loop_presets.zig`, `ralph_import.zig`, `os_timer.zig` | Deterministic completion backpressure gates, Ralph-style Hat Loop presets, `ralph.yml` importer, and OS wake timers (`launchd` / `systemd`). |
+| `src/providers/`, `src/acp/` | Bedrock (`ConverseStream` + Mantle), OpenAI-compatible HTTP, ChatGPT OAuth Responses, model catalog, and ACP client/event bus. |
+| `src/mcp/` | Lazy MCP manager, stdio/HTTP transports, tool schema cache, and `simplex-agent mcp serve` stdio server. |
+| `src/codeshape/`, `src/tui/` | CodeShape clause-shaped prose renderer, syntax highlighting, TUI screen/composer, slash menu, Option D Work rail (`side_rail.zig`), and delegation inspector (`delegation_ui.zig`). |
+
+## Related documentation
+
+- [Assistant Mode](assistant-mode.md) — cross-repo foreground chat, Work rail, and transcript inspection
+- [Assistant & Isolation Boundaries](assistant-and-isolation.md) — role-scoped `AGENTS.md`, worktrees, container profiles, and ACP workers
+- [Scheduled Wakes, Backpressure Gates & Hat Loops](wakes-and-loops.md) — wake modes, gates, hat workflows, and OS timers
+- [MCP Integration](mcp.md) — lazy MCP discovery inside `codemode` and `simplex-agent mcp serve`
+- [Loop Guard](loop-guard.md) — repetition detection and compaction policy in `src/agent/turn_policy.zig`
+- [Rex Reload](rex-reload.md) & [Rex Integration](rex-integration.md) — resilient in-place reload and split-pane file navigation in Rex
 
 ## Verification
 
-- With a scripted model, return a named `codemode` call and then an answer. Verify that the tool result uses the original call ID and the log links the reply, execution, and execution result. Replay with the endpoint offline and verify the same history appears without repeating the command. If the reply append fails, verify the script never starts.
-- Return malformed arguments, duplicate call IDs, and multiple calls. Verify that validation rejects each response before any workspace change.
-- Inject write and flush failures and verify that append never reports success. Interrupt a final record, reopen the log, and verify that all previously acknowledged records replay in order at their original offsets. Corrupt a middle record and verify that recovery reports the error.
-- Fail the Bash call append and verify that the command never starts. Then interrupt a command after its side effect and before its result is recorded. Verify that restart surfaces the unknown outcome and leaves the command unexecuted on replay.
-- Delete the embedding cache, rebuild it through recall, and verify that matches still resolve to the original event offsets.
-- Drive a plain reply and a multi-step turn through the terminal with a scripted model endpoint. Verify that the completed answer appears with CodeShape prose and a verbatim Bash example. Also send ordinary answer text that contains `<codemode>` tags and verify it stays literal.
-- Run a script that branches on a failed command. Verify that the model receives the selected return value and that the log retains the captured tool result independently of the script’s return value.
-- Start a new session and recall an event from the previous one. Check workspace isolation, reuse of cached embeddings, and recovery after an embedding request fails.
-- Cancel a long-running command. Verify that its child processes exit and the terminal accepts another message.
-- Run a complete turn against a self-hosted chat model and embedding model, including a recall call.
+- Scripted-model tests verify `codemode` call correlation, durable reply/execution/result linkage, offline replay, malformed call rejection, and verbatim prose rendering (including literal `<codemode>` tags).
+- Crash-recovery tests inject write/flush failures, truncate interrupted tail lines, and verify preserved offsets, error detection on corrupt middle records, and non-retrying unknown-outcome surfacing for incomplete `bash_call` records.
+- Assistant, isolation, container, ACP worker, backpressure gate, hat loop, and OS wake CLI tests (`src/assistant/e2e_test.zig`, `src/wake_cli_test.zig`, and module unit tests) run under `zig build test`.

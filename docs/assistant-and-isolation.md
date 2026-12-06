@@ -1,6 +1,6 @@
 # Simplex Assistant & Isolation Boundaries
 
-**Status:** Locked in (clean break; no compatibility aliases or state migration).
+**Status:** Shipped (see also [Assistant Mode](assistant-mode.md) and [Scheduled Wakes, Backpressure Gates & Hat Loops](wakes-and-loops.md)).
 
 ## 1. Product Model: Simplex vs. Assistant
 
@@ -20,7 +20,7 @@
 | **Assistant foreground** | `~/.simplex/AGENTS.md` → `~/.simplex/assistant/AGENTS.md` by default (or configured `assistant.workspace` repo layers instead) → explicit extra | Launch `cwd` is captured only as the default delegation target, never as an Assistant instruction layer. |
 | **Delegated worker** | Worker-allowed global → target repo layers from attached checkout & subdir → worker extra | Never inherits the Assistant's personal `AGENTS.md`. |
 
-Set `assistant.workspace` in global `config.json` (`simplex-agent config set assistant.workspace /absolute/path`). It replaces the state directory as the foreground execution workspace, not as the journal or Work queue location. `SIMPLEX_AGENTS_FILE` (or `SIMPLEX_INSTRUCTIONS_FILE`) adds an explicit foreground layer; relative paths in Assistant mode are resolved against the foreground workspace. Workers use `SIMPLEX_WORKER_AGENTS_FILE` instead, resolving relative paths against their attached checkout and target subdirectory. `AGENTS.override.md` and `AGENTS.local.md` follow the existing layer rules.
+Set `assistant.workspace` in global `config.json` (`simplex-agent config set assistant.workspace /absolute/path`). It replaces the state directory as the foreground execution workspace, not as the journal or Work queue location. `SIMPLEX_AGENTS_FILE` (or `SIMPLEX_INSTRUCTIONS_FILE`) adds an explicit foreground layer; relative paths in Assistant mode are resolved against the foreground workspace. Workers use `SIMPLEX_WORKER_AGENTS_FILE` instead, resolving relative paths against their attached checkout and target subdirectory. `AGENTS.override.md` and `AGENTS.local.md` follow the existing layer rules. Worker system prompt loading, untrusted JSON framing, watch/soft-budget evidence formatting, and plain-reply hat action parsing are centralized in `src/assistant/worker_context.zig`.
 
 ## 3. Isolation Boundary Contract
 
@@ -100,5 +100,5 @@ Changed HEADs export a verified commit ID plus a content-addressed Git pack (the
 ## 4. Worker Model Inheritance & Overrides
 
 - **Default inheritance:** Snapshot the foreground's effective `(provider, model, effort)` at `delegate.start()` and pin it in `job_created` across retries, steers, and resumes (worker-owned provider instances—never sharing mutable foreground state). `delegate.split` children inherit their parent worker's pinned tuple.
-- **Overrides & discovery:** `delegate.start({ goal, model?, thinking? })` accepts an exact `provider/model` ID. `thinking` sets reasoning effort, not the `/thinking` display toggle. Invalid overrides fail before a job is queued; the worker never falls back to another provider or model. Use `delegate.models({ provider? })` to list models available to workers and the effort options their backends can send. `agy` workers are not available yet; when delegating from `agy`, pass an explicit native model.
-- **`agy` ACP workers:** True inheritance in `agy` mode runs a bounded `agy` ACP worker session with a job-scoped worker bridge (until shipped, inherited `agy` starts return an actionable error with explicit native alternatives rather than silently substituting a native model).
+- **Overrides & discovery:** `delegate.start({ goal, model?, thinking? })` accepts an exact `provider/model` ID. `thinking` sets reasoning effort, not the `/thinking` display toggle. Invalid overrides fail before a job is queued; the worker never falls back to another provider or model. Use `delegate.models({ provider? })` to list models available to workers and the effort options their backends can send.
+- **`agy` ACP workers (`src/assistant/acp_worker.zig`):** Shipped for `shared`, `readonly`, and `worktree` boundaries. Each worker runs a bounded `agy` ACP session with the pinned `(model, effort)` and a job-scoped worker MCP bridge (`simplex-agent mcp serve`) so `codemode` calls stay scoped to the worker's boundary and approval rules. `container` and `remote` boundaries remain native-only (`AcpWorkerBoundaryUnavailable`) and never silently downgrade or substitute a native model; pass an explicit native `provider/model` when targeting a container profile from an `agy` foreground session.

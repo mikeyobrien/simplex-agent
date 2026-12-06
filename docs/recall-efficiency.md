@@ -39,7 +39,7 @@ Same evidence-gathering prompt (`"Find oauth token refresh root cause on feat-au
 1. **Model round trips and returned bytes dominate real-world cost, not JSONL scan CPU time.**
    - At 12 sessions / 1,092 records, even a completely unfiltered JSONL scan finishes in `~2.95 ms` (and `session + kind` filtering finishes in `0.165 ms`). That is three orders of magnitude smaller than a single LLM round trip.
    - Because `codemode` currently exposes only `recall(query, limit)` without structured filters or bounded expansion helpers, the model falls back to `bash()` to dump full session JSONL and full blob files (`57,444 B` across `4` round trips), paying ~`3.96 ms` per Bash expansion pair plus tens of kilobytes of token overhead.
-2. **Structured filters and direct bounded readers already exist in [src/recall.zig](../src/recall.zig).**
+2. **Structured filters and direct bounded readers already exist in [src/journal/recall.zig](../src/journal/recall.zig).**
    - `recall.search` already accepts `session_id`, `git_branch`, `kind`, `after_ms`, and `before_ms`, cutting scan time by `2.14×`–`17.9×` while eliminating cross-branch decoys.
    - `recall.readEvent`, `recall.readWindow`, `recall.readTurn`, and `recall.readBashOutput` execute in `110–137 µs` (`29–35×` faster than spawning `bash('cat ...')`) and return only bounded records/tails (`334 B` vs `57,444 B`).
 3. **When does a rebuildable lexical index pay off?**
@@ -48,4 +48,4 @@ Same evidence-gathering prompt (`"Find oauth token refresh root cause on feat-au
 
 ## Recommendation (Smallest Change Supported by Measurements)
 
-Do **not** add a persistent secondary search index yet. The highest-leverage, smallest change is to **surface the existing [src/recall.zig](../src/recall.zig) structured `QueryOptions` filters (`sessionId`, `gitBranch`, `kind`, `afterMs`, `beforeMs`) and bounded expansion helpers (`readEvent`, `readWindow`, `readTurn`, `readBashOutput` with a bounded tail/byte window) on the `codemode` JS host**. That single surface extension immediately delivers the measured **2× reduction in model round trips**, **172× reduction in bytes returned to the model**, and **29–35× faster expansion** while keeping JSONL as the sole source of truth with zero index maintenance overhead.
+Do **not** add a persistent secondary search index yet. The highest-leverage, smallest change is to **surface the existing [src/journal/recall.zig](../src/journal/recall.zig) structured `QueryOptions` filters (`sessionId`, `gitBranch`, `kind`, `afterMs`, `beforeMs`) and bounded expansion helpers (`readEvent`, `readWindow`, `readTurn`, `readBashOutput` with a bounded tail/byte window) on the `codemode` JS host**. That single surface extension immediately delivers the measured **2× reduction in model round trips**, **172× reduction in bytes returned to the model**, and **29–35× faster expansion** while keeping JSONL as the sole source of truth with zero index maintenance overhead.
