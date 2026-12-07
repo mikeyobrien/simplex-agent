@@ -95,19 +95,35 @@ pub const DelegationBridge = struct {
     ) error{OutOfMemory}!DelegationCallResult,
 };
 
-const ModelRef = @import("../config.zig").ModelRef;
+const config_mod = @import("../config.zig");
+const ModelRef = config_mod.ModelRef;
 
 pub fn parseDelegationModel(value: std.json.Value) ?ModelRef {
+    return parseDelegationModelWithProfiles(value, &.{});
+}
+
+pub fn parseDelegationModelWithProfiles(
+    value: std.json.Value,
+    profiles: []const config_mod.ProviderProfile,
+) ?ModelRef {
     if (value != .string) return null;
     const text = value.string;
     if (!std.mem.eql(u8, text, std.mem.trim(u8, text, " \t\r\n"))) return null;
     for (text) |ch| if (std.ascii.isControl(ch)) return null;
-    const ref = ModelRef.parse(text) orelse return null;
-    if (!std.mem.startsWith(u8, text, @tagName(ref.provider))) return null;
+    const ref = ModelRef.parseWithProfiles(text, profiles) orelse return null;
+    const prefix = ref.providerName();
+    if (!std.mem.startsWith(u8, text, prefix) or text.len <= prefix.len or text[prefix.len] != '/') return null;
     return ref;
 }
 
-pub fn parseDelegationModelFilter(args: []const std.json.Value) error{InvalidProviderFilter}!?ModelRef.Provider {
+pub fn parseDelegationModelFilter(args: []const std.json.Value) error{InvalidProviderFilter}!?[]const u8 {
+    return parseDelegationModelFilterWithProfiles(args, &.{});
+}
+
+pub fn parseDelegationModelFilterWithProfiles(
+    args: []const std.json.Value,
+    profiles: []const config_mod.ProviderProfile,
+) error{InvalidProviderFilter}!?[]const u8 {
     if (args.len == 0) return null;
     if (args.len != 1 or args[0] != .object) return error.InvalidProviderFilter;
     const object = args[0].object;
@@ -115,7 +131,9 @@ pub fn parseDelegationModelFilter(args: []const std.json.Value) error{InvalidPro
     if (object.count() != 1) return error.InvalidProviderFilter;
     const provider = object.get("provider") orelse return error.InvalidProviderFilter;
     if (provider != .string) return error.InvalidProviderFilter;
-    return ModelRef.Provider.parse(provider.string) orelse error.InvalidProviderFilter;
+    if (ModelRef.Provider.parse(provider.string)) |builtin| return @tagName(builtin);
+    if (config_mod.findProviderProfileInSlice(profiles, provider.string)) |profile| return profile.alias;
+    return error.InvalidProviderFilter;
 }
 
 pub fn parseDelegationIsolation(value: std.json.Value) error{InvalidIsolation}!Boundary.Spec {

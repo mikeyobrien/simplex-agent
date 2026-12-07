@@ -929,10 +929,23 @@ pub const AssistantRunner = struct {
         return .{ .err = .{ .message = try allocator.dupe(u8, "unknown delegate method") } };
     }
 
+    fn loadProviderConfig(self: *AssistantRunner, allocator: Allocator) Allocator.Error!config_mod.LoadedConfig {
+        const global_dir = if (self.opts.native_workers) |native| native.global_dir else null;
+        return config_mod.load(allocator, self.io, .{
+            .global_dir = global_dir,
+            .validate_worker_limits = false,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidMaxWorkers => unreachable,
+        };
+    }
+
     fn handleDelegateModels(self: *AssistantRunner, allocator: Allocator, args: []const std.json.Value) Allocator.Error!DelegationCallResult {
-        const provider = codemode_mod.parseDelegationModelFilter(args) catch {
+        const provider_cfg = try self.loadProviderConfig(allocator);
+        defer provider_cfg.deinit(allocator);
+        const provider = codemode_mod.parseDelegationModelFilterWithProfiles(args, provider_cfg.provider_profiles) catch {
             return .{ .err = .{
-                .message = try allocator.dupe(u8, "delegate.models({ provider? }) accepts agy, bedrock, chatgpt, or openai"),
+                .message = try allocator.dupe(u8, "delegate.models({ provider? }) accepts agy, bedrock, chatgpt, openai, or a configured provider alias"),
                 .is_type_error = true,
             } };
         };
@@ -947,6 +960,8 @@ pub const AssistantRunner = struct {
         }
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
+        const provider_cfg = try self.loadProviderConfig(allocator);
+        defer provider_cfg.deinit(allocator);
         var opts: store_mod.CreateJobOptions = .{ .goal = "" };
         var resolved_place_cwd: ?[]u8 = null;
         defer if (resolved_place_cwd) |p| allocator.free(p);
@@ -967,13 +982,22 @@ pub const AssistantRunner = struct {
                 }
                 if (obj.contains("provider")) return delegateStartTypeError(allocator, "specify the provider in model: 'provider/model'");
                 if (obj.get("model")) |value| {
-                    overrides.model = codemode_mod.parseDelegationModel(value) orelse
+                    overrides.model = codemode_mod.parseDelegationModelWithProfiles(value, provider_cfg.provider_profiles) orelse
                         return delegateStartTypeError(allocator, "model must be an exact provider/model ID from delegate.models()");
                 }
                 if (obj.get("thinking")) |value| {
                     overrides.effort = if (value == .string) ReasoningEffort.parse(value.string) else null;
                     if (overrides.effort == null) {
                         return delegateStartTypeError(allocator, "thinking is a reasoning effort: use none, minimal, low, medium, high, or max (not a display toggle)");
+                    }
+                }
+                if (overrides.effort == null) {
+                    if (overrides.model) |model_ref| {
+                        if (model_ref.provider == .profile) {
+                            if (provider_cfg.findProviderProfile(model_ref.providerName())) |profile| {
+                                overrides.effort = profile.default_effort;
+                            }
+                        }
                     }
                 }
                 if (obj.get("title")) |tv| {
@@ -1069,7 +1093,9 @@ pub const AssistantRunner = struct {
         if (args.len != 1 or args[0] != .object) return delegateError(allocator, "Expected one wake options object", true);
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        const input = parseWakeOptions(arena.allocator(), args[0].object, handoff, source, self.store.nowMs()) catch |err| return optionError(allocator, method, err);
+        const provider_cfg = try self.loadProviderConfig(allocator);
+        defer provider_cfg.deinit(allocator);
+        const input = parseWakeOptions(arena.allocator(), args[0].object, handoff, source, self.store.nowMs(), provider_cfg.provider_profiles) catch |err| return optionError(allocator, method, err);
         const created = (if (source) |parent| self.createWorkerWake(input.options, parent) else self.createJobWithOverrides(input.options, input.overrides)) catch |err|
             return workflowError(allocator, method, err);
         defer created.deinit(self.allocator);
@@ -1463,13 +1489,15 @@ pub const AssistantRunner = struct {
             if (self.opts.assistant_dir == null) return error.AssistantDirectoryRequiredForLoop;
             if (target.baseCommit == null) return if (mutable_boundary.kind == .container) error.ContainerBaseUnavailable else error.WorktreeBaseUnavailable;
         }
+        const provider_cfg = try self.loadProviderConfig(self.allocator);
+        defer provider_cfg.deinit(self.allocator);
         const hats = try allocator.dupe(store_mod.HatSpec, loop.hats);
         for (hats) |*hat| {
             const name = hat.model orelse selection.model;
             const effort = hat.thinking orelse if (hat.model == null or std.mem.eql(u8, name, selection.model)) selection.effort else null;
             if (self.loopModel(name)) |entry| {
                 if (effort) |value| if (std.mem.indexOfScalar(ReasoningEffort, entry.thinking, value) == null) return error.WorkerEffortUnavailable;
-            } else if (codemode_mod.parseDelegationModel(.{ .string = name })) |model| {
+            } else if (codemode_mod.parseDelegationModelWithProfiles(.{ .string = name }, provider_cfg.provider_profiles)) |model| {
                 if (model.provider == .agy) {
                     const backend = self.opts.acp_workers orelse return error.AcpWorkersUnavailable;
                     try acp_worker.checkBoundary(if (hat.isolation.kind == .readonly and mutable_boundary.kind == .container) .container else hat.isolation.kind);
@@ -1506,6 +1534,7 @@ pub const AssistantRunner = struct {
             error.WorkerEffortUnavailable => "This worker backend does not expose reasoning effort overrides for this model. Omit thinking or pick a model with thinking options in delegate.models().",
             error.MissingRegion => "Bedrock requires a region. Set AWS_REGION or use /config set region <region>.",
             error.MissingBaseUrl => "OpenAI-compatible workers need an endpoint. Set OPENAI_API_KEY or use /config set base_url <url>.",
+            error.UnknownProviderProfile => "Unknown provider profile. Define it under \"providers\" in ~/.simplex/config.json.",
             error.NotLoggedIn => "ChatGPT workers require authentication. Run /login first.",
             else => null,
         };
@@ -1536,9 +1565,11 @@ pub const AssistantRunner = struct {
         if (loop) |spec| try spec.validate();
         const boundary: store_mod.isolation.Boundary.Spec = if (loop) |spec| spec.mutableBoundary() else options.boundary orelse .{ .kind = options.isolation };
         if (loop == null) try self.toolBackend().checkAvailable(boundary);
+        const provider_cfg = try self.loadProviderConfig(self.allocator);
+        defer provider_cfg.deinit(self.allocator);
         const selection = try self.foregroundSelection(overrides);
         defer self.allocator.free(selection.model);
-        const pinned_model = ModelRef.parse(selection.model);
+        const pinned_model = ModelRef.parseWithProfiles(selection.model, provider_cfg.provider_profiles);
         const needs_worker_model = if (options.workflow.wake) |wake| wake.target == .worker else true;
         if (loop == null and needs_worker_model) {
             if (pinned_model != null and pinned_model.?.provider == .agy) {
@@ -1685,16 +1716,25 @@ pub const AssistantRunner = struct {
             if (!self.store.isRevCurrent(snap.id, snap.rev)) _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
             return;
         }
+        const provider_cfg = try self.loadProviderConfig(self.allocator);
+        defer provider_cfg.deinit(self.allocator);
         const override_provider = if (hat != null) self.loopModel(snap.model_name) else null;
-        if (override_provider == null) if (ModelRef.parse(snap.model_name)) |model| {
+        const parsed_worker_model = if (override_provider == null)
+            ModelRef.parseWithProfiles(snap.model_name, provider_cfg.provider_profiles)
+        else
+            null;
+        if (parsed_worker_model) |model| {
             if (model.provider == .agy) return self.runAcpAttempt(snap, &tool_context, model.model, job_cancel);
-        };
+        }
         var native = if (override_provider != null) null else if (self.opts.native_workers) |factory| blk: {
-            const model = ModelRef.parse(snap.model_name) orelse return error.NoWorkerModel;
+            const model = parsed_worker_model orelse return error.NoWorkerModel;
             break :blk try factory.initProvider(self.allocator, self.io, model);
         } else null;
         defer if (native) |*active| active.deinit();
         const provider = if (override_provider) |entry| entry.provider else if (native) |*active| active.chatProvider() else self.opts.provider orelse return error.NoWorkerModel;
+        const worker_context_tokens = (if (native) |active| active.max_context_tokens else null) orelse
+            turn_policy.modelContextWindowTokens(snap.model_name);
+        const worker_compact_bytes = turn_policy.proactiveCompactBytes(worker_context_tokens);
 
         const system_prompt = try worker_context.loadSystemPrompt(self.allocator, &tool_context, worker_system_prompt, worker_context.isWatch(snap));
         defer self.allocator.free(system_prompt);
@@ -1740,7 +1780,7 @@ pub const AssistantRunner = struct {
                 self.signalWake();
             }
 
-            const wire = try turn_policy.prepareWireMessages(self.allocator, system_prompt, &messages, turn_policy.proactiveCompactBytesForModel(snap.model_name));
+            const wire = try turn_policy.prepareWireMessages(self.allocator, system_prompt, &messages, worker_compact_bytes);
             defer self.allocator.free(wire);
 
             const step_effort = snap.reasoning_effort;
@@ -2258,7 +2298,7 @@ fn parseWorkflow(arena: Allocator, obj: std.json.ObjectMap, goal: []const u8) !s
     };
 }
 
-fn parseWakeOptions(arena: Allocator, obj: std.json.ObjectMap, handoff: bool, source: ?WorkSnapshot, now_ms: i64) !WakeOptions {
+fn parseWakeOptions(arena: Allocator, obj: std.json.ObjectMap, handoff: bool, source: ?WorkSnapshot, now_ms: i64, profiles: []const config_mod.ProviderProfile) !WakeOptions {
     const common = [_][]const u8{ "goal", "title", "target", "packet", "cwd", "isolation", "model", "thinking", "gates", "maxGateRetries", "attention", "softDeadlineMs", "caps" };
     try workflow_options.checkKeys(obj, if (handoff)
         &(common ++ [_][]const u8{ "refs", "stopCondition", "stateFile" })
@@ -2275,7 +2315,7 @@ fn parseWakeOptions(arena: Allocator, obj: std.json.ObjectMap, handoff: bool, so
         .now_ms = now_ms,
     };
     if (opts.cwd) |cwd| if (!workflow_options.nonempty(cwd)) return error.InvalidWorkflowOptions;
-    const model = if (obj.get("model")) |value| codemode_mod.parseDelegationModel(value) orelse return error.InvalidWorkerModel else null;
+    const model = if (obj.get("model")) |value| codemode_mod.parseDelegationModelWithProfiles(value, profiles) orelse return error.InvalidWorkerModel else null;
     const effort = if (try workflow_options.field([]const u8, arena, obj, "thinking")) |text| ReasoningEffort.parse(text) orelse return error.InvalidWorkerEffort else null;
     if (obj.get("caps")) |value| opts.workflow.caps = try workflow_options.caps(arena, value, now_ms, source != null or opts.workflow.handoff_packet != null and opts.workflow.handoff_packet.?.parent_id != null);
     if (handoff and (obj.contains("refs") or obj.contains("stopCondition") or obj.contains("stateFile"))) {

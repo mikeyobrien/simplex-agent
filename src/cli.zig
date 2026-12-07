@@ -5,6 +5,7 @@ const chatgpt_oauth_mod = @import("providers/chatgpt_oauth.zig");
 const chatgpt_provider_mod = @import("providers/chatgpt_provider.zig");
 const codeshape_mod = @import("codeshape/codeshape.zig");
 const config_mod = @import("config.zig");
+const instructions_mod = @import("instructions.zig");
 const openai_compat_mod = @import("providers/openai_compat.zig");
 const provider_mod = @import("providers/provider.zig");
 const tool_card_mod = @import("tui/tool_card.zig");
@@ -75,7 +76,7 @@ pub fn resolveModel(
     cfg: *const config_mod.LoadedConfig,
 ) error{InvalidModel}!?ModelRef {
     const raw = flags.model orelse environ_map.get("SIMPLEX_MODEL") orelse cfg.model orelse return null;
-    return ModelRef.parse(raw) orelse error.InvalidModel;
+    return ModelRef.parseWithProfiles(raw, cfg.provider_profiles) orelse error.InvalidModel;
 }
 
 fn resolveExplicitBaseUrl(
@@ -577,7 +578,7 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
             continue;
         }
         if (consumeFlagValue(args, &i, "--model") orelse consumeFlagValue(args, &i, "-m")) |raw| {
-            if (ModelRef.parse(raw) == null) return null;
+            if (ModelRef.parseSyntax(raw) == null) return null;
             flags.model = raw;
             continue;
         }
@@ -722,10 +723,14 @@ fn unconfiguredComplete(
 pub const ActiveProvider = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    owned_provider_name: ?[]u8 = null,
     owned_model: ?[]u8 = null,
     owned_region: ?[]u8 = null,
     owned_base_url: ?[]u8 = null,
     owned_api_key: ?[]u8 = null,
+    owned_headers: []std.http.Header = &.{},
+    max_context_tokens: ?usize = null,
+    default_effort: ?provider_mod.ReasoningEffort = null,
     inner: union(enum) {
         unconfigured,
         openai: OpenAiCompatProvider,
@@ -757,6 +762,7 @@ pub const ActiveProvider = struct {
     }
 
     pub fn providerName(self: *const ActiveProvider) []const u8 {
+        if (self.owned_provider_name) |alias| return alias;
         return switch (self.inner) {
             .unconfigured => "none",
             .openai => "openai",
@@ -804,10 +810,12 @@ pub const ActiveProvider = struct {
     }
 
     pub fn deinit(self: *ActiveProvider) void {
+        if (self.owned_provider_name) |prev| self.allocator.free(prev);
         if (self.owned_model) |prev| self.allocator.free(prev);
         if (self.owned_region) |prev| self.allocator.free(prev);
         if (self.owned_base_url) |prev| self.allocator.free(prev);
         if (self.owned_api_key) |prev| self.allocator.free(prev);
+        freeOwnedHeaders(self.allocator, self.owned_headers);
         switch (self.inner) {
             .unconfigured, .openai => {},
             .chatgpt => |*p| p.deinit(),
@@ -815,6 +823,14 @@ pub const ActiveProvider = struct {
         }
     }
 };
+
+fn freeOwnedHeaders(allocator: std.mem.Allocator, headers: []std.http.Header) void {
+    for (headers) |header| {
+        allocator.free(header.name);
+        allocator.free(header.value);
+    }
+    if (headers.len > 0) allocator.free(headers);
+}
 
 pub const NativeWorkers = struct {
     environ_map: *const std.process.Environ.Map,
@@ -824,14 +840,14 @@ pub const NativeWorkers = struct {
 
     pub const ModelEntry = struct {
         id: []const u8,
-        provider: ModelRef.Provider,
+        provider: []const u8,
         thinking: []const provider_mod.ReasoningEffort,
     };
 
     pub fn initProvider(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, model: ModelRef) !ActiveProvider {
         const cfg = try config_mod.load(allocator, io, .{ .global_dir = self.global_dir, .validate_worker_limits = false });
         defer cfg.deinit(allocator);
-        return initNativeProvider(allocator, io, self.environ_map, &cfg, self.auth_path, model.provider, model.model, self.region_override);
+        return initNativeProvider(allocator, io, self.environ_map, &cfg, self.auth_path, model, self.region_override);
     }
 
     pub fn preflight(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, model: ModelRef, explicit_model: bool, explicit_effort: bool) !void {
@@ -862,8 +878,10 @@ pub const NativeWorkers = struct {
         return error.WorkerModelNotAdvertised;
     }
 
-    pub fn listModels(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, filter: ?ModelRef.Provider) error{OutOfMemory}![]ModelEntry {
-        if (filter == .agy) return &.{};
+    pub fn listModels(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, filter: ?[]const u8) error{OutOfMemory}![]ModelEntry {
+        if (filter) |name| {
+            if (std.ascii.eqlIgnoreCase(name, "agy")) return &.{};
+        }
         var entries: std.ArrayList(ModelEntry) = .empty;
         errdefer {
             for (entries.items) |entry| allocator.free(entry.id);
@@ -875,22 +893,49 @@ pub const NativeWorkers = struct {
         };
         defer cfg.deinit(allocator);
         for ([_]ModelRef.Provider{ .bedrock, .chatgpt, .openai }) |provider| {
-            if (filter != null and filter != provider) continue;
-            var active = initNativeProvider(allocator, io, self.environ_map, &cfg, self.auth_path, provider, "", self.region_override) catch |err| switch (err) {
+            const provider_name = @tagName(provider);
+            if (filter) |wanted| if (!std.ascii.eqlIgnoreCase(wanted, provider_name)) continue;
+            var active = initNativeProvider(allocator, io, self.environ_map, &cfg, self.auth_path, .{ .provider = provider, .model = "" }, self.region_override) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
             };
             defer active.deinit();
-            const ids = try ActiveProvider.listModelsErased(&active, allocator) orelse continue;
-            defer freeModelIds(allocator, ids);
-            for (ids) |id| {
-                const ref: ModelRef = .{ .provider = provider, .model = id };
-                const qualified = try ref.allocQualified(allocator);
-                errdefer allocator.free(qualified);
-                try entries.append(allocator, .{ .id = qualified, .provider = provider, .thinking = supportedEfforts(&active, id) });
-            }
+            try appendNativeModelEntries(allocator, &entries, &active, .{ .provider = provider, .model = "" });
+        }
+        for (cfg.provider_profiles) |profile| {
+            if (filter) |wanted| if (!std.ascii.eqlIgnoreCase(wanted, profile.alias)) continue;
+            var active = initProfileProvider(allocator, io, self.environ_map, profile, "") catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            defer active.deinit();
+            try appendNativeModelEntries(allocator, &entries, &active, .{ .provider = .profile, .profile_alias = profile.alias, .model = "" });
         }
         return entries.toOwnedSlice(allocator);
+    }
+
+    fn appendNativeModelEntries(
+        allocator: std.mem.Allocator,
+        entries: *std.ArrayList(ModelEntry),
+        active: *ActiveProvider,
+        provider_ref: ModelRef,
+    ) error{OutOfMemory}!void {
+        const ids = try ActiveProvider.listModelsErased(active, allocator) orelse return;
+        defer freeModelIds(allocator, ids);
+        const provider_name = provider_ref.providerName();
+        for (ids) |id| {
+            const ref: ModelRef = .{
+                .provider = provider_ref.provider,
+                .profile_alias = provider_ref.profile_alias,
+                .model = id,
+            };
+            const qualified = try ref.allocQualified(allocator);
+            errdefer allocator.free(qualified);
+            try entries.append(allocator, .{
+                .id = qualified,
+                .provider = qualified[0..provider_name.len],
+                .thinking = supportedEfforts(active, id),
+            });
+        }
     }
 
     pub fn freeModels(allocator: std.mem.Allocator, entries: []const ModelEntry) void {
@@ -923,27 +968,98 @@ pub fn initNativeProvider(
     environ_map: *const std.process.Environ.Map,
     cfg: *const config_mod.LoadedConfig,
     auth_path: ?[]const u8,
-    provider: ModelRef.Provider,
-    model: []const u8,
+    selection: ModelRef,
     region_override: ?[]const u8,
 ) !ActiveProvider {
-    switch (provider) {
+    switch (selection.provider) {
         .agy => return error.Unavailable,
         .openai => {
             const base_url = resolveExplicitBaseUrl(environ_map, cfg) orelse return error.MissingBaseUrl;
-            return initOpenAiProvider(allocator, io, environ_map, cfg, base_url, model);
+            return initOpenAiProvider(allocator, io, environ_map, cfg, base_url, selection.model);
         },
         .bedrock => {
             const region = try resolveRegionAlloc(allocator, io, environ_map, cfg, region_override) orelse return error.MissingRegion;
             defer allocator.free(region);
-            return initBedrockProvider(allocator, io, environ_map, cfg, region, model);
+            return initBedrockProvider(allocator, io, environ_map, cfg, region, selection.model);
         },
         .chatgpt => {
             const path = auth_path orelse return error.NotLoggedIn;
             const creds = try chatgpt_oauth_mod.loadCredentials(allocator, io, path) orelse return error.NotLoggedIn;
-            return initChatGptProvider(allocator, io, environ_map, path, creds, model);
+            return initChatGptProvider(allocator, io, environ_map, path, creds, selection.model);
+        },
+        .profile => {
+            const alias = selection.profile_alias orelse return error.UnknownProviderProfile;
+            const profile = cfg.findProviderProfile(alias) orelse return error.UnknownProviderProfile;
+            return initProfileProvider(allocator, io, environ_map, profile, selection.model);
         },
     }
+}
+
+pub fn initProfileProvider(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    profile: config_mod.ProviderProfile,
+    model: []const u8,
+) error{OutOfMemory}!ActiveProvider {
+    const owned_alias = try allocator.dupe(u8, profile.alias);
+    errdefer allocator.free(owned_alias);
+    const owned_base = try allocator.dupe(u8, profile.base_url);
+    errdefer allocator.free(owned_base);
+    const owned_model = if (model.len > 0) try allocator.dupe(u8, model) else null;
+    errdefer if (owned_model) |m| allocator.free(m);
+
+    const raw_key: ?[]const u8 = blk: {
+        if (profile.api_key_env) |env_name| {
+            if (environ_map.get(env_name)) |env_val| {
+                if (env_val.len > 0) break :blk env_val;
+            }
+        }
+        break :blk profile.api_key;
+    };
+    const owned_key = if (raw_key) |k| try allocator.dupe(u8, k) else null;
+    errdefer if (owned_key) |k| allocator.free(k);
+
+    var expanded_headers: std.ArrayList(std.http.Header) = .empty;
+    errdefer {
+        for (expanded_headers.items) |h| {
+            allocator.free(h.name);
+            allocator.free(h.value);
+        }
+        expanded_headers.deinit(allocator);
+    }
+    for (profile.headers) |entry| {
+        const expanded = try config_mod.expandEnvTemplate(allocator, entry.value, environ_map);
+        errdefer allocator.free(expanded);
+        if (std.mem.indexOfAny(u8, expanded, "\r\n\x00") != null) {
+            allocator.free(expanded);
+            continue;
+        }
+        const owned_name = try allocator.dupe(u8, entry.name);
+        errdefer allocator.free(owned_name);
+        try expanded_headers.append(allocator, .{ .name = owned_name, .value = expanded });
+    }
+    const owned_headers = try expanded_headers.toOwnedSlice(allocator);
+    errdefer freeOwnedHeaders(allocator, owned_headers);
+
+    return .{
+        .allocator = allocator,
+        .io = io,
+        .owned_provider_name = owned_alias,
+        .owned_model = owned_model,
+        .owned_base_url = owned_base,
+        .owned_api_key = owned_key,
+        .owned_headers = owned_headers,
+        .max_context_tokens = profile.max_context,
+        .default_effort = profile.default_effort,
+        .inner = .{ .openai = OpenAiCompatProvider.init(.{
+            .base_url = owned_base,
+            .model = owned_model orelse "",
+            .api_key = owned_key,
+            .extra_headers = owned_headers,
+            .reasoning_mode = profile.reasoning_mode orelse .reasoning_effort,
+        }) },
+    };
 }
 
 pub fn selectProviderWithOptions(
@@ -957,11 +1073,12 @@ pub fn selectProviderWithOptions(
     const selection = options.model orelse try resolveModel(.{}, environ_map, cfg);
     if (selection) |selected| {
         if (selected.provider != .agy) {
-            return initNativeProvider(allocator, io, environ_map, cfg, auth_path, selected.provider, selected.model, options.region_override) catch |err| {
+            return initNativeProvider(allocator, io, environ_map, cfg, auth_path, selected, options.region_override) catch |err| {
                 const message = switch (err) {
                     error.MissingRegion => "Bedrock requires a region. Set AWS_REGION (or --region / `simplex-agent config set region <region>`).\n",
                     error.MissingBaseUrl => "OpenAI-compatible provider requires SIMPLEX_BASE_URL (or OPENAI_API_KEY / `simplex-agent config set base_url <url>`).\n",
                     error.NotLoggedIn => "Not logged in to ChatGPT. Run `simplex-agent login` first.\n",
+                    error.UnknownProviderProfile => "Unknown provider profile. Define it under \"providers\" in ~/.simplex/config.json.\n",
                     else => return err,
                 };
                 try writeStderr(io, message);
@@ -1154,6 +1271,29 @@ fn runConfigShow(
     } else {
         try out.appendSlice(allocator, "max_workers = auto / profile\n");
     }
+    if (cfg.provider_profiles.len > 0) {
+        try out.appendSlice(allocator, "\nProviders:\n");
+        for (cfg.provider_profiles) |profile| {
+            try out.print(allocator, "  {s} ({s}) = {s}", .{ profile.alias, profile.dialect.name(), profile.base_url });
+            if (profile.default_model) |default_model| try out.print(allocator, " · default_model={s}", .{default_model});
+            if (profile.default_effort) |eff| try out.print(allocator, " · default_effort={s}", .{eff.name()});
+            if (profile.reasoning_mode) |mode| try out.print(allocator, " · reasoning_mode={s}", .{mode.name()});
+            if (profile.max_context) |max_ctx| try out.print(allocator, " · max_context={d}", .{max_ctx});
+            if (profile.api_key_env) |env_name| {
+                try out.print(allocator, " · api_key_env={s}", .{env_name});
+            } else if (profile.api_key != null) {
+                try out.appendSlice(allocator, " · api_key=(set)");
+            }
+            if (profile.headers.len > 0) {
+                try out.appendSlice(allocator, " · headers=");
+                for (profile.headers, 0..) |h, hidx| {
+                    if (hidx > 0) try out.append(allocator, ',');
+                    try out.appendSlice(allocator, h.name);
+                }
+            }
+            try out.append(allocator, '\n');
+        }
+    }
     if (cfg.paths.len > 0) {
         try out.appendSlice(allocator, "\nLoaded files:\n");
         for (cfg.paths) |path| {
@@ -1189,15 +1329,27 @@ fn runConfigEdit(
     }
 
     const key = sub_args[idx];
-    if (scope == .project and config_mod.isAssistantKey(key)) {
-        try writeStderr(io, "Assistant settings are global. Omit --project.\n");
+    if (scope == .project and config_mod.isGlobalOnlyKey(key)) {
+        const msg = if (config_mod.isAssistantKey(key))
+            "Assistant settings are global. Omit --project.\n"
+        else
+            "Provider endpoints and credentials are global. Omit --project.\n";
+        try writeStderr(io, msg);
         return error.InvalidArguments;
     }
     const maybe_val: ?[]const u8 = if (is_set) sub_args[idx + 1] else null;
     const target_path = try resolveConfigPath(allocator, io, environ_map, scope);
     defer allocator.free(target_path);
 
-    config_mod.setKeyInFile(allocator, io, target_path, key, maybe_val) catch |err| switch (err) {
+    const global_dir = try instructions_mod.resolveGlobalDir(allocator, environ_map);
+    defer if (global_dir) |d| allocator.free(d);
+    const global_cfg = config_mod.load(allocator, io, .{ .global_dir = global_dir, .validate_worker_limits = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidMaxWorkers => unreachable,
+    };
+    defer global_cfg.deinit(allocator);
+
+    config_mod.setKeyInFileWithProfiles(allocator, io, target_path, key, maybe_val, global_cfg.provider_profiles) catch |err| switch (err) {
         error.UnknownKey => {
             const msg = try std.fmt.allocPrint(allocator, "Unknown config key \"{s}\". Known keys: layout, thinking, show_tools, tool_cards, tool_card_lines, effort, model, base_url, region, api_key, assistant.workspace, max_workers.\n", .{key});
             defer allocator.free(msg);
@@ -1261,7 +1413,14 @@ pub const ConfigStore = struct {
         const self: *ConfigStore = @ptrCast(@alignCast(ctx));
         const path = try resolveConfigPath(allocator, self.io, self.environ_map, scope);
         errdefer allocator.free(path);
-        try config_mod.setKeyInFile(allocator, self.io, path, key, maybe_value);
+        const global_dir = try instructions_mod.resolveGlobalDir(allocator, self.environ_map);
+        defer if (global_dir) |d| allocator.free(d);
+        const global_cfg = config_mod.load(allocator, self.io, .{ .global_dir = global_dir, .validate_worker_limits = false }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidMaxWorkers => unreachable,
+        };
+        defer global_cfg.deinit(allocator);
+        try config_mod.setKeyInFileWithProfiles(allocator, self.io, path, key, maybe_value, global_cfg.provider_profiles);
         return path;
     }
 };
@@ -1578,4 +1737,95 @@ test "Assistant returns an invalid worker limit error rather than defaulting for
         try std.testing.expectError(error.InvalidMaxWorkersEnv, resolveMaxWorkers(.{}, &env, &.{}));
     }
     try std.testing.expectEqual(.invalid_max_workers, parseCliCommand(&.{ "simplex-agent", "assistant", "--max-workers" }));
+}
+
+test "named provider profile resolves --model alias, api_key_env, expanded headers, and max_context without leaking global OPENAI_API_KEY" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const turn_policy = @import("agent/turn_policy.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/config.json",
+        .data =
+        \\{
+        \\  "base_url": "https://legacy.example/v1",
+        \\  "api_key": "legacy-top-key",
+        \\  "providers": {
+        \\    "reef-qwen4": {
+        \\      "dialect": "openai",
+        \\      "base_url": "http://127.0.0.1:18001/v1",
+        \\      "api_key_env": "REEF_QWEN_TOKEN",
+        \\      "headers": {
+        \\        "X-Cluster": "reef-qwen",
+        \\        "X-Auth-Extra": "tok-${REEF_EXTRA_SECRET}"
+        \\      },
+        \\      "default_model": "qwen4-35b-a3b",
+        \\      "default_effort": "low",
+        \\      "reasoning_mode": "chat_template_kwargs",
+        \\      "max_context": 356864
+        \\    },
+        \\    "local-nokey": {
+        \\      "base_url": "http://127.0.0.1:18002/v1",
+        \\      "max_context": 1048576
+        \\    }
+        \\  }
+        \\}
+        \\
+        ,
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root, "global" });
+    defer allocator.free(global_dir);
+
+    const cfg = try config_mod.load(allocator, io, .{ .global_dir = global_dir });
+    defer cfg.deinit(allocator);
+
+    var env: std.process.Environ.Map = .init(allocator);
+    defer env.deinit();
+    try env.put("OPENAI_API_KEY", "sk-unrelated-openai-secret");
+    try env.put("REEF_QWEN_TOKEN", "reef-qwen-secret-42");
+    try env.put("REEF_EXTRA_SECRET", "hdr-secret-99");
+
+    const args = [_][:0]const u8{ "--model", "reef-qwen4/qwen4-35b-a3b" };
+    const flags = parseChatFlags(&args).?;
+    const resolved = (try resolveModel(flags, &env, &cfg)).?;
+    try std.testing.expectEqual(ModelRef.Provider.profile, resolved.provider);
+    try std.testing.expectEqualStrings("reef-qwen4", resolved.providerName());
+    try std.testing.expectEqualStrings("qwen4-35b-a3b", resolved.model);
+
+    var qwen_active = try selectProviderWithOptions(allocator, io, &env, &cfg, null, .{ .model = resolved });
+    defer qwen_active.deinit();
+    try std.testing.expectEqualStrings("reef-qwen4", qwen_active.providerName());
+    try std.testing.expectEqualStrings("http://127.0.0.1:18001/v1", qwen_active.inner.openai.config.base_url);
+    try std.testing.expectEqualStrings("reef-qwen-secret-42", qwen_active.inner.openai.config.api_key.?);
+    try std.testing.expectEqual(openai_compat_mod.ReasoningMode.chat_template_kwargs, qwen_active.inner.openai.config.reasoning_mode);
+    try std.testing.expectEqual(@as(?provider_mod.ReasoningEffort, .low), qwen_active.default_effort);
+    try std.testing.expectEqual(@as(?usize, 356_864), qwen_active.max_context_tokens);
+    try std.testing.expectEqual(@as(usize, 356_864 * turn_policy.proactive_compact_bytes_per_token), turn_policy.proactiveCompactBytes(qwen_active.max_context_tokens));
+    try std.testing.expectEqual(@as(usize, 2), qwen_active.inner.openai.config.extra_headers.len);
+    try std.testing.expectEqualStrings("X-Auth-Extra", qwen_active.inner.openai.config.extra_headers[0].name);
+    try std.testing.expectEqualStrings("tok-hdr-secret-99", qwen_active.inner.openai.config.extra_headers[0].value);
+    try std.testing.expectEqualStrings("X-Cluster", qwen_active.inner.openai.config.extra_headers[1].name);
+    try std.testing.expectEqualStrings("reef-qwen", qwen_active.inner.openai.config.extra_headers[1].value);
+
+    const nokey_ref = ModelRef.parseWithProfiles("local-nokey/inkling-2-mini", cfg.provider_profiles).?;
+    var nokey_active = try selectProviderWithOptions(allocator, io, &env, &cfg, null, .{ .model = nokey_ref });
+    defer nokey_active.deinit();
+    try std.testing.expectEqualStrings("local-nokey", nokey_active.providerName());
+    try std.testing.expect(nokey_active.inner.openai.config.api_key == null);
+    try std.testing.expectEqual(@as(usize, 1_048_576 * turn_policy.proactive_compact_bytes_per_token), turn_policy.proactiveCompactBytes(nokey_active.max_context_tokens));
+
+    var legacy_env: std.process.Environ.Map = .init(allocator);
+    defer legacy_env.deinit();
+    const legacy_ref = ModelRef.parseWithProfiles("openai/gpt-5", cfg.provider_profiles).?;
+    var legacy_active = try selectProviderWithOptions(allocator, io, &legacy_env, &cfg, null, .{ .model = legacy_ref });
+    defer legacy_active.deinit();
+    try std.testing.expectEqualStrings("openai", legacy_active.providerName());
+    try std.testing.expectEqualStrings("https://legacy.example/v1", legacy_active.inner.openai.config.base_url);
+    try std.testing.expectEqualStrings("legacy-top-key", legacy_active.inner.openai.config.api_key.?);
 }

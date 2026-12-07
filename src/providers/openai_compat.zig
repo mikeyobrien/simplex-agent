@@ -11,10 +11,51 @@ const Role = provider_mod.Role;
 
 const auth_hint = "check SIMPLEX_API_KEY / OPENAI_API_KEY";
 
+pub const ReasoningMode = enum {
+    reasoning_effort,
+    chat_template_kwargs,
+    reasoning_object,
+    omit,
+
+    pub fn parse(text: []const u8) ?ReasoningMode {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(trimmed, "reasoning_effort") or
+            std.ascii.eqlIgnoreCase(trimmed, "openai") or
+            std.ascii.eqlIgnoreCase(trimmed, "default"))
+        {
+            return .reasoning_effort;
+        }
+        if (std.ascii.eqlIgnoreCase(trimmed, "chat_template_kwargs") or
+            std.ascii.eqlIgnoreCase(trimmed, "enable_thinking") or
+            std.ascii.eqlIgnoreCase(trimmed, "qwen"))
+        {
+            return .chat_template_kwargs;
+        }
+        if (std.ascii.eqlIgnoreCase(trimmed, "reasoning_object") or
+            std.ascii.eqlIgnoreCase(trimmed, "reasoning"))
+        {
+            return .reasoning_object;
+        }
+        if (std.ascii.eqlIgnoreCase(trimmed, "omit") or
+            std.ascii.eqlIgnoreCase(trimmed, "none") or
+            std.ascii.eqlIgnoreCase(trimmed, "off"))
+        {
+            return .omit;
+        }
+        return null;
+    }
+
+    pub fn name(self: ReasoningMode) []const u8 {
+        return @tagName(self);
+    }
+};
+
 pub const Config = struct {
     base_url: []const u8,
     model: []const u8,
     api_key: ?[]const u8 = null,
+    extra_headers: []const std.http.Header = &.{},
+    reasoning_mode: ReasoningMode = .reasoning_effort,
 };
 
 pub const OpenAiCompatProvider = struct {
@@ -42,7 +83,7 @@ pub const OpenAiCompatProvider = struct {
         const url = try chatCompletionsUrl(allocator, self.config.base_url);
         defer allocator.free(url);
 
-        const body = try encodeChatRequest(allocator, self.config.model, request);
+        const body = try encodeChatRequestWithMode(allocator, self.config.model, request, self.config.reasoning_mode);
         defer allocator.free(body);
 
         const auth_header = try bearerHeaderValue(allocator, self.config.api_key);
@@ -51,6 +92,9 @@ pub const OpenAiCompatProvider = struct {
         if (request.stream_sink) |sink| {
             return self.completeStreaming(allocator, io, url, body, auth_header, sink, request);
         }
+
+        const extra_headers = try allocRequestHeaders(allocator, null, self.config.extra_headers, auth_header != null);
+        defer allocator.free(extra_headers);
 
         var client: std.http.Client = .{
             .allocator = allocator,
@@ -70,6 +114,7 @@ pub const OpenAiCompatProvider = struct {
                 .content_type = .{ .override = "application/json" },
                 .authorization = if (auth_header) |header| .{ .override = header } else .omit,
             },
+            .extra_headers = extra_headers,
             .response_writer = &response_body.writer,
         }) catch |err| {
             if (request.error_detail) |d| {
@@ -104,6 +149,14 @@ pub const OpenAiCompatProvider = struct {
         };
         defer client.deinit();
 
+        const extra_headers = try allocRequestHeaders(
+            allocator,
+            "text/event-stream, application/json",
+            self.config.extra_headers,
+            auth_header != null,
+        );
+        defer allocator.free(extra_headers);
+
         const started_at = std.Io.Clock.awake.now(io);
         var req = client.request(.POST, uri, .{
             .redirect_behavior = .init(3),
@@ -111,9 +164,7 @@ pub const OpenAiCompatProvider = struct {
                 .content_type = .{ .override = "application/json" },
                 .authorization = if (auth_header) |header| .{ .override = header } else .omit,
             },
-            .extra_headers = &.{
-                .{ .name = "accept", .value = "text/event-stream, application/json" },
-            },
+            .extra_headers = extra_headers,
         }) catch |err| {
             if (error_detail) |d| d.setFmt("could not reach {s} ({s})", .{ self.config.base_url, @errorName(err) });
             return http_stream.mapClientError(err);
@@ -181,15 +232,21 @@ pub const OpenAiCompatProvider = struct {
         var response_body: std.Io.Writer.Allocating = .init(allocator);
         defer response_body.deinit();
 
+        const extra_headers = try allocRequestHeaders(
+            allocator,
+            "application/json",
+            self.config.extra_headers,
+            auth_header != null,
+        );
+        defer allocator.free(extra_headers);
+
         const fetch_result = client.fetch(.{
             .location = .{ .url = url },
             .method = .GET,
             .headers = .{
                 .authorization = if (auth_header) |header| .{ .override = header } else .omit,
             },
-            .extra_headers = &.{
-                .{ .name = "accept", .value = "application/json" },
-            },
+            .extra_headers = extra_headers,
             .response_writer = &response_body.writer,
         }) catch |err| return http_stream.mapClientError(err);
 
@@ -224,10 +281,49 @@ pub fn parseModelsResponse(allocator: std.mem.Allocator, body: []const u8) ChatP
     return model_catalog.collectModelIds(allocator, parsed.value, "data", &.{"id"});
 }
 
+fn allocRequestHeaders(
+    allocator: std.mem.Allocator,
+    default_accept: ?[]const u8,
+    custom_headers: []const std.http.Header,
+    has_bearer_auth: bool,
+) error{OutOfMemory}![]std.http.Header {
+    var headers: std.ArrayList(std.http.Header) = .empty;
+    errdefer headers.deinit(allocator);
+
+    var custom_has_accept = false;
+    for (custom_headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "accept")) {
+            custom_has_accept = true;
+            break;
+        }
+    }
+    if (default_accept) |accept| {
+        if (!custom_has_accept) {
+            try headers.append(allocator, .{ .name = "accept", .value = accept });
+        }
+    }
+    for (custom_headers) |header| {
+        if (header.name.len == 0) continue;
+        if (has_bearer_auth and std.ascii.eqlIgnoreCase(header.name, "authorization")) continue;
+        if (std.ascii.eqlIgnoreCase(header.name, "content-type")) continue;
+        try headers.append(allocator, header);
+    }
+    return headers.toOwnedSlice(allocator);
+}
+
 pub fn encodeChatRequest(
     allocator: std.mem.Allocator,
     model: []const u8,
     request: ChatRequest,
+) error{OutOfMemory}![]u8 {
+    return encodeChatRequestWithMode(allocator, model, request, .reasoning_effort);
+}
+
+pub fn encodeChatRequestWithMode(
+    allocator: std.mem.Allocator,
+    model: []const u8,
+    request: ChatRequest,
+    reasoning_mode: ReasoningMode,
 ) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -330,8 +426,27 @@ pub fn encodeChatRequest(
     }
 
     if (request.reasoning_effort) |effort| {
-        jw.objectField("reasoning_effort") catch return error.OutOfMemory;
-        jw.write(effort.wireName()) catch return error.OutOfMemory;
+        switch (reasoning_mode) {
+            .reasoning_effort => {
+                jw.objectField("reasoning_effort") catch return error.OutOfMemory;
+                jw.write(effort.wireName()) catch return error.OutOfMemory;
+            },
+            .chat_template_kwargs => {
+                jw.objectField("chat_template_kwargs") catch return error.OutOfMemory;
+                jw.beginObject() catch return error.OutOfMemory;
+                jw.objectField("enable_thinking") catch return error.OutOfMemory;
+                jw.write(effort != .none) catch return error.OutOfMemory;
+                jw.endObject() catch return error.OutOfMemory;
+            },
+            .reasoning_object => {
+                jw.objectField("reasoning") catch return error.OutOfMemory;
+                jw.beginObject() catch return error.OutOfMemory;
+                jw.objectField("effort") catch return error.OutOfMemory;
+                jw.write(effort.wireName()) catch return error.OutOfMemory;
+                jw.endObject() catch return error.OutOfMemory;
+            },
+            .omit => {},
+        }
     }
 
     const streaming = request.stream_sink != null;
@@ -1213,4 +1328,46 @@ test "chat completions send ordered image URL parts without changing text-only m
     const image_only = wire_messages[2].object.get("content").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), image_only.len);
     try std.testing.expectEqualStrings("data:image/jpeg;base64,/w==", image_only[0].object.get("image_url").?.object.get("url").?.string);
+}
+
+test "encodeChatRequestWithMode adapts reasoning payload per dialect hint" {
+    const allocator = std.testing.allocator;
+    const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
+
+    const default_body = try encodeChatRequestWithMode(allocator, "qwen4", .{
+        .messages = &msgs,
+        .reasoning_effort = .high,
+    }, .reasoning_effort);
+    defer allocator.free(default_body);
+    try std.testing.expect(std.mem.indexOf(u8, default_body, "\"reasoning_effort\":\"high\"") != null);
+
+    const kwargs_on = try encodeChatRequestWithMode(allocator, "qwen4", .{
+        .messages = &msgs,
+        .reasoning_effort = .medium,
+    }, .chat_template_kwargs);
+    defer allocator.free(kwargs_on);
+    try std.testing.expect(std.mem.indexOf(u8, kwargs_on, "\"chat_template_kwargs\":{\"enable_thinking\":true}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kwargs_on, "reasoning_effort") == null);
+
+    const kwargs_off = try encodeChatRequestWithMode(allocator, "qwen4", .{
+        .messages = &msgs,
+        .reasoning_effort = .none,
+    }, .chat_template_kwargs);
+    defer allocator.free(kwargs_off);
+    try std.testing.expect(std.mem.indexOf(u8, kwargs_off, "\"chat_template_kwargs\":{\"enable_thinking\":false}") != null);
+
+    const obj_body = try encodeChatRequestWithMode(allocator, "qwen4", .{
+        .messages = &msgs,
+        .reasoning_effort = .max,
+    }, .reasoning_object);
+    defer allocator.free(obj_body);
+    try std.testing.expect(std.mem.indexOf(u8, obj_body, "\"reasoning\":{\"effort\":\"xhigh\"}") != null);
+
+    const omit_body = try encodeChatRequestWithMode(allocator, "qwen4", .{
+        .messages = &msgs,
+        .reasoning_effort = .high,
+    }, .omit);
+    defer allocator.free(omit_body);
+    try std.testing.expect(std.mem.indexOf(u8, omit_body, "reasoning") == null);
+    try std.testing.expect(std.mem.indexOf(u8, omit_body, "enable_thinking") == null);
 }

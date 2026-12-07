@@ -1054,6 +1054,8 @@ const Runtime = struct {
             .model_name = self.currentModelName(),
             .instruction_paths = self.instruction_paths,
             .config_paths = self.config_paths,
+            .provider_profiles = if (self.loaded_config) |cfg| cfg.provider_profiles else &.{},
+            .set_provider = if (has_provider_ctl) .{ .ctx = self, .set = Runtime.setProviderErased } else null,
             .set_model = if (has_provider_ctl) .{ .ctx = self, .set = Runtime.setModelErased } else null,
             .list_models = if (has_provider_ctl) .{ .ctx = self, .list = Runtime.listModelsErased } else null,
             .set_config = if (self.config_store) |s| .{ .ctx = s, .set = ConfigStore.setErased } else null,
@@ -1216,10 +1218,12 @@ const Runtime = struct {
             if (self.assistant_runner) |runner| runner.useAcpSelection();
             self.session.use_acp = true;
             self.session.provider_name = "agy";
+            self.session.model_name = acp.modelName();
+            self.session.context_window_tokens = null;
             if (acp.effortName()) |eff| self.app.setEffortLabel(eff);
         } else {
             const active = self.active_provider orelse return error.Unavailable;
-            if (std.mem.eql(u8, active.providerName(), @tagName(model.provider))) {
+            if (std.mem.eql(u8, active.providerName(), model.providerName())) {
                 try active.setModel(model.model);
             } else {
                 const env = self.environ_map orelse return error.Unavailable;
@@ -1227,14 +1231,60 @@ const Runtime = struct {
                 defer if (fresh) |cfg| cfg.deinit(self.allocator);
                 const empty: config_mod.LoadedConfig = .{};
                 const cfg = if (fresh) |*loaded| loaded else self.loaded_config orelse &empty;
-                const replacement = try cli_mod.initNativeProvider(self.allocator, self.io, env, cfg, self.auth_path, model.provider, model.model, self.region_override);
+                const replacement = try cli_mod.initNativeProvider(self.allocator, self.io, env, cfg, self.auth_path, model, self.region_override);
                 active.deinit();
                 active.* = replacement;
                 self.provider = active.chatProvider();
+                if (active.default_effort) |profile_effort| {
+                    self.session.reasoning_effort = profile_effort;
+                }
             }
+            self.session.context_window_tokens = active.max_context_tokens;
             if (self.assistant_runner) |runner| try runner.publishNativeSelection(model, self.session.reasoning_effort);
             self.session.use_acp = false;
             self.session.provider_name = active.providerName();
+            self.session.model_name = self.currentModelName();
+            self.app.setEffortLabel(if (self.session.reasoning_effort) |eff| eff.name() else null);
+        }
+        try self.app.setModelLabel(self.currentModelName());
+    }
+
+    fn setProviderErased(ctx: *anyopaque, alias: []const u8) anyerror!void {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        if (std.ascii.eqlIgnoreCase(alias, "agy")) {
+            const acp = self.acp_client orelse return error.Unavailable;
+            try acp.connect();
+            if (self.assistant_runner) |runner| runner.useAcpSelection();
+            self.session.use_acp = true;
+            self.session.provider_name = "agy";
+            self.session.model_name = acp.modelName();
+            self.session.context_window_tokens = null;
+            if (acp.effortName()) |eff| self.app.setEffortLabel(eff);
+        } else {
+            const active = self.active_provider orelse return error.Unavailable;
+            const env = self.environ_map orelse return error.Unavailable;
+            const fresh = try self.loadFreshConfigOrNull(env);
+            defer if (fresh) |cfg| cfg.deinit(self.allocator);
+            const empty: config_mod.LoadedConfig = .{};
+            const cfg = if (fresh) |*loaded| loaded else self.loaded_config orelse &empty;
+            const target: config_mod.ModelRef = if (config_mod.ModelRef.Provider.parse(alias)) |builtin_provider|
+                .{ .provider = builtin_provider, .model = "" }
+            else if (cfg.findProviderProfile(alias)) |profile|
+                .{ .provider = .profile, .profile_alias = profile.alias, .model = "" }
+            else
+                return error.UnknownProviderProfile;
+            const replacement = try cli_mod.initNativeProvider(self.allocator, self.io, env, cfg, self.auth_path, target, self.region_override);
+            active.deinit();
+            active.* = replacement;
+            self.provider = active.chatProvider();
+            if (active.default_effort) |profile_effort| {
+                self.session.reasoning_effort = profile_effort;
+            }
+            self.session.context_window_tokens = active.max_context_tokens;
+            if (self.assistant_runner) |runner| try runner.publishNativeSelection(null, self.session.reasoning_effort);
+            self.session.use_acp = false;
+            self.session.provider_name = active.providerName();
+            self.session.model_name = self.currentModelName();
             self.app.setEffortLabel(if (self.session.reasoning_effort) |eff| eff.name() else null);
         }
         try self.app.setModelLabel(self.currentModelName());
@@ -1243,7 +1293,7 @@ const Runtime = struct {
     fn appendModelCatalog(
         allocator: std.mem.Allocator,
         entries: *std.ArrayList([]u8),
-        provider: config_mod.ModelRef.Provider,
+        provider_name: []const u8,
         ids: ?[][]u8,
     ) error{OutOfMemory}!void {
         const models = ids orelse return;
@@ -1253,8 +1303,7 @@ const Runtime = struct {
         }
         for (models) |id| {
             if (id.len == 0) continue;
-            const model = config_mod.ModelRef{ .provider = provider, .model = id };
-            const qualified = try model.allocQualified(allocator);
+            const qualified = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ provider_name, id });
             errdefer allocator.free(qualified);
             try entries.append(allocator, qualified);
         }
@@ -1268,26 +1317,41 @@ const Runtime = struct {
             entries.deinit(allocator);
         }
         if (self.acp_client) |acp| {
-            try appendModelCatalog(allocator, &entries, .agy, try acp.listModels(allocator));
+            try appendModelCatalog(allocator, &entries, "agy", try acp.listModels(allocator));
         }
         const fresh = if (self.environ_map) |env| try self.loadFreshConfigOrNull(env) else null;
         defer if (fresh) |cfg| cfg.deinit(self.allocator);
         const empty: config_mod.LoadedConfig = .{};
         const cfg = if (fresh) |*loaded| loaded else self.loaded_config orelse &empty;
         for ([_]config_mod.ModelRef.Provider{ .bedrock, .chatgpt, .openai }) |provider| {
+            const name = @tagName(provider);
             if (self.active_provider) |active| {
-                if (std.mem.eql(u8, @tagName(provider), active.providerName())) {
-                    try appendModelCatalog(allocator, &entries, provider, try ActiveProvider.listModelsErased(active, allocator));
+                if (std.mem.eql(u8, name, active.providerName())) {
+                    try appendModelCatalog(allocator, &entries, name, try ActiveProvider.listModelsErased(active, allocator));
                     continue;
                 }
             }
             const env = self.environ_map orelse continue;
-            var temporary = cli_mod.initNativeProvider(self.allocator, self.io, env, cfg, self.auth_path, provider, "", self.region_override) catch |err| switch (err) {
+            var temporary = cli_mod.initNativeProvider(self.allocator, self.io, env, cfg, self.auth_path, .{ .provider = provider, .model = "" }, self.region_override) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
             };
             defer temporary.deinit();
-            try appendModelCatalog(allocator, &entries, provider, try ActiveProvider.listModelsErased(&temporary, allocator));
+            try appendModelCatalog(allocator, &entries, name, try ActiveProvider.listModelsErased(&temporary, allocator));
+        }
+        for (cfg.provider_profiles) |profile| {
+            if (self.active_provider) |active| {
+                if (std.mem.eql(u8, profile.alias, active.providerName())) {
+                    try appendModelCatalog(allocator, &entries, profile.alias, try ActiveProvider.listModelsErased(active, allocator));
+                    continue;
+                }
+            }
+            const env = self.environ_map orelse continue;
+            var temporary = cli_mod.initProfileProvider(self.allocator, self.io, env, profile, "") catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            defer temporary.deinit();
+            try appendModelCatalog(allocator, &entries, profile.alias, try ActiveProvider.listModelsErased(&temporary, allocator));
         }
         return try entries.toOwnedSlice(allocator);
     }
@@ -1986,7 +2050,7 @@ pub fn main(init: std.process.Init) !u8 {
             .region_override = chat_flags.region,
         },
     ) catch |err| switch (err) {
-        error.MissingRegion, error.MissingBaseUrl, error.NotLoggedIn => return 1,
+        error.MissingRegion, error.MissingBaseUrl, error.NotLoggedIn, error.UnknownProviderProfile => return 1,
         else => return err,
     };
     defer active_provider.deinit();
@@ -1999,7 +2063,12 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
 
-    const opts = cli_mod.resolveEffectiveOptions(chat_flags, init.environ_map, &loaded_config);
+    var opts = cli_mod.resolveEffectiveOptions(chat_flags, init.environ_map, &loaded_config);
+    if (!wants_agy and chat_flags.effort == null and init.environ_map.get("SIMPLEX_EFFORT") == null and loaded_config.effort == null) {
+        if (active_provider.default_effort) |profile_effort| {
+            opts.effort = profile_effort;
+        }
+    }
 
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const cwd_len = std.Io.Dir.cwd().realPath(io, &cwd_buf) catch 0;
@@ -2161,6 +2230,7 @@ pub fn main(init: std.process.Init) !u8 {
     session.system_prompt = prompts.native;
     session.provider_name = initial_provider_name;
     session.model_name = initial_model_name;
+    session.context_window_tokens = if (wants_agy) null else active_provider.max_context_tokens;
     session.reasoning_effort = opts.effort;
     session.max_steps = opts.max_steps;
     session.environ_map = init.environ_map;
@@ -2334,7 +2404,7 @@ test "slash model and effort changes leave queued and steered workers pinned acr
     try env.put("SIMPLEX_BASE_URL", url);
     try env.put("SIMPLEX_WORKER_MODEL", "must-not-be-used");
     const cfg: config_mod.LoadedConfig = .{};
-    var active = try cli_mod.initNativeProvider(allocator, io, &env, &cfg, null, .openai, "vendor/a", null);
+    var active = try cli_mod.initNativeProvider(allocator, io, &env, &cfg, null, .{ .provider = .openai, .model = "vendor/a" }, null);
     defer active.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4828,4 +4898,292 @@ test "Ctrl-D, /deepen, /better, and separator pill deepen draft off-thread with 
     try std.testing.expect(!app.isExitArmed());
     try std.testing.expectEqualStrings("check slow query", app.pendingText());
     fake.release_gate.store(true, .release);
+}
+
+test "concurrent named provider profiles route foreground and delegated workers to distinct endpoints with headers, max_context, and no secret persistence" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const turn_policy_mod = @import("agent/turn_policy.zig");
+
+    const ProfileServer = struct {
+        server: *std.Io.net.Server,
+        expected_auth: []const u8,
+        expected_cluster: []const u8,
+        expected_trace: []const u8,
+        expected_model: []const u8,
+        expect_kwargs_thinking: bool,
+        expect_omit_reasoning: bool,
+        model_list_count: usize,
+        chat_count: usize,
+        reply_text: []const u8,
+
+        fn serve(self: *@This()) !void {
+            var remaining_models = self.model_list_count;
+            var remaining_chats = self.chat_count;
+            while (remaining_models > 0 or remaining_chats > 0) {
+                const stream = try self.server.accept(io);
+                defer stream.close(io);
+                var read_buf: [8192]u8 = undefined;
+                var write_buf: [2048]u8 = undefined;
+                var reader = stream.reader(io, &read_buf);
+                var writer = stream.writer(io, &write_buf);
+                var http = std.http.Server.init(&reader.interface, &writer.interface);
+                var request = try http.receiveHead();
+
+                var saw_auth = false;
+                var saw_cluster = false;
+                var saw_trace = false;
+                var hit = request.iterateHeaders();
+                while (hit.next()) |h| {
+                    if (std.ascii.eqlIgnoreCase(h.name, "authorization") and std.mem.eql(u8, h.value, self.expected_auth)) saw_auth = true;
+                    if (std.ascii.eqlIgnoreCase(h.name, "x-cluster") and std.mem.eql(u8, h.value, self.expected_cluster)) saw_cluster = true;
+                    if (std.ascii.eqlIgnoreCase(h.name, "x-trace") and std.mem.eql(u8, h.value, self.expected_trace)) saw_trace = true;
+                }
+                try std.testing.expect(saw_auth);
+                try std.testing.expect(saw_cluster);
+                try std.testing.expect(saw_trace);
+
+                if (request.head.method == .GET and std.mem.eql(u8, request.head.target, "/v1/models")) {
+                    try std.testing.expect(remaining_models > 0);
+                    remaining_models -= 1;
+                    var models_buf: [256]u8 = undefined;
+                    const payload = try std.fmt.bufPrint(&models_buf, "{{\"data\":[{{\"id\":\"{s}\"}}]}}", .{self.expected_model});
+                    try request.respond(payload, .{
+                        .keep_alive = false,
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    });
+                } else {
+                    try std.testing.expectEqual(.POST, request.head.method);
+                    try std.testing.expectEqualStrings("/v1/chat/completions", request.head.target);
+                    try std.testing.expect(remaining_chats > 0);
+                    remaining_chats -= 1;
+                    var body_buf: [4096]u8 = undefined;
+                    const body = try request.readerExpectNone(&body_buf).allocRemaining(allocator, .limited(64 * 1024));
+                    defer allocator.free(body);
+                    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+                    defer parsed.deinit();
+                    try std.testing.expectEqualStrings(self.expected_model, parsed.value.object.get("model").?.string);
+                    if (self.expect_kwargs_thinking) {
+                        const kwargs = parsed.value.object.get("chat_template_kwargs").?.object;
+                        try std.testing.expectEqual(true, kwargs.get("enable_thinking").?.bool);
+                        try std.testing.expect(parsed.value.object.get("reasoning_effort") == null);
+                    }
+                    if (self.expect_omit_reasoning) {
+                        try std.testing.expect(parsed.value.object.get("reasoning_effort") == null);
+                        try std.testing.expect(parsed.value.object.get("chat_template_kwargs") == null);
+                    }
+                    var resp_buf: [512]u8 = undefined;
+                    const resp = try std.fmt.bufPrint(
+                        &resp_buf,
+                        "{{\"model\":\"{s}\",\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":\"{s}\"}},\"finish_reason\":\"stop\"}}]}}",
+                        .{ self.expected_model, self.reply_text },
+                    );
+                    try request.respond(resp, .{
+                        .keep_alive = false,
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    });
+                }
+            }
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var qwen_listener = try addr.listen(io, .{ .reuse_address = true });
+    defer qwen_listener.deinit(io);
+    var inkling_listener = try addr.listen(io, .{ .reuse_address = true });
+    defer inkling_listener.deinit(io);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "assistant");
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root, "global" });
+    defer allocator.free(global_dir);
+
+    const cfg_json = try std.fmt.allocPrint(
+        allocator,
+        \\{{
+        \\  "providers": {{
+        \\    "reef-qwen4": {{
+        \\      "dialect": "openai",
+        \\      "base_url": "http://127.0.0.1:{d}/v1",
+        \\      "api_key_env": "REEF_QWEN_TEST_KEY",
+        \\      "headers": {{
+        \\        "X-Cluster": "reef-qwen",
+        \\        "X-Trace": "tok-${{REEF_QWEN_TRACE}}"
+        \\      }},
+        \\      "default_model": "qwen4-35b-a3b",
+        \\      "default_effort": "medium",
+        \\      "reasoning_mode": "chat_template_kwargs",
+        \\      "max_context": 356864
+        \\    }},
+        \\    "reef-inkling": {{
+        \\      "dialect": "openai",
+        \\      "base_url": "http://127.0.0.1:{d}/v1",
+        \\      "api_key_env": "REEF_INKLING_TEST_KEY",
+        \\      "headers": {{
+        \\        "X-Cluster": "reef-inkling",
+        \\        "X-Trace": "tok-${{REEF_INKLING_TRACE}}"
+        \\      }},
+        \\      "reasoning_mode": "omit",
+        \\      "max_context": 1048576
+        \\    }}
+        \\  }}
+        \\}}
+        \\
+    ,
+        .{ qwen_listener.socket.address.getPort(), inkling_listener.socket.address.getPort() },
+    );
+    defer allocator.free(cfg_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "global/config.json", .data = cfg_json });
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", global_dir);
+    try env.put("REEF_QWEN_TEST_KEY", "secret-qwen-key-991");
+    try env.put("REEF_QWEN_TRACE", "secret-qwen-trace-771");
+    try env.put("REEF_INKLING_TEST_KEY", "secret-inkling-key-992");
+    try env.put("REEF_INKLING_TRACE", "secret-inkling-trace-772");
+
+    const loaded_cfg = try config_mod.load(allocator, io, .{ .global_dir = global_dir });
+    defer loaded_cfg.deinit(allocator);
+
+    const fg_ref = config_mod.ModelRef.parseWithProfiles("reef-qwen4/qwen4-35b-a3b", loaded_cfg.provider_profiles).?;
+    var active = try cli_mod.initNativeProvider(allocator, io, &env, &loaded_cfg, null, fg_ref, null);
+    defer active.deinit();
+
+    var assistant_dir = try tmp.dir.openDir(io, "assistant", .{ .iterate = true });
+    defer assistant_dir.close(io);
+    var runner = try assistant_runner_mod.AssistantRunner.init(allocator, io, assistant_dir, .{
+        .native_workers = .{ .environ_map = &env, .global_dir = global_dir },
+        .transient_retry_base_ms = 1,
+        .provider_request_timeout_ms = 3000,
+    });
+    defer runner.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.provider_name = active.providerName();
+    session.model_name = active.displayModelLabel();
+    session.context_window_tokens = active.max_context_tokens;
+    session.reasoning_effort = active.default_effort;
+    try runner.publishNativeSelection(fg_ref, session.reasoning_effort);
+
+    try std.testing.expectEqual(@as(?usize, 356_864), session.context_window_tokens);
+    try std.testing.expectEqual(@as(usize, 356_864 * turn_policy_mod.proactive_compact_bytes_per_token), turn_policy_mod.proactiveCompactBytes(session.context_window_tokens));
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .app = &app,
+        .session = &session,
+        .provider = active.chatProvider(),
+        .active_provider = &active,
+        .assistant_runner = &runner,
+        .environ_map = &env,
+        .loaded_config = &loaded_cfg,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 24, .cols = 80 },
+        .last_spinner_ms = 0,
+    };
+    defer runtime.shown_attention.deinit(allocator);
+
+    var qwen_srv: ProfileServer = .{
+        .server = &qwen_listener,
+        .expected_auth = "Bearer secret-qwen-key-991",
+        .expected_cluster = "reef-qwen",
+        .expected_trace = "tok-secret-qwen-trace-771",
+        .expected_model = "qwen4-35b-a3b",
+        .expect_kwargs_thinking = true,
+        .expect_omit_reasoning = false,
+        .model_list_count = 1,
+        .chat_count = 1,
+        .reply_text = "Foreground qwen4 ok",
+    };
+    var inkling_srv: ProfileServer = .{
+        .server = &inkling_listener,
+        .expected_auth = "Bearer secret-inkling-key-992",
+        .expected_cluster = "reef-inkling",
+        .expected_trace = "tok-secret-inkling-trace-772",
+        .expected_model = "inkling-2-mini",
+        .expect_kwargs_thinking = false,
+        .expect_omit_reasoning = true,
+        .model_list_count = 3,
+        .chat_count = 1,
+        .reply_text = "Worker inkling ok",
+    };
+
+    var qwen_task = try io.concurrent(ProfileServer.serve, .{&qwen_srv});
+    defer qwen_task.cancel(io) catch {};
+    var inkling_task = try io.concurrent(ProfileServer.serve, .{&inkling_srv});
+    defer inkling_task.cancel(io) catch {};
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    const delegated = try codemode_mod.execute(allocator, io,
+        \\const all = delegate.models();
+        \\if (!all.some(m => m.id === 'reef-qwen4/qwen4-35b-a3b' && m.provider === 'reef-qwen4')) throw new Error('missing qwen4: ' + JSON.stringify(all));
+        \\if (!all.some(m => m.id === 'reef-inkling/inkling-2-mini' && m.provider === 'reef-inkling')) throw new Error('missing inkling: ' + JSON.stringify(all));
+        \\const filtered = delegate.models({ provider: 'reef-inkling' });
+        \\if (filtered.length !== 1 || filtered[0].id !== 'reef-inkling/inkling-2-mini') throw new Error('bad filter: ' + JSON.stringify(filtered));
+        \\const job = delegate.start({ goal: 'Run on inkling profile', model: 'reef-inkling/inkling-2-mini' });
+        \\return job.id;
+    , .{ .cancelled = &cancelled, .delegation = runner.foregroundBridge() });
+    defer delegated.deinit(allocator);
+    if (delegated.failed) std.debug.print("delegated failed: {s}\n", .{delegated.value});
+    try std.testing.expect(!delegated.failed);
+
+    const fg_msgs = [_]provider_mod.Message{.{ .role = .user, .content = "hello qwen4" }};
+    const fg_resp = try runtime.provider.complete(allocator, io, .{
+        .messages = &fg_msgs,
+        .reasoning_effort = session.reasoning_effort,
+    });
+    defer fg_resp.deinit(allocator);
+    try std.testing.expectEqualStrings("Foreground qwen4 ok", fg_resp.text);
+
+    try std.testing.expect(try runner.stepOnce());
+    const worker_snap = (try runner.store.snapshotTranscript(delegated.value)).?;
+    defer worker_snap.deinit(allocator);
+    try std.testing.expectEqualStrings("reef-inkling/inkling-2-mini", worker_snap.model_name);
+    try std.testing.expect(std.mem.indexOf(u8, worker_snap.outcome, "Worker inkling ok") != null);
+
+    try qwen_task.await(io);
+    try inkling_task.await(io);
+
+    const inkling_ref = config_mod.ModelRef.parseWithProfiles("reef-inkling/inkling-2-mini", loaded_cfg.provider_profiles).?;
+    try Runtime.setModelErased(&runtime, inkling_ref);
+    try std.testing.expectEqualStrings("reef-inkling", session.provider_name.?);
+    try std.testing.expectEqual(@as(?usize, 1_048_576), session.context_window_tokens);
+    try std.testing.expectEqual(@as(usize, 1_048_576 * turn_policy_mod.proactive_compact_bytes_per_token), turn_policy_mod.proactiveCompactBytes(session.context_window_tokens));
+
+    const secrets = [_][]const u8{
+        "secret-qwen-key-991",
+        "secret-qwen-trace-771",
+        "secret-inkling-key-992",
+        "secret-inkling-trace-772",
+    };
+    var walker = try tmp.dir.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const f = try tmp.dir.openFile(io, entry.path, .{});
+        defer f.close(io);
+        var fbuf: [4096]u8 = undefined;
+        var freader = f.reader(io, &fbuf);
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        _ = try freader.interface.streamRemaining(&out.writer);
+        for (secrets) |secret| {
+            try std.testing.expect(std.mem.indexOf(u8, out.written(), secret) == null);
+        }
+    }
 }

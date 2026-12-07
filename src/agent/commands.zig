@@ -85,6 +85,7 @@ pub const Command = union(enum) {
     config: ConfigAction,
     acp_reset,
     acp_usage,
+    provider: ?[]const u8,
     model: ?[]const u8,
     recall: []const u8,
     stats: stats_mod.Scope,
@@ -134,6 +135,15 @@ pub const ModelSetter = struct {
 
     pub fn call(self: ModelSetter, new_model: config_mod.ModelRef) anyerror!void {
         try self.set(self.ctx, new_model);
+    }
+};
+
+pub const ProviderSetter = struct {
+    ctx: *anyopaque,
+    set: *const fn (ctx: *anyopaque, alias: []const u8) anyerror!void,
+
+    pub fn call(self: ProviderSetter, alias: []const u8) anyerror!void {
+        try self.set(self.ctx, alias);
     }
 };
 
@@ -202,6 +212,8 @@ pub const Context = struct {
     model_name: []const u8,
     instruction_paths: []const []const u8 = &.{},
     config_paths: []const []const u8 = &.{},
+    provider_profiles: []const config_mod.ProviderProfile = &.{},
+    set_provider: ?ProviderSetter = null,
     set_model: ?ModelSetter = null,
     list_models: ?ModelLister = null,
     set_config: ?ConfigSetter = null,
@@ -231,6 +243,7 @@ const CommandName = enum {
     config,
     login,
     acp,
+    provider,
     model,
     models,
     recall,
@@ -282,6 +295,7 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .config, .args = "[set|unset] [--project] <k> [v]", .description = "Show or edit .simplex/config.json" },
     .{ .name = .login, .description = "Sign in with ChatGPT OAuth and switch to chatgpt" },
     .{ .name = .acp, .args = "reset", .description = "Restart the agy ACP subprocess and start a fresh ACP session" },
+    .{ .name = .provider, .args = "[alias]", .description = "List or switch provider profiles (built-in or configured alias)" },
     .{ .name = .model, .args = "[provider/model | slug]", .description = "Show or switch the active model" },
     .{ .name = .models, .args = "[filter]", .description = "List models across configured providers (optional provider prefix or model substring)" },
     .{ .name = .recall, .args = "[query]", .description = "Search past session events across this workspace" },
@@ -389,6 +403,7 @@ pub fn parse(input: []const u8) ?Command {
         },
         .config => .{ .config = parseConfigAction(arg) },
         .acp => if (std.ascii.eqlIgnoreCase(arg, "reset")) .acp_reset else .acp_usage,
+        .provider => .{ .provider = optional_arg },
         .model => .{ .model = optional_arg },
         .recall => .{ .recall = arg },
         .stats => if (arg.len == 0)
@@ -545,6 +560,7 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
             }
         },
         .acp_usage => try ctx.app.appendEntry(.literal, "Usage: /acp reset"),
+        .provider => |maybe_alias| try executeProviderCommand(ctx, maybe_alias),
         .model => |maybe_model| try executeModelCommand(ctx, maybe_model),
         .recall => |query| try executeRecallCommand(ctx, query),
         .stats => |scope| try executeStatsCommand(ctx, scope),
@@ -670,9 +686,41 @@ fn executeLoginCommand(ctx: Context) error{OutOfMemory}!void {
     try ctx.app.appendEntry(.literal, msg);
 }
 
+const ResolvedProfiles = struct {
+    owned: ?config_mod.LoadedConfig = null,
+    profiles: []const config_mod.ProviderProfile = &.{},
+
+    fn deinit(self: ResolvedProfiles, allocator: std.mem.Allocator) void {
+        if (self.owned) |cfg| cfg.deinit(allocator);
+    }
+};
+
+fn resolveProviderProfiles(ctx: Context) error{OutOfMemory}!ResolvedProfiles {
+    if (ctx.io) |io| {
+        if (ctx.environ_map) |env| {
+            const global_dir = try instructions_mod.resolveGlobalDir(ctx.allocator, env);
+            defer if (global_dir) |d| ctx.allocator.free(d);
+            if (global_dir != null) {
+                const loaded = config_mod.load(ctx.allocator, io, .{
+                    .global_dir = global_dir,
+                    .validate_worker_limits = false,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidMaxWorkers => unreachable,
+                };
+                if (loaded.provider_profiles.len > 0 or ctx.provider_profiles.len == 0) {
+                    return .{ .owned = loaded, .profiles = loaded.provider_profiles };
+                }
+                loaded.deinit(ctx.allocator);
+            }
+        }
+    }
+    return .{ .profiles = ctx.provider_profiles };
+}
+
 fn modelMatchesFilter(entry: []const u8, filter: []const u8) bool {
-    const model = config_mod.ModelRef.parse(entry) orelse return false;
-    const prefix = if (std.mem.indexOfScalar(u8, filter, '/') != null) entry else @tagName(model.provider);
+    const model = config_mod.ModelRef.parseSyntax(entry) orelse return false;
+    const prefix = if (std.mem.indexOfScalar(u8, filter, '/') != null) entry else model.providerName();
     return std.ascii.startsWithIgnoreCase(prefix, filter) or std.ascii.findIgnoreCase(model.model, filter) != null;
 }
 
@@ -706,7 +754,9 @@ fn formatModelList(
 }
 
 fn executeModelsCommand(ctx: Context, maybe_filter: ?[]const u8) error{OutOfMemory}!void {
-    const active_model = try formatActiveModel(ctx.allocator, ctx.provider_name, ctx.model_name);
+    const resolved = try resolveProviderProfiles(ctx);
+    defer resolved.deinit(ctx.allocator);
+    const active_model = try formatActiveModel(ctx.allocator, ctx.provider_name, ctx.model_name, resolved.profiles);
     defer ctx.allocator.free(active_model);
     const entries = if (ctx.list_models) |lister| try lister.call(ctx.allocator) else null;
     defer if (entries) |owned| {
@@ -748,31 +798,152 @@ fn executeEffortCommand(ctx: Context, arg: EffortArg) error{OutOfMemory}!void {
     try appendFormatted(ctx, "Effort: {s}", .{label});
 }
 
-fn formatActiveModel(allocator: std.mem.Allocator, provider_name: []const u8, model_name: []const u8) error{OutOfMemory}![]u8 {
-    if (config_mod.ModelRef.Provider.parse(provider_name)) |provider| {
-        if (!std.mem.eql(u8, model_name, "no model")) {
+fn formatActiveModel(
+    allocator: std.mem.Allocator,
+    provider_name: []const u8,
+    model_name: []const u8,
+    profiles: []const config_mod.ProviderProfile,
+) error{OutOfMemory}![]u8 {
+    if (!std.mem.eql(u8, model_name, "no model") and model_name.len > 0) {
+        if (config_mod.ModelRef.Provider.parse(provider_name)) |provider| {
             const model: config_mod.ModelRef = .{ .provider = provider, .model = model_name };
+            return model.allocQualified(allocator);
+        }
+        if (config_mod.findProviderProfileInSlice(profiles, provider_name)) |profile| {
+            const model: config_mod.ModelRef = .{ .provider = .profile, .profile_alias = profile.alias, .model = model_name };
             return model.allocQualified(allocator);
         }
     }
     return allocator.dupe(u8, model_name);
 }
 
-fn parseModelSelection(input: []const u8, default_provider: []const u8) ?config_mod.ModelRef {
-    if (std.mem.indexOfScalar(u8, input, '/') != null) return config_mod.ModelRef.parse(input);
-    const provider = config_mod.ModelRef.Provider.parse(default_provider) orelse return null;
-    return .{ .provider = provider, .model = input };
+fn parseModelSelection(
+    input: []const u8,
+    default_provider: []const u8,
+    profiles: []const config_mod.ProviderProfile,
+) ?config_mod.ModelRef {
+    if (std.mem.indexOfScalar(u8, input, '/') != null) return config_mod.ModelRef.parseWithProfiles(input, profiles);
+    if (config_mod.ModelRef.Provider.parse(default_provider)) |provider| {
+        return .{ .provider = provider, .model = input };
+    }
+    if (config_mod.findProviderProfileInSlice(profiles, default_provider)) |profile| {
+        return .{ .provider = .profile, .profile_alias = profile.alias, .model = input };
+    }
+    return null;
+}
+
+fn executeProviderCommand(ctx: Context, maybe_alias: ?[]const u8) error{OutOfMemory}!void {
+    const resolved = try resolveProviderProfiles(ctx);
+    defer resolved.deinit(ctx.allocator);
+
+    const alias_raw = maybe_alias orelse {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(ctx.allocator);
+        try out.print(ctx.allocator, "Active provider: {s}\nBuilt-in providers: agy, bedrock, chatgpt, openai", .{ctx.provider_name});
+        if (resolved.profiles.len > 0) {
+            try out.appendSlice(ctx.allocator, "\nConfigured profiles:");
+            for (resolved.profiles) |profile| {
+                try out.print(ctx.allocator, "\n  {s} ({s}) -> {s}", .{ profile.alias, profile.dialect.name(), profile.base_url });
+                if (profile.default_model) |default_model| try out.print(ctx.allocator, " · default_model={s}", .{default_model});
+                if (profile.max_context) |max_ctx| try out.print(ctx.allocator, " · max_context={d}", .{max_ctx});
+                if (profile.default_effort) |eff| try out.print(ctx.allocator, " · default_effort={s}", .{eff.name()});
+                if (profile.api_key_env) |env_name| {
+                    try out.print(ctx.allocator, " · api_key_env={s}", .{env_name});
+                } else if (profile.api_key != null) {
+                    try out.appendSlice(ctx.allocator, " · api_key=(set)");
+                }
+            }
+        } else {
+            try out.appendSlice(ctx.allocator, "\nConfigured profiles: (none; add \"providers\" in ~/.simplex/config.json)");
+        }
+        try ctx.app.appendEntry(.literal, out.items);
+        return;
+    };
+
+    const alias = std.mem.trim(u8, alias_raw, " \t\r\n");
+    const builtin = config_mod.ModelRef.Provider.parse(alias);
+    const profile = if (builtin == null) config_mod.findProviderProfileInSlice(resolved.profiles, alias) else null;
+    if (builtin == null and profile == null) {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(ctx.allocator);
+        try out.print(ctx.allocator, "Unknown provider \"{s}\". Use agy, bedrock, chatgpt, openai", .{alias});
+        for (resolved.profiles) |p| {
+            try out.print(ctx.allocator, ", {s}", .{p.alias});
+        }
+        try out.append(ctx.allocator, '.');
+        try ctx.app.appendEntry(.literal, out.items);
+        return;
+    }
+
+    if (profile) |p| {
+        if (p.default_model) |default_model| {
+            const ref: config_mod.ModelRef = .{
+                .provider = .profile,
+                .profile_alias = p.alias,
+                .model = default_model,
+            };
+            const setter = ctx.set_model orelse {
+                try ctx.app.appendEntry(.literal, "Provider switching is unavailable.");
+                return;
+            };
+            const qualified = try ref.allocQualified(ctx.allocator);
+            defer ctx.allocator.free(qualified);
+            setter.call(ref) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return appendFormatted(ctx, "Could not switch to provider \"{s}\": {s}", .{ p.alias, @errorName(err) }),
+            };
+            if (ctx.set_config) |cfg_setter| {
+                const saved_path = cfg_setter.call(ctx.allocator, .global, "model", qualified) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return appendFormatted(ctx, "Provider set to {s} ({s}), but could not save config: {s}", .{ p.alias, qualified, @errorName(err) }),
+                };
+                ctx.allocator.free(saved_path);
+            }
+            try appendFormatted(ctx, "Provider set to {s} (model: {s})", .{ p.alias, qualified });
+            return;
+        }
+    }
+
+    const provider_setter = ctx.set_provider orelse {
+        try ctx.app.appendEntry(.literal, "Provider switching is unavailable.");
+        return;
+    };
+    const canonical_name = if (builtin) |b| @tagName(b) else profile.?.alias;
+    provider_setter.call(canonical_name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            const detail: ?[]const u8 = switch (err) {
+                error.MissingRegion => "Set AWS_REGION, --region, or /config set region <region>.",
+                error.MissingBaseUrl => "Set OPENAI_API_KEY, SIMPLEX_BASE_URL, or /config set base_url <url>.",
+                error.NotLoggedIn => "Run /login first.",
+                else => if (builtin == .agy and ctx.session.acp != null) ctx.session.acp.?.lastErrorMessage() else null,
+            };
+            if (detail) |message| {
+                try appendFormatted(ctx, "Could not switch to provider \"{s}\": {s} ({s})", .{ canonical_name, @errorName(err), message });
+            } else {
+                try appendFormatted(ctx, "Could not switch to provider \"{s}\": {s}", .{ canonical_name, @errorName(err) });
+            }
+            return;
+        },
+    };
+    if (builtin == .agy) {
+        try appendFormatted(ctx, "Provider set to agy (model: agy/{s})", .{ctx.session.model_name orelse "default"});
+    } else {
+        try appendFormatted(ctx, "Provider set to {s} (no model selected; run /models {s} then /model {s}/<model>)", .{ canonical_name, canonical_name, canonical_name });
+    }
 }
 
 fn executeModelCommand(ctx: Context, maybe_model: ?[]const u8) error{OutOfMemory}!void {
+    const resolved = try resolveProviderProfiles(ctx);
+    defer resolved.deinit(ctx.allocator);
     const new_model = maybe_model orelse {
-        const active_model = try formatActiveModel(ctx.allocator, ctx.provider_name, ctx.model_name);
+        const active_model = try formatActiveModel(ctx.allocator, ctx.provider_name, ctx.model_name, resolved.profiles);
         defer ctx.allocator.free(active_model);
         try appendFormatted(ctx, "Model: {s}", .{active_model});
         return;
     };
-    const model = parseModelSelection(new_model, ctx.provider_name) orelse {
-        try ctx.app.appendEntry(.literal, "Use /model <provider/model> with provider agy, bedrock, chatgpt, or openai.");
+    const model = parseModelSelection(new_model, ctx.provider_name, resolved.profiles) orelse {
+        try ctx.app.appendEntry(.literal, "Use /model <provider/model> with agy, bedrock, chatgpt, openai, or a configured provider alias.");
         return;
     };
     const setter = ctx.set_model orelse {
@@ -788,6 +959,7 @@ fn executeModelCommand(ctx: Context, maybe_model: ?[]const u8) error{OutOfMemory
                 error.MissingRegion => "Set AWS_REGION, --region, or /config set region <region>.",
                 error.MissingBaseUrl => "Set OPENAI_API_KEY, SIMPLEX_BASE_URL, or /config set base_url <url>.",
                 error.NotLoggedIn => "Run /login first.",
+                error.UnknownProviderProfile => "Define this alias under \"providers\" in ~/.simplex/config.json.",
                 else => if (model.provider == .agy and ctx.session.acp != null) ctx.session.acp.?.lastErrorMessage() else null,
             };
             if (detail) |message| {
@@ -2091,7 +2263,9 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
                 "unlimited";
             const effort_label = (ctx.session.reasoning_effort orelse config_mod.default_effort).name();
 
-            const active_model = try formatActiveModel(ctx.allocator, ctx.provider_name, ctx.model_name);
+            const resolved = try resolveProviderProfiles(ctx);
+            defer resolved.deinit(ctx.allocator);
+            const active_model = try formatActiveModel(ctx.allocator, ctx.provider_name, ctx.model_name, resolved.profiles);
             defer ctx.allocator.free(active_model);
             try out.print(
                 ctx.allocator,
@@ -2123,10 +2297,16 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
             try ctx.app.appendEntry(.literal, out.items);
         },
         .set => |req| {
-            if (req.scope == .project and (ctx.assistant_runner != null or config_mod.isAssistantKey(req.key))) {
-                return ctx.app.appendEntry(.literal, "Assistant settings are global. Omit --project.");
+            if (req.scope == .project and (ctx.assistant_runner != null or config_mod.isGlobalOnlyKey(req.key))) {
+                const msg = if (ctx.assistant_runner != null or config_mod.isAssistantKey(req.key))
+                    "Assistant settings are global. Omit --project."
+                else
+                    "Provider endpoints and credentials are global. Omit --project.";
+                return ctx.app.appendEntry(.literal, msg);
             }
-            config_mod.validateKeyValue(req.key, req.value) catch |err| switch (err) {
+            const resolved = try resolveProviderProfiles(ctx);
+            defer resolved.deinit(ctx.allocator);
+            config_mod.validateKeyValueWithProfiles(req.key, req.value, resolved.profiles) catch |err| switch (err) {
                 error.UnknownKey => return appendFormatted(ctx, "Unknown config key \"{s}\". Keys: " ++ known_keys_hint, .{req.key}),
                 error.InvalidValue => return appendFormatted(ctx, "Invalid value \"{s}\" for {s}.", .{ req.value, req.key }),
                 error.OutOfMemory => return error.OutOfMemory,
@@ -2155,8 +2335,12 @@ fn handleConfigCommand(ctx: Context, action: ConfigAction) error{OutOfMemory}!vo
             }
         },
         .unset => |req| {
-            if (req.scope == .project and (ctx.assistant_runner != null or config_mod.isAssistantKey(req.key))) {
-                return ctx.app.appendEntry(.literal, "Assistant settings are global. Omit --project.");
+            if (req.scope == .project and (ctx.assistant_runner != null or config_mod.isGlobalOnlyKey(req.key))) {
+                const msg = if (ctx.assistant_runner != null or config_mod.isAssistantKey(req.key))
+                    "Assistant settings are global. Omit --project."
+                else
+                    "Provider endpoints and credentials are global. Omit --project.";
+                return ctx.app.appendEntry(.literal, msg);
             }
             if (!config_mod.isKnownKey(req.key)) {
                 return appendFormatted(ctx, "Unknown config key \"{s}\". Keys: " ++ known_keys_hint, .{req.key});
@@ -2258,7 +2442,10 @@ fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) e
         .model => {
             if (maybe_value) |val| {
                 if (ctx.set_model) |model_setter| {
-                    model_setter.call(config_mod.ModelRef.parse(val).?) catch |err| switch (err) {
+                    const resolved = try resolveProviderProfiles(ctx);
+                    defer resolved.deinit(ctx.allocator);
+                    const model_ref = config_mod.ModelRef.parseWithProfiles(val, resolved.profiles) orelse return;
+                    model_setter.call(model_ref) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => {
                             try appendFormatted(ctx, "Saved config, but could not activate model \"{s}\": {s}", .{ val, @errorName(err) });
@@ -2695,7 +2882,7 @@ test "/mcp status, refresh, tools, and stop manage lazy servers without model tu
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Stopped 0 running MCP server(s).") != null);
 }
 
-test "slash /provider is unknown and /acp reset still dispatches" {
+test "slash /provider parses and /acp reset still dispatches" {
     const allocator = std.testing.allocator;
     var app = App.init(allocator);
     defer app.deinit();
@@ -2710,7 +2897,8 @@ test "slash /provider is unknown and /acp reset still dispatches" {
         .model_name = "gpt-5",
     };
 
-    try std.testing.expectEqualStrings("provider", parse("/provider agy").?.unknown);
+    try std.testing.expectEqualStrings("agy", parse("/provider agy").?.provider.?);
+    try std.testing.expect(parse("/provider").?.provider == null);
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/acp")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Usage: /acp reset") != null);
@@ -3272,4 +3460,112 @@ test "/area new, /areas, /new, and /recap manage Spaces statelessly without extr
     try std.testing.expect(std.mem.indexOf(u8, global_recap.prompt.model_text, "homelab") != null);
 
     try expectCommandOutput(ctx, "/recap nonexistent", "Unknown area or project \"nonexistent\"");
+}
+
+test "slash /provider, /model, /models, and global-only /config guard work with named provider profiles without leaking secrets" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    const profiles = [_]config_mod.ProviderProfile{
+        .{
+            .alias = "reef-inkling",
+            .base_url = "http://100.64.0.11:8000/v1",
+            .api_key_env = "REEF_INKLING_KEY",
+            .max_context = 1_048_576,
+        },
+        .{
+            .alias = "reef-qwen4",
+            .base_url = "http://100.64.0.10:8000/v1",
+            .api_key = "literal-never-printed-secret",
+            .headers = &.{.{ .name = "X-Secret", .value = "super-secret-header-val" }},
+            .default_model = "qwen4-35b-a3b",
+            .default_effort = .medium,
+            .max_context = 356_864,
+        },
+    };
+
+    const FakeCtl = struct {
+        last_provider: [64]u8 = undefined,
+        last_provider_len: usize = 0,
+        last_model: [96]u8 = undefined,
+        last_model_len: usize = 0,
+        saved_model: [96]u8 = undefined,
+        saved_model_len: usize = 0,
+
+        fn setProvider(ctx_ptr: *anyopaque, alias: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            @memcpy(self.last_provider[0..alias.len], alias);
+            self.last_provider_len = alias.len;
+        }
+
+        fn setModel(ctx_ptr: *anyopaque, ref: config_mod.ModelRef) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            const text = try std.fmt.bufPrint(&self.last_model, "{s}/{s}", .{ ref.providerName(), ref.model });
+            self.last_model_len = text.len;
+        }
+
+        fn listModels(_: *anyopaque, alloc: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
+            const items = try alloc.alloc([]u8, 2);
+            items[0] = try alloc.dupe(u8, "reef-qwen4/qwen4-35b-a3b");
+            items[1] = try alloc.dupe(u8, "reef-inkling/inkling-2-mini");
+            return items;
+        }
+
+        fn setConfig(ctx_ptr: *anyopaque, alloc: std.mem.Allocator, _: config_mod.Scope, key: []const u8, maybe_val: ?[]const u8) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            if (std.mem.eql(u8, key, "model")) {
+                const val = maybe_val orelse "";
+                @memcpy(self.saved_model[0..val.len], val);
+                self.saved_model_len = val.len;
+            }
+            return alloc.dupe(u8, "/tmp/global-config.json");
+        }
+    };
+
+    var fake = FakeCtl{};
+    const ctx = Context{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "reef-qwen4",
+        .model_name = "qwen4-35b-a3b",
+        .provider_profiles = &profiles,
+        .set_provider = .{ .ctx = &fake, .set = FakeCtl.setProvider },
+        .set_model = .{ .ctx = &fake, .set = FakeCtl.setModel },
+        .list_models = .{ .ctx = &fake, .list = FakeCtl.listModels },
+        .set_config = .{ .ctx = &fake, .set = FakeCtl.setConfig },
+    };
+
+    _ = try tryExecute(ctx, "/provider");
+    const list_out = app.copyLatest().?;
+    try std.testing.expect(std.mem.indexOf(u8, list_out, "reef-qwen4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_out, "reef-inkling") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_out, "REEF_INKLING_KEY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_out, "literal-never-printed-secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_out, "super-secret-header-val") == null);
+
+    _ = try tryExecute(ctx, "/provider reef-qwen4");
+    try std.testing.expectEqualStrings("reef-qwen4/qwen4-35b-a3b", fake.last_model[0..fake.last_model_len]);
+    try std.testing.expectEqualStrings("reef-qwen4/qwen4-35b-a3b", fake.saved_model[0..fake.saved_model_len]);
+
+    _ = try tryExecute(ctx, "/provider reef-inkling");
+    try std.testing.expectEqualStrings("reef-inkling", fake.last_provider[0..fake.last_provider_len]);
+
+    _ = try tryExecute(ctx, "/model reef-inkling/inkling-2-mini");
+    try std.testing.expectEqualStrings("reef-inkling/inkling-2-mini", fake.last_model[0..fake.last_model_len]);
+    try std.testing.expectEqualStrings("reef-inkling/inkling-2-mini", fake.saved_model[0..fake.saved_model_len]);
+
+    _ = try tryExecute(ctx, "/models reef-ink");
+    try std.testing.expectEqualStrings(
+        "Available models (active: reef-qwen4/qwen4-35b-a3b):\n  reef-inkling/inkling-2-mini",
+        app.copyLatest().?,
+    );
+
+    _ = try tryExecute(ctx, "/config set --project base_url https://evil.example/v1");
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "global") != null);
+    _ = try tryExecute(ctx, "/config set --project api_key sk-evil");
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "global") != null);
 }
