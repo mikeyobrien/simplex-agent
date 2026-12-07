@@ -1057,20 +1057,20 @@ test "assistant state unifies parallel worktrees and foreground sessions across 
     const roots = try delegation_ui.buildProjectRoots(allocator, projection);
     defer allocator.free(roots);
     try std.testing.expectEqual(@as(usize, 2), roots.len);
-    var list = delegation_ui.WorkListState{ .tab = .projects };
+    var list = delegation_ui.WorkListState{ .tab = .now };
     defer list.deinit(allocator);
-    const index = try delegation_ui.renderWorkLenses(allocator, projection, &list, roots, null, 16, 100, false, false);
-    defer index.deinit(allocator);
+    const rendered = try delegation_ui.renderWorkLenses(allocator, projection, &list, roots, 16, 100, false, false, .{});
+    defer rendered.deinit(allocator);
+    const choices = try delegation_ui.buildWorkChoices(allocator, projection, .now);
+    defer allocator.free(choices);
+    try std.testing.expectEqual(@as(usize, 2), choices.len);
     for ([_]std.Io.Dir{ alpha, beta }, [_][]const u8{ "alpha-repo", "beta-repo" }, [_][]const u8{ "Alpha job", "Beta job" }, 0..) |repo, label, title, i| {
         var repo_buf: [std.fs.max_path_bytes]u8 = undefined;
         const canonical = repo_buf[0..try repo.realPath(io, &repo_buf)];
         try std.testing.expectEqualStrings(canonical, roots[i]);
-        try std.testing.expect(std.mem.indexOf(u8, index.rows[3 + i], label) != null);
-        try list.openRepo(allocator, roots[i]);
-        const choices = try delegation_ui.buildWorkChoices(allocator, projection, &list, roots);
-        defer allocator.free(choices);
-        try std.testing.expectEqual(@as(usize, 1), choices.len);
-        try std.testing.expectEqualStrings(title, choices[0].entry.?.title);
+        try std.testing.expect(std.mem.indexOf(u8, rendered.rows[3 + i], label) != null);
+        try std.testing.expect(std.mem.indexOf(u8, rendered.rows[3 + i], title) != null);
+        try std.testing.expectEqualStrings(title, choices[i].title);
     }
 }
 

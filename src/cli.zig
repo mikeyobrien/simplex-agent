@@ -27,8 +27,7 @@ const cli_help_text =
     \\  simplex-agent wake --due [--assistant-dir <dir>]
     \\  simplex-agent wake install-timer [--assistant-dir <dir>] [--interval <seconds>] [--unit-dir <dir>]
     \\  simplex-agent wake uninstall-timer [--unit-dir <dir>]
-    \\  simplex-agent area <list|show|new|add|rm> [...]
-    \\  simplex-agent project <list|show|add|rm> [...]
+    \\  simplex-agent space <list|show|new|add|rm> [...]
     \\  simplex-agent --version / -V               Show version and exit
     \\  simplex-agent --help / -h                  Show this help message and exit
     \\  simplex-agent --layout <mode>              Set layout (plain, clauses, codeshape, calm)
@@ -235,8 +234,7 @@ pub const CliCommand = enum {
     chat,
     assistant,
     wake,
-    area,
-    project,
+    space,
     invalid_assistant_args,
     invalid_max_workers,
     config,
@@ -302,11 +300,8 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
         if (args.len == 3 and (hasFlag(args[2..], "--help") or hasFlag(args[2..], "-h"))) return .help;
         return .wake;
     }
-    if (std.mem.eql(u8, first, "area")) {
-        return .area;
-    }
-    if (std.mem.eql(u8, first, "project")) {
-        return .project;
+    if (std.mem.eql(u8, first, "space") or std.mem.eql(u8, first, "spaces") or std.mem.eql(u8, first, "area") or std.mem.eql(u8, first, "project")) {
+        return .space;
     }
     if (std.mem.eql(u8, first, "config")) return .config;
     if (std.mem.eql(u8, first, "mcp")) {
@@ -401,49 +396,31 @@ fn parseWakeIntervalSeconds(raw: []const u8) ?u32 {
     return if (value > 0) value else null;
 }
 
-pub const area_usage =
+pub const space_usage =
     \\Usage:
-    \\  simplex-agent area list [--json] [--assistant-dir <dir>]
-    \\  simplex-agent area show <slug> [--json] [--assistant-dir <dir>]
-    \\  simplex-agent area new <slug> [--summary <text>] [--assistant-dir <dir>]
-    \\  simplex-agent area add <path> [--slug <slug>] [--assistant-dir <dir>]
-    \\  simplex-agent area rm <slug> [--delete] [--assistant-dir <dir>]
+    \\  simplex-agent space list [--json] [--assistant-dir <dir>]
+    \\  simplex-agent space show <slug> [--json] [--assistant-dir <dir>]
+    \\  simplex-agent space new <slug> [--summary <text>] [--assistant-dir <dir>]
+    \\  simplex-agent space add <path> [--slug <slug>] [--assistant-dir <dir>]
+    \\  simplex-agent space rm <slug> [--assistant-dir <dir>]
     \\
 ;
 
-pub const project_usage =
-    \\Usage:
-    \\  simplex-agent project list [--json] [--assistant-dir <dir>]
-    \\  simplex-agent project show <slug> [--json] [--assistant-dir <dir>]
-    \\  simplex-agent project add <path> [--slug <slug>] [--assistant-dir <dir>]
-    \\  simplex-agent project rm <slug> [--assistant-dir <dir>]
-    \\
-;
-
-pub const AreaFlags = struct {
+pub const SpaceFlags = struct {
     action: enum { list, show, new, add, rm, help },
     target: ?[]const u8 = null,
     summary: ?[]const u8 = null,
     slug: ?[]const u8 = null,
     assistant_dir: ?[]const u8 = null,
     json: bool = false,
-    delete_files: bool = false,
 };
 
-pub const ProjectFlags = struct {
-    action: enum { list, show, add, rm, help },
-    target: ?[]const u8 = null,
-    slug: ?[]const u8 = null,
-    assistant_dir: ?[]const u8 = null,
-    json: bool = false,
-};
-
-pub fn parseAreaFlags(args: []const [:0]const u8) ?AreaFlags {
+pub fn parseSpaceFlags(args: []const [:0]const u8) ?SpaceFlags {
     if (args.len == 0) return .{ .action = .help };
     if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h") or std.mem.eql(u8, args[0], "help")) {
         return .{ .action = .help };
     }
-    const action = std.StaticStringMap(@FieldType(AreaFlags, "action")).initComptime(.{
+    const action = std.StaticStringMap(@FieldType(SpaceFlags, "action")).initComptime(.{
         .{ "list", .list },
         .{ "ls", .list },
         .{ "show", .show },
@@ -452,7 +429,7 @@ pub fn parseAreaFlags(args: []const [:0]const u8) ?AreaFlags {
         .{ "rm", .rm },
     }).get(args[0]) orelse return null;
 
-    var flags: AreaFlags = .{ .action = action };
+    var flags: SpaceFlags = .{ .action = action };
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -461,54 +438,12 @@ pub fn parseAreaFlags(args: []const [:0]const u8) ?AreaFlags {
         } else if (std.mem.eql(u8, arg, "--json")) {
             if (flags.action != .list and flags.action != .show) return null;
             flags.json = true;
-        } else if (std.mem.eql(u8, arg, "--delete")) {
-            if (flags.action != .rm) return null;
-            flags.delete_files = true;
         } else if (consumeFlagValue(args, &i, "--assistant-dir")) |dir| {
             if (flags.assistant_dir != null or !validDirectoryFlag(dir)) return null;
             flags.assistant_dir = dir;
         } else if (consumeFlagValue(args, &i, "--summary")) |summary| {
             if (flags.action != .new or flags.summary != null) return null;
             flags.summary = summary;
-        } else if (consumeFlagValue(args, &i, "--slug")) |slug| {
-            if (flags.action != .add or flags.slug != null or slug.len == 0) return null;
-            flags.slug = slug;
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            return null;
-        } else {
-            if (flags.action == .list or flags.target != null) return null;
-            flags.target = arg;
-        }
-    }
-    if (flags.action != .list and flags.target == null) return null;
-    return flags;
-}
-
-pub fn parseProjectFlags(args: []const [:0]const u8) ?ProjectFlags {
-    if (args.len == 0) return .{ .action = .help };
-    if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h") or std.mem.eql(u8, args[0], "help")) {
-        return .{ .action = .help };
-    }
-    const action = std.StaticStringMap(@FieldType(ProjectFlags, "action")).initComptime(.{
-        .{ "list", .list },
-        .{ "ls", .list },
-        .{ "show", .show },
-        .{ "add", .add },
-        .{ "rm", .rm },
-    }).get(args[0]) orelse return null;
-
-    var flags: ProjectFlags = .{ .action = action };
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            return .{ .action = .help };
-        } else if (std.mem.eql(u8, arg, "--json")) {
-            if (flags.action != .list and flags.action != .show) return null;
-            flags.json = true;
-        } else if (consumeFlagValue(args, &i, "--assistant-dir")) |dir| {
-            if (flags.assistant_dir != null or !validDirectoryFlag(dir)) return null;
-            flags.assistant_dir = dir;
         } else if (consumeFlagValue(args, &i, "--slug")) |slug| {
             if (flags.action != .add or flags.slug != null or slug.len == 0) return null;
             flags.slug = slug;
@@ -1496,7 +1431,7 @@ pub fn runAuthCommand(
                 try writeStdout(io, "ChatGPT OAuth: not signed in. Run `simplex-agent login`.\n");
             }
         },
-        .chat, .assistant, .wake, .area, .project, .invalid_assistant_args, .invalid_max_workers, .config, .mcp_serve, .version, .help => unreachable,
+        .chat, .assistant, .wake, .space, .invalid_assistant_args, .invalid_max_workers, .config, .mcp_serve, .version, .help => unreachable,
     }
 }
 

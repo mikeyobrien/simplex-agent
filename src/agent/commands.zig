@@ -94,9 +94,8 @@ pub const Command = union(enum) {
     skills: skills_mod.SkillCommand,
     learn: ?[]const u8,
     deepen: ?[]const u8,
-    area: []const u8,
-    areas,
-    project: []const u8,
+    space: []const u8,
+    spaces,
     recap: ?[]const u8,
     delegate: []const u8,
     wake: []const u8,
@@ -253,9 +252,8 @@ const CommandName = enum {
     skill,
     learn,
     deepen,
-    area,
-    areas,
-    project,
+    space,
+    spaces,
     recap,
     delegate,
     wake,
@@ -306,9 +304,8 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .learn, .args = "[prompt]", .description = "Create or update a SKILL.md skill (no prompt: distill this session)" },
     .{ .name = .deepen, .args = "<draft>", .description = "Deepen a draft prompt in a forked read-only turn (Ctrl+D)", .aliases = &.{ "better", "better-prompt" } },
     .{ .name = .delegate, .args = "<goal>", .description = "Start a background delegation", .assistant_only = true },
-    .{ .name = .area, .args = "new <slug> [summary] | add <path> [slug] | rm <slug> | list", .description = "Manage ongoing Assistant areas", .assistant_only = true },
-    .{ .name = .areas, .description = "List all Assistant areas and projects (Spaces)", .aliases = &.{"spaces"}, .assistant_only = true },
-    .{ .name = .project, .args = "add <path> [slug] | rm <slug> | list", .description = "Pin, unpin, or list Assistant projects", .assistant_only = true },
+    .{ .name = .space, .args = "new <slug> [summary] | add <path> [slug] | rm <slug> | list", .description = "Manage Assistant spaces", .aliases = &.{ "area", "project" }, .assistant_only = true },
+    .{ .name = .spaces, .description = "List registered Assistant spaces", .aliases = &.{"areas"}, .assistant_only = true },
     .{ .name = .recap, .args = "[space | global]", .description = "Summarize where you left off for an area, project, or globally" },
     .{ .name = .wake, .args = "<duration|time> <goal> | list | now | snooze | watch | drop", .description = "Schedule or manage wakes", .assistant_only = true },
     .{ .name = .handoff, .args = "<goal>", .description = "Schedule an immediate fresh-context handoff", .assistant_only = true },
@@ -416,9 +413,8 @@ pub fn parse(input: []const u8) ?Command {
         .skill, .skills => unreachable,
         .learn => .{ .learn = optional_arg },
         .deepen => .{ .deepen = optional_arg },
-        .area => .{ .area = arg },
-        .areas => .areas,
-        .project => .{ .project = arg },
+        .space => .{ .space = arg },
+        .spaces => .spaces,
         .recap => .{ .recap = optional_arg },
         .delegate => .{ .delegate = arg },
         .wake => .{ .wake = arg },
@@ -577,9 +573,8 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
             };
             return .{ .deepen = try ctx.allocator.dupe(u8, draft) };
         },
-        .area => |arg| try executeAreaCommand(ctx, arg),
-        .areas => try executeAreasCommand(ctx),
-        .project => |arg| try executeProjectCommand(ctx, arg),
+        .space => |arg| try executeSpaceCommand(ctx, arg),
+        .spaces => try executeSpacesCommand(ctx),
         .recap => |arg| return executeRecapCommand(ctx, raw_input, arg),
         .delegate => |goal| try executeDelegateCommand(ctx, goal),
         .wake => |arg| try executeWakeCommand(ctx, arg),
@@ -1212,158 +1207,35 @@ fn refreshPlacesCatalog(ctx: Context) error{OutOfMemory}!?places_mod.PlaceCatalo
     });
 }
 
-fn executeAreasCommand(ctx: Context) error{OutOfMemory}!void {
+fn executeSpacesCommand(ctx: Context) error{OutOfMemory}!void {
     if (!ctx.app.assistant_mode) {
-        try ctx.app.appendNotice("Areas and Spaces are available in Assistant mode (run simplex-agent assistant).");
+        try ctx.app.appendNotice("Spaces are available in Assistant mode (run simplex-agent assistant).");
         return;
     }
     const catalog = (try refreshPlacesCatalog(ctx)) orelse {
-        try ctx.app.appendNotice("Unable to inspect Assistant places in this session.");
+        try ctx.app.appendNotice("Unable to inspect Assistant spaces in this session.");
         return;
     };
-    const card = try places_mod.formatCatalogCard(ctx.allocator, catalog);
-    defer ctx.allocator.free(card);
+    const listing = try places_mod.formatListText(ctx.allocator, catalog);
+    defer ctx.allocator.free(listing);
     try ctx.app.setPlacesCatalog(catalog);
-    try ctx.app.appendNotice(card);
+    try ctx.app.appendNotice(std.mem.trimEnd(u8, listing, "\n"));
 }
 
-fn executeAreaCommand(ctx: Context, raw_arg: []const u8) error{OutOfMemory}!void {
+fn executeSpaceCommand(ctx: Context, raw_arg: []const u8) error{OutOfMemory}!void {
     if (!ctx.app.assistant_mode) {
-        try ctx.app.appendNotice("Areas are available in Assistant mode (run simplex-agent assistant).");
+        try ctx.app.appendNotice("Spaces are available in Assistant mode (run simplex-agent assistant).");
         return;
     }
     const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
     if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "list")) {
-        try executeAreasCommand(ctx);
+        try executeSpacesCommand(ctx);
         return;
     }
 
     var it = std.mem.tokenizeAny(u8, trimmed, " \t");
     const sub = it.next() orelse {
-        try executeAreasCommand(ctx);
-        return;
-    };
-    if (std.ascii.eqlIgnoreCase(sub, "add")) {
-        const dir_arg = it.next() orelse {
-            try ctx.app.appendNotice("Usage: /area add <path> [slug]");
-            return;
-        };
-        const slug_opt = it.next();
-        const io = ctx.io orelse {
-            try ctx.app.appendNotice("Cannot add area: filesystem I/O unavailable.");
-            return;
-        };
-        const asst_dir = ctx.assistant_dir_path orelse {
-            try ctx.app.appendNotice("Cannot add area: Assistant state directory unavailable.");
-            return;
-        };
-        const home = if (ctx.environ_map) |env| env.get("HOME") else null;
-        const pinned = places_mod.pinInManifest(ctx.allocator, io, asst_dir, .area, dir_arg, slug_opt, home) catch |err| {
-            try appendFormatted(ctx, "Could not add area: {s}", .{@errorName(err)});
-            return;
-        };
-        defer pinned.deinit(ctx.allocator);
-        if (try refreshPlacesCatalog(ctx)) |catalog| try ctx.app.setPlacesCatalog(catalog);
-        try appendFormatted(ctx, "Added external area \"{s}\" -> {s}", .{ pinned.slug, pinned.path });
-        return;
-    }
-    if (std.ascii.eqlIgnoreCase(sub, "rm")) {
-        const slug = it.next() orelse {
-            try ctx.app.appendNotice("Usage: /area rm <slug>");
-            return;
-        };
-        const io = ctx.io orelse {
-            try ctx.app.appendNotice("Cannot remove area: filesystem I/O unavailable.");
-            return;
-        };
-        const asst_dir = ctx.assistant_dir_path orelse {
-            try ctx.app.appendNotice("Cannot remove area: Assistant state directory unavailable.");
-            return;
-        };
-        const removed = places_mod.removeArea(ctx.allocator, io, asst_dir, slug, false) catch |err| switch (err) {
-            error.AreaNotFound => {
-                try appendFormatted(ctx, "Area \"{s}\" not found.", .{slug});
-                return;
-            },
-            else => {
-                try appendFormatted(ctx, "Could not remove area \"{s}\": {s}", .{ slug, @errorName(err) });
-                return;
-            },
-        };
-        defer removed.deinit(ctx.allocator);
-        if (try refreshPlacesCatalog(ctx)) |catalog| try ctx.app.setPlacesCatalog(catalog);
-        const verb = switch (removed.action) {
-            .unpinned => "Unpinned external area",
-            .archived => "Archived area to",
-            .deleted => "Deleted area",
-        };
-        try appendFormatted(ctx, "{s} {s}", .{ verb, removed.path });
-        return;
-    }
-    if (!std.ascii.eqlIgnoreCase(sub, "new")) {
-        try ctx.app.appendNotice("Usage: /area new <slug> [summary] | add <path> [slug] | rm <slug> | list");
-        return;
-    }
-
-    const slug = it.next() orelse {
-        try ctx.app.appendNotice("Usage: /area new <slug> [summary]  (example: /area new homelab Proxmox cluster and backups)");
-        return;
-    };
-    const rest_start = it.index;
-    const summary: ?[]const u8 = if (rest_start < trimmed.len) blk: {
-        const s = std.mem.trim(u8, trimmed[rest_start..], " \t\r\n");
-        break :blk if (s.len > 0) s else null;
-    } else null;
-
-    const io = ctx.io orelse {
-        try ctx.app.appendNotice("Cannot create area: filesystem I/O unavailable.");
-        return;
-    };
-    const asst_dir = ctx.assistant_dir_path orelse {
-        try ctx.app.appendNotice("Cannot create area: Assistant state directory unavailable.");
-        return;
-    };
-
-    const created_path = places_mod.createArea(ctx.allocator, io, asst_dir, slug, summary) catch |err| switch (err) {
-        error.InvalidSlug => {
-            try appendFormatted(ctx, "Invalid area slug \"{s}\". Use letters, numbers, '-' or '_' (starting with alphanumeric).", .{slug});
-            return;
-        },
-        error.AreaAlreadyExists => {
-            try appendFormatted(ctx, "Area \"{s}\" already exists under {s}/areas/{s}.", .{ slug, asst_dir, slug });
-            return;
-        },
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            try appendFormatted(ctx, "Could not create area \"{s}\": {s}", .{ slug, @errorName(err) });
-            return;
-        },
-    };
-    defer ctx.allocator.free(created_path);
-
-    if (try refreshPlacesCatalog(ctx)) |catalog| {
-        try ctx.app.setPlacesCatalog(catalog);
-    }
-    try appendFormatted(
-        ctx,
-        "Created area \"{s}\" at {s}\n- Briefing: {s}/AGENTS.md\n- Skills:   {s}/skills/\n\nOpen Ctrl+T -> Spaces or run /recap {s} anytime.",
-        .{ slug, created_path, created_path, created_path, slug },
-    );
-}
-
-fn executeProjectCommand(ctx: Context, raw_arg: []const u8) error{OutOfMemory}!void {
-    if (!ctx.app.assistant_mode) {
-        try ctx.app.appendNotice("Projects are managed in Assistant mode (run simplex-agent assistant).");
-        return;
-    }
-    const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
-    if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "list")) {
-        try executeAreasCommand(ctx);
-        return;
-    }
-    var it = std.mem.tokenizeAny(u8, trimmed, " \t");
-    const sub = it.next() orelse {
-        try executeAreasCommand(ctx);
+        try executeSpacesCommand(ctx);
         return;
     };
     const io = ctx.io orelse {
@@ -1374,41 +1246,68 @@ fn executeProjectCommand(ctx: Context, raw_arg: []const u8) error{OutOfMemory}!v
         try ctx.app.appendNotice("Assistant state directory unavailable.");
         return;
     };
+    const home = if (ctx.environ_map) |env| env.get("HOME") else null;
+
     if (std.ascii.eqlIgnoreCase(sub, "add")) {
         const dir_arg = it.next() orelse {
-            try ctx.app.appendNotice("Usage: /project add <path> [slug]");
+            try ctx.app.appendNotice("Usage: /space add <path> [slug]");
             return;
         };
-        const slug_opt = it.next();
-        const home = if (ctx.environ_map) |env| env.get("HOME") else null;
-        const pinned = places_mod.pinInManifest(ctx.allocator, io, asst_dir, .project, dir_arg, slug_opt, home) catch |err| {
-            try appendFormatted(ctx, "Could not add project: {s}", .{@errorName(err)});
+        const added = places_mod.addSpace(ctx.allocator, io, asst_dir, dir_arg, it.next(), home) catch |err| {
+            try appendFormatted(ctx, "Could not add space: {s}", .{@errorName(err)});
             return;
         };
-        defer pinned.deinit(ctx.allocator);
+        defer added.deinit(ctx.allocator);
         if (try refreshPlacesCatalog(ctx)) |catalog| try ctx.app.setPlacesCatalog(catalog);
-        try appendFormatted(ctx, "Pinned project \"{s}\" -> {s}", .{ pinned.slug, pinned.path });
+        try appendFormatted(ctx, "Added space \"{s}\" -> {s}", .{ added.slug, added.path });
         return;
     }
     if (std.ascii.eqlIgnoreCase(sub, "rm")) {
         const slug = it.next() orelse {
-            try ctx.app.appendNotice("Usage: /project rm <slug>");
+            try ctx.app.appendNotice("Usage: /space rm <slug>");
             return;
         };
-        const removed = places_mod.unpinFromManifest(ctx.allocator, io, asst_dir, .project, slug) catch |err| {
-            try appendFormatted(ctx, "Could not unpin project \"{s}\": {s}", .{ slug, @errorName(err) });
+        const removed = places_mod.removeSpace(ctx.allocator, io, asst_dir, slug) catch |err| {
+            try appendFormatted(ctx, "Could not remove space \"{s}\": {s}", .{ slug, @errorName(err) });
             return;
         };
         if (removed) |p| {
             defer ctx.allocator.free(p);
             if (try refreshPlacesCatalog(ctx)) |catalog| try ctx.app.setPlacesCatalog(catalog);
-            try appendFormatted(ctx, "Unpinned project \"{s}\" ({s})", .{ slug, p });
+            try appendFormatted(ctx, "Removed space \"{s}\" ({s})", .{ slug, p });
             return;
         }
-        try appendFormatted(ctx, "Pinned project \"{s}\" not found.", .{slug});
+        try appendFormatted(ctx, "Space \"{s}\" not found.", .{slug});
         return;
     }
-    try ctx.app.appendNotice("Usage: /project add <path> [slug] | rm <slug> | list");
+    if (std.ascii.eqlIgnoreCase(sub, "new")) {
+        const slug = it.next() orelse {
+            try ctx.app.appendNotice("Usage: /space new <slug> [summary]");
+            return;
+        };
+        const rest = if (it.index < trimmed.len) std.mem.trim(u8, trimmed[it.index..], " \t\r\n") else "";
+        const created = places_mod.createSpace(ctx.allocator, io, asst_dir, slug, if (rest.len > 0) rest else null) catch |err| switch (err) {
+            error.InvalidSlug => {
+                try appendFormatted(ctx, "Invalid space slug \"{s}\". Use letters, numbers, '-' or '_'.", .{slug});
+                return;
+            },
+            error.SpaceAlreadyExists => {
+                try appendFormatted(ctx, "Space \"{s}\" already exists.", .{slug});
+                return;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try appendFormatted(ctx, "Could not create space \"{s}\": {s}", .{ slug, @errorName(err) });
+                return;
+            },
+        };
+        defer created.deinit(ctx.allocator);
+        if (try refreshPlacesCatalog(ctx)) |catalog| try ctx.app.setPlacesCatalog(catalog);
+        try appendFormatted(ctx, "Created space \"{s}\" at {s}", .{ created.slug, created.path });
+        return;
+    }
+
+    try ctx.app.appendNotice("Usage: /space new <slug> [summary] | add <path> [slug] | rm <slug> | list");
 }
 
 fn resetModelContextInPlace(ctx: Context) void {
@@ -1530,9 +1429,7 @@ fn executeRecapCommand(ctx: Context, raw_input: []const u8, maybe_arg: ?[]const 
         if (catalog.places.len > 0) {
             try model_text.appendSlice(ctx.allocator, "\nKnown Spaces:\n");
             for (catalog.places) |place| {
-                try model_text.print(ctx.allocator, "- [{s}] {s} ({s})", .{ place.kind.label(), place.slug, place.path });
-                if (place.summary.len > 0) try model_text.print(ctx.allocator, " — {s}", .{place.summary});
-                try model_text.append(ctx.allocator, '\n');
+                try model_text.print(ctx.allocator, "- {s} ({s})\n", .{ place.slug, place.path });
             }
         }
         try appendWorkSnapshotForRecap(&model_text, ctx.allocator, ctx, null);
@@ -1548,13 +1445,13 @@ fn executeRecapCommand(ctx: Context, raw_input: []const u8, maybe_arg: ?[]const 
     const found = catalog.find(query) orelse {
         try ctx.app.setPlacesCatalog(catalog);
         catalog_owned = false;
-        try appendFormatted(ctx, "Unknown area or project \"{s}\". Run /areas to see available Spaces or /recap global.", .{query});
+        try appendFormatted(ctx, "Unknown space \"{s}\". Run /spaces to see available Spaces or /recap global.", .{query});
         return .handled;
     };
 
     try model_text.print(
         ctx.allocator,
-        "Generate a concise, grounded recap for {s} \"{s}\" at {s}.\n" ++
+        "Generate a concise, grounded recap for space \"{s}\" at {s}.\n" ++
             "Use codemode in one parallel Promise.all() turn to:\n" ++
             "1. Read {s}/AGENTS.md (and {s}/TASKS.md if present) plus list key living files in {s}.\n" ++
             "2. Run recall(\"{s}\", 8) to pull recent decisions, context, and unfinished threads from the lossless journal.\n" ++
@@ -1564,7 +1461,7 @@ fn executeRecapCommand(ctx: Context, raw_input: []const u8, maybe_arg: ?[]const 
             "- Needs you / open decisions (if any)\n" ++
             "- Running & scheduled work (from the snapshot below)\n" ++
             "- Suggested next step (1 concrete line)\n",
-        .{ found.kind.label(), found.slug, found.path, found.path, found.path, found.path, found.slug },
+        .{ found.slug, found.path, found.path, found.path, found.path, found.slug },
     );
     try appendWorkSnapshotForRecap(&model_text, ctx.allocator, ctx, found.path);
 
@@ -3440,7 +3337,8 @@ test "/area new, /areas, /new, and /recap manage Spaces statelessly without extr
         .launch_cwd = root,
     };
 
-    try expectCommandOutput(ctx, "/area new homelab Proxmox cluster and backups", "Created area \"homelab\"");
+    try expectCommandOutput(ctx, "/space new homelab Proxmox cluster and backups", "Created space \"homelab\"");
+    try expectCommandOutput(ctx, "/spaces", "homelab");
     try expectCommandOutput(ctx, "/areas", "homelab");
 
     try expectCommandOutput(ctx, "/new", "new context (transcript & recall preserved)");
@@ -3451,7 +3349,7 @@ test "/area new, /areas, /new, and /recap manage Spaces statelessly without extr
     try std.testing.expect(area_recap == .prompt);
     defer area_recap.prompt.deinit(allocator);
     try std.testing.expectEqualStrings("/recap homelab", area_recap.prompt.display_text);
-    try std.testing.expect(std.mem.indexOf(u8, area_recap.prompt.model_text, "area \"homelab\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, area_recap.prompt.model_text, "space \"homelab\"") != null);
 
     const global_recap = try tryExecute(ctx, "/recap");
     try std.testing.expect(global_recap == .prompt);
@@ -3459,7 +3357,7 @@ test "/area new, /areas, /new, and /recap manage Spaces statelessly without extr
     try std.testing.expect(std.mem.indexOf(u8, global_recap.prompt.model_text, "GLOBAL recap") != null);
     try std.testing.expect(std.mem.indexOf(u8, global_recap.prompt.model_text, "homelab") != null);
 
-    try expectCommandOutput(ctx, "/recap nonexistent", "Unknown area or project \"nonexistent\"");
+    try expectCommandOutput(ctx, "/recap nonexistent", "Unknown space \"nonexistent\"");
 }
 
 test "slash /provider, /model, /models, and global-only /config guard work with named provider profiles without leaking secrets" {

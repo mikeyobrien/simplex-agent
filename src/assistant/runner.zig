@@ -1025,7 +1025,7 @@ pub const AssistantRunner = struct {
                     resolved_place_cwd = try self.resolvePlacePath(allocator, pv.string);
                     if (resolved_place_cwd == null) {
                         return .{ .err = .{
-                            .message = try std.fmt.allocPrint(allocator, "unknown place '{s}': check Places in the prompt or run /areas", .{pv.string}),
+                            .message = try std.fmt.allocPrint(allocator, "unknown place '{s}': check Spaces in the prompt or run /spaces", .{pv.string}),
                             .is_type_error = true,
                         } };
                     }

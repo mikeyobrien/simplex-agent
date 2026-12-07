@@ -340,45 +340,6 @@ const StreamBlockCache = struct {
     }
 };
 
-const ProjectRead = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    root: []u8,
-    wake_fd: std.posix.fd_t,
-    done: std.atomic.Value(bool) = .init(false),
-    result: ?[]u8 = null,
-    missing: bool = false,
-
-    fn run(self: *ProjectRead) void {
-        defer {
-            self.done.store(true, .release);
-            @import("wake_pipe.zig").WakePipe.notifyFd(self.wake_fd);
-        }
-        self.read() catch {};
-    }
-
-    fn read(self: *ProjectRead) !void {
-        const dir = try std.Io.Dir.openDirAbsolute(self.io, self.root, .{ .follow_symlinks = false });
-        defer dir.close(self.io);
-        const stat = dir.statFile(self.io, "TASKS.md", .{ .follow_symlinks = false }) catch |err| {
-            self.missing = err == error.FileNotFound;
-            return;
-        };
-        if (stat.kind != .file or stat.size > 64 * 1024) return;
-        const flags: std.posix.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true };
-        const fd = std.c.openat(dir.handle, "TASKS.md", flags);
-        if (fd < 0) return;
-        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
-        defer file.close(self.io);
-        const opened = try file.stat(self.io);
-        if (opened.kind != .file or opened.inode != stat.inode or opened.size != stat.size or opened.mtime.nanoseconds != stat.mtime.nanoseconds) return;
-        const text = try self.allocator.alloc(u8, @intCast(stat.size));
-        defer self.allocator.free(text);
-        const len = try file.readPositionalAll(self.io, text, 0);
-        self.result = try assistant_store_mod.sanitizePublicText(self.allocator, text[0..len]);
-    }
-};
-
 pub const App = struct {
     const header = [_][]const u8{
         " ____  _                 _",
@@ -467,11 +428,6 @@ pub const App = struct {
     work_return: ?delegation_ui.WorkListState = null,
     work_undo: ?assistant_store_mod.HandleReceipt = null,
     work_overlay_geometry: ?struct { window: Window, revision: u64, color: bool } = null,
-    task_cache_root: ?[]u8 = null,
-    task_cache_text: ?[]u8 = null,
-    task_cache: ?delegation_ui.ProjectTask = null,
-    project_reader: ?struct { thread: std.Thread, read: *ProjectRead } = null,
-    project_wake_fd: std.posix.fd_t = -1,
     work_now_ms: i64 = 0,
     overlay_revision: u64 = 0,
 
@@ -498,8 +454,6 @@ pub const App = struct {
         self.clearWorkUndo();
         self.clearWorkProjection();
         self.places_catalog.deinit(self.allocator);
-        self.finishProjectRead();
-        self.clearProjectTask();
         if (self.work_row_text) |wr| self.allocator.free(wr);
         if (self.cwd_label) |label| self.allocator.free(label);
         if (self.model_label) |label| self.allocator.free(label);
@@ -724,7 +678,7 @@ pub const App = struct {
         self.places_catalog.deinit(self.allocator);
         self.places_catalog = catalog;
         if (self.work_projection) |projection| {
-            self.work_roots = try delegation_ui.buildSpaceRoots(self.allocator, projection, self.places_catalog);
+            self.work_roots = try delegation_ui.buildProjectRoots(self.allocator, projection);
         }
         self.work_overlay_geometry = null;
         self.overlay_revision += 1;
@@ -3596,10 +3550,8 @@ pub const App = struct {
     }
 
     pub fn attachDelegationStore(self: *App, store: ?*assistant_store_mod.Store) void {
-        self.finishProjectRead();
         self.clearWorkProjection();
         self.clearWorkUndo();
-        self.clearProjectTask();
         self.delegation_store = store;
         self.rail.selected = null;
         self.drawer_open = false;
@@ -3612,7 +3564,7 @@ pub const App = struct {
     pub fn overlayAcceptsText(self: *const App) bool {
         return switch (self.overlay) {
             .none => false,
-            .work_list => |state| state.jumping or state.input_mode != .none,
+            .work_list => |state| state.input_mode != .none,
             .transcript_peek => |state| state.input_mode != .none,
         };
     }
@@ -3730,10 +3682,8 @@ pub const App = struct {
             .from_work_list = false,
         } };
         errdefer state.deinit(self.allocator);
-        state.tab = if (entry.obligation != null) .now else if (entry.recent) .recent else .projects;
-        if (state.tab == .projects) try state.openRepo(self.allocator, entry.target_root);
-        try state.mark(false).select(self.allocator, .{ .job = entry.id });
-        self.clearProjectTask();
+        state.tab = if (entry.recent) .recent else .now;
+        try state.mark().select(self.allocator, entry.id);
         self.overlay = .{ .work_list = state };
         self.overlay_revision += 1;
         return true;
@@ -3849,7 +3799,7 @@ pub const App = struct {
         }
         var projection = try store.workProjection();
         errdefer projection.deinit();
-        const roots = try delegation_ui.buildSpaceRoots(self.allocator, projection, self.places_catalog);
+        const roots = try delegation_ui.buildProjectRoots(self.allocator, projection);
         self.clearWorkProjection();
         if (self.work_wall_ms == 0) self.work_wall_ms = projection.captured_at_ms;
         self.work_projection = projection;
@@ -3875,8 +3825,7 @@ pub const App = struct {
             }
             self.restoreViewportAnchor(window, anchor);
         }
-        const tasks_changed = self.collectProjectRead();
-        return expired or changed or tasks_changed;
+        return expired or changed;
     }
 
     fn updateWorkCue(self: *App, width: usize) error{OutOfMemory}!bool {
@@ -3903,84 +3852,9 @@ pub const App = struct {
         return true;
     }
 
-    fn clearProjectTask(self: *App) void {
-        if (self.task_cache_root) |root| self.allocator.free(root);
-        if (self.task_cache_text) |text| self.allocator.free(text);
-        self.task_cache_root = null;
-        self.task_cache_text = null;
-        self.task_cache = null;
-    }
-
-    pub fn setProjectWakeFd(self: *App, fd: std.posix.fd_t) void {
-        self.project_wake_fd = fd;
-    }
-
-    fn finishProjectRead(self: *App) void {
-        const reader = self.project_reader orelse return;
-        reader.thread.join();
-        if (reader.read.result) |text| reader.read.allocator.free(text);
-        reader.read.allocator.free(reader.read.root);
-        reader.read.allocator.destroy(reader.read);
-        self.project_reader = null;
-    }
-
-    fn collectProjectRead(self: *App) bool {
-        const reader = self.project_reader orelse return false;
-        if (!reader.read.done.load(.acquire)) return false;
-        defer self.finishProjectRead();
-        if (self.task_cache_root) |root| {
-            if (std.mem.eql(u8, root, reader.read.root) and self.localProjectAuthorized(root)) {
-                if (reader.read.result) |text| {
-                    self.task_cache_text = self.allocator.dupe(u8, text) catch return false;
-                    self.task_cache = delegation_ui.ProjectTask.scan(self.task_cache_text.?);
-                } else self.task_cache = .{ .title = if (reader.read.missing) "No TASKS.md in this project." else "TASKS.md unavailable." };
-            } else self.clearProjectTask();
-        }
-        self.overlay_revision += 1;
-        return self.overlay.isActive();
-    }
-
-    fn localProjectAuthorized(self: *const App, root: []const u8) bool {
-        if (self.places_catalog.findByPath(root)) |place| {
-            if (place.has_tasks_md) return true;
-        }
-        const projection = self.work_projection orelse return false;
-        for (projection.entries) |entry| {
-            if (!entry.recent and entry.location == .local and std.mem.eql(u8, entry.target_root, root)) return true;
-        }
-        return false;
-    }
-
-    fn projectTask(self: *App, root: []const u8) error{OutOfMemory}!delegation_ui.ProjectTask {
-        const unavailable: delegation_ui.ProjectTask = .{ .title = "TASKS.md unavailable." };
-        const loading: delegation_ui.ProjectTask = .{ .title = "Reading TASKS.md…" };
-        if (!std.fs.path.isAbsolute(root) or !self.localProjectAuthorized(root)) return unavailable;
-        if (self.task_cache_root) |cached| {
-            if (std.mem.eql(u8, cached, root)) return self.task_cache orelse loading;
-        }
-        if (self.project_reader != null) return loading;
-        self.clearProjectTask();
-        self.task_cache_root = try self.allocator.dupe(u8, root);
-        const allocator = std.heap.page_allocator;
-        const read = try allocator.create(ProjectRead);
-        errdefer allocator.destroy(read);
-        const owned_root = try allocator.dupe(u8, root);
-        errdefer allocator.free(owned_root);
-        read.* = .{ .allocator = allocator, .io = self.delegation_store.?.io, .root = owned_root, .wake_fd = self.project_wake_fd };
-        const thread = std.Thread.spawn(.{}, ProjectRead.run, .{read}) catch {
-            allocator.free(owned_root);
-            allocator.destroy(read);
-            self.task_cache = unavailable;
-            return unavailable;
-        };
-        self.project_reader = .{ .thread = thread, .read = read };
-        return loading;
-    }
-
     fn prepareOverlay(self: *App, window: Window) error{OutOfMemory}!void {
         if (!self.overlay.isActive()) return;
         const store = self.delegation_store orelse return;
-        _ = self.collectProjectRead();
         _ = try self.updateWorkCue(window.cols);
         if (self.work_overlay_geometry) |cache| {
             if (std.meta.eql(cache.window, window) and cache.revision == self.overlay_revision and cache.color == self.color) return;
@@ -3993,27 +3867,17 @@ pub const App = struct {
             .none => {},
             .work_list => |*wl| {
                 const projection = self.work_projection orelse return;
-                const spaces = self.spacesContext();
-                const root = if (wl.tab == .projects and !wl.jumping) delegation_ui.activeProjectWithSpaces(wl, self.work_roots, spaces) else null;
-                const is_area_without_tasks = if (root) |path| blk: {
-                    if (self.places_catalog.findByPath(path)) |place| {
-                        break :blk place.kind == .area and !place.has_tasks_md;
-                    }
-                    break :blk false;
-                } else false;
-                const task = if (root != null and !is_area_without_tasks) try self.projectTask(root.?) else null;
                 wl.wall_ms = self.work_wall_ms;
-                self.rendered_overlay = try delegation_ui.renderWorkLensesWithSpaces(
+                self.rendered_overlay = try delegation_ui.renderWorkLenses(
                     self.allocator,
                     projection,
                     wl,
                     self.work_roots,
-                    task,
                     window.rows,
                     window.cols,
                     self.color,
                     self.work_undo != null,
-                    spaces,
+                    self.spacesContext(),
                 );
             },
             .transcript_peek => |*tp| {
@@ -4078,7 +3942,6 @@ pub const App = struct {
             return;
         }
         const anchor = self.captureChatReturnAnchorGeneral(window);
-        self.clearProjectTask();
         self.overlay = .{ .work_list = .{ .return_anchor = anchor } };
         self.overlay_revision += 1;
         try self.prepareOverlay(window);
@@ -4372,15 +4235,15 @@ pub const App = struct {
                     .work_list => |*wl| {
                         if (wl.input_mode != .none) return false;
                         const projection = self.work_projection orelse return false;
-                        const choices = delegation_ui.buildWorkChoices(self.allocator, projection, wl, self.work_roots) catch return false;
+                        const choices = delegation_ui.buildWorkChoices(self.allocator, projection, wl.tab) catch return false;
                         defer self.allocator.free(choices);
                         if (idx >= choices.len) return false;
-                        const mark = wl.mark(delegation_ui.isRepoIndex(wl, self.work_roots));
+                        const mark = wl.mark();
                         if (delegation_ui.selectedChoice(choices, mark.*) == idx) {
                             const res = self.handleOverlayKey(window, .enter) catch return false;
                             return res.dirty;
                         }
-                        mark.select(self.allocator, choices[idx].key) catch return false;
+                        mark.select(self.allocator, choices[idx].id) catch return false;
                         self.overlay_revision += 1;
                         return true;
                     },
@@ -4456,36 +4319,34 @@ pub const App = struct {
         return .{ .dirty = true, .mutated_store = mutated };
     }
 
-    fn advanceWork(self: *App, wl: *delegation_ui.WorkListState, old: []const delegation_ui.WorkChoice, selected: usize) error{OutOfMemory}!void {
+    fn advanceWork(self: *App, wl: *delegation_ui.WorkListState, old: []const assistant_store_mod.WorkEntry, selected: usize) error{OutOfMemory}!void {
         const allocator = self.allocator;
         var scratch = std.heap.ArenaAllocator.init(allocator);
         defer scratch.deinit();
         const tmp = scratch.allocator();
         var ordered: std.ArrayList([]const u8) = .empty;
-        for (old[selected + 1 ..]) |item| if (item.entry) |entry| {
-            try ordered.append(tmp, try tmp.dupe(u8, entry.id));
-        };
+        for (old[selected + 1 ..]) |entry| try ordered.append(tmp, try tmp.dupe(u8, entry.id));
         var previous = selected;
         while (previous > 0) {
             previous -= 1;
-            if (old[previous].entry) |entry| try ordered.append(tmp, try tmp.dupe(u8, entry.id));
+            try ordered.append(tmp, try tmp.dupe(u8, old[previous].id));
         }
         try self.refreshWorkProjection();
-        const choices = try delegation_ui.buildWorkChoices(tmp, self.work_projection.?, wl, self.work_roots);
-        const mark = wl.mark(delegation_ui.isRepoIndex(wl, self.work_roots));
+        const choices = try delegation_ui.buildWorkChoices(tmp, self.work_projection.?, wl.tab);
+        const mark = wl.mark();
         for (ordered.items) |id| for (choices) |choice| {
-            if (choice.entry != null and std.mem.eql(u8, id, choice.entry.?.id)) return mark.select(allocator, choice.key);
+            if (std.mem.eql(u8, id, choice.id)) return mark.select(allocator, choice.id);
         };
-        try mark.select(allocator, if (choices.len != 0) choices[0].key else null);
+        try mark.select(allocator, if (choices.len != 0) choices[0].id else null);
     }
 
     fn returnAfterInspectorMutation(self: *App, window: Window, id: []const u8, message: []const u8) error{OutOfMemory}!void {
         if (self.work_return) |*wl| {
             if (self.work_projection) |projection| {
-                const choices = try delegation_ui.buildWorkChoices(self.allocator, projection, wl, self.work_roots);
+                const choices = try delegation_ui.buildWorkChoices(self.allocator, projection, wl.tab);
                 defer self.allocator.free(choices);
-                for (choices, 0..) |item, index| {
-                    if (item.entry != null and std.mem.eql(u8, item.entry.?.id, id)) {
+                for (choices, 0..) |entry, index| {
+                    if (std.mem.eql(u8, entry.id, id)) {
                         try self.advanceWork(wl, choices, index);
                         break;
                     }
@@ -4515,37 +4376,12 @@ pub const App = struct {
                 else => return .{},
             }
             if (wl.stale_input or std.mem.trim(u8, wl.input_buf.items, " \t\r\n").len == 0) return .{};
-        } else if (wl.jumping) {
-            switch (key) {
-                .escape => {
-                    wl.resetJump(allocator);
-                    return self.workDirty(false);
-                },
-                .backspace => {
-                    if (!removeWorkCharacter(&wl.query)) return .{};
-                    try wl.jump_mark.select(allocator, null);
-                    wl.jump_mark.top = 0;
-                    try wl.jump_mark.anchor(allocator, null);
-                    return self.workDirty(false);
-                },
-                .char => |byte| {
-                    if (byte < 32 or byte == 127 or wl.query.items.len >= 256) return .{};
-                    try wl.query.append(allocator, byte);
-                    try wl.jump_mark.select(allocator, null);
-                    wl.jump_mark.top = 0;
-                    try wl.jump_mark.anchor(allocator, null);
-                    return self.workDirty(false);
-                },
-                else => {},
-            }
         }
         if (self.work_projection == null) try self.refreshWorkProjection();
         const projection = self.work_projection orelse return .{};
-        const spaces = self.spacesContext();
-        const choices = try delegation_ui.buildWorkChoicesWithSpaces(allocator, projection, wl, self.work_roots, spaces);
+        const choices = try delegation_ui.buildWorkChoices(allocator, projection, wl.tab);
         defer allocator.free(choices);
-        const repo_index = delegation_ui.isRepoIndexWithSpaces(wl, self.work_roots, spaces);
-        const mark = wl.mark(repo_index);
+        const mark = wl.mark();
         const selected = delegation_ui.selectedChoice(choices, mark.*);
         if (wl.input_mode != .none) {
             const target = wl.target_id.?;
@@ -4557,8 +4393,8 @@ pub const App = struct {
                 return self.workDirty(false);
             };
             defer receipt.deinit(allocator);
-            for (choices, 0..) |item, index| {
-                if (item.entry != null and std.mem.eql(u8, item.entry.?.id, target)) {
+            for (choices, 0..) |entry, index| {
+                if (std.mem.eql(u8, entry.id, target)) {
                     try self.advanceWork(wl, choices, index);
                     break;
                 }
@@ -4570,13 +4406,7 @@ pub const App = struct {
             return self.workDirty(true);
         }
         switch (key) {
-            .escape => {
-                if (wl.tab == .projects and !repo_index and (self.places_catalog.places.len > 0 or self.work_roots.len > 1)) {
-                    wl.closeRepo(allocator);
-                    return self.workDirty(false);
-                }
-                return .{ .dirty = self.closeOverlay(window) };
-            },
+            .escape => return .{ .dirty = self.closeOverlay(window) },
             .up, .down, .page_up, .page_down, .top, .bottom => {
                 const index = selected orelse return .{};
                 const next = switch (key) {
@@ -4589,29 +4419,11 @@ pub const App = struct {
                     else => unreachable,
                 };
                 if (index == next) return .{};
-                try mark.select(allocator, choices[next].key);
+                try mark.select(allocator, choices[next].id);
                 return self.workDirty(false);
             },
             .enter => {
-                const item = choices[selected orelse return .{}];
-                const jumping = wl.jumping;
-                wl.resetJump(allocator);
-                if (item.key == .repo) {
-                    wl.tab = .projects;
-                    try wl.openRepo(allocator, item.key.repo);
-                    self.clearProjectTask();
-                    return self.workDirty(false);
-                }
-                const entry = item.entry.?;
-                if (jumping) {
-                    wl.tab = if (entry.obligation != null) .now else if (entry.recent) .recent else .projects;
-                    if (wl.tab == .projects) {
-                        try wl.openRepo(allocator, entry.target_root);
-                        self.clearProjectTask();
-                    }
-                    try wl.mark(false).select(allocator, item.key);
-                    return self.workDirty(false);
-                }
+                const entry = choices[selected orelse return .{}];
                 _ = try self.openTranscriptPeek(window, entry.id, true, wl.return_anchor);
                 return .{ .dirty = true };
             },
@@ -4621,11 +4433,6 @@ pub const App = struct {
                 'k' => return self.handleWorkKey(window, store, wl, .up),
                 'p' => {
                     wl.tab = wl.tab.next();
-                    if (wl.tab == .projects) self.clearProjectTask();
-                    return self.workDirty(false);
-                },
-                'r', '/' => {
-                    wl.jumping = true;
                     return self.workDirty(false);
                 },
                 'u' => {
@@ -4636,7 +4443,7 @@ pub const App = struct {
                         try wl.setStatusBanner(allocator, "Nothing restored: Undo expired or the target changed.");
                         return self.workDirty(false);
                     };
-                    try mark.select(allocator, .{ .job = receipt.id });
+                    try mark.select(allocator, receipt.id);
                     self.clearWorkUndo();
                     try wl.setStatusBanner(allocator, "Restored. No worker restarted.");
                     return self.workDirty(true);
@@ -4644,7 +4451,7 @@ pub const App = struct {
                 'a', 's', 'd' => {
                     if (wl.tab == .recent) return .{};
                     const index = selected orelse return .{};
-                    const entry = choices[index].entry orelse return .{};
+                    const entry = choices[index];
                     if (byte == 'd' and entry.actions.handle) {
                         const receipt = store.handleAtRevision(entry.id, entry.guard, self.work_now_ms) catch {
                             try wl.setStatusBanner(allocator, "Could not handle. Nothing changed.");
@@ -6421,7 +6228,7 @@ test "Now stays on the selected review after a new blocker arrives and advances 
     _ = try app.handleOverlayKey(window, .{ .char = 'y' });
     try std.testing.expect((try app.handleOverlayKey(window, .enter)).mutated_store);
     try std.testing.expect(std.mem.find(u8, app.rowText(window, 1), "Nothing needs you.") != null);
-    try std.testing.expect(std.mem.find(u8, app.rowText(window, 3), "All clear") != null);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 3), "#4") != null);
 }
 
 test "a replacement child question keeps an unsent answer draft and never retargets it" {
@@ -6472,26 +6279,15 @@ test "a replacement child question keeps an unsent answer draft and never retarg
     try std.testing.expectEqual(@as(usize, 1), answers);
 }
 
-test "Quick-Jump opens a canonical project with TASKS verification and Recent remains read only" {
+test "Work Active tab shows running jobs across repos and Recent tab remains read only" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, ".git");
-    try tmp.dir.createDirPath(io, "nested");
-    try tmp.dir.writeFile(io, .{ .sub_path = "TASKS.md", .data = "# Release\n- [ ] Ship API. **Check:** Run the API fixture.\n" });
-    const nested = try tmp.dir.openDir(io, "nested", .{});
-    defer nested.close(io);
-    try tmp.dir.createDirPath(io, "assistant-state");
-    const control_dir = try tmp.dir.openDir(io, "assistant-state", .{});
-    defer control_dir.close(io);
-    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const repo_root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
-    const cwd = cwd_buffer[0..try nested.realPath(io, &cwd_buffer)];
+    const control_dir = try tmp.dir.createDirPathOpen(io, "control", .{});
     var store = try assistant_store_mod.Store.open(allocator, io, control_dir);
     defer store.deinit();
-    const active = try store.createJob(.{ .goal = "API work", .cwd = cwd, .repo_root = repo_root });
+    const active = try store.createJob(.{ .goal = "API work", .repo_root = "/example/api" });
     defer active.deinit(allocator);
     const other = try store.createJob(.{ .goal = "Frontend work", .repo_root = "/example/web", .location = .remote });
     defer other.deinit(allocator);
@@ -6508,28 +6304,17 @@ test "Quick-Jump opens a canonical project with TASKS verification and Recent re
     app.attachDelegationStore(&store);
     const window: Window = .{ .cols = 104, .rows = 26 };
     try app.openWorkList(window);
-    _ = try app.handleOverlayKey(window, .{ .char = 'r' });
-    for ("API work") |byte| _ = try app.handleOverlayKey(window, .{ .char = byte });
-    _ = try app.handleOverlayKey(window, .enter);
-    _ = app.frameGeometry(window);
-    const reader = app.project_reader.?;
-    var remaining: usize = 2000;
-    while (!reader.read.done.load(.acquire) and remaining != 0) : (remaining -= 1) {
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(reader.read.done.load(.acquire));
-    _ = app.refreshDelegations(1000);
-    try std.testing.expect(std.mem.find(u8, app.rowText(window, 4), "Ship API.") != null);
-    try std.testing.expect(std.mem.find(u8, app.rowText(window, 5), "Run the API fixture.") != null);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 3), "API work") != null);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 4), "Frontend work") != null);
     _ = try app.handleOverlayKey(window, .{ .char = 'p' });
-    try std.testing.expect(std.mem.find(u8, app.rowText(window, 3), "Completed #3") != null);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 3), "Historical result") != null);
     _ = try app.handleOverlayKey(window, .enter);
     _ = try app.handleOverlayKey(window, .{ .char = 'v' });
     try std.testing.expect(!app.overlayAcceptsText());
     try std.testing.expect(!(try app.handleOverlayKey(window, .{ .char = 's' })).dirty);
     try std.testing.expect(!(try app.handleOverlayKey(window, .{ .char = 'd' })).mutated_store);
     _ = try app.handleOverlayKey(window, .escape);
-    try std.testing.expect(std.mem.find(u8, app.rowText(window, 3), "› Completed #3") != null);
+    try std.testing.expect(std.mem.find(u8, app.rowText(window, 3), "Historical result") != null);
 }
 
 test "Assistant caps prose without narrowing code and diffs in docked and idle wide chat" {
