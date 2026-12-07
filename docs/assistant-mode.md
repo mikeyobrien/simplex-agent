@@ -1,8 +1,8 @@
 # Assistant mode: delegations above the composer
 
-**Status: shipped.** Start with `simplex-agent assistant`. In Assistant mode, the user keeps talking to Simplex while delegated work, scheduled wakes, and multi-hat loops run elsewhere. The main thread owns the conversation; a delegation owns a piece of work. The Work rail (`src/tui/side_rail.zig`) and Work inspector (`src/tui/delegation_ui.zig`) answer one question: **does anything need my attention?**
+**Status: shipped.** Start with `simplex-agent assistant`. In Assistant mode, the user keeps talking to Simplex while delegated work and scheduled wakes run elsewhere. The main thread owns the conversation; a delegation owns a piece of work. The Work rail (`src/tui/side_rail.zig`) and Work inspector (`src/tui/delegation_ui.zig`) answer one question: **does anything need my attention?**
 
-See also [Assistant & Isolation Boundaries](assistant-and-isolation.md) for role-scoped `AGENTS.md`, isolation boundaries, container profiles, and `agy` ACP workers, and [Scheduled Wakes, Backpressure Gates & Hat Loops](wakes-and-loops.md) for timers, watch probes, gates, and hat workflows.
+See also [Assistant & Isolation Boundaries](assistant-and-isolation.md) for role-scoped `AGENTS.md`/`USER.md`, isolation boundaries (`shared`, advisory `readonly`, `worktree`, `container`, and `remote` SSH profiles), trust invariants, and `agy` ACP workers, and [Scheduled Wakes & Backpressure Gates](wakes-and-loops.md) for timers, watch probes, and deterministic completion gates.
 
 [Research and prior art](assistant/research.md) — timing evidence, related workflows, firsthand accounts, and proposed UX checks. See the [verified SGX field notes](assistant/sgx-field-notes.md) for product comparisons and firsthand accounts.
 
@@ -18,7 +18,7 @@ A user can ask an unrelated question, request status, or steer a running task fr
 
 ## Work rail & compact attention summary
 
-In the shipped TUI (Option D left Work rail in `src/tui/side_rail.zig`), **Work** docks on the left at **98 columns** and expands to the wide rail at **118 columns** to show **Needs You**, live progress, armed wakes/loops, and recent outcomes. It hides automatically when no work is active or waiting on you. Press **`Ctrl+B`** to pin or collapse the rail, or **`Ctrl+W`** (or `/work`) to open the full grouped Work inspector at any width. Clicking a job in the wide rail opens a quick peek; **`Esc`** closes it without losing your draft.
+In the shipped TUI (Option D left Work rail in `src/tui/side_rail.zig`), **Work** docks on the left at **98 columns** and expands to the wide rail at **118 columns** to show **Needs You**, live progress, armed wakes, and recent outcomes. It hides automatically when no work is active or waiting on you. Press **`Ctrl+B`** to pin or collapse the rail, or **`Ctrl+W`** (or `/work`) to open the full grouped Work inspector at any width. Clicking a job in the wide rail opens a quick peek; **`Esc`** closes it without losing your draft.
 
 Below rail width (or in compact summaries), the attention summary follows the same single-line hierarchy without stacking progress lines:
 
@@ -77,14 +77,14 @@ Assistant mode registers these commands in `src/agent/commands.zig` (all availab
 | --- | --- |
 | `/delegate <goal>` | Start a background delegation |
 | `/work` (`Ctrl+W`) | Open the grouped delegation Work inspector |
-| `/open <#N\|id>` | Inspect a delegation, wake packet, or loop transcript |
-| `/steer <#N\|id> <instruction>` | Revise an armed wake or steer a running delegation or loop |
+| `/open <#N\|id>` | Inspect a delegation or wake packet transcript |
+| `/steer <#N\|id> <instruction>` | Revise an armed wake or steer a running delegation |
 | `/answer <#N\|id> <response>` | Answer a pending decision or approval on a delegation |
 | `/done <#N\|id>` | Accept and mark a finished delegation handled |
-| `/cancel <#N\|id>` | Cancel a delegation or loop, or disarm a wake |
-| `/recap [space\|global]` | Summarize where you left off for an Area, project, or globally |
-| `/area ...`, `/areas`, `/project ...` | Manage ongoing Assistant Areas (Spaces) and pinned projects |
-| `/wake ...`, `/handoff <goal>`, `/loop ...` | Schedule wakes/watch probes, run fresh-context handoffs, or start Hat Loops (see [Wakes & Loops](wakes-and-loops.md)) |
+| `/cancel <#N\|id>` | Cancel a delegation or disarm a wake |
+| `/recap [space\|global]` | Summarize where you left off for a Space or globally |
+| `/space ...`, `/spaces` | Manage registered Assistant Spaces in `spaces.json` (aliases: `/area`, `/project`, `/areas`) |
+| `/wake ...`, `/handoff <goal>` | Schedule wakes/watch probes or run fresh-context handoffs (see [Scheduled Wakes & Backpressure Gates](wakes-and-loops.md)) |
 
 ## Interaction checks
 

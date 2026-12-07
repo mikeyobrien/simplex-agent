@@ -129,8 +129,8 @@ simplex-agent --layout calm                        # plain|clauses|codeshape|cal
 simplex-agent wake --due                           # Fire overdue OS-scheduled wakes headlessly
 simplex-agent wake install-timer                   # Install OS wake timer (launchd / systemd)
 simplex-agent wake uninstall-timer                 # Remove installed OS wake timer
-simplex-agent area <list|show|new|add|rm> [...]    # Manage Assistant Areas (Spaces)
-simplex-agent project <list|show|add|rm> [...]     # Pin, unpin, or list Assistant projects
+simplex-agent space <list|show|new|add|rm> [...]   # Manage Assistant Spaces (spaces.json)
+simplex-agent assistant status|trigger|approve|cancel  # Control live Assistant over control.sock
 simplex-agent mcp serve                            # Expose Simplex codemode & recall over stdio MCP
 simplex-agent config                               # Inspect or edit .simplex/config.json
 simplex-agent --help                               # Full CLI and environment reference
@@ -140,15 +140,15 @@ Configure external MCP servers in `~/.simplex/mcp.json`, `.mcp.json`, or `.simpl
 
 ### Simplex Assistant
 
-Run `simplex-agent assistant [chat flags]` to keep one conversation and one **Work** list across repositories. Assistant stores `delegations.jsonl`, `scheduler.lock`, foreground journals (`.simplex/sessions/` and `.simplex/blobs/`), and managed `worktrees/<dlg_id>/` under `${SIMPLEX_HOME:-$HOME/.simplex}/assistant/`. Override that directory with `SIMPLEX_ASSISTANT_DIR` or `--assistant-dir <path>` (the flag takes precedence). A second session using the same state directory can view work but cannot modify delegations.
+Run `simplex-agent assistant [chat flags]` to keep one conversation and one **Work** list across repositories. Assistant stores `delegations.jsonl`, `scheduler.lock`, `control.sock`, `spaces.json`, `USER.md`, foreground journals (`.simplex/sessions/` and `.simplex/blobs/`), and managed `worktrees/<dlg_id>/` under `${SIMPLEX_HOME:-$HOME/.simplex}/assistant/`. Override that directory with `SIMPLEX_ASSISTANT_DIR` or `--assistant-dir <path>` (the flag takes precedence). A second session using the same state directory can view work but cannot modify delegations.
 
-Assistant's foreground workspace defaults to its state directory. To use a dedicated workspace instead, run `simplex-agent config set assistant.workspace /absolute/path`. Assistant loads global `AGENTS.md`, then its personal `AGENTS.md` (or the configured workspace's repo layers), then an explicit `SIMPLEX_AGENTS_FILE` if set. It never automatically loads instructions from the launch directory.
+Assistant's foreground workspace defaults to its state directory. To use a dedicated workspace instead, run `simplex-agent config set assistant.workspace /absolute/path`. Assistant loads global `AGENTS.md`, its personal `AGENTS.md` (or the configured workspace's repo layers), an explicit `SIMPLEX_AGENTS_FILE` if set, and its foreground-only `USER.md` profile. It never automatically loads instructions from the launch directory.
 
-The launch directory is the default delegation target. In `delegate.start({ title, goal, cwd, isolation })`, use an absolute `cwd` or a path relative to the launch directory to target another repo. Workers load the shared global instructions and target checkout's repo and subdirectory layers, not Assistant's personal instructions or explicit extra. A worker-specific extra can be set with `SIMPLEX_WORKER_AGENTS_FILE`. With `isolation: "worktree"`, the worker reads instructions from the managed checkout it runs in. **Work** docks on the left at 98 columns and expands at 118 columns to show Needs You, live progress, and recent outcomes. It hides when no work is active or waiting on you. Use `Ctrl+B` to pin or collapse it, or `Ctrl+W` to open the full Work inspector at any width. Click a job in the wide rail for a quick peek; `Esc` closes it without losing your draft. The full inspector shows repository names when work spans multiple repositories.
+The launch directory is the default delegation target. In `delegate.start({ title, goal, place, cwd, isolation })`, target a registered Space (`place`) or an absolute/relative `cwd`. Workers load target checkout instructions without Assistant's personal `AGENTS.md` or `USER.md` (local workers also load global `AGENTS.md` and optional `SIMPLEX_WORKER_AGENTS_FILE`; `container` and `remote` workers load only instructions inside their isolated workspace). With `isolation: "worktree"`, Simplex creates a managed Git worktree under `<assistant_dir>/worktrees/<dlg_id>/` (failing fast with `WorktreeBaseUnavailable` on non-Git directories rather than downgrading). **Work** docks on the left at 98 columns and expands at 118 columns to show Needs You, live progress, and recent outcomes. It hides when no work is active or waiting on you. Use `Ctrl+B` to pin or collapse it, or `Ctrl+W` to open the full Work inspector at any width. Click a job in the wide rail for a quick peek; `Esc` closes it without losing your draft. The full inspector shows repository names when work spans multiple repositories.
 
-Assistant also ships with **Scheduled Wakes** (wall-clock timers, dependency barriers, zero-token watch probes, soft budget alarms, and soak ladders), **Deterministic Backpressure Gates** (shell checks enforced outside the LLM before completion), **Ralph Hat Loops** (`code-assist`, `review`, `research`, `soak`, plus `ralph.yml` import), **OS wake timers** (`simplex-agent wake --due` / `install-timer`), **local container profiles** (`podman`/`docker`), and **`agy` ACP workers** (`shared`, `readonly`, and `worktree` boundaries with pinned model/effort and a worker-scoped MCP bridge).
+Assistant also ships with **Scheduled Wakes** (wall-clock timers, dependency barriers, zero-token watch probes, and soft budget alarms), **Deterministic Backpressure Gates** (shell checks enforced outside the LLM before completion), **OS wake timers** (`simplex-agent wake --due` / `install-timer`), **inbound `control.sock` triggers** (strictly advisory, limited to `readonly` or `worktree`), **local container profiles** (`podman`/`docker`), **remote SSH profiles** (`remotes.<name>` in global `~/.simplex/config.json`, with zero silent local-host fallback), and **`agy` ACP workers** (`shared`, `readonly`, and `worktree` boundaries with pinned model/effort and a worker-scoped MCP bridge).
 
-Plain `simplex-agent` remains repo-local. See [Assistant Mode](docs/assistant-mode.md), [Assistant & Isolation Boundaries](docs/assistant-and-isolation.md), and [Scheduled Wakes, Backpressure Gates & Hat Loops](docs/wakes-and-loops.md).
+Plain `simplex-agent` remains repo-local. See [Assistant Mode](docs/assistant-mode.md), [Assistant & Isolation Boundaries](docs/assistant-and-isolation.md), and [Scheduled Wakes & Backpressure Gates](docs/wakes-and-loops.md).
 
 ### Sending images
 
@@ -179,10 +179,9 @@ In Assistant mode, these commands also work without a model turn:
 | `/wake watch --cmd "<cmd>" <goal>` / `/wake watch <interval> <cmd> -- <goal>` | Arm a zero-token shell probe that wakes on change (default 30s, minimum 5s) |
 | `/wake now #N`, `/wake snooze #N 30m`, `/wake drop #N` | Fire, delay, or disarm a wake |
 | `/handoff <goal>` | Schedule an immediate fresh-context worker handoff |
-| `/loop presets`, `/loop <preset> <goal>` | Inspect or start a loop (for example, `code-assist` or `review`) |
-| `/loop import <path> [--confirm-gates]` | Preview a Ralph workflow; imported shell gates require explicit confirmation |
-| `/work`, `/recap [space\|global]` | Open the grouped Work inspector (`Ctrl+W`) or recap an Area/project |
-| `/open #N`, `/steer #N <instruction>`, `/answer #N <reply>`, `/done #N`, `/cancel #N` | Inspect, revise, answer, accept, or cancel a delegation, wake, or loop |
+| `/space ...`, `/spaces` | Manage registered Assistant Spaces in `spaces.json` (aliases: `/area`, `/project`, `/areas`) |
+| `/work`, `/recap [space\|global]` | Open the grouped Work inspector (`Ctrl+W`) or recap a Space or global activity |
+| `/open #N`, `/steer #N <instruction>`, `/answer #N <reply>`, `/done #N`, `/cancel #N` | Inspect, revise, answer, accept, or cancel a delegation or wake |
 
 Type `/` at the start of the composer to open the command picker. Keep typing to filter, and use ↑/↓ (or Ctrl+P/Ctrl+N) to choose a command. Tab inserts it with a trailing space so you can add arguments; Enter completes and runs it under the usual submission rules. Esc closes the picker without changing the draft or cancelling a running turn.
 
@@ -210,8 +209,8 @@ See [benchmarks/terminal-bench-2.1/README.md](benchmarks/terminal-bench-2.1/READ
 | [VISION.md](VISION.md) | Native and ACP execution modes |
 | [docs/architecture.md](docs/architecture.md) | Process boundaries, host APIs, module map, and core invariants |
 | [docs/assistant-mode.md](docs/assistant-mode.md) | Assistant mode, Work rail, delegations, and transcript inspection |
-| [docs/assistant-and-isolation.md](docs/assistant-and-isolation.md) | Role-scoped `AGENTS.md`, isolation boundaries, container profiles, and ACP workers |
-| [docs/wakes-and-loops.md](docs/wakes-and-loops.md) | Scheduled wakes, fresh handoffs, backpressure gates, hat loops, and OS timers |
+| [docs/assistant-and-isolation.md](docs/assistant-and-isolation.md) | Role-scoped `AGENTS.md`/`USER.md`, worktrees, container & remote SSH profiles, trust boundaries, and ACP workers |
+| [docs/wakes-and-loops.md](docs/wakes-and-loops.md) | Scheduled wakes, fresh handoffs, backpressure gates, and OS timers |
 | [docs/codeshape.md](docs/codeshape.md) | CodeShape terminal prose renderer |
 | [docs/mcp.md](docs/mcp.md) | Lazy MCP discovery inside `codemode` |
 | [docs/loop-guard.md](docs/loop-guard.md) | Why Simplex avoids fixed step caps (`src/agent/turn_policy.zig`) |

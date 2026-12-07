@@ -49,14 +49,14 @@ Scripts run as async function bodies inside QuickJS. Async host functions return
 | --- | --- | --- |
 | `bash(command, opts?)` | Async | Run `bash -c` in the attached workspace/runtime. Supports `{ background, waitMs, timeoutMs, idleTimeoutMs, stdin }`. Returns `{ exitCode, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob?, stderrBlob? }` (or `{ jobId, ... }` when backgrounded). Outputs > 32 KiB or non-UTF-8 spill losslessly to `.simplex/blobs/<sha256>`. |
 | `jobs.{list, status, tail, send, kill}` | Sync | Inspect, stream tail output from, send stdin to, or terminate turn-scoped background shell jobs started via `bash(..., { background: true })`. |
-| `readFile(path)` / `writeFile(path, content)` | Sync | Direct UTF-8 file read/write routed through the active workspace or container `ToolContext` without shell escaping. |
+| `readFile(path)` / `writeFile(path, content)` | Sync | Direct UTF-8 file read/write routed through the active workspace, container, or remote SSH `ToolContext` without shell escaping. |
 | `recall(query, limit = 5, opts?)` | Async | Search earlier workspace session events with code-aware BM25 + structured filters (`lineage_root_id`, etc.) and optional hybrid embeddings. |
 | `mcp.{servers, search, describe, call, resources, readResource}` | Async | Lazy MCP server, tool, and resource discovery/invocation without bloating the prompt schema. See [MCP integration](mcp.md). |
-| `delegate.*` *(Assistant mode)* | Sync | Foreground and worker orchestration API: `models`, `start`, `wake`, `wakeNow`, `snooze`, `handoff`, `loop`, `list`, `open`, `steer`, `answer`, `done`, `cancel`, `status`, `progress`, `split`, `question`, `emit`, `finish`. See [Wakes & Loops](wakes-and-loops.md). |
+| `delegate.*` *(Assistant mode)* | Sync | Foreground and worker orchestration API: `models`, `start`, `wake`, `wakeNow`, `snooze`, `handoff`, `list`, `open`, `steer`, `answer`, `done`, `cancel`, `status`, `progress`, `split`, `question`, `finish`. See [Assistant & Isolation Boundaries](assistant-and-isolation.md) and [Scheduled Wakes & Backpressure Gates](wakes-and-loops.md). |
 
 ### Why `readFile` and `writeFile` made the cut
 
-`readFile(path)` and `writeFile(path, content)` are intentionally **sandbox host helpers inside `codemode`**, not separate LLM tool schemas. They keep the top-level tool surface minimal while solving a real reliability failure observed during Terminal-Bench 2.1: writing multi-line source code or JSON via `bash("cat << 'EOF' ...")` inside a JSON-escaped JavaScript string introduces triple-escaping and shell-interpolation bugs. Routing file reads and writes directly through Zig file I/O (and the active container `ToolContext`) writes exact bytes, creates parent directories automatically, and skips spawning a subshell for routine file transforms.
+`readFile(path)` and `writeFile(path, content)` are intentionally **sandbox host helpers inside `codemode`**, not separate LLM tool schemas. They keep the top-level tool surface minimal while solving a real reliability failure observed during Terminal-Bench 2.1: writing multi-line source code or JSON via `bash("cat << 'EOF' ...")` inside a JSON-escaped JavaScript string introduces triple-escaping and shell-interpolation bugs. Routing file reads and writes directly through Zig file I/O (or through the active container / remote SSH `ToolContext`) writes exact bytes, creates parent directories automatically, and avoids fragile shell-escaping bugs.
 
 ## Event log, fork recovery, and recall
 
@@ -71,16 +71,17 @@ Each session writes one append-only JSONL file under `.simplex/sessions/<uuidv7>
 
 | Module / Directory | Responsibility |
 | --- | --- |
-| `src/main.zig`, `src/cli.zig`, `src/config.zig` | Entry point, CLI flags/subcommands (`assistant`, `wake`, `area`, `project`, `mcp serve`, `config`, `login`), layered config resolution. |
+| `src/main.zig`, `src/cli.zig`, `src/config.zig` | Entry point, CLI flags/subcommands (`assistant`, `assistant status|trigger|approve|cancel`, `wake`, `space`, `mcp serve`, `config`, `login`), layered config resolution (with global-only `assistant`, `remotes`, `providers`, `hooks`, `max_workers`). |
 | `src/agent/turn_worker.zig`, `src/agent/turn_policy.zig` | Native turn loop, `LoopGuard`, proactive/overflow history compaction, empty-reply retries, `BlockStreamBuffer`. |
 | `src/agent/codemode.zig`, `src/quickjs/qjs_shim.c` | Embedded QuickJS runtime, async/sync host dispatch, `bash`/`jobs`/`readFile`/`writeFile`/`recall`/`mcp`/`delegate` bindings. |
 | `src/agent/bash.zig`, `src/agent/commands.zig`, `src/agent/tools.zig` | Shell runner + background `JobScope`, slash command registry, tool definitions. |
 | `src/journal/event_log.zig`, `record_codec.zig`, `fork.zig`, `recall.zig`, `stats.zig`, `hotspots.zig` | Append-only CRC32 JSONL journal, streaming codec, latest-session fork loader, BM25/hybrid recall, read-only session telemetry and hotspot mining. |
 | `src/assistant/store.zig`, `runner.zig`, `wake_types.zig`, `workflow_options.zig` | Cross-repo Assistant durable store (`delegations.jsonl`, schema v2/v3), worker scheduler, wake triggers, and option parsers. |
-| `src/assistant/worker_context.zig` | Worker system prompt assembly, untrusted JSON framing, watch-probe and soft-budget evidence formatting, plain-reply hat action parsing. |
-| `src/assistant/isolation.zig`, `container_boundary.zig`, `container_tools.zig`, `tool_context.zig` | Isolation boundaries (`shared`, `readonly`, `worktree`, `container`) and runtime-attached `ToolContext`. |
+| `src/assistant/worker_context.zig` | Worker system prompt assembly, untrusted JSON framing for watch probes and external triggers, boundary and gate retry context formatting. |
+| `src/assistant/isolation.zig`, `container_boundary.zig`, `container_tools.zig`, `remote_boundary.zig`, `tool_context.zig`, `concurrency.zig` | Isolation boundaries (`shared`, advisory `readonly`, `worktree`, `container`, `remote` SSH profiles), runtime-attached `ToolContext`, and per-lane worker concurrency. |
+| `src/assistant/control_socket.zig`, `places.zig` | Owner-only `control.sock` ingress (`status`, advisory `trigger` limited to `readonly`/`worktree`, `approve`, `cancel`) and flat `spaces.json` Space registry. |
 | `src/assistant/acp_worker.zig` | Bounded `agy` ACP worker execution for `shared`, `readonly`, and `worktree` boundaries with pinned model/effort and scoped MCP bridge. |
-| `src/assistant/gates.zig`, `loop_presets.zig`, `ralph_import.zig`, `os_timer.zig` | Deterministic completion backpressure gates, Ralph-style Hat Loop presets, `ralph.yml` importer, and OS wake timers (`launchd` / `systemd`). |
+| `src/assistant/gates.zig`, `os_timer.zig` | Deterministic completion backpressure gates (executed inside the attached boundary) and OS wake timers (`launchd` / `systemd`). |
 | `src/providers/`, `src/acp/` | Bedrock (`ConverseStream` + Mantle), OpenAI-compatible HTTP, ChatGPT OAuth Responses, model catalog, and ACP client/event bus. |
 | `src/mcp/` | Lazy MCP manager, stdio/HTTP transports, tool schema cache, and `simplex-agent mcp serve` stdio server. |
 | `src/codeshape/`, `src/tui/` | CodeShape clause-shaped prose renderer, syntax highlighting, TUI screen/composer, slash menu, Option D Work rail (`side_rail.zig`), and delegation inspector (`delegation_ui.zig`). |
@@ -88,8 +89,8 @@ Each session writes one append-only JSONL file under `.simplex/sessions/<uuidv7>
 ## Related documentation
 
 - [Assistant Mode](assistant-mode.md) — cross-repo foreground chat, Work rail, and transcript inspection
-- [Assistant & Isolation Boundaries](assistant-and-isolation.md) — role-scoped `AGENTS.md`, worktrees, container profiles, and ACP workers
-- [Scheduled Wakes, Backpressure Gates & Hat Loops](wakes-and-loops.md) — wake modes, gates, hat workflows, and OS timers
+- [Assistant & Isolation Boundaries](assistant-and-isolation.md) — role-scoped `AGENTS.md`/`USER.md`, worktrees, container & remote SSH profiles, trust invariants, and ACP workers
+- [Scheduled Wakes & Backpressure Gates](wakes-and-loops.md) — wake modes, fresh handoffs, completion gates, and OS timers
 - [MCP Integration](mcp.md) — lazy MCP discovery inside `codemode` and `simplex-agent mcp serve`
 - [Loop Guard](loop-guard.md) — repetition detection and compaction policy in `src/agent/turn_policy.zig`
 - [Rex Reload](rex-reload.md) & [Rex Integration](rex-integration.md) — resilient in-place reload and split-pane file navigation in Rex
@@ -98,4 +99,4 @@ Each session writes one append-only JSONL file under `.simplex/sessions/<uuidv7>
 
 - Scripted-model tests verify `codemode` call correlation, durable reply/execution/result linkage, offline replay, malformed call rejection, and verbatim prose rendering (including literal `<codemode>` tags).
 - Crash-recovery tests inject write/flush failures, truncate interrupted tail lines, and verify preserved offsets, error detection on corrupt middle records, and non-retrying unknown-outcome surfacing for incomplete `bash_call` records.
-- Assistant, isolation, container, ACP worker, backpressure gate, hat loop, and OS wake CLI tests (`src/assistant/e2e_test.zig`, `src/wake_cli_test.zig`, and module unit tests) run under `zig build test`.
+- Assistant, isolation, worktree, container, remote SSH, control socket, ACP worker, backpressure gate, and OS wake CLI tests (`src/assistant/e2e_test.zig`, `src/wake_cli_test.zig`, and module unit tests) run under `zig build test`.
