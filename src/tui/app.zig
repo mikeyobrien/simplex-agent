@@ -158,6 +158,30 @@ pub const PendingInputs = struct {
     handoffs: usize = 0,
 };
 
+pub const DeepenClick = enum {
+    none,
+    start,
+    cancel,
+    undo,
+};
+
+const DeepenState = struct {
+    running: bool = false,
+    frame: usize = 0,
+    started_ms: i64 = 0,
+    elapsed_ms: u64 = 0,
+    tool_count: usize = 0,
+    activity: ?[]u8 = null,
+    undo_draft: ?[]u8 = null,
+    pending_click: DeepenClick = .none,
+
+    fn deinit(self: *DeepenState, allocator: std.mem.Allocator) void {
+        if (self.activity) |label| allocator.free(label);
+        if (self.undo_draft) |draft| allocator.free(draft);
+        self.* = .{};
+    }
+};
+
 pub const FileLinkAnchor = struct {
     entry_index: usize,
     occurrence_index: usize,
@@ -412,6 +436,7 @@ pub const App = struct {
     prompt_history: PromptHistory = .{},
     stream_cache: StreamBlockCache = .{},
     activity: Activity = .idle,
+    deepen: DeepenState = .{},
     scratch: [max_line]u8 = undefined,
     scratch_len: usize = 0,
     highlight_scratch: std.ArrayList(u8) = .empty,
@@ -481,6 +506,7 @@ pub const App = struct {
         if (self.effort_label) |label| self.allocator.free(label);
         self.clearImages();
         self.pending_images.deinit(self.allocator);
+        self.deepen.deinit(self.allocator);
         self.composer.deinit(self.allocator);
         self.prompt_history.deinit(self.allocator);
         self.stream_cache.deinit(self.allocator);
@@ -792,6 +818,114 @@ pub const App = struct {
         }
     }
 
+    pub fn isDeepening(self: *const App) bool {
+        return self.deepen.running;
+    }
+
+    pub fn hasDeepenUndo(self: *const App) bool {
+        return self.deepen.undo_draft != null;
+    }
+
+    pub fn canDeepenDraft(self: *const App) bool {
+        if (self.deepen.running or self.composer.isEmpty()) return false;
+        const trimmed = std.mem.trim(u8, self.composer.text(), " \t\r\n");
+        return trimmed.len > 0 and trimmed[0] != '/';
+    }
+
+    pub fn beginDeepen(self: *App, now_ms: i64) void {
+        if (self.deepen.activity) |old| self.allocator.free(old);
+        self.deepen.activity = null;
+        self.deepen.running = true;
+        self.deepen.frame = 0;
+        self.deepen.started_ms = now_ms;
+        self.deepen.elapsed_ms = 0;
+        self.deepen.tool_count = 0;
+        self.deepen.pending_click = .none;
+        self.meta_revision += 1;
+        self.spinner_revision += 1;
+    }
+
+    pub fn updateDeepenProgress(self: *App, activity: ?[]const u8, tool_count: usize) error{OutOfMemory}!void {
+        if (!self.deepen.running) return;
+        const copy = if (activity) |label| try self.allocator.dupe(u8, label) else null;
+        if (self.deepen.activity) |old| self.allocator.free(old);
+        self.deepen.activity = copy;
+        self.deepen.tool_count = tool_count;
+        self.spinner_revision += 1;
+    }
+
+    pub fn advanceDeepenSpinner(self: *App) void {
+        if (!self.deepen.running) return;
+        self.deepen.frame = (self.deepen.frame + 1) % spinner_frames.len;
+        self.spinner_revision += 1;
+    }
+
+    pub fn tickDeepenClock(self: *App, now_ms: i64) bool {
+        if (!self.deepen.running) return false;
+        const next_elapsed: u64 = if (now_ms > self.deepen.started_ms)
+            @intCast(now_ms - self.deepen.started_ms)
+        else
+            0;
+        if (self.deepen.elapsed_ms / 1000 == next_elapsed / 1000) {
+            self.deepen.elapsed_ms = next_elapsed;
+            return false;
+        }
+        self.deepen.elapsed_ms = next_elapsed;
+        self.spinner_revision += 1;
+        return true;
+    }
+
+    pub fn finishDeepenWithPrompt(self: *App, rewritten: []const u8, original_draft: []const u8) error{OutOfMemory}!void {
+        const undo_copy = try self.allocator.dupe(u8, original_draft);
+        if (self.deepen.undo_draft) |old| self.allocator.free(old);
+        self.deepen.undo_draft = undo_copy;
+        if (self.deepen.activity) |old| self.allocator.free(old);
+        self.deepen.activity = null;
+        self.deepen.running = false;
+        self.deepen.elapsed_ms = 0;
+        self.deepen.tool_count = 0;
+        self.deepen.pending_click = .none;
+        self.replacePendingText(rewritten);
+        self.refreshSlashMenu();
+        self.meta_revision += 1;
+    }
+
+    pub fn abortDeepenAndRestore(self: *App, original_draft: []const u8) void {
+        if (self.deepen.activity) |old| self.allocator.free(old);
+        self.deepen.activity = null;
+        self.deepen.running = false;
+        self.deepen.elapsed_ms = 0;
+        self.deepen.tool_count = 0;
+        self.deepen.pending_click = .none;
+        self.replacePendingText(original_draft);
+        self.refreshSlashMenu();
+        self.meta_revision += 1;
+    }
+
+    pub fn undoDeepen(self: *App) bool {
+        const original = self.deepen.undo_draft orelse return false;
+        self.deepen.undo_draft = null;
+        defer self.allocator.free(original);
+        self.replacePendingText(original);
+        self.refreshSlashMenu();
+        self.meta_revision += 1;
+        return true;
+    }
+
+    pub fn clearDeepenUndo(self: *App) void {
+        if (self.deepen.undo_draft) |old| {
+            self.allocator.free(old);
+            self.deepen.undo_draft = null;
+            self.meta_revision += 1;
+        }
+    }
+
+    pub fn takePendingDeepenClick(self: *App) DeepenClick {
+        const click = self.deepen.pending_click;
+        self.deepen.pending_click = .none;
+        return click;
+    }
+
     pub fn frameStateKey(self: *const App) FrameStateKey {
         return .{
             .version = self.version,
@@ -973,10 +1107,25 @@ pub const App = struct {
                     }
                 }
                 if (layout.separator_row) |sep_row| {
-                    const allow_sep_jump = (self.activity != .idle or self.pendingAnnotationCount() == 0) and self.rowsBelowViewport(window) > 0;
-                    if (row == sep_row and allow_sep_jump) {
-                        _ = self.clearSelection();
-                        return self.scrollToBottom(window);
+                    if (row == sep_row) {
+                        const below = self.rowsBelowViewport(window);
+                        if (self.deepenSeparatorClickTarget(window.cols, below, chat_col)) |click| {
+                            self.deepen.pending_click = click;
+                            return true;
+                        }
+                        const allow_sep_jump = (self.activity != .idle or self.pendingAnnotationCount() == 0) and below > 0;
+                        if (allow_sep_jump) {
+                            _ = self.clearSelection();
+                            return self.scrollToBottom(window);
+                        }
+                    }
+                }
+                if (layout.bottom_separator_row) |bot_row| {
+                    if (row == bot_row) {
+                        if (self.deepenBottomSeparatorClickTarget(window.cols, chat_col)) |click| {
+                            self.deepen.pending_click = click;
+                            return true;
+                        }
                     }
                 }
                 const clicked_index = self.renderedIndexAt(window, row);
@@ -2154,16 +2303,39 @@ pub const App = struct {
         var line = FixedLine{ .buf = &self.separator };
         const border_style: ?[]const u8 = if (!self.color)
             null
-        else if (self.activity == .working or self.pendingAnnotationCount() > 0)
+        else if (self.activity == .working or self.deepen.running or self.pendingAnnotationCount() > 0)
             working_border_style
         else if (self.exit_armed)
             exit_armed_border_style
         else
             null;
         if (border_style) |style| line.append(style);
-        appendRightBadge(&line, cols, right, self.color and border_style == null);
+        if (self.selectBottomDeepenLabel(cols, right)) |label| {
+            const left_total = 3 + displayWidth(label);
+            line.append(separator_char);
+            line.append(" ");
+            if (self.color) line.append(working_label_style);
+            line.append(label);
+            if (self.color) line.append(if (border_style) |style| style else ansi_reset);
+            line.append(" ");
+            appendRightBadge(&line, cols - left_total, right, self.color and border_style == null);
+        } else {
+            appendRightBadge(&line, cols, right, self.color and border_style == null);
+        }
         if (border_style != null) line.append(ansi_reset);
         return line.written();
+    }
+
+    fn selectBottomDeepenLabel(self: *const App, cols: usize, right: ?RightBadge) ?[]const u8 {
+        if (self.activity != .idle or self.deepen.running or self.deepen.undo_draft != null or self.exit_armed or self.pendingAnnotationCount() > 0) return null;
+        if (!self.canDeepenDraft()) return null;
+        const right_used = if (right) |badge| badge.cols + right_badge_chrome_cols else 0;
+        const min_gap: usize = 6;
+        for ([_][]const u8{ "✦ Deepen · Ctrl+D", "✦ Deepen" }) |label| {
+            const needed = 3 + displayWidth(label) + min_gap + right_used;
+            if (cols >= needed and cols >= 26) return label;
+        }
+        return null;
     }
 
     fn separatorLineFor(self: *App, window: Window) []const u8 {
@@ -2175,6 +2347,9 @@ pub const App = struct {
 
     fn separatorLineWithScroll(self: *App, width: usize, below: usize) []const u8 {
         const cols = @min(width, max_line);
+        if (self.deepen.running) {
+            return self.deepenRunningSeparatorLine(cols);
+        }
         return switch (self.activity) {
             .idle => blk: {
                 if (self.exit_armed) {
@@ -2190,10 +2365,88 @@ pub const App = struct {
                     }
                     break :blk self.scrollSeparatorLine(cols, below);
                 }
+                if (self.deepen.undo_draft != null) {
+                    break :blk self.deepenUndoSeparatorLine(cols);
+                }
                 break :blk self.plainSeparatorLine(cols, null);
             },
             .working => |state| self.workingSeparatorLine(cols, if (self.assistant_mode) "●" else spinner_frames[state.frame], state.phase, state.elapsed_ms, below),
         };
+    }
+
+    fn selectDeepenRunningLabel(self: *const App, buf: []u8, cols: usize) ?[]const u8 {
+        const spinner = spinner_frames[self.deepen.frame];
+        var elapsed_buf: [24]u8 = undefined;
+        const elapsed = formatLiveElapsed(&elapsed_buf, self.deepen.elapsed_ms);
+
+        if (self.deepen.activity) |act| {
+            if (act.len > 0) {
+                if (std.fmt.bufPrint(buf, "{s} Deepening · {s} ({s}) · Esc cancels", .{ spinner, act, elapsed })) |full| {
+                    if (fitsLabeledSeparator(cols, full)) return full;
+                } else |_| {}
+                if (std.fmt.bufPrint(buf, "{s} Deepening · {s} ({s})", .{ spinner, act, elapsed })) |mid| {
+                    if (fitsLabeledSeparator(cols, mid)) return mid;
+                } else |_| {}
+            }
+        }
+        if (std.fmt.bufPrint(buf, "{s} Deepening ({s}) · Esc cancels", .{ spinner, elapsed })) |with_esc| {
+            if (fitsLabeledSeparator(cols, with_esc)) return with_esc;
+        } else |_| {}
+        if (std.fmt.bufPrint(buf, "{s} Deepening ({s}) · Esc", .{ spinner, elapsed })) |short_esc| {
+            if (fitsLabeledSeparator(cols, short_esc)) return short_esc;
+        } else |_| {}
+        if (std.fmt.bufPrint(buf, "{s} Deepening", .{spinner})) |minimal| {
+            if (fitsLabeledSeparator(cols, minimal)) return minimal;
+        } else |_| {}
+        return null;
+    }
+
+    fn deepenRunningSeparatorLine(self: *App, cols: usize) []const u8 {
+        var buf: [192]u8 = undefined;
+        if (self.selectDeepenRunningLabel(&buf, cols)) |label| {
+            return self.renderLabeledSeparator(cols, label, self.color);
+        }
+        return self.compactWorkingSeparatorLine(cols, spinner_frames[self.deepen.frame], "Deepening");
+    }
+
+    fn selectDeepenUndoLabel(cols: usize) ?[]const u8 {
+        for ([_][]const u8{ "✦ Deepened · Ctrl+Z undo", "✦ Ctrl+Z undo", "Ctrl+Z undo" }) |label| {
+            if (fitsLabeledSeparator(cols, label)) return label;
+        }
+        return null;
+    }
+
+    fn deepenUndoSeparatorLine(self: *App, cols: usize) []const u8 {
+        if (selectDeepenUndoLabel(cols)) |label| {
+            return self.renderStyledLabeledSeparator(cols, label, self.color, done_border_style, done_label_style);
+        }
+        return self.plainSeparatorLine(cols, null);
+    }
+
+    fn deepenSeparatorClickTarget(self: *const App, width: usize, below: usize, chat_col: usize) ?DeepenClick {
+        const cols = @min(width, max_line);
+        if (self.deepen.running) {
+            var buf: [192]u8 = undefined;
+            const label = self.selectDeepenRunningLabel(&buf, cols) orelse return null;
+            if (chat_col >= 1 and chat_col < 3 + displayWidth(label)) return .cancel;
+            return null;
+        }
+        if (self.activity != .idle or self.exit_armed or self.pendingAnnotationCount() > 0 or below > 0) return null;
+        if (self.deepen.undo_draft != null) {
+            const label = selectDeepenUndoLabel(cols) orelse return null;
+            if (chat_col >= 1 and chat_col < 3 + displayWidth(label)) return .undo;
+            return null;
+        }
+        return null;
+    }
+
+    fn deepenBottomSeparatorClickTarget(self: *const App, width: usize, chat_col: usize) ?DeepenClick {
+        const cols = @min(width, max_line);
+        var right_buf: [128]u8 = undefined;
+        const right = self.selectModelBadge(&right_buf, cols);
+        const label = self.selectBottomDeepenLabel(cols, right) orelse return null;
+        if (chat_col >= 1 and chat_col < 3 + displayWidth(label)) return .start;
+        return null;
     }
 
     fn fitsLabeledSeparator(cols: usize, label: []const u8) bool {
@@ -2844,6 +3097,7 @@ pub const App = struct {
         if (!self.hasSelection()) self.prompt_history.resetNavigation(self.allocator);
         self.composer.clear(self.allocator);
         self.clearImages();
+        self.clearDeepenUndo();
     }
 
     pub fn replacePendingText(self: *App, text: []const u8) void {
@@ -6094,7 +6348,7 @@ test "narrow slash menu clips names, scrolls to the selection, and leaves transc
     try std.testing.expect(std.mem.startsWith(u8, app.rowText(window, 2), "  (1/"));
     try std.testing.expect(app.moveSlashSelection(window, true));
     try std.testing.expectEqualStrings("→ /quit", app.rowText(window, 1));
-    try std.testing.expectEqualStrings("  (23/23)", app.rowText(window, 2));
+    try std.testing.expectEqualStrings("  (24/24)", app.rowText(window, 2));
     try std.testing.expectEqualStrings("─────────", app.rowText(window, 3));
     try std.testing.expectEqualStrings("> /", app.rowText(window, 4));
     try std.testing.expectEqualStrings("─────────", app.rowText(window, 5));

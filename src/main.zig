@@ -9,6 +9,7 @@ const acp_protocol_mod = @import("acp/protocol.zig");
 const annotations_mod = @import("tui/annotations.zig");
 const app_mod = @import("tui/app.zig");
 const bash_mod = @import("agent/bash.zig");
+const better_prompt_mod = @import("agent/better_prompt.zig");
 const bedrock_provider_mod = @import("providers/bedrock_provider.zig");
 const block_stream_mod = @import("codeshape/block_stream.zig");
 const chat_mod = @import("agent/chat.zig");
@@ -214,6 +215,7 @@ const Runtime = struct {
     app: *App,
     session: *Session,
     worker: *TurnWorker,
+    deepen: better_prompt_mod.DeepenWorker = .{},
     screen: *Screen,
     clipboard_images: clipboard_mod.Reader = .{},
     window: app_mod.Window,
@@ -300,6 +302,74 @@ const Runtime = struct {
         }
     }
 
+    fn startDeepenFromComposer(self: *Runtime, outcome: *LoopOutcome) !void {
+        if (self.deepen.isBusy() or self.app.hasSelection()) return;
+        const expanded = try self.app.expandPendingText(self.allocator);
+        defer self.allocator.free(expanded);
+        try self.startDeepen(expanded, outcome);
+    }
+
+    fn startDeepen(self: *Runtime, draft: []const u8, outcome: *LoopOutcome) !void {
+        if (self.deepen.isBusy()) return;
+        const trimmed = std.mem.trim(u8, draft, " \t\r\n");
+        if (trimmed.len == 0) {
+            try self.app.appendNotice("Type a draft prompt first, then press Ctrl+D or run /deepen <draft>.");
+            outcome.dirty = true;
+            return;
+        }
+        if (try self.blockIfUnconfigured(outcome)) return;
+        self.app.replacePendingText(draft);
+        const started = try self.deepen.start(
+            self.allocator,
+            self.io,
+            self.session,
+            self.provider,
+            draft,
+            self.worker.wake_pipe.write_fd,
+        );
+        if (started) {
+            const now_ms = self.nowMs();
+            self.app.beginDeepen(now_ms);
+            self.last_spinner_ms = now_ms;
+            outcome.dirty = true;
+        }
+    }
+
+    fn cancelDeepen(self: *Runtime, outcome: *LoopOutcome) !bool {
+        const original = (try self.deepen.cancel(self.allocator)) orelse return false;
+        defer self.allocator.free(original);
+        self.app.abortDeepenAndRestore(original);
+        _ = self.disarmExit();
+        outcome.dirty = true;
+        return true;
+    }
+
+    fn pollDeepen(self: *Runtime, outcome: *LoopOutcome) !void {
+        const res = try self.deepen.poll(self.allocator);
+        defer res.deinit(self.allocator);
+        if (res.progress_changed) {
+            try self.app.updateDeepenProgress(res.progress.activity, res.progress.tool_count);
+            outcome.dirty = true;
+        }
+        if (res.outcome) |deepen_out| {
+            switch (deepen_out) {
+                .improved => |v| {
+                    try self.app.finishDeepenWithPrompt(v.prompt, v.original_draft);
+                    outcome.dirty = true;
+                },
+                .failed => |v| {
+                    self.app.abortDeepenAndRestore(v.original_draft);
+                    try self.app.appendNotice(v.message);
+                    outcome.dirty = true;
+                },
+                .cancelled => |v| {
+                    self.app.abortDeepenAndRestore(v.original_draft);
+                    outcome.dirty = true;
+                },
+            }
+        }
+    }
+
     fn markTurnStarted(self: *Runtime, outcome: *LoopOutcome) void {
         const now_ms = self.nowMs();
         self.app.startBusyClock(now_ms);
@@ -311,7 +381,7 @@ const Runtime = struct {
         var timeout_ms: ?i32 = null;
         if (self.app.isScrolling()) {
             timeout_ms = smooth_scroll_tick_ms;
-        } else if (self.worker.isBusy()) {
+        } else if (self.worker.isBusy() or self.deepen.isBusy()) {
             timeout_ms = @intCast(spinner_tick_ms);
         } else if (self.assistant_runner) |runner| {
             if (!runner.isSchedulerOwner()) timeout_ms = 500;
@@ -379,7 +449,11 @@ const Runtime = struct {
             .toggle_tools => if (self.app.toggleToolsExpandedInWindow(self.window)) {
                 outcome.dirty = true;
             },
-            .open_editor => if (try self.openExternalEditor()) {
+            .open_editor => if (!self.deepen.isBusy() and try self.openExternalEditor()) {
+                outcome.dirty = true;
+            },
+            .deepen_prompt => try self.startDeepenFromComposer(&outcome),
+            .undo_deepen => if (!self.deepen.isBusy() and self.app.undoDeepen()) {
                 outcome.dirty = true;
             },
             .open_work_list => if (self.assistant_runner != null) {
@@ -394,18 +468,18 @@ const Runtime = struct {
             .focus_prev_link => if (self.app.cycleFocusedLink(self.window, false)) {
                 outcome.dirty = true;
             },
-            .paste_start => if (self.app.beginPaste()) {
+            .paste_start => if (!self.deepen.isBusy() and self.app.beginPaste()) {
                 outcome.dirty = true;
             },
-            .paste_end => try self.handlePasteEnd(&outcome),
-            .paste_clipboard => try self.handlePasteClipboard(&outcome),
+            .paste_end => if (!self.deepen.isBusy()) try self.handlePasteEnd(&outcome),
+            .paste_clipboard => if (!self.deepen.isBusy()) try self.handlePasteClipboard(&outcome),
             .resized => |new_window| self.handleResize(new_window, &outcome),
-            .submit => try self.handleSubmitKey(&outcome),
-            .backspace => {
+            .submit => if (!self.deepen.isBusy()) try self.handleSubmitKey(&outcome),
+            .backspace => if (!self.deepen.isBusy()) {
                 self.app.backspace();
                 outcome.dirty = true;
             },
-            .delete_forward => if (self.app.deleteForward()) {
+            .delete_forward => if (!self.deepen.isBusy() and self.app.deleteForward()) {
                 outcome.dirty = true;
             },
             .delete_word => {
@@ -414,11 +488,11 @@ const Runtime = struct {
                     try self.refreshPlacesFromDisk();
                     try self.app.openWorkList(self.window);
                     outcome.dirty = true;
-                } else if (self.app.deleteWordBackward()) {
+                } else if (!self.deepen.isBusy() and self.app.deleteWordBackward()) {
                     outcome.dirty = true;
                 }
             },
-            .kill_line => if (self.app.killToLineStart()) {
+            .kill_line => if (!self.deepen.isBusy() and self.app.killToLineStart()) {
                 outcome.dirty = true;
             },
             .cursor_up => if (self.app.moveSlashSelection(self.window, true) or try self.app.cursorUp(self.window)) {
@@ -439,7 +513,7 @@ const Runtime = struct {
             .cursor_end => if (self.app.moveCursorLineEnd()) {
                 outcome.dirty = true;
             },
-            .char, .tab, .repeated_work_key => {
+            .char, .tab, .repeated_work_key => if (!self.deepen.isBusy()) {
                 if (event == .tab and self.app.completeSlashCommand(self.window)) {
                     outcome.dirty = true;
                     return outcome;
@@ -454,6 +528,7 @@ const Runtime = struct {
     }
 
     fn handleEscape(self: *Runtime, outcome: *LoopOutcome) !void {
+        if (try self.cancelDeepen(outcome)) return;
         if (try self.worker.cancel(self.session, self.app)) {
             _ = self.disarmExit();
             outcome.dirty = true;
@@ -467,6 +542,14 @@ const Runtime = struct {
         if (!self.app.handleMouseAt(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col, self.nowMs())) return;
         outcome.dirty = true;
         self.dispatchPendingFileOpen(outcome) catch {};
+        switch (self.app.takePendingDeepenClick()) {
+            .none => {},
+            .start => self.startDeepenFromComposer(outcome) catch {},
+            .cancel => _ = self.cancelDeepen(outcome) catch false,
+            .undo => if (self.app.undoDeepen()) {
+                outcome.dirty = true;
+            },
+        }
         if (self.assistant_runner) |runner| {
             if (runner.store.currentVersion() != before) runner.signalWake();
         }
@@ -487,6 +570,7 @@ const Runtime = struct {
             }
             outcome.dirty = true;
         }
+        try self.pollDeepen(outcome);
         try self.pollRexLinks(outcome);
         self.maybeStartRexHostProbe();
         if (self.app.refreshDelegations(self.nowMs())) outcome.dirty = true;
@@ -612,6 +696,7 @@ const Runtime = struct {
     }
 
     fn handleCtrlC(self: *Runtime, outcome: *LoopOutcome) !void {
+        if (try self.cancelDeepen(outcome)) return;
         if (try self.worker.cancel(self.session, self.app)) {
             _ = self.disarmExit();
             outcome.dirty = true;
@@ -662,6 +747,15 @@ const Runtime = struct {
         if (self.app.expireWorkUndo(now_ms)) {
             outcome.dirty = true;
         }
+        if (self.deepen.isBusy()) {
+            if (self.app.tickDeepenClock(now_ms)) outcome.dirty = true;
+            if (now_ms - self.last_spinner_ms >= spinner_tick_ms) {
+                self.app.advanceDeepenSpinner();
+                if (self.worker.isBusy() and !self.app.isAssistant()) self.app.advanceSpinner();
+                self.last_spinner_ms = now_ms;
+                outcome.dirty = true;
+            }
+        }
         if (self.worker.isBusy()) {
             if (self.app.tickBusyClock(now_ms) and !self.app.isAssistant()) {
                 outcome.dirty = true;
@@ -669,7 +763,7 @@ const Runtime = struct {
             if (self.app.tickToolCards(now_ms)) {
                 outcome.dirty = true;
             }
-            if (!self.app.isAssistant() and now_ms - self.last_spinner_ms >= spinner_tick_ms) {
+            if (!self.deepen.isBusy() and !self.app.isAssistant() and now_ms - self.last_spinner_ms >= spinner_tick_ms) {
                 self.app.advanceSpinner();
                 self.last_spinner_ms = now_ms;
                 outcome.dirty = true;
@@ -788,6 +882,10 @@ const Runtime = struct {
                 outcome.dirty = true;
             },
             .quit => outcome.quit = true,
+            .deepen => |draft| {
+                defer self.allocator.free(draft);
+                try self.startDeepen(draft, outcome);
+            },
             .prompt => |expanded| {
                 defer expanded.deinit(self.allocator);
                 if (try self.blockIfUnconfigured(outcome)) return;
@@ -2178,6 +2276,7 @@ pub fn main(init: std.process.Init) !u8 {
             .last_spinner_ms = std.Io.Clock.awake.now(io).toMilliseconds(),
         };
         defer runtime.shown_attention.deinit(allocator);
+        defer runtime.deepen.deinit(allocator);
 
         try runInteractiveLoop(&runtime, &terminal);
     }
@@ -3835,6 +3934,7 @@ test {
     std.testing.refAllDecls(annotations_mod);
     std.testing.refAllDecls(app_mod);
     std.testing.refAllDecls(bash_mod);
+    std.testing.refAllDecls(better_prompt_mod);
     std.testing.refAllDecls(bedrock_provider_mod);
     std.testing.refAllDecls(block_stream_mod);
     std.testing.refAllDecls(chat_mod);
@@ -4539,4 +4639,195 @@ test "Runtime lazily validates Rex host, routes click and keyboard opens off UI 
     try std.testing.expectEqual(@as(usize, 1), fake_rex.split_calls.load(.acquire));
     const last_entry = app.entryText(app.entryCount() - 1);
     try std.testing.expect(std.mem.indexOf(u8, last_entry, "outside the workspace") != null);
+}
+
+test "Ctrl-D, /deepen, /better, and separator pill deepen draft off-thread with warm cache, undo, cancel, and empty-draft guard" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal = try event_log_mod.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "scripted" });
+    defer journal.close();
+    _ = try journal.appendUserRequest(allocator, "Seed user turn", .prompt, &.{});
+    const session_path = try journal.sessionFilePath(allocator);
+    defer allocator.free(session_path);
+    const journal_bytes_before = try tmp.dir.readFileAlloc(io, session_path, allocator, .limited(64 * 1024));
+    defer allocator.free(journal_bytes_before);
+
+    const FakeDeepenProvider = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        gate_blocking: std.atomic.Value(bool) = .init(false),
+        release_gate: std.atomic.Value(bool) = .init(false),
+        entered_gate: std.atomic.Value(bool) = .init(false),
+        saw_exact_prefix: std.atomic.Value(bool) = .init(false),
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            test_io: std.Io,
+            req: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+
+            const exact = req.messages.len == 4 and
+                req.messages[0].role == .system and
+                std.mem.eql(u8, req.messages[0].content, "WARM_CACHE_SYS") and
+                req.messages[1].role == .user and
+                std.mem.eql(u8, req.messages[1].content, "Seed user turn") and
+                req.messages[2].role == .assistant and
+                std.mem.eql(u8, req.messages[2].content, "Seed assistant reply") and
+                req.messages[3].role == .user;
+            self.saw_exact_prefix.store(exact, .release);
+
+            if (self.gate_blocking.load(.acquire)) {
+                self.entered_gate.store(true, .release);
+                while (!self.release_gate.load(.acquire)) {
+                    test_io.sleep(.fromMilliseconds(5), .awake) catch {};
+                }
+            }
+
+            return .{
+                .model = try alloc.dupe(u8, "scripted"),
+                .text = try alloc.dupe(
+                    u8,
+                    "(1) Concrete check.\n(2) Raw files.\n(3) zig build test.\n(4) Tests pass.\n\n<improved-prompt>\nDeepened concrete prompt ready to send.\n</improved-prompt>",
+                ),
+            };
+        }
+
+        fn provider(self: *@This()) provider_mod.ChatProvider {
+            return .{
+                .ptr = self,
+                .vtable = &.{ .complete = complete },
+            };
+        }
+    };
+
+    var fake: FakeDeepenProvider = .{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.system_prompt = "WARM_CACHE_SYS";
+    session.journal = &journal;
+    try session.appendHistory(.user, "Seed user turn");
+    try session.appendHistory(.assistant, "Seed assistant reply");
+    try app.appendEntry(.user_prose, "Seed user turn");
+    try app.appendEntry(.assistant_prose, "Seed assistant reply");
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    const window: app_mod.Window = .{ .rows = 20, .cols = 80 };
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = fake.provider(),
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = window,
+        .last_spinner_ms = 0,
+    };
+    defer runtime.deepen.deinit(allocator);
+
+    const empty_ctrl_d = try runtime.handleEvent(.deepen_prompt);
+    try std.testing.expect(empty_ctrl_d.dirty);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.acquire));
+    try std.testing.expect(!runtime.deepen.isBusy());
+
+    for ("/deepen") |b| _ = try runtime.handleEvent(.{ .char = b });
+    _ = try runtime.handleEvent(.submit);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.acquire));
+
+    for ("/better   ") |b| _ = try runtime.handleEvent(.{ .char = b });
+    _ = try runtime.handleEvent(.submit);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.acquire));
+
+    const entries_before_deepen = app.entryCount();
+
+    for ("fix auth") |b| _ = try runtime.handleEvent(.{ .char = b });
+    try std.testing.expect(std.mem.indexOf(u8, app.bottomSeparatorLine(window.cols), "Deepen · Ctrl+D") != null);
+
+    const started = try runtime.handleEvent(.deepen_prompt);
+    try std.testing.expect(started.dirty);
+    try std.testing.expect(runtime.deepen.isBusy());
+    try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(window.cols), "Deepening") != null);
+
+    var wake_fds = [1]std.posix.pollfd{.{ .fd = worker.wakeFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+    const deadline = runtime.nowMs() + 5000;
+    while (runtime.deepen.isBusy()) {
+        const remaining = deadline - runtime.nowMs();
+        if (remaining <= 0 or try std.posix.poll(&wake_fds, @intCast(remaining)) == 0) return error.TimedOut;
+        _ = try runtime.handleEvent(.wake);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+    try std.testing.expect(fake.saw_exact_prefix.load(.acquire));
+    try std.testing.expectEqualStrings("Deepened concrete prompt ready to send.", app.pendingText());
+    try std.testing.expect(app.hasDeepenUndo());
+    try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(window.cols), "Ctrl+Z undo") != null);
+
+    try std.testing.expectEqual(entries_before_deepen, app.entryCount());
+    try std.testing.expectEqual(@as(usize, 2), session.history.items.len);
+    const journal_bytes_after = try tmp.dir.readFileAlloc(io, session_path, allocator, .limited(64 * 1024));
+    defer allocator.free(journal_bytes_after);
+    try std.testing.expectEqualStrings(journal_bytes_before, journal_bytes_after);
+
+    const undone = try runtime.handleEvent(.undo_deepen);
+    try std.testing.expect(undone.dirty);
+    try std.testing.expectEqualStrings("fix auth", app.pendingText());
+    try std.testing.expect(!app.hasDeepenUndo());
+
+    const layout = app.frameGeometry(window).layout;
+    const click_out = try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = layout.bottom_separator_row.?, .col = 4 } });
+    try std.testing.expect(click_out.dirty);
+    try std.testing.expect(runtime.deepen.isBusy());
+    while (runtime.deepen.isBusy()) {
+        _ = try std.posix.poll(&wake_fds, 200);
+        _ = try runtime.handleEvent(.wake);
+    }
+    try std.testing.expectEqualStrings("Deepened concrete prompt ready to send.", app.pendingText());
+    _ = try runtime.handleEvent(.undo_deepen);
+    try std.testing.expectEqualStrings("fix auth", app.pendingText());
+
+    fake.gate_blocking.store(true, .release);
+    fake.release_gate.store(false, .release);
+    fake.entered_gate.store(false, .release);
+
+    app.clearPending();
+    for ("/better check slow query") |b| _ = try runtime.handleEvent(.{ .char = b });
+    _ = try runtime.handleEvent(.submit);
+    try std.testing.expect(runtime.deepen.isBusy());
+    while (!fake.entered_gate.load(.acquire)) {
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+
+    const esc_cancel = try runtime.handleEvent(.escape);
+    try std.testing.expect(esc_cancel.dirty);
+    try std.testing.expect(!runtime.deepen.isBusy());
+    try std.testing.expectEqualStrings("check slow query", app.pendingText());
+    fake.release_gate.store(true, .release);
+
+    fake.release_gate.store(false, .release);
+    fake.entered_gate.store(false, .release);
+    _ = try runtime.handleEvent(.deepen_prompt);
+    try std.testing.expect(runtime.deepen.isBusy());
+    while (!fake.entered_gate.load(.acquire)) {
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+
+    const ctrl_c_cancel = try runtime.handleEvent(.ctrl_c);
+    try std.testing.expect(ctrl_c_cancel.dirty and !ctrl_c_cancel.quit);
+    try std.testing.expect(!runtime.deepen.isBusy());
+    try std.testing.expect(!app.isExitArmed());
+    try std.testing.expectEqualStrings("check slow query", app.pendingText());
+    fake.release_gate.store(true, .release);
 }

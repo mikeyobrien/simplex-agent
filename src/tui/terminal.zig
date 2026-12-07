@@ -9,6 +9,7 @@ const key = struct {
     const ctrl_a: u8 = 1;
     const ctrl_b: u8 = 2;
     const ctrl_c: u8 = 3;
+    const ctrl_d: u8 = 4;
     const ctrl_e: u8 = 5;
     const ctrl_g: u8 = 7;
     const ctrl_n: u8 = 14;
@@ -17,6 +18,7 @@ const key = struct {
     const ctrl_t: u8 = 20;
     const ctrl_u: u8 = 21;
     const ctrl_w: u8 = 23;
+    const ctrl_z: u8 = 26;
     const backspace_bs: u8 = 8;
     const escape: u8 = 27;
     const first_printable: u8 = 32;
@@ -77,6 +79,8 @@ pub const Event = union(enum) {
     tab,
     toggle_tools,
     open_editor,
+    deepen_prompt,
+    undo_deepen,
     open_work_list,
     toggle_work_rail,
     focus_next_link,
@@ -307,6 +311,7 @@ pub const Terminal = struct {
             key.ctrl_a => .cursor_home,
             key.ctrl_b => .toggle_work_rail,
             key.ctrl_c => .ctrl_c,
+            key.ctrl_d => .deepen_prompt,
             key.ctrl_e => .cursor_end,
             key.ctrl_g => .open_editor,
             key.ctrl_n => .cursor_down,
@@ -316,6 +321,7 @@ pub const Terminal = struct {
             key.ctrl_u => .kill_line,
             0x16 => .paste_clipboard,
             key.ctrl_w => .delete_word,
+            key.ctrl_z => .undo_deepen,
             key.escape => decodeEscapeEvent(&self.input, self.stdin_fd, &self.in_paste),
             '\r' => .submit,
             '\n' => if (self.saved_termios != null) .{ .char = '\n' } else .submit,
@@ -475,7 +481,9 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         if (std.mem.eql(u8, params, "27;5;98") or std.mem.eql(u8, params, "27;5;66")) return .toggle_work_rail;
         if (std.mem.eql(u8, params, "27;5;119") or std.mem.eql(u8, params, "27;5;87")) return .delete_word;
         if (std.mem.eql(u8, params, "27;5;99") or std.mem.eql(u8, params, "27;5;67")) return .ctrl_c;
+        if (std.mem.eql(u8, params, "27;5;100") or std.mem.eql(u8, params, "27;5;68")) return .deepen_prompt;
         if (std.mem.eql(u8, params, "27;5;103") or std.mem.eql(u8, params, "27;5;71")) return .open_editor;
+        if (std.mem.eql(u8, params, "27;5;122") or std.mem.eql(u8, params, "27;5;90")) return .undo_deepen;
         if (std.mem.eql(u8, params, "27;5;111") or std.mem.eql(u8, params, "27;5;79")) return .toggle_tools;
         return null;
     }
@@ -579,6 +587,7 @@ fn parseCsiUEvent(params: []const u8) ?Event {
     if (has_ctrl and (codepoint == 'a' or codepoint == 'A')) return .cursor_home;
     if (has_ctrl and (codepoint == 'b' or codepoint == 'B')) return if (repeat) null else .toggle_work_rail;
     if (has_ctrl and (codepoint == 'c' or codepoint == 'C')) return .ctrl_c;
+    if (has_ctrl and (codepoint == 'd' or codepoint == 'D')) return if (repeat) null else .deepen_prompt;
     if (has_ctrl and (codepoint == 'e' or codepoint == 'E')) return .cursor_end;
     if (has_ctrl and (codepoint == 'g' or codepoint == 'G')) return .open_editor;
     if (has_ctrl and (codepoint == 'j' or codepoint == 'J')) return .{ .char = '\n' };
@@ -588,6 +597,7 @@ fn parseCsiUEvent(params: []const u8) ?Event {
     if (has_ctrl and (codepoint == 'u' or codepoint == 'U')) return .kill_line;
     if (has_ctrl and (codepoint == 'w' or codepoint == 'W')) return .delete_word;
     if ((has_super or has_ctrl) and (codepoint == 'v' or codepoint == 'V')) return .paste_clipboard;
+    if ((has_super or has_ctrl) and (codepoint == 'z' or codepoint == 'Z')) return if (repeat) null else .undo_deepen;
     if (codepoint == 13 and (mods == 1 or mods == 2)) return .{ .char = '\n' };
     if (mods == 0) {
         return switch (codepoint) {
@@ -893,4 +903,24 @@ test "raw and CSI Tab are completion keys, but pasted Tab stays text" {
     try std.testing.expectEqual(Event.paste_start, terminal.tryNextBufferedEvent().?);
     try std.testing.expectEqual(Event{ .char = '\t' }, terminal.tryNextBufferedEvent().?);
     try std.testing.expectEqual(Event.paste_end, terminal.tryNextBufferedEvent().?);
+}
+
+test "decodes Ctrl-D and Ctrl-Z as deepen_prompt and undo_deepen across raw bytes and CSI sequences" {
+    var raw_term = Terminal{
+        .stdin_fd = -1,
+        .saved_termios = null,
+        .resize_watcher = .{},
+        .last_window = .{},
+    };
+    raw_term.input.data[0] = key.ctrl_d;
+    raw_term.input.data[1] = key.ctrl_z;
+    raw_term.input.end = 2;
+    try std.testing.expectEqual(Event.deepen_prompt, raw_term.tryNextBufferedEvent().?);
+    try std.testing.expectEqual(Event.undo_deepen, raw_term.tryNextBufferedEvent().?);
+
+    try std.testing.expectEqual(Event.deepen_prompt, parseCsiEvent("100;5", 'u').?);
+    try std.testing.expectEqual(Event.deepen_prompt, parseCsiEvent("27;5;100", '~').?);
+    try std.testing.expectEqual(Event.undo_deepen, parseCsiEvent("122;5", 'u').?);
+    try std.testing.expectEqual(Event.undo_deepen, parseCsiEvent("122;9", 'u').?);
+    try std.testing.expectEqual(Event.undo_deepen, parseCsiEvent("27;5;122", '~').?);
 }

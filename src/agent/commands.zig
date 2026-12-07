@@ -94,6 +94,7 @@ pub const Command = union(enum) {
     mcp: McpAction,
     skills: skills_mod.SkillCommand,
     learn: ?[]const u8,
+    deepen: ?[]const u8,
     area: []const u8,
     areas,
     project: []const u8,
@@ -126,6 +127,7 @@ pub const Result = union(enum) {
     handled,
     quit,
     prompt: ExpandedPrompt,
+    deepen: []u8,
 };
 
 pub const ModelSetter = struct {
@@ -240,6 +242,7 @@ const CommandName = enum {
     skills,
     skill,
     learn,
+    deepen,
     area,
     areas,
     project,
@@ -291,6 +294,7 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .skills, .args = "[project|global|<query>]", .description = "List discovered SKILL.md skills" },
     .{ .name = .skill, .args = "<name> [prompt]", .description = "Invoke a SKILL.md skill directly (also /skill:<name>)" },
     .{ .name = .learn, .args = "[prompt]", .description = "Create or update a SKILL.md skill (no prompt: distill this session)" },
+    .{ .name = .deepen, .args = "<draft>", .description = "Deepen a draft prompt in a forked read-only turn (Ctrl+D)", .aliases = &.{ "better", "better-prompt" } },
     .{ .name = .delegate, .args = "<goal>", .description = "Start a background delegation", .assistant_only = true },
     .{ .name = .area, .args = "new <slug> [summary] | add <path> [slug] | rm <slug> | list", .description = "Manage ongoing Assistant areas", .assistant_only = true },
     .{ .name = .areas, .description = "List all Assistant areas and projects (Spaces)", .aliases = &.{"spaces"}, .assistant_only = true },
@@ -342,6 +346,8 @@ fn commandHelp(comptime assistant: bool) []const u8 {
         \\  Ctrl+W / click Work row                  Open delegation work list (Assistant mode)
         \\  Ctrl+B                                   Pin or collapse the Work rail (Assistant mode)
         \\  Alt+N / Alt+P, Enter                     Focus and open inline delegation links
+        \\  Ctrl+D                                   Deepen current prompt in a forked read-only turn
+        \\  Ctrl+Z                                   Undo last deepened prompt and restore original draft
         \\  Ctrl+G                                   Edit current prompt in $VISUAL / $EDITOR
         \\  Ctrl+O                                   Expand or collapse tool outputs
         \\  Esc                                      Dismiss autocomplete, cancel active turn, or dismiss selection/notes
@@ -399,6 +405,7 @@ pub fn parse(input: []const u8) ?Command {
         .mcp => .{ .mcp = parseMcpAction(arg) },
         .skill, .skills => unreachable,
         .learn => .{ .learn = optional_arg },
+        .deepen => .{ .deepen = optional_arg },
         .area => .{ .area = arg },
         .areas => .areas,
         .project => .{ .project = arg },
@@ -553,6 +560,13 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
         .mcp => |action| try executeMcpCommand(ctx, action),
         .skills => |skill_cmd| return executeSkillCommand(ctx, skill_cmd, raw_input),
         .learn => |request| return executeLearnCommand(ctx, raw_input, request),
+        .deepen => |maybe_draft| {
+            const draft = maybe_draft orelse {
+                try ctx.app.appendEntry(.literal, "Usage: /deepen <draft> (or type a draft in the composer and press Ctrl+D).");
+                return .handled;
+            };
+            return .{ .deepen = try ctx.allocator.dupe(u8, draft) };
+        },
         .area => |arg| try executeAreaCommand(ctx, arg),
         .areas => try executeAreasCommand(ctx),
         .project => |arg| try executeProjectCommand(ctx, arg),

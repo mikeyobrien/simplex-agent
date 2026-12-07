@@ -140,6 +140,7 @@ pub fn parseDelegationIsolation(value: std.json.Value) error{InvalidIsolation}!B
 
 pub const HostOptions = struct {
     readonly: bool = false,
+    inspection_only: bool = false,
     workspace: ?std.Io.Dir = null,
     recall_workspace: ?std.Io.Dir = null,
     blob_workspace: ?std.Io.Dir = null,
@@ -217,6 +218,13 @@ fn isMutatingHostCall(name: []const u8) bool {
         std.mem.eql(u8, name, "writeFile") or
         std.mem.startsWith(u8, name, "jobs.") or
         std.mem.startsWith(u8, name, "mcp.");
+}
+
+fn isInspectionForbiddenCall(name: []const u8) bool {
+    return std.mem.eql(u8, name, "writeFile") or
+        std.mem.startsWith(u8, name, "jobs.") or
+        std.mem.startsWith(u8, name, "mcp.") or
+        std.mem.startsWith(u8, name, "delegate.");
 }
 
 const BashCall = struct {
@@ -574,6 +582,10 @@ const HostContext = struct {
             self.setCallError(out, "Readonly hats cannot run shell commands or mutate the workspace", false);
             return;
         }
+        if (self.opts.inspection_only and isInspectionForbiddenCall(name)) {
+            self.setCallError(out, "Prompt deepening is inspection-only: writeFile, jobs, MCP, and delegation tools are disabled", false);
+            return;
+        }
 
         const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, args_json, .{}) catch |err| {
             if (err == error.OutOfMemory) {
@@ -753,12 +765,20 @@ const HostContext = struct {
         else
             null;
 
+        if (self.opts.inspection_only and request.wait_ms != null) {
+            self.setCallError(out, "Background bash jobs are disabled during prompt deepening", false);
+            return;
+        }
+        const effective_timeout_ms: ?u64 = if (self.opts.inspection_only)
+            @min(request.timeout_ms orelse 30_000, 30_000)
+        else
+            request.timeout_ms;
         const opts: bash_mod.BashOptions = .{
             .workspace = self.effectiveWorkspace(),
             .blob_workspace = if (self.opts.journal) |journal| journal.workspace else self.opts.blob_workspace,
             .environ_map = self.opts.environ_map,
             .stdin_data = request.stdin_data,
-            .timeout_ms = request.timeout_ms,
+            .timeout_ms = effective_timeout_ms,
             .idle_timeout_ms = request.idle_timeout_ms,
         };
         if (request.wait_ms) |wait_ms| {
