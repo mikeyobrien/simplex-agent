@@ -294,7 +294,7 @@ When `simplex-agent assistant` exits and later restarts, `Store.reconcileOnStart
     ```text
     Since you left: 1 overdue wake needs you
       #9 Morning PR triage — overdue by 2h 18m (scheduled for 09:00)
-    Run /wake now #9, /wake snooze #9 30m, /cancel #9, or press Ctrl+W.
+    Run /wake now #9, /wake snooze #9 30m, /cancel #9, or press Ctrl+T.
     ```
   - Explicit opt-in overrides on creation: `missed_policy: "fire_once"` (for idempotent catch-up sweeps) or `missed_policy: "drop"` (for ephemeral checks).
 

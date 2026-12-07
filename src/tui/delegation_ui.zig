@@ -17,8 +17,8 @@ pub const unavail_end_bytes = "\u{E003}";
 
 const focused_link_style = "\x1b[7;1m";
 const ansi_reset = "\x1b[0m";
-const selected_row_bg = "\x1b[48;2;28;44;62m";
-const header_bar_bg = "\x1b[48;2;22;30;38m";
+const selected_row_style = "\x1b[7m";
+const header_bar_style = "\x1b[7m";
 
 pub const LinkAnchor = struct {
     entry_index: usize,
@@ -86,6 +86,8 @@ pub const OverlayHitAction = union(enum) {
     back,
     open_job: []u8,
     select_work_index: usize,
+    select_tab: WorkTab,
+    focus_preview,
     start_steer,
     start_answer,
     mark_handled,
@@ -118,6 +120,17 @@ pub const RenderedOverlay = struct {
     cursor_col: ?usize = null,
     total_content_lines: usize = 0,
     viewport_content_lines: usize = 0,
+    preview_total_lines: usize = 0,
+    preview_viewport_lines: usize = 0,
+    preview_start_row: usize = 0,
+    preview_end_row: usize = 0,
+    preview_start_col: usize = 0,
+    preview_end_col: usize = 0,
+
+    pub fn isInPreview(self: *const RenderedOverlay, row: usize, col: usize) bool {
+        return row >= self.preview_start_row and row < self.preview_end_row and
+            col >= self.preview_start_col and col < self.preview_end_col;
+    }
 
     pub fn deinit(self: RenderedOverlay, allocator: Allocator) void {
         for (self.rows) |r| allocator.free(r);
@@ -186,15 +199,30 @@ pub const WorkMark = struct {
     }
 };
 
+pub const WorkPaneFocus = enum {
+    list,
+    preview,
+
+    pub fn toggle(self: WorkPaneFocus) WorkPaneFocus {
+        return switch (self) {
+            .list => .preview,
+            .preview => .list,
+        };
+    }
+};
+
 pub const WorkListState = struct {
     wall_ms: ?i64 = null,
     tab: WorkTab = .now,
+    focus: WorkPaneFocus = .list,
+    preview_scroll: usize = 0,
     marks: [2]WorkMark = @splat(.{}),
     guard: ?store_mod.WorkGuard = null,
     stale_input: bool = false,
 
     input_mode: OverlayInputMode = .none,
     input_buf: std.ArrayList(u8) = .empty,
+    input_cursor: usize = 0,
     target_id: ?[]u8 = null,
     target_label: ?[]u8 = null,
     status_banner: ?[]u8 = null,
@@ -213,9 +241,18 @@ pub const WorkListState = struct {
     }
 
     pub fn setStatusBanner(self: *WorkListState, allocator: Allocator, text: []const u8) Allocator.Error!void {
+        if (text.len == 0) {
+            self.clearStatusBanner(allocator);
+            return;
+        }
         const copy = try allocator.dupe(u8, text);
         if (self.status_banner) |old| allocator.free(old);
         self.status_banner = copy;
+    }
+
+    pub fn clearStatusBanner(self: *WorkListState, allocator: Allocator) void {
+        if (self.status_banner) |old| allocator.free(old);
+        self.status_banner = null;
     }
 
     pub fn cancelInput(self: *WorkListState, allocator: Allocator) void {
@@ -223,6 +260,7 @@ pub const WorkListState = struct {
         self.guard = null;
         self.stale_input = false;
         self.input_buf.clearRetainingCapacity();
+        self.input_cursor = 0;
         if (self.target_id) |t| allocator.free(t);
         self.target_id = null;
         if (self.target_label) |l| allocator.free(l);
@@ -246,6 +284,7 @@ pub const TranscriptPeekState = struct {
     initialized_scroll: bool = false,
     input_mode: OverlayInputMode = .none,
     input_buf: std.ArrayList(u8) = .empty,
+    input_cursor: usize = 0,
     status_banner: ?[]u8 = null,
 
     pub fn deinit(self: *TranscriptPeekState, allocator: Allocator) void {
@@ -256,9 +295,18 @@ pub const TranscriptPeekState = struct {
     }
 
     pub fn setStatusBanner(self: *TranscriptPeekState, allocator: Allocator, text: []const u8) Allocator.Error!void {
+        if (text.len == 0) {
+            self.clearStatusBanner(allocator);
+            return;
+        }
         const copy = try allocator.dupe(u8, text);
         if (self.status_banner) |old| allocator.free(old);
         self.status_banner = copy;
+    }
+
+    pub fn clearStatusBanner(self: *TranscriptPeekState, allocator: Allocator) void {
+        if (self.status_banner) |old| allocator.free(old);
+        self.status_banner = null;
     }
 
     pub fn cancelInput(self: *TranscriptPeekState) void {
@@ -266,8 +314,141 @@ pub const TranscriptPeekState = struct {
         self.stale_input = false;
         self.input_mode = .none;
         self.input_buf.clearRetainingCapacity();
+        self.input_cursor = 0;
     }
 };
+
+pub const max_draft_bytes: usize = 8192;
+
+fn prevDraftCharStart(bytes: []const u8, cursor: usize) usize {
+    if (cursor == 0) return 0;
+    var pos = @min(cursor, bytes.len) - 1;
+    while (pos > 0 and (bytes[pos] & 0xc0) == 0x80) : (pos -= 1) {}
+    return pos;
+}
+
+fn nextDraftCharEnd(bytes: []const u8, cursor: usize) usize {
+    if (cursor >= bytes.len) return bytes.len;
+    const step = codeshape.utf8SequenceLen(bytes[cursor]);
+    return @min(cursor + step, bytes.len);
+}
+
+pub fn draftInsertByte(allocator: Allocator, buf: *std.ArrayList(u8), cursor: *usize, byte: u8) Allocator.Error!bool {
+    if (byte < 32 or byte == 127 or buf.items.len >= max_draft_bytes) return false;
+    cursor.* = @min(cursor.*, buf.items.len);
+    try buf.insert(allocator, cursor.*, byte);
+    cursor.* += 1;
+    return true;
+}
+
+pub fn draftInsertTextSingleLine(allocator: Allocator, buf: *std.ArrayList(u8), cursor: *usize, text: []const u8) Allocator.Error!bool {
+    cursor.* = @min(cursor.*, buf.items.len);
+    var changed = false;
+    var i: usize = 0;
+    while (i < text.len and buf.items.len < max_draft_bytes) : (i += 1) {
+        const b = text[i];
+        if (b == '\r' or b == '\n' or b == '\t') {
+            if (b == '\r' and i + 1 < text.len and text[i + 1] == '\n') i += 1;
+            const prev_is_space = cursor.* > 0 and buf.items[cursor.* - 1] == ' ';
+            if (!prev_is_space) {
+                try buf.insert(allocator, cursor.*, ' ');
+                cursor.* += 1;
+                changed = true;
+            }
+            continue;
+        }
+        if (b < 32 or b == 127) continue;
+        try buf.insert(allocator, cursor.*, b);
+        cursor.* += 1;
+        changed = true;
+    }
+    return changed;
+}
+
+pub fn draftBackspace(buf: *std.ArrayList(u8), cursor: *usize) bool {
+    cursor.* = @min(cursor.*, buf.items.len);
+    if (cursor.* == 0) return false;
+    const start = prevDraftCharStart(buf.items, cursor.*);
+    const remove_len = cursor.* - start;
+    const tail_len = buf.items.len - cursor.*;
+    if (tail_len > 0) {
+        std.mem.copyForwards(u8, buf.items[start .. start + tail_len], buf.items[cursor.*..]);
+    }
+    buf.shrinkRetainingCapacity(buf.items.len - remove_len);
+    cursor.* = start;
+    return true;
+}
+
+pub fn draftDeleteForward(buf: *std.ArrayList(u8), cursor: *usize) bool {
+    cursor.* = @min(cursor.*, buf.items.len);
+    if (cursor.* >= buf.items.len) return false;
+    const end = nextDraftCharEnd(buf.items, cursor.*);
+    const remove_len = end - cursor.*;
+    const tail_len = buf.items.len - end;
+    if (tail_len > 0) {
+        std.mem.copyForwards(u8, buf.items[cursor.* .. cursor.* + tail_len], buf.items[end..]);
+    }
+    buf.shrinkRetainingCapacity(buf.items.len - remove_len);
+    return true;
+}
+
+pub fn draftDeleteWordBackward(buf: *std.ArrayList(u8), cursor: *usize) bool {
+    cursor.* = @min(cursor.*, buf.items.len);
+    if (cursor.* == 0) return false;
+    const end = cursor.*;
+    var pos = end;
+    while (pos > 0 and (buf.items[pos - 1] == ' ' or buf.items[pos - 1] == '\t')) : (pos -= 1) {}
+    while (pos > 0 and buf.items[pos - 1] != ' ' and buf.items[pos - 1] != '\t') {
+        pos = prevDraftCharStart(buf.items, pos);
+    }
+    if (pos == end) return false;
+    const remove_len = end - pos;
+    const tail_len = buf.items.len - end;
+    if (tail_len > 0) {
+        std.mem.copyForwards(u8, buf.items[pos .. pos + tail_len], buf.items[end..]);
+    }
+    buf.shrinkRetainingCapacity(buf.items.len - remove_len);
+    cursor.* = pos;
+    return true;
+}
+
+pub fn draftKillToStart(buf: *std.ArrayList(u8), cursor: *usize) bool {
+    cursor.* = @min(cursor.*, buf.items.len);
+    if (cursor.* == 0) return false;
+    const tail_len = buf.items.len - cursor.*;
+    if (tail_len > 0) {
+        std.mem.copyForwards(u8, buf.items[0..tail_len], buf.items[cursor.*..]);
+    }
+    buf.shrinkRetainingCapacity(tail_len);
+    cursor.* = 0;
+    return true;
+}
+
+pub fn draftMoveLeft(buf: *const std.ArrayList(u8), cursor: *usize) bool {
+    cursor.* = @min(cursor.*, buf.items.len);
+    if (cursor.* == 0) return false;
+    cursor.* = prevDraftCharStart(buf.items, cursor.*);
+    return true;
+}
+
+pub fn draftMoveRight(buf: *const std.ArrayList(u8), cursor: *usize) bool {
+    cursor.* = @min(cursor.*, buf.items.len);
+    if (cursor.* >= buf.items.len) return false;
+    cursor.* = nextDraftCharEnd(buf.items, cursor.*);
+    return true;
+}
+
+pub fn draftMoveHome(cursor: *usize) bool {
+    if (cursor.* == 0) return false;
+    cursor.* = 0;
+    return true;
+}
+
+pub fn draftMoveEnd(buf: *const std.ArrayList(u8), cursor: *usize) bool {
+    if (cursor.* == buf.items.len) return false;
+    cursor.* = buf.items.len;
+    return true;
+}
 
 fn formatLinkLabel(allocator: Allocator, numeric_id: u64, title: []const u8, viewport_cols: usize) Allocator.Error![]u8 {
     var handle_buf: [32]u8 = undefined;
@@ -951,12 +1132,6 @@ fn workStatus(entry: store_mod.WorkEntry) []const u8 {
     };
 }
 
-fn appendContext(allocator: Allocator, lines: *std.ArrayList([]const u8), text: []const u8, width: usize) Allocator.Error!void {
-    if (text.len == 0) return;
-    const wrapped = try codeshape.formatLiteral(allocator, text, @max(width, 1));
-    try lines.appendSlice(allocator, wrapped);
-}
-
 fn writeWorkRow(allocator: Allocator, rows: [][]u8, index: usize, plain: []const u8, width: usize, style: []const u8) Allocator.Error!void {
     const clipped = try padOrClipRow(allocator, plain, width);
     errdefer allocator.free(clipped);
@@ -1454,11 +1629,138 @@ fn buildRecentPreviewRows(
     return preview;
 }
 
+fn workSplitWidth(cols: usize, rows: usize) ?usize {
+    if (cols < 88 or rows < 14) return null;
+    return std.math.clamp(cols * 42 / 100, 34, 46);
+}
+
+const TabCounts = struct {
+    active: usize = 0,
+    recent: usize = 0,
+};
+
+fn countWorkTabs(projection: store_mod.WorkProjection) TabCounts {
+    var counts: TabCounts = .{};
+    for (projection.entries) |entry| {
+        if (entry.recent) counts.recent += 1 else counts.active += 1;
+    }
+    return counts;
+}
+
+fn renderWorkHeaderBar(
+    allocator: Allocator,
+    tmp: Allocator,
+    output: [][]u8,
+    hits: *std.ArrayList(OverlayHitRegion),
+    tab: WorkTab,
+    counts: TabCounts,
+    cols: usize,
+    color: bool,
+    allow_clicks: bool,
+) Allocator.Error!void {
+    if (output.len == 0 or cols == 0) return;
+
+    const active_label = if (tab == .now)
+        try std.fmt.allocPrint(tmp, "[Active ({d})]", .{counts.active})
+    else
+        try std.fmt.allocPrint(tmp, "Active ({d})", .{counts.active});
+    const recent_label = if (tab == .recent)
+        try std.fmt.allocPrint(tmp, "[Recent ({d})]", .{counts.recent})
+    else
+        try std.fmt.allocPrint(tmp, "Recent ({d})", .{counts.recent});
+
+    const prefix = " Work   ";
+    const gap = "   ";
+    const active_start = codeshape.displayWidth(prefix);
+    const active_end = active_start + codeshape.displayWidth(active_label);
+    const recent_start = active_end + codeshape.displayWidth(gap);
+    const recent_end = recent_start + codeshape.displayWidth(recent_label);
+
+    var hdr: std.ArrayList(u8) = .empty;
+    if (color) try hdr.appendSlice(tmp, pal.bold);
+    try hdr.appendSlice(tmp, prefix);
+    if (color and tab != .now) try hdr.appendSlice(tmp, pal.normal_weight);
+    try hdr.appendSlice(tmp, active_label);
+    if (color and tab == .now) try hdr.appendSlice(tmp, pal.normal_weight);
+    try hdr.appendSlice(tmp, gap);
+    if (color and tab == .recent) try hdr.appendSlice(tmp, pal.bold);
+    try hdr.appendSlice(tmp, recent_label);
+    if (color and tab == .recent) try hdr.appendSlice(tmp, pal.normal_weight);
+
+    const hint = "Ctrl+T close · [/] tab ";
+    const hint_width = codeshape.displayWidth(hint);
+    if (cols >= recent_end + hint_width + 2) {
+        const pad = cols - recent_end - hint_width;
+        try hdr.appendNTimes(tmp, ' ', pad);
+        try hdr.appendSlice(tmp, hint);
+    }
+
+    allocator.free(output[0]);
+    output[0] = try padStyledCell(allocator, hdr.items, cols, if (color) header_bar_style else "", color);
+
+    if (allow_clicks) {
+        if (active_start < cols) {
+            try hits.append(allocator, .{
+                .row = 0,
+                .start_col = active_start,
+                .end_col = @min(active_end, cols),
+                .action = .{ .select_tab = .now },
+            });
+        }
+        if (recent_start < cols) {
+            try hits.append(allocator, .{
+                .row = 0,
+                .start_col = recent_start,
+                .end_col = @min(recent_end, cols),
+                .action = .{ .select_tab = .recent },
+            });
+        }
+    }
+}
+
+fn formatPreviewOverflowLine(
+    tmp: Allocator,
+    scroll_top: usize,
+    viewport: usize,
+    total: usize,
+    width: usize,
+    focused: bool,
+    color: bool,
+    indent: []const u8,
+) Allocator.Error!?[]u8 {
+    if (total <= viewport or viewport == 0) return null;
+    const first = @min(scroll_top + 1, total);
+    const last = @min(scroll_top + viewport, total);
+    const remaining = total -| last;
+
+    const raw = if (remaining > 0) blk: {
+        if (width >= 44) {
+            break :blk if (focused)
+                try std.fmt.allocPrint(tmp, "{s}↓ {d} more lines ({d}-{d}/{d} · j/k · PgDn)", .{ indent, remaining, first, last, total })
+            else
+                try std.fmt.allocPrint(tmp, "{s}↓ {d} more lines (Tab/→ scroll · Enter full)", .{ indent, remaining });
+        }
+        break :blk try std.fmt.allocPrint(tmp, "{s}↓ {d} more ({d}-{d}/{d})", .{ indent, remaining, first, last, total });
+    } else blk: {
+        if (width >= 34) {
+            break :blk try std.fmt.allocPrint(tmp, "{s}↑ End ({d}-{d}/{d} · g top)", .{ indent, first, last, total });
+        }
+        break :blk try std.fmt.allocPrint(tmp, "{s}↑ End ({d}/{d})", .{ indent, total, total });
+    };
+
+    const styled = if (!color)
+        raw
+    else
+        try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ if (focused) pal.entity else pal.muted, raw, ansi_reset });
+    return try padOrClipRow(tmp, styled, @max(width, 1));
+}
+
 fn formatRecentPrimaryRow(
     tmp: Allocator,
     entry: store_mod.WorkEntry,
     status: RecentStatus,
     focused: bool,
+    reverse_row: bool,
     color: bool,
     trailing_meta: []const u8,
 ) Allocator.Error![]u8 {
@@ -1477,6 +1779,27 @@ fn formatRecentPrimaryRow(
         return std.fmt.allocPrint(tmp, " {s} {s} {s} #{d}", .{ status.glyph, indicator, status.label, entry.numeric_id });
     }
     var buf: std.ArrayList(u8) = .empty;
+    if (reverse_row) {
+        try buf.appendSlice(tmp, " ");
+        try buf.appendSlice(tmp, pal.bold);
+        try buf.appendSlice(tmp, status.glyph);
+        try buf.appendSlice(tmp, " ");
+        try buf.appendSlice(tmp, indicator);
+        try buf.appendSlice(tmp, " ");
+        try buf.appendSlice(tmp, status.label);
+        try buf.appendSlice(tmp, pal.normal_weight);
+        try buf.print(tmp, " #{d}", .{entry.numeric_id});
+        if (title.len > 0) {
+            try buf.appendSlice(tmp, " · ");
+            try buf.appendSlice(tmp, pal.bold);
+            try buf.appendSlice(tmp, title);
+            try buf.appendSlice(tmp, pal.normal_weight);
+        }
+        if (trailing_meta.len > 0) {
+            try buf.print(tmp, " · {s}", .{trailing_meta});
+        }
+        return buf.toOwnedSlice(tmp);
+    }
     try buf.appendSlice(tmp, " ");
     try buf.appendSlice(tmp, status.accent);
     try buf.appendSlice(tmp, status.glyph);
@@ -1516,6 +1839,7 @@ fn formatRecentMetaRow(
     roots: []const []const u8,
     spaces: SpacesContext,
     wall_ms: i64,
+    reverse_row: bool,
     color: bool,
 ) Allocator.Error![]u8 {
     const scope = try recentScopeTag(tmp, entry, roots, spaces);
@@ -1523,7 +1847,7 @@ fn formatRecentMetaRow(
     const age = try formatRelativeAge(tmp, entry.recent_ms, wall_ms);
     var parts: std.ArrayList(u8) = .empty;
     try parts.appendSlice(tmp, "     ");
-    if (color) try parts.appendSlice(tmp, pal.muted);
+    if (color and !reverse_row) try parts.appendSlice(tmp, pal.muted);
     var wrote = false;
     if (scope.len > 0) {
         try parts.appendSlice(tmp, scope);
@@ -1542,8 +1866,158 @@ fn formatRecentMetaRow(
     if (!wrote) {
         try parts.appendSlice(tmp, status.label);
     }
-    if (color) try parts.appendSlice(tmp, pal.default_fg);
+    if (color and !reverse_row) try parts.appendSlice(tmp, pal.default_fg);
     return parts.toOwnedSlice(tmp);
+}
+
+const ActivePreview = struct {
+    rows: std.ArrayList([]u8) = .empty,
+    choice_owners: std.ArrayList(?usize) = .empty,
+};
+
+fn buildActivePreviewRows(
+    tmp: Allocator,
+    entry: store_mod.WorkEntry,
+    roots: []const []const u8,
+    spaces: SpacesContext,
+    wall_ms: i64,
+    width: usize,
+    color: bool,
+) Allocator.Error!ActivePreview {
+    var result: ActivePreview = .{};
+    const safe_width = @max(width, 1);
+
+    const pushRow = struct {
+        fn add(a: Allocator, res: *ActivePreview, line: []u8, owner: ?usize) Allocator.Error!void {
+            try res.rows.append(a, line);
+            try res.choice_owners.append(a, owner);
+        }
+    }.add;
+
+    if (try side_rail.subtitle(tmp, entry, wall_ms)) |detail| {
+        const clean = try store_mod.sanitizePublicText(tmp, detail);
+        const wrapped = try codeshape.formatLiteral(tmp, clean, safe_width);
+        const accent = if (entry.obligation == .answer or entry.overdue_ms != null)
+            pal.number
+        else if (entry.obligation == .failure)
+            pal.negation
+        else
+            pal.entity;
+        for (wrapped) |line| {
+            const styled = if (color)
+                try std.fmt.allocPrint(tmp, "{s}{s}{s}{s}", .{ pal.bold, accent, line, ansi_reset })
+            else
+                try tmp.dupe(u8, line);
+            try pushRow(tmp, &result, try padOrClipRow(tmp, styled, safe_width), null);
+        }
+    }
+
+    const section_title = if (entry.obligation == .answer)
+        "Decision"
+    else if (entry.obligation == .failure)
+        "Failure"
+    else
+        "Context";
+    const section_accent = if (entry.obligation == .answer)
+        pal.number
+    else if (entry.obligation == .failure)
+        pal.negation
+    else
+        pal.entity;
+    const section_hdr = if (color)
+        try std.fmt.allocPrint(tmp, "{s}{s}{s}{s}", .{ pal.bold, section_accent, section_title, ansi_reset })
+    else
+        try tmp.dupe(u8, section_title);
+    try pushRow(tmp, &result, try padOrClipRow(tmp, section_hdr, safe_width), null);
+
+    const body_src = if (entry.context.len == 0) entry.title else entry.context;
+    const safe_body = try store_mod.sanitizePublicText(tmp, body_src);
+    const body_start_len = result.rows.items.len;
+    try appendCodeShapedMixed(
+        tmp,
+        &result.rows,
+        safe_body,
+        safe_width,
+        color,
+        "│ ",
+        pal.guide ++ "│ " ++ ansi_reset,
+    );
+    while (result.choice_owners.items.len < result.rows.items.len) {
+        try result.choice_owners.append(tmp, null);
+    }
+    _ = body_start_len;
+
+    if (entry.obligation == .answer and entry.question_choices.len > 0) {
+        const inner_width = @max(@as(usize, 1), safe_width -| 2);
+        for (entry.question_choices, 0..) |option, opt_idx| {
+            const numbered = try std.fmt.allocPrint(tmp, "{d}. {s}", .{ opt_idx + 1, option });
+            const wrapped = try codeshape.formatLiteral(tmp, numbered, inner_width);
+            for (wrapped, 0..) |row, ri| {
+                const line = if (color) blk: {
+                    if (ri == 0) {
+                        const dot_end = std.mem.indexOf(u8, row, ". ") orelse 0;
+                        if (dot_end > 0) {
+                            break :blk try std.fmt.allocPrint(tmp, "{s}│ {s}{s}{s}{s}{s}{s}{s}", .{
+                                pal.guide,
+                                ansi_reset,
+                                pal.number,
+                                pal.bold,
+                                row[0 .. dot_end + 1],
+                                ansi_reset,
+                                row[dot_end + 1 ..],
+                                ansi_reset,
+                            });
+                        }
+                    }
+                    break :blk try std.fmt.allocPrint(tmp, "{s}│ {s}{s}{s}", .{ pal.guide, ansi_reset, row, ansi_reset });
+                } else try std.fmt.allocPrint(tmp, "│ {s}", .{row});
+                const owner: ?usize = if (opt_idx < store_mod.max_question_choices) opt_idx else null;
+                try pushRow(tmp, &result, try padOrClipRow(tmp, line, safe_width), owner);
+            }
+        }
+    }
+
+    if (entry.evidence.len > 0) {
+        const ev_plain = try std.fmt.allocPrint(tmp, "Recorded evidence: {s}", .{try store_mod.sanitizePublicText(tmp, entry.evidence)});
+        const wrapped = try codeshape.formatLiteral(tmp, ev_plain, safe_width);
+        for (wrapped) |w| {
+            const line = if (color)
+                try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ pal.muted, w, ansi_reset })
+            else
+                try tmp.dupe(u8, w);
+            try pushRow(tmp, &result, try padOrClipRow(tmp, line, safe_width), null);
+        }
+    }
+
+    if (entry.obligation != .answer and entry.next_action.len > 0) {
+        const safe_next = try store_mod.sanitizePublicText(tmp, entry.next_action);
+        try appendCodeShapedMixed(
+            tmp,
+            &result.rows,
+            safe_next,
+            safe_width,
+            color,
+            "│ ",
+            pal.guide ++ "│ " ++ ansi_reset,
+        );
+        while (result.choice_owners.items.len < result.rows.items.len) {
+            try result.choice_owners.append(tmp, null);
+        }
+    }
+
+    try pushRow(tmp, &result, try tmp.dupe(u8, ""), null);
+    const scope = try recentScopeTag(tmp, entry, roots, spaces);
+    const meta_plain = try std.fmt.allocPrint(tmp, "{s} · {s} / {s}", .{ scope, entry.location.describe(), entry.isolation.name() });
+    const meta_wrapped = try codeshape.formatLiteral(tmp, meta_plain, safe_width);
+    for (meta_wrapped) |w| {
+        const line = if (color)
+            try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ pal.muted, w, ansi_reset })
+        else
+            try tmp.dupe(u8, w);
+        try pushRow(tmp, &result, try padOrClipRow(tmp, line, safe_width), null);
+    }
+
+    return result;
 }
 
 fn renderRecentWorkOverlay(
@@ -1573,24 +2047,14 @@ fn renderRecentWorkOverlay(
     errdefer hits.deinit(allocator);
 
     const mark = wl.mark();
+    const counts = countWorkTabs(projection);
     const header: usize = 3;
     const footer_rows: usize = if (rows >= 6) 2 else if (rows >= 5) 1 else 0;
     const body_end: usize = rows -| footer_rows;
     const body_height: usize = body_end -| header;
 
     if (rows > 0) {
-        const title = " Work    Active  [Recent]";
-        try writeWorkRow(allocator, output, 0, title, cols, if (color) header_bar_bg ++ pal.bold else "");
-    }
-    if (rows > 1) {
-        const subhead = if (choices.len == 0)
-            " Outcomes · read only"
-        else
-            try std.fmt.allocPrint(tmp, " {d} recent outcome{s} · read only", .{
-                choices.len,
-                if (choices.len == 1) "" else "s",
-            });
-        try writeWorkRow(allocator, output, 1, subhead, cols, if (color) pal.muted else "");
+        try renderWorkHeaderBar(allocator, tmp, output, &hits, .recent, counts, cols, color, wl.input_mode == .none);
     }
     if (rows >= header) {
         const rule = try makeRuleRow(allocator, cols, color);
@@ -1600,8 +2064,16 @@ fn renderRecentWorkOverlay(
 
     const wall_ms = wl.wall_ms orelse projection.captured_at_ms;
     var visible_entries: usize = 0;
+    var preview_total: usize = 0;
+    var preview_viewport: usize = 0;
+    var preview_start_row: usize = 0;
+    var preview_end_row: usize = 0;
+    var preview_start_col: usize = 0;
+    var preview_end_col: usize = 0;
 
     if (choices.len == 0) {
+        wl.focus = .list;
+        wl.preview_scroll = 0;
         try mark.anchor(allocator, null);
         if (body_height > 0) {
             const top_pad: usize = if (body_height >= 6) 1 else 0;
@@ -1625,66 +2097,100 @@ fn renderRecentWorkOverlay(
                 }
             }
         }
-    } else if (cols >= 96 and rows >= 14 and body_height > 0) {
-        const left_width = std.math.clamp(cols * 40 / 100, 36, 48);
-        const divider_width: usize = 3;
-        const right_width = cols -| (left_width + divider_width);
-        const rows_per_entry: usize = if (body_height >= 4) 2 else 1;
-        visible_entries = @max(1, body_height / rows_per_entry);
+    } else if (workSplitWidth(cols, rows)) |left_width| {
+        if (body_height > 0) {
+            const divider_width: usize = 3;
+            const right_width = cols -| (left_width + divider_width);
+            const rows_per_entry: usize = if (body_height >= 4) 2 else 1;
+            visible_entries = @max(1, body_height / rows_per_entry);
 
-        if (mark.top_key) |key| {
-            for (choices, 0..) |item, idx| {
-                if (std.mem.eql(u8, item.id, key)) {
-                    mark.top = idx;
-                    break;
+            if (mark.top_key) |key| {
+                for (choices, 0..) |item, idx| {
+                    if (std.mem.eql(u8, item.id, key)) {
+                        mark.top = idx;
+                        break;
+                    }
                 }
             }
-        }
-        mark.top = @min(mark.top, choices.len -| visible_entries);
-        if (selected) |idx| {
-            if (idx < mark.top) mark.top = idx;
-            if (idx >= mark.top + visible_entries) mark.top = idx + 1 - visible_entries;
-        }
-        try mark.anchor(allocator, if (mark.top < choices.len) choices[mark.top].id else null);
+            mark.top = @min(mark.top, choices.len -| visible_entries);
+            if (selected) |idx| {
+                if (idx < mark.top) mark.top = idx;
+                if (idx >= mark.top + visible_entries) mark.top = idx + 1 - visible_entries;
+            }
+            try mark.anchor(allocator, if (mark.top < choices.len) choices[mark.top].id else null);
 
-        const selected_entry: ?store_mod.WorkEntry = if (selected) |idx| choices[idx] else null;
-        const preview: std.ArrayList([]u8) = if (selected_entry) |entry|
-            try buildRecentPreviewRows(tmp, entry, roots, spaces, wall_ms, right_width, color, false)
-        else
-            .empty;
+            const selected_entry: ?store_mod.WorkEntry = if (selected) |idx| choices[idx] else null;
+            const preview: std.ArrayList([]u8) = if (selected_entry) |entry|
+                try buildRecentPreviewRows(tmp, entry, roots, spaces, wall_ms, right_width, color, false)
+            else
+                .empty;
 
-        const divider = if (color) pal.guide ++ " │ " ++ ansi_reset else " │ ";
+            preview_total = preview.items.len;
+            const has_overflow = preview_total > body_height and body_height >= 3;
+            preview_viewport = if (has_overflow) body_height - 1 else body_height;
+            const max_preview_scroll = preview_total -| preview_viewport;
+            if (wl.preview_scroll > max_preview_scroll) wl.preview_scroll = max_preview_scroll;
 
-        for (0..body_height) |offset| {
-            const slot = offset / rows_per_entry;
-            const sub_row = offset % rows_per_entry;
-            const index = mark.top + slot;
-            const has_item = slot < visible_entries and index < choices.len;
-            const focused = has_item and selected != null and selected.? == index;
+            preview_start_row = header;
+            preview_end_row = header + body_height;
+            preview_start_col = left_width + divider_width;
+            preview_end_col = cols;
 
-            const left_cell = if (has_item) blk: {
-                const entry = choices[index];
-                const status = recentStatus(entry);
-                const raw_left = if (sub_row == 0)
-                    try formatRecentPrimaryRow(tmp, entry, status, focused, color, if (rows_per_entry == 1) try formatRelativeAge(tmp, entry.recent_ms, wall_ms) else "")
+            const overflow_cue = if (has_overflow)
+                try formatPreviewOverflowLine(tmp, wl.preview_scroll, preview_viewport, preview_total, right_width, wl.focus == .preview, color, "")
+            else
+                null;
+
+            const divider_color = if (wl.focus == .preview) pal.entity else pal.guide;
+            const divider = if (color) try std.fmt.allocPrint(tmp, "{s} │ {s}", .{ divider_color, ansi_reset }) else " │ ";
+
+            for (0..body_height) |offset| {
+                const slot = offset / rows_per_entry;
+                const sub_row = offset % rows_per_entry;
+                const index = mark.top + slot;
+                const has_item = slot < visible_entries and index < choices.len;
+                const focused = has_item and selected != null and selected.? == index;
+                const reverse_row = focused and wl.focus == .list;
+
+                const left_cell = if (has_item) blk: {
+                    const entry = choices[index];
+                    const status = recentStatus(entry);
+                    const raw_left = if (sub_row == 0)
+                        try formatRecentPrimaryRow(tmp, entry, status, focused, reverse_row, color, if (rows_per_entry == 1) try formatRelativeAge(tmp, entry.recent_ms, wall_ms) else "")
+                    else
+                        try formatRecentMetaRow(tmp, entry, status, roots, spaces, wall_ms, reverse_row, color);
+                    break :blk try padStyledCell(tmp, raw_left, left_width, if (reverse_row) selected_row_style else "", color);
+                } else try padStyledCell(tmp, "", left_width, "", false);
+
+                const right_raw: []const u8 = if (has_overflow and offset == preview_viewport)
+                    (overflow_cue orelse "")
+                else if (offset < preview_viewport and wl.preview_scroll + offset < preview.items.len)
+                    preview.items[wl.preview_scroll + offset]
                 else
-                    try formatRecentMetaRow(tmp, entry, status, roots, spaces, wall_ms, color);
-                break :blk try padStyledCell(tmp, raw_left, left_width, if (focused) selected_row_bg else "", color);
-            } else try padStyledCell(tmp, "", left_width, "", false);
+                    "";
+                const right_cell = try padOrClipRow(tmp, right_raw, right_width);
+                const combined = try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ left_cell, divider, right_cell });
+                allocator.free(output[header + offset]);
+                output[header + offset] = try padOrClipRow(allocator, combined, cols);
 
-            const right_raw = if (offset < preview.items.len) preview.items[offset] else "";
-            const right_cell = try padOrClipRow(tmp, right_raw, right_width);
-            const combined = try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ left_cell, divider, right_cell });
-            allocator.free(output[header + offset]);
-            output[header + offset] = try padOrClipRow(allocator, combined, cols);
-
-            if (has_item and wl.input_mode == .none) {
-                try hits.append(allocator, .{
-                    .row = header + offset,
-                    .start_col = 0,
-                    .end_col = left_width,
-                    .action = .{ .select_work_index = index },
-                });
+                if (wl.input_mode == .none) {
+                    if (has_item) {
+                        try hits.append(allocator, .{
+                            .row = header + offset,
+                            .start_col = 0,
+                            .end_col = left_width,
+                            .action = .{ .select_work_index = index },
+                        });
+                    }
+                    if (preview_start_col < cols) {
+                        try hits.append(allocator, .{
+                            .row = header + offset,
+                            .start_col = preview_start_col,
+                            .end_col = cols,
+                            .action = .focus_preview,
+                        });
+                    }
+                }
             }
         }
     } else if (body_height > 0) {
@@ -1697,8 +2203,13 @@ fn renderRecentWorkOverlay(
             body_height -| 3
         else
             body_height -| 1;
+        preview_total = full_inline.items.len;
         const truncated_inline = full_inline.items.len > max_inline and max_inline >= 2;
-        const shown_inline_len: usize = if (truncated_inline) max_inline - 1 else @min(full_inline.items.len, max_inline);
+        preview_viewport = if (truncated_inline) max_inline - 1 else @min(full_inline.items.len, max_inline);
+        const max_preview_scroll = preview_total -| preview_viewport;
+        if (wl.preview_scroll > max_preview_scroll) wl.preview_scroll = max_preview_scroll;
+
+        const shown_inline_len: usize = @min(full_inline.items.len -| wl.preview_scroll, preview_viewport);
         const sel_block_rows: usize = 1 + shown_inline_len + (if (truncated_inline) @as(usize, 1) else 0);
 
         if (mark.top_key) |key| {
@@ -1724,11 +2235,12 @@ fn renderRecentWorkOverlay(
         while (idx < choices.len and row_cursor < body_height) : (idx += 1) {
             const entry = choices[idx];
             const focused = idx == sel_idx;
+            const reverse_row = focused and wl.focus == .list;
             const status = recentStatus(entry);
             const age = try formatRelativeAge(tmp, entry.recent_ms, wall_ms);
             const trailing = if (focused) "" else if (age.len > 0) age else status.label;
-            const primary = try formatRecentPrimaryRow(tmp, entry, status, focused, color, trailing);
-            const rendered_primary = try padStyledCell(allocator, primary, cols, if (focused) selected_row_bg else "", color);
+            const primary = try formatRecentPrimaryRow(tmp, entry, status, focused, reverse_row, color, trailing);
+            const rendered_primary = try padStyledCell(allocator, primary, cols, if (reverse_row) selected_row_style else "", color);
             allocator.free(output[header + row_cursor]);
             output[header + row_cursor] = rendered_primary;
             if (wl.input_mode == .none) {
@@ -1743,7 +2255,12 @@ fn renderRecentWorkOverlay(
             visible_entries += 1;
 
             if (focused) {
-                for (full_inline.items[0..shown_inline_len]) |line| {
+                preview_start_row = header + row_cursor;
+                preview_start_col = 0;
+                preview_end_col = cols;
+                const slice_start = @min(wl.preview_scroll, full_inline.items.len);
+                const slice_end = @min(slice_start + shown_inline_len, full_inline.items.len);
+                for (full_inline.items[slice_start..slice_end]) |line| {
                     if (row_cursor >= body_height) break;
                     allocator.free(output[header + row_cursor]);
                     output[header + row_cursor] = try padOrClipRow(allocator, line, cols);
@@ -1752,28 +2269,77 @@ fn renderRecentWorkOverlay(
                             .row = header + row_cursor,
                             .start_col = 0,
                             .end_col = cols,
-                            .action = .{ .select_work_index = idx },
+                            .action = .focus_preview,
                         });
                     }
                     row_cursor += 1;
                 }
                 if (truncated_inline and row_cursor < body_height) {
-                    const more = if (color)
-                        "    " ++ pal.guide ++ "│ " ++ pal.muted ++ "… (Enter to open full)" ++ ansi_reset
-                    else
-                        "    │ … (Enter to open full)";
+                    const cue = (try formatPreviewOverflowLine(
+                        tmp,
+                        wl.preview_scroll,
+                        preview_viewport,
+                        preview_total,
+                        cols,
+                        wl.focus == .preview,
+                        color,
+                        "    │ ",
+                    )) orelse "";
                     allocator.free(output[header + row_cursor]);
-                    output[header + row_cursor] = try padOrClipRow(allocator, more, cols);
+                    output[header + row_cursor] = try padOrClipRow(allocator, cue, cols);
+                    if (wl.input_mode == .none) {
+                        try hits.append(allocator, .{
+                            .row = header + row_cursor,
+                            .start_col = 0,
+                            .end_col = cols,
+                            .action = .focus_preview,
+                        });
+                    }
                     row_cursor += 1;
                 }
+                preview_end_row = header + row_cursor;
             }
         }
     }
 
+    if (rows > 1) {
+        const subhead = if (choices.len == 0)
+            " Outcomes · read only"
+        else if (wl.focus == .preview and preview_total > 0) blk: {
+            const first = @min(wl.preview_scroll + 1, preview_total);
+            const last = @min(wl.preview_scroll + @max(preview_viewport, 1), preview_total);
+            break :blk try std.fmt.allocPrint(tmp, " {d} recent outcome{s} · Output focused (lines {d}-{d}/{d})", .{
+                choices.len,
+                if (choices.len == 1) "" else "s",
+                first,
+                last,
+                preview_total,
+            });
+        } else if (preview_total > preview_viewport and preview_viewport > 0)
+            try std.fmt.allocPrint(tmp, " {d} recent outcome{s} · read only · Tab/→ scroll output ({d} lines)", .{
+                choices.len,
+                if (choices.len == 1) "" else "s",
+                preview_total,
+            })
+        else
+            try std.fmt.allocPrint(tmp, " {d} recent outcome{s} · read only", .{
+                choices.len,
+                if (choices.len == 1) "" else "s",
+            });
+        const sub_style = if (!color) "" else if (wl.focus == .preview) pal.entity else pal.muted;
+        try writeWorkRow(allocator, output, 1, subhead, cols, sub_style);
+    }
+
     if (footer_rows >= 2) {
         if (wl.status_banner) |banner| {
-            const toast = try std.fmt.allocPrint(tmp, " {s}", .{banner});
-            try writeWorkRow(allocator, output, rows - 2, toast, cols, if (color) pal.muted else "");
+            if (banner.len > 0) {
+                const toast = try std.fmt.allocPrint(tmp, " {s}", .{banner});
+                try writeWorkRow(allocator, output, rows - 2, toast, cols, if (color) pal.muted else "");
+            } else {
+                const rule = try makeRuleRow(allocator, cols, color);
+                allocator.free(output[rows - 2]);
+                output[rows - 2] = rule;
+            }
         } else {
             const rule = try makeRuleRow(allocator, cols, color);
             allocator.free(output[rows - 2]);
@@ -1782,9 +2348,11 @@ fn renderRecentWorkOverlay(
     }
     if (footer_rows >= 1) {
         const footer_text = if (choices.len == 0)
-            " p Switch · Esc Close"
+            " [/] Tab · Esc Close"
+        else if (wl.focus == .preview)
+            " j/k Scroll · ←/Tab List · Enter Full · y Copy · [/] Tab · Esc Back"
         else
-            " Enter Open full · ↑/↓ Browse · p Switch · Esc Close";
+            " j/k Browse · Tab/→ Output · Enter Full · y Copy · [/] Tab · Esc Close";
         try writeWorkRow(allocator, output, rows - 1, footer_text, cols, if (color) pal.inline_code else "");
     }
 
@@ -1795,6 +2363,12 @@ fn renderRecentWorkOverlay(
         .cursor_col = null,
         .total_content_lines = choices.len,
         .viewport_content_lines = visible_entries,
+        .preview_total_lines = preview_total,
+        .preview_viewport_lines = preview_viewport,
+        .preview_start_row = preview_start_row,
+        .preview_end_row = preview_end_row,
+        .preview_start_col = preview_start_col,
+        .preview_end_col = preview_end_col,
     };
 }
 
@@ -1818,19 +2392,29 @@ pub fn renderWorkLenses(
     if (selected) |index| {
         if (mark.selected == null or !std.mem.eql(u8, mark.selected.?, choices[index].id)) {
             try mark.select(allocator, choices[index].id);
+            wl.preview_scroll = 0;
         }
     }
     if (wl.tab == .recent) {
         return renderRecentWorkOverlay(allocator, tmp, projection, wl, roots, choices, selected, rows, cols, color, spaces);
     }
 
+    const counts = countWorkTabs(projection);
     const choice: ?store_mod.WorkEntry = if (selected) |index| choices[index] else null;
-    const wide = cols >= 88 and rows >= 16;
-    const dock: usize = if (wide or rows < 14 or choice == null) 0 else @min(9, rows - 11);
-    const split = if (wide) std.math.clamp(cols * 54 / 100, 45, 64) else cols;
-    const preview_width = if (wide) cols - split - 4 else cols -| 2;
+    if (choice == null) {
+        wl.focus = .list;
+        wl.preview_scroll = 0;
+    }
+
+    const maybe_split = workSplitWidth(cols, rows);
+    const wide = maybe_split != null;
+    const divider_width: usize = 3;
+    const footer_rows: usize = if (rows >= 6) 2 else if (rows >= 5) 1 else 0;
     const header: usize = 3;
-    const body_end = rows -| 3;
+    const body_end = rows -| footer_rows;
+    const dock: usize = if (wide or rows < 14 or choice == null) 0 else @min(9, rows -| 10);
+    const left_width = maybe_split orelse cols;
+    const preview_width = if (wide) cols -| (left_width + divider_width) else cols -| 2;
     const list_end = body_end -| dock;
     const list_height = list_end -| header;
 
@@ -1863,17 +2447,10 @@ pub fn renderWorkLenses(
     errdefer hits.deinit(allocator);
 
     if (rows > 0) {
-        try writeWorkRow(allocator, output, 0, " Work   [Active]   Recent", cols, if (color) header_bar_bg ++ pal.bold else "");
+        try renderWorkHeaderBar(allocator, tmp, output, &hits, .now, counts, cols, color, wl.input_mode == .none);
     }
     var cursor_col: ?usize = null;
     var cursor_row: ?usize = null;
-    if (rows > 1) {
-        const subhead = if (projection.need_you == 0)
-            " Nothing needs you."
-        else
-            try std.fmt.allocPrint(tmp, " {d} need you", .{projection.need_you});
-        try writeWorkRow(allocator, output, 1, subhead, cols, if (color) pal.muted else "");
-    }
     if (rows >= header) {
         const rule = try makeRuleRow(allocator, cols, color);
         allocator.free(output[2]);
@@ -1881,33 +2458,57 @@ pub fn renderWorkLenses(
     }
 
     const wall_ms = wl.wall_ms orelse projection.captured_at_ms;
-    var preview: std.ArrayList([]const u8) = .empty;
-    var preview_choice_rows: [store_mod.max_question_choices]?usize = @splat(null);
-    if ((wide or dock > 0) and choice != null) {
-        const entry = choice.?;
-        if (try side_rail.subtitle(tmp, entry, wall_ms)) |detail| {
-            try appendContext(tmp, &preview, try store_mod.sanitizePublicText(tmp, detail), preview_width);
+    const preview: ActivePreview = if ((wide or dock > 0) and choice != null)
+        try buildActivePreviewRows(tmp, choice.?, roots, spaces, wall_ms, preview_width, color)
+    else
+        .{};
+
+    const preview_total = preview.rows.items.len;
+    const avail_preview_rows: usize = if (wide) list_height else if (dock > 0) dock -| 1 else 0;
+    const has_overflow = preview_total > avail_preview_rows and avail_preview_rows >= 3;
+    const preview_viewport: usize = if (has_overflow) avail_preview_rows - 1 else avail_preview_rows;
+    const max_preview_scroll = preview_total -| preview_viewport;
+    if (wl.preview_scroll > max_preview_scroll) wl.preview_scroll = max_preview_scroll;
+
+    const preview_start_row: usize = if (wide) header else if (dock > 0) list_end + 1 else 0;
+    const preview_end_row: usize = if (wide) header + list_height else if (dock > 0) list_end + dock else 0;
+    const preview_start_col: usize = if (wide) left_width + divider_width else 0;
+    const preview_end_col: usize = if (wide or dock > 0) cols else 0;
+
+    const overflow_cue = if (has_overflow)
+        try formatPreviewOverflowLine(tmp, wl.preview_scroll, preview_viewport, preview_total, preview_width, wl.focus == .preview, color, if (wide) "" else " ")
+    else
+        null;
+
+    if (rows > 1) {
+        var sub_buf: std.ArrayList(u8) = .empty;
+        if (projection.need_you == 0) {
+            try sub_buf.appendSlice(tmp, " Nothing needs you.");
+        } else {
+            try sub_buf.print(tmp, " {d} need you", .{projection.need_you});
         }
-        try appendContext(tmp, &preview, if (entry.obligation == .answer) "Decision" else "Context", preview_width);
-        try appendContext(tmp, &preview, if (entry.context.len == 0) entry.title else entry.context, preview_width);
-        if (entry.obligation == .answer and entry.question_choices.len > 0) {
-            for (entry.question_choices, 0..) |option, opt_idx| {
-                if (opt_idx < store_mod.max_question_choices) preview_choice_rows[opt_idx] = preview.items.len;
-                const numbered = try std.fmt.allocPrint(tmp, "{d}. {s}", .{ opt_idx + 1, option });
-                try appendContext(tmp, &preview, numbered, preview_width);
-            }
+        if (projection.ambient > 0) {
+            try sub_buf.print(tmp, " · {d} in background", .{projection.ambient});
         }
-        if (entry.evidence.len > 0) try appendContext(tmp, &preview, try std.fmt.allocPrint(tmp, "Recorded evidence: {s}", .{entry.evidence}), preview_width);
-        if (entry.obligation != .answer) try appendContext(tmp, &preview, entry.next_action, preview_width);
-        try preview.append(tmp, "");
-        const scope = try recentScopeTag(tmp, entry, roots, spaces);
-        try appendContext(tmp, &preview, try std.fmt.allocPrint(tmp, "{s} · {s} / {s}", .{ scope, entry.location.describe(), entry.isolation.name() }), preview_width);
+        if (wl.focus == .preview and preview_total > 0) {
+            const first = @min(wl.preview_scroll + 1, preview_total);
+            const last = @min(wl.preview_scroll + @max(preview_viewport, 1), preview_total);
+            try sub_buf.print(tmp, " · Preview focused ({d}-{d}/{d})", .{ first, last, preview_total });
+        } else if (has_overflow) {
+            try sub_buf.appendSlice(tmp, " · Tab/→ scroll preview");
+        }
+        const sub_style = if (!color) "" else if (wl.focus == .preview) pal.entity else pal.muted;
+        try writeWorkRow(allocator, output, 1, sub_buf.items, cols, sub_style);
     }
+
+    const divider_color = if (wl.focus == .preview) pal.entity else pal.guide;
+    const divider = if (color) try std.fmt.allocPrint(tmp, "{s} │ {s}", .{ divider_color, ansi_reset }) else " │ ";
 
     for (0..list_height) |offset| {
         const index = mark.top + offset;
         const item: ?store_mod.WorkEntry = if (index < choices.len) choices[index] else null;
         const focused = selected != null and selected.? == index;
+        const reverse_row = focused and wl.focus == .list;
         const left = if (item) |entry| blk: {
             const indicator = if (focused) "›" else " ";
             if (entry.armed() or entry.overdue_ms != null) {
@@ -1925,74 +2526,150 @@ pub fn renderWorkLenses(
             });
         } else if (offset == 0 and choices.len == 0) " All clear" else "";
 
-        const style = if (!color) "" else if (focused) selected_row_bg else if (item != null and item.?.obligation == .answer) pal.number else "";
-        const left_clipped = try padOrClipRow(tmp, left, split -| 1);
+        const left_styled_raw = if (!color)
+            left
+        else if (reverse_row)
+            try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ pal.bold, left, pal.normal_weight })
+        else if (focused)
+            try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ pal.bold, left, ansi_reset })
+        else if (item != null and item.?.obligation == .answer)
+            try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ pal.number, left, ansi_reset })
+        else
+            left;
+
         if (wide) {
-            const right = if (offset < preview.items.len) preview.items[offset] else "";
-            const right_clipped = try padOrClipRow(tmp, right, preview_width);
-            const padding = try tmp.alloc(u8, split - codeshape.displayWidth(left_clipped));
-            @memset(padding, ' ');
-            const combined = try std.fmt.allocPrint(tmp, "{s}{s}{s}{s}{s} │ {s}{s}{s}{s}", .{
-                style,                         left_clipped,                                 padding,       if (color) ansi_reset else "", if (color) pal.guide else "",
-                if (color) ansi_reset else "", if (color and offset != 0) pal.muted else "", right_clipped, if (color) ansi_reset else "",
-            });
-            try writeWorkRow(allocator, output, header + offset, combined, cols, "");
-        } else try writeWorkRow(allocator, output, header + offset, left_clipped, cols, style);
+            const left_cell = try padStyledCell(tmp, left_styled_raw, left_width, if (reverse_row) selected_row_style else "", color);
+            const right_raw: []const u8 = if (has_overflow and offset == preview_viewport)
+                (overflow_cue orelse "")
+            else if (offset < preview_viewport and wl.preview_scroll + offset < preview.rows.items.len)
+                preview.rows.items[wl.preview_scroll + offset]
+            else
+                "";
+            const right_cell = try padOrClipRow(tmp, right_raw, preview_width);
+            const combined = try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ left_cell, divider, right_cell });
+            allocator.free(output[header + offset]);
+            output[header + offset] = try padOrClipRow(allocator, combined, cols);
+        } else {
+            allocator.free(output[header + offset]);
+            output[header + offset] = try padStyledCell(allocator, left_styled_raw, cols, if (reverse_row) selected_row_style else "", color);
+        }
 
         if (item != null and wl.input_mode == .none) try hits.append(allocator, .{
             .row = header + offset,
             .start_col = 0,
-            .end_col = split,
+            .end_col = left_width,
             .action = .{ .select_work_index = index },
         });
-        if (wide and wl.input_mode == .none and wl.tab != .recent) {
+        if (wide and wl.input_mode == .none and preview_start_col < cols) {
+            var added_choice_hit = false;
             if (choice) |active_entry| {
-                if (active_entry.actions.answer and active_entry.question_choices.len > 0) {
-                    for (preview_choice_rows[0..@min(active_entry.question_choices.len, store_mod.max_question_choices)], 0..) |maybe_row, opt_idx| {
-                        if (maybe_row == offset and split + 3 < cols) {
-                            try hits.append(allocator, .{
-                                .row = header + offset,
-                                .start_col = split + 3,
-                                .end_col = cols,
-                                .action = .{ .pick_choice = .{ .index = opt_idx, .guard = active_entry.guard } },
-                            });
-                            break;
-                        }
+                if (active_entry.actions.answer and offset < preview_viewport and wl.preview_scroll + offset < preview.choice_owners.items.len) {
+                    if (preview.choice_owners.items[wl.preview_scroll + offset]) |opt_idx| {
+                        try hits.append(allocator, .{
+                            .row = header + offset,
+                            .start_col = preview_start_col,
+                            .end_col = cols,
+                            .action = .{ .pick_choice = .{ .index = opt_idx, .guard = active_entry.guard } },
+                        });
+                        added_choice_hit = true;
                     }
                 }
+            }
+            if (!added_choice_hit) {
+                try hits.append(allocator, .{
+                    .row = header + offset,
+                    .start_col = preview_start_col,
+                    .end_col = cols,
+                    .action = .focus_preview,
+                });
             }
         }
     }
 
     if (dock > 0) {
-        const rule = try makeRuleRow(allocator, cols, color);
+        const dock_rule = if (color and wl.focus == .preview) blk: {
+            var rbuf: std.ArrayList(u8) = .empty;
+            try rbuf.appendSlice(allocator, pal.entity);
+            for (0..cols) |_| try rbuf.appendSlice(allocator, "─");
+            try rbuf.appendSlice(allocator, ansi_reset);
+            break :blk try rbuf.toOwnedSlice(allocator);
+        } else try makeRuleRow(allocator, cols, color);
         allocator.free(output[list_end]);
-        output[list_end] = rule;
-        for (preview.items[0..@min(dock - 1, preview.items.len)], 0..) |line, index| {
-            try writeWorkRow(allocator, output, list_end + index + 1, try std.fmt.allocPrint(tmp, " {s}", .{line}), cols, if (color and index > 0) pal.muted else "");
+        output[list_end] = dock_rule;
+
+        const dock_body = dock -| 1;
+        for (0..dock_body) |offset| {
+            const target_row = list_end + offset + 1;
+            const line_raw: []const u8 = if (has_overflow and offset == preview_viewport)
+                (overflow_cue orelse "")
+            else if (offset < preview_viewport and wl.preview_scroll + offset < preview.rows.items.len)
+                try std.fmt.allocPrint(tmp, " {s}", .{preview.rows.items[wl.preview_scroll + offset]})
+            else
+                "";
+            allocator.free(output[target_row]);
+            output[target_row] = try padOrClipRow(allocator, line_raw, cols);
+
+            if (wl.input_mode == .none) {
+                var added_choice_hit = false;
+                if (choice) |active_entry| {
+                    if (active_entry.actions.answer and offset < preview_viewport and wl.preview_scroll + offset < preview.choice_owners.items.len) {
+                        if (preview.choice_owners.items[wl.preview_scroll + offset]) |opt_idx| {
+                            try hits.append(allocator, .{
+                                .row = target_row,
+                                .start_col = 0,
+                                .end_col = cols,
+                                .action = .{ .pick_choice = .{ .index = opt_idx, .guard = active_entry.guard } },
+                            });
+                            added_choice_hit = true;
+                        }
+                    }
+                }
+                if (!added_choice_hit) {
+                    try hits.append(allocator, .{
+                        .row = target_row,
+                        .start_col = 0,
+                        .end_col = cols,
+                        .action = .focus_preview,
+                    });
+                }
+            }
         }
     }
 
-    if (rows >= 6) {
-        const ambient = if (projection.ambient > 0)
-            try std.fmt.allocPrint(tmp, " {d} in background", .{projection.ambient})
-        else
-            "";
-        try writeWorkRow(allocator, output, rows - 3, ambient, cols, if (color) pal.muted else "");
+    if (footer_rows >= 2) {
+        const banner = wl.status_banner orelse "";
+        const show_undo = can_undo and wl.input_mode == .none;
+        if (banner.len > 0 or show_undo) {
+            const toast = if (banner.len > 0 and show_undo)
+                try std.fmt.allocPrint(tmp, " {s} · u Undo", .{banner})
+            else if (banner.len > 0)
+                try std.fmt.allocPrint(tmp, " {s}", .{banner})
+            else
+                " u Undo";
+            try writeWorkRow(allocator, output, rows - 2, toast, cols, if (color) pal.muted else "");
+        } else {
+            const rule = try makeRuleRow(allocator, cols, color);
+            allocator.free(output[rows - 2]);
+            output[rows - 2] = rule;
+        }
+    }
+    if (footer_rows >= 1) {
         if (wl.input_mode != .none) {
             const label = try std.fmt.allocPrint(tmp, " {s} {s}: ", .{ if (wl.input_mode == .answer) "Answer" else "Steer", wl.target_label orelse "" });
-            const line = try inputLine(tmp, label, wl.input_buf.items, cols);
-            try writeWorkRow(allocator, output, rows - 1, line, cols, "");
+            const laid = try inputLine(tmp, label, wl.input_buf.items, wl.input_cursor, cols);
+            try writeWorkRow(allocator, output, rows - 1, laid.text, cols, "");
             cursor_row = rows;
-            cursor_col = @min(cols, codeshape.displayWidth(line) + 1);
+            cursor_col = laid.cursor_col;
         } else {
             const actions = if (choice) |entry| entry.actions else store_mod.WorkActions{};
             const choice_count = if (choice) |entry| entry.question_choices.len else 0;
-            const footer = try workActionLineWithChoices(tmp, actions, choice_count, "Enter open · p tab · Esc");
+            const tail = if (wl.focus == .preview)
+                "j/k Scroll · ←/Tab List · Enter Open · y Copy · [/] Tab · Esc"
+            else
+                "Enter Open · Tab Preview · y Copy · [/] Tab · Esc";
+            const footer = try workActionLineWithChoices(tmp, actions, choice_count, tail);
             try writeWorkRow(allocator, output, rows - 1, footer, cols, if (color) pal.inline_code else "");
         }
-        const toast = try std.fmt.allocPrint(tmp, " {s}{s}", .{ wl.status_banner orelse "", if (can_undo and wl.input_mode == .none) " · u Undo" else "" });
-        try writeWorkRow(allocator, output, rows - 2, toast, cols, if (color) pal.muted else "");
     }
 
     return .{
@@ -2002,20 +2679,51 @@ pub fn renderWorkLenses(
         .cursor_col = cursor_col,
         .total_content_lines = choices.len,
         .viewport_content_lines = list_height,
+        .preview_total_lines = preview_total,
+        .preview_viewport_lines = preview_viewport,
+        .preview_start_row = preview_start_row,
+        .preview_end_row = preview_end_row,
+        .preview_start_col = preview_start_col,
+        .preview_end_col = preview_end_col,
     };
 }
 
-fn inputLine(allocator: Allocator, label: []const u8, text: []const u8, cols: usize) Allocator.Error![]const u8 {
-    const prefix = try padOrClipRow(allocator, label, cols -| @min(cols / 3, 14) -| 1);
-    const available = cols -| codeshape.displayWidth(prefix) -| 1;
+const InputLineLayout = struct {
+    text: []u8,
+    cursor_col: usize,
+};
+
+fn inputLine(allocator: Allocator, label: []const u8, text: []const u8, raw_cursor: usize, cols: usize) Allocator.Error!InputLineLayout {
+    const safe_cols = @max(cols, 1);
+    const prefix = try padOrClipRow(allocator, label, safe_cols -| @min(safe_cols / 3, 14) -| 1);
+    const prefix_width = codeshape.displayWidth(prefix);
+    const available = @max(@as(usize, 1), safe_cols -| prefix_width -| 1);
+    const cursor = @min(raw_cursor, text.len);
+
     var start: usize = 0;
-    var width = codeshape.displayWidth(text);
-    while (start < text.len and width > available) {
-        const end = @min(text.len, start + codeshape.utf8SequenceLen(text[start]));
-        width -|= codeshape.displayWidth(text[start..end]);
+    var cursor_width = codeshape.displayWidth(text[0..cursor]);
+    while (start < cursor and cursor_width > available) {
+        const end = @min(cursor, start + codeshape.utf8SequenceLen(text[start]));
+        cursor_width -|= codeshape.displayWidth(text[start..end]);
         start = end;
     }
-    return std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, text[start..] });
+
+    var slice_end = start;
+    var visible_width: usize = 0;
+    while (slice_end < text.len) {
+        const step = codeshape.utf8SequenceLen(text[slice_end]);
+        const next_end = @min(text.len, slice_end + step);
+        const w = codeshape.displayWidth(text[slice_end..next_end]);
+        if (visible_width + w > available) break;
+        visible_width += w;
+        slice_end = next_end;
+    }
+
+    const line = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, text[start..slice_end] });
+    return .{
+        .text = line,
+        .cursor_col = @min(safe_cols, prefix_width + cursor_width + 1),
+    };
 }
 
 fn inspectorProvenance(allocator: Allocator, tr: TranscriptSnapshot, cols: usize) Allocator.Error![]u8 {
@@ -2229,35 +2937,42 @@ fn renderWakeFooterButtons(
     out_rows: [][]u8,
     hits: *std.ArrayList(OverlayHitRegion),
     entry: store_mod.WorkEntry,
+    evidence_view: bool,
     f_row: usize,
-    footer_rows: usize,
     safe_cols: usize,
+    color: bool,
 ) Allocator.Error!void {
     const buttons = side_rail.Actions.init(entry, entry.workflow.handoff_packet != null);
+    const full_tail = if (evidence_view) " · v Transcript · y Copy · Esc" else " · v Evidence · y Copy · Esc";
+    const compact_tail = " · v · Esc";
+    const tail = if (codeshape.displayWidth(full_tail) + 12 <= safe_cols) full_tail else compact_tail;
+    const tail_width = codeshape.displayWidth(tail);
+    const button_budget = safe_cols -| tail_width;
+
     var footer: std.ArrayList(u8) = .empty;
-    var row = f_row;
+    try footer.appendSlice(tmp, " ");
+    var col_cursor: usize = 1;
     for (buttons.slice()) |action| {
         const label = action.inspectorLabel();
-        if (footer.items.len > 0 and footer.items.len + label.len > safe_cols and row == f_row and footer_rows == 2) {
-            const rendered = try padOrClipRow(allocator, footer.items, safe_cols);
-            allocator.free(out_rows[row]);
-            out_rows[row] = rendered;
-            footer.clearRetainingCapacity();
-            row -= 1;
+        const label_width = codeshape.displayWidth(label);
+        const sep_len: usize = if (col_cursor > 1) 1 else 0;
+        if (col_cursor + sep_len + label_width > button_budget) continue;
+        if (sep_len > 0) {
+            try footer.append(tmp, ' ');
+            col_cursor += 1;
         }
-        const start = footer.items.len;
+        const start = col_cursor;
         try footer.appendSlice(tmp, label);
-        if (footer.items.len <= safe_cols) try hits.append(allocator, .{
-            .row = row,
+        col_cursor += label_width;
+        try hits.append(allocator, .{
+            .row = f_row,
             .start_col = start,
-            .end_col = footer.items.len,
+            .end_col = col_cursor,
             .action = .{ .wake_action = .{ .action = action, .guard = entry.guard } },
         });
-        try footer.appendSlice(tmp, " ");
     }
-    const rendered = try padOrClipRow(allocator, footer.items, safe_cols);
-    allocator.free(out_rows[row]);
-    out_rows[row] = rendered;
+    try footer.appendSlice(tmp, tail);
+    try writeWorkRow(allocator, out_rows, f_row, footer.items, safe_cols, if (color) pal.inline_code else "");
 }
 
 fn appendChoiceLines(
@@ -2317,29 +3032,12 @@ pub fn renderTranscriptPeekOverlay(
     }
 
     const back_label = if (tp.return_anchor.from_work_list) "← Back to work list" else "← Back to message";
-    {
-        var hdr: std.ArrayList(u8) = .empty;
-        defer hdr.deinit(allocator);
-        if (color) try hdr.appendSlice(allocator, header_bar_bg ++ pal.inline_code ++ pal.bold);
-        try hdr.appendSlice(allocator, back_label);
-        if (color) try hdr.appendSlice(allocator, pal.normal_weight ++ pal.muted);
-        if (maybe_tr) |tr| {
-            try hdr.print(allocator, "  ·  #{d} ", .{tr.numeric_id});
-            if (color) try hdr.appendSlice(allocator, pal.default_fg ++ pal.bold);
-            try hdr.appendSlice(allocator, tr.title);
-        } else {
-            try hdr.appendSlice(allocator, "  ·  Delegation unavailable");
-        }
-        if (color) try hdr.appendSlice(allocator, ansi_reset);
-        allocator.free(out_rows[0]);
-        out_rows[0] = try padStyledCell(allocator, hdr.items, safe_cols, if (color) header_bar_bg else "", color);
-        try hits.append(allocator, .{
-            .row = 0,
-            .start_col = 0,
-            .end_col = @min(codeshape.displayWidth(back_label), safe_cols),
-            .action = .back,
-        });
-    }
+    try hits.append(allocator, .{
+        .row = 0,
+        .start_col = 0,
+        .end_col = @min(codeshape.displayWidth(back_label), safe_cols),
+        .action = .back,
+    });
 
     if (safe_rows >= 2) {
         allocator.free(out_rows[1]);
@@ -2611,13 +3309,55 @@ pub fn renderTranscriptPeekOverlay(
 
     const max_scroll = lines.items.len -| body_height;
     if (!tp.initialized_scroll) {
-        tp.follow_bottom = if (maybe_tr) |tr| tr.workflow.handoff_packet == null else true;
+        tp.follow_bottom = if (maybe_tr) |tr| tr.state.isActive() and tr.workflow.handoff_packet == null else false;
         tp.scroll_top = if (tp.follow_bottom) max_scroll else 0;
         tp.initialized_scroll = true;
     } else if (tp.follow_bottom) {
         tp.scroll_top = max_scroll;
     } else if (tp.scroll_top > max_scroll) {
         tp.scroll_top = max_scroll;
+    }
+
+    {
+        const badge: []const u8 = if (maybe_tr != null and maybe_tr.?.state.isActive() and tp.follow_bottom and lines.items.len > 0)
+            "[FOLLOW] "
+        else if (lines.items.len > body_height and body_height > 0) blk: {
+            const first = @min(tp.scroll_top + 1, lines.items.len);
+            const last = @min(tp.scroll_top + body_height, lines.items.len);
+            const pct: usize = @min(@as(usize, 100), (last * 100) / lines.items.len);
+            break :blk try std.fmt.allocPrint(tmp, "Lines {d}-{d}/{d} ({d}%) ", .{ first, last, lines.items.len, pct });
+        } else "";
+
+        const badge_width = codeshape.displayWidth(badge);
+        const back_width = codeshape.displayWidth(back_label);
+        const show_badge = badge_width > 0 and safe_cols >= back_width + badge_width + 6;
+        const left_budget = if (show_badge) safe_cols -| (badge_width + 2) else safe_cols;
+
+        var left_hdr: std.ArrayList(u8) = .empty;
+        if (color) try left_hdr.appendSlice(tmp, pal.bold);
+        try left_hdr.appendSlice(tmp, back_label);
+        if (color) try left_hdr.appendSlice(tmp, pal.normal_weight);
+        if (maybe_tr) |tr| {
+            try left_hdr.print(tmp, "  ·  #{d} ", .{tr.numeric_id});
+            if (color) try left_hdr.appendSlice(tmp, pal.bold);
+            try left_hdr.appendSlice(tmp, tr.title);
+            if (color) try left_hdr.appendSlice(tmp, pal.normal_weight);
+        } else {
+            try left_hdr.appendSlice(tmp, "  ·  Delegation unavailable");
+        }
+
+        const clipped_left = try padOrClipRow(tmp, left_hdr.items, left_budget);
+        var full_hdr: std.ArrayList(u8) = .empty;
+        try full_hdr.appendSlice(tmp, clipped_left);
+        if (show_badge) {
+            const left_vis = codeshape.displayWidth(clipped_left);
+            const gap = safe_cols -| (left_vis + badge_width);
+            if (gap > 0) try full_hdr.appendNTimes(tmp, ' ', gap);
+            try full_hdr.appendSlice(tmp, badge);
+        }
+
+        allocator.free(out_rows[0]);
+        out_rows[0] = try padStyledCell(allocator, full_hdr.items, safe_cols, if (color) header_bar_style else "", color);
     }
 
     if (body_height > 0) {
@@ -2649,8 +3389,9 @@ pub fn renderTranscriptPeekOverlay(
     var cursor_col: ?usize = null;
     if (footer_rows >= 2) {
         allocator.free(out_rows[safe_rows - 2]);
-        out_rows[safe_rows - 2] = if (tp.status_banner != null)
-            try padOrClipRow(allocator, tp.status_banner.?, safe_cols)
+        const banner = tp.status_banner orelse "";
+        out_rows[safe_rows - 2] = if (banner.len > 0)
+            try padOrClipRow(allocator, banner, safe_cols)
         else
             try makeRuleRow(allocator, safe_cols, color);
     }
@@ -2658,19 +3399,19 @@ pub fn renderTranscriptPeekOverlay(
         const f_row = safe_rows - 1;
         if (tp.input_mode != .none) {
             const label = try std.fmt.allocPrint(tmp, "{s} {s}: ", .{ if (tp.input_mode == .answer) "Answer" else "Steer", tp.target_label orelse tp.delegation_id });
-            const line = try inputLine(tmp, label, tp.input_buf.items, safe_cols);
-            const rendered = try padOrClipRow(allocator, line, safe_cols);
+            const laid = try inputLine(tmp, label, tp.input_buf.items, tp.input_cursor, safe_cols);
+            const rendered = try padOrClipRow(allocator, laid.text, safe_cols);
             allocator.free(out_rows[f_row]);
             out_rows[f_row] = rendered;
             cursor_row = f_row + 1;
-            cursor_col = @min(codeshape.displayWidth(line) + 1, safe_cols);
+            cursor_col = laid.cursor_col;
         } else {
             const actions = if (tp.work_read_only) store_mod.WorkActions{} else if (tp.work_entry) |entry| entry.actions else store_mod.WorkActions{};
             if (tp.work_entry != null and (actions.run_now or actions.snooze or actions.cancel or actions.drop)) {
-                try renderWakeFooterButtons(allocator, tmp, out_rows, &hits, tp.work_entry.?, f_row, footer_rows, safe_cols);
+                try renderWakeFooterButtons(allocator, tmp, out_rows, &hits, tp.work_entry.?, tp.evidence_view, f_row, safe_cols, color);
             } else {
                 const choice_count = if (tp.work_entry) |entry| entry.question_choices.len else 0;
-                const footer = try workActionLineWithChoices(allocator, actions, choice_count, if (tp.evidence_view) "v Transcript · Esc back" else "v Evidence · Esc back");
+                const footer = try workActionLineWithChoices(allocator, actions, choice_count, if (tp.evidence_view) "v Transcript · y Copy · Esc back" else "v Evidence · y Copy · Esc back");
                 defer allocator.free(footer);
                 try writeWorkRow(allocator, out_rows, f_row, footer, safe_cols, if (color) pal.inline_code else "");
             }
@@ -2920,8 +3661,10 @@ test "Work docks the selected decision below at 56 columns and beside it at 88 w
             defer rendered.deinit(allocator);
             for (rendered.rows) |row| try std.testing.expect(codeshape.displayWidth(row) <= cols);
             try std.testing.expect(std.mem.indexOf(u8, rendered.rows[3], "Answer #1") != null);
-            const preview_row: usize = if (cols < 88) 16 else 4;
-            try std.testing.expect(std.mem.indexOf(u8, rendered.rows[preview_row], "Keep v1 opt-in?") != null);
+            const preview_row: usize = if (cols < 88) 17 else 4;
+            const preview_plain = try codeshape.stripAnsi(allocator, rendered.rows[preview_row]);
+            defer allocator.free(preview_plain);
+            try std.testing.expect(std.mem.indexOf(u8, preview_plain, "Keep v1 opt-in?") != null);
         }
     }
 }
@@ -3387,4 +4130,178 @@ test "Work list and inspector render numbered quick-pick choices with WorkGuard 
     for (ro_overlay.hits) |hit| {
         try std.testing.expect(hit.action != .pick_choice);
     }
+}
+
+test "Work overlay uses theme-safe contrast, full-width clickable tabs, and unified 88x14 split" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const active = try store.createJob(.{ .title = "Active job", .goal = "Do active work" });
+    defer active.deinit(allocator);
+    const recent = try store.createJob(.{ .title = "Finished job", .goal = "Do recent work" });
+    defer recent.deinit(allocator);
+    const claimed_active = (try store.claimNextQueued()).?;
+    defer claimed_active.deinit(allocator);
+    const claimed_recent = (try store.claimNextQueued()).?;
+    defer claimed_recent.deinit(allocator);
+    _ = try store.applyStepOutcome(claimed_recent.id, claimed_recent.rev, .{ .finish = "Done cleanly." });
+
+    var proj = try store.workProjection();
+    defer proj.deinit();
+
+    for ([_]WorkTab{ .now, .recent }) |tab| {
+        var wl = WorkListState{ .tab = tab };
+        defer wl.deinit(allocator);
+        const rendered = try renderWorkLenses(allocator, proj, &wl, &.{}, 14, 88, true, false, .{});
+        defer rendered.deinit(allocator);
+
+        for (rendered.rows) |row| {
+            try std.testing.expect(std.mem.indexOf(u8, row, "\x1b[48;2;") == null);
+            try std.testing.expect(codeshape.displayWidth(row) <= 88);
+        }
+        try std.testing.expectEqual(@as(usize, 88), codeshape.displayWidth(rendered.rows[0]));
+        const plain_hdr = try codeshape.stripAnsi(allocator, rendered.rows[0]);
+        defer allocator.free(plain_hdr);
+        try std.testing.expect(std.mem.indexOf(u8, plain_hdr, "Active (1)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, plain_hdr, "Recent (1)") != null);
+
+        var saw_active_hit = false;
+        var saw_recent_hit = false;
+        var saw_focus_preview_hit = false;
+        for (rendered.hits) |hit| {
+            switch (hit.action) {
+                .select_tab => |t| {
+                    if (t == .now) saw_active_hit = true;
+                    if (t == .recent) saw_recent_hit = true;
+                },
+                .focus_preview => saw_focus_preview_hit = true,
+                else => {},
+            }
+        }
+        try std.testing.expect(saw_active_hit);
+        try std.testing.expect(saw_recent_hit);
+        try std.testing.expect(saw_focus_preview_hit);
+
+        const plain_body = try codeshape.stripAnsi(allocator, rendered.rows[3]);
+        defer allocator.free(plain_body);
+        try std.testing.expect(std.mem.indexOf(u8, plain_body, " │ ") != null);
+    }
+}
+
+test "Active Decisions stay un-dimmed and expose clickable choice hits in narrow bottom dock" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const ref = try store.createJob(.{ .title = "Token store choice", .goal = "Choose token store" });
+    defer ref.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(claimed.id, claimed.rev, .{
+        .question_with_choices = .{
+            .text = "Which token store should local dev sessions use?",
+            .choices = &.{ "OS Keychain", "Encrypted SQLite", "In-memory" },
+        },
+    });
+
+    var proj = try store.workProjection();
+    defer proj.deinit();
+    var wl = WorkListState{ .tab = .now };
+    defer wl.deinit(allocator);
+
+    const narrow = try renderWorkLenses(allocator, proj, &wl, &.{}, 20, 64, true, false, .{});
+    defer narrow.deinit(allocator);
+
+    var pick_hits: usize = 0;
+    for (narrow.hits) |hit| {
+        if (hit.action == .pick_choice) pick_hits += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), pick_hits);
+
+    var saw_choice_styled = false;
+    for (narrow.rows) |row| {
+        const plain = try codeshape.stripAnsi(allocator, row);
+        defer allocator.free(plain);
+        if (std.mem.indexOf(u8, plain, "1. OS Keychain") != null) {
+            try std.testing.expect(std.mem.indexOf(u8, row, pal.muted) == null);
+            try std.testing.expect(std.mem.indexOf(u8, row, pal.number) != null);
+            saw_choice_styled = true;
+        }
+    }
+    try std.testing.expect(saw_choice_styled);
+}
+
+test "TranscriptPeek opens finished tasks at top, running tasks at bottom, and wake footer preserves v/Esc and status banner" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    var long_body: std.ArrayList(u8) = .empty;
+    defer long_body.deinit(allocator);
+    for (1..35) |line_no| {
+        try long_body.print(allocator, "Line {d}: detailed diagnostic output entry\n", .{line_no});
+    }
+
+    const done_ref = try store.createJob(.{ .title = "Long finished task", .goal = "Produce output" });
+    defer done_ref.deinit(allocator);
+    const done_claimed = (try store.claimNextQueued()).?;
+    defer done_claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(done_claimed.id, done_claimed.rev, .{ .finish = long_body.items });
+    const done_tr = (try store.snapshotTranscript(done_ref.id)).?;
+    defer done_tr.deinit(allocator);
+
+    var done_tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, done_ref.id) };
+    defer done_tp.deinit(allocator);
+    const done_overlay = try renderTranscriptPeekOverlay(allocator, done_tr, &done_tp, 14, 80, false);
+    defer done_overlay.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), done_tp.scroll_top);
+    try std.testing.expect(!done_tp.follow_bottom);
+    try std.testing.expect(std.mem.indexOf(u8, done_overlay.rows[0], "Lines 1-") != null);
+
+    const run_ref = try store.createJob(.{ .title = "Long running task", .goal = "Keep streaming" });
+    defer run_ref.deinit(allocator);
+    const run_claimed = (try store.claimNextQueued()).?;
+    defer run_claimed.deinit(allocator);
+    for (1..25) |step| {
+        const msg = try std.fmt.allocPrint(allocator, "Progress step {d}", .{step});
+        defer allocator.free(msg);
+        _ = try store.appendEvent(run_ref.id, .progress, msg);
+    }
+    const run_tr = (try store.snapshotTranscript(run_ref.id)).?;
+    defer run_tr.deinit(allocator);
+    var run_tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, run_ref.id) };
+    defer run_tp.deinit(allocator);
+    const run_overlay = try renderTranscriptPeekOverlay(allocator, run_tr, &run_tp, 14, 80, false);
+    defer run_overlay.deinit(allocator);
+    try std.testing.expect(run_tp.follow_bottom);
+    try std.testing.expect(run_tp.scroll_top > 0);
+    try std.testing.expect(std.mem.indexOf(u8, run_overlay.rows[0], "[FOLLOW]") != null);
+
+    const wake_ref = try store.createJob(.{
+        .title = "Check staging alerts",
+        .goal = "Check staging alerts",
+        .workflow = .{ .wake = .{ .trigger = .{ .run_after_ms = 50_000 } } },
+    });
+    defer wake_ref.deinit(allocator);
+    var proj = try store.workProjection();
+    defer proj.deinit();
+    const wake_entry = proj.find(wake_ref.id).?;
+    const wake_tr = (try store.snapshotTranscript(wake_ref.id)).?;
+    defer wake_tr.deinit(allocator);
+
+    var wake_tp = TranscriptPeekState{
+        .delegation_id = try allocator.dupe(u8, wake_ref.id),
+        .work_entry = wake_entry,
+    };
+    defer wake_tp.deinit(allocator);
+    try wake_tp.setStatusBanner(allocator, "Not run: lineage limit reached.");
+    const wake_overlay = try renderTranscriptPeekOverlay(allocator, wake_tr, &wake_tp, 14, 52, false);
+    defer wake_overlay.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, wake_overlay.rows[12], "Not run: lineage limit reached.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wake_overlay.rows[13], "v") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wake_overlay.rows[13], "Esc") != null);
 }

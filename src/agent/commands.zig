@@ -331,7 +331,7 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .recap, .args = "[space | global]", .description = "Summarize where you left off for an area, project, or globally" },
     .{ .name = .wake, .args = "<duration|time> <goal> | list | now | snooze | watch | drop", .description = "Schedule or manage wakes", .assistant_only = true },
     .{ .name = .handoff, .args = "<goal>", .description = "Schedule an immediate fresh-context handoff", .assistant_only = true },
-    .{ .name = .work, .description = "Open the grouped delegation work list (Ctrl+W)", .assistant_only = true },
+    .{ .name = .work, .description = "Open the grouped delegation work list (Ctrl+T)", .assistant_only = true },
     .{ .name = .open, .args = "<#N|id>", .description = "Inspect a delegation or wake packet", .assistant_only = true },
     .{ .name = .steer, .args = "<#N|id> <instruction>", .description = "Revise an armed wake or steer a delegation", .assistant_only = true },
     .{ .name = .answer, .args = "<#N|id> <response>", .description = "Answer a pending decision/approval on a delegation", .assistant_only = true },
@@ -372,7 +372,7 @@ fn commandHelp(comptime assistant: bool) []const u8 {
         \\  / at start, Up / Down, Tab / Enter       Pick a command; Tab completes, Enter runs it
         \\  Up / Down, Ctrl+P / Ctrl+N               Browse prompt history (or move across prompt lines)
         \\  End / Option+Down / click separator      Jump to bottom and follow live output
-        \\  Ctrl+W / click Work row                  Open delegation work list (Assistant mode)
+        \\  Ctrl+T / click Work row                  Open delegation work list (Assistant mode)
         \\  Ctrl+B                                   Pin or collapse the Work rail (Assistant mode)
         \\  Alt+N / Alt+P, Enter                     Focus and open inline delegation links
         \\  Ctrl+D                                   Deepen current prompt in a forked read-only turn

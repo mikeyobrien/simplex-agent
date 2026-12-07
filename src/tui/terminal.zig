@@ -493,6 +493,7 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         if (std.mem.eql(u8, params, "27;5;103") or std.mem.eql(u8, params, "27;5;71")) return .open_editor;
         if (std.mem.eql(u8, params, "27;5;122") or std.mem.eql(u8, params, "27;5;90")) return .undo_deepen;
         if (std.mem.eql(u8, params, "27;5;111") or std.mem.eql(u8, params, "27;5;79")) return .toggle_tools;
+        if (std.mem.eql(u8, params, "27;5;116") or std.mem.eql(u8, params, "27;5;84")) return .open_work_list;
         return null;
     }
 
@@ -603,6 +604,7 @@ fn parseCsiUEvent(params: []const u8) ?Event {
     if (has_ctrl and (codepoint == 'n' or codepoint == 'N')) return .cursor_down;
     if (has_ctrl and (codepoint == 'o' or codepoint == 'O')) return .toggle_tools;
     if (has_ctrl and (codepoint == 'p' or codepoint == 'P')) return .cursor_up;
+    if (has_ctrl and (codepoint == 't' or codepoint == 'T')) return if (repeat) null else .open_work_list;
     if (has_ctrl and (codepoint == 'u' or codepoint == 'U')) return .kill_line;
     if (has_ctrl and (codepoint == 'w' or codepoint == 'W')) return .delete_word;
     if (has_alt and !has_ctrl and !has_super and (codepoint == key.backspace_del or codepoint == key.backspace_bs)) return .delete_word_backward;
@@ -956,4 +958,24 @@ test "Alt+Backspace decodes to delete_word_backward across escape bytes, CSI-u, 
     try std.testing.expectEqual(Event.delete_word_backward, parseCsiEvent("8;3", 'u').?);
     try std.testing.expectEqual(Event.delete_word_backward, parseCsiEvent("27;3;127", '~').?);
     try std.testing.expectEqual(Event.delete_word_backward, parseCsiEvent("27;3;8", '~').?);
+}
+
+test "Ctrl+T decodes to open_work_list across raw byte, CSI-u, and modifyOtherKeys" {
+    var raw_term = Terminal{
+        .stdin_fd = -1,
+        .saved_termios = null,
+        .resize_watcher = .{},
+        .last_window = .{},
+    };
+    raw_term.input.data[0] = key.ctrl_t;
+    raw_term.input.end = 1;
+    try std.testing.expectEqual(Event.open_work_list, raw_term.tryNextBufferedEvent().?);
+
+    try std.testing.expectEqual(Event.open_work_list, parseCsiEvent("116;5", 'u').?);
+    try std.testing.expectEqual(Event.open_work_list, parseCsiEvent("84;5", 'u').?);
+    try std.testing.expectEqual(Event.open_work_list, parseCsiEvent("116;5:1", 'u').?);
+    try std.testing.expect(parseCsiEvent("116;5:2", 'u') == null);
+    try std.testing.expect(parseCsiEvent("116;5:3", 'u') == null);
+    try std.testing.expectEqual(Event.open_work_list, parseCsiEvent("27;5;116", '~').?);
+    try std.testing.expectEqual(Event.open_work_list, parseCsiEvent("27;5;84", '~').?);
 }

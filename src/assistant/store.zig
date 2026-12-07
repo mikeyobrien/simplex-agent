@@ -3625,10 +3625,10 @@ pub const Store = struct {
             if (clipped.len > 0) try out.print(self.allocator, " — {s}", .{clipped});
         }
         if (digest.overdue_wakes > 0) {
-            try out.appendSlice(self.allocator, "\nPress Ctrl+W to inspect overdue wakes and choose Run now, Snooze, or Drop.");
+            try out.appendSlice(self.allocator, "\nPress Ctrl+T to inspect overdue wakes and choose Run now, Snooze, or Drop.");
         }
         if (digest.needs_you > digest.overdue_wakes) {
-            try out.appendSlice(self.allocator, "\nReply with /answer #<number> <decision>, or press Ctrl+W to inspect.");
+            try out.appendSlice(self.allocator, "\nReply with /answer #<number> <decision>, or press Ctrl+T to inspect.");
         }
         digest.text = try out.toOwnedSlice(self.allocator);
         return digest;

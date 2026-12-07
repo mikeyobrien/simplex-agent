@@ -55,7 +55,7 @@ Try asking **“How do I run the tests in this repository?”** Expand a tool ru
 
 ## Working across repositories
 
-Run `simplex-agent assistant` to open Assistant Mode. For example, ask **“Update the install guide in a separate worktree while I review the release notes.”** Open **Work** (`Ctrl+W`) to inspect progress, steer a task, or answer a worker’s question without leaving the conversation.
+Run `simplex-agent assistant` to open Assistant Mode. For example, ask **“Update the install guide in a separate worktree while I review the release notes.”** Open **Work** (`Ctrl+T`) to inspect progress, steer a task, or answer a worker’s question without leaving the conversation.
 
 - **Spaces** give project directories names so you can delegate to a repository without changing directories. Use `/space` to manage them and `/spaces` to list them.
 - **Isolation** lets you choose where a worker operates: use a shared checkout for direct edits, read-only mode for inspection, or a Git worktree to keep changes out of your current checkout. Use a configured container or remote SSH profile when the worker should run elsewhere. A worktree separates Git changes; it is not a security sandbox.

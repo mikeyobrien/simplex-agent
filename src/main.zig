@@ -222,6 +222,7 @@ const Runtime = struct {
     deepen: better_prompt_mod.DeepenWorker = .{},
     screen: *Screen,
     clipboard_images: clipboard_mod.Reader = .{},
+    clipboard_writer: clipboard_mod.Writer = .{},
     window: app_mod.Window,
     last_spinner_ms: i64,
     exit_armed_until_ms: ?i64 = null,
@@ -416,20 +417,20 @@ const Runtime = struct {
         };
         if (disarms_exit and self.disarmExit()) outcome.dirty = true;
 
+        if (self.app.hasOverlay() and try self.handleOverlayEvent(event, &outcome)) {
+            return outcome;
+        }
         if (event == .toggle_work_rail) {
             outcome.dirty = self.app.toggleWorkRail(self.window) or outcome.dirty;
             return outcome;
         }
-        if (event == .escape and !self.app.hasOverlay() and self.app.closeWorkDrawer(self.window)) {
+        if (event == .escape and self.app.closeWorkDrawer(self.window)) {
             outcome.dirty = true;
             return outcome;
         }
         if (event == .escape and self.app.hasVisibleSlashMenu(self.window)) {
             _ = self.app.dismissSlashMenu();
             outcome.dirty = true;
-            return outcome;
-        }
-        if (self.app.hasOverlay() and try self.handleOverlayEvent(event, &outcome)) {
             return outcome;
         }
 
@@ -457,8 +458,7 @@ const Runtime = struct {
             .undo_deepen => if (!self.deepen.isBusy() and self.app.undoDeepen()) {
                 outcome.dirty = true;
             },
-            .open_work_list => if (self.assistant_runner != null) {
-                try self.refreshPlacesFromDisk();
+            .open_work_list => if (self.assistant_runner != null or self.app.isAssistant()) {
                 try self.refreshPlacesFromDisk();
                 try self.app.openWorkList(self.window);
                 outcome.dirty = true;
@@ -483,16 +483,7 @@ const Runtime = struct {
             .delete_forward => if (!self.deepen.isBusy() and self.app.deleteForward()) {
                 outcome.dirty = true;
             },
-            .delete_word => {
-                if (self.app.isAssistant()) {
-                    try self.refreshPlacesFromDisk();
-                    try self.app.openWorkList(self.window);
-                    outcome.dirty = true;
-                } else if (!self.deepen.isBusy() and self.app.deleteWordBackward()) {
-                    outcome.dirty = true;
-                }
-            },
-            .delete_word_backward => if (!self.deepen.isBusy() and self.app.deleteWordBackward()) {
+            .delete_word, .delete_word_backward => if (!self.deepen.isBusy() and self.app.deleteWordBackward()) {
                 outcome.dirty = true;
             },
             .kill_line => if (!self.deepen.isBusy() and self.app.killToLineStart()) {
@@ -687,74 +678,19 @@ const Runtime = struct {
 
     fn applyOverlayKey(self: *Runtime, key: app_mod.OverlayKey, outcome: *LoopOutcome) !void {
         const res = try self.app.handleOverlayKey(self.window, key);
+        flushPendingYank(self);
         if (res.mutated_store) {
             if (self.assistant_runner) |runner| runner.signalWake();
         }
         if (res.dirty) outcome.dirty = true;
     }
 
+    fn handleOverlayMouse(self: *Runtime, mouse: terminal_mod.MouseEvent, outcome: *LoopOutcome) void {
+        self.handleMouse(mouse, outcome);
+    }
+
     fn handleOverlayEvent(self: *Runtime, event: terminal_mod.Event, outcome: *LoopOutcome) !bool {
-        if (self.app.expireWorkUndo(self.nowMs())) outcome.dirty = true;
-        switch (event) {
-            .paste_start => {
-                self.overlay_paste = true;
-                return true;
-            },
-            .paste_end => {
-                self.overlay_paste = false;
-                return true;
-            },
-            .wake, .tick, .resized, .mouse => return false,
-            .wheel => |wheel| {
-                const delta = if (wheel.direction == .up_wheel) -wheel_scroll_lines else wheel_scroll_lines;
-                if (self.app.handleOverlayScroll(self.window, delta)) outcome.dirty = true;
-                return true;
-            },
-            .scroll => |direction| {
-                switch (direction) {
-                    .top => try self.applyOverlayKey(.top, outcome),
-                    .bottom => try self.applyOverlayKey(.bottom, outcome),
-                    else => {
-                        const delta: isize = switch (direction) {
-                            .up_line => -1,
-                            .down_line => 1,
-                            .up_wheel => -wheel_scroll_lines,
-                            .down_wheel => wheel_scroll_lines,
-                            .up_page => -6,
-                            .down_page => 6,
-                            .top, .bottom => unreachable,
-                        };
-                        if (self.app.handleOverlayScroll(self.window, delta)) outcome.dirty = true;
-                    },
-                }
-                return true;
-            },
-            .escape, .submit, .backspace, .cursor_up, .cursor_down => {
-                const key: app_mod.OverlayKey = switch (event) {
-                    .escape => .escape,
-                    .submit => .enter,
-                    .backspace => .backspace,
-                    .cursor_up => .up,
-                    .cursor_down => .down,
-                    else => unreachable,
-                };
-                try self.applyOverlayKey(key, outcome);
-                return true;
-            },
-            .char, .tab, .repeated_work_key => {
-                if ((self.overlay_paste or event == .repeated_work_key) and !self.app.overlayAcceptsText()) return true;
-                try self.applyOverlayKey(.{ .char = eventByte(event).? }, outcome);
-                return true;
-            },
-            .open_work_list, .delete_word => {
-                try self.refreshPlacesFromDisk();
-                try self.refreshPlacesFromDisk();
-                try self.app.openWorkList(self.window);
-                outcome.dirty = true;
-                return true;
-            },
-            else => return true,
-        }
+        return dispatchOverlayEvent(self, event, outcome);
     }
 
     fn handleCtrlC(self: *Runtime, outcome: *LoopOutcome) !void {
@@ -1040,9 +976,9 @@ const Runtime = struct {
                     for (entry.question_choices, 0..) |choice, idx| {
                         try buf.print(self.allocator, "\n  {d}. {s}", .{ idx + 1, choice });
                     }
-                    try buf.print(self.allocator, "\nPress Ctrl+W to quick-pick or reply: /answer #{d} <your decision>", .{entry.numeric_id});
+                    try buf.print(self.allocator, "\nPress Ctrl+T to quick-pick or reply: /answer #{d} <your decision>", .{entry.numeric_id});
                     break :blk try buf.toOwnedSlice(self.allocator);
-                } else try std.fmt.allocPrint(self.allocator, "Work #{d} · {s} · {s}\n{s}\nPress Ctrl+W to inspect.", .{
+                } else try std.fmt.allocPrint(self.allocator, "Work #{d} · {s} · {s}\n{s}\nPress Ctrl+T to inspect.", .{
                     entry.numeric_id, entry.title, if (entry.obligation == .review) "ready for review" else if (entry.obligation != null or entry.guard.state == .needs_you) entry.guard.state.shortLabel() else "wake fired", entry.context,
                 });
                 defer self.allocator.free(notice);
@@ -2566,6 +2502,154 @@ fn runAssistantDaemonCommand(
     return 0;
 }
 
+fn flushPendingYank(runtime: anytype) void {
+    const text = runtime.app.takePendingYank() orelse return;
+    defer runtime.allocator.free(text);
+    _ = runtime.clipboard_writer.copy(runtime.allocator, runtime.io, text) catch false;
+    if (runtime.terminal != null) {
+        if (clipboard_mod.formatOsc52(runtime.allocator, text)) |osc52| {
+            defer runtime.allocator.free(osc52);
+            std.Io.File.stdout().writeStreamingAll(runtime.io, osc52) catch {};
+        } else |_| {}
+    }
+}
+
+fn dispatchOverlayEvent(runtime: anytype, event: terminal_mod.Event, outcome: *LoopOutcome) !bool {
+    if (runtime.app.expireWorkUndo(runtime.nowMs())) outcome.dirty = true;
+    switch (event) {
+        .paste_start => {
+            runtime.overlay_paste = true;
+            return true;
+        },
+        .paste_end => {
+            runtime.overlay_paste = false;
+            return true;
+        },
+        .wake, .tick, .resized => return false,
+        .mouse => |mouse| {
+            runtime.handleOverlayMouse(mouse, outcome);
+            return true;
+        },
+        .wheel => |wheel| {
+            const delta = if (wheel.direction == .up_wheel) -wheel_scroll_lines else wheel_scroll_lines;
+            if (runtime.app.handleOverlayScrollAt(runtime.window, delta, wheel.row, wheel.col)) outcome.dirty = true;
+            return true;
+        },
+        .scroll => |direction| {
+            const key: app_mod.OverlayKey = switch (direction) {
+                .up_line, .up_wheel => .up,
+                .down_line, .down_wheel => .down,
+                .up_page => .page_up,
+                .down_page => .page_down,
+                .top => .top,
+                .bottom => .bottom,
+            };
+            try runtime.applyOverlayKey(key, outcome);
+            return true;
+        },
+        .ctrl_c => {
+            if (runtime.app.overlayAcceptsText()) {
+                try runtime.applyOverlayKey(.escape, outcome);
+            } else if (runtime.app.closeOverlay(runtime.window)) {
+                outcome.dirty = true;
+            }
+            return true;
+        },
+        .open_work_list => {
+            if (runtime.app.overlayAcceptsText()) return true;
+            if (runtime.app.overlay == .work_list) {
+                if (runtime.app.closeOverlay(runtime.window)) outcome.dirty = true;
+            } else {
+                try runtime.refreshPlacesFromDisk();
+                try runtime.app.openWorkList(runtime.window);
+                outcome.dirty = true;
+            }
+            return true;
+        },
+        .delete_word, .delete_word_backward => {
+            if (runtime.app.overlayAcceptsText()) {
+                try runtime.applyOverlayKey(.delete_word, outcome);
+            }
+            return true;
+        },
+        .delete_forward => {
+            if (runtime.app.overlayAcceptsText()) {
+                try runtime.applyOverlayKey(.delete_forward, outcome);
+            }
+            return true;
+        },
+        .kill_line => {
+            if (runtime.app.overlayAcceptsText()) {
+                try runtime.applyOverlayKey(.kill_line, outcome);
+            }
+            return true;
+        },
+        .cursor_left => {
+            try runtime.applyOverlayKey(.left, outcome);
+            return true;
+        },
+        .cursor_right => {
+            try runtime.applyOverlayKey(.right, outcome);
+            return true;
+        },
+        .cursor_home => {
+            try runtime.applyOverlayKey(.top, outcome);
+            return true;
+        },
+        .cursor_end => {
+            try runtime.applyOverlayKey(.bottom, outcome);
+            return true;
+        },
+        .tab => {
+            if (runtime.overlay_paste and runtime.app.overlayAcceptsText()) {
+                if (try runtime.app.pasteOverlayDraftText(runtime.window, "\t")) outcome.dirty = true;
+            } else if (!runtime.overlay_paste and !runtime.app.overlayAcceptsText()) {
+                try runtime.applyOverlayKey(.tab, outcome);
+            }
+            return true;
+        },
+        .paste_clipboard => {
+            if (runtime.app.overlayAcceptsText()) {
+                if (clipboard_mod.readText(runtime.allocator, runtime.io, 8192)) |pasted| {
+                    defer runtime.allocator.free(pasted);
+                    if (try runtime.app.pasteOverlayDraftText(runtime.window, pasted)) outcome.dirty = true;
+                }
+            }
+            return true;
+        },
+        .escape, .submit, .backspace, .cursor_up, .cursor_down => {
+            if (event == .submit and runtime.overlay_paste and runtime.app.overlayAcceptsText()) {
+                if (try runtime.app.pasteOverlayDraftText(runtime.window, "\n")) outcome.dirty = true;
+                return true;
+            }
+            const key: app_mod.OverlayKey = switch (event) {
+                .escape => .escape,
+                .submit => .enter,
+                .backspace => .backspace,
+                .cursor_up => .up,
+                .cursor_down => .down,
+                else => unreachable,
+            };
+            try runtime.applyOverlayKey(key, outcome);
+            return true;
+        },
+        .char, .repeated_work_key => {
+            if ((runtime.overlay_paste or event == .repeated_work_key) and !runtime.app.overlayAcceptsText()) return true;
+            if (eventByte(event)) |byte| {
+                if (runtime.overlay_paste and runtime.app.overlayAcceptsText()) {
+                    const slice = [1]u8{byte};
+                    if (try runtime.app.pasteOverlayDraftText(runtime.window, &slice)) outcome.dirty = true;
+                } else {
+                    try runtime.applyOverlayKey(.{ .char = byte }, outcome);
+                }
+            }
+            return true;
+        },
+        .toggle_work_rail => return true,
+        else => return true,
+    }
+}
+
 const AttachedRuntime = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2579,8 +2663,10 @@ const AttachedRuntime = struct {
     launch_cwd: []const u8,
     prompt_history_path: ?[]const u8 = null,
     terminal: ?*Terminal = null,
+    clipboard_writer: clipboard_mod.Writer = .{},
     exit_armed_at_ms: ?i64 = null,
     last_spinner_ms: i64 = 0,
+    overlay_paste: bool = false,
     disconnected: bool = false,
 
     fn nowMs(self: *const AttachedRuntime) i64 {
@@ -2675,6 +2761,7 @@ const AttachedRuntime = struct {
 
     fn applyOverlayKey(self: *AttachedRuntime, key: app_mod.OverlayKey, outcome: *LoopOutcome) !void {
         const res = try self.app.handleOverlayKey(self.window, key);
+        flushPendingYank(self);
         if (res.dirty) outcome.dirty = true;
         if (res.mutated_store) {
             _ = self.observer_store.refreshObserver() catch false;
@@ -2682,72 +2769,14 @@ const AttachedRuntime = struct {
         }
     }
 
-    fn handleOverlayEvent(self: *AttachedRuntime, event: terminal_mod.Event, outcome: *LoopOutcome) !bool {
-        switch (event) {
-            .wake, .tick, .resized => return false,
-            .ctrl_c => {
-                if (self.app.closeOverlay(self.window)) outcome.dirty = true;
-                return true;
-            },
-            .escape => {
-                try self.applyOverlayKey(.escape, outcome);
-                return true;
-            },
-            .submit => {
-                try self.applyOverlayKey(.enter, outcome);
-                return true;
-            },
-            .backspace => {
-                try self.applyOverlayKey(.backspace, outcome);
-                return true;
-            },
-            .cursor_up => {
-                try self.applyOverlayKey(.up, outcome);
-                return true;
-            },
-            .cursor_down => {
-                try self.applyOverlayKey(.down, outcome);
-                return true;
-            },
-            .scroll => |dir| {
-                const key: app_mod.OverlayKey = switch (dir) {
-                    .up_line, .up_wheel => .up,
-                    .down_line, .down_wheel => .down,
-                    .up_page => .page_up,
-                    .down_page => .page_down,
-                    .top => .top,
-                    .bottom => .bottom,
-                };
-                try self.applyOverlayKey(key, outcome);
-                return true;
-            },
-            .wheel => |wheel| {
-                const delta = if (wheel.direction == .up_wheel) -wheel_scroll_lines else wheel_scroll_lines;
-                if (self.app.handleOverlayScroll(self.window, delta)) outcome.dirty = true;
-                return true;
-            },
-            .mouse => |mouse| {
-                if (self.app.handleMouseAt(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col, self.nowMs())) {
-                    outcome.dirty = true;
-                }
-                return true;
-            },
-            .char, .tab, .repeated_work_key => {
-                if (eventByte(event)) |byte| try self.applyOverlayKey(.{ .char = byte }, outcome);
-                return true;
-            },
-            .open_work_list, .delete_word => {
-                if (self.app.overlay == .work_list) {
-                    if (self.app.closeOverlay(self.window)) outcome.dirty = true;
-                } else {
-                    try self.refreshPlacesFromDisk();
-                    try self.app.openWorkList(self.window);
-                    outcome.dirty = true;
-                }
-                return true;
-            },
-            else => return true,
+    fn handleOverlayMouse(self: *AttachedRuntime, mouse: terminal_mod.MouseEvent, outcome: *LoopOutcome) void {
+        if (self.app.handleMouseAt(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col, self.nowMs())) {
+            outcome.dirty = true;
         }
+    }
+
+    fn handleOverlayEvent(self: *AttachedRuntime, event: terminal_mod.Event, outcome: *LoopOutcome) !bool {
+        return dispatchOverlayEvent(self, event, outcome);
     }
 
     fn handleSubmit(self: *AttachedRuntime, outcome: *LoopOutcome) !void {
@@ -2878,20 +2907,20 @@ const AttachedRuntime = struct {
         };
         if (disarms_exit and self.disarmExit()) outcome.dirty = true;
 
+        if (self.app.hasOverlay() and try self.handleOverlayEvent(event, &outcome)) {
+            return outcome;
+        }
         if (event == .toggle_work_rail) {
             outcome.dirty = self.app.toggleWorkRail(self.window) or outcome.dirty;
             return outcome;
         }
-        if (event == .escape and !self.app.hasOverlay() and self.app.closeWorkDrawer(self.window)) {
+        if (event == .escape and self.app.closeWorkDrawer(self.window)) {
             outcome.dirty = true;
             return outcome;
         }
         if (event == .escape and self.app.hasVisibleSlashMenu(self.window)) {
             _ = self.app.dismissSlashMenu();
             outcome.dirty = true;
-            return outcome;
-        }
-        if (self.app.hasOverlay() and try self.handleOverlayEvent(event, &outcome)) {
             return outcome;
         }
 
@@ -2973,7 +3002,7 @@ const AttachedRuntime = struct {
             .open_editor => if (try self.openExternalEditor()) {
                 outcome.dirty = true;
             },
-            .open_work_list, .delete_word => {
+            .open_work_list => {
                 try self.refreshPlacesFromDisk();
                 try self.app.openWorkList(self.window);
                 outcome.dirty = true;
@@ -3003,7 +3032,7 @@ const AttachedRuntime = struct {
             .delete_forward => if (self.app.deleteForward()) {
                 outcome.dirty = true;
             },
-            .delete_word_backward => if (self.app.deleteWordBackward()) {
+            .delete_word, .delete_word_backward => if (self.app.deleteWordBackward()) {
                 outcome.dirty = true;
             },
             .kill_line => if (self.app.killToLineStart()) {
@@ -4937,8 +4966,8 @@ test "Ready wake sends one native handoff and shows it before the reply without 
     const open_wl = try runtime.handleEvent(.open_work_list);
     try std.testing.expect(open_wl.dirty);
     try std.testing.expect(app.hasOverlay());
+    try std.testing.expectEqual(.recent, app.overlay.work_list.tab);
 
-    _ = try runtime.handleEvent(.{ .char = 'p' });
     _ = try runtime.handleEvent(.paste_start);
     const pasted = try runtime.handleEvent(.{ .char = 'p' });
     try std.testing.expect(!pasted.dirty);
@@ -5704,7 +5733,7 @@ test "Assistant rail clicks preserve the composer, select Work, and open guarded
     const narrow: app_mod.Window = .{ .cols = 84, .rows = 18 };
     _ = try runtime.handleEvent(.{ .resized = narrow });
     _ = try screen.renderFrame(&app, narrow);
-    try std.testing.expect((try runtime.handleEvent(.delete_word)).dirty);
+    try std.testing.expect((try runtime.handleEvent(.open_work_list)).dirty);
     try std.testing.expect(app.hasOverlay());
     try std.testing.expectEqualStrings("draft stays put", app.pendingText());
 }
@@ -7255,4 +7284,157 @@ test "Runtime runs safe slash commands mid-turn while blocking idle-only command
     try std.testing.expect(!worker.isBusy());
     try std.testing.expectEqual(@as(usize, 2), session.history.items.len);
     try std.testing.expectEqualStrings("Foreground reply.", app.copyLatest().?);
+}
+
+test "Ctrl+W deletes words without opening or clobbering Work drafts, Ctrl+B does not leak behind overlay, and Ctrl+C cancels draft then closes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "native", &.{});
+    defer scripted.deinit();
+    var runner = assistant_runner_mod.AssistantRunner.initInMemory(allocator, io, .{ .workspace = tmp.dir });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{ .title = "Approve schema", .goal = "Check schema" });
+    defer ref.deinit(allocator);
+    const claimed = (try runner.store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try runner.store.applyStepOutcome(claimed.id, claimed.rev, .{ .question = "Proceed with schema?" });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&runner.store);
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    const Capture = struct {
+        copied: ?[]u8 = null,
+        fn write(ctx: ?*anyopaque, alloc: std.mem.Allocator, _: std.Io, text: []const u8) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.copied) |old| alloc.free(old);
+            self.copied = try alloc.dupe(u8, text);
+            return true;
+        }
+    };
+    var cap: Capture = .{};
+    defer if (cap.copied) |c| allocator.free(c);
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = scripted.chatProvider(),
+        .assistant_runner = &runner,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .clipboard_writer = .{ .context = @ptrCast(&cap), .write = Capture.write },
+        .window = .{ .rows = 22, .cols = 124 },
+        .last_spinner_ms = 0,
+    };
+
+    for ("fix auth bug") |b| _ = try runtime.handleEvent(.{ .char = b });
+    try std.testing.expect((try runtime.handleEvent(.delete_word)).dirty);
+    try std.testing.expect(!app.hasOverlay());
+    try std.testing.expectEqualStrings("fix auth ", app.pendingText());
+
+    const rail_before = app.rail.visibility;
+    try std.testing.expect((try runtime.handleEvent(.open_work_list)).dirty);
+    try std.testing.expect(app.hasOverlay());
+    _ = try runtime.handleEvent(.toggle_work_rail);
+    try std.testing.expectEqual(rail_before, app.rail.visibility);
+
+    try std.testing.expect((try runtime.handleEvent(.{ .char = 'y' })).dirty);
+    try std.testing.expect(cap.copied != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.copied.?, "Proceed with schema?") != null);
+
+    try std.testing.expect((try runtime.handleEvent(.{ .char = 'a' })).dirty);
+    try std.testing.expect(app.overlayAcceptsText());
+    _ = try runtime.handleEvent(.paste_start);
+    for ("ship it") |b| _ = try runtime.handleEvent(.{ .char = b });
+    _ = try runtime.handleEvent(.submit);
+    for ("now") |b| _ = try runtime.handleEvent(.{ .char = b });
+    _ = try runtime.handleEvent(.paste_end);
+    try std.testing.expectEqualStrings("ship it now", app.overlay.work_list.input_buf.items);
+
+    try std.testing.expect((try runtime.handleEvent(.delete_word)).dirty);
+    try std.testing.expect(app.overlayAcceptsText());
+    try std.testing.expectEqualStrings("ship it ", app.overlay.work_list.input_buf.items);
+
+    _ = try runtime.handleEvent(.open_work_list);
+    try std.testing.expect(app.overlayAcceptsText());
+    try std.testing.expectEqualStrings("ship it ", app.overlay.work_list.input_buf.items);
+
+    try std.testing.expect((try runtime.handleEvent(.ctrl_c)).dirty);
+    try std.testing.expect(!app.overlayAcceptsText());
+    try std.testing.expect(app.hasOverlay());
+    try std.testing.expect((try runtime.handleEvent(.ctrl_c)).dirty);
+    try std.testing.expect(!app.hasOverlay());
+}
+
+test "AttachedRuntime overlay dispatch enforces paste/repeat guards and blocks Ctrl+B leakage" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+    const ref = try store.createJob(.{ .title = "Review patch", .goal = "Inspect patch" });
+    defer ref.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(claimed.id, claimed.rev, .{ .finish = "Patch ready." });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+    try app.openWorkList(.{ .rows = 20, .cols = 120 });
+
+    const FakeAttached = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        app: *App,
+        window: app_mod.Window = .{ .rows = 20, .cols = 120 },
+        terminal: ?*Terminal = null,
+        clipboard_writer: clipboard_mod.Writer = .{},
+        overlay_paste: bool = false,
+        fn nowMs(_: *const @This()) i64 {
+            return 1000;
+        }
+        fn refreshPlacesFromDisk(_: *@This()) !void {}
+        fn applyOverlayKey(self: *@This(), key: app_mod.OverlayKey, outcome: *LoopOutcome) !void {
+            const res = try self.app.handleOverlayKey(self.window, key);
+            flushPendingYank(self);
+            if (res.dirty) outcome.dirty = true;
+        }
+        fn handleOverlayMouse(self: *@This(), mouse: terminal_mod.MouseEvent, outcome: *LoopOutcome) void {
+            if (self.app.handleMouseAt(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col, self.nowMs())) {
+                outcome.dirty = true;
+            }
+        }
+    };
+    var attached = FakeAttached{ .allocator = allocator, .io = io, .app = &app };
+
+    var out: LoopOutcome = .{};
+    try std.testing.expect(try dispatchOverlayEvent(&attached, .paste_start, &out));
+    try std.testing.expect(try dispatchOverlayEvent(&attached, .{ .char = 'p' }, &out));
+    try std.testing.expect(!out.dirty);
+    try std.testing.expect(try dispatchOverlayEvent(&attached, .paste_end, &out));
+    try std.testing.expect(try dispatchOverlayEvent(&attached, .{ .repeated_work_key = 'd' }, &out));
+    try std.testing.expect(!out.dirty);
+
+    const rail_before = app.rail.visibility;
+    try std.testing.expect(try dispatchOverlayEvent(&attached, .toggle_work_rail, &out));
+    try std.testing.expectEqual(rail_before, app.rail.visibility);
+
+    try std.testing.expect(try dispatchOverlayEvent(&attached, .ctrl_c, &out));
+    try std.testing.expect(out.dirty);
+    try std.testing.expect(!app.hasOverlay());
 }

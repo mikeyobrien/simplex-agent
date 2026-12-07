@@ -18,7 +18,7 @@ A user can ask an unrelated question, request status, or steer a running task fr
 
 ## Work rail & compact attention summary
 
-In the shipped TUI (Option D left Work rail in `src/tui/side_rail.zig`), **Work** docks on the left at **98 columns** and expands to the wide rail at **118 columns** to show **Needs You**, live progress, armed wakes, and recent outcomes. It hides automatically when no work is active or waiting on you. Press **`Ctrl+B`** to pin or collapse the rail, or **`Ctrl+W`** (or `/work`) to open the full grouped Work inspector at any width. Clicking a job in the wide rail opens a quick peek; **`Esc`** closes it without losing your draft.
+In the shipped TUI (Option D left Work rail in `src/tui/side_rail.zig`), **Work** docks on the left at **98 columns** and expands to the wide rail at **118 columns** to show **Needs You**, live progress, armed wakes, and recent outcomes. It hides automatically when no work is active or waiting on you. Press **`Ctrl+B`** to pin or collapse the rail, or **`Ctrl+T`** (or `/work`) to open the full grouped Work inspector at any width. Clicking a job in the wide rail opens a quick peek; **`Esc`** closes it without losing your draft.
 
 Below rail width (or in compact summaries), the attention summary follows the same single-line hierarchy without stacking progress lines:
 
@@ -76,7 +76,7 @@ Assistant mode registers these commands in `src/agent/commands.zig` (all availab
 | Command | Action |
 | --- | --- |
 | `/delegate <goal>` | Start a background delegation |
-| `/work` (`Ctrl+W`) | Open the grouped delegation Work inspector |
+| `/work` (`Ctrl+T`) | Open the grouped delegation Work inspector |
 | `/open <#N\|id>` | Inspect a delegation or wake packet transcript |
 | `/steer <#N\|id> <instruction>` | Revise an armed wake or steer a running delegation |
 | `/answer <#N\|id> <response>` | Answer a pending decision or approval on a delegation |
