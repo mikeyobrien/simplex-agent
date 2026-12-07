@@ -135,6 +135,24 @@ pub fn buildCdBashCommand(allocator: Allocator, cwd: []const u8, command: []cons
     return out.toOwnedSlice(allocator);
 }
 
+pub fn buildCdArgvCommand(allocator: Allocator, cwd: []const u8, argv: []const []const u8) ![]u8 {
+    if (!config.isValidRemoteCwd(cwd)) return error.InvalidRemoteCwd;
+    if (argv.len == 0 or argv[0].len == 0) return error.InvalidCommand;
+    for (argv) |arg| {
+        if (hasNul(arg)) return error.InvalidCommand;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "cd -- ");
+    try appendShellSingleQuoted(&out, allocator, cwd);
+    try out.appendSlice(allocator, " || exit 126; exec --");
+    for (argv) |arg| {
+        try out.append(allocator, ' ');
+        try appendShellSingleQuoted(&out, allocator, arg);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn buildReadFileCommand(allocator: Allocator, cwd: []const u8, path: []const u8) ![]u8 {
     if (!config.isValidRemoteCwd(cwd)) return error.InvalidRemoteCwd;
     if (path.len == 0 or hasNul(path)) return error.InvalidArguments;
@@ -343,6 +361,20 @@ pub fn execBash(
     blob_workspace: ?Dir,
 ) !bash.BashResult {
     const remote_cmd = try buildCdBashCommand(self.host.allocator, self.cwd, command);
+    defer self.host.allocator.free(remote_cmd);
+    return runSsh(self.host, self.profile, remote_cmd, cancelled, stdin, timeout_ms, idle_timeout_ms, blob_workspace);
+}
+
+pub fn execArgv(
+    self: Remote,
+    argv: []const []const u8,
+    cancelled: *const Cancel,
+    stdin: ?[]const u8,
+    timeout_ms: u64,
+    idle_timeout_ms: u64,
+    blob_workspace: ?Dir,
+) !bash.BashResult {
+    const remote_cmd = try buildCdArgvCommand(self.host.allocator, self.cwd, argv);
     defer self.host.allocator.free(remote_cmd);
     return runSsh(self.host, self.profile, remote_cmd, cancelled, stdin, timeout_ms, idle_timeout_ms, blob_workspace);
 }
@@ -619,8 +651,24 @@ pub const RemoteToolContext = struct {
     }
 
     fn runBash(self: *RemoteToolContext, args: []const std.json.Value) ![]u8 {
-        if (args.len == 0 or args[0] != .string or args[0].string.len == 0 or hasNul(args[0].string)) return error.InvalidArguments;
-        const command = args[0].string;
+        if (args.len == 0) return error.InvalidArguments;
+        var shell_command: ?[]const u8 = null;
+        var raw_argv: ?[]const std.json.Value = null;
+        switch (args[0]) {
+            .string => |cmd| {
+                if (cmd.len == 0 or hasNul(cmd)) return error.InvalidArguments;
+                shell_command = cmd;
+            },
+            .array => |arr| {
+                if (arr.items.len == 0) return error.InvalidArguments;
+                for (arr.items) |item| {
+                    if (item != .string or hasNul(item.string)) return error.InvalidArguments;
+                }
+                if (arr.items[0].string.len == 0) return error.InvalidArguments;
+                raw_argv = arr.items;
+            },
+            else => return error.InvalidArguments,
+        }
         var stdin: ?[]const u8 = null;
         var wall = bash.default_timeout_ms;
         var idle = bash.default_idle_timeout_ms;
@@ -642,11 +690,25 @@ pub const RemoteToolContext = struct {
             },
             else => return error.InvalidArguments,
         };
-        self.bash_calls += 1;
         const allocator = self.remote.host.allocator;
+        var owned_argv: ?[][]const u8 = null;
+        defer if (owned_argv) |argv| allocator.free(argv);
+        var owned_preview: ?[]u8 = null;
+        defer if (owned_preview) |preview| allocator.free(preview);
+        if (raw_argv) |items| {
+            const argv = try allocator.alloc([]const u8, items.len);
+            for (items, 0..) |item, idx| argv[idx] = item.string;
+            owned_argv = argv;
+            owned_preview = try bash.formatArgvPreview(allocator, argv);
+        }
+        const command = owned_preview orelse shell_command.?;
+        self.bash_calls += 1;
         const started = Io.Clock.awake.now(self.remote.host.io);
         self.emit(command, null, started, "");
-        const result = try self.remote.execBash(command, self.execution.cancelled, stdin, wall, idle, self.remote.host.state_dir);
+        const result = if (owned_argv) |argv|
+            try self.remote.execArgv(argv, self.execution.cancelled, stdin, wall, idle, self.remote.host.state_dir)
+        else
+            try self.remote.execBash(command, self.execution.cancelled, stdin, wall, idle, self.remote.host.state_dir);
         defer result.deinit(allocator);
         const stdout = try journal.sanitizeUtf8Alloc(allocator, result.stdout);
         defer allocator.free(stdout);

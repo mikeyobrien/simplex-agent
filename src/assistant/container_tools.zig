@@ -217,8 +217,24 @@ const Context = struct {
     }
 
     fn runBash(self: *Context, args: []const std.json.Value) ![]u8 {
-        if (args.len == 0 or args[0] != .string or hasNul(args[0].string)) return error.InvalidArguments;
-        const command = args[0].string;
+        if (args.len == 0) return error.InvalidArguments;
+        var shell_command: ?[]const u8 = null;
+        var raw_argv: ?[]const std.json.Value = null;
+        switch (args[0]) {
+            .string => |cmd| {
+                if (hasNul(cmd)) return error.InvalidArguments;
+                shell_command = cmd;
+            },
+            .array => |arr| {
+                if (arr.items.len == 0) return error.InvalidArguments;
+                for (arr.items) |item| {
+                    if (item != .string or hasNul(item.string)) return error.InvalidArguments;
+                }
+                if (arr.items[0].string.len == 0) return error.InvalidArguments;
+                raw_argv = arr.items;
+            },
+            else => return error.InvalidArguments,
+        }
         var stdin: ?[]const u8 = null;
         var wall = bash.default_timeout_ms;
         var idle = bash.default_idle_timeout_ms;
@@ -240,11 +256,25 @@ const Context = struct {
             },
             else => return error.InvalidArguments,
         };
-        self.bash_calls += 1;
         const allocator = self.container.host.allocator;
+        var owned_argv: ?[][]const u8 = null;
+        defer if (owned_argv) |argv| allocator.free(argv);
+        var owned_preview: ?[]u8 = null;
+        defer if (owned_preview) |preview| allocator.free(preview);
+        if (raw_argv) |items| {
+            const argv = try allocator.alloc([]const u8, items.len);
+            for (items, 0..) |item, idx| argv[idx] = item.string;
+            owned_argv = argv;
+            owned_preview = try bash.formatArgvPreview(allocator, argv);
+        }
+        const command = owned_preview orelse shell_command.?;
+        self.bash_calls += 1;
         const started = std.Io.Clock.awake.now(self.container.host.io);
         self.emit(command, null, started, "");
-        const result = try self.run(&.{ "/bin/bash", "-c", command }, stdin, wall, idle);
+        const result = if (owned_argv) |argv|
+            try self.run(argv, stdin, wall, idle)
+        else
+            try self.run(&.{ "/bin/bash", "-c", command }, stdin, wall, idle);
         defer result.deinit(allocator);
         const stdout = try journal.sanitizeUtf8Alloc(allocator, result.stdout);
         defer allocator.free(stdout);

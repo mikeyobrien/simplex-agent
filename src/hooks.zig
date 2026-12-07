@@ -17,6 +17,7 @@ pub const max_pending_notifications: usize = 64;
 
 pub const BeforeBashInput = struct {
     command: []const u8,
+    argv: ?[]const []const u8 = null,
     cwd: []const u8 = "",
     background: bool = false,
     timeout_ms: ?u64 = null,
@@ -633,7 +634,38 @@ fn encodeBeforeBashPayload(allocator: Allocator, io: Io, input: BeforeBashInput)
     const cleaned_cmd = try stripNulBytes(allocator, utf8_cmd);
     defer allocator.free(cleaned_cmd);
     const bounded_cmd = instructions.truncateUtf8(cleaned_cmd, max_command_bytes);
-    const truncated = bounded_cmd.len < cleaned_cmd.len;
+    var truncated = bounded_cmd.len < cleaned_cmd.len;
+
+    var owned_argv: ?[][]u8 = null;
+    var owned_argv_count: usize = 0;
+    var argv_view: ?[][]const u8 = null;
+    defer {
+        if (owned_argv) |items| {
+            for (items[0..owned_argv_count]) |item| allocator.free(item);
+            allocator.free(items);
+        }
+        if (argv_view) |view| allocator.free(view);
+    }
+    if (input.argv) |raw_argv| {
+        const owned = try allocator.alloc([]u8, raw_argv.len);
+        owned_argv = owned;
+        const view = try allocator.alloc([]const u8, raw_argv.len);
+        argv_view = view;
+        var remaining_bytes: usize = max_command_bytes;
+        for (raw_argv, 0..) |raw_arg, idx| {
+            const utf8_arg = try event_log.sanitizeUtf8Alloc(allocator, raw_arg);
+            defer allocator.free(utf8_arg);
+            const cleaned_arg = try stripNulBytes(allocator, utf8_arg);
+            defer allocator.free(cleaned_arg);
+            const bounded_arg = instructions.truncateUtf8(cleaned_arg, remaining_bytes);
+            if (bounded_arg.len < cleaned_arg.len) truncated = true;
+            remaining_bytes -= bounded_arg.len;
+            const copy = try allocator.dupe(u8, bounded_arg);
+            owned[idx] = copy;
+            view[idx] = copy;
+            owned_argv_count = idx + 1;
+        }
+    }
 
     const clean_cwd = try sanitizeSingleLine(allocator, input.cwd, 1024);
     defer allocator.free(clean_cwd);
@@ -648,6 +680,7 @@ fn encodeBeforeBashPayload(allocator: Allocator, io: Io, input: BeforeBashInput)
         timestamp_ms: i64,
         session_id: ?[]const u8 = null,
         command: []const u8,
+        argv: ?[]const []const u8 = null,
         command_truncated: bool = false,
         cwd: []const u8,
         background: bool,
@@ -661,6 +694,7 @@ fn encodeBeforeBashPayload(allocator: Allocator, io: Io, input: BeforeBashInput)
         .timestamp_ms = nowMs(io),
         .session_id = if (clean_sid.len > 0) clean_sid else null,
         .command = bounded_cmd,
+        .argv = if (argv_view) |view| view else null,
         .command_truncated = truncated,
         .cwd = clean_cwd,
         .background = input.background,

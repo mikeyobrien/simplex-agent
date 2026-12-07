@@ -384,6 +384,42 @@ fn spawnBash(allocator: std.mem.Allocator, io: std.Io, command: []const u8, opts
     return spawnArgv(allocator, io, &.{ "/bin/bash", "-c", command }, opts, interactive);
 }
 
+fn isSafeBareArgByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or switch (byte) {
+        '_', '-', '.', '/', ':', '@', '%', '+', '=', ',' => true,
+        else => false,
+    };
+}
+
+pub fn formatArgvPreview(allocator: std.mem.Allocator, argv: []const []const u8) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (argv, 0..) |arg, idx| {
+        if (idx > 0) try out.append(allocator, ' ');
+        var needs_quotes = arg.len == 0;
+        for (arg) |byte| {
+            if (!isSafeBareArgByte(byte)) {
+                needs_quotes = true;
+                break;
+            }
+        }
+        if (!needs_quotes) {
+            try out.appendSlice(allocator, arg);
+            continue;
+        }
+        try out.append(allocator, '\'');
+        for (arg) |byte| {
+            if (byte == '\'') {
+                try out.appendSlice(allocator, "'\\''");
+            } else {
+                try out.append(allocator, byte);
+            }
+        }
+        try out.append(allocator, '\'');
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn runArgv(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -714,6 +750,10 @@ pub const JobScope = struct {
     }
 
     pub fn start(self: *JobScope, command: []const u8, opts: BashOptions, journal_call: ?event_log.Offset) !*Job {
+        return self.startArgv(command, &.{ "/bin/bash", "-c", command }, opts, journal_call);
+    }
+
+    pub fn startArgv(self: *JobScope, display_command: []const u8, argv: []const []const u8, opts: BashOptions, journal_call: ?event_log.Offset) !*Job {
         if (self.cancelled.load(.acquire)) return error.Cancelled;
         if (opts.stdin_data) |data| {
             if (data.len > max_input_bytes) return error.StdinQueueFull;
@@ -729,9 +769,9 @@ pub const JobScope = struct {
         try self.jobs.ensureUnusedCapacity(self.allocator, 1);
         if (self.first_id == null) self.first_id = next_job_ids.fetchAdd(max_jobs, .monotonic);
         const id = self.first_id.? + @as(u32, @intCast(self.jobs.items.len));
-        const job = try Job.prepare(self, id, command, opts, journal_call);
+        const job = try Job.prepare(self, id, display_command, opts, journal_call);
         errdefer job.destroy();
-        job.running = try spawnBash(self.allocator, self.io, command, opts, true);
+        job.running = try spawnArgv(self.allocator, self.io, argv, opts, true);
         errdefer terminateProcessGroup(&job.running.child, self.io);
         job.thread = try std.Thread.spawn(.{}, Job.run, .{job});
         self.jobs.appendAssumeCapacity(job);

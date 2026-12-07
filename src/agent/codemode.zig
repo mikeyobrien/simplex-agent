@@ -247,52 +247,147 @@ fn isInspectionForbiddenCall(name: []const u8) bool {
         std.mem.startsWith(u8, name, "delegate.");
 }
 
+const BashTarget = union(enum) {
+    shell: []const u8,
+    argv: [][]const u8,
+};
+
 const BashCall = struct {
-    command: []const u8,
+    target: BashTarget,
     reasoning: []const u8 = "",
     stdin_data: ?[]const u8 = null,
     timeout_ms: ?u64 = null,
     idle_timeout_ms: ?u64 = null,
     wait_ms: ?u64 = null,
+
+    fn deinit(self: BashCall, allocator: std.mem.Allocator) void {
+        switch (self.target) {
+            .shell => {},
+            .argv => |argv| allocator.free(argv),
+        }
+    }
 };
 
-fn parseBashCall(args: []const std.json.Value) union(enum) { request: BashCall, invalid: []const u8 } {
-    var request: BashCall = .{
-        .command = stringArg(args, 0) orelse return .{ .invalid = "bash(command, opts?) requires a string command" },
-    };
-    if (args.len < 2) return .{ .request = request };
+const ParsedBashCall = union(enum) {
+    request: BashCall,
+    invalid: []const u8,
+};
 
-    switch (args[1]) {
-        .string => |reasoning| request.reasoning = reasoning,
-        .null => {},
-        .object => |obj| {
-            if (obj.get("reasoning")) |value| {
-                if (value == .string) request.reasoning = value.string;
+fn parseBashCall(allocator: std.mem.Allocator, args: []const std.json.Value) error{OutOfMemory}!ParsedBashCall {
+    if (args.len == 0) {
+        return .{ .invalid = "bash(commandOrArgv, opts?) requires a string command or non-empty string[] argv" };
+    }
+    var shell_command: ?[]const u8 = null;
+    var raw_argv_items: ?[]const std.json.Value = null;
+    switch (args[0]) {
+        .string => |command| {
+            if (std.mem.indexOfScalar(u8, command, 0) != null) {
+                return .{ .invalid = "bash command must not contain NUL bytes" };
             }
-            var background = false;
-            if (obj.get("background")) |value| {
-                if (value != .bool) return .{ .invalid = "bash opts.background must be boolean" };
-                background = value.bool;
+            shell_command = command;
+        },
+        .array => |arr| {
+            if (arr.items.len == 0) {
+                return .{ .invalid = "bash(argv, opts?) requires a non-empty string array" };
             }
-            request.wait_ms = parseOptionalMsField(obj, "waitMs") catch
-                return .{ .invalid = "bash opts.waitMs must be a non-negative number" };
-            if (obj.get("stdin")) |value| {
-                switch (value) {
-                    .string => |stdin| request.stdin_data = stdin,
-                    .null => {},
-                    else => return .{ .invalid = "bash opts.stdin must be a string" },
+            for (arr.items) |item| {
+                if (item != .string) {
+                    return .{ .invalid = "bash(argv, opts?) requires every argv element to be a string" };
+                }
+                if (std.mem.indexOfScalar(u8, item.string, 0) != null) {
+                    return .{ .invalid = "bash argv elements must not contain NUL bytes" };
                 }
             }
-            request.timeout_ms = parseOptionalMsField(obj, "timeoutMs") catch
-                return .{ .invalid = "bash opts.timeoutMs must be a non-negative number" };
-            request.idle_timeout_ms = parseOptionalMsField(obj, "idleTimeoutMs") catch
-                return .{ .invalid = "bash opts.idleTimeoutMs must be a non-negative number" };
-            if (background) request.wait_ms = 0;
+            if (arr.items[0].string.len == 0) {
+                return .{ .invalid = "bash(argv, opts?) requires a non-empty executable in argv[0]" };
+            }
+            raw_argv_items = arr.items;
         },
-        else => return .{ .invalid = "bash second argument must be an options object or string" },
+        else => return .{ .invalid = "bash(commandOrArgv, opts?) requires a string command or non-empty string[] argv" },
     }
-    request.reasoning = std.mem.trim(u8, request.reasoning, " \t\r\n");
-    return .{ .request = request };
+
+    var reasoning: []const u8 = "";
+    var stdin_data: ?[]const u8 = null;
+    var timeout_ms: ?u64 = null;
+    var idle_timeout_ms: ?u64 = null;
+    var wait_ms: ?u64 = null;
+
+    if (args.len >= 2) {
+        switch (args[1]) {
+            .string => |reason_str| reasoning = reason_str,
+            .null => {},
+            .object => |obj| {
+                if (obj.get("reasoning")) |value| {
+                    if (value == .string) reasoning = value.string;
+                }
+                var background = false;
+                if (obj.get("background")) |value| {
+                    if (value != .bool) return .{ .invalid = "bash opts.background must be boolean" };
+                    background = value.bool;
+                }
+                wait_ms = parseOptionalMsField(obj, "waitMs") catch
+                    return .{ .invalid = "bash opts.waitMs must be a non-negative number" };
+                if (obj.get("stdin")) |value| {
+                    switch (value) {
+                        .string => |stdin| stdin_data = stdin,
+                        .null => {},
+                        else => return .{ .invalid = "bash opts.stdin must be a string" },
+                    }
+                }
+                timeout_ms = parseOptionalMsField(obj, "timeoutMs") catch
+                    return .{ .invalid = "bash opts.timeoutMs must be a non-negative number" };
+                idle_timeout_ms = parseOptionalMsField(obj, "idleTimeoutMs") catch
+                    return .{ .invalid = "bash opts.idleTimeoutMs must be a non-negative number" };
+                if (background) wait_ms = 0;
+            },
+            else => return .{ .invalid = "bash second argument must be an options object or string" },
+        }
+    }
+
+    const target: BashTarget = if (raw_argv_items) |items| blk: {
+        const argv = try allocator.alloc([]const u8, items.len);
+        for (items, 0..) |item, i| argv[i] = item.string;
+        break :blk .{ .argv = argv };
+    } else .{ .shell = shell_command.? };
+
+    return .{ .request = .{
+        .target = target,
+        .reasoning = std.mem.trim(u8, reasoning, " \t\r\n"),
+        .stdin_data = stdin_data,
+        .timeout_ms = timeout_ms,
+        .idle_timeout_ms = idle_timeout_ms,
+        .wait_ms = wait_ms,
+    } };
+}
+
+fn argvSpawnExitCode(err: anyerror) ?i32 {
+    return switch (err) {
+        error.FileNotFound,
+        error.NotDir,
+        error.NameTooLong,
+        error.SymLinkLoop,
+        error.BadPathName,
+        => 127,
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.IsDir,
+        error.InvalidExe,
+        => 126,
+        else => null,
+    };
+}
+
+fn makeSpawnFailureResult(allocator: std.mem.Allocator, exe: []const u8, err: anyerror, exit_code: i32) error{OutOfMemory}!bash_mod.BashResult {
+    const stdout = try allocator.dupe(u8, "");
+    errdefer allocator.free(stdout);
+    const stderr = try std.fmt.allocPrint(allocator, "{s}: {s}\n", .{ exe, @errorName(err) });
+    return .{
+        .exit_code = exit_code,
+        .stdout = stdout,
+        .stderr = stderr,
+        .stderr_bytes = stderr.len,
+        .output_hash = @splat(0),
+    };
 }
 
 const RecallCall = struct {
@@ -766,11 +861,30 @@ const HostContext = struct {
     }
 
     fn handleBash(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
-        const request = switch (parseBashCall(args)) {
+        const parsed = parseBashCall(self.allocator, args) catch {
+            out.*.fatal_error = fatal_oom;
+            return;
+        };
+        const request = switch (parsed) {
             .request => |request| request,
             .invalid => |message| return self.setCallError(out, message, true),
         };
-        const command = request.command;
+        defer request.deinit(self.allocator);
+
+        const owned_preview: ?[]u8 = switch (request.target) {
+            .shell => null,
+            .argv => |argv| bash_mod.formatArgvPreview(self.allocator, argv) catch {
+                out.*.fatal_error = fatal_oom;
+                return;
+            },
+        };
+        defer if (owned_preview) |preview| self.allocator.free(preview);
+
+        const command: []const u8 = owned_preview orelse request.target.shell;
+        const argv_opt: ?[]const []const u8 = switch (request.target) {
+            .shell => null,
+            .argv => |argv| argv,
+        };
         const reasoning = request.reasoning;
         const started = std.Io.Clock.awake.now(self.io);
 
@@ -795,6 +909,7 @@ const HostContext = struct {
                 "";
             const decision = hooks_runner.checkBeforeBash(self.allocator, .{
                 .command = command,
+                .argv = argv_opt,
                 .cwd = hook_cwd,
                 .background = request.wait_ms != null and request.wait_ms.? == 0,
                 .timeout_ms = effective_timeout_ms,
@@ -847,41 +962,72 @@ const HostContext = struct {
             .idle_timeout_ms = request.idle_timeout_ms,
         };
         if (request.wait_ms) |wait_ms| {
-            self.handleManagedBash(command, opts, call_offset, wait_ms, out);
+            self.handleManagedBash(command, argv_opt, opts, call_offset, wait_ms, out);
             return;
         }
 
-        self.runForegroundBash(command, opts, call_offset, started, out);
+        self.runForegroundBash(command, argv_opt, opts, call_offset, started, out);
     }
 
     fn runForegroundBash(
         self: *HostContext,
         command: []const u8,
+        argv_opt: ?[]const []const u8,
         opts: bash_mod.BashOptions,
         call_offset: ?event_log.Offset,
         started: std.Io.Timestamp,
         out: *c.SimplexQjsCallOut,
     ) void {
         self.emitNestedBashStart(command, started.toMilliseconds());
-        const bash_result = tools_mod.runBashWithOptions(
-            self.allocator,
-            self.io,
-            command,
-            &self.local_cancelled,
-            opts,
-        ) catch |err| switch (err) {
-            error.Cancelled => {
-                out.*.fatal_error = fatal_cancelled;
-                return;
-            },
-            error.OutOfMemory => {
-                out.*.fatal_error = fatal_oom;
-                return;
-            },
-            else => {
-                out.*.fatal_error = fatal_bash_unknown;
-                return;
-            },
+        const bash_result = blk: {
+            if (argv_opt) |argv| {
+                break :blk bash_mod.runArgv(
+                    self.allocator,
+                    self.io,
+                    argv,
+                    &self.local_cancelled,
+                    opts,
+                ) catch |err| switch (err) {
+                    error.Cancelled => {
+                        out.*.fatal_error = fatal_cancelled;
+                        return;
+                    },
+                    error.OutOfMemory => {
+                        out.*.fatal_error = fatal_oom;
+                        return;
+                    },
+                    else => {
+                        if (argvSpawnExitCode(err)) |exit_code| {
+                            break :blk makeSpawnFailureResult(self.allocator, argv[0], err, exit_code) catch {
+                                out.*.fatal_error = fatal_oom;
+                                return;
+                            };
+                        }
+                        out.*.fatal_error = fatal_bash_unknown;
+                        return;
+                    },
+                };
+            }
+            break :blk tools_mod.runBashWithOptions(
+                self.allocator,
+                self.io,
+                command,
+                &self.local_cancelled,
+                opts,
+            ) catch |err| switch (err) {
+                error.Cancelled => {
+                    out.*.fatal_error = fatal_cancelled;
+                    return;
+                },
+                error.OutOfMemory => {
+                    out.*.fatal_error = fatal_oom;
+                    return;
+                },
+                else => {
+                    out.*.fatal_error = fatal_bash_unknown;
+                    return;
+                },
+            };
         };
         defer bash_result.deinit(self.allocator);
 
@@ -911,18 +1057,22 @@ const HostContext = struct {
     fn handleManagedBash(
         self: *HostContext,
         command: []const u8,
+        argv_opt: ?[]const []const u8,
         opts: bash_mod.BashOptions,
         call_offset: ?event_log.Offset,
         wait_ms: u64,
         out: *c.SimplexQjsCallOut,
     ) void {
         if (self.opts.job_bridge != null) {
-            self.handleRemoteBash(command, opts, wait_ms, out);
+            self.handleRemoteBash(command, argv_opt, opts, wait_ms, out);
             return;
         }
         const scope = self.opts.jobs.?;
         const started = std.Io.Clock.awake.now(self.io);
-        const job = scope.start(command, opts, call_offset) catch |err| {
+        const job = (if (argv_opt) |argv|
+            scope.startArgv(command, argv, opts, call_offset)
+        else
+            scope.start(command, opts, call_offset)) catch |err| {
             self.setJobError(out, err);
             return;
         };
@@ -950,14 +1100,22 @@ const HostContext = struct {
         self.setCallJson(out, std.json.Stringify.valueAlloc(self.allocator, job.info(), .{}));
     }
 
-    fn handleRemoteBash(self: *HostContext, command: []const u8, opts: bash_mod.BashOptions, wait_ms: u64, out: *c.SimplexQjsCallOut) void {
+    fn handleRemoteBash(
+        self: *HostContext,
+        command: []const u8,
+        argv_opt: ?[]const []const u8,
+        opts: bash_mod.BashOptions,
+        wait_ms: u64,
+        out: *c.SimplexQjsCallOut,
+    ) void {
         const request = std.json.Stringify.valueAlloc(self.allocator, JobStartRequest{
             .command = command,
+            .argv = argv_opt,
             .stdin = opts.stdin_data,
             .timeout_ms = opts.timeout_ms,
             .idle_timeout_ms = opts.idle_timeout_ms,
             .background = wait_ms == 0,
-        }, .{}) catch {
+        }, .{ .emit_null_optional_fields = false }) catch {
             out.fatal_error = fatal_oom;
             return;
         };
@@ -1487,9 +1645,10 @@ const HostContext = struct {
 
 const JobStartRequest = struct {
     command: []const u8,
-    stdin: ?[]const u8,
-    timeout_ms: ?u64,
-    idle_timeout_ms: ?u64,
+    argv: ?[]const []const u8 = null,
+    stdin: ?[]const u8 = null,
+    timeout_ms: ?u64 = null,
+    idle_timeout_ms: ?u64 = null,
     background: bool,
 };
 
@@ -1501,7 +1660,13 @@ pub fn startJobRpc(allocator: std.mem.Allocator, scope: *bash_mod.JobScope, base
     opts.stdin_data = request.value.stdin;
     opts.timeout_ms = request.value.timeout_ms;
     opts.idle_timeout_ms = request.value.idle_timeout_ms;
-    const job = try scope.start(request.value.command, opts, null);
+    const job = if (request.value.argv) |argv| blk: {
+        if (argv.len == 0 or argv[0].len == 0) return error.InvalidJobArguments;
+        for (argv) |arg| {
+            if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidJobArguments;
+        }
+        break :blk try scope.startArgv(request.value.command, argv, opts, null);
+    } else try scope.start(request.value.command, opts, null);
     errdefer {
         job.stop.store(true, .release);
         job.markYielded(false);
@@ -2631,4 +2796,252 @@ test "codemode before_bash hook denies blocked shell commands without side effec
     try std.testing.expectEqual(@as(usize, 1), denied_events);
     try std.testing.expectEqual(@as(usize, 1), allowed_events);
     try std.testing.expectEqual(@as(usize, 1), bash_calls);
+}
+
+test "codemode bash argv array executes verbatim without shell interpolation, supports opts, blobs, background, and journals calls" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "stub" });
+    defer writer.close();
+    const req = try writer.append(.{ .user_request = .{ .text = "test bash argv" } });
+    const reply = try writer.append(.{ .model_reply = .{
+        .model = "stub",
+        .kind = .codemode,
+        .text = "",
+        .request = req,
+    } });
+    const exec_off = try writer.append(.{ .execution = .{ .reply = reply } });
+
+    const cancelled = std.atomic.Value(bool).init(false);
+    var scope: bash_mod.JobScope = .{ .allocator = allocator, .io = io, .cancelled = &cancelled };
+    defer scope.deinit();
+
+    const script =
+        \\const payload = "line1\n\nline2 $(echo nope) `id` 'quoted' \"double\"";
+        \\const direct = await bash(["/bin/sh", "-c", "printf %s \"$1\"", "_", payload]);
+        \\const piped = await bash(["cat"], { stdin: "stdin\n$(echo nope)" });
+        \\const big = await bash(["/bin/sh", "-c", "head -c 33000 /dev/zero; printf argv-tail"]);
+        \\const missing = await bash(["/nonexistent-simplex-argv-exe-xyz", "arg"]);
+        \\const bg = await bash(["/bin/sh", "-c", "printf %s \"$1\"", "_", "bg\n$(echo nope)"], { background: true });
+        \\let bgStatus = jobs.status(bg.jobId);
+        \\for (let i = 0; i < 200 && bgStatus.state === "running"; i++) {
+        \\  await bash(["/bin/sh", "-c", "sleep 0.01"]);
+        \\  bgStatus = jobs.status(bg.jobId);
+        \\}
+        \\const bgTail = jobs.tail(bg.jobId, 4096);
+        \\return {
+        \\  directExit: direct.exitCode,
+        \\  directOut: direct.stdout,
+        \\  pipedOut: piped.stdout,
+        \\  bigExit: big.exitCode,
+        \\  bigTruncated: big.stdoutTruncated,
+        \\  bigBlob: big.stdoutBlob,
+        \\  missingExit: missing.exitCode,
+        \\  missingErr: missing.stderr,
+        \\  bgState: bgStatus.state,
+        \\  bgOut: bgTail.stdout,
+        \\};
+    ;
+
+    const res = try execute(allocator, io, script, .{
+        .workspace = tmp.dir,
+        .journal = &writer,
+        .execution_offset = exec_off,
+        .cancelled = &cancelled,
+        .jobs = &scope,
+    });
+    defer res.deinit(allocator);
+    try std.testing.expect(!res.failed);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.value, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const expected_payload = "line1\n\nline2 $(echo nope) `id` 'quoted' \"double\"";
+    try std.testing.expectEqual(@as(i64, 0), obj.get("directExit").?.integer);
+    try std.testing.expectEqualStrings(expected_payload, obj.get("directOut").?.string);
+    try std.testing.expectEqualStrings("stdin\n$(echo nope)", obj.get("pipedOut").?.string);
+    try std.testing.expectEqual(@as(i64, 0), obj.get("bigExit").?.integer);
+    try std.testing.expect(obj.get("bigTruncated").?.bool);
+    const blob = try event_log.readBlob(allocator, io, tmp.dir, obj.get("bigBlob").?.string, null);
+    defer allocator.free(blob);
+    try std.testing.expectEqual(@as(usize, 33009), blob.len);
+    try std.testing.expectEqualStrings("argv-tail", blob[33000..]);
+    try std.testing.expectEqual(@as(i64, 127), obj.get("missingExit").?.integer);
+    try std.testing.expect(std.mem.indexOf(u8, obj.get("missingErr").?.string, "FileNotFound") != null);
+    try std.testing.expectEqualStrings("exited", obj.get("bgState").?.string);
+    try std.testing.expectEqualStrings("bg\n$(echo nope)", obj.get("bgOut").?.string);
+
+    var reopened = try event_log.Log.openReadOnly(allocator, io, tmp.dir, writer.currentSessionId());
+    defer reopened.close();
+    var call_count: usize = 0;
+    var result_count: usize = 0;
+    var saw_formatted_preview = false;
+    for (reopened.entries.items) |entry| {
+        if (entry.kind == .bash_call) {
+            call_count += 1;
+            const ev = try reopened.read(allocator, entry.offset);
+            defer ev.deinit();
+            if (std.mem.indexOf(u8, ev.value.event.bash_call.command, "/bin/sh -c") != null and
+                std.mem.indexOf(u8, ev.value.event.bash_call.command, "$(echo nope)") != null)
+            {
+                saw_formatted_preview = true;
+            }
+        } else if (entry.kind == .bash_result) {
+            result_count += 1;
+        }
+    }
+    try std.testing.expect(saw_formatted_preview);
+    try std.testing.expect(call_count >= 5);
+    try std.testing.expect(result_count >= 4);
+}
+
+test "codemode before_bash hook receives formatted command and argv array and denies blocked argv calls before spawning" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "guard.sh",
+        .data =
+        \\#!/bin/sh
+        \\payload=$(cat)
+        \\printf '%s' "$payload" > hook_payload.json
+        \\case "$payload" in
+        \\  *"blocked_argv_marker"*)
+        \\    printf '{"decision":"deny","reason":"blocked-argv"}\n'
+        \\    ;;
+        \\  *)
+        \\    printf '{"decision":"allow"}\n'
+        \\    ;;
+        \\esac
+        \\
+        ,
+    });
+    {
+        const script_file = try tmp.dir.openFile(io, "guard.sh", .{});
+        defer script_file.close(io);
+        try script_file.setPermissions(io, .fromMode(0o755));
+    }
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ root_path, "guard.sh" });
+    defer allocator.free(script_path);
+
+    const hook_argv = [_][]const u8{script_path};
+    var hooks_runner = try hooks_mod.Runner.init(allocator, io, .{
+        .before_bash = &.{.{ .argv = &hook_argv, .timeout_ms = 5000 }},
+    }, .{ .default_cwd = root_path });
+    defer hooks_runner.deinit();
+
+    const cancelled = std.atomic.Value(bool).init(false);
+    const denied_res = try execute(
+        allocator,
+        io,
+        "await bash(['touch', 'blocked_argv_marker.txt', 'line1\\n$(echo nope)']); return 'ran';",
+        .{
+            .workspace = tmp.dir,
+            .cancelled = &cancelled,
+            .hooks = &hooks_runner,
+        },
+    );
+    defer denied_res.deinit(allocator);
+
+    try std.testing.expect(denied_res.failed);
+    try std.testing.expectEqual(@as(usize, 0), denied_res.bash_calls);
+    try std.testing.expect(std.mem.indexOf(u8, denied_res.value, "before_bash hook denied command: blocked-argv") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "blocked_argv_marker.txt", .{}));
+
+    const payload_bytes = try tmp.dir.readFileAlloc(io, "hook_payload.json", allocator, .limited(64 * 1024));
+    defer allocator.free(payload_bytes);
+    const payload = try std.json.parseFromSlice(std.json.Value, allocator, payload_bytes, .{});
+    defer payload.deinit();
+    const pobj = payload.value.object;
+    try std.testing.expect(std.mem.indexOf(u8, pobj.get("command").?.string, "touch blocked_argv_marker.txt") != null);
+    const argv_items = pobj.get("argv").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), argv_items.len);
+    try std.testing.expectEqualStrings("touch", argv_items[0].string);
+    try std.testing.expectEqualStrings("blocked_argv_marker.txt", argv_items[1].string);
+    try std.testing.expectEqualStrings("line1\n$(echo nope)", argv_items[2].string);
+
+    const allowed_res = try execute(
+        allocator,
+        io,
+        "const r = await bash(['touch', 'allowed_argv_marker.txt']); return r.exitCode;",
+        .{
+            .workspace = tmp.dir,
+            .cancelled = &cancelled,
+            .hooks = &hooks_runner,
+        },
+    );
+    defer allowed_res.deinit(allocator);
+    try std.testing.expect(!allowed_res.failed);
+    try std.testing.expectEqual(@as(usize, 1), allowed_res.bash_calls);
+    try tmp.dir.access(io, "allowed_argv_marker.txt", .{});
+}
+
+test "codemode bash rejects invalid argv arrays with JS TypeError and enforces inspection_only" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cancelled = std.atomic.Value(bool).init(false);
+    const script =
+        \\const cases = [
+        \\  [],
+        \\  [123],
+        \\  [""],
+        \\  ["echo", 42],
+        \\  ["echo", { toJSON: () => "coerced" }],
+        \\  ["echo", "bad\u0000nul"],
+        \\];
+        \\const results = [];
+        \\for (const input of cases) {
+        \\  try {
+        \\    await bash(input);
+        \\    results.push({ ok: false, name: "none" });
+        \\  } catch (e) {
+        \\    results.push({ ok: e instanceof TypeError, name: e.name, msg: String(e.message) });
+        \\  }
+        \\}
+        \\return results;
+    ;
+
+    const res = try execute(allocator, io, script, .{
+        .workspace = tmp.dir,
+        .cancelled = &cancelled,
+    });
+    defer res.deinit(allocator);
+    try std.testing.expect(!res.failed);
+    try std.testing.expectEqual(@as(usize, 0), res.bash_calls);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.value, .{});
+    defer parsed.deinit();
+    const items = parsed.value.array.items;
+    try std.testing.expectEqual(@as(usize, 6), items.len);
+    for (items) |item| {
+        try std.testing.expect(item.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("TypeError", item.object.get("name").?.string);
+    }
+
+    const bg_denied = try execute(
+        allocator,
+        io,
+        "await bash(['/bin/sh', '-c', 'true'], { background: true });",
+        .{
+            .workspace = tmp.dir,
+            .cancelled = &cancelled,
+            .inspection_only = true,
+        },
+    );
+    defer bg_denied.deinit(allocator);
+    try std.testing.expect(bg_denied.failed);
+    try std.testing.expect(std.mem.indexOf(u8, bg_denied.value, "Background bash jobs are disabled") != null);
 }

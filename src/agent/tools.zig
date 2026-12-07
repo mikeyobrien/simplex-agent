@@ -14,6 +14,7 @@ pub const BashResult = bash_mod.BashResult;
 pub const TimeoutReason = bash_mod.TimeoutReason;
 pub const runBash = bash_mod.runBash;
 pub const runBashWithWorkspace = bash_mod.runBashWithWorkspace;
+pub const runArgv = bash_mod.runArgv;
 pub const runBashWithOptions = bash_mod.runBashWithOptions;
 pub const max_command_display_cols: usize = 72;
 
@@ -28,8 +29,8 @@ pub const park_parameters_json =
 const codemode_description =
     "Run an async JavaScript function body in a fresh QuickJS sandbox (top-level `await`, `Promise.all`, `Promise.allSettled`). " ++
     "Async host functions: " ++
-    "`await bash(command, {stdin?, timeoutMs?, idleTimeoutMs?, waitMs?, background?}?)` -> `{exitCode, timedOut, timeoutReason, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob}` " ++
-    "(large or binary output spills to `.simplex/blobs/`; `background: true` or `waitMs` yields a turn-owned `jobId` managed via `jobs.{list(), status(id), tail(id, bytes?), send(id, text, close?), kill(id)}`); " ++
+    "`await bash(command | argv[], {stdin?, timeoutMs?, idleTimeoutMs?, waitMs?, background?}?)` -> `{exitCode, timedOut, timeoutReason, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob}` " ++
+    "(pass an argv array like `bash([\"git\", \"commit\", \"-m\", msg])` to avoid shell escaping for multiline text or special characters; large or binary output spills to `.simplex/blobs/`; `background: true` or `waitMs` yields a turn-owned `jobId` managed via `jobs.{list(), status(id), tail(id, bytes?), send(id, text, close?), kill(id)}`); " ++
     "`await recall(query, limit = 5, {lineage_root_id}?)` -> `[{sessionId, offset, seq, turnId, timestampMs, kind, score, text, stdoutBlob, stderrBlob}]` (searches workspace `.simplex/sessions/*.jsonl`); " ++
     "`await mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?), resources(server?), readResource(server, uri)}`. " ++
     "Sync helpers: `readFile(path)` -> string, `writeFile(path, content)` -> `{bytesWritten}` (creates parent dirs). " ++
@@ -40,7 +41,7 @@ const assistant_codemode_description =
     "Primary Assistant API (keep the foreground chat unblocked — delegate edits, builds, tests, git ops, external fetches, and multi-step work): " ++
     "`delegate.{start({ title?, goal, place?, cwd?, recipient?, nextAction?, isolation?, model?, thinking? }), list(), open(id), steer(id, instruction), done(id), cancel(id), status(), models({ provider? }?), wake({ goal, inMs?, at?, after?, when? }), wakeNow(id), snooze(id, inMs), handoff({ goal, refs?, stopCondition?, stateFile? })}`. " ++
     "Quick inline helpers (<15s read-only lookups or explicit `USER.md` edits only): " ++
-    "`await bash(command, {stdin?, timeoutMs?, idleTimeoutMs?}?) ` -> `{exitCode, timedOut, stdout, stderr, stdoutBlob, stderrBlob}`; " ++
+    "`await bash(command | argv[], {stdin?, timeoutMs?, idleTimeoutMs?}?)` -> `{exitCode, timedOut, stdout, stderr, stdoutBlob, stderrBlob}` (pass `argv[]` to avoid shell escaping); " ++
     "`await recall(query, limit = 5, {lineage_root_id}?)`; " ++
     "`await mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?), resources(server?), readResource(server, uri)}`; " ++
     "sync `readFile(path)` -> string, `writeFile(path, content)` -> `{bytesWritten}`. " ++

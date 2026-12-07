@@ -702,3 +702,188 @@ test "attached remote ToolContext executes codemode, watch probes, and completio
     }));
     try std.testing.expectError(error.FileNotFound, local_dir.access(io, "host-fallback-marker", .{}));
 }
+
+test "attached container and remote ToolContexts execute bash argv arrays verbatim without shell expansion or host fallback" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "local");
+    try tmp.dir.createDirPath(io, "remote");
+    try tmp.dir.createDirPath(io, "state");
+
+    const container_id = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fake-runtime",
+        .flags = .{ .permissions = .fromMode(0o700) },
+        .data =
+        \\#!/bin/sh
+        \\[ "$1" = "exec" ] && [ "$2" = "--workdir" ] && [ "$3" = "/workspace/subdir" ] && [ "$4" = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2" ] || exit 125
+        \\shift 4
+        \\[ "$1" = "/bin/sh" ] && [ "$2" = "-c" ] && [ "$#" -eq 6 ] || exit 125
+        \\exec "$@"
+        \\
+        ,
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const runtime_path = try std.fs.path.join(allocator, &.{ root, "fake-runtime" });
+    defer allocator.free(runtime_path);
+    const global_dir = try std.fs.path.join(allocator, &.{ root, "global" });
+    defer allocator.free(global_dir);
+    const remote_cwd = try std.fs.path.join(allocator, &.{ root, "remote" });
+    defer allocator.free(remote_cwd);
+
+    var local_dir = try tmp.dir.openDir(io, "local", .{});
+    defer local_dir.close(io);
+    var state_dir = try tmp.dir.openDir(io, "state", .{});
+    defer state_dir.close(io);
+
+    const noop_observer: codemode.HostObserver = .{
+        .ctx = @ptrCast(&tmp),
+        .onToolStarted = struct {
+            fn f(_: *anyopaque, card: @import("../agent/tools.zig").ToolCard) void {
+                allocator.free(card.tool_name);
+                allocator.free(card.command);
+                allocator.free(card.output);
+            }
+        }.f,
+        .onToolFinished = struct {
+            fn f(_: *anyopaque, card: @import("../agent/tools.zig").ToolCard) void {
+                allocator.free(card.tool_name);
+                allocator.free(card.command);
+                allocator.free(card.output);
+            }
+        }.f,
+    };
+    const noop_bridge: codemode.DelegationBridge = .{
+        .ctx = @ptrCast(&tmp),
+        .onCall = struct {
+            fn f(_: *anyopaque, alloc: Allocator, _: []const u8, _: []const std.json.Value) Allocator.Error!codemode.DelegationCallResult {
+                return .{ .json = try alloc.dupe(u8, "null") };
+            }
+        }.f,
+    };
+    const cancelled = std.atomic.Value(bool).init(false);
+    const expected_payload = "line1\n\nline2 $(echo nope) `id` 'single' \"double\"";
+    const verify_script =
+        \\const payload = "line1\n\nline2 $(echo nope) `id` 'single' \"double\"";
+        \\const out = await bash(["/bin/sh", "-c", "printf '%s|%s' \"$1\" \"$2\"", "_", payload, "-leading-dash"]);
+        \\const bad = [];
+        \\for (const input of [[], [123], [""]]) {
+        \\  try {
+        \\    await bash(input);
+        \\    bad.push(false);
+        \\  } catch (e) {
+        \\    bad.push(e instanceof TypeError);
+        \\  }
+        \\}
+        \\return { exitCode: out.exitCode, stdout: out.stdout, bad };
+    ;
+
+    const container_backend: Backend = .{ .allocator = allocator, .io = io, .state_dir = state_dir, .workspace = local_dir, .environ_map = null, .mcp = null };
+    var container_tools_ctx: ToolContext = .{
+        .backend = container_backend,
+        .boundary = .{ .kind = .container, .profile = "fake", .status = .prepared },
+        .base_commit = null,
+    };
+    defer _ = container_tools_ctx.teardown();
+    container_tools_ctx.container = try Container.init(container_backend.containerHost(), .{
+        .name = "fake",
+        .runtime = runtime_path,
+        .image = "fake:local",
+    }, container_id, .{
+        .repo = root,
+        .subdir = "subdir",
+        .baseCommit = "a123456789012345678901234567890123456789",
+    });
+
+    const container_res = try container_tools_ctx.execute(verify_script, .{
+        .call_id = "tc_container_argv",
+        .cancelled = &cancelled,
+        .observer = noop_observer,
+        .delegation = noop_bridge,
+    });
+    defer container_res.deinit(allocator);
+    try std.testing.expect(!container_res.failed);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, container_res.value, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("exitCode").?.integer);
+        try std.testing.expectEqualStrings(expected_payload ++ "|-leading-dash", parsed.value.object.get("stdout").?.string);
+        for (parsed.value.object.get("bad").?.array.items) |item| try std.testing.expect(item.bool);
+    }
+
+    const quoted_cmd = try Remote.buildCdArgvCommand(allocator, remote_cwd, &.{
+        "/bin/sh",
+        "-c",
+        "printf '%s' \"$1\"",
+        "_",
+        expected_payload,
+    });
+    defer allocator.free(quoted_cmd);
+    try std.testing.expect(std.mem.indexOf(u8, quoted_cmd, "exec -- '/bin/sh' '-c'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, quoted_cmd, "'\\''single'\\''") != null);
+
+    const cfg_json = try std.json.Stringify.valueAlloc(allocator, .{
+        .remotes = .{
+            .reef = .{
+                .kind = "ssh",
+                .host = "dev@reef",
+                .cwd = remote_cwd,
+                .connect_timeout_secs = 5,
+            },
+        },
+    }, .{});
+    defer allocator.free(cfg_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "global/config.json", .data = cfg_json });
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", global_dir);
+
+    var loopback = Remote.TestLoopbackDriver{ .expected_host = "dev@reef" };
+    const remote_backend: Backend = .{
+        .allocator = allocator,
+        .io = io,
+        .state_dir = state_dir,
+        .workspace = local_dir,
+        .environ_map = &env,
+        .mcp = null,
+        .remote_driver = loopback.driver(),
+    };
+    const prepared = try remote_backend.prepare(null, .{ .kind = .remote, .profile = "reef" }, .{ .id = "dlg_68", .generation = 1 });
+    defer prepared.deinit(allocator);
+    var remote_tools_ctx = try remote_backend.attach(null, prepared);
+    defer _ = remote_tools_ctx.teardown();
+
+    const remote_res = try remote_tools_ctx.execute(verify_script, .{
+        .call_id = "tc_remote_argv",
+        .cancelled = &cancelled,
+        .observer = noop_observer,
+        .delegation = noop_bridge,
+    });
+    defer remote_res.deinit(allocator);
+    try std.testing.expect(!remote_res.failed);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, remote_res.value, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("exitCode").?.integer);
+        try std.testing.expectEqualStrings(expected_payload ++ "|-leading-dash", parsed.value.object.get("stdout").?.string);
+        for (parsed.value.object.get("bad").?.array.items) |item| try std.testing.expect(item.bool);
+    }
+
+    const remote_pwd = try remote_tools_ctx.execute("const r = await bash(['touch', 'remote-argv-only.txt']); return r.exitCode;", .{
+        .call_id = "tc_remote_argv_cwd",
+        .cancelled = &cancelled,
+        .observer = noop_observer,
+        .delegation = noop_bridge,
+    });
+    defer remote_pwd.deinit(allocator);
+    try std.testing.expect(!remote_pwd.failed);
+    try tmp.dir.access(io, "remote/remote-argv-only.txt", .{});
+    try std.testing.expectError(error.FileNotFound, local_dir.access(io, "remote-argv-only.txt", .{}));
+}
