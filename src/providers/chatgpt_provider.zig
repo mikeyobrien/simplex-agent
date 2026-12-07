@@ -392,6 +392,7 @@ pub const ResponsesSseAccumulator = struct {
     reasoning: std.ArrayList(u8) = .empty,
     tool_calls: std.ArrayList(PendingResponseToolCall) = .empty,
     usage: provider_mod.Usage = .{},
+    stop_reason: ?provider_mod.StopReason = null,
     saw_event: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) ResponsesSseAccumulator {
@@ -498,6 +499,22 @@ pub const ResponsesSseAccumulator = struct {
             if (root.get("response")) |resp_val| {
                 if (resp_val == .object) {
                     try self.extractCompletedResponse(resp_val.object, sink);
+                }
+            }
+            return .done;
+        }
+
+        if (std.mem.eql(u8, event_type, "response.incomplete")) {
+            if (root.get("response")) |resp_val| {
+                if (resp_val == .object) {
+                    try self.extractCompletedResponse(resp_val.object, sink);
+                    self.stop_reason = .other;
+                    if (resp_val.object.get("incomplete_details")) |details| {
+                        if (details == .object) {
+                            const reason = getString(details.object, "reason") orelse "";
+                            if (std.mem.eql(u8, reason, "max_output_tokens")) self.stop_reason = .max_tokens;
+                        }
+                    }
                 }
             }
             return .done;
@@ -686,6 +703,7 @@ pub const ResponsesSseAccumulator = struct {
             .reasoning = owned_reasoning,
             .tool_calls = try materialized.toOwnedSlice(allocator),
             .usage = self.usage,
+            .stop_reason = self.stop_reason,
         };
     }
 };
@@ -768,6 +786,21 @@ test "encodes ChatGPT Responses API request with instructions, message input rol
     try std.testing.expectEqualStrings("input_text", input[0].object.get("content").?.array.items[0].object.get("type").?.string);
     try std.testing.expectEqualStrings("assistant", input[1].object.get("role").?.string);
     try std.testing.expectEqualStrings("output_text", input[1].object.get("content").?.array.items[0].object.get("type").?.string);
+}
+
+test "ChatGPT response.incomplete at max_output_tokens marks tool calls as truncated" {
+    const allocator = std.testing.allocator;
+    var sse = ResponsesSseAccumulator.init(allocator);
+    defer sse.deinit();
+
+    const line = "data: {\"type\":\"response.incomplete\",\"response\":{\"model\":\"gpt-5.3-codex\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"output_tokens\":128},\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"codemode\",\"arguments\":\"{\\\"code\\\":\"}]}}";
+    try std.testing.expectEqual(http_stream.SseStatus.done, try sse.feedLine(line, null, null));
+
+    const response = try sse.toResponse(allocator, "fallback");
+    defer response.deinit(allocator);
+    try std.testing.expectEqual(@as(?provider_mod.StopReason, .max_tokens), response.stop_reason);
+    try std.testing.expect(response.hasTruncatedToolCalls());
+    try std.testing.expectEqual(@as(?u64, 128), response.usage.completion_tokens);
 }
 
 test "parses ChatGPT Responses SSE deltas, reasoning, usage, and propagates sink cancellation" {

@@ -483,7 +483,16 @@ const WireResponseMessage = struct {
 
 const WireChoice = struct {
     message: ?WireResponseMessage = null,
+    finish_reason: ?[]const u8 = null,
 };
+
+fn parseFinishReason(finish_reason: ?[]const u8) ?provider_mod.StopReason {
+    const reason = finish_reason orelse return null;
+    if (std.mem.eql(u8, reason, "stop")) return .end_turn;
+    if (std.mem.eql(u8, reason, "tool_calls")) return .tool_use;
+    if (std.mem.eql(u8, reason, "length")) return .max_tokens;
+    return .other;
+}
 
 const WirePromptDetails = struct {
     cached_tokens: ?u64 = null,
@@ -581,6 +590,7 @@ pub fn parseChatResponse(
         .reasoning = owned_reasoning,
         .tool_calls = try tool_calls_list.toOwnedSlice(allocator),
         .usage = usage,
+        .stop_reason = parseFinishReason(parsed.value.choices[0].finish_reason),
     };
 }
 
@@ -605,6 +615,7 @@ const WireStreamDelta = struct {
 
 const WireStreamChoice = struct {
     delta: ?WireStreamDelta = null,
+    finish_reason: ?[]const u8 = null,
 };
 
 const WireStreamChunk = struct {
@@ -632,6 +643,7 @@ pub const SseAccumulator = struct {
     reasoning: std.ArrayList(u8) = .empty,
     tool_calls: std.ArrayList(PendingToolCall) = .empty,
     usage: provider_mod.Usage = .{},
+    stop_reason: ?provider_mod.StopReason = null,
     saw_chunk: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) SseAccumulator {
@@ -684,6 +696,9 @@ pub const SseAccumulator = struct {
         }
 
         if (parsed.value.choices.len > 0) {
+            if (parseFinishReason(parsed.value.choices[0].finish_reason)) |reason| {
+                self.stop_reason = reason;
+            }
             if (parsed.value.choices[0].delta) |delta| {
                 if (delta.reasoning orelse delta.reasoning_content) |reasoning_chunk| {
                     if (reasoning_chunk.len > 0) {
@@ -775,6 +790,7 @@ pub const SseAccumulator = struct {
             .reasoning = owned_reasoning,
             .tool_calls = try materialized.toOwnedSlice(allocator),
             .usage = self.usage,
+            .stop_reason = self.stop_reason,
         };
     }
 };
@@ -1279,6 +1295,32 @@ test "interleaved multi-index SSE tool calls keep distinct ids, names, and argum
     try std.testing.expectEqualStrings("call_beta", response.tool_calls[1].id);
     try std.testing.expectEqualStrings("park", response.tool_calls[1].name);
     try std.testing.expectEqualStrings("{\"reason\":\"waiting on review\"}", response.tool_calls[1].arguments);
+}
+
+test "finish_reason length marks streamed and non-streamed tool calls as truncated" {
+    const allocator = std.testing.allocator;
+
+    var sse = SseAccumulator.init(allocator);
+    defer sse.deinit();
+    const lines = [_][]const u8{
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"codemode\",\"arguments\":\"{\\\"code\\\":\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}",
+        "data: [DONE]",
+    };
+    for (lines) |line| {
+        if (try sse.feedLine(line, null, null) == .done) break;
+    }
+    const streamed = try sse.toResponse(allocator, "fallback");
+    defer streamed.deinit(allocator);
+    try std.testing.expectEqual(@as(?provider_mod.StopReason, .max_tokens), streamed.stop_reason);
+    try std.testing.expect(streamed.hasTruncatedToolCalls());
+
+    const complete = try parseChatResponse(allocator, "m",
+        \\{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c","function":{"name":"codemode","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+    );
+    defer complete.deinit(allocator);
+    try std.testing.expectEqual(@as(?provider_mod.StopReason, .tool_use), complete.stop_reason);
+    try std.testing.expect(!complete.hasTruncatedToolCalls());
 }
 
 test "encodes reasoning_effort in OpenAI-compat requests only when configured" {
