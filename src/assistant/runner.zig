@@ -2303,6 +2303,7 @@ pub const AssistantRunner = struct {
                 .job_id = tr.id,
                 .title = tr.title,
                 .prompt = tr.blocker_text,
+                .choices = tr.question_choices,
             }),
             else => {},
         }
@@ -5056,6 +5057,78 @@ test "runner fires delegation_ready, delegation_failed, and needs_you lifecycle 
     try std.testing.expectEqualStrings("needs_you", needs_parsed.value.object.get("event").?.string);
     try std.testing.expectEqualStrings(j_needs.id, needs_parsed.value.object.get("job_id").?.string);
     try std.testing.expectEqualStrings("Approve production rollout?", needs_parsed.value.object.get("prompt").?.string);
+}
+
+test "needs_you hook receives quick-pick choices array when delegate.question supplies choices" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "record_needs.sh",
+        .data =
+        \\#!/bin/sh
+        \\cat > "$1"
+        \\
+        ,
+    });
+    {
+        const script = try tmp.dir.openFile(io, "record_needs.sh", .{});
+        defer script.close(io);
+        try script.setPermissions(io, .fromMode(0o755));
+    }
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ root_path, "record_needs.sh" });
+    defer allocator.free(script_path);
+    const needs_out = try std.fs.path.join(allocator, &.{ root_path, "needs_choices.json" });
+    defer allocator.free(needs_out);
+    const needs_argv = [_][]const u8{ script_path, needs_out };
+
+    var hooks_runner = try hooks_mod.Runner.init(allocator, io, .{
+        .needs_you = &.{.{ .name = "notify-choices", .argv = &needs_argv, .timeout_ms = 5000 }},
+    }, .{ .default_cwd = root_path });
+    defer hooks_runner.deinit();
+
+    const q_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "call_q_choices",
+        .name = "codemode",
+        .arguments = "{\"code\":\"delegate.question('Rollout strategy?', { choices: ['Canary', 'Full rollout', 'Hold'] });\"}",
+    }};
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &q_calls } },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+        .workspace = tmp.dir,
+        .hooks = &hooks_runner,
+    });
+    defer runner.deinit();
+
+    const job = try runner.store.createJob(.{ .title = "Rollout Approval", .goal = "Ask rollout choice" });
+    defer job.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+    try std.testing.expect(hooks_runner.waitForIdle(5000));
+
+    const raw = try tmp.dir.readFileAlloc(io, "needs_choices.json", allocator, .limited(64 * 1024));
+    defer allocator.free(raw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectEqualStrings("needs_you", parsed.value.object.get("event").?.string);
+    try std.testing.expectEqualStrings(job.id, parsed.value.object.get("job_id").?.string);
+    try std.testing.expectEqualStrings("Rollout strategy?", parsed.value.object.get("prompt").?.string);
+    const choices = parsed.value.object.get("choices").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), choices.len);
+    try std.testing.expectEqualStrings("Canary", choices[0].string);
+    try std.testing.expectEqualStrings("Full rollout", choices[1].string);
+    try std.testing.expectEqualStrings("Hold", choices[2].string);
 }
 
 test "worker delegate.question supports optional choices[] validation via codemode and preserves 1-arg compatibility" {

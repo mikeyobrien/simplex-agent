@@ -82,8 +82,14 @@ pub fn codemodeValidationError(
 }
 
 pub fn formatCodemodeToolOutput(allocator: std.mem.Allocator, exec_res: codemode_mod.ExecutionResult) error{OutOfMemory}![]u8 {
-    if (!exec_res.failed) return allocator.dupe(u8, exec_res.value);
-    return std.json.Stringify.valueAlloc(allocator, .{ .@"error" = exec_res.value }, .{});
+    const base = if (!exec_res.failed)
+        try allocator.dupe(u8, exec_res.value)
+    else
+        try std.json.Stringify.valueAlloc(allocator, .{ .@"error" = exec_res.value }, .{});
+    const extra = exec_res.additional_context orelse return base;
+    if (extra.len == 0) return base;
+    defer allocator.free(base);
+    return std.fmt.allocPrint(allocator, "{s}\n\n[hook additional_context]\n{s}", .{ base, extra });
 }
 
 const SharedMessagePayload = struct {

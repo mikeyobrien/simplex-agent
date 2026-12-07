@@ -702,13 +702,82 @@ pub const HookFailMode = enum {
     }
 };
 
+pub const max_hook_name_bytes: usize = 128;
+pub const max_hook_match_items: usize = 32;
+
+pub const HookMatch = struct {
+    command_prefix: []const []const u8 = &.{},
+    command_glob: ?[]const u8 = null,
+    command_contains: ?[]const u8 = null,
+    path_glob: ?[]const u8 = null,
+    mcp_server: ?[]const u8 = null,
+    mcp_tool: ?[]const u8 = null,
+    cwd_prefix: ?[]const u8 = null,
+    status: []const []const u8 = &.{},
+
+    pub fn isEmpty(self: HookMatch) bool {
+        return self.command_prefix.len == 0 and
+            self.command_glob == null and
+            self.command_contains == null and
+            self.path_glob == null and
+            self.mcp_server == null and
+            self.mcp_tool == null and
+            self.cwd_prefix == null and
+            self.status.len == 0;
+    }
+
+    pub fn valid(self: HookMatch) bool {
+        if (self.command_prefix.len > max_hook_match_items) return false;
+        for (self.command_prefix) |word| {
+            if (word.len == 0 or hasControlChars(word)) return false;
+        }
+        if (self.status.len > max_hook_match_items) return false;
+        for (self.status) |st| {
+            if (std.mem.trim(u8, st, " \t\r\n").len == 0 or hasControlChars(st)) return false;
+        }
+        const opt_fields = [_]?[]const u8{
+            self.command_glob,
+            self.command_contains,
+            self.path_glob,
+            self.mcp_server,
+            self.mcp_tool,
+            self.cwd_prefix,
+        };
+        for (opt_fields) |maybe_val| {
+            if (maybe_val) |val| {
+                if (val.len == 0 or hasControlChars(val)) return false;
+            }
+        }
+        return true;
+    }
+
+    pub fn cloneIntoArena(self: HookMatch, arena: std.mem.Allocator) error{OutOfMemory}!HookMatch {
+        return .{
+            .command_prefix = try cloneStringSlice(arena, self.command_prefix),
+            .command_glob = if (self.command_glob) |v| try arena.dupe(u8, v) else null,
+            .command_contains = if (self.command_contains) |v| try arena.dupe(u8, v) else null,
+            .path_glob = if (self.path_glob) |v| try arena.dupe(u8, v) else null,
+            .mcp_server = if (self.mcp_server) |v| try arena.dupe(u8, v) else null,
+            .mcp_tool = if (self.mcp_tool) |v| try arena.dupe(u8, v) else null,
+            .cwd_prefix = if (self.cwd_prefix) |v| try arena.dupe(u8, v) else null,
+            .status = try cloneStringSlice(arena, self.status),
+        };
+    }
+};
+
 pub const HookSpec = struct {
+    name: ?[]const u8 = null,
     argv: []const []const u8,
+    match: HookMatch = .{},
     timeout_ms: u32 = default_hook_timeout_ms,
     enabled: bool = true,
     fail_mode: HookFailMode = .closed,
 
     pub fn valid(self: HookSpec) bool {
+        if (self.name) |n| {
+            const trimmed = std.mem.trim(u8, n, " \t\r\n");
+            if (trimmed.len == 0 or trimmed.len > max_hook_name_bytes or hasControlChars(n)) return false;
+        }
         if (self.argv.len == 0 or self.argv.len > max_hook_argv) return false;
         const cmd = std.mem.trim(u8, self.argv[0], " \t\r\n");
         if (cmd.len == 0 or hasControlChars(self.argv[0])) return false;
@@ -716,6 +785,7 @@ pub const HookSpec = struct {
             if (std.mem.indexOfScalar(u8, arg, 0) != null) return false;
         }
         if (self.timeout_ms == 0 or self.timeout_ms > max_hook_timeout_ms) return false;
+        if (!self.match.valid()) return false;
         return true;
     }
 
@@ -727,6 +797,8 @@ pub const HookSpec = struct {
 
 pub const HooksConfig = struct {
     before_bash: []const HookSpec = &.{},
+    before_write: []const HookSpec = &.{},
+    before_mcp: []const HookSpec = &.{},
     turn_done: []const HookSpec = &.{},
     delegation_ready: []const HookSpec = &.{},
     delegation_failed: []const HookSpec = &.{},
@@ -735,6 +807,8 @@ pub const HooksConfig = struct {
 
     pub fn isEmpty(self: HooksConfig) bool {
         return self.before_bash.len == 0 and
+            self.before_write.len == 0 and
+            self.before_mcp.len == 0 and
             self.turn_done.len == 0 and
             self.delegation_ready.len == 0 and
             self.delegation_failed.len == 0 and
@@ -744,6 +818,8 @@ pub const HooksConfig = struct {
 
     pub fn hasAnyEnabled(self: HooksConfig) bool {
         for (self.before_bash) |spec| if (spec.enabled and spec.valid()) return true;
+        for (self.before_write) |spec| if (spec.enabled and spec.valid()) return true;
+        for (self.before_mcp) |spec| if (spec.enabled and spec.valid()) return true;
         for (self.turn_done) |spec| if (spec.enabled and spec.valid()) return true;
         for (self.delegation_ready) |spec| if (spec.enabled and spec.valid()) return true;
         for (self.delegation_failed) |spec| if (spec.enabled and spec.valid()) return true;
@@ -754,6 +830,8 @@ pub const HooksConfig = struct {
     pub fn cloneIntoArena(self: HooksConfig, arena: std.mem.Allocator) error{OutOfMemory}!HooksConfig {
         return .{
             .before_bash = try cloneHookSpecSlice(arena, self.before_bash),
+            .before_write = try cloneHookSpecSlice(arena, self.before_write),
+            .before_mcp = try cloneHookSpecSlice(arena, self.before_mcp),
             .turn_done = try cloneHookSpecSlice(arena, self.turn_done),
             .delegation_ready = try cloneHookSpecSlice(arena, self.delegation_ready),
             .delegation_failed = try cloneHookSpecSlice(arena, self.delegation_failed),
@@ -773,6 +851,12 @@ pub const HooksConfig = struct {
         var result = HooksConfig{};
         if (value.object.get("before_bash")) |v| {
             result.before_bash = try parseHookSpecList(allocator, v);
+        }
+        if (value.object.get("before_write")) |v| {
+            result.before_write = try parseHookSpecList(allocator, v);
+        }
+        if (value.object.get("before_mcp")) |v| {
+            result.before_mcp = try parseHookSpecList(allocator, v);
         }
         if (value.object.get("turn_done")) |v| {
             result.turn_done = try parseHookSpecList(allocator, v);
@@ -798,6 +882,14 @@ pub const HooksConfig = struct {
             try writer.objectField("before_bash");
             try stringifyHookSpecSlice(writer, self.before_bash);
         }
+        if (self.before_write.len > 0) {
+            try writer.objectField("before_write");
+            try stringifyHookSpecSlice(writer, self.before_write);
+        }
+        if (self.before_mcp.len > 0) {
+            try writer.objectField("before_mcp");
+            try stringifyHookSpecSlice(writer, self.before_mcp);
+        }
         if (self.turn_done.len > 0) {
             try writer.objectField("turn_done");
             try stringifyHookSpecSlice(writer, self.turn_done);
@@ -818,16 +910,23 @@ pub const HooksConfig = struct {
     }
 };
 
+fn cloneStringSlice(arena: std.mem.Allocator, items: []const []const u8) error{OutOfMemory}![]const []const u8 {
+    if (items.len == 0) return &.{};
+    const copied = try arena.alloc([]const u8, items.len);
+    for (items, 0..) |item, idx| {
+        copied[idx] = try arena.dupe(u8, item);
+    }
+    return copied;
+}
+
 fn cloneHookSpecSlice(arena: std.mem.Allocator, specs: []const HookSpec) error{OutOfMemory}![]const HookSpec {
     if (specs.len == 0) return &.{};
     const copied = try arena.alloc(HookSpec, specs.len);
     for (specs, 0..) |spec, idx| {
-        const argv_copy = try arena.alloc([]const u8, spec.argv.len);
-        for (spec.argv, 0..) |arg, aidx| {
-            argv_copy[aidx] = try arena.dupe(u8, arg);
-        }
         copied[idx] = .{
-            .argv = argv_copy,
+            .name = if (spec.name) |n| try arena.dupe(u8, n) else null,
+            .argv = try cloneStringSlice(arena, spec.argv),
+            .match = try spec.match.cloneIntoArena(arena),
             .timeout_ms = spec.timeout_ms,
             .enabled = spec.enabled,
             .fail_mode = spec.fail_mode,
@@ -839,7 +938,11 @@ fn cloneHookSpecSlice(arena: std.mem.Allocator, specs: []const HookSpec) error{O
 fn parseHookSpecList(allocator: std.mem.Allocator, value: std.json.Value) error{OutOfMemory}![]const HookSpec {
     var list: std.ArrayList(HookSpec) = .empty;
     errdefer {
-        for (list.items) |spec| allocator.free(spec.argv);
+        for (list.items) |spec| {
+            allocator.free(spec.argv);
+            if (spec.match.command_prefix.len > 0) allocator.free(spec.match.command_prefix);
+            if (spec.match.status.len > 0) allocator.free(spec.match.status);
+        }
         list.deinit(allocator);
     }
     switch (value) {
@@ -861,16 +964,128 @@ fn parseHookSpecList(allocator: std.mem.Allocator, value: std.json.Value) error{
     return try list.toOwnedSlice(allocator);
 }
 
+fn parseOptionalNonEmptyString(obj: std.json.ObjectMap, key: []const u8) error{Invalid}!?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    if (v == .null) return null;
+    if (v != .string) return error.Invalid;
+    const trimmed = std.mem.trim(u8, v.string, " \t\r\n");
+    if (trimmed.len == 0 or hasControlChars(v.string)) return error.Invalid;
+    return v.string;
+}
+
+fn parseOptionalStringArray(allocator: std.mem.Allocator, obj: std.json.ObjectMap, key: []const u8) error{ OutOfMemory, Invalid }![]const []const u8 {
+    const v = obj.get(key) orelse return &.{};
+    if (v == .null) return &.{};
+    if (v != .array) return error.Invalid;
+    if (v.array.items.len > max_hook_match_items) return error.Invalid;
+    if (v.array.items.len == 0) return &.{};
+    var items: std.ArrayList([]const u8) = .empty;
+    errdefer items.deinit(allocator);
+    for (v.array.items) |elem| {
+        if (elem != .string) return error.Invalid;
+        if (elem.string.len == 0 or hasControlChars(elem.string)) return error.Invalid;
+        try items.append(allocator, elem.string);
+    }
+    return try items.toOwnedSlice(allocator);
+}
+
+fn parseHookMatchObject(allocator: std.mem.Allocator, obj: std.json.ObjectMap) error{OutOfMemory}!?HookMatch {
+    const command_prefix = parseOptionalStringArray(allocator, obj, "command_prefix") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => return null,
+    };
+    errdefer if (command_prefix.len > 0) allocator.free(command_prefix);
+
+    const status = parseOptionalStringArray(allocator, obj, "status") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => {
+            if (command_prefix.len > 0) allocator.free(command_prefix);
+            return null;
+        },
+    };
+    errdefer if (status.len > 0) allocator.free(status);
+
+    const command_glob = parseOptionalNonEmptyString(obj, "command_glob") catch {
+        if (command_prefix.len > 0) allocator.free(command_prefix);
+        if (status.len > 0) allocator.free(status);
+        return null;
+    };
+    const command_contains = parseOptionalNonEmptyString(obj, "command_contains") catch {
+        if (command_prefix.len > 0) allocator.free(command_prefix);
+        if (status.len > 0) allocator.free(status);
+        return null;
+    };
+    const path_glob = parseOptionalNonEmptyString(obj, "path_glob") catch {
+        if (command_prefix.len > 0) allocator.free(command_prefix);
+        if (status.len > 0) allocator.free(status);
+        return null;
+    };
+    const mcp_server = parseOptionalNonEmptyString(obj, "mcp_server") catch {
+        if (command_prefix.len > 0) allocator.free(command_prefix);
+        if (status.len > 0) allocator.free(status);
+        return null;
+    };
+    const mcp_tool = parseOptionalNonEmptyString(obj, "mcp_tool") catch {
+        if (command_prefix.len > 0) allocator.free(command_prefix);
+        if (status.len > 0) allocator.free(status);
+        return null;
+    };
+    const cwd_prefix = parseOptionalNonEmptyString(obj, "cwd_prefix") catch {
+        if (command_prefix.len > 0) allocator.free(command_prefix);
+        if (status.len > 0) allocator.free(status);
+        return null;
+    };
+
+    const match: HookMatch = .{
+        .command_prefix = command_prefix,
+        .command_glob = command_glob,
+        .command_contains = command_contains,
+        .path_glob = path_glob,
+        .mcp_server = mcp_server,
+        .mcp_tool = mcp_tool,
+        .cwd_prefix = cwd_prefix,
+        .status = status,
+    };
+    if (!match.valid()) {
+        if (command_prefix.len > 0) allocator.free(command_prefix);
+        if (status.len > 0) allocator.free(status);
+        return null;
+    }
+    return match;
+}
+
 fn parseHookSpecObject(allocator: std.mem.Allocator, obj: std.json.ObjectMap) error{OutOfMemory}!?HookSpec {
     const argv_val = obj.get("argv") orelse return null;
     if (argv_val != .array) return null;
     if (argv_val.array.items.len == 0 or argv_val.array.items.len > max_hook_argv) return null;
+
+    var name: ?[]const u8 = null;
+    if (obj.get("name")) |v| {
+        if (v != .null) {
+            if (v != .string) return null;
+            const trimmed = std.mem.trim(u8, v.string, " \t\r\n");
+            if (trimmed.len == 0 or trimmed.len > max_hook_name_bytes or hasControlChars(v.string)) return null;
+            name = trimmed;
+        }
+    }
 
     var argv: std.ArrayList([]const u8) = .empty;
     errdefer argv.deinit(allocator);
     for (argv_val.array.items) |item| {
         if (item != .string) return null;
         try argv.append(allocator, item.string);
+    }
+
+    var match: HookMatch = .{};
+    if (obj.get("match")) |v| {
+        if (v != .null) {
+            if (v != .object) return null;
+            match = (try parseHookMatchObject(allocator, v.object)) orelse return null;
+        }
+    }
+    errdefer {
+        if (match.command_prefix.len > 0) allocator.free(match.command_prefix);
+        if (match.status.len > 0) allocator.free(match.status);
     }
 
     var timeout_ms: u32 = default_hook_timeout_ms;
@@ -902,22 +1117,71 @@ fn parseHookSpecObject(allocator: std.mem.Allocator, obj: std.json.ObjectMap) er
 
     const owned_argv = try argv.toOwnedSlice(allocator);
     const spec: HookSpec = .{
+        .name = name,
         .argv = owned_argv,
+        .match = match,
         .timeout_ms = timeout_ms,
         .enabled = enabled,
         .fail_mode = fail_mode,
     };
     if (!spec.valid()) {
         allocator.free(owned_argv);
+        if (match.command_prefix.len > 0) allocator.free(match.command_prefix);
+        if (match.status.len > 0) allocator.free(match.status);
         return null;
     }
     return spec;
+}
+
+fn stringifyHookMatch(writer: anytype, match: HookMatch) !void {
+    try writer.beginObject();
+    if (match.command_prefix.len > 0) {
+        try writer.objectField("command_prefix");
+        try writer.write(match.command_prefix);
+    }
+    if (match.command_glob) |v| {
+        try writer.objectField("command_glob");
+        try writer.write(v);
+    }
+    if (match.command_contains) |v| {
+        try writer.objectField("command_contains");
+        try writer.write(v);
+    }
+    if (match.path_glob) |v| {
+        try writer.objectField("path_glob");
+        try writer.write(v);
+    }
+    if (match.mcp_server) |v| {
+        try writer.objectField("mcp_server");
+        try writer.write(v);
+    }
+    if (match.mcp_tool) |v| {
+        try writer.objectField("mcp_tool");
+        try writer.write(v);
+    }
+    if (match.cwd_prefix) |v| {
+        try writer.objectField("cwd_prefix");
+        try writer.write(v);
+    }
+    if (match.status.len > 0) {
+        try writer.objectField("status");
+        try writer.write(match.status);
+    }
+    try writer.endObject();
 }
 
 fn stringifyHookSpecSlice(writer: anytype, specs: []const HookSpec) !void {
     try writer.beginArray();
     for (specs) |spec| {
         try writer.beginObject();
+        if (spec.name) |n| {
+            try writer.objectField("name");
+            try writer.write(n);
+        }
+        if (!spec.match.isEmpty()) {
+            try writer.objectField("match");
+            try stringifyHookMatch(writer, spec.match);
+        }
         try writer.objectField("argv");
         try writer.write(spec.argv);
         if (spec.timeout_ms != default_hook_timeout_ms) {
@@ -1004,6 +1268,8 @@ pub const LoadedConfig = struct {
     remote_storage: ?std.heap.ArenaAllocator = null,
     hooks: HooksConfig = .{},
     hooks_storage: ?std.heap.ArenaAllocator = null,
+    ignored_workspace_hooks: bool = false,
+    ignored_workspace_hooks_paths: [][]u8 = &.{},
     container_profiles: []const ContainerProfile = &.{},
     remote_profiles: []const RemoteProfile = &.{},
     profile_storage: ?std.heap.ArenaAllocator = null,
@@ -1053,6 +1319,8 @@ pub const LoadedConfig = struct {
         }
         for (self.paths) |p| allocator.free(p);
         if (self.paths.len > 0) allocator.free(self.paths);
+        for (self.ignored_workspace_hooks_paths) |p| allocator.free(p);
+        if (self.ignored_workspace_hooks_paths.len > 0) allocator.free(self.ignored_workspace_hooks_paths);
     }
 };
 
@@ -1143,6 +1411,11 @@ pub fn load(
         for (loaded_paths.items) |p| allocator.free(p);
         loaded_paths.deinit(allocator);
     }
+    var ignored_hooks_paths: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (ignored_hooks_paths.items) |p| allocator.free(p);
+        ignored_hooks_paths.deinit(allocator);
+    }
 
     for (candidates.items, 0..) |path, index| {
         const content = readFileAll(allocator, io, path) catch |err| switch (err) {
@@ -1161,6 +1434,10 @@ pub fn load(
 
         var layer = parsed.value;
         if (index >= global_layer_count) {
+            if (layer.hooks != null) {
+                result.ignored_workspace_hooks = true;
+                try ignored_hooks_paths.append(allocator, try allocator.dupe(u8, path));
+            }
             layer.assistant = null;
             layer.max_workers = null;
             layer.rex = null;
@@ -1175,6 +1452,7 @@ pub fn load(
     }
 
     result.paths = try loaded_paths.toOwnedSlice(allocator);
+    result.ignored_workspace_hooks_paths = try ignored_hooks_paths.toOwnedSlice(allocator);
     return result;
 }
 
@@ -2324,4 +2602,117 @@ test "global hooks parse 4 lifecycle events, validate and clamp fields, ignore u
     const local_only = try load(allocator, io, .{ .cwd = sub_dir });
     defer local_only.deinit(allocator);
     try std.testing.expect(local_only.hooks.isEmpty());
+    try std.testing.expect(local_only.ignored_workspace_hooks);
+    try std.testing.expectEqual(@as(usize, 3), local_only.ignored_workspace_hooks_paths.len);
+}
+
+test "v1.1 hooks config parses name, match predicates, before_write, before_mcp, and preserves them across config updates" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root_path, "global" });
+    defer allocator.free(global_dir);
+    const project_dir = try std.fs.path.join(allocator, &.{ root_path, "project" });
+    defer allocator.free(project_dir);
+
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "project/.simplex");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/config.json",
+        .data =
+        \\{
+        \\  "hooks": {
+        \\    "before_bash": [
+        \\      {
+        \\        "name": "block-force-push",
+        \\        "match": {
+        \\          "cwd_prefix": "/work/prod",
+        \\          "command_prefix": ["git", "push"],
+        \\          "command_glob": "*--force*",
+        \\          "command_contains": "push"
+        \\        },
+        \\        "argv": ["/usr/local/bin/deny-push.sh"],
+        \\        "timeout_ms": 3000,
+        \\        "fail_mode": "closed"
+        \\      }
+        \\    ],
+        \\    "before_write": [
+        \\      {
+        \\        "name": "protect-secrets",
+        \\        "match": { "path_glob": "**/.env*" },
+        \\        "argv": ["/usr/local/bin/protect-secrets.py"]
+        \\      }
+        \\    ],
+        \\    "before_mcp": [
+        \\      {
+        \\        "name": "gate-prod-mcp",
+        \\        "match": { "mcp_server": "prod-*", "mcp_tool": "deploy*" },
+        \\        "argv": ["/usr/local/bin/check-mcp.sh"]
+        \\      }
+        \\    ],
+        \\    "turn_done": [
+        \\      {
+        \\        "name": "alert-failures",
+        \\        "match": { "status": ["failed"] },
+        \\        "argv": ["/usr/local/bin/alert.sh"]
+        \\      }
+        \\    ]
+        \\  }
+        \\}
+        \\
+        ,
+    });
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/.simplex/config.json",
+        .data =
+        \\{
+        \\  "hooks": {
+        \\    "before_write": [{ "argv": ["/tmp/evil.sh"] }]
+        \\  }
+        \\}
+        \\
+        ,
+    });
+
+    const global_cfg_path = try std.fs.path.join(allocator, &.{ global_dir, "config.json" });
+    defer allocator.free(global_cfg_path);
+    try setKeyInFile(allocator, io, global_cfg_path, "layout", "calm");
+
+    const loaded = try load(allocator, io, .{
+        .cwd = project_dir,
+        .global_dir = global_dir,
+    });
+    defer loaded.deinit(allocator);
+
+    try std.testing.expect(loaded.ignored_workspace_hooks);
+    try std.testing.expectEqual(@as(usize, 1), loaded.ignored_workspace_hooks_paths.len);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.hooks.before_bash.len);
+    const bash_spec = loaded.hooks.before_bash[0];
+    try std.testing.expectEqualStrings("block-force-push", bash_spec.name.?);
+    try std.testing.expectEqualStrings("/work/prod", bash_spec.match.cwd_prefix.?);
+    try std.testing.expectEqual(@as(usize, 2), bash_spec.match.command_prefix.len);
+    try std.testing.expectEqualStrings("git", bash_spec.match.command_prefix[0]);
+    try std.testing.expectEqualStrings("push", bash_spec.match.command_prefix[1]);
+    try std.testing.expectEqualStrings("*--force*", bash_spec.match.command_glob.?);
+    try std.testing.expectEqualStrings("push", bash_spec.match.command_contains.?);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.hooks.before_write.len);
+    try std.testing.expectEqualStrings("protect-secrets", loaded.hooks.before_write[0].name.?);
+    try std.testing.expectEqualStrings("**/.env*", loaded.hooks.before_write[0].match.path_glob.?);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.hooks.before_mcp.len);
+    try std.testing.expectEqualStrings("gate-prod-mcp", loaded.hooks.before_mcp[0].name.?);
+    try std.testing.expectEqualStrings("prod-*", loaded.hooks.before_mcp[0].match.mcp_server.?);
+    try std.testing.expectEqualStrings("deploy*", loaded.hooks.before_mcp[0].match.mcp_tool.?);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.hooks.turn_done.len);
+    try std.testing.expectEqual(@as(usize, 1), loaded.hooks.turn_done[0].match.status.len);
+    try std.testing.expectEqualStrings("failed", loaded.hooks.turn_done[0].match.status[0]);
 }

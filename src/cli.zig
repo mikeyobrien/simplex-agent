@@ -5,6 +5,8 @@ const chatgpt_oauth_mod = @import("providers/chatgpt_oauth.zig");
 const chatgpt_provider_mod = @import("providers/chatgpt_provider.zig");
 const codeshape_mod = @import("codeshape/codeshape.zig");
 const config_mod = @import("config.zig");
+const event_log_mod = @import("journal/event_log.zig");
+const hooks_mod = @import("hooks.zig");
 const instructions_mod = @import("instructions.zig");
 const openai_compat_mod = @import("providers/openai_compat.zig");
 const provider_mod = @import("providers/provider.zig");
@@ -47,6 +49,9 @@ const cli_help_text =
     \\  simplex-agent --max-steps <n>              Max model steps per turn (0 = unlimited)
     \\  simplex-agent mcp serve                    Run Simplex stdio MCP server (codemode, recall, proxied MCPs)
     \\  simplex-agent config [set|unset] [...]     Show or edit .simplex/config.json
+    \\  simplex-agent hooks list [--json]          Show effective hooks and ignored workspace hooks
+    \\  simplex-agent hooks test <event> [opts]    Run configured hooks against a synthetic payload
+    \\  simplex-agent hooks log [--limit N] [--json]  Show recent hook_event entries from journals
     \\  simplex-agent login                        Sign in with ChatGPT OAuth
     \\  simplex-agent login --no-browser           Print OAuth URL without opening browser
     \\  simplex-agent status                       Show ChatGPT OAuth status
@@ -246,6 +251,7 @@ pub const CliCommand = enum {
     invalid_assistant_args,
     invalid_max_workers,
     config,
+    hooks,
     mcp_serve,
     login,
     login_no_browser,
@@ -314,6 +320,7 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
         return .space;
     }
     if (std.mem.eql(u8, first, "config")) return .config;
+    if (std.mem.eql(u8, first, "hooks")) return .hooks;
     if (std.mem.eql(u8, first, "mcp")) {
         if (args.len == 3 and std.mem.eql(u8, args[2], "serve")) return .mcp_serve;
         return .help;
@@ -1517,6 +1524,276 @@ pub fn runConfigCommand(
     return error.InvalidArguments;
 }
 
+pub const hooks_usage =
+    \\Usage:
+    \\  simplex-agent hooks list [--json] [--cwd <dir>]
+    \\  simplex-agent hooks test <event> [--command <cmd>] [--path <path>] [--content <text>] [--server <name>] [--tool <name>] [--args <json>] [--cwd <dir>] [--status <status>] [--json]
+    \\  simplex-agent hooks log [--session <id>] [--limit <N>] [--cwd <dir>] [--json]
+    \\
+    \\Events:
+    \\  before_bash, before_write, before_mcp, turn_done, delegation_ready, delegation_failed, needs_you
+    \\
+;
+
+pub const HooksAction = union(enum) {
+    help,
+    list: struct {
+        json: bool = false,
+        cwd: ?[]const u8 = null,
+    },
+    test_event: struct {
+        trigger: event_log_mod.HookTrigger,
+        command: []const u8 = "echo hello",
+        path: []const u8 = "example.txt",
+        content: []const u8 = "sample content\n",
+        server: []const u8 = "demo",
+        tool: []const u8 = "ping",
+        arguments_json: []const u8 = "{}",
+        cwd: ?[]const u8 = null,
+        status: event_log_mod.TurnOutcome = .completed,
+        json: bool = false,
+    },
+    log: struct {
+        session_id: ?[]const u8 = null,
+        limit: usize = 20,
+        cwd: ?[]const u8 = null,
+        json: bool = false,
+    },
+};
+
+fn parseTurnOutcome(raw: []const u8) ?event_log_mod.TurnOutcome {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(trimmed, "completed")) return .completed;
+    if (std.ascii.eqlIgnoreCase(trimmed, "cancelled")) return .cancelled;
+    if (std.ascii.eqlIgnoreCase(trimmed, "failed") or std.ascii.eqlIgnoreCase(trimmed, "error")) return .failed;
+    return null;
+}
+
+pub fn parseHooksFlags(sub_args: []const [:0]const u8) ?HooksAction {
+    if (sub_args.len == 0) return .{ .list = .{} };
+    const sub = sub_args[0];
+    if (std.mem.eql(u8, sub, "--help") or std.mem.eql(u8, sub, "-h") or std.mem.eql(u8, sub, "help")) {
+        return .help;
+    }
+
+    if (std.mem.eql(u8, sub, "list")) {
+        var json = false;
+        var cwd: ?[]const u8 = null;
+        var i: usize = 1;
+        while (i < sub_args.len) : (i += 1) {
+            const arg = sub_args[i];
+            if (std.mem.eql(u8, arg, "--json")) {
+                json = true;
+            } else if (consumeFlagValue(sub_args, &i, "--cwd")) |val| {
+                if (!validDirectoryFlag(val)) return null;
+                cwd = val;
+            } else {
+                return null;
+            }
+        }
+        return .{ .list = .{ .json = json, .cwd = cwd } };
+    }
+
+    if (std.mem.eql(u8, sub, "test")) {
+        if (sub_args.len < 2) return null;
+        const trigger = event_log_mod.HookTrigger.parse(sub_args[1]) orelse return null;
+        var command: []const u8 = "echo hello";
+        var path: []const u8 = "example.txt";
+        var content: []const u8 = "sample content\n";
+        var server: []const u8 = "demo";
+        var tool: []const u8 = "ping";
+        var arguments_json: []const u8 = "{}";
+        var cwd: ?[]const u8 = null;
+        var status: event_log_mod.TurnOutcome = .completed;
+        var json = false;
+
+        var i: usize = 2;
+        while (i < sub_args.len) : (i += 1) {
+            const arg = sub_args[i];
+            if (std.mem.eql(u8, arg, "--json")) {
+                json = true;
+            } else if (consumeFlagValue(sub_args, &i, "--command")) |val| {
+                command = val;
+            } else if (consumeFlagValue(sub_args, &i, "--path")) |val| {
+                if (val.len == 0) return null;
+                path = val;
+            } else if (consumeFlagValue(sub_args, &i, "--content")) |val| {
+                content = val;
+            } else if (consumeFlagValue(sub_args, &i, "--server")) |val| {
+                if (val.len == 0) return null;
+                server = val;
+            } else if (consumeFlagValue(sub_args, &i, "--tool")) |val| {
+                if (val.len == 0) return null;
+                tool = val;
+            } else if (consumeFlagValue(sub_args, &i, "--args")) |val| {
+                arguments_json = val;
+            } else if (consumeFlagValue(sub_args, &i, "--cwd")) |val| {
+                if (!validDirectoryFlag(val)) return null;
+                cwd = val;
+            } else if (consumeFlagValue(sub_args, &i, "--status")) |val| {
+                status = parseTurnOutcome(val) orelse return null;
+            } else {
+                return null;
+            }
+        }
+        return .{ .test_event = .{
+            .trigger = trigger,
+            .command = command,
+            .path = path,
+            .content = content,
+            .server = server,
+            .tool = tool,
+            .arguments_json = arguments_json,
+            .cwd = cwd,
+            .status = status,
+            .json = json,
+        } };
+    }
+
+    if (std.mem.eql(u8, sub, "log")) {
+        var session_id: ?[]const u8 = null;
+        var limit: usize = 20;
+        var cwd: ?[]const u8 = null;
+        var json = false;
+
+        var i: usize = 1;
+        while (i < sub_args.len) : (i += 1) {
+            const arg = sub_args[i];
+            if (std.mem.eql(u8, arg, "--json")) {
+                json = true;
+            } else if (consumeFlagValue(sub_args, &i, "--session")) |val| {
+                if (val.len == 0) return null;
+                session_id = val;
+            } else if (consumeFlagValue(sub_args, &i, "--limit")) |val| {
+                const parsed = parseTrimmedUsize(val) orelse return null;
+                if (parsed == 0) return null;
+                limit = parsed;
+            } else if (consumeFlagValue(sub_args, &i, "--cwd")) |val| {
+                if (!validDirectoryFlag(val)) return null;
+                cwd = val;
+            } else {
+                return null;
+            }
+        }
+        return .{ .log = .{
+            .session_id = session_id,
+            .limit = limit,
+            .cwd = cwd,
+            .json = json,
+        } };
+    }
+
+    return null;
+}
+
+pub fn executeHooksCommandAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    sub_args: []const [:0]const u8,
+) ![]u8 {
+    const action = parseHooksFlags(sub_args) orelse return error.InvalidArguments;
+    switch (action) {
+        .help => return allocator.dupe(u8, hooks_usage),
+        .list => |opts| {
+            const global_dir = try instructions_mod.resolveGlobalDir(allocator, environ_map);
+            defer if (global_dir) |d| allocator.free(d);
+            var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const cwd_path: ?[]const u8 = opts.cwd orelse if (std.Io.Dir.cwd().realPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| null;
+            const loaded = try config_mod.load(allocator, io, .{
+                .cwd = cwd_path,
+                .global_dir = global_dir,
+                .validate_worker_limits = false,
+            });
+            defer loaded.deinit(allocator);
+            if (opts.json) {
+                const raw = try hooks_mod.formatHooksListJson(
+                    allocator,
+                    loaded.hooks,
+                    loaded.ignored_workspace_hooks,
+                    loaded.ignored_workspace_hooks_paths,
+                );
+                defer allocator.free(raw);
+                return std.fmt.allocPrint(allocator, "{s}\n", .{raw});
+            }
+            return hooks_mod.formatHooksListText(
+                allocator,
+                loaded.hooks,
+                loaded.ignored_workspace_hooks,
+                loaded.ignored_workspace_hooks_paths,
+            );
+        },
+        .test_event => |opts| {
+            const global_dir = try instructions_mod.resolveGlobalDir(allocator, environ_map);
+            defer if (global_dir) |d| allocator.free(d);
+            var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const effective_cwd: []const u8 = opts.cwd orelse if (std.Io.Dir.cwd().realPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| "";
+            const loaded = try config_mod.load(allocator, io, .{
+                .cwd = if (effective_cwd.len > 0) effective_cwd else null,
+                .global_dir = global_dir,
+                .validate_worker_limits = false,
+            });
+            defer loaded.deinit(allocator);
+            const report = try hooks_mod.runHooksTest(allocator, io, loaded.hooks, .{
+                .trigger = opts.trigger,
+                .cwd = effective_cwd,
+                .command = opts.command,
+                .path = opts.path,
+                .content = opts.content,
+                .server = opts.server,
+                .tool = opts.tool,
+                .arguments_json = opts.arguments_json,
+                .status = opts.status,
+            }, environ_map);
+            defer report.deinit(allocator);
+            if (opts.json) {
+                const raw = try hooks_mod.formatHooksTestJson(allocator, report);
+                defer allocator.free(raw);
+                return std.fmt.allocPrint(allocator, "{s}\n", .{raw});
+            }
+            return hooks_mod.formatHooksTestText(allocator, report);
+        },
+        .log => |opts| {
+            var opened_dir: ?std.Io.Dir = null;
+            defer if (opened_dir) |d| d.close(io);
+            const workspace: std.Io.Dir = if (opts.cwd) |dir_path| blk: {
+                const d = if (std.fs.path.isAbsolute(dir_path))
+                    try std.Io.Dir.openDirAbsolute(io, dir_path, .{})
+                else
+                    try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+                opened_dir = d;
+                break :blk d;
+            } else std.Io.Dir.cwd();
+
+            const entries = try hooks_mod.collectHooksLog(allocator, io, workspace, opts.session_id, opts.limit);
+            defer hooks_mod.freeHookLogEntries(allocator, entries);
+            if (opts.json) {
+                const raw = try hooks_mod.formatHooksLogJson(allocator, entries);
+                defer allocator.free(raw);
+                return std.fmt.allocPrint(allocator, "{s}\n", .{raw});
+            }
+            return hooks_mod.formatHooksLogText(allocator, entries);
+        },
+    }
+}
+
+pub fn runHooksCommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    sub_args: []const [:0]const u8,
+) !void {
+    const output = executeHooksCommandAlloc(allocator, io, environ_map, sub_args) catch |err| switch (err) {
+        error.InvalidArguments => {
+            try writeStderr(io, hooks_usage);
+            return error.InvalidArguments;
+        },
+        else => return err,
+    };
+    defer allocator.free(output);
+    try writeStdout(io, output);
+}
+
 pub const ConfigStore = struct {
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
@@ -1614,7 +1891,7 @@ pub fn runAuthCommand(
                 try writeStdout(io, "ChatGPT OAuth: not signed in. Run `simplex-agent login`.\n");
             }
         },
-        .chat, .assistant, .assistant_daemon, .assistant_control, .wake, .space, .invalid_assistant_args, .invalid_max_workers, .config, .mcp_serve, .version, .help => unreachable,
+        .chat, .assistant, .assistant_daemon, .assistant_control, .wake, .space, .invalid_assistant_args, .invalid_max_workers, .config, .hooks, .mcp_serve, .version, .help => unreachable,
     }
 }
 
@@ -2019,4 +2296,182 @@ test "parses assistant daemon and stop subcommands cleanly" {
     try std.testing.expectEqual(@as(@FieldType(AssistantControlFlags, "action"), .stop), sflags.action);
     try std.testing.expectEqualStrings("/tmp/a", sflags.assistant_dir.?);
     try std.testing.expect(sflags.json);
+}
+
+test "hooks CLI list, test, and log inspect configured hooks, warn on ignored workspace hooks, evaluate matchers, and render journaled events" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expectEqual(CliCommand.hooks, parseCliCommand(&.{ "simplex-agent", "hooks", "list" }));
+    try std.testing.expectEqual(CliCommand.hooks, parseCliCommand(&.{ "simplex-agent", "hooks", "test", "before_bash" }));
+    try std.testing.expectEqual(CliCommand.hooks, parseCliCommand(&.{ "simplex-agent", "hooks", "log", "--limit", "5" }));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root_path, "global" });
+    defer allocator.free(global_dir);
+    const ws_dir = try std.fs.path.join(allocator, &.{ root_path, "workspace" });
+    defer allocator.free(ws_dir);
+    const ws_dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{ws_dir}, 0);
+    defer allocator.free(ws_dir_z);
+
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "workspace/.simplex");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/guard.sh",
+        .data =
+        \\#!/bin/sh
+        \\input=$(cat)
+        \\case "$input" in
+        \\  *"--force"*)
+        \\    echo "force push forbidden" >&2
+        \\    exit 2
+        \\    ;;
+        \\  *)
+        \\    printf '{"additional_context":"checked by cli test"}\n'
+        \\    ;;
+        \\esac
+        \\
+        ,
+    });
+    {
+        const f = try tmp.dir.openFile(io, "global/guard.sh", .{});
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o755));
+    }
+    const guard_path = try std.fs.path.join(allocator, &.{ global_dir, "guard.sh" });
+    defer allocator.free(guard_path);
+
+    const global_cfg = try std.fmt.allocPrint(allocator,
+        \\{{
+        \\  "hooks": {{
+        \\    "before_bash": [
+        \\      {{
+        \\        "name": "guard-git",
+        \\        "match": {{ "command_prefix": ["git", "push"] }},
+        \\        "argv": ["{s}"]
+        \\      }},
+        \\      {{
+        \\        "name": "only-rm",
+        \\        "match": {{ "command_prefix": ["rm"] }},
+        \\        "argv": ["{s}"]
+        \\      }}
+        \\    ]
+        \\  }}
+        \\}}
+        \\
+    , .{ guard_path, guard_path });
+    defer allocator.free(global_cfg);
+    try tmp.dir.writeFile(io, .{ .sub_path = "global/config.json", .data = global_cfg });
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "workspace/.simplex/config.json",
+        .data =
+        \\{
+        \\  "hooks": {
+        \\    "before_bash": [{ "argv": ["/bin/false"] }]
+        \\  }
+        \\}
+        \\
+        ,
+    });
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", global_dir);
+
+    {
+        const text = try executeHooksCommandAlloc(allocator, io, &env, &.{ "list", "--cwd", ws_dir_z });
+        defer allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Warning: workspace-local hooks were ignored") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "guard-git") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "command_prefix=[git, push]") != null);
+
+        const json_out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "list", "--json", "--cwd", ws_dir_z });
+        defer allocator.free(json_out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_out, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ignored_workspace_hooks").?.bool);
+        try std.testing.expectEqual(@as(usize, 1), parsed.value.object.get("ignored_workspace_hooks_paths").?.array.items.len);
+    }
+
+    {
+        const json_out = try executeHooksCommandAlloc(allocator, io, &env, &.{
+            "test",
+            "before_bash",
+            "--command",
+            "git push origin main --force",
+            "--cwd",
+            ws_dir_z,
+            "--json",
+        });
+        defer allocator.free(json_out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_out, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.get("allowed").?.bool);
+        const items = parsed.value.object.get("hooks").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), items.len);
+        try std.testing.expectEqualStrings("matched", items[0].object.get("status").?.string);
+        try std.testing.expectEqual(@as(i64, 2), items[0].object.get("exit_code").?.integer);
+        try std.testing.expectEqualStrings("deny", items[0].object.get("decision").?.string);
+        try std.testing.expectEqualStrings("force push forbidden", items[0].object.get("reason").?.string);
+        try std.testing.expectEqualStrings("skipped_no_match", items[1].object.get("status").?.string);
+    }
+
+    {
+        const text = try executeHooksCommandAlloc(allocator, io, &env, &.{
+            "test",
+            "before_bash",
+            "--command",
+            "git push origin feature",
+            "--cwd",
+            ws_dir_z,
+        });
+        defer allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "checked by cli test") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Overall decision: allow") != null);
+    }
+
+    {
+        var ws_open = try std.Io.Dir.openDirAbsolute(io, ws_dir, .{});
+        defer ws_open.close(io);
+        var writer = try event_log_mod.SessionWriter.openWithMeta(allocator, io, ws_open, .{ .model = "stub" });
+        defer writer.close();
+        _ = try writer.append(.{ .hook_event = .{
+            .trigger = .before_write,
+            .outcome = .denied,
+            .name = "protect-secrets",
+            .argv0 = "/usr/local/bin/protect.sh",
+            .exit_code = 2,
+            .reason = "blocked .env write",
+            .elapsed_ms = 14,
+        } });
+        _ = try writer.append(.{ .hook_event = .{
+            .trigger = .before_mcp,
+            .outcome = .allowed,
+            .name = "audit-mcp",
+            .argv0 = "/usr/local/bin/audit.sh",
+            .exit_code = 0,
+            .elapsed_ms = 7,
+        } });
+
+        const log_text = try executeHooksCommandAlloc(allocator, io, &env, &.{ "log", "--limit", "5", "--cwd", ws_dir_z });
+        defer allocator.free(log_text);
+        try std.testing.expect(std.mem.indexOf(u8, log_text, "before_write") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log_text, "protect-secrets") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log_text, "14ms") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log_text, "before_mcp") != null);
+
+        const log_json = try executeHooksCommandAlloc(allocator, io, &env, &.{ "log", "--limit", "1", "--cwd", ws_dir_z, "--json" });
+        defer allocator.free(log_json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, log_json, .{});
+        defer parsed.deinit();
+        const events = parsed.value.object.get("events").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), events.len);
+        try std.testing.expectEqualStrings("before_mcp", events[0].object.get("trigger").?.string);
+    }
 }

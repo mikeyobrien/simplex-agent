@@ -142,10 +142,31 @@ pub const McpResult = struct {
 
 pub const HookTrigger = enum {
     before_bash,
+    before_write,
+    before_mcp,
     turn_done,
     delegation_ready,
     delegation_failed,
     needs_you,
+
+    pub fn parse(text: []const u8) ?HookTrigger {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(trimmed, "before_bash")) return .before_bash;
+        if (std.ascii.eqlIgnoreCase(trimmed, "before_write")) return .before_write;
+        if (std.ascii.eqlIgnoreCase(trimmed, "before_mcp")) return .before_mcp;
+        if (std.ascii.eqlIgnoreCase(trimmed, "turn_done")) return .turn_done;
+        if (std.ascii.eqlIgnoreCase(trimmed, "delegation_ready")) return .delegation_ready;
+        if (std.ascii.eqlIgnoreCase(trimmed, "delegation_failed")) return .delegation_failed;
+        if (std.ascii.eqlIgnoreCase(trimmed, "needs_you")) return .needs_you;
+        return null;
+    }
+
+    pub fn isGate(self: HookTrigger) bool {
+        return switch (self) {
+            .before_bash, .before_write, .before_mcp => true,
+            .turn_done, .delegation_ready, .delegation_failed, .needs_you => false,
+        };
+    }
 };
 
 pub const HookOutcome = enum {
@@ -161,6 +182,7 @@ pub const HookEvent = struct {
     request: ?Offset = null,
     trigger: HookTrigger,
     outcome: HookOutcome,
+    name: ?[]const u8 = null,
     argv0: []const u8 = "",
     exit_code: ?i32 = null,
     reason: ?[]const u8 = null,

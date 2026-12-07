@@ -1174,6 +1174,9 @@ const Runtime = struct {
             .instruction_paths = self.instruction_paths,
             .config_paths = self.config_paths,
             .provider_profiles = if (self.loaded_config) |cfg| cfg.provider_profiles else &.{},
+            .hooks_config = if (self.loaded_config) |cfg| cfg.hooks else .{},
+            .ignored_workspace_hooks = if (self.loaded_config) |cfg| cfg.ignored_workspace_hooks else false,
+            .ignored_workspace_hooks_paths = if (self.loaded_config) |cfg| cfg.ignored_workspace_hooks_paths else &.{},
             .set_provider = if (has_provider_ctl) .{ .ctx = self, .set = Runtime.setProviderErased } else null,
             .set_model = if (has_provider_ctl) .{ .ctx = self, .set = Runtime.setModelErased } else null,
             .list_models = if (has_provider_ctl) .{ .ctx = self, .list = Runtime.listModelsErased } else null,
@@ -3249,6 +3252,13 @@ fn dispatchNonInteractiveCommand(
         .config => {
             cli_mod.runConfigCommand(allocator, io, environ_map, if (args.len > 2) args[2..] else &.{}) catch |err| switch (err) {
                 error.UnknownKey, error.InvalidValue, error.InvalidArguments, error.MissingHomeDirectory, error.InvalidMaxWorkers, error.InvalidMaxWorkersEnv => return 1,
+                else => return err,
+            };
+            return 0;
+        },
+        .hooks => {
+            cli_mod.runHooksCommand(allocator, io, environ_map, if (args.len > 2) args[2..] else &.{}) catch |err| switch (err) {
+                error.InvalidArguments, error.FileNotFound, error.NotDir, error.AccessDenied => return 1,
                 else => return err,
             };
             return 0;

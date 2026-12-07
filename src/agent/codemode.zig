@@ -62,9 +62,11 @@ pub const ExecutionResult = struct {
     invoked_recall: bool,
     bash_calls: usize,
     elapsed_ms: u64,
+    additional_context: ?[]u8 = null,
 
     pub fn deinit(self: ExecutionResult, allocator: std.mem.Allocator) void {
         allocator.free(self.value);
+        if (self.additional_context) |ctx| allocator.free(ctx);
     }
 };
 
@@ -478,6 +480,8 @@ const HostContext = struct {
     invoked_recall: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     journal_mutex: std.Io.Mutex = .init,
     observer_mutex: std.Io.Mutex = .init,
+    hook_context_mutex: std.Io.Mutex = .init,
+    hook_contexts: std.ArrayList(u8) = .empty,
     async_mutex: std.Io.Mutex = .init,
     async_cond: std.Io.Condition = .init,
     next_call_id: u64 = 1,
@@ -488,6 +492,31 @@ const HostContext = struct {
         self.cleanupAsync();
         self.workers.deinit(self.allocator);
         self.completed.deinit(self.allocator);
+        self.hook_contexts.deinit(self.allocator);
+    }
+
+    fn resolveHookCwd(self: *const HostContext, buf: *[std.fs.max_path_bytes]u8) []const u8 {
+        if (self.opts.journal) |j| return j.cwd;
+        if (self.effectiveWorkspace()) |ws| {
+            if (ws.realPath(self.io, buf)) |n| return buf[0..n] else |_| {}
+        }
+        return "";
+    }
+
+    fn effectiveBlobWorkspace(self: *const HostContext) ?std.Io.Dir {
+        if (self.opts.journal) |journal| return journal.workspace;
+        return self.opts.blob_workspace orelse self.effectiveWorkspace();
+    }
+
+    fn recordHookContext(self: *HostContext, decision: hooks_mod.GateDecision) void {
+        const text = decision.additional_context orelse return;
+        if (text.len == 0) return;
+        self.hook_context_mutex.lockUncancelable(self.io);
+        defer self.hook_context_mutex.unlock(self.io);
+        if (self.hook_contexts.items.len > 0) {
+            self.hook_contexts.appendSlice(self.allocator, "\n\n") catch return;
+        }
+        self.hook_contexts.appendSlice(self.allocator, text) catch {};
     }
 
     fn isCancelled(self: *HostContext) bool {
@@ -899,14 +928,11 @@ const HostContext = struct {
 
         const exec_offset: ?event_log.Offset = self.requireExecutionOffset(out) catch return;
 
+        var hook_decision: ?hooks_mod.GateDecision = null;
+        defer if (hook_decision) |d| d.deinit(self.allocator);
         if (self.opts.hooks) |hooks_runner| {
             var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const hook_cwd: []const u8 = if (self.opts.journal) |j|
-                j.cwd
-            else if (self.effectiveWorkspace()) |ws|
-                if (ws.realPath(self.io, &cwd_buf)) |n| cwd_buf[0..n] else |_| ""
-            else
-                "";
+            const hook_cwd = self.resolveHookCwd(&cwd_buf);
             const decision = hooks_runner.checkBeforeBash(self.allocator, .{
                 .command = command,
                 .argv = argv_opt,
@@ -917,6 +943,7 @@ const HostContext = struct {
                 .session_id = if (self.opts.journal) |j| j.currentSessionId() else "",
                 .execution_offset = exec_offset,
                 .journal = self.opts.journal,
+                .blob_workspace = self.effectiveBlobWorkspace(),
             }, &self.local_cancelled) catch |err| switch (err) {
                 error.Cancelled => {
                     out.*.fatal_error = fatal_cancelled;
@@ -927,7 +954,8 @@ const HostContext = struct {
                     return;
                 },
             };
-            defer decision.deinit(self.allocator);
+            hook_decision = decision;
+            self.recordHookContext(decision);
             if (!decision.allowed) {
                 if (decision.reason) |reason| {
                     self.setCallErrorFmt(
@@ -942,6 +970,7 @@ const HostContext = struct {
                 return;
             }
         }
+        const hook_note: ?HookContextNote = if (hook_decision) |d| HookContextNote.fromDecision(d) else null;
 
         const call_offset: ?event_log.Offset = if (exec_offset) |exec_off|
             (self.appendJournalOrFatal(.{ .bash_call = .{
@@ -962,11 +991,11 @@ const HostContext = struct {
             .idle_timeout_ms = request.idle_timeout_ms,
         };
         if (request.wait_ms) |wait_ms| {
-            self.handleManagedBash(command, argv_opt, opts, call_offset, wait_ms, out);
+            self.handleManagedBash(command, argv_opt, opts, call_offset, wait_ms, hook_note, out);
             return;
         }
 
-        self.runForegroundBash(command, argv_opt, opts, call_offset, started, out);
+        self.runForegroundBash(command, argv_opt, opts, call_offset, started, hook_note, out);
     }
 
     fn runForegroundBash(
@@ -976,6 +1005,7 @@ const HostContext = struct {
         opts: bash_mod.BashOptions,
         call_offset: ?event_log.Offset,
         started: std.Io.Timestamp,
+        hook_note: ?HookContextNote,
         out: *c.SimplexQjsCallOut,
     ) void {
         self.emitNestedBashStart(command, started.toMilliseconds());
@@ -1051,7 +1081,7 @@ const HostContext = struct {
         self.emitNestedBashFinish(command, bash_result, elapsed_ms);
         _ = self.bash_calls.fetchAdd(1, .acq_rel);
 
-        self.setCallJson(out, encodeBashResultJson(self.allocator, bash_result));
+        self.setCallJson(out, encodeBashResultJson(self.allocator, bash_result, hook_note));
     }
 
     fn handleManagedBash(
@@ -1061,6 +1091,7 @@ const HostContext = struct {
         opts: bash_mod.BashOptions,
         call_offset: ?event_log.Offset,
         wait_ms: u64,
+        hook_note: ?HookContextNote,
         out: *c.SimplexQjsCallOut,
     ) void {
         if (self.opts.job_bridge != null) {
@@ -1089,7 +1120,7 @@ const HostContext = struct {
                     self.setCallError(out, "managed shell job failed", false);
                     return;
                 };
-                self.setCallJson(out, encodeBashResultJson(self.allocator, result));
+                self.setCallJson(out, encodeBashResultJson(self.allocator, result, hook_note));
                 return;
             }
             const elapsed = elapsedSince(self.io, started);
@@ -1269,6 +1300,63 @@ const HostContext = struct {
         const base_dir = self.effectiveWorkspace() orelse std.Io.Dir.cwd();
         const is_abs = std.fs.path.isAbsolute(path);
 
+        var hook_decision: ?hooks_mod.GateDecision = null;
+        defer if (hook_decision) |d| d.deinit(self.allocator);
+        if (self.opts.hooks) |hooks_runner| {
+            const exec_offset: ?event_log.Offset = self.requireExecutionOffset(out) catch return;
+            var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const hook_cwd = self.resolveHookCwd(&cwd_buf);
+            var resolved_owned: ?[]u8 = null;
+            defer if (resolved_owned) |rp| self.allocator.free(rp);
+            const resolved_path: []const u8 = blk: {
+                if (is_abs) {
+                    resolved_owned = std.fs.path.resolve(self.allocator, &.{path}) catch null;
+                } else if (hook_cwd.len > 0) {
+                    resolved_owned = std.fs.path.resolve(self.allocator, &.{ hook_cwd, path }) catch null;
+                } else {
+                    resolved_owned = std.fs.path.resolve(self.allocator, &.{path}) catch null;
+                }
+                break :blk resolved_owned orelse path;
+            };
+
+            const decision = hooks_runner.checkBeforeWrite(self.allocator, .{
+                .path = path,
+                .resolved_path = resolved_path,
+                .content = content,
+                .cwd = hook_cwd,
+                .call_id = self.opts.call_id,
+                .session_id = if (self.opts.journal) |j| j.currentSessionId() else "",
+                .execution_offset = exec_offset,
+                .journal = self.opts.journal,
+                .blob_workspace = self.effectiveBlobWorkspace(),
+            }, &self.local_cancelled) catch |err| switch (err) {
+                error.Cancelled => {
+                    out.*.fatal_error = fatal_cancelled;
+                    return;
+                },
+                error.OutOfMemory => {
+                    out.*.fatal_error = fatal_oom;
+                    return;
+                },
+            };
+            hook_decision = decision;
+            self.recordHookContext(decision);
+            if (!decision.allowed) {
+                if (decision.reason) |reason| {
+                    self.setCallErrorFmt(
+                        out,
+                        "before_write hook denied write: {s}",
+                        .{reason},
+                        "before_write hook denied write",
+                    );
+                } else {
+                    self.setCallError(out, "before_write hook denied write", false);
+                }
+                return;
+            }
+        }
+        const hook_note: ?HookContextNote = if (hook_decision) |d| HookContextNote.fromDecision(d) else null;
+
         if (std.fs.path.dirname(path)) |parent| {
             if (parent.len > 0) {
                 const mkdir_dir = if (is_abs) std.Io.Dir.cwd() else base_dir;
@@ -1299,7 +1387,7 @@ const HostContext = struct {
             return;
         };
 
-        self.setCallJson(out, std.fmt.allocPrint(self.allocator, "{{\"bytesWritten\":{d}}}", .{content.len}));
+        self.setCallJson(out, encodeWriteFileJson(self.allocator, content.len, hook_note));
     }
 
     fn handleRecall(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut) void {
@@ -1542,7 +1630,51 @@ const HostContext = struct {
             break :blk owned_args.?;
         } else "{}";
 
-        self.runMcpOperation(server, .{ .tool = .{ .name = tool, .arguments_json = args_json } }, out);
+        var hook_decision: ?hooks_mod.GateDecision = null;
+        defer if (hook_decision) |d| d.deinit(self.allocator);
+        if (self.opts.hooks) |hooks_runner| {
+            const exec_offset: ?event_log.Offset = self.requireExecutionOffset(out) catch return;
+            var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const hook_cwd = self.resolveHookCwd(&cwd_buf);
+            const decision = hooks_runner.checkBeforeMcp(self.allocator, .{
+                .server = server,
+                .tool = tool,
+                .arguments_json = args_json,
+                .cwd = hook_cwd,
+                .call_id = self.opts.call_id,
+                .session_id = if (self.opts.journal) |j| j.currentSessionId() else "",
+                .execution_offset = exec_offset,
+                .journal = self.opts.journal,
+                .blob_workspace = self.effectiveBlobWorkspace(),
+            }, &self.local_cancelled) catch |err| switch (err) {
+                error.Cancelled => {
+                    out.*.fatal_error = fatal_cancelled;
+                    return;
+                },
+                error.OutOfMemory => {
+                    out.*.fatal_error = fatal_oom;
+                    return;
+                },
+            };
+            hook_decision = decision;
+            self.recordHookContext(decision);
+            if (!decision.allowed) {
+                if (decision.reason) |reason| {
+                    self.setCallErrorFmt(
+                        out,
+                        "before_mcp hook denied call: {s}",
+                        .{reason},
+                        "before_mcp hook denied call",
+                    );
+                } else {
+                    self.setCallError(out, "before_mcp hook denied call", false);
+                }
+                return;
+            }
+        }
+        const hook_note: ?HookContextNote = if (hook_decision) |d| HookContextNote.fromDecision(d) else null;
+
+        self.runMcpOperation(server, .{ .tool = .{ .name = tool, .arguments_json = args_json } }, hook_note, out);
     }
 
     fn handleMcpResourceOperation(self: *HostContext, args: []const std.json.Value, out: *c.SimplexQjsCallOut, read: bool) void {
@@ -1556,13 +1688,13 @@ const HostContext = struct {
 
         if (read) {
             const uri = nonEmptyStringArg(args, 1) orelse return self.setCallError(out, message, true);
-            self.runMcpOperation(server, .{ .read_resource = uri }, out);
+            self.runMcpOperation(server, .{ .read_resource = uri }, null, out);
         } else {
-            self.runMcpOperation(server, .list_resources, out);
+            self.runMcpOperation(server, .list_resources, null, out);
         }
     }
 
-    fn runMcpOperation(self: *HostContext, server: []const u8, operation: mcp_manager.Operation, out: *c.SimplexQjsCallOut) void {
+    fn runMcpOperation(self: *HostContext, server: []const u8, operation: mcp_manager.Operation, hook_note: ?HookContextNote, out: *c.SimplexQjsCallOut) void {
         const mgr = self.opts.mcp orelse {
             self.setCallError(out, "No MCP servers configured", false);
             return;
@@ -1639,7 +1771,7 @@ const HostContext = struct {
             return;
         }
 
-        self.setCallJson(out, encodeMcpCallJson(self.allocator, outcome, operation == .read_resource));
+        self.setCallJson(out, encodeMcpCallJson(self.allocator, outcome, operation == .read_resource, hook_note));
     }
 };
 
@@ -1688,7 +1820,7 @@ pub fn jobOperation(allocator: std.mem.Allocator, scope: *bash_mod.JobScope, met
         if (info.state == .running) return allocator.dupe(u8, "null");
         job.markYielded(false);
         const result = job.completedResult() orelse return error.JobFailed;
-        return encodeBashResultJson(allocator, result);
+        return encodeBashResultJson(allocator, result, null);
     }
     if (std.mem.eql(u8, method, "yield")) {
         const job = try scope.getPending(id);
@@ -1743,25 +1875,85 @@ pub fn makeJobCompletionCard(allocator: std.mem.Allocator, info: bash_mod.JobInf
     };
 }
 
-fn encodeBashResultJson(allocator: std.mem.Allocator, res: tools_mod.BashResult) error{OutOfMemory}![]u8 {
+const HookContextNote = struct {
+    text: []const u8,
+    blob: ?[]const u8 = null,
+    truncated: bool = false,
+
+    fn fromDecision(decision: hooks_mod.GateDecision) ?HookContextNote {
+        const text = decision.additional_context orelse return null;
+        if (text.len == 0) return null;
+        return .{
+            .text = text,
+            .blob = decision.additional_context_blob,
+            .truncated = decision.additional_context_truncated,
+        };
+    }
+
+    fn writeOptionalFields(self: HookContextNote, jw: *std.json.Stringify) error{OutOfMemory}!void {
+        jw.objectField("additionalContext") catch return error.OutOfMemory;
+        jw.write(self.text) catch return error.OutOfMemory;
+        if (self.blob) |b| {
+            jw.objectField("additionalContextBlob") catch return error.OutOfMemory;
+            jw.write(b) catch return error.OutOfMemory;
+        }
+        if (self.truncated) {
+            jw.objectField("additionalContextTruncated") catch return error.OutOfMemory;
+            jw.write(true) catch return error.OutOfMemory;
+        }
+    }
+};
+
+fn encodeWriteFileJson(allocator: std.mem.Allocator, bytes_written: usize, hook_note: ?HookContextNote) error{OutOfMemory}![]u8 {
+    if (hook_note == null) {
+        return std.fmt.allocPrint(allocator, "{{\"bytesWritten\":{d}}}", .{bytes_written});
+    }
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    jw.beginObject() catch return error.OutOfMemory;
+    jw.objectField("bytesWritten") catch return error.OutOfMemory;
+    jw.write(bytes_written) catch return error.OutOfMemory;
+    try hook_note.?.writeOptionalFields(&jw);
+    jw.endObject() catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn encodeBashResultJson(allocator: std.mem.Allocator, res: tools_mod.BashResult, hook_note: ?HookContextNote) error{OutOfMemory}![]u8 {
     const clean_out = try event_log.sanitizeUtf8Alloc(allocator, res.stdout);
     defer allocator.free(clean_out);
     const clean_err = try event_log.sanitizeUtf8Alloc(allocator, res.stderr);
     defer allocator.free(clean_err);
 
-    return std.json.Stringify.valueAlloc(allocator, .{
-        .exitCode = res.exit_code,
-        .timedOut = res.timed_out,
-        .timeoutReason = if (res.timeout_reason) |reason| reason.name() else null,
-        .stdout = clean_out,
-        .stderr = clean_err,
-        .stdoutBytes = res.stdout_bytes,
-        .stderrBytes = res.stderr_bytes,
-        .stdoutTruncated = res.stdout_truncated,
-        .stderrTruncated = res.stderr_truncated,
-        .stdoutBlob = res.stdout_blob,
-        .stderrBlob = res.stderr_blob,
-    }, .{});
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    jw.beginObject() catch return error.OutOfMemory;
+    jw.objectField("exitCode") catch return error.OutOfMemory;
+    jw.write(res.exit_code) catch return error.OutOfMemory;
+    jw.objectField("timedOut") catch return error.OutOfMemory;
+    jw.write(res.timed_out) catch return error.OutOfMemory;
+    jw.objectField("timeoutReason") catch return error.OutOfMemory;
+    jw.write(if (res.timeout_reason) |reason| reason.name() else null) catch return error.OutOfMemory;
+    jw.objectField("stdout") catch return error.OutOfMemory;
+    jw.write(clean_out) catch return error.OutOfMemory;
+    jw.objectField("stderr") catch return error.OutOfMemory;
+    jw.write(clean_err) catch return error.OutOfMemory;
+    jw.objectField("stdoutBytes") catch return error.OutOfMemory;
+    jw.write(res.stdout_bytes) catch return error.OutOfMemory;
+    jw.objectField("stderrBytes") catch return error.OutOfMemory;
+    jw.write(res.stderr_bytes) catch return error.OutOfMemory;
+    jw.objectField("stdoutTruncated") catch return error.OutOfMemory;
+    jw.write(res.stdout_truncated) catch return error.OutOfMemory;
+    jw.objectField("stderrTruncated") catch return error.OutOfMemory;
+    jw.write(res.stderr_truncated) catch return error.OutOfMemory;
+    jw.objectField("stdoutBlob") catch return error.OutOfMemory;
+    jw.write(res.stdout_blob) catch return error.OutOfMemory;
+    jw.objectField("stderrBlob") catch return error.OutOfMemory;
+    jw.write(res.stderr_blob) catch return error.OutOfMemory;
+    if (hook_note) |note| try note.writeOptionalFields(&jw);
+    jw.endObject() catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 fn formatMcpCommandLabel(allocator: std.mem.Allocator, server: []const u8, tool: []const u8, args_json: []const u8) error{OutOfMemory}![]u8 {
@@ -1835,7 +2027,7 @@ fn encodeMcpDescribeJson(allocator: std.mem.Allocator, desc: mcp_manager.Describ
     return out.toOwnedSlice();
 }
 
-fn encodeMcpCallJson(allocator: std.mem.Allocator, outcome: mcp_manager.CallOutcome, resource_read: bool) error{OutOfMemory}![]u8 {
+fn encodeMcpCallJson(allocator: std.mem.Allocator, outcome: mcp_manager.CallOutcome, resource_read: bool, hook_note: ?HookContextNote) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     var jw: std.json.Stringify = .{ .writer = &out.writer };
@@ -1868,6 +2060,7 @@ fn encodeMcpCallJson(allocator: std.mem.Allocator, outcome: mcp_manager.CallOutc
     jw.write(outcome.text_blob) catch return error.OutOfMemory;
     jw.objectField("elapsedMs") catch return error.OutOfMemory;
     jw.write(outcome.elapsed_ms) catch return error.OutOfMemory;
+    if (hook_note) |note| try note.writeOptionalFields(&jw);
     jw.endObject() catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
@@ -1993,12 +2186,18 @@ pub fn execute(
     else
         "";
     const value = try allocator.dupe(u8, slice);
+    errdefer allocator.free(value);
+    const additional_context: ?[]u8 = if (host_ctx.hook_contexts.items.len > 0)
+        try hooks_mod.sanitizeMultiline(allocator, host_ctx.hook_contexts.items, hooks_mod.max_additional_context_bytes)
+    else
+        null;
     return .{
         .value = value,
         .failed = raw_res.failed,
         .invoked_recall = host_ctx.invoked_recall.load(.acquire),
         .bash_calls = host_ctx.bash_calls.load(.acquire),
         .elapsed_ms = elapsedSince(io, started),
+        .additional_context = additional_context,
     };
 }
 
@@ -3044,4 +3243,250 @@ test "codemode bash rejects invalid argv arrays with JS TypeError and enforces i
     defer bg_denied.deinit(allocator);
     try std.testing.expect(bg_denied.failed);
     try std.testing.expect(std.mem.indexOf(u8, bg_denied.value, "Background bash jobs are disabled") != null);
+}
+
+test "codemode before_write hook blocks forbidden file writes without creating files or dirs and injects additional_context on allowed writes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "deny_env.sh",
+        .data =
+        \\#!/bin/sh
+        \\echo "secrets files are read-only" >&2
+        \\exit 2
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "note_write.sh",
+        .data =
+        \\#!/bin/sh
+        \\printf '{"additional_context":"Remember to run zig fmt after editing."}\n'
+        \\
+        ,
+    });
+    for ([_][]const u8{ "deny_env.sh", "note_write.sh" }) |script_name| {
+        const f = try tmp.dir.openFile(io, script_name, .{});
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o755));
+    }
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const deny_script = try std.fs.path.join(allocator, &.{ root_path, "deny_env.sh" });
+    defer allocator.free(deny_script);
+    const note_script = try std.fs.path.join(allocator, &.{ root_path, "note_write.sh" });
+    defer allocator.free(note_script);
+
+    const deny_argv = [_][]const u8{deny_script};
+    const note_argv = [_][]const u8{note_script};
+
+    var hooks_runner = try hooks_mod.Runner.init(allocator, io, .{
+        .before_write = &.{
+            .{
+                .name = "protect-secrets",
+                .match = .{ .path_glob = "**/.env*" },
+                .argv = &deny_argv,
+                .timeout_ms = 5000,
+            },
+            .{
+                .name = "write-hint",
+                .match = .{ .path_glob = "*.txt" },
+                .argv = &note_argv,
+                .timeout_ms = 5000,
+            },
+        },
+    }, .{ .default_cwd = root_path });
+    defer hooks_runner.deinit();
+
+    var journal = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "stub" });
+    defer journal.close();
+    const req_off = try journal.append(.{ .user_request = .{ .text = "test before_write" } });
+    const reply_off = try journal.append(.{ .model_reply = .{ .model = "stub", .kind = .codemode, .text = "", .request = req_off } });
+    const exec_off = try journal.append(.{ .execution = .{ .reply = reply_off } });
+
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    const denied_res = try execute(allocator, io,
+        \\writeFile("secrets/.env.prod", "API_KEY=secret\n");
+    , .{
+        .workspace = tmp.dir,
+        .journal = &journal,
+        .execution_offset = exec_off,
+        .call_id = "call_write_deny",
+        .cancelled = &cancelled,
+        .hooks = &hooks_runner,
+    });
+    defer denied_res.deinit(allocator);
+    try std.testing.expect(denied_res.failed);
+    try std.testing.expect(std.mem.indexOf(u8, denied_res.value, "before_write hook denied write: secrets files are read-only") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "secrets/.env.prod", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "secrets", .{}));
+
+    const allowed_res = try execute(allocator, io,
+        \\return writeFile("notes.txt", "hello world");
+    , .{
+        .workspace = tmp.dir,
+        .journal = &journal,
+        .execution_offset = exec_off,
+        .call_id = "call_write_ok",
+        .cancelled = &cancelled,
+        .hooks = &hooks_runner,
+    });
+    defer allowed_res.deinit(allocator);
+    try std.testing.expect(!allowed_res.failed);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, allowed_res.value, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 11), parsed.value.object.get("bytesWritten").?.integer);
+    try std.testing.expectEqualStrings("Remember to run zig fmt after editing.", parsed.value.object.get("additionalContext").?.string);
+    try std.testing.expectEqualStrings("Remember to run zig fmt after editing.", allowed_res.additional_context.?);
+
+    const written = try tmp.dir.readFileAlloc(io, "notes.txt", allocator, .limited(1024));
+    defer allocator.free(written);
+    try std.testing.expectEqualStrings("hello world", written);
+
+    var reopened = try event_log.Log.openReadOnly(allocator, io, tmp.dir, journal.currentSessionId());
+    defer reopened.close();
+    var saw_denied: usize = 0;
+    var saw_allowed: usize = 0;
+    for (reopened.entries.items) |entry| {
+        if (entry.kind != .hook_event) continue;
+        const rec = try reopened.read(allocator, entry.offset);
+        defer rec.deinit();
+        const ev = rec.value.event.hook_event;
+        try std.testing.expectEqual(event_log.HookTrigger.before_write, ev.trigger);
+        if (ev.outcome == .denied) {
+            saw_denied += 1;
+            try std.testing.expectEqualStrings("protect-secrets", ev.name.?);
+        } else if (ev.outcome == .allowed) {
+            saw_allowed += 1;
+            try std.testing.expectEqualStrings("write-hint", ev.name.?);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), saw_denied);
+    try std.testing.expectEqual(@as(usize, 1), saw_allowed);
+}
+
+test "codemode before_mcp hook blocks forbidden MCP tool calls before invoking server and passes additional_context on allowed calls" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_mcp.py", .data = mcp_manager.fake_stdio_server_py });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ root_path, "fake_mcp.py" });
+    defer allocator.free(script_path);
+
+    try tmp.dir.createDirPath(io, ".simplex");
+    const cfg_json = try std.fmt.allocPrint(allocator,
+        \\{{"mcpServers":{{"demo":{{"command":"python3","args":["{s}"]}}}}}}
+    , .{script_path});
+    defer allocator.free(cfg_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".simplex/mcp.json", .data = cfg_json });
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mcp_gate.sh",
+        .data =
+        \\#!/bin/sh
+        \\input=$(cat)
+        \\case "$input" in
+        \\  *forbidden*)
+        \\    echo "forbidden MCP payload" >&2
+        \\    exit 2
+        \\    ;;
+        \\  *)
+        \\    printf '{"additional_context":"MCP call audited"}\n'
+        \\    ;;
+        \\esac
+        \\
+        ,
+    });
+    {
+        const f = try tmp.dir.openFile(io, "mcp_gate.sh", .{});
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o755));
+    }
+    const gate_script = try std.fs.path.join(allocator, &.{ root_path, "mcp_gate.sh" });
+    defer allocator.free(gate_script);
+    const gate_argv = [_][]const u8{gate_script};
+
+    var hooks_runner = try hooks_mod.Runner.init(allocator, io, .{
+        .before_mcp = &.{.{
+            .name = "audit-demo-mcp",
+            .match = .{ .mcp_server = "demo", .mcp_tool = "echo" },
+            .argv = &gate_argv,
+            .timeout_ms = 5000,
+        }},
+    }, .{ .default_cwd = root_path });
+    defer hooks_runner.deinit();
+
+    const mcp_config = @import("../mcp/config.zig");
+    const cache_path = try std.fs.path.join(allocator, &.{ root_path, "mcp-cache.json" });
+    defer allocator.free(cache_path);
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+    const loaded_mcp = try mcp_config.load(allocator, io, null, root_path);
+    var mgr = try mcp_manager.Manager.init(allocator, io, loaded_mcp, cache_path, &host_env, tmp.dir);
+    defer mgr.deinit();
+
+    var journal = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "stub" });
+    defer journal.close();
+    const req_off = try journal.append(.{ .user_request = .{ .text = "test before_mcp" } });
+    const reply_off = try journal.append(.{ .model_reply = .{ .model = "stub", .kind = .codemode, .text = "", .request = req_off } });
+    const exec_off = try journal.append(.{ .execution = .{ .reply = reply_off } });
+
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    const denied_res = try execute(allocator, io,
+        \\await mcp.call("demo", "echo", { msg: "forbidden" });
+    , .{
+        .workspace = tmp.dir,
+        .journal = &journal,
+        .execution_offset = exec_off,
+        .call_id = "call_mcp_deny",
+        .cancelled = &cancelled,
+        .mcp = &mgr,
+        .hooks = &hooks_runner,
+    });
+    defer denied_res.deinit(allocator);
+    try std.testing.expect(denied_res.failed);
+    try std.testing.expect(std.mem.indexOf(u8, denied_res.value, "before_mcp hook denied call: forbidden MCP payload") != null);
+
+    {
+        var reopened = try event_log.Log.openReadOnly(allocator, io, tmp.dir, journal.currentSessionId());
+        defer reopened.close();
+        var mcp_calls: usize = 0;
+        for (reopened.entries.items) |entry| {
+            if (entry.kind == .mcp_call) mcp_calls += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), mcp_calls);
+    }
+
+    const allowed_res = try execute(allocator, io,
+        \\return await mcp.call("demo", "echo", { msg: "permitted" });
+    , .{
+        .workspace = tmp.dir,
+        .journal = &journal,
+        .execution_offset = exec_off,
+        .call_id = "call_mcp_ok",
+        .cancelled = &cancelled,
+        .mcp = &mgr,
+        .hooks = &hooks_runner,
+    });
+    defer allowed_res.deinit(allocator);
+    try std.testing.expect(!allowed_res.failed);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, allowed_res.value, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("ok").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.value.object.get("text").?.string, "permitted") != null);
+    try std.testing.expectEqualStrings("MCP call audited", parsed.value.object.get("additionalContext").?.string);
+    try std.testing.expectEqualStrings("MCP call audited", allowed_res.additional_context.?);
 }

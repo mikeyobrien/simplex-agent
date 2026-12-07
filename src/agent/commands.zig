@@ -2,6 +2,7 @@ const std = @import("std");
 const app_mod = @import("../tui/app.zig");
 const chat_mod = @import("chat.zig");
 const config_mod = @import("../config.zig");
+const hooks_mod = @import("../hooks.zig");
 const instructions_mod = @import("../instructions.zig");
 const mcp_cache = @import("../mcp/cache.zig");
 const mcp_manager = @import("../mcp/manager.zig");
@@ -84,6 +85,7 @@ pub const Command = union(enum) {
     effort: EffortArg,
     invalid_effort: []const u8,
     config: ConfigAction,
+    hooks,
     acp_reset,
     acp_usage,
     provider: ?[]const u8,
@@ -227,6 +229,9 @@ pub const Context = struct {
     instruction_paths: []const []const u8 = &.{},
     config_paths: []const []const u8 = &.{},
     provider_profiles: []const config_mod.ProviderProfile = &.{},
+    hooks_config: config_mod.HooksConfig = .{},
+    ignored_workspace_hooks: bool = false,
+    ignored_workspace_hooks_paths: []const []const u8 = &.{},
     set_provider: ?ProviderSetter = null,
     set_model: ?ModelSetter = null,
     list_models: ?ModelLister = null,
@@ -255,6 +260,7 @@ const CommandName = enum {
     @"tool-cards",
     effort,
     config,
+    hooks,
     login,
     acp,
     provider,
@@ -306,6 +312,7 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .@"tool-cards", .args = "[mode]", .description = "Show or switch tool cards (compact, codeshape)", .aliases = &.{"tool-reasoning"} },
     .{ .name = .effort, .args = "[level]", .description = "Show or switch reasoning effort (none, minimal, low, medium, high, max)" },
     .{ .name = .config, .args = "[set|unset] [--project] <k> [v]", .description = "Show or edit .simplex/config.json" },
+    .{ .name = .hooks, .description = "Show effective hooks and warn if workspace hooks were ignored" },
     .{ .name = .login, .description = "Sign in with ChatGPT OAuth and switch to chatgpt" },
     .{ .name = .acp, .args = "reset", .description = "Restart the agy ACP subprocess and start a fresh ACP session" },
     .{ .name = .provider, .args = "[alias]", .description = "List or switch provider profiles (built-in or configured alias)" },
@@ -415,6 +422,7 @@ pub fn parse(input: []const u8) ?Command {
             .invalid => .{ .invalid_effort = arg },
         },
         .config => .{ .config = parseConfigAction(arg) },
+        .hooks => .hooks,
         .acp => if (std.ascii.eqlIgnoreCase(arg, "reset")) .acp_reset else .acp_usage,
         .provider => .{ .provider = optional_arg },
         .model => .{ .model = optional_arg },
@@ -453,6 +461,7 @@ pub fn isSafeWhileBusy(command: Command) bool {
     return switch (command) {
         .help,
         .status,
+        .hooks,
         .layout,
         .invalid_layout,
         .tool_reasoning,
@@ -629,6 +638,16 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
             try appendFormatted(ctx, "Unknown effort \"{s}\". Choose: none, minimal, low, medium, high, max", .{raw});
         },
         .config => |action| try handleConfigCommand(ctx, action),
+        .hooks => {
+            const text = try hooks_mod.formatHooksListText(
+                ctx.allocator,
+                ctx.hooks_config,
+                ctx.ignored_workspace_hooks,
+                ctx.ignored_workspace_hooks_paths,
+            );
+            defer ctx.allocator.free(text);
+            try ctx.app.appendEntry(.literal, std.mem.trimEnd(u8, text, "\n"));
+        },
         .acp_reset => {
             if (ctx.session.acp) |acp| {
                 acp.resetSession();
@@ -3641,6 +3660,7 @@ test "isSafeWhileBusy classifies display, read-only, assistant control, and idle
         "/mcp tools demo",
         "/config",
         "/config show",
+        "/hooks",
         "/provider",
         "/model",
         "/effort",
@@ -3694,4 +3714,42 @@ test "isSafeWhileBusy classifies display, read-only, assistant control, and idle
         const parsed = parse(input) orelse return error.TestUnexpectedResult;
         try std.testing.expect(!isSafeWhileBusy(parsed));
     }
+}
+
+test "/hooks slash command is safe while busy and displays effective hooks plus ignored workspace warning" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(parse("/hooks").? == .hooks);
+    try std.testing.expect(isSafeWhileBusy(parse("/hooks").?));
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    const argv = [_][]const u8{"/usr/local/bin/protect.sh"};
+    const ignored = [_][]const u8{"/tmp/proj/.simplex/config.json"};
+    const ctx: Context = .{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "stub",
+        .model_name = "stub-model",
+        .hooks_config = .{
+            .before_write = &.{.{
+                .name = "protect-secrets",
+                .match = .{ .path_glob = "**/.env*" },
+                .argv = &argv,
+            }},
+        },
+        .ignored_workspace_hooks = true,
+        .ignored_workspace_hooks_paths = &ignored,
+    };
+
+    try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/hooks")));
+    const last = app.entries.items[app.entries.items.len - 1].text;
+    try std.testing.expect(std.mem.indexOf(u8, last, "Warning: workspace-local hooks were ignored") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last, "/tmp/proj/.simplex/config.json") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last, "before_write") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last, "protect-secrets") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last, "path_glob=**/.env*") != null);
 }
