@@ -145,7 +145,11 @@ pub fn buildCdArgvCommand(allocator: Allocator, cwd: []const u8, argv: []const [
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "cd -- ");
     try appendShellSingleQuoted(&out, allocator, cwd);
-    try out.appendSlice(allocator, " || exit 126; exec --");
+    if (argv[0][0] == '-') {
+        try out.appendSlice(allocator, " || exit 126;");
+    } else {
+        try out.appendSlice(allocator, " || exit 126; exec");
+    }
     for (argv) |arg| {
         try out.append(allocator, ' ');
         try appendShellSingleQuoted(&out, allocator, arg);
@@ -970,4 +974,85 @@ test "remote execution fails cleanly on SSH disconnect with zero local host fall
     try std.testing.expectError(error.RemoteDisconnected, remote.readFileBytes("out.txt", &cancelled, 5_000));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "should-not-exist", .{}));
     try std.testing.expectEqual(Liveness.unknown, probe(host, profile, remote_cwd, 1_000));
+}
+
+test "buildCdArgvCommand avoids exec -- for dash portability and omits exec for leading-dash argv[0]" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "bin");
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const work_cwd = try std.fs.path.join(allocator, &.{ root, "work" });
+    defer allocator.free(work_cwd);
+    const bin_dir = try std.fs.path.join(allocator, &.{ root, "bin" });
+    defer allocator.free(bin_dir);
+
+    try std.testing.expectError(error.InvalidCommand, buildCdArgvCommand(allocator, work_cwd, &.{}));
+    try std.testing.expectError(error.InvalidCommand, buildCdArgvCommand(allocator, work_cwd, &.{""}));
+
+    const payload = "space 'single' \"double\" $HOME `id` ; | && -leading-dash";
+    const normal_cmd = try buildCdArgvCommand(allocator, work_cwd, &.{
+        "/bin/sh",
+        "-c",
+        "printf '%s|%s' \"$1\" \"$2\"",
+        "_",
+        payload,
+        "-c",
+    });
+    defer allocator.free(normal_cmd);
+    try std.testing.expect(std.mem.indexOf(u8, normal_cmd, " || exit 126; exec '/bin/sh' '-c'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normal_cmd, "exec --") == null);
+
+    const dash_cmd = try buildCdArgvCommand(allocator, work_cwd, &.{
+        "-dash-bin",
+        payload,
+    });
+    defer allocator.free(dash_cmd);
+    try std.testing.expect(std.mem.indexOf(u8, dash_cmd, " || exit 126; '-dash-bin'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dash_cmd, " || exit 126; exec") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dash_cmd, "exec --") == null);
+
+    const dash_file = std.Io.Dir.openFileAbsolute(io, "/bin/dash", .{}) catch null;
+    if (dash_file) |f| {
+        f.close(io);
+        const cancelled = Cancel.init(false);
+
+        const normal_res = try bash.runArgv(allocator, io, &.{ "/bin/dash", "-c", normal_cmd }, &cancelled, .{
+            .timeout_ms = 5_000,
+        });
+        defer normal_res.deinit(allocator);
+        try std.testing.expectEqual(@as(i32, 0), normal_res.exit_code);
+        try std.testing.expectEqualStrings(payload ++ "|-c", normal_res.stdout);
+
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "bin/-dash-bin",
+            .data =
+            \\#!/bin/sh
+            \\printf '%s' "$1"
+            \\
+            ,
+        });
+        {
+            const script = try tmp.dir.openFile(io, "bin/-dash-bin", .{});
+            defer script.close(io);
+            try script.setPermissions(io, .fromMode(0o755));
+        }
+        var env = std.process.Environ.Map.init(allocator);
+        defer env.deinit();
+        const path_val = try std.fmt.allocPrint(allocator, "{s}:/usr/bin:/bin", .{bin_dir});
+        defer allocator.free(path_val);
+        try env.put("PATH", path_val);
+
+        const dash_res = try bash.runArgv(allocator, io, &.{ "/bin/dash", "-c", dash_cmd }, &cancelled, .{
+            .timeout_ms = 5_000,
+            .environ_map = &env,
+        });
+        defer dash_res.deinit(allocator);
+        try std.testing.expectEqual(@as(i32, 0), dash_res.exit_code);
+        try std.testing.expectEqualStrings(payload, dash_res.stdout);
+    }
 }

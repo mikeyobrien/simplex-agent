@@ -825,7 +825,7 @@ test "attached container and remote ToolContexts execute bash argv arrays verbat
         expected_payload,
     });
     defer allocator.free(quoted_cmd);
-    try std.testing.expect(std.mem.indexOf(u8, quoted_cmd, "exec -- '/bin/sh' '-c'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, quoted_cmd, "exec '/bin/sh' '-c'") != null);
     try std.testing.expect(std.mem.indexOf(u8, quoted_cmd, "'\\''single'\\''") != null);
 
     const cfg_json = try std.json.Stringify.valueAlloc(allocator, .{
