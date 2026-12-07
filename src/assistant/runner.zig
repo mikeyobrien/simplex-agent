@@ -60,7 +60,8 @@ pub const foreground_system_prompt =
     "Report delegation_ready results in your final response with their exact [[delegation:id]] reference. Ready delegations clear only after that report is displayed. Use delegate.steer(id, instruction) for rework. Report delegation_failed without hiding it. Worker questions appear directly for the user; never infer or submit approval. " ++
     "Cite delegations in prose using exact [[delegation:<id>]] tokens (never inside code spans when linking, never fabricate IDs). " ++
     "If a user steer is ambiguous across multiple active delegations, ask which delegation they mean instead of guessing. " ++
-    "Reading or steering never resolves a pending approval; only an explicit user decision answers a needs_you blocker.";
+    "Reading or steering never resolves a pending approval; only an explicit user decision answers a needs_you blocker. " ++
+    "Standing user preferences and personal context live in <assistant_dir>/USER.md (auto-injected into foreground Assistant only; edit directly via readFile/writeFile only on explicit user-directed turns, never from advisory wakes or triggers).";
 
 pub const worker_system_prompt =
     "You are a Simplex background delegation worker. Work strictly within the authorized goal and any steering instructions. " ++

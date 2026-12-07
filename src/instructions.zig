@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub const max_instruction_bytes: usize = 32 * 1024;
+pub const max_user_profile_bytes: usize = 8 * 1024;
 
 pub const LoadedInstructions = struct {
     system_prompt: []u8,
@@ -19,7 +20,9 @@ pub const LoadOptions = struct {
     excluded_paths: []const []const u8 = &.{},
     global_dir: ?[]const u8 = null,
     extra_file: ?[]const u8 = null,
+    user_file: ?[]const u8 = null,
     max_bytes: usize = max_instruction_bytes,
+    max_user_bytes: usize = max_user_profile_bytes,
 };
 
 pub fn resolveGlobalDir(
@@ -134,6 +137,30 @@ pub fn load(
         remaining -|= slice.len;
     }
 
+    if (options.user_file) |user_path| {
+        if (user_path.len > 0 and options.max_user_bytes > 0) {
+            const raw_user = readFileCapped(allocator, io, user_path, options.max_user_bytes + 1) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (raw_user) |buf| {
+                defer allocator.free(buf);
+                const trimmed_user = std.mem.trim(u8, buf, " \t\r\n");
+                if (trimmed_user.len > 0) {
+                    const user_slice = if (trimmed_user.len > options.max_user_bytes)
+                        truncateUtf8(trimmed_user, options.max_user_bytes)
+                    else
+                        trimmed_user;
+                    try prompt.appendSlice(allocator, "\n\n# User profile from ");
+                    try prompt.appendSlice(allocator, user_path);
+                    try prompt.appendSlice(allocator, "\n\n");
+                    try prompt.appendSlice(allocator, user_slice);
+                    try loaded_paths.append(allocator, try allocator.dupe(u8, user_path));
+                }
+            }
+        }
+    }
+
     const system_prompt = try prompt.toOwnedSlice(allocator);
     errdefer allocator.free(system_prompt);
     return .{ .system_prompt = system_prompt, .paths = try loaded_paths.toOwnedSlice(allocator) };
@@ -144,6 +171,7 @@ pub fn loadForAssistant(
     io: std.Io,
     base_prompt: []const u8,
     global_dir: ?[]const u8,
+    assistant_dir: ?[]const u8,
     foreground_path: []const u8,
     configured_workspace: bool,
     environ_map: *const std.process.Environ.Map,
@@ -151,11 +179,17 @@ pub fn loadForAssistant(
     const raw_extra = environ_map.get("SIMPLEX_AGENTS_FILE") orelse environ_map.get("SIMPLEX_INSTRUCTIONS_FILE");
     const extra = try resolveExtra(allocator, foreground_path, raw_extra);
     defer if (extra) |path| allocator.free(path);
+    const user_file = if (assistant_dir) |dir|
+        try std.fs.path.join(allocator, &.{ dir, "USER.md" })
+    else
+        null;
+    defer if (user_file) |path| allocator.free(path);
     return load(allocator, io, base_prompt, .{
         .global_dir = global_dir,
         .personal_dir = if (configured_workspace) null else foreground_path,
         .cwd = if (configured_workspace) foreground_path else null,
         .extra_file = extra,
+        .user_file = user_file,
     });
 }
 
@@ -462,4 +496,39 @@ test "worker extras resolve against the target and cannot select personal instru
     defer without_personal.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), without_personal.paths.len);
     try std.testing.expect(std.mem.endsWith(u8, without_personal.system_prompt, "Worker target content"));
+}
+
+test "loadForAssistant auto-injects assistant USER.md into foreground only and excludes it from workers" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "assistant");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.writeFile(io, .{ .sub_path = "assistant/USER.md", .data = "Prefer concise answers and Zig 0.17.\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/AGENTS.md", .data = "Repo rule: run zig build test.\n" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const assistant_path = try std.fs.path.join(allocator, &.{ root_path, "assistant" });
+    defer allocator.free(assistant_path);
+    const workspace_path = try std.fs.path.join(allocator, &.{ root_path, "workspace" });
+    defer allocator.free(workspace_path);
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+
+    const fg = try loadForAssistant(allocator, io, "BASE", null, assistant_path, workspace_path, true, &env);
+    defer fg.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, fg.system_prompt, "Repo rule: run zig build test.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fg.system_prompt, "# User profile from ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fg.system_prompt, "Prefer concise answers and Zig 0.17.") != null);
+
+    var assistant_dir = try tmp.dir.openDir(io, "assistant", .{});
+    defer assistant_dir.close(io);
+    const worker = try loadForWorker(allocator, io, "WORKER", workspace_path, null, assistant_dir, &env);
+    defer worker.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, worker.system_prompt, "Repo rule: run zig build test.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, worker.system_prompt, "Prefer concise answers") == null);
 }

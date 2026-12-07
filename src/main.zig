@@ -1976,6 +1976,7 @@ pub fn main(init: std.process.Init) !u8 {
             io,
             assistant_runner_mod.foreground_system_prompt,
             global_dir,
+            assistant_dir_path,
             foreground_path,
             configured_workspace_dir != null,
             init.environ_map,
