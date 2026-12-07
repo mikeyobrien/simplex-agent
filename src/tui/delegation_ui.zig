@@ -720,8 +720,16 @@ fn truncateToCols(allocator: Allocator, text: []const u8, max_cols: usize) Alloc
     if (max_cols == 0) return allocator.dupe(u8, "");
     if (codeshape.displayWidth(text) <= max_cols) return allocator.dupe(u8, text);
     if (max_cols == 1) return allocator.dupe(u8, "…");
-    const end = codeshape.nextColumnEnd(text, max_cols - 1);
-    return std.fmt.allocPrint(allocator, "{s}…", .{text[0..end]});
+    var index: usize = 0;
+    var cols: usize = 0;
+    const budget = max_cols - 1;
+    while (index < text.len) {
+        const grapheme = codeshape.nextGrapheme(text, index);
+        if (cols + grapheme.width > budget) break;
+        cols += grapheme.width;
+        index += grapheme.len;
+    }
+    return std.fmt.allocPrint(allocator, "{s}…", .{text[0..index]});
 }
 
 fn padOrClipRow(allocator: Allocator, line: []const u8, width: usize) Allocator.Error![]u8 {
@@ -744,15 +752,14 @@ fn padOrClipRow(allocator: Allocator, line: []const u8, width: usize) Allocator.
                 continue;
             }
         }
-        const seq = codeshape.utf8SequenceLen(line[i]);
-        const end = @min(i + seq, line.len);
-        const w = codeshape.displayWidth(line[i..end]);
-        if (cols + w > width -| 1) {
+        const grapheme = codeshape.nextGrapheme(line, i);
+        const end = @min(i + grapheme.len, line.len);
+        if (cols + grapheme.width > width -| 1) {
             if (width >= 1) try out.appendSlice(allocator, "…");
             break;
         }
         try out.appendSlice(allocator, line[i..end]);
-        cols += w;
+        cols += grapheme.width;
         i = end;
     }
     if (saw_ansi) try out.appendSlice(allocator, ansi_reset);
@@ -768,31 +775,211 @@ fn makeRuleRow(allocator: Allocator, width: usize, color: bool) Allocator.Error!
     return out.toOwnedSlice(allocator);
 }
 
+const work_cue_prefix = " Work · ";
+const work_cue_sep = " · ";
+const work_cue_suffix = " ›";
+
+const CuePart = struct {
+    text: []const u8,
+    style: []const u8,
+};
+
+const WorkCueSummary = struct {
+    need_you: usize = 0,
+    running: usize = 0,
+    waiting: usize = 0,
+    queued: usize = 0,
+    paused: usize = 0,
+    contact_lost: usize = 0,
+    other: usize = 0,
+    armed: usize = 0,
+    active_total: usize = 0,
+    single_entry: ?store_mod.WorkEntry = null,
+};
+
+fn summarizeWorkCue(projection: store_mod.WorkProjection) WorkCueSummary {
+    var summary: WorkCueSummary = .{
+        .armed = projection.armed_count,
+    };
+    var entry_need_you: usize = 0;
+    var first_non_armed: ?store_mod.WorkEntry = null;
+
+    for (projection.entries) |entry| {
+        if (entry.obligation == null and entry.recent) continue;
+        if (!entry.armed() and first_non_armed == null) first_non_armed = entry;
+        if (entry.obligation != null) {
+            entry_need_you += 1;
+            continue;
+        }
+        if (entry.armed()) continue;
+        switch (entry.guard.state) {
+            .running => summary.running += 1,
+            .waiting => summary.waiting += 1,
+            .queued => summary.queued += 1,
+            .paused => summary.paused += 1,
+            .contact_lost => summary.contact_lost += 1,
+            else => summary.other += 1,
+        }
+    }
+
+    summary.need_you = @max(projection.need_you, entry_need_you);
+    summary.active_total = summary.need_you + projection.ambient;
+    const counted_non_armed = summary.running + summary.waiting + summary.queued +
+        summary.paused + summary.contact_lost + summary.other;
+    if (counted_non_armed == 0 and projection.ambient > projection.armed_count) {
+        summary.other = projection.ambient - projection.armed_count;
+    }
+    if (summary.armed == 0 and summary.active_total == 1) {
+        summary.single_entry = first_non_armed;
+    }
+    return summary;
+}
+
+fn appendCueSegment(
+    out: *std.ArrayList(u8),
+    allocator: Allocator,
+    style: []const u8,
+    text: []const u8,
+    color: bool,
+) Allocator.Error!void {
+    if (color and style.len != 0) try out.appendSlice(allocator, style);
+    try out.appendSlice(allocator, text);
+    if (color and style.len != 0) try out.appendSlice(allocator, ansi_reset);
+}
+
+fn renderWorkCueParts(
+    allocator: Allocator,
+    tmp: Allocator,
+    parts: []const CuePart,
+    cols: usize,
+    color: bool,
+) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try appendCueSegment(&out, tmp, pal.muted, work_cue_prefix, color);
+    for (parts, 0..) |part, idx| {
+        if (idx > 0) try appendCueSegment(&out, tmp, pal.muted, work_cue_sep, color);
+        try appendCueSegment(&out, tmp, part.style, part.text, color);
+    }
+    try appendCueSegment(&out, tmp, pal.muted, work_cue_suffix, color);
+    return try padOrClipRow(allocator, out.items, cols);
+}
+
 pub fn formatWorkCue(allocator: Allocator, projection: store_mod.WorkProjection, cols: usize, color: bool) Allocator.Error!?[]u8 {
     return formatWorkCueAt(allocator, projection, cols, color, projection.captured_at_ms);
 }
 
 pub fn formatWorkCueAt(allocator: Allocator, projection: store_mod.WorkProjection, cols: usize, color: bool, now_ms: i64) Allocator.Error!?[]u8 {
-    if (projection.need_you == 0 and projection.ambient == 0) return null;
+    if (cols == 0 or (projection.need_you == 0 and projection.ambient == 0)) return null;
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    var text: std.ArrayList(u8) = .empty;
-    try text.appendSlice(tmp, " Work");
-    if (projection.need_you != 0) try text.print(tmp, " · {d} need you", .{projection.need_you});
-    if (projection.armed_count != 0) {
-        try text.print(tmp, " · {d} armed", .{projection.armed_count});
+
+    const summary = summarizeWorkCue(projection);
+    const chrome_cols = codeshape.displayWidth(work_cue_prefix) + codeshape.displayWidth(work_cue_suffix);
+    const sep_cols = codeshape.displayWidth(work_cue_sep);
+    const need_you_style = pal.number ++ pal.bold;
+
+    if (summary.single_entry) |entry| {
+        const is_need_you = entry.obligation != null;
+        const status_label = if (is_need_you) "need you" else entry.guard.state.shortLabel();
+        const status_style = if (is_need_you) need_you_style else stateColor(entry.guard.state);
+        const safe_title = try singleLineClean(tmp, entry.title);
+        const fixed_cols = chrome_cols + sep_cols + codeshape.displayWidth(status_label);
+
+        if (safe_title.len > 0 and cols >= fixed_cols + 6) {
+            const shown_title = try truncateToCols(tmp, safe_title, cols - fixed_cols);
+            return try renderWorkCueParts(allocator, tmp, &.{
+                .{ .text = shown_title, .style = pal.default_fg },
+                .{ .text = status_label, .style = status_style },
+            }, cols, color);
+        }
+
+        const compact_label = try std.fmt.allocPrint(tmp, "1 {s}", .{status_label});
+        const compact_text = if (chrome_cols + codeshape.displayWidth(compact_label) <= cols) compact_label else "1";
+        return try renderWorkCueParts(allocator, tmp, &.{
+            .{ .text = compact_text, .style = status_style },
+        }, cols, color);
+    }
+
+    const BucketSpec = struct {
+        count: usize,
+        noun: []const u8,
+        style: []const u8,
+    };
+    var parts: std.ArrayList(CuePart) = .empty;
+    var used_cols = chrome_cols;
+    var primary_style: []const u8 = pal.muted;
+    var saw_bucket = false;
+    var overflowed = false;
+    var shown_count: usize = 0;
+
+    for ([_]BucketSpec{
+        .{ .count = summary.need_you, .noun = "need you", .style = need_you_style },
+        .{ .count = summary.running, .noun = "running", .style = stateColor(.running) },
+        .{ .count = summary.waiting, .noun = "waiting", .style = stateColor(.waiting) },
+        .{ .count = summary.queued, .noun = "queued", .style = stateColor(.queued) },
+        .{ .count = summary.paused, .noun = "paused", .style = stateColor(.paused) },
+        .{ .count = summary.contact_lost, .noun = "contact lost", .style = stateColor(.contact_lost) },
+        .{ .count = summary.other, .noun = "active", .style = pal.muted },
+        .{ .count = summary.armed, .noun = "armed", .style = pal.muted },
+    }) |spec| {
+        if (spec.count == 0) continue;
+        if (!saw_bucket) {
+            primary_style = spec.style;
+            saw_bucket = true;
+        }
+        const label = try std.fmt.allocPrint(tmp, "{d} {s}", .{ spec.count, spec.noun });
+        const extra = (if (parts.items.len > 0) sep_cols else 0) + codeshape.displayWidth(label);
+        if (used_cols + extra > cols) {
+            overflowed = true;
+            break;
+        }
+        try parts.append(tmp, .{ .text = label, .style = spec.style });
+        used_cols += extra;
+        shown_count += spec.count;
+    }
+
+    if (parts.items.len == 0) {
+        const total_label = try std.fmt.allocPrint(tmp, "{d}", .{summary.active_total});
+        return try renderWorkCueParts(allocator, tmp, &.{
+            .{ .text = total_label, .style = primary_style },
+        }, cols, color);
+    }
+
+    if (overflowed) {
+        const hidden_count = summary.active_total -| shown_count;
+        if (hidden_count > 0) {
+            const more_label = try std.fmt.allocPrint(tmp, "+{d}", .{hidden_count});
+            if (used_cols + sep_cols + codeshape.displayWidth(more_label) <= cols) {
+                try parts.append(tmp, .{ .text = more_label, .style = pal.muted });
+            }
+        }
+    } else if (summary.armed != 0) {
+        var added_armed: usize = 0;
         for (projection.entries) |entry| {
             if (!entry.armed()) continue;
-            const detail = (try side_rail.subtitle(tmp, entry, now_ms)) orelse "";
-            try text.print(tmp, " · {s} #{d} {s}", .{ side_rail.glyph(entry), entry.numeric_id, try store_mod.sanitizePublicText(tmp, detail) });
+            const detail_raw = (try side_rail.subtitle(tmp, entry, now_ms)) orelse "";
+            const safe_detail = try singleLineClean(tmp, detail_raw);
+            const item = if (safe_detail.len > 0)
+                try std.fmt.allocPrint(tmp, "{s} #{d} {s}", .{ side_rail.glyph(entry), entry.numeric_id, safe_detail })
+            else
+                try std.fmt.allocPrint(tmp, "{s} #{d}", .{ side_rail.glyph(entry), entry.numeric_id });
+            const extra = sep_cols + codeshape.displayWidth(item);
+            if (used_cols + extra <= cols) {
+                try parts.append(tmp, .{ .text = item, .style = pal.muted });
+                used_cols += extra;
+                added_armed += 1;
+            } else if (added_armed == 0 and cols >= used_cols + sep_cols + 8) {
+                const clipped_item = try truncateToCols(tmp, item, cols - used_cols - sep_cols);
+                try parts.append(tmp, .{ .text = clipped_item, .style = pal.muted });
+                break;
+            } else {
+                break;
+            }
         }
     }
-    try text.appendSlice(tmp, " ›");
-    const clipped = try padOrClipRow(allocator, text.items, cols);
-    if (!color) return clipped;
-    defer allocator.free(clipped);
-    return try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ if (projection.need_you == 0) pal.muted else pal.number, clipped, ansi_reset });
+
+    return try renderWorkCueParts(allocator, tmp, parts.items, cols, color);
 }
 
 pub fn buildProjectRoots(allocator: Allocator, projection: store_mod.WorkProjection) Allocator.Error![][]const u8 {
@@ -3473,4 +3660,146 @@ test "Transcript Peek CodeShapes prose outcomes and goals while preserving liter
         try std.testing.expect(saw_literal_git_cmd);
         if (color) try std.testing.expect(!saw_raw_bold);
     }
+}
+
+test "formatWorkCueAt returns null when there is no active work or only recent jobs" {
+    const allocator = std.testing.allocator;
+    var store = Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+
+    var empty = try store.workProjection();
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(?[]u8, null), try formatWorkCue(allocator, empty, 80, false));
+    try std.testing.expectEqual(@as(?[]u8, null), try formatWorkCue(allocator, empty, 80, true));
+
+    const job = try store.createJob(.{ .title = "Old job", .goal = "Finish quickly" });
+    defer job.deinit(allocator);
+    const cancelled = try store.cancelJob(job.id);
+    defer allocator.free(cancelled);
+
+    var recent_only = try store.workProjection();
+    defer recent_only.deinit();
+    try std.testing.expectEqual(@as(?[]u8, null), try formatWorkCue(allocator, recent_only, 80, false));
+    try std.testing.expectEqual(@as(?[]u8, null), try formatWorkCue(allocator, recent_only, 0, false));
+}
+
+test "formatWorkCueAt shows single active job title and degrades gracefully to compact counts at tight widths" {
+    const allocator = std.testing.allocator;
+    var store = Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+
+    const job = try store.createJob(.{
+        .title = "Fix \x1b[31mauth\x1b[0m\n字界👋🏽 flow",
+        .goal = "Audit auth flow",
+    });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+
+    var projection = try store.workProjection();
+    defer projection.deinit();
+
+    const wide = (try formatWorkCue(allocator, projection, 60, false)).?;
+    defer allocator.free(wide);
+    try std.testing.expectEqualStrings(" Work · Fix auth 字界👋🏽 flow · running ›", wide);
+    try std.testing.expect(std.mem.indexOfScalar(u8, wide, 0x1b) == null);
+
+    const mid = (try formatWorkCue(allocator, projection, 32, false)).?;
+    defer allocator.free(mid);
+    try std.testing.expect(codeshape.displayWidth(mid) <= 32);
+    try std.testing.expect(std.mem.startsWith(u8, mid, " Work · Fix auth "));
+    try std.testing.expect(std.mem.endsWith(u8, mid, "… · running ›"));
+    try std.testing.expect(std.mem.indexOf(u8, mid, "👋") == null or std.mem.indexOf(u8, mid, "👋🏽") != null);
+
+    const compact = (try formatWorkCue(allocator, projection, 22, false)).?;
+    defer allocator.free(compact);
+    try std.testing.expectEqualStrings(" Work · 1 running ›", compact);
+
+    const tiny = (try formatWorkCue(allocator, projection, 14, false)).?;
+    defer allocator.free(tiny);
+    try std.testing.expectEqualStrings(" Work · 1 ›", tiny);
+
+    const micro = (try formatWorkCue(allocator, projection, 8, false)).?;
+    defer allocator.free(micro);
+    try std.testing.expect(codeshape.displayWidth(micro) <= 8);
+    try std.testing.expect(std.mem.endsWith(u8, micro, "…"));
+
+    const colored = (try formatWorkCue(allocator, projection, 60, true)).?;
+    defer allocator.free(colored);
+    try std.testing.expect(std.mem.indexOf(u8, colored, pal.entity) != null);
+    try std.testing.expect(std.mem.indexOf(u8, colored, pal.default_fg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, colored, pal.muted) != null);
+    try std.testing.expect(codeshape.displayWidth(colored) <= 60);
+    const stripped = try codeshape.stripAnsi(allocator, colored);
+    defer allocator.free(stripped);
+    try std.testing.expectEqualStrings(wide, stripped);
+}
+
+test "formatWorkCueAt surfaces counts across need_you, running, waiting, queued, and armed workflows with distinct styling" {
+    const allocator = std.testing.allocator;
+    var store = Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    store.now_ms_override = 10_000;
+
+    const parent = try store.createJob(.{ .title = "Fanout", .goal = "Split work" });
+    defer parent.deinit(allocator);
+    const parent_claim = (try store.claimNextQueued()).?;
+    defer parent_claim.deinit(allocator);
+    try std.testing.expectEqual(.applied, try store.applyStepOutcome(parent.id, parent_claim.rev, .{
+        .split = &.{
+            .{ .title = "Sub A", .goal = "Part A" },
+            .{ .title = "Sub B", .goal = "Part B" },
+        },
+    }));
+
+    const sub_a = (try store.claimNextQueued()).?;
+    defer sub_a.deinit(allocator);
+    const sub_b = (try store.claimNextQueued()).?;
+    defer sub_b.deinit(allocator);
+    try std.testing.expectEqual(.applied, try store.applyStepOutcome(sub_b.id, sub_b.rev, .{
+        .question = "Approve rollout window?",
+    }));
+
+    const queued_job = try store.createJob(.{ .title = "Follow up", .goal = "Queued check" });
+    defer queued_job.deinit(allocator);
+
+    const timer = try store.createJob(.{
+        .title = "Nightly check",
+        .goal = "Run timer",
+        .workflow = .{ .wake = .{ .trigger = .{ .run_after_ms = 40_000 } } },
+    });
+    defer timer.deinit(allocator);
+
+    var projection = try store.workProjection();
+    defer projection.deinit();
+
+    const full = (try formatWorkCueAt(allocator, projection, 96, false, 10_000)).?;
+    defer allocator.free(full);
+    try std.testing.expectEqualStrings(
+        " Work · 1 need you · 1 running · 1 waiting · 1 queued · 1 armed · ◷ #5 In 30s ›",
+        full,
+    );
+    try std.testing.expect(codeshape.displayWidth(full) <= 96);
+
+    const narrow = (try formatWorkCueAt(allocator, projection, 42, false, 10_000)).?;
+    defer allocator.free(narrow);
+    try std.testing.expectEqualStrings(" Work · 1 need you · 1 running · +3 ›", narrow);
+    try std.testing.expect(codeshape.displayWidth(narrow) <= 42);
+
+    const tiny = (try formatWorkCueAt(allocator, projection, 14, false, 10_000)).?;
+    defer allocator.free(tiny);
+    try std.testing.expectEqualStrings(" Work · 5 ›", tiny);
+    try std.testing.expect(codeshape.displayWidth(tiny) <= 14);
+
+    const colored = (try formatWorkCueAt(allocator, projection, 96, true, 10_000)).?;
+    defer allocator.free(colored);
+    try std.testing.expect(std.mem.indexOf(u8, colored, pal.number ++ pal.bold ++ "1 need you") != null);
+    try std.testing.expect(std.mem.indexOf(u8, colored, pal.entity ++ "1 running") != null);
+    try std.testing.expect(std.mem.indexOf(u8, colored, pal.muted ++ "1 waiting") != null);
+    try std.testing.expect(std.mem.indexOf(u8, colored, pal.muted ++ "1 queued") != null);
+    try std.testing.expect(std.mem.indexOf(u8, colored, pal.muted ++ "1 armed") != null);
+    try std.testing.expect(codeshape.displayWidth(colored) <= 96);
+    const stripped = try codeshape.stripAnsi(allocator, colored);
+    defer allocator.free(stripped);
+    try std.testing.expectEqualStrings(full, stripped);
 }

@@ -2955,6 +2955,7 @@ pub const App = struct {
         self.rail.selected = null;
         self.drawer_open = false;
         self.work_row_store_version = 0;
+        self.work_row_width = 0;
         self.needs_full_layout = true;
         self.version += 1;
     }
@@ -3231,7 +3232,9 @@ pub const App = struct {
         self.work_row_width = width;
         self.work_row_store_version = version;
         if (overlay_changed) self.overlay_revision += 1;
-        if (std.mem.eql(u8, self.work_row_text orelse "", next orelse "")) {
+        const same_text = (self.work_row_text == null and next == null) or
+            (self.work_row_text != null and next != null and std.mem.eql(u8, self.work_row_text.?, next.?));
+        if (same_text) {
             if (next) |row| self.allocator.free(row);
             if (rail_changed) self.work_cue_revision += 1;
             return rail_changed or overlay_changed;
@@ -6041,4 +6044,65 @@ test "dragging the Work rail divider resizes rail and chat width, enforces bound
     try std.testing.expectEqual(@as(usize, 33), app.workDock(wide.cols).cols);
     try std.testing.expectEqual(@as(usize, 98), app.rendered_width);
     try std.testing.expect(!app.handleMouseAt(wide, .release, 5, 58, 2840));
+}
+
+test "narrow-screen work_row refreshes live counts and title across delegation lifecycle transitions" {
+    const allocator = std.testing.allocator;
+    var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    store.now_ms_override = 10_000;
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+
+    const narrow: Window = .{ .rows = 24, .cols = 80 };
+    app.last_window = narrow;
+    try app.prepareLayout(narrow.cols);
+    try std.testing.expectEqual(side_rail.Mode.hidden, app.workDock(narrow.cols).mode);
+    try std.testing.expectEqual(@as(?usize, null), app.layoutFor(narrow).work_row);
+    try std.testing.expect(app.work_row_text == null);
+
+    const first = try store.createJob(.{ .title = "Audit cache", .goal = "Inspect cache hit rate" });
+    defer first.deinit(allocator);
+    try std.testing.expect(app.refreshDelegations(10_000));
+    try std.testing.expect(app.layoutFor(narrow).work_row != null);
+    try std.testing.expectEqualStrings(" Work · Audit cache · queued ›", app.work_row_text.?);
+
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    try std.testing.expect(app.refreshDelegations(10_000));
+    try std.testing.expectEqualStrings(" Work · Audit cache · running ›", app.work_row_text.?);
+
+    const second = try store.createJob(.{ .title = "Check deploy", .goal = "Verify rollout" });
+    defer second.deinit(allocator);
+    try std.testing.expect(app.refreshDelegations(10_000));
+    try std.testing.expectEqualStrings(" Work · 1 running · 1 queued ›", app.work_row_text.?);
+
+    const timer = try store.createJob(.{
+        .title = "Timer",
+        .goal = "Check later",
+        .workflow = .{ .wake = .{ .trigger = .{ .run_after_ms = 40_000 } } },
+    });
+    defer timer.deinit(allocator);
+    try std.testing.expect(app.refreshDelegations(10_000));
+    try std.testing.expectEqualStrings(" Work · 1 running · 1 queued · 1 armed · ◷ #3 In 30s ›", app.work_row_text.?);
+
+    try std.testing.expectEqual(.applied, try store.applyStepOutcome(first.id, claimed.rev, .{
+        .question = "Keep existing cache TTL?",
+    }));
+    try std.testing.expect(app.refreshDelegations(10_000));
+    try std.testing.expectEqualStrings(" Work · 1 need you · 1 queued · 1 armed · ◷ #3 In 30s ›", app.work_row_text.?);
+
+    const c1 = try store.cancelJob(first.id);
+    defer allocator.free(c1);
+    const c2 = try store.cancelJob(second.id);
+    defer allocator.free(c2);
+    const c3 = try store.cancelJob(timer.id);
+    defer allocator.free(c3);
+    try std.testing.expect(app.refreshDelegations(10_000));
+    try std.testing.expect(app.work_row_text == null);
+    try std.testing.expectEqual(@as(?usize, null), app.layoutFor(narrow).work_row);
 }

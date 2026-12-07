@@ -240,7 +240,7 @@ test "100-worker fan-out stays quiet in chat and Work inspector restores exact d
     const wide_geom = app.frameGeometry(wide_win);
     try std.testing.expect(wide_geom.layout.work_row != null);
     const wide_work = app.rowTextInFrame(wide_geom, wide_geom.layout.work_row.?);
-    try std.testing.expectEqualStrings(" Work ›", wide_work);
+    try std.testing.expectEqualStrings(" Work · 1 waiting · 27 queued ›", wide_work);
     try std.testing.expect(codeshape.displayWidth(wide_work) <= wide_win.cols);
 
     _ = app.addPendingSlice("keep this exact draft");
@@ -1041,7 +1041,7 @@ test "assistant state unifies parallel worktrees and foreground sessions across 
     try std.testing.expectEqual(@as(usize, 2), projection.ambient);
     const bar = (try delegation_ui.formatWorkCue(allocator, projection, 100, false)).?;
     defer allocator.free(bar);
-    try std.testing.expectEqualStrings(" Work ›", bar);
+    try std.testing.expectEqualStrings(" Work · 2 queued ›", bar);
     const roots = try delegation_ui.buildProjectRoots(allocator, projection);
     defer allocator.free(roots);
     try std.testing.expectEqual(@as(usize, 2), roots.len);
