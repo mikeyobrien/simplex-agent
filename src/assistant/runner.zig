@@ -1,7 +1,9 @@
 const std = @import("std");
+const chat_mod = @import("../agent/chat.zig");
 const cli_mod = @import("../cli.zig");
 const config_mod = @import("../config.zig");
 const codemode_mod = @import("../agent/codemode.zig");
+const turn_policy = @import("../agent/turn_policy.zig");
 const skills = @import("../skills.zig");
 pub const loop_presets = @import("loop_presets.zig");
 pub const ralph_import = @import("ralph_import.zig");
@@ -28,7 +30,7 @@ const ChildSpec = store_mod.ChildSpec;
 const DelegationBridge = codemode_mod.DelegationBridge;
 const DelegationCallResult = codemode_mod.DelegationCallResult;
 const Io = std.Io;
-const Message = provider_mod.Message;
+const OwnedMessage = chat_mod.OwnedMessage;
 const RecipientKind = store_mod.RecipientKind;
 const StepOutcome = store_mod.StepOutcome;
 const Store = store_mod.Store;
@@ -112,155 +114,6 @@ const ActiveJobSlot = struct {
     lane: concurrency.Lane,
 };
 
-const default_proactive_compact_bytes: usize = 900 * 1024;
-const worker_tool_trim_threshold_bytes: usize = 512;
-const worker_tool_trim_preview_bytes: usize = 240;
-const max_worker_overflow_compactions: usize = 4;
-
-const WorkerStepSig = struct {
-    call_hash: u64,
-    outcome_hash: u64,
-
-    fn eql(a: WorkerStepSig, b: WorkerStepSig) bool {
-        return a.call_hash == b.call_hash and a.outcome_hash == b.outcome_hash;
-    }
-};
-
-const WorkerGuardAction = enum {
-    none,
-    nudge_repeat,
-    abort_repeat,
-    nudge_oscillation,
-    abort_oscillation,
-    nudge_js_error,
-    abort_js_error,
-};
-
-const WorkerLoopGuard = struct {
-    const window_size: usize = 8;
-    const repeat_nudge_threshold: usize = 3;
-    const repeat_abort_threshold: usize = 6;
-    const oscillation_nudge_len: usize = 4;
-    const oscillation_abort_len: usize = 8;
-    const js_error_nudge_step: usize = 3;
-    const js_error_abort_threshold: usize = 8;
-
-    ring: [window_size]WorkerStepSig = undefined,
-    len: usize = 0,
-    consecutive_js_errors: usize = 0,
-
-    fn hashCall(tool_name: []const u8, arguments: []const u8) u64 {
-        var h = std.hash.Wyhash.init(0x51a7_c0de_2009_0001);
-        h.update(tool_name);
-        h.update(&.{0});
-        const trimmed = std.mem.trim(u8, arguments, " \t\r\n");
-        for (trimmed) |b| {
-            if (b != '\r') h.update(&.{b});
-        }
-        return h.final();
-    }
-
-    fn hashOutcome(failed: bool, output: []const u8) u64 {
-        var h = std.hash.Wyhash.init(0x51a7_c0de_2009_0002);
-        h.update(&.{@intFromBool(failed)});
-        h.update(output);
-        return h.final();
-    }
-
-    fn push(self: *WorkerLoopGuard, sig: WorkerStepSig) void {
-        if (self.len < window_size) {
-            self.ring[self.len] = sig;
-            self.len += 1;
-            return;
-        }
-        for (0..window_size - 1) |i| self.ring[i] = self.ring[i + 1];
-        self.ring[window_size - 1] = sig;
-    }
-
-    fn trailingRepeatCount(self: *const WorkerLoopGuard) usize {
-        if (self.len == 0) return 0;
-        const latest = self.ring[self.len - 1];
-        var count: usize = 1;
-        var idx = self.len - 1;
-        while (idx > 0) {
-            idx -= 1;
-            if (!self.ring[idx].eql(latest)) break;
-            count += 1;
-        }
-        return count;
-    }
-
-    fn hasTwoCycleOfLen(self: *const WorkerLoopGuard, check_len: usize) bool {
-        if (self.len < check_len or check_len < 4) return false;
-        const start = self.len - check_len;
-        const a = self.ring[start];
-        const b = self.ring[start + 1];
-        if (a.eql(b)) return false;
-        var offset: usize = 2;
-        while (offset < check_len) : (offset += 1) {
-            const expected = if (offset % 2 == 0) a else b;
-            if (!self.ring[start + offset].eql(expected)) return false;
-        }
-        return true;
-    }
-
-    fn recordStep(self: *WorkerLoopGuard, sig: WorkerStepSig, is_js_error: bool) WorkerGuardAction {
-        if (is_js_error) {
-            self.consecutive_js_errors += 1;
-            if (self.consecutive_js_errors >= js_error_abort_threshold) return .abort_js_error;
-        } else {
-            self.consecutive_js_errors = 0;
-        }
-        self.push(sig);
-        const repeats = self.trailingRepeatCount();
-        if (repeats >= repeat_abort_threshold) return .abort_repeat;
-        if (self.hasTwoCycleOfLen(oscillation_abort_len)) return .abort_oscillation;
-        if (is_js_error and self.consecutive_js_errors > 0 and self.consecutive_js_errors % js_error_nudge_step == 0) {
-            return .nudge_js_error;
-        }
-        if (repeats == repeat_nudge_threshold) return .nudge_repeat;
-        if (self.hasTwoCycleOfLen(oscillation_nudge_len)) return .nudge_oscillation;
-        return .none;
-    }
-};
-
-fn totalWorkerBytes(messages: []const OwnedWorkerMessage) usize {
-    var total: usize = 0;
-    for (messages) |msg| {
-        total += msg.content.len;
-        for (msg.tool_calls) |tc| total += tc.name.len + tc.arguments.len;
-    }
-    return total;
-}
-
-fn utf8SafePrefix(text: []const u8, max_bytes: usize) []const u8 {
-    if (text.len <= max_bytes) return text;
-    var end = max_bytes;
-    while (end > 0 and (text[end] & 0xC0) == 0x80) : (end -= 1) {}
-    return text[0..end];
-}
-
-fn compactWorkerMessages(allocator: Allocator, messages: *std.ArrayList(OwnedWorkerMessage)) Allocator.Error!bool {
-    if (messages.items.len <= 2) return false;
-    const trim_end = messages.items.len - 2;
-    var compacted = false;
-    for (0..trim_end) |idx| {
-        const msg = &messages.items[idx];
-        if (msg.role != .tool) continue;
-        if (msg.content.len <= worker_tool_trim_threshold_bytes) continue;
-        const preview = utf8SafePrefix(msg.content, worker_tool_trim_preview_bytes);
-        const replacement = try std.fmt.allocPrint(
-            allocator,
-            "{s}\n... [compacted {d} bytes of earlier tool output to stay within context window]",
-            .{ preview, msg.content.len },
-        );
-        allocator.free(msg.content);
-        msg.content = replacement;
-        compacted = true;
-    }
-    return compacted;
-}
-
 fn extractCodemodeReasoning(allocator: Allocator, arguments_json: []const u8) Allocator.Error!?[]u8 {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -272,7 +125,7 @@ fn extractCodemodeReasoning(allocator: Allocator, arguments_json: []const u8) Al
     if (val != .string) return null;
     const trimmed = std.mem.trim(u8, val.string, " \t\r\n");
     if (trimmed.len == 0) return null;
-    return try allocator.dupe(u8, utf8SafePrefix(trimmed, 180));
+    return try allocator.dupe(u8, instructions.truncateUtf8(trimmed, 180));
 }
 
 fn formatToolSummary(allocator: Allocator, card: tools_mod.ToolCard, finished: bool) Allocator.Error![]u8 {
@@ -285,7 +138,7 @@ fn formatToolSummary(allocator: Allocator, card: tools_mod.ToolCard, finished: b
     else
         "λ";
     const body = if (card.command.len > 0) card.command else card.reasoning;
-    const clipped = utf8SafePrefix(std.mem.trim(u8, body, " \t\r\n"), 140);
+    const clipped = instructions.truncateUtf8(std.mem.trim(u8, body, " \t\r\n"), 140);
     if (!finished) {
         return std.fmt.allocPrint(allocator, "{s} {s}", .{ glyph, clipped });
     }
@@ -325,31 +178,6 @@ const WorkerHostObserver = struct {
         defer self.allocator.free(summary);
         _ = self.assistant_runner.store.appendEvent(self.job_id, .progress, summary) catch {};
         self.assistant_runner.signalWake();
-    }
-};
-
-const OwnedWorkerMessage = struct {
-    role: provider_mod.Role,
-    content: []u8,
-    tool_calls: []provider_mod.ToolCall = &.{},
-    tool_call_id: ?[]u8 = null,
-    tool_name: ?[]u8 = null,
-
-    fn deinit(self: OwnedWorkerMessage, allocator: Allocator) void {
-        allocator.free(self.content);
-        provider_mod.freeToolCalls(allocator, self.tool_calls);
-        if (self.tool_call_id) |id| allocator.free(id);
-        if (self.tool_name) |name| allocator.free(name);
-    }
-
-    fn asWire(self: OwnedWorkerMessage) Message {
-        return .{
-            .role = self.role,
-            .content = self.content,
-            .tool_calls = self.tool_calls,
-            .tool_call_id = self.tool_call_id,
-            .tool_name = self.tool_name,
-        };
     }
 };
 
@@ -437,7 +265,7 @@ const WorkerActionState = struct {
             _ = runner.store.heartbeat(self.job_id, null) catch {};
             return;
         }
-        const note = std.fmt.allocPrint(self.allocator, "λ {s}", .{utf8SafePrefix(reason, 220)}) catch return;
+        const note = std.fmt.allocPrint(self.allocator, "λ {s}", .{instructions.truncateUtf8(reason, 220)}) catch return;
         defer self.allocator.free(note);
         _ = runner.store.appendEvent(self.job_id, .progress, note) catch {};
         runner.signalWake();
@@ -1868,22 +1696,22 @@ pub const AssistantRunner = struct {
         defer if (native) |*active| active.deinit();
         const provider = if (override_provider) |entry| entry.provider else if (native) |*active| active.chatProvider() else self.opts.provider orelse return error.NoWorkerModel;
 
-        var messages: std.ArrayList(OwnedWorkerMessage) = .empty;
+        const system_prompt = try worker_context.loadSystemPrompt(self.allocator, &tool_context, worker_system_prompt, worker_context.isWatch(snap));
+        defer self.allocator.free(system_prompt);
+
+        var messages: std.ArrayList(OwnedMessage) = .empty;
         defer {
             for (messages.items) |m| m.deinit(self.allocator);
             messages.deinit(self.allocator);
         }
+        {
+            const initial_user = try worker_context.formatWorkerContext(self.allocator, snap, prepared);
+            const initial_msg = try OwnedMessage.create(self.allocator, .user, initial_user, &.{}, null, null);
+            errdefer initial_msg.deinit(self.allocator);
+            try messages.append(self.allocator, initial_msg);
+        }
 
-        try messages.append(self.allocator, .{
-            .role = .system,
-            .content = try worker_context.loadSystemPrompt(self.allocator, &tool_context, worker_system_prompt, worker_context.isWatch(snap)),
-        });
-        try messages.append(self.allocator, .{
-            .role = .user,
-            .content = try worker_context.formatWorkerContext(self.allocator, snap, prepared),
-        });
-
-        var loop_guard = WorkerLoopGuard{};
+        var loop_guard: turn_policy.LoopGuard = .{};
         var overflow_compactions: usize = 0;
         var transient_retries: usize = 0;
         var retried_idle_timeout = false;
@@ -1904,20 +1732,16 @@ pub const AssistantRunner = struct {
                 return;
             }
 
-            if (totalWorkerBytes(messages.items) > default_proactive_compact_bytes) {
-                _ = try compactWorkerMessages(self.allocator, &messages);
-            }
-
             if (try self.store.takeSoftBudgetWarning(snap.id, snap.rev)) |notice| {
                 const warning = try worker_context.formatSoftBudgetWarning(self.allocator, notice);
-                errdefer self.allocator.free(warning);
-                try messages.append(self.allocator, .{ .role = .user, .content = warning });
+                const warning_msg = try OwnedMessage.create(self.allocator, .user, warning, &.{}, null, null);
+                errdefer warning_msg.deinit(self.allocator);
+                try messages.append(self.allocator, warning_msg);
                 self.signalWake();
             }
 
-            const wire = try self.allocator.alloc(Message, messages.items.len);
+            const wire = try turn_policy.prepareWireMessages(self.allocator, system_prompt, &messages);
             defer self.allocator.free(wire);
-            for (messages.items, 0..) |m, i| wire[i] = m.asWire();
 
             const step_effort = snap.reasoning_effort;
             const effort_name: []const u8 = if (step_effort) |e| e.name() else "";
@@ -1976,16 +1800,13 @@ pub const AssistantRunner = struct {
 
             const trimmed_prose = std.mem.trim(u8, resp.text, " \t\r\n");
             if (trimmed_prose.len > 0) {
-                _ = self.store.appendEvent(snap.id, .progress, utf8SafePrefix(trimmed_prose, 220)) catch {};
+                _ = self.store.appendEvent(snap.id, .progress, instructions.truncateUtf8(trimmed_prose, 220)) catch {};
                 self.signalWake();
             }
 
-            const cloned_calls = try provider_mod.cloneToolCalls(self.allocator, resp.tool_calls);
-            try messages.append(self.allocator, .{
-                .role = .assistant,
-                .content = try self.allocator.dupe(u8, resp.text),
-                .tool_calls = cloned_calls,
-            });
+            const assistant_msg = try turn_policy.makeAssistantMessage(self.allocator, resp);
+            errdefer assistant_msg.deinit(self.allocator);
+            try messages.append(self.allocator, assistant_msg);
 
             if (!try self.executeWorkerToolCalls(snap, prepared.kind, &tool_context, resp.tool_calls, job_cancel, &loop_guard, &tool_execution_started, &messages)) {
                 return;
@@ -1999,7 +1820,7 @@ pub const AssistantRunner = struct {
         job_cancel: *std.atomic.Value(bool),
         err: anyerror,
         err_detail: []const u8,
-        messages: *std.ArrayList(OwnedWorkerMessage),
+        messages: *std.ArrayList(OwnedMessage),
         retried_idle_timeout: *bool,
         tool_execution_started: bool,
         transient_retries: *usize,
@@ -2044,12 +1865,7 @@ pub const AssistantRunner = struct {
             }
             return true;
         }
-        if (err == error.InvalidResponse and
-            overflow_compactions.* < max_worker_overflow_compactions and
-            provider_mod.isContextOverflowError(err_detail) and
-            try compactWorkerMessages(self.allocator, messages))
-        {
-            overflow_compactions.* += 1;
+        if (try turn_policy.tryRecoverContextOverflow(self.allocator, messages, err, err_detail, overflow_compactions)) {
             _ = self.store.appendEvent(snap.id, .status, "Compacted earlier tool output after hitting context limit; continuing.") catch {};
             self.signalWake();
             return true;
@@ -2070,9 +1886,9 @@ pub const AssistantRunner = struct {
         tool_context: *ToolContext,
         tool_calls: []const provider_mod.ToolCall,
         job_cancel: *std.atomic.Value(bool),
-        loop_guard: *WorkerLoopGuard,
+        loop_guard: *turn_policy.LoopGuard,
         tool_execution_started: *bool,
-        messages: *std.ArrayList(OwnedWorkerMessage),
+        messages: *std.ArrayList(OwnedMessage),
     ) !bool {
         var action_state = WorkerActionState.init(self, snap);
         defer action_state.deinit();
@@ -2156,40 +1972,14 @@ pub const AssistantRunner = struct {
                 return false;
             }
 
-            const guard_action = loop_guard.recordStep(.{
-                .call_hash = WorkerLoopGuard.hashCall(tc.name, tc.arguments),
-                .outcome_hash = WorkerLoopGuard.hashOutcome(exec_res.failed, exec_res.value),
-            }, exec_res.failed);
-            switch (guard_action) {
-                .abort_repeat => {
-                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Stopped after repeating the exact same tool call 6 times with identical results." });
-                    return false;
-                },
-                .abort_oscillation => {
-                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Stopped after oscillating between the same two tool calls without progress." });
-                    return false;
-                },
-                .abort_js_error => {
-                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Stopped after 8 consecutive codemode JavaScript errors without progress." });
-                    return false;
-                },
-                .nudge_repeat, .nudge_oscillation, .nudge_js_error => {
-                    const nudge = switch (guard_action) {
-                        .nudge_repeat => "\n[loop-guard] Exact same call repeated 3 times with identical output. Change approach or report what is blocking you.",
-                        .nudge_oscillation => "\n[loop-guard] Alternating between the same two calls with identical output. Change strategy or report what is blocking you.",
-                        .nudge_js_error => "\n[loop-guard] Consecutive JavaScript errors. Remember bash(), recall(), and mcp.*() return Promises (use await or Promise.all), readFile()/writeFile() are synchronous, and bash supports { stdin }.",
-                        else => "",
-                    };
-                    const content = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ exec_res.value, nudge });
-                    errdefer self.allocator.free(content);
-                    try appendToolResultMessage(self.allocator, messages, tc, content);
-                },
-                .none => {
-                    const content = try self.allocator.dupe(u8, exec_res.value);
-                    errdefer self.allocator.free(content);
-                    try appendToolResultMessage(self.allocator, messages, tc, content);
-                },
+            const guard_action = loop_guard.recordToolStep(tc.name, tc.arguments, exec_res.value, exec_res.failed);
+            if (guard_action.abortMessage()) |msg| {
+                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
+                return false;
             }
+            const tool_msg = try turn_policy.makeToolResultMessage(self.allocator, tc, exec_res.value, guard_action.nudgeText());
+            errdefer tool_msg.deinit(self.allocator);
+            try messages.append(self.allocator, tool_msg);
         }
         return true;
     }
@@ -2200,20 +1990,17 @@ pub const AssistantRunner = struct {
         tc: provider_mod.ToolCall,
         err_out: []const u8,
         abort_message: []const u8,
-        loop_guard: *WorkerLoopGuard,
-        messages: *std.ArrayList(OwnedWorkerMessage),
+        loop_guard: *turn_policy.LoopGuard,
+        messages: *std.ArrayList(OwnedMessage),
     ) !bool {
-        const action = loop_guard.recordStep(.{
-            .call_hash = WorkerLoopGuard.hashCall(tc.name, tc.arguments),
-            .outcome_hash = WorkerLoopGuard.hashOutcome(true, err_out),
-        }, true);
-        if (action == .abort_js_error or action == .abort_repeat or action == .abort_oscillation) {
+        const action = loop_guard.recordToolStep(tc.name, tc.arguments, err_out, true);
+        if (action.abortMessage() != null) {
             _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = abort_message });
             return false;
         }
-        const content = try self.allocator.dupe(u8, err_out);
-        errdefer self.allocator.free(content);
-        try appendToolResultMessage(self.allocator, messages, tc, content);
+        const tool_msg = try turn_policy.makeToolResultMessage(self.allocator, tc, err_out, action.nudgeText());
+        errdefer tool_msg.deinit(self.allocator);
+        try messages.append(self.allocator, tool_msg);
         return true;
     }
 
@@ -2655,24 +2442,6 @@ const LoopRuntimeGuard = struct {
 
 fn unavailableBoundaryMessage(allocator: Allocator, spec: store_mod.isolation.Boundary.Spec) Allocator.Error![]u8 {
     return std.fmt.allocPrint(allocator, "{s} isolation profile '{s}' is unavailable in this Assistant build. Use an Assistant with that backend/profile configured, or explicitly choose a local boundary if it meets the requirement.", .{ @tagName(spec.kind), spec.profile orelse "" });
-}
-
-fn appendToolResultMessage(
-    allocator: Allocator,
-    messages: *std.ArrayList(OwnedWorkerMessage),
-    tc: provider_mod.ToolCall,
-    owned_content: []u8,
-) Allocator.Error!void {
-    const call_id = try allocator.dupe(u8, tc.id);
-    errdefer allocator.free(call_id);
-    const tool_name = try allocator.dupe(u8, tc.name);
-    errdefer allocator.free(tool_name);
-    try messages.append(allocator, .{
-        .role = .tool,
-        .content = owned_content,
-        .tool_call_id = call_id,
-        .tool_name = tool_name,
-    });
 }
 
 test {
@@ -3175,7 +2944,7 @@ test "runner records live bash and reasoning progress events via HostObserver du
     try std.testing.expect(saw_bash);
 }
 
-test "runner WorkerLoopGuard nudges at 3 repeats and aborts a stuck 6-repeat worker cleanly" {
+test "runner LoopGuard nudges at 3 repeats and aborts a stuck 6-repeat worker cleanly" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 

@@ -3,6 +3,7 @@ const app_mod = @import("../tui/app.zig");
 const chat_mod = @import("chat.zig");
 const config_mod = @import("../config.zig");
 const hotspots_mod = @import("../journal/hotspots.zig");
+const instructions_mod = @import("../instructions.zig");
 const mcp_cache = @import("../mcp/cache.zig");
 const mcp_manager = @import("../mcp/manager.zig");
 const assistant_runner_mod = @import("../assistant/runner.zig");
@@ -1788,10 +1789,9 @@ fn handoffContext(allocator: std.mem.Allocator, history: []const chat_mod.OwnedM
             else => continue,
         };
         if (message.role == .user) have_user = true else have_assistant = true;
-        var end = @min(text.len, max_handoff_excerpt_bytes);
-        while (end > 0 and end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
+        const clipped = instructions_mod.truncateUtf8(text, max_handoff_excerpt_bytes);
         if (out.items.len > 0) try out.append(allocator, '\n');
-        try out.print(allocator, "{s}: {s}{s}", .{ label, text[0..end], if (end < text.len) "…" else "" });
+        try out.print(allocator, "{s}: {s}{s}", .{ label, clipped, if (clipped.len < text.len) "…" else "" });
     }
     return assistant_store_mod.sanitizePublicText(allocator, out.items);
 }

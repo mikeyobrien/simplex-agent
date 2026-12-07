@@ -1,9 +1,10 @@
 const std = @import("std");
+const instructions = @import("../instructions.zig");
+const record_codec = @import("../journal/record_codec.zig");
 const ReasoningEffort = @import("../providers/provider.zig").ReasoningEffort;
 pub const isolation = @import("isolation.zig");
 
 const Allocator = std.mem.Allocator;
-const Crc32 = std.hash.Crc32;
 const Dir = std.Io.Dir;
 const File = std.Io.File;
 const Io = std.Io;
@@ -1875,9 +1876,8 @@ pub const Store = struct {
         var line: std.ArrayList(u8) = .empty;
         errdefer line.deinit(self.allocator);
         const outcome = if (dep.outcome.len > 0) dep.outcome else dep.blocker_text;
-        var end = @min(outcome.len, 512);
-        while (end < outcome.len and end > 0 and outcome[end] & 0xc0 == 0x80) end -= 1;
-        try line.print(self.allocator, "{s} [#{d}, {s}]: {s}", .{ dep.id, dep.numeric_id, if (dep.settled_failed) "failed/cancelled" else dep.state.shortLabel(), outcome[0..end] });
+        const clipped = instructions.truncateUtf8(outcome, 512);
+        try line.print(self.allocator, "{s} [#{d}, {s}]: {s}", .{ dep.id, dep.numeric_id, if (dep.settled_failed) "failed/cancelled" else dep.state.shortLabel(), clipped });
         if (dep.result) |result| {
             for (result.evidence[0..@min(result.evidence.len, 4)]) |evidence| {
                 switch (evidence) {
@@ -3606,9 +3606,7 @@ pub const Store = struct {
     }
 
     fn copyWorkText(allocator: Allocator, text: []const u8) Allocator.Error![]const u8 {
-        var end = @min(text.len, 2048);
-        while (end < text.len and end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
-        return allocator.dupe(u8, text[0..end]);
+        return allocator.dupe(u8, instructions.truncateUtf8(text, 2048));
     }
 
     pub fn workProjection(self: *Store) Allocator.Error!WorkProjection {
@@ -3977,10 +3975,9 @@ pub const Store = struct {
             if (entry.guard.state != .needs_you) continue;
             if (shown >= 6) break;
             shown += 1;
-            var end = @min(entry.context.len, 100);
-            while (end > 0 and end < entry.context.len and entry.context[end] & 0xc0 == 0x80) end -= 1;
+            const clipped = instructions.truncateUtf8(entry.context, 100);
             try out.print(self.allocator, "\n  #{d} {s}", .{ entry.numeric_id, entry.title });
-            if (end > 0) try out.print(self.allocator, " — {s}", .{entry.context[0..end]});
+            if (clipped.len > 0) try out.print(self.allocator, " — {s}", .{clipped});
         }
         if (digest.overdue_wakes > 0) {
             try out.appendSlice(self.allocator, "\nPress Ctrl+W to inspect overdue wakes and choose Run now, Snooze, or Drop.");
@@ -4047,16 +4044,9 @@ pub const Store = struct {
         if (changed) self.bumpVersion();
     }
 
-    fn computeLineCrc(payload_without_crc: []const u8) u32 {
-        return Crc32.hash(payload_without_crc);
-    }
-
-    fn appendChecksummedJsonLocked(self: *Store, payload_json: []const u8) !?u64 {
+    fn appendEncodedLineLocked(self: *Store, line: []const u8) !?u64 {
         const file = self.file orelse return null;
         if (self.journal_write_failed) return error.JournalUnavailable;
-        const crc = computeLineCrc(payload_json);
-        const line = try std.fmt.allocPrint(self.allocator, "{{\"crc32\":{d},\"data\":{s}}}\n", .{ crc, payload_json });
-        defer self.allocator.free(line);
 
         const end_pos = try file.length(self.io);
         errdefer {
@@ -4072,14 +4062,24 @@ pub const Store = struct {
         return end_pos;
     }
 
+    fn appendChecksummedJsonLocked(self: *Store, payload_json: []const u8) !?u64 {
+        if (self.file == null) return null;
+        if (self.journal_write_failed) return error.JournalUnavailable;
+        const serialized = try record_codec.frameJsonObject(self.allocator, payload_json);
+        defer self.allocator.free(serialized.line);
+        return self.appendEncodedLineLocked(serialized.line);
+    }
+
     fn appendRecordLocked(self: *Store, record: anytype) !void {
         _ = try self.appendOffsetRecordLocked(record);
     }
 
     fn appendOffsetRecordLocked(self: *Store, record: anytype) !?u64 {
-        const payload = try std.json.Stringify.valueAlloc(self.allocator, record, .{});
-        defer self.allocator.free(payload);
-        return self.appendChecksummedJsonLocked(payload);
+        if (self.file == null) return null;
+        if (self.journal_write_failed) return error.JournalUnavailable;
+        const serialized = try record_codec.encodeLine(self.allocator, record);
+        defer self.allocator.free(serialized.line);
+        return self.appendEncodedLineLocked(serialized.line);
     }
 
     fn persistBoundaryLocked(self: *Store, id: []const u8, kind: []const u8, generation: u64, runtime: ?isolation.Boundary.Runtime) !void {
@@ -4213,53 +4213,45 @@ pub const Store = struct {
         self.replayed_length = file_len;
         if (file_len == 0) return;
 
-        const raw = try self.allocator.alloc(u8, @intCast(file_len));
-        defer self.allocator.free(raw);
-        var read_total: usize = 0;
-        while (read_total < raw.len) {
-            const n = try file.readPositionalAll(self.io, raw[read_total..], read_total);
-            if (n == 0) break;
-            read_total += n;
-        }
-        const content = raw[0..read_total];
+        var read_buf: std.ArrayList(u8) = .empty;
+        defer read_buf.deinit(self.allocator);
+        try read_buf.ensureTotalCapacityPrecise(self.allocator, @intCast(@min(file_len, record_codec.read_chunk_size)));
 
-        var pos: usize = 0;
-        var valid_end: usize = 0;
-        while (pos < content.len) {
-            const nl = std.mem.indexOfScalarPos(u8, content, pos, '\n') orelse {
-                if (self.is_scheduler_owner) {
-                    try file.setLength(self.io, valid_end);
-                    try file.sync(self.io);
-                    self.replayed_length = valid_end;
+        var line_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer line_arena.deinit();
+
+        const ReplayCtx = struct {
+            store: *Store,
+            line_arena: *std.heap.ArenaAllocator,
+            valid_end: u64 = 0,
+
+            fn onLine(ctx: *@This(), offset: u64, raw_line: []const u8) anyerror!void {
+                const line_end = offset + raw_line.len + 1;
+                if (raw_line.len == 0) {
+                    ctx.valid_end = line_end;
+                    return;
                 }
-                break;
-            };
-            const line = content[pos..nl];
-            pos = nl + 1;
-            if (line.len == 0) {
-                valid_end = pos;
-                continue;
+                defer _ = ctx.line_arena.reset(.retain_capacity);
+                const data_json = record_codec.unwrapVerifiedJson(raw_line) catch return error.CorruptDelegationStore;
+                const parsed = std.json.parseFromSliceLeaky(std.json.Value, ctx.line_arena.allocator(), data_json, .{}) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.CorruptDelegationStore,
+                };
+                if (parsed != .object) return error.CorruptDelegationStore;
+                try ctx.store.applyPersistedRecord(parsed.object, offset);
+                ctx.valid_end = line_end;
             }
-            try self.applyPersistedLine(line, @intCast(pos - line.len - 1));
-            valid_end = pos;
+        };
+        var ctx = ReplayCtx{ .store = self, .line_arena = &line_arena };
+        record_codec.scanFileLines(self.allocator, self.io, file, file_len, &read_buf, &ctx, ReplayCtx.onLine) catch |err| switch (err) {
+            error.CorruptLog => return error.CorruptDelegationStore,
+            else => return err,
+        };
+        if (ctx.valid_end < file_len and self.is_scheduler_owner) {
+            try file.setLength(self.io, ctx.valid_end);
+            try file.sync(self.io);
+            self.replayed_length = ctx.valid_end;
         }
-    }
-
-    fn applyPersistedLine(self: *Store, line: []const u8, offset: u64) !void {
-        const data_marker = ",\"data\":";
-        const marker_pos = std.mem.indexOf(u8, line, data_marker) orelse return error.CorruptDelegationStore;
-        const crc_prefix = "{\"crc32\":";
-        if (!std.mem.startsWith(u8, line, crc_prefix) or line[line.len - 1] != '}') {
-            return error.CorruptDelegationStore;
-        }
-        const expected_crc = std.fmt.parseInt(u32, line[crc_prefix.len..marker_pos], 10) catch return error.CorruptDelegationStore;
-        const data_json = line[marker_pos + data_marker.len .. line.len - 1];
-        if (computeLineCrc(data_json) != expected_crc) return error.CorruptDelegationStore;
-
-        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, data_json, .{}) catch return error.CorruptDelegationStore;
-        defer parsed.deinit();
-        if (parsed.value != .object) return error.CorruptDelegationStore;
-        return self.applyPersistedRecord(parsed.value.object, offset);
     }
 
     fn findPersistedJobLocked(self: *Store, obj: std.json.ObjectMap) !*JobRecord {
@@ -5619,4 +5611,55 @@ test "startup leaves stale wakes unclaimable until Run now, Snooze, or Drop" {
         try std.testing.expectEqualStrings(eligible, due.id);
     }
     try std.testing.expect((try replay.claimNextQueued()) == null);
+}
+
+test "store replays legacy decimal CRC32 envelopes alongside record_codec frames and rejects corrupted CRCs" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        const file = try tmp.dir.createFile(io, store_file_name, .{ .read = true, .truncate = true });
+        defer file.close(io);
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
+        for ([_][]const u8{ v2_created, v2_outcome, v2_state }) |payload| {
+            const crc = std.hash.Crc32.hash(payload);
+            try buf.print(allocator, "{{\"crc32\":{d},\"data\":{s}}}\n", .{ crc, payload });
+        }
+        try file.writePositionalAll(io, buf.items, 0);
+        try file.sync(io);
+    }
+
+    {
+        var store = try Store.open(allocator, io, tmp.dir);
+        defer store.deinit();
+        const ref = try store.createJob(.{ .title = "Codec framed job", .goal = "Verify record_codec framing" });
+        defer ref.deinit(allocator);
+        try std.testing.expectEqualStrings("dlg_2", ref.id);
+    }
+
+    const raw = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(64 * 1024));
+    defer allocator.free(raw);
+    try std.testing.expect(std.mem.indexOf(u8, raw, record_codec.crc_prefix) != null);
+
+    {
+        var replay = try Store.open(allocator, io, tmp.dir);
+        defer replay.deinit();
+        const legacy = (try replay.snapshotTranscript("dlg_1")).?;
+        defer legacy.deinit(allocator);
+        try std.testing.expectEqualStrings("Cache is healthy.", legacy.outcome);
+        const newer = (try replay.snapshotTranscript("dlg_2")).?;
+        defer newer.deinit(allocator);
+        try std.testing.expectEqualStrings("Codec framed job", newer.title);
+    }
+
+    {
+        const file = try tmp.dir.openFile(io, store_file_name, .{ .mode = .read_write });
+        defer file.close(io);
+        const end = try file.length(io);
+        try file.writePositionalAll(io, "{\"crc32\":0,\"data\":{\"schema\":3,\"record\":\"shutdown_clean\",\"timestamp_ms\":0}}\n", end);
+    }
+    try std.testing.expectError(error.CorruptDelegationStore, Store.open(allocator, io, tmp.dir));
 }

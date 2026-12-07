@@ -28,7 +28,6 @@ const NativeReplyKind = turn_policy.NativeReplyKind;
 const OwnedMessage = chat_mod.OwnedMessage;
 const Role = provider_mod.Role;
 const Session = chat_mod.Session;
-const StepSig = turn_policy.StepSig;
 const ToolCall = provider_mod.ToolCall;
 const ToolDefinition = provider_mod.ToolDefinition;
 const TurnError = chat_mod.TurnError;
@@ -43,7 +42,6 @@ const freeUsedCallIds = chat_mod.freeUsedCallIds;
 const codemodeValidationError = chat_mod.codemodeValidationError;
 const formatCodemodeToolOutput = chat_mod.formatCodemodeToolOutput;
 const freeOwnedMessages = chat_mod.freeOwnedMessages;
-const toWireMessages = chat_mod.toWireMessages;
 
 const ReadyInput = struct { store: *delegation_store.Store, event: delegation_store.ReadyHandoff };
 const ClaimedHandoff = struct {
@@ -384,7 +382,7 @@ const ActiveTurn = struct {
             return err;
         };
         try self.appendTurnMessage(working, try OwnedMessage.create(self.allocator, .assistant, introduction, calls, null, null));
-        try self.appendToolResultMessage(working, call, evidence);
+        try self.appendToolResultMessage(working, call, evidence, null);
     }
 
     fn publishPendingInputsLocked(self: *ActiveTurn) void {
@@ -581,18 +579,8 @@ const ActiveTurn = struct {
         working: *std.ArrayList(OwnedMessage),
         response: ChatResponse,
     ) error{OutOfMemory}!void {
-        const message = blk: {
-            const content = try self.allocator.dupe(u8, response.text);
-            errdefer self.allocator.free(content);
-            const reasoning = if (response.reasoning) |text|
-                (if (text.len > 0) try self.allocator.dupe(u8, text) else null)
-            else
-                null;
-            errdefer if (reasoning) |text| self.allocator.free(text);
-            const calls = try provider_mod.cloneToolCalls(self.allocator, response.tool_calls);
-            break :blk OwnedMessage.createWithReasoning(self.allocator, .assistant, content, reasoning, calls, null, null);
-        };
-        try self.appendTurnMessage(working, try message);
+        const message = try turn_policy.makeAssistantMessage(self.allocator, response);
+        try self.appendTurnMessage(working, message);
     }
 
     fn appendWorkingPrompt(
@@ -631,7 +619,7 @@ const ActiveTurn = struct {
         const done_card = try tools_mod.makeFinishedCard(self.allocator, call, exec);
         if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
 
-        try self.appendToolResultMessage(working, call, exec.output_json);
+        try self.appendToolResultMessage(working, call, exec.output_json, null);
     }
 
     pub fn recordReply(self: *ActiveTurn, response: ChatResponse, elapsed_ms: u64, ttft_ms: ?u64, is_final: bool) TurnError!?event_log.Offset {
@@ -696,15 +684,9 @@ const ActiveTurn = struct {
         working: *std.ArrayList(OwnedMessage),
         call: provider_mod.ToolCall,
         output_json: []const u8,
+        maybe_nudge: ?[]const u8,
     ) TurnError!void {
-        const message: OwnedMessage = blk: {
-            const content = try self.allocator.dupe(u8, output_json);
-            errdefer self.allocator.free(content);
-            const tool_call_id = try self.allocator.dupe(u8, call.id);
-            errdefer self.allocator.free(tool_call_id);
-            const tool_name = try self.allocator.dupe(u8, call.name);
-            break :blk try OwnedMessage.create(self.allocator, .tool, content, &.{}, tool_call_id, tool_name);
-        };
+        const message = try turn_policy.makeToolResultMessage(self.allocator, call, output_json, maybe_nudge);
         try self.appendTurnMessage(working, message);
     }
 
@@ -761,29 +743,9 @@ const ActiveTurn = struct {
         });
         if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
 
-        const sig = StepSig{
-            .call_hash = LoopGuard.hashCall(call.name, code),
-            .outcome_hash = LoopGuard.hashOutcome(exec_res.failed, output_json),
-        };
-        const action = loop_guard.recordStep(sig, exec_res.failed);
-        try self.appendToolResultWithNudge(working, call, output_json, action.nudgeText());
+        const action = loop_guard.recordToolStep(call.name, code, output_json, exec_res.failed);
+        try self.appendToolResultMessage(working, call, output_json, action.nudgeText());
         return action;
-    }
-
-    fn appendToolResultWithNudge(
-        self: *ActiveTurn,
-        working: *std.ArrayList(OwnedMessage),
-        call: ToolCall,
-        output_json: []const u8,
-        maybe_nudge: ?[]const u8,
-    ) TurnError!void {
-        if (maybe_nudge) |nudge| {
-            const combined = try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ output_json, nudge });
-            defer self.allocator.free(combined);
-            try self.appendToolResultMessage(working, call, combined);
-        } else {
-            try self.appendToolResultMessage(working, call, output_json);
-        }
     }
 
     fn dispatchToolReply(
@@ -797,14 +759,10 @@ const ActiveTurn = struct {
         const first_call = calls[0];
         if (try codemodeValidationError(self.allocator, calls)) |err_json| {
             defer self.allocator.free(err_json);
-            const sig = StepSig{
-                .call_hash = LoopGuard.hashCall(first_call.name, first_call.arguments),
-                .outcome_hash = LoopGuard.hashOutcome(true, err_json),
-            };
-            const action = loop_guard.recordStep(sig, true);
-            try self.appendToolResultWithNudge(working, first_call, err_json, action.nudgeText());
+            const action = loop_guard.recordToolStep(first_call.name, first_call.arguments, err_json, true);
+            try self.appendToolResultMessage(working, first_call, err_json, action.nudgeText());
             for (calls[1..]) |call| {
-                try self.appendToolResultMessage(working, call, err_json);
+                try self.appendToolResultMessage(working, call, err_json, null);
             }
             return action;
         }
@@ -860,20 +818,6 @@ const ActiveTurn = struct {
         }
         acp.beginShellTurn(&self.jobs);
         return acp_turn.run(self, acp, model_calls);
-    }
-
-    fn tryRecoverFromContextOverflow(
-        self: *ActiveTurn,
-        working: *std.ArrayList(OwnedMessage),
-        err: ChatProvider.Error,
-        overflow_compactions: *usize,
-    ) error{OutOfMemory}!bool {
-        if (err != error.InvalidResponse) return false;
-        if (overflow_compactions.* >= turn_policy.max_overflow_compactions) return false;
-        if (!provider_mod.isContextOverflowError(self.last_error_detail.slice())) return false;
-        if (!try turn_policy.compactWorkingHistory(self.allocator, working)) return false;
-        overflow_compactions.* += 1;
-        return true;
     }
 
     fn applyNonToolContinuation(
@@ -943,16 +887,18 @@ const ActiveTurn = struct {
                 }
             }
 
-            if (turn_policy.totalWorkingBytes(working.items) > turn_policy.proactive_compact_bytes) {
-                _ = try turn_policy.compactWorkingHistory(self.allocator, &working);
-            }
-
-            const call_started = self.beginModelCall(model_calls);
-            const wire = try toWireMessages(self.allocator, self.system_prompt, working.items);
+            const wire = try turn_policy.prepareWireMessages(self.allocator, self.system_prompt, &working);
             defer self.allocator.free(wire);
+            const call_started = self.beginModelCall(model_calls);
 
             const response = self.requestNativeReply(wire) catch |err| {
-                if (try self.tryRecoverFromContextOverflow(&working, err, &overflow_compactions)) continue;
+                if (try turn_policy.tryRecoverContextOverflow(
+                    self.allocator,
+                    &working,
+                    err,
+                    self.last_error_detail.slice(),
+                    &overflow_compactions,
+                )) continue;
                 return err;
             };
             const reply_elapsed_ms = provider_mod.elapsedMsSince(self.io, call_started);

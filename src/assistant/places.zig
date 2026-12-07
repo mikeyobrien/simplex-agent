@@ -1,4 +1,5 @@
 const std = @import("std");
+const instructions = @import("../instructions.zig");
 const skills_mod = @import("../skills.zig");
 
 const Allocator = std.mem.Allocator;
@@ -941,24 +942,17 @@ fn extractBriefing(allocator: Allocator, text: []const u8) error{OutOfMemory}!Ex
 
         if (preview_lines < max_preview_lines) {
             if (preview_lines > 0) try preview_buf.append(allocator, '\n');
-            const clipped = clipUtf8(line, max_preview_line_bytes);
+            const clipped = instructions.truncateUtf8(line, max_preview_line_bytes);
             try preview_buf.appendSlice(allocator, clipped);
             preview_lines += 1;
         }
     }
 
     const chosen = fm_summary orelse first_prose orelse "";
-    const summary = try allocator.dupe(u8, clipUtf8(chosen, max_summary_bytes));
+    const summary = try allocator.dupe(u8, instructions.truncateUtf8(chosen, max_summary_bytes));
     errdefer allocator.free(summary);
     const preview = try preview_buf.toOwnedSlice(allocator);
     return .{ .summary = summary, .preview = preview };
-}
-
-fn clipUtf8(text: []const u8, max_bytes: usize) []const u8 {
-    if (text.len <= max_bytes) return text;
-    var end = max_bytes;
-    while (end > 0 and (text[end] & 0xC0) == 0x80) : (end -= 1) {}
-    return text[0..end];
 }
 
 fn loadPlacesManifest(

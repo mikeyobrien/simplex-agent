@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
 const event_log = @import("event_log.zig");
+const instructions = @import("../instructions.zig");
 
 pub const QueryOptions = struct {
     query: []const u8 = "",
@@ -958,9 +959,7 @@ fn materializeHits(
 
 fn makeSnippet(allocator: Allocator, text: []const u8, max_bytes: usize) error{OutOfMemory}![]u8 {
     if (text.len <= max_bytes) return allocator.dupe(u8, text);
-    var end = max_bytes;
-    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
-    return std.fmt.allocPrint(allocator, "{s}…", .{text[0..end]});
+    return std.fmt.allocPrint(allocator, "{s}…", .{instructions.truncateUtf8(text, max_bytes)});
 }
 
 fn isIdentChar(ch: u8) bool {

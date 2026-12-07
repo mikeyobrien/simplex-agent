@@ -1,6 +1,7 @@
 const std = @import("std");
 const block_stream = @import("../codeshape/block_stream.zig");
 const chat_mod = @import("chat.zig");
+const instructions = @import("../instructions.zig");
 const provider_mod = @import("../providers/provider.zig");
 
 const ChatResponse = provider_mod.ChatResponse;
@@ -191,6 +192,19 @@ pub const LoopGuard = struct {
         if (self.hasTwoCycleOfLen(oscillation_nudge_len)) return .nudge_oscillation;
         return .none;
     }
+
+    pub fn recordToolStep(
+        self: *LoopGuard,
+        tool_name: []const u8,
+        call_input: []const u8,
+        output: []const u8,
+        failed: bool,
+    ) GuardAction {
+        return self.recordStep(.{
+            .call_hash = hashCall(tool_name, call_input),
+            .outcome_hash = hashOutcome(failed, output),
+        }, failed);
+    }
 };
 
 pub const NativeReplyKind = enum {
@@ -217,13 +231,6 @@ pub fn totalWorkingBytes(working: []const OwnedMessage) usize {
         }
     }
     return total;
-}
-
-pub fn utf8SafePrefix(text: []const u8, max_bytes: usize) []const u8 {
-    if (text.len <= max_bytes) return text;
-    var end = max_bytes;
-    while (end > 0 and (text[end] & 0xC0) == 0x80) : (end -= 1) {}
-    return text[0..end];
 }
 
 const TrimSummary = struct {
@@ -269,7 +276,7 @@ fn trimToolOutputs(
         if (msg.role != .tool) continue;
         const content = msg.contentSlice();
         if (content.len <= threshold_bytes) continue;
-        const preview = utf8SafePrefix(content, preview_bytes);
+        const preview = instructions.truncateUtf8(content, preview_bytes);
         const replacement = try blk: {
             const replacement_text = try std.fmt.allocPrint(allocator, "{s}\n" ++ suffix_fmt, .{ preview, content.len });
             errdefer allocator.free(replacement_text);
@@ -394,4 +401,62 @@ pub fn compactWorkingHistory(
         "... [compacted {d} bytes; full output preserved in .simplex/sessions/ and .simplex/blobs/]",
     );
     return tail_trim.trimmed_count > 0 or trimmed_bytes > 0;
+}
+
+pub fn prepareWireMessages(
+    allocator: std.mem.Allocator,
+    system_prompt: ?[]const u8,
+    working: *std.ArrayList(OwnedMessage),
+) error{OutOfMemory}![]provider_mod.Message {
+    if (totalWorkingBytes(working.items) > proactive_compact_bytes) {
+        _ = try compactWorkingHistory(allocator, working);
+    }
+    return chat_mod.toWireMessages(allocator, system_prompt, working.items);
+}
+
+pub fn tryRecoverContextOverflow(
+    allocator: std.mem.Allocator,
+    working: *std.ArrayList(OwnedMessage),
+    err: anyerror,
+    err_detail: []const u8,
+    overflow_compactions: *usize,
+) error{OutOfMemory}!bool {
+    if (err != error.InvalidResponse) return false;
+    if (overflow_compactions.* >= max_overflow_compactions) return false;
+    if (!provider_mod.isContextOverflowError(err_detail)) return false;
+    if (!try compactWorkingHistory(allocator, working)) return false;
+    overflow_compactions.* += 1;
+    return true;
+}
+
+pub fn makeAssistantMessage(
+    allocator: std.mem.Allocator,
+    response: ChatResponse,
+) error{OutOfMemory}!OwnedMessage {
+    const content = try allocator.dupe(u8, response.text);
+    errdefer allocator.free(content);
+    const reasoning = if (response.reasoning) |text|
+        (if (text.len > 0) try allocator.dupe(u8, text) else null)
+    else
+        null;
+    errdefer if (reasoning) |text| allocator.free(text);
+    const calls = try provider_mod.cloneToolCalls(allocator, response.tool_calls);
+    return OwnedMessage.createWithReasoning(allocator, .assistant, content, reasoning, calls, null, null);
+}
+
+pub fn makeToolResultMessage(
+    allocator: std.mem.Allocator,
+    call: provider_mod.ToolCall,
+    output: []const u8,
+    maybe_nudge: ?[]const u8,
+) error{OutOfMemory}!OwnedMessage {
+    const content = if (maybe_nudge) |nudge|
+        try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ output, nudge })
+    else
+        try allocator.dupe(u8, output);
+    errdefer allocator.free(content);
+    const tool_call_id = try allocator.dupe(u8, call.id);
+    errdefer allocator.free(tool_call_id);
+    const tool_name = try allocator.dupe(u8, call.name);
+    return OwnedMessage.create(allocator, .tool, content, &.{}, tool_call_id, tool_name);
 }
