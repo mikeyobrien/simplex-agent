@@ -5,8 +5,6 @@ const config_mod = @import("../config.zig");
 const codemode_mod = @import("../agent/codemode.zig");
 const turn_policy = @import("../agent/turn_policy.zig");
 const skills = @import("../skills.zig");
-pub const loop_presets = @import("loop_presets.zig");
-pub const ralph_import = @import("ralph_import.zig");
 const instructions = @import("../instructions.zig");
 const places_mod = @import("places.zig");
 const acp_worker = @import("acp_worker.zig");
@@ -57,7 +55,7 @@ pub const foreground_system_prompt =
     "Use isolation: 'worktree' for parallel code-editing delegations so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'readonly' for advisory audits (not enforced). " ++
     "For user-configured containers or remotes use isolation: {kind: 'container' | 'remote', profile: '<configured name>'}; never substitute a host boundary. " ++
     "Workers inherit the foreground model and effort unless you specify model: 'provider/model' or thinking: 'high' (reasoning effort, not display). Use delegate.models({ provider }) to find exact IDs and accepted effort options. agy worker selections are verified in a fresh ACP session before execution. " ++
-    "Use delegate.wake({goal, inMs, at, after, when}), delegate.wakeNow(id), delegate.snooze(id, inMs), delegate.handoff({goal, refs, stopCondition, stateFile}), or delegate.loop({preset, goal}) for scheduled work. Imported or preset-override shell gates cannot be confirmed from codemode; ask the user to review and run /loop import <path> --confirm-gates or /loop <preset> --confirm-gates <goal>. " ++
+    "Use delegate.wake({goal, inMs, at, after, when}), delegate.wakeNow(id), delegate.snooze(id, inMs), or delegate.handoff({goal, refs, stopCondition, stateFile}) for scheduled work. " ++
     "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.done(id) (for contact_lost, failed, or paused delegations), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
     "Report delegation_ready results in your final response with their exact [[delegation:id]] reference. Ready delegations clear only after that report is displayed. Use delegate.steer(id, instruction) for rework. Report delegation_failed without hiding it. Worker questions appear directly for the user; never infer or submit approval. " ++
     "Cite delegations in prose using exact [[delegation:<id>]] tokens (never inside code spans when linking, never fabricate IDs). " ++
@@ -68,13 +66,12 @@ pub const worker_system_prompt =
     "You are a Simplex background delegation worker. Work strictly within the authorized goal and any steering instructions. " ++
     "Use codemode (bash, readFile, writeFile, recall, mcp) to gather real evidence when needed. " ++
     "Inside codemode you may call delegate.progress(message) to report concise milestones, delegate.split(tasks) when can_split is true to fan out independent subtasks, delegate.question(prompt) if user approval or a missing decision blocks progress, or delegate.finish(summary) when done. Optionally attach tool output blobs with delegate.finish(summary, { artifacts: [blobPath] }). " ++
-    "Outside a hat you can schedule an advisory follow-up with delegate.wake({goal, inMs}) or a fresh handoff with delegate.handoff({goal, refs, stateFile}). These inherit your lineage and cannot widen your boundary. " ++
+    "You can schedule an advisory follow-up with delegate.wake({goal, inMs}) or a fresh handoff with delegate.handoff({goal, refs, stateFile}). These inherit your lineage and cannot widen your boundary. " ++
     "If you do not call delegate.finish(summary) in codemode, your final plain-text reply finishes the delegation as its public summary. Never rely on text prefixes or JSON in prose to trigger actions. " ++
     "Never output private reasoning, raw provider payloads, or unfiltered terminal escapes; do not perform unauthorized edits.";
 
 pub const RunnerOptions = struct {
     provider: ?ChatProvider = null,
-    loop_models: []const LoopModel = &.{},
     native_workers: ?cli_mod.NativeWorkers = null,
     acp_workers: ?acp_worker.Backend = null,
     workspace: ?std.Io.Dir = null,
@@ -93,12 +90,6 @@ pub const RunnerOptions = struct {
     stale_contact_ms: i64 = default_stale_contact_ms,
     provider_idle_timeout_ms: i64 = default_provider_idle_timeout_ms,
     provider_request_timeout_ms: ?i64 = null,
-};
-
-pub const LoopModel = struct {
-    id: []const u8,
-    provider: ChatProvider,
-    thinking: []const ReasoningEffort = &.{},
 };
 
 const Selection = struct {
@@ -191,19 +182,16 @@ const WorkerActionState = struct {
     captured_rev: u64,
     can_split: bool,
     source: WorkSnapshot,
-    hat: ?store_mod.HatSpec = null,
-    state_file: ?[]const u8 = null,
     terminal_outcome: ?OwnedStepOutcome = null,
 
     const OwnedStepOutcome = union(enum) {
-        finish: struct { summary: []u8, artifacts: []const []const u8, event: ?[]u8 = null },
+        finish: struct { summary: []u8, artifacts: []const []const u8 },
         question: []u8,
         split: []OwnedChildSpec,
 
         fn deinit(self: OwnedStepOutcome, allocator: Allocator) void {
             switch (self) {
                 .finish => |result| {
-                    if (result.event) |event| allocator.free(event);
                     allocator.free(result.summary);
                     for (result.artifacts) |artifact| allocator.free(artifact);
                     allocator.free(result.artifacts);
@@ -237,8 +225,6 @@ const WorkerActionState = struct {
             .captured_rev = snap.rev,
             .can_split = snap.can_split,
             .source = snap,
-            .hat = snap.activeHat(),
-            .state_file = if (snap.workflow.loop_spec) |loop| loop.state_file else null,
         };
     }
 
@@ -279,17 +265,6 @@ const WorkerActionState = struct {
         _ = self.assistant_runner.store.heartbeat(self.job_id, null) catch {};
     }
 
-    fn takeSoftWarning(raw: *anyopaque, allocator: Allocator) Allocator.Error!?[]u8 {
-        const self: *WorkerActionState = @ptrCast(@alignCast(raw));
-        const runner = self.assistant_runner;
-        const notice = (runner.store.takeSoftBudgetWarning(self.job_id, self.captured_rev) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return null;
-        }) orelse return null;
-        runner.signalWake();
-        return try worker_context.formatSoftBudgetWarning(allocator, notice);
-    }
-
     fn hasOutcome(raw: *anyopaque) bool {
         const self: *WorkerActionState = @ptrCast(@alignCast(raw));
         return self.terminal_outcome != null;
@@ -321,10 +296,8 @@ const WorkerActionState = struct {
             self.assistant_runner.signalWake();
             return .{ .json = try allocator.dupe(u8, "{\"ok\":true}") };
         }
-        const emit = std.mem.eql(u8, method, "emit");
-        if (emit or std.mem.eql(u8, method, "finish")) return self.handleFinishOrEmit(allocator, args, emit);
+        if (std.mem.eql(u8, method, "finish")) return self.handleFinish(allocator, args);
         if (std.mem.eql(u8, method, "question")) {
-            if (self.hat != null and self.terminal_outcome != null) return terminalActionError(allocator);
             if (args.len < 1 or args[0] != .string or std.mem.trim(u8, args[0].string, " \t\r\n").len == 0) {
                 return delegateError(allocator, "delegate.question(prompt) requires a non-empty string", true);
             }
@@ -333,7 +306,6 @@ const WorkerActionState = struct {
             return .{ .json = try allocator.dupe(u8, "{\"ok\":true,\"action\":\"question\"}") };
         }
         if (std.mem.eql(u8, method, "split")) return self.handleSplit(allocator, args);
-        if (self.hat != null) return delegateError(allocator, "Hats cannot create or control other delegations", false);
         if (std.mem.eql(u8, method, "wake") or std.mem.eql(u8, method, "handoff")) {
             if (self.terminal_outcome != null) return terminalActionError(allocator);
             return self.assistant_runner.handleDelegateWake(allocator, args, std.mem.eql(u8, method, "handoff"), self.source);
@@ -341,34 +313,16 @@ const WorkerActionState = struct {
         if (std.mem.eql(u8, method, "wakeNow") or std.mem.eql(u8, method, "snooze")) {
             return self.assistant_runner.handleDelegateWakeControl(allocator, args, std.mem.eql(u8, method, "snooze"), self.source);
         }
-        if (std.mem.eql(u8, method, "loop")) return delegateError(allocator, "Start loops from the Assistant foreground", false);
         return self.assistant_runner.handleForegroundDelegateCall(allocator, method, args);
     }
 
-    fn handleFinishOrEmit(self: *WorkerActionState, allocator: Allocator, args: []const std.json.Value, emit: bool) error{OutOfMemory}!DelegationCallResult {
-        if (self.hat != null and self.terminal_outcome != null) return terminalActionError(allocator);
+    fn handleFinish(self: *WorkerActionState, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
         if (args.len == 0 or args.len > 2 or args[0] != .string or std.mem.trim(u8, args[0].string, " \t\r\n").len == 0) {
-            return delegateError(allocator, "Expected a non-empty event or summary", true);
+            return delegateError(allocator, "Expected a non-empty summary", true);
         }
-        const event = if (emit) args[0].string else if (self.hat) |hat| hat.defaultEvent() else null;
-        if (self.hat) |hat| {
-            if (event == null or !hat.canPublish(event.?)) return delegateError(allocator, "Choose an event allowed by this hat's publishes list", false);
-        } else if (emit) return delegateError(allocator, "delegate.emit is only available inside a hat", false);
-        var summary_text = args[0].string;
         const paths = if (args.len > 1) paths: {
             const options = args[1];
             if (options != .object) return delegateFinishArtifactError(allocator);
-            if (emit) {
-                if (options.object.get("summary")) |summary| {
-                    if (summary != .string or summary.string.len > 16_384) return delegateFinishArtifactError(allocator);
-                    summary_text = summary.string;
-                }
-                if (options.object.get("stateFile")) |path| {
-                    if (path != .string or self.state_file == null or !std.mem.eql(u8, path.string, self.state_file.?)) {
-                        return delegateError(allocator, "stateFile must match the loop's configured handoff path", false);
-                    }
-                }
-            }
             const artifacts = options.object.get("artifacts") orelse break :paths &.{};
             if (artifacts != .array or artifacts.array.items.len > 16) return delegateFinishArtifactError(allocator);
             break :paths artifacts.array.items;
@@ -386,13 +340,11 @@ const WorkerActionState = struct {
             copy.* = try self.allocator.dupe(u8, path.string);
             copied += 1;
         }
-        const summary = try self.allocator.dupe(u8, summary_text);
+        const summary = try self.allocator.dupe(u8, args[0].string);
         errdefer self.allocator.free(summary);
-        const event_copy = if (event) |value| try self.allocator.dupe(u8, value) else null;
-        errdefer if (event_copy) |value| self.allocator.free(value);
-        const reply = try allocator.dupe(u8, if (emit) "{\"ok\":true,\"action\":\"emit\"}" else "{\"ok\":true,\"action\":\"finish\"}");
+        const reply = try allocator.dupe(u8, "{\"ok\":true,\"action\":\"finish\"}");
         if (self.terminal_outcome) |prev| prev.deinit(self.allocator);
-        self.terminal_outcome = .{ .finish = .{ .summary = summary, .artifacts = copies, .event = event_copy } };
+        self.terminal_outcome = .{ .finish = .{ .summary = summary, .artifacts = copies } };
         return .{ .json = reply };
     }
 
@@ -469,7 +421,6 @@ pub const AssistantRunner = struct {
     wake_pipe: WakePipe,
     scheduler_pipe: WakePipe,
     scheduler_thread: ?std.Thread = null,
-    last_user_activity_ms: std.atomic.Value(i64) = .init(std.math.minInt(i64)),
     shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workers_started: bool = false,
     threads: std.ArrayList(std.Thread) = .empty,
@@ -547,7 +498,7 @@ pub const AssistantRunner = struct {
         self.active_jobs.appendAssumeCapacity(.{
             .job_id = snap.id,
             .cancel_flag = cancel_flag,
-            .lane = self.budgets.lane(if (snap.activeHat()) |hat| if (hat.isolation.kind == .readonly and snap.boundary.status != .prepared) hat.isolation else snap.boundary.spec() else snap.boundary.spec()),
+            .lane = self.budgets.lane(snap.boundary.spec()),
         });
         return snap;
     }
@@ -677,17 +628,11 @@ pub const AssistantRunner = struct {
         self.wake_pipe.notify();
     }
 
-    pub fn noteUserActivity(self: *AssistantRunner) void {
-        self.last_user_activity_ms.store(self.store.nowMs(), .release);
-        self.scheduler_pipe.notify();
-        self.signalWake();
-    }
-
     pub fn tickWakes(self: *AssistantRunner) !store_mod.Store.WakeTick {
-        var tick = try self.store.evaluateWakes(self.lastUserActivity());
+        var tick = try self.store.evaluateWakes();
         if (tick.changed) self.signalWake();
-        if (try self.tickWatch(self.lastUserActivity())) {
-            tick = try self.store.evaluateWakes(self.lastUserActivity());
+        if (try self.tickWatch()) {
+            tick = try self.store.evaluateWakes();
             tick.changed = true;
             self.signalWake();
             tick.next_due_ms = tick.now_ms;
@@ -695,24 +640,19 @@ pub const AssistantRunner = struct {
         return tick;
     }
 
-    fn lastUserActivity(self: *const AssistantRunner) ?i64 {
-        const activity = self.last_user_activity_ms.load(.acquire);
-        return if (activity == std.math.minInt(i64)) null else activity;
-    }
-
-    fn claimWatch(self: *AssistantRunner, last_activity: ?i64, cancelled: *std.atomic.Value(bool)) !?Store.WatchWork {
+    fn claimWatch(self: *AssistantRunner, cancelled: *std.atomic.Value(bool)) !?Store.WatchWork {
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
         if (self.shutdown.load(.acquire)) return null;
         try self.active_jobs.ensureUnusedCapacity(self.allocator, 1);
-        const work = (try self.store.claimDueWatch(last_activity, .{ .ctx = self, .accept = canClaimJob })) orelse return null;
+        const work = (try self.store.claimDueWatch(.{ .ctx = self, .accept = canClaimJob })) orelse return null;
         self.active_jobs.appendAssumeCapacity(.{ .job_id = work.id, .cancel_flag = cancelled, .lane = self.budgets.lane(work.boundary.spec()) });
         return work;
     }
 
-    fn tickWatch(self: *AssistantRunner, last_activity: ?i64) !bool {
+    fn tickWatch(self: *AssistantRunner) !bool {
         var cancelled = std.atomic.Value(bool).init(false);
-        var work = (try self.claimWatch(last_activity, &cancelled)) orelse return false;
+        var work = (try self.claimWatch(&cancelled)) orelse return false;
         defer work.deinit();
         defer self.unregisterActiveJob(&cancelled);
         const started_ms = self.store.nowMs();
@@ -907,8 +847,6 @@ pub const AssistantRunner = struct {
         if (std.mem.eql(u8, method, "wakeNow") or std.mem.eql(u8, method, "snooze")) {
             return self.handleDelegateWakeControl(allocator, args, std.mem.eql(u8, method, "snooze"), null);
         }
-        if (std.mem.eql(u8, method, "loop")) return self.handleDelegateLoop(allocator, args);
-        if (std.mem.eql(u8, method, "emit")) return delegateError(allocator, "delegate.emit is only available inside a hat", false);
         if (std.mem.eql(u8, method, "list")) {
             return self.handleDelegateList(allocator);
         }
@@ -1092,7 +1030,7 @@ pub const AssistantRunner = struct {
         };
         defer created.deinit(self.allocator);
 
-        return startedReply(allocator, created, null);
+        return startedReply(allocator, created);
     }
 
     fn handleDelegateWake(self: *AssistantRunner, allocator: Allocator, args: []const std.json.Value, handoff: bool, source: ?WorkSnapshot) Allocator.Error!DelegationCallResult {
@@ -1106,7 +1044,7 @@ pub const AssistantRunner = struct {
         const created = (if (source) |parent| self.createWorkerWake(input.options, parent) else self.createJobWithOverrides(input.options, input.overrides)) catch |err|
             return workflowError(allocator, method, err);
         defer created.deinit(self.allocator);
-        return startedReply(allocator, created, null);
+        return startedReply(allocator, created);
     }
 
     fn createWorkerWake(self: *AssistantRunner, options: store_mod.CreateJobOptions, source: WorkSnapshot) !store_mod.AuthorizedRef {
@@ -1157,67 +1095,6 @@ pub const AssistantRunner = struct {
             .state = @tagName(update.state),
             .run_after_ms = update.run_after_ms,
         }, .{ .emit_null_optional_fields = false }) };
-    }
-
-    pub fn readLoopImport(self: *AssistantRunner, allocator: Allocator, path: []const u8, cwd: ?[]const u8) !ralph_import.Import {
-        if (!workflow_options.nonempty(path)) return error.InvalidRalphPath;
-        const launch = self.opts.workspace orelse Io.Dir.cwd();
-        const dir = try launch.openDir(self.io, cwd orelse self.opts.default_cwd orelse ".", .{});
-        defer dir.close(self.io);
-        return ralph_import.read(allocator, self.io, dir, path);
-    }
-
-    fn handleDelegateLoop(self: *AssistantRunner, allocator: Allocator, args: []const std.json.Value) Allocator.Error!DelegationCallResult {
-        if (args.len != 1 or args[0] != .object) return delegateError(allocator, "Expected one loop options object", true);
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        const input = parseLoopOptions(arena.allocator(), args[0].object) catch |err| {
-            if (err == error.GateConfirmationRequiresUser) return workflowError(allocator, "loop", err);
-            return optionError(allocator, "loop", err);
-        };
-        return self.startDelegateLoop(allocator, arena.allocator(), input) catch |err| workflowError(allocator, "loop", err);
-    }
-
-    fn startDelegateLoop(self: *AssistantRunner, allocator: Allocator, arena: Allocator, input: LoopOptions) !DelegationCallResult {
-        if (!self.isSchedulerOwner()) return error.AssistantReadOnly;
-        var opts = input.job;
-        var imported: ?ralph_import.Import = null;
-        defer if (imported) |*preview| preview.deinit();
-        if (input.import_path) |path| {
-            imported = try self.readLoopImport(arena, path, opts.cwd);
-            opts.workflow.loop_spec = try imported.?.arm(false);
-        } else if (input.preset) |preset| {
-            const definition = loop_presets.lookup(preset) orelse return error.UnknownLoopPreset;
-            if (input.hats) |hats| {
-                if (definition.hats.len == 0) return error.InvalidSoakOptions;
-                opts.workflow.loop_spec = .{ .preset = preset, .hats = hats, .state_file = "" };
-            } else opts = try self.loadPresetOptions(arena, opts, preset, .{
-                .gates = input.gates,
-                .confirmed_override_gates = false,
-            });
-        }
-        if (input.hats) |hats| {
-            var spec = opts.workflow.loop_spec orelse store_mod.LoopSpec{ .state_file = "", .hats = hats };
-            spec.hats = if (input.gates) |explicit| try loop_presets.setBuilderGates(arena, hats, explicit) else hats;
-            opts.workflow.loop_spec = spec;
-        }
-        if (opts.workflow.loop_spec) |*loop| {
-            if (input.state_file) |path| loop.state_file = path;
-            if (input.caps.maxIterations) |n| loop.max_iterations = n;
-            if (input.caps.maxRuntimeMs) |ms| loop.max_runtime_ms = ms;
-            if (input.caps.softDeadlineMs) |ms| loop.soft_deadline_ms = ms;
-        } else {
-            if (input.state_file != null) return error.InvalidSoakOptions;
-            var caps: store_mod.RunawayCaps = .{};
-            caps.max_iterations = input.caps.maxIterations orelse caps.max_iterations;
-            caps.max_runtime_ms = input.caps.maxRuntimeMs orelse caps.max_runtime_ms;
-            opts.workflow.caps = caps;
-            opts.workflow.soft_deadline_ms = input.caps.softDeadlineMs;
-        }
-        const created = try self.createForegroundJob(opts);
-        defer created.deinit(self.allocator);
-        const spec = opts.workflow.loop_spec;
-        return startedReply(allocator, created, .{ .preset = input.preset, .hats = if (spec) |loop| loop.hats else &.{} });
     }
 
     fn delegateStartTypeError(allocator: Allocator, message: []const u8) error{OutOfMemory}!DelegationCallResult {
@@ -1445,88 +1322,6 @@ pub const AssistantRunner = struct {
         return self.createJobWithOverrides(options, .{});
     }
 
-    pub fn createLoop(self: *AssistantRunner, options: store_mod.CreateJobOptions, loop: store_mod.LoopSpec) !store_mod.AuthorizedRef {
-        var opts = options;
-        opts.workflow.loop_spec = loop;
-        return self.createJobWithOverrides(opts, .{});
-    }
-
-    pub fn createPresetLoop(self: *AssistantRunner, options: store_mod.CreateJobOptions, preset_name: []const u8, preset_options: loop_presets.Options) !store_mod.AuthorizedRef {
-        if (!self.isSchedulerOwner()) return error.AssistantReadOnly;
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        return self.createForegroundJob(try self.loadPresetOptions(arena.allocator(), options, preset_name, preset_options));
-    }
-
-    pub fn previewPreset(self: *AssistantRunner, arena: Allocator, preset_name: []const u8) !store_mod.WorkflowSpec {
-        const opts = try self.loadPresetOptions(arena, .{ .goal = "Preview" }, preset_name, .{ .confirmed_override_gates = true });
-        return opts.workflow;
-    }
-
-    fn loadPresetOptions(self: *AssistantRunner, alloc: Allocator, options: store_mod.CreateJobOptions, preset_name: []const u8, preset_options: loop_presets.Options) !store_mod.CreateJobOptions {
-        const preset = loop_presets.lookup(preset_name) orelse return error.UnknownLoopPreset;
-        const launch = self.opts.workspace orelse Io.Dir.cwd();
-        const dir = try launch.openDir(self.io, options.cwd orelse self.opts.default_cwd orelse ".", .{});
-        defer dir.close(self.io);
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cwd = try alloc.dupe(u8, path_buf[0..try dir.realPath(self.io, &path_buf)]);
-        const global = if (self.opts.environ_map) |env| try instructions.resolveGlobalDir(alloc, env) else null;
-        const workflow = try loop_presets.load(alloc, self.io, cwd, global, preset, options.goal, preset_options);
-        var opts = options;
-        opts.cwd = cwd;
-        opts.workflow.loop_spec = workflow.loop_spec;
-        opts.workflow.soak_ladder = workflow.soak_ladder;
-        if (workflow.soak_ladder != null) opts.boundary = .{ .kind = .readonly };
-        return opts;
-    }
-
-    pub fn createImportedLoop(self: *AssistantRunner, options: store_mod.CreateJobOptions, imported: ralph_import.Import, confirmed_gates: bool) !store_mod.AuthorizedRef {
-        return self.createLoop(options, try imported.arm(confirmed_gates));
-    }
-
-    fn loopModel(self: *AssistantRunner, name: []const u8) ?LoopModel {
-        for (self.opts.loop_models) |entry| if (std.mem.eql(u8, name, entry.id)) return entry;
-        return null;
-    }
-
-    fn preflightLoop(self: *AssistantRunner, allocator: Allocator, loop: store_mod.LoopSpec, target: store_mod.isolation.Target, cwd: []const u8, selection: Selection) !store_mod.LoopSpec {
-        for (loop.hats) |hat| try self.toolBackend().checkAvailable(hat.isolation);
-        const mutable_boundary = loop.mutableBoundary();
-        if (mutable_boundary.kind != .readonly) {
-            if (self.opts.assistant_dir == null) return error.AssistantDirectoryRequiredForLoop;
-            if (mutable_boundary.kind != .remote and target.baseCommit == null) return if (mutable_boundary.kind == .container) error.ContainerBaseUnavailable else error.WorktreeBaseUnavailable;
-        }
-        const provider_cfg = try self.loadProviderConfig(self.allocator);
-        defer provider_cfg.deinit(self.allocator);
-        const hats = try allocator.dupe(store_mod.HatSpec, loop.hats);
-        for (hats) |*hat| {
-            const name = hat.model orelse selection.model;
-            const effort = hat.thinking orelse if (hat.model == null or std.mem.eql(u8, name, selection.model)) selection.effort else null;
-            if (self.loopModel(name)) |entry| {
-                if (effort) |value| if (std.mem.indexOfScalar(ReasoningEffort, entry.thinking, value) == null) return error.WorkerEffortUnavailable;
-            } else if (codemode_mod.parseDelegationModelWithProfiles(.{ .string = name }, provider_cfg.provider_profiles)) |model| {
-                if (model.provider == .agy) {
-                    const backend = self.opts.acp_workers orelse return error.AcpWorkersUnavailable;
-                    try acp_worker.checkBoundary(if (hat.isolation.kind == .readonly and (mutable_boundary.kind == .container or mutable_boundary.kind == .remote)) mutable_boundary.kind else hat.isolation.kind);
-                    try acp_worker.preflight(backend, self.allocator, self.io, cwd, self.opts.environ_map, model.model, if (effort) |value| value.name() else null);
-                } else if (self.opts.native_workers) |native| {
-                    try native.preflightHat(self.allocator, self.io, model, effort);
-                } else return error.WorkerCatalogUnavailable;
-            } else if (hat.model != null or self.opts.provider == null or self.opts.native_workers != null or effort != null) {
-                return error.NoWorkerModel;
-            }
-            hat.model = name;
-            hat.thinking = effort;
-            if (hat.skill) |skill| {
-                const loaded = try skills.loadNamed(allocator, self.io, cwd, self.opts.environ_map, skill);
-                hat.instructions = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ hat.instructions, loaded });
-            }
-        }
-        var pinned = loop;
-        pinned.hats = hats;
-        return pinned;
-    }
-
     pub fn workerSelectionError(err: anyerror) ?[]const u8 {
         return switch (err) {
             error.NoWorkerModel => "No foreground model is selected. Use /model <provider/model> or choose an explicit model from delegate.models().",
@@ -1566,19 +1361,15 @@ pub const AssistantRunner = struct {
 
     fn createJobWithOverrides(self: *AssistantRunner, options: store_mod.CreateJobOptions, overrides: Overrides) !store_mod.AuthorizedRef {
         if (!self.isSchedulerOwner()) return error.AssistantReadOnly;
-        const loop = options.workflow.loop_spec;
-        if (loop != null and (options.workflow.wake != null or options.timer != null or options.workflow.soak_ladder != null or
-            options.parent_id != null or options.hat_iteration or options.workflow.gates.len != 0)) return error.InvalidLoopJob;
-        if (loop) |spec| try spec.validate();
-        const boundary: store_mod.isolation.Boundary.Spec = if (loop) |spec| spec.mutableBoundary() else options.boundary orelse .{ .kind = options.isolation };
-        if (loop == null) try self.toolBackend().checkAvailable(boundary);
+        const boundary: store_mod.isolation.Boundary.Spec = options.boundary orelse .{ .kind = options.isolation };
+        try self.toolBackend().checkAvailable(boundary);
         const provider_cfg = try self.loadProviderConfig(self.allocator);
         defer provider_cfg.deinit(self.allocator);
         const selection = try self.foregroundSelection(overrides);
         defer self.allocator.free(selection.model);
         const pinned_model = ModelRef.parseWithProfiles(selection.model, provider_cfg.provider_profiles);
         const needs_worker_model = if (options.workflow.wake) |wake| wake.target == .worker else true;
-        if (loop == null and needs_worker_model) {
+        if (needs_worker_model) {
             if (pinned_model != null and pinned_model.?.provider == .agy) {
                 if (self.opts.acp_workers == null) return error.AcpWorkersUnavailable;
                 try acp_worker.checkBoundary(boundary.kind);
@@ -1645,9 +1436,6 @@ pub const AssistantRunner = struct {
             if (boundary.kind == .container and target.baseCommit == null) return error.ContainerBaseUnavailable;
         }
         opts.target = target;
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        if (loop) |spec| opts.workflow.loop_spec = try self.preflightLoop(arena.allocator(), spec, target, opts.cwd.?, selection);
         const created = try self.store.createJob(opts);
         self.signalWake();
         return created;
@@ -1711,23 +1499,7 @@ pub const AssistantRunner = struct {
 
     fn runWorkSnapshot(self: *AssistantRunner, snap: WorkSnapshot, job_cancel: *std.atomic.Value(bool)) !void {
         const backend = self.toolBackend();
-        const hat = snap.activeHat();
-        var guard = LoopRuntimeGuard{ .runner = self, .snap = snap, .cancelled = job_cancel };
-        const monitor = if (hat != null) try std.Thread.spawn(.{}, LoopRuntimeGuard.watch, .{&guard}) else null;
-        defer if (monitor) |thread| {
-            guard.done.store(true, .release);
-            thread.join();
-        };
-        if (hat != null and !try self.store.enforceLoopRuntime(snap.id, snap.rev)) {
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
-            return;
-        }
-        const readonly = if (hat) |active| active.isolation.kind == .readonly else false;
-        const boundary = if (readonly and snap.boundary.status != .prepared)
-            store_mod.isolation.Boundary{ .kind = .readonly, .profile = null, .generation = snap.boundary.generation }
-        else
-            snap.boundary;
-        const prepared = self.prepareBoundary(backend, snap.id, snap.rev, boundary, snap.target) catch |err| return self.failBoundary(snap, err);
+        const prepared = self.prepareBoundary(backend, snap.id, snap.rev, snap.boundary, snap.target) catch |err| return self.failBoundary(snap, err);
         defer prepared.deinit(self.allocator);
         var tool_context = backend.attach(snap.target, prepared) catch |err| {
             if (prepared.kind == .container and (err == error.ContainerContactUnknown or backend.probe(prepared) == .unknown)) {
@@ -1741,27 +1513,22 @@ pub const AssistantRunner = struct {
             _ = tool_context.teardown();
         }
 
-        tool_context.readonly_hat = readonly;
         if (job_cancel.load(.acquire)) {
             if (!self.store.isRevCurrent(snap.id, snap.rev)) _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
             return;
         }
         const provider_cfg = try self.loadProviderConfig(self.allocator);
         defer provider_cfg.deinit(self.allocator);
-        const override_provider = if (hat != null) self.loopModel(snap.model_name) else null;
-        const parsed_worker_model = if (override_provider == null)
-            ModelRef.parseWithProfiles(snap.model_name, provider_cfg.provider_profiles)
-        else
-            null;
+        const parsed_worker_model = ModelRef.parseWithProfiles(snap.model_name, provider_cfg.provider_profiles);
         if (parsed_worker_model) |model| {
             if (model.provider == .agy) return self.runAcpAttempt(snap, &tool_context, model.model, job_cancel);
         }
-        var native = if (override_provider != null) null else if (self.opts.native_workers) |factory| blk: {
+        var native = if (self.opts.native_workers) |factory| blk: {
             const model = parsed_worker_model orelse return error.NoWorkerModel;
             break :blk try factory.initProvider(self.allocator, self.io, model);
         } else null;
         defer if (native) |*active| active.deinit();
-        const provider = if (override_provider) |entry| entry.provider else if (native) |*active| active.chatProvider() else self.opts.provider orelse return error.NoWorkerModel;
+        const provider = if (native) |*active| active.chatProvider() else self.opts.provider orelse return error.NoWorkerModel;
         const worker_context_tokens = (if (native) |active| active.max_context_tokens else null) orelse
             turn_policy.modelContextWindowTokens(snap.model_name);
         const worker_compact_bytes = turn_policy.proactiveCompactBytes(worker_context_tokens);
@@ -1800,14 +1567,6 @@ pub const AssistantRunner = struct {
             if (!self.store.isRevCurrent(snap.id, snap.rev)) {
                 _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
                 return;
-            }
-
-            if (try self.store.takeSoftBudgetWarning(snap.id, snap.rev)) |notice| {
-                const warning = try worker_context.formatSoftBudgetWarning(self.allocator, notice);
-                const warning_msg = try OwnedMessage.create(self.allocator, .user, warning, &.{}, null, null);
-                errdefer warning_msg.deinit(self.allocator);
-                try messages.append(self.allocator, warning_msg);
-                self.signalWake();
             }
 
             const wire = try turn_policy.prepareWireMessages(self.allocator, system_prompt, &messages, worker_compact_bytes);
@@ -2113,7 +1872,6 @@ pub const AssistantRunner = struct {
                 .is_current = WorkerActionState.isCurrent,
                 .report_tool = WorkerActionState.reportTool,
                 .has_outcome = WorkerActionState.hasOutcome,
-                .take_soft_warning = WorkerActionState.takeSoftWarning,
                 .heartbeat = WorkerActionState.heartbeat,
             },
         };
@@ -2211,7 +1969,7 @@ pub const AssistantRunner = struct {
 
     fn applyOwnedWorkerOutcome(self: *AssistantRunner, snap: WorkSnapshot, ctx: *ToolContext, outcome: WorkerActionState.OwnedStepOutcome, cancelled: *const std.atomic.Value(bool)) !void {
         switch (outcome) {
-            .finish => |result| try self.finishWithEvidence(snap, ctx, result.event, result.summary, result.artifacts, cancelled),
+            .finish => |result| try self.finishWithEvidence(snap, ctx, result.summary, result.artifacts, cancelled),
             .question => |text| {
                 _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .question = text });
             },
@@ -2236,7 +1994,7 @@ pub const AssistantRunner = struct {
             _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Empty worker reply" });
             return;
         }
-        try self.finishWithEvidence(snap, ctx, null, trimmed, &.{}, cancelled);
+        try self.finishWithEvidence(snap, ctx, trimmed, &.{}, cancelled);
     }
 
     pub fn evaluateCompletionGates(self: *AssistantRunner, arena: Allocator, snap: WorkSnapshot, ctx: *const ToolContext, cancelled: *const std.atomic.Value(bool)) !bool {
@@ -2279,34 +2037,17 @@ pub const AssistantRunner = struct {
         return false;
     }
 
-    fn finishWithEvidence(self: *AssistantRunner, snap: WorkSnapshot, ctx: *const ToolContext, event: ?[]const u8, summary: []const u8, artifacts: []const []const u8, cancelled: *const std.atomic.Value(bool)) !void {
+    fn finishWithEvidence(self: *AssistantRunner, snap: WorkSnapshot, ctx: *const ToolContext, summary: []const u8, artifacts: []const []const u8, cancelled: *const std.atomic.Value(bool)) !void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const hat = snap.activeHat();
-        const publication = if (hat) |active| event orelse active.defaultEvent() orelse "" else "";
-        if (hat) |active| if (!active.canPublish(publication)) {
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .question = "The worker did not select an event allowed by this hat. Steer the loop and specify an allowed event." });
-            return;
-        };
         if (!try self.evaluateCompletionGates(arena.allocator(), snap, ctx, cancelled)) return;
         if (cancelled.load(.acquire)) return;
-        const collect_changes = hat == null or std.mem.eql(u8, publication, snap.workflow.loop_spec.?.completion_event);
-        const evidence = ctx.inspectEvidence(arena.allocator(), artifacts, collect_changes) catch |err| {
+        const evidence = ctx.inspectEvidence(arena.allocator(), artifacts, true) catch |err| {
             const msg = try std.fmt.allocPrint(arena.allocator(), "Could not record result evidence ({s}). The runtime was not removed; inspect the changes or artifact references before retrying.", .{@errorName(err)});
             _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
             return;
         };
         if (cancelled.load(.acquire)) return;
-        if (hat != null) {
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .publish_hat = .{
-                .event = publication,
-                .summary = summary,
-                .artifacts = artifacts,
-                .generation = ctx.boundary.generation,
-                .evidence = evidence,
-            } });
-            return;
-        }
         _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .finish_with_evidence = .{
             .generation = ctx.boundary.generation,
             .summary = summary,
@@ -2327,17 +2068,16 @@ fn parseWorkflow(arena: Allocator, obj: std.json.ObjectMap, goal: []const u8) !s
         .attention = try workflow_options.field(store_mod.AttentionTier, arena, obj, "attention") orelse .ambient,
         .gates = try workflow_options.gates(arena, obj, "gates") orelse &.{},
         .max_gate_retries = retries,
-        .soft_deadline_ms = try workflow_options.field(i64, arena, obj, "softDeadlineMs"),
         .handoff_packet = if (obj.get("packet")) |value| try workflow_options.packet(arena, value, goal) else null,
     };
 }
 
 fn parseWakeOptions(arena: Allocator, obj: std.json.ObjectMap, handoff: bool, source: ?WorkSnapshot, now_ms: i64, profiles: []const config_mod.ProviderProfile) !WakeOptions {
-    const common = [_][]const u8{ "goal", "title", "target", "packet", "cwd", "isolation", "model", "thinking", "gates", "maxGateRetries", "attention", "softDeadlineMs", "caps" };
+    const common = [_][]const u8{ "goal", "title", "target", "packet", "cwd", "isolation", "model", "thinking", "gates", "maxGateRetries", "attention", "caps" };
     try workflow_options.checkKeys(obj, if (handoff)
         &(common ++ [_][]const u8{ "refs", "stopCondition", "stateFile" })
     else
-        &(common ++ [_][]const u8{ "inMs", "at", "after", "mode", "onDependencyFailed", "when", "fresh", "ladder", "idlePolicy", "idleForMs", "maxDeferMs", "missedPolicy" }));
+        &(common ++ [_][]const u8{ "inMs", "at", "after", "mode", "onDependencyFailed", "when", "fresh", "missedPolicy" }));
     const goal = try workflow_options.field([]const u8, arena, obj, "goal") orelse return error.InvalidWorkflowOptions;
     if (!workflow_options.nonempty(goal)) return error.InvalidWorkflowOptions;
     var opts: store_mod.CreateJobOptions = .{
@@ -2361,9 +2101,6 @@ fn parseWakeOptions(arena: Allocator, obj: std.json.ObjectMap, handoff: bool, so
         .missed_policy = try workflow_options.field(store_mod.MissedPolicy, arena, obj, "missedPolicy") orelse .ask,
         .trigger = .{
             .fresh_context = handoff or (try workflow_options.field(bool, arena, obj, "fresh") orelse false),
-            .idle_policy = try workflow_options.field(store_mod.IdlePolicy, arena, obj, "idlePolicy") orelse .any,
-            .idle_for_ms = try workflow_options.field(i64, arena, obj, "idleForMs"),
-            .max_defer_ms = try workflow_options.field(i64, arena, obj, "maxDeferMs"),
         },
     };
     if (obj.contains("after")) {
@@ -2377,14 +2114,11 @@ fn parseWakeOptions(arena: Allocator, obj: std.json.ObjectMap, handoff: bool, so
     const relative = try workflow_options.field(i64, arena, obj, "inMs");
     const absolute = obj.get("at");
     if (relative != null and absolute != null) return error.ConflictingWakeTimers;
-    if (obj.get("ladder")) |value| {
-        if (relative != null or absolute != null or wake.trigger.barrier != null or wake.trigger.watch != null or wake.target != .worker) return error.InvalidSoakOptions;
-        opts.workflow.soak_ladder = try workflow_options.ladder(arena, value);
-    } else if (handoff or relative != null) {
+    if (handoff or relative != null) {
         wake.trigger.run_after_ms = now_ms +| try workflow_options.delay(relative orelse 0);
     } else if (absolute) |value| {
         wake.trigger.run_after_ms = try workflow_options.absoluteTime(value);
-    } else if (wake.trigger.barrier == null and wake.trigger.watch == null and wake.trigger.idle_policy == .any) {
+    } else if (wake.trigger.barrier == null and wake.trigger.watch == null) {
         return error.MissingWakeTrigger;
     }
     opts.workflow.wake = wake;
@@ -2402,50 +2136,7 @@ fn parseWakeOptions(arena: Allocator, obj: std.json.ObjectMap, handoff: bool, so
     return .{ .options = opts, .overrides = .{ .model = model, .effort = effort } };
 }
 
-const LoopOptions = struct {
-    job: store_mod.CreateJobOptions,
-    preset: ?[]const u8,
-    import_path: ?[]const u8,
-    hats: ?[]const store_mod.HatSpec,
-    gates: ?[]const store_mod.GateSpec,
-    caps: workflow_options.LoopCaps,
-    state_file: ?[]const u8,
-};
-
-fn parseLoopOptions(arena: Allocator, obj: std.json.ObjectMap) !LoopOptions {
-    if (obj.contains("confirmedGates")) return error.GateConfirmationRequiresUser;
-    try workflow_options.checkKeys(obj, &.{ "goal", "title", "cwd", "preset", "import", "importPath", "hats", "gates", "caps", "stateFile", "attention" });
-    const import_path = try workflow_options.field([]const u8, arena, obj, "import");
-    const other_path = try workflow_options.field([]const u8, arena, obj, "importPath");
-    if (import_path != null and other_path != null) return error.InvalidWorkflowOptions;
-    const path = import_path orelse other_path;
-    const preset = try workflow_options.field([]const u8, arena, obj, "preset");
-    if (path != null and (preset != null or obj.contains("hats") or obj.contains("gates"))) return error.InvalidWorkflowOptions;
-    if (path == null and preset == null and !obj.contains("hats")) return error.InvalidWorkflowOptions;
-    const goal = try workflow_options.field([]const u8, arena, obj, "goal") orelse return error.InvalidWorkflowOptions;
-    const cwd = try workflow_options.field([]const u8, arena, obj, "cwd");
-    if (!workflow_options.nonempty(goal) or (cwd != null and !workflow_options.nonempty(cwd.?))) return error.InvalidWorkflowOptions;
-    const caps: workflow_options.LoopCaps = try workflow_options.field(workflow_options.LoopCaps, arena, obj, "caps") orelse workflow_options.LoopCaps{};
-    try caps.validate();
-    return .{
-        .job = .{
-            .goal = goal,
-            .title = try workflow_options.field([]const u8, arena, obj, "title"),
-            .cwd = cwd,
-            .workflow = .{ .attention = try workflow_options.field(store_mod.AttentionTier, arena, obj, "attention") orelse .ambient },
-        },
-        .preset = preset,
-        .import_path = path,
-        .hats = if (obj.get("hats")) |value| try workflow_options.hats(arena, value) else null,
-        .gates = try workflow_options.gates(arena, obj, "gates"),
-        .caps = caps,
-        .state_file = try workflow_options.field([]const u8, arena, obj, "stateFile"),
-    };
-}
-
-const LoopReply = struct { preset: ?[]const u8, hats: []const store_mod.HatSpec };
-
-fn startedReply(allocator: Allocator, created: store_mod.AuthorizedRef, loop: ?LoopReply) Allocator.Error!DelegationCallResult {
+fn startedReply(allocator: Allocator, created: store_mod.AuthorizedRef) Allocator.Error!DelegationCallResult {
     const handle = try std.fmt.allocPrint(allocator, "#{d}", .{created.numeric_id});
     defer allocator.free(handle);
     const token = try std.fmt.allocPrint(allocator, "[[delegation:{s}]]", .{created.id});
@@ -2458,8 +2149,6 @@ fn startedReply(allocator: Allocator, created: store_mod.AuthorizedRef, loop: ?L
         .title = created.title,
         .state = @tagName(created.state),
         .run_after_ms = created.run_after_ms,
-        .preset = if (loop) |spec| spec.preset else null,
-        .hats = if (loop) |spec| @as(?[]const store_mod.HatSpec, spec.hats) else null,
     }, .{ .emit_null_optional_fields = false });
     errdefer allocator.free(json);
     const queued: codemode_mod.DelegationQueued = .{ .id = created.id, .numeric_id = created.numeric_id, .title = created.title };
@@ -2478,38 +2167,12 @@ fn optionError(allocator: Allocator, method: []const u8, err: anyerror) Allocato
 fn workflowError(allocator: Allocator, method: []const u8, err: anyerror) Allocator.Error!DelegationCallResult {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     const message = AssistantRunner.workerSelectionError(err) orelse switch (err) {
-        error.ImportedGatesNeedConfirmation => "ImportedGatesNeedConfirmation: imported shell gates require explicit user confirmation via /loop import <path> --confirm-gates",
-        error.PresetOverrideGatesNeedConfirmation => "PresetOverrideGatesNeedConfirmation: preset override shell gates require explicit user confirmation via /loop <preset> --confirm-gates <goal>",
-        error.GateConfirmationRequiresUser => "GateConfirmationRequiresUser: codemode cannot confirm imported or override shell gates; ask the user to review and run /loop import <path> --confirm-gates or /loop <preset> --confirm-gates <goal>",
         error.StaleWorkTarget => "Only armed or overdue wakes support this action",
         error.WakeOwnerMismatch => "A worker can only control wakes it scheduled",
         else => delegationErrorName(err),
     };
     return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "delegate.{s}: {s}", .{ method, message }) } };
 }
-
-const LoopRuntimeGuard = struct {
-    runner: *AssistantRunner,
-    snap: WorkSnapshot,
-    cancelled: *std.atomic.Value(bool),
-    done: std.atomic.Value(bool) = .init(false),
-
-    fn watch(self: *LoopRuntimeGuard) void {
-        while (!self.done.load(.acquire) and !self.cancelled.load(.acquire)) {
-            const budget = self.runner.store.lineageBudget(self.snap.id) orelse return;
-            const left = budget.remainingRuntimeMs(self.runner.store.nowMs()) orelse return;
-            if (left <= 0) {
-                const still_active = self.runner.store.enforceLoopRuntime(self.snap.id, self.snap.rev) catch return;
-                if (!still_active) {
-                    self.cancelled.store(true, .release);
-                    self.runner.signalWake();
-                }
-                return;
-            }
-            self.runner.io.sleep(.fromMilliseconds(@min(left, 25)), .awake) catch return;
-        }
-    }
-};
 
 fn unavailableBoundaryMessage(allocator: Allocator, spec: store_mod.isolation.Boundary.Spec) Allocator.Error![]u8 {
     return std.fmt.allocPrint(allocator, "{s} isolation profile '{s}' is unavailable in this Assistant build. Use an Assistant with that backend/profile configured, or explicitly choose a local boundary if it meets the requirement.", .{ @tagName(spec.kind), spec.profile orelse "" });
@@ -3644,7 +3307,7 @@ test "delegate.done clears contact_lost jobs while still refusing ready jobs" {
     try std.testing.expectEqual(@as(usize, 1), snap.counts.ready);
 }
 
-test "ACP worker rebuilds fresh sessions after answer and steer, and can complete a hat" {
+test "ACP worker rebuilds fresh sessions after answer and steer" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3691,10 +3354,7 @@ test "ACP worker rebuilds fresh sessions after answer and steer, and can complet
         \\    elif method == 'session/prompt':
         \\        assert params['sessionId'] == sid and model == 'fixed-model' and effort == 'low'
         \\        prompt = params['prompt'][0]['text']
-        \\        if phase == 'hat':
-        \\            assert 'Allowed outgoing events: LOOP_COMPLETE' in prompt
-        \\            code = 'delegate.emit("LOOP_COMPLETE", {summary: "ACP hat completed"})'
-        \\        elif phase == 'ask':
+        \\        if phase == 'ask':
         \\            assert 'Collect one evidence file' in prompt
         \\            assert 'Revision: 0' in prompt
         \\            code = 'delegate.question("Read the evidence file?")'
@@ -3767,20 +3427,6 @@ test "ACP worker rebuilds fresh sessions after answer and steer, and can complet
     const c = sessions.next().?;
     try std.testing.expect(!std.mem.eql(u8, a, b) and !std.mem.eql(u8, b, c) and !std.mem.eql(u8, a, c));
     try std.testing.expect(sessions.next() == null);
-
-    args[1] = "hat";
-    resumed.useAcpSelection();
-    try AssistantRunner.publishAcpSelection(&resumed, "fixed-model", "low");
-    const loop = try resumed.createLoop(.{ .goal = "Verify the ACP hat bridge" }, .{
-        .state_file = "",
-        .hats = &.{.{ .id = "verify", .name = "Verify", .triggers = &.{"loop.start"}, .publishes = &.{"LOOP_COMPLETE"} }},
-    });
-    defer loop.deinit(allocator);
-    try std.testing.expect(try resumed.stepOnce());
-    const finished_loop = (try resumed.store.snapshotTranscript(loop.id)).?;
-    defer finished_loop.deinit(allocator);
-    try std.testing.expectEqual(.ready, finished_loop.state);
-    try std.testing.expectEqualStrings("ACP hat completed", finished_loop.outcome);
 }
 
 test "all and any wake barriers settle once and capture the dependency outcomes at fire time" {
@@ -3881,162 +3527,6 @@ test "a zero-delay fresh worker sees the packet, not old exploration or public e
         try std.testing.expect(std.mem.indexOf(u8, message.content, "old goal") == null);
     }
     try std.testing.expect(!try runner.stepOnce());
-}
-
-test "idle wake waits for the latest activity threshold and return brief waits for new input" {
-    const allocator = std.testing.allocator;
-    const Scripted = provider_mod.ScriptedChatProvider;
-    var scripted = Scripted.init(allocator, "worker", &.{.{ .reply = "Idle sweep done" }});
-    defer scripted.deinit();
-    var runner = AssistantRunner.initInMemory(allocator, std.testing.io, .{ .provider = scripted.chatProvider() });
-    defer runner.deinit();
-    runner.store.now_ms_override = 1000;
-    runner.noteUserActivity();
-    const idle = try runner.store.createJob(.{ .goal = "Idle sweep", .timer = .{ .at_ms = 1100 }, .workflow = .{ .wake = .{ .trigger = .{
-        .idle_policy = .when_idle,
-        .idle_for_ms = 500,
-    } } } });
-    defer idle.deinit(allocator);
-    const brief = try runner.store.createJob(.{ .goal = "Return briefing", .workflow = .{ .wake = .{ .target = .main, .trigger = .{
-        .run_after_ms = 1600,
-        .idle_policy = .when_active,
-    } } } });
-    defer brief.deinit(allocator);
-    runner.store.now_ms_override = 1100;
-    try std.testing.expect(!try runner.stepOnce());
-    try std.testing.expectEqual(1500, (try runner.tickWakes()).next_due_ms.?);
-    runner.store.now_ms_override = 1200;
-    runner.noteUserActivity();
-    runner.store.now_ms_override = 1699;
-    try std.testing.expect(!try runner.stepOnce());
-    runner.store.now_ms_override = 1700;
-    try std.testing.expect(try runner.stepOnce());
-    try std.testing.expectEqual(1, scripted.recordedCount());
-    const held = (try runner.store.snapshotTranscript(brief.id)).?;
-    defer held.deinit(allocator);
-    try std.testing.expectEqual(.scheduled, held.state);
-    runner.noteUserActivity();
-    try std.testing.expect((try runner.tickWakes()).changed);
-    const ready = (try runner.store.snapshotTranscript(brief.id)).?;
-    defer ready.deinit(allocator);
-    try std.testing.expectEqual(.ready, ready.state);
-}
-
-test "a failing middle soak rung cancels downstream and replays as one atomic alert" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    const Scripted = provider_mod.ScriptedChatProvider;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var scripted = Scripted.init(allocator, "worker", &.{ .{ .reply = "Canary healthy" }, .{ .reply = "" } });
-    defer scripted.deinit();
-    {
-        var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{ .provider = scripted.chatProvider() });
-        defer runner.deinit();
-        runner.store.now_ms_override = 1000;
-        const group = try runner.store.createJob(.{ .goal = "Deploy soak", .workflow = .{ .soak_ladder = .{ .rungs = &.{
-            .{ .in_ms = 5 * 60_000, .goal = "Canary +5m" },
-            .{ .in_ms = 30 * 60_000, .goal = "Soak +30m" },
-            .{ .in_ms = 120 * 60_000, .goal = "Soak +2h" },
-            .{ .in_ms = 180 * 60_000, .goal = "Soak +3h" },
-        } } } });
-        defer group.deinit(allocator);
-        runner.store.now_ms_override = 300999;
-        try std.testing.expect(!try runner.stepOnce());
-        runner.store.now_ms_override = 1000 + 180 * 60_000;
-        try std.testing.expect(try runner.stepOnce());
-        const before_failure = (try runner.store.snapshotTranscript("#3")).?;
-        defer before_failure.deinit(allocator);
-        try std.testing.expectEqual(.scheduled, before_failure.state);
-        try std.testing.expect(try runner.stepOnce());
-        try std.testing.expect(!try runner.stepOnce());
-        try std.testing.expectEqual(2, scripted.recordedCount());
-    }
-    var store = try Store.open(allocator, io, tmp.dir);
-    defer store.deinit();
-    const failed = (try store.snapshotTranscript("#2")).?;
-    defer failed.deinit(allocator);
-    try std.testing.expectEqual(.needs_you, failed.state);
-    try std.testing.expectEqual(.interrupting, failed.workflow.attention);
-    const alert = failed.events[failed.events.len - 1];
-    try std.testing.expect(alert.workflow.?.wake_disposition.ladder_alert);
-    for ([_][]const u8{ "#3", "#4" }) |id| {
-        const downstream = (try store.snapshotTranscript(id)).?;
-        defer downstream.deinit(allocator);
-        try std.testing.expectEqual(.handled, downstream.state);
-        try std.testing.expectEqualStrings("dlg_1", downstream.lineage_root_id.?);
-        const disposition = downstream.events[downstream.events.len - 1];
-        try std.testing.expectEqual(.ladder_cancelled, disposition.workflow.?.wake_disposition.action);
-        try std.testing.expectEqual(alert.journal_offset.?, disposition.journal_offset.?);
-    }
-}
-
-test "a soft deadline warns once after an active tool finishes and stays persisted on replay" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    const Scripted = provider_mod.ScriptedChatProvider;
-    const Fake = struct {
-        runner: *AssistantRunner,
-        fn driveClock(self: *@This(), dir: Io.Dir) void {
-            const start = Io.Clock.awake.now(self.runner.io).toMilliseconds();
-            while (Io.Clock.awake.now(self.runner.io).toMilliseconds() - start < 3000) {
-                if (dir.access(self.runner.io, "tool-started", .{})) |_| break else |_| {}
-                self.runner.io.sleep(.fromMilliseconds(2), .awake) catch {};
-            }
-            self.runner.store.mutex.lockUncancelable(self.runner.io);
-            self.runner.store.now_ms_override = 1200;
-            self.runner.store.mutex.unlock(self.runner.io);
-            dir.writeFile(self.runner.io, .{ .sub_path = "tool-release", .data = "" }) catch {};
-        }
-    };
-    var storage = std.testing.tmpDir(.{});
-    defer storage.cleanup();
-    var workspace = std.testing.tmpDir(.{});
-    defer workspace.cleanup();
-    const tools = [_]Scripted.ScriptedToolCall{.{
-        .id = "soft-tool",
-        .name = "codemode",
-        .arguments = "{\"code\":\"return bash('touch tool-started; for i in $(seq 1 100); do if test -f tool-release; then printf tool-finished; exit 0; fi; sleep 0.05; done; exit 7');\"}",
-    }};
-    const extra = [_]Scripted.ScriptedToolCall{.{ .id = "another", .name = "codemode", .arguments = "{\"code\":\"return 42\"}" }};
-    var scripted = Scripted.init(allocator, "worker", &.{
-        .{ .tool_calls = .{ .tool_calls = &tools } }, .{ .tool_calls = .{ .tool_calls = &extra } }, .{ .reply = "Wrapped up" },
-    });
-    defer scripted.deinit();
-    {
-        var runner = try AssistantRunner.init(allocator, io, storage.dir, .{ .workspace = workspace.dir, .provider = scripted.chatProvider() });
-        defer runner.deinit();
-        var fake: Fake = .{ .runner = &runner };
-        runner.store.now_ms_override = 1000;
-        const created = try runner.store.createJob(.{ .goal = "Measure without interrupting the tool", .workflow = .{ .soft_deadline_ms = 100 } });
-        defer created.deinit(allocator);
-        const clock = try std.Thread.spawn(.{}, Fake.driveClock, .{ &fake, workspace.dir });
-        defer clock.join();
-        try std.testing.expect(try runner.stepOnce());
-    }
-    try std.testing.expectEqual(3, scripted.recordedCount());
-    for (0..3) |index| {
-        var warnings: usize = 0;
-        var tool_finished = false;
-        for (scripted.recordedMessages(index)) |message| {
-            warnings += std.mem.count(u8, message.content, "Soft budget reached");
-            if (message.role == .tool and std.mem.indexOf(u8, message.content, "tool-finished") != null) tool_finished = true;
-        }
-        try std.testing.expectEqual(@as(usize, if (index == 0) 0 else 1), warnings);
-        try std.testing.expectEqual(index != 0, tool_finished);
-    }
-    var reopened = try Store.open(allocator, io, storage.dir);
-    defer reopened.deinit();
-    const transcript = (try reopened.snapshotTranscript("#1")).?;
-    defer transcript.deinit(allocator);
-    var warnings: usize = 0;
-    for (transcript.events) |event| {
-        if (event.kind != .soft_deadline) continue;
-        warnings += 1;
-        try std.testing.expectEqual(200, event.workflow.?.soft_budget_warned.elapsed_ms);
-    }
-    try std.testing.expectEqual(1, warnings);
-    try std.testing.expectEqualStrings("Wrapped up", transcript.outcome);
 }
 
 test "the owner scheduler wakes for a newly armed timer without a foreground poll or a worker turn" {
@@ -4567,243 +4057,6 @@ fn loopTestStep(comptime code: []const u8) provider_mod.ScriptedChatProvider.Ste
     return .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "hat-tool", .name = "codemode", .arguments = &arguments }} } };
 }
 
-fn expectLoopRail(runner: *AssistantRunner, id: []const u8, hat: []const u8, iteration: u32) !void {
-    var projection = try runner.store.workProjection();
-    defer projection.deinit();
-    try std.testing.expectEqual(1, projection.entries.len);
-    const entry = projection.find(id).?;
-    try std.testing.expectEqualStrings(hat, entry.hat_name.?);
-    try std.testing.expectEqual(iteration, entry.hat_iteration);
-}
-
-test "loop retries Builder before publishing, routes independent review, and reopens its single committed result" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const repo = try tmp.dir.createDirPathOpen(io, "repo", .{});
-    defer repo.close(io);
-    const state = try tmp.dir.createDirPathOpen(io, "state", .{});
-    defer state.close(io);
-    try initGateTestRepo(repo);
-    const skill_dir = try repo.createDirPathOpen(io, ".simplex/skills/planning", .{});
-    defer skill_dir.close(io);
-    try skill_dir.writeFile(io, .{ .sub_path = "SKILL.md", .data = "---\nname: planning\ndescription: Produce a plan\n---\nCheck the original input before proposing edits." });
-
-    const Scripted = provider_mod.ScriptedChatProvider;
-    var coder = Scripted.init(allocator, "openai/coder", &.{
-        loopTestStep("if (readFile('answer.txt') !== 'wrong\\n') throw Error('not original'); let denied=false; try { writeFile('answer.txt','planner edit'); } catch (_) { denied=true; } if (!denied) throw Error('planner was writable'); delegate.finish('Plan: verify answer.txt');"),
-        loopTestStep("writeFile('attempt.txt','builder state'); delegate.progress('STALE-EXPLORATION'); delegate.finish('Do not publish this');"),
-        loopTestStep("if (readFile('attempt.txt') !== 'builder state') throw Error('lost boundary'); writeFile('answer.txt','correct'); writeFile('notes.md','first implementation context'); delegate.finish('First implementation');"),
-        loopTestStep("if (readFile('answer.txt') !== 'correct') throw Error('lost implementation'); writeFile('answer.txt','correct revised'); delegate.finish('Addressed review');"),
-        loopTestStep("if (readFile('answer.txt') !== 'correct revised') throw Error('lost reviewed work'); const r=await bash('git add answer.txt && git -c user.name=Simplex -c user.email=test@simplex.local commit -qm approved && rm attempt.txt notes.md'); if (r.exitCode !== 0) throw Error('commit failed'); delegate.emit('LOOP_COMPLETE',{summary:'Committed the approved edit'});"),
-    });
-    defer coder.deinit();
-    var reviewer = Scripted.init(allocator, "openai/reviewer", &.{
-        loopTestStep("if (readFile('answer.txt') !== 'correct') throw Error('reviewed wrong checkout'); if (readFile('notes.md') !== 'first implementation context') throw Error('lost state file'); let denied=false; try { await bash('printf tampered > answer.txt'); } catch (_) { denied=true; } if (!denied) throw Error('reviewer shell allowed'); let invalid=false; try {delegate.emit('LOOP_COMPLETE');} catch (_) {invalid=true;} if (!invalid) throw Error('invalid event accepted'); delegate.emit('review.changes_requested',{summary:'Add revision marker'});"),
-        loopTestStep("if (readFile('answer.txt') !== 'correct revised') throw Error('did not see revision'); delegate.emit('review.approved',{summary:'Checked and approved'});"),
-    });
-    defer reviewer.deinit();
-    const options: RunnerOptions = .{ .workspace = repo, .loop_models = &.{
-        .{ .id = "openai/coder", .provider = coder.chatProvider(), .thinking = &.{.medium} },
-        .{ .id = "openai/reviewer", .provider = reviewer.chatProvider(), .thinking = &.{.high} },
-    } };
-    const preset = loop_presets.lookup("code-assist").?;
-    var hats: [4]store_mod.HatSpec = preset.hats[0..4].*;
-    for (&hats) |*hat| {
-        hat.model = "openai/coder";
-        hat.thinking = .medium;
-    }
-    hats[0].skill = "planning";
-    hats[1].gates = &.{.{ .name = "verify answer", .cmd = "grep -q '^correct' answer.txt", .on_fail = "Correct the answer." }};
-    hats[2].model = "openai/reviewer";
-    hats[2].thinking = .high;
-    hats[3].gates = &.{.{ .name = "clean commit", .cmd = "test -z \"$(git status --porcelain)\"" }};
-    const loop: store_mod.LoopSpec = .{ .hats = &hats, .state_file = "notes.md", .max_iterations = 7 };
-    {
-        var runner = try AssistantRunner.init(allocator, io, state, options);
-        defer runner.deinit();
-        hats[3].thinking = .high;
-        try std.testing.expectError(error.WorkerEffortUnavailable, runner.createLoop(.{ .goal = "Update the answer" }, loop));
-        hats[3].thinking = .medium;
-        hats[3].model = "openai/missing";
-        try std.testing.expectError(error.WorkerCatalogUnavailable, runner.createLoop(.{ .goal = "Update the answer" }, loop));
-        hats[3].model = "openai/coder";
-        const valid_hats = hats;
-        hats[1].isolation = .{ .kind = .container, .profile = "missing" };
-        hats[3].isolation = hats[1].isolation;
-        try std.testing.expectError(error.BoundaryUnavailable, runner.createLoop(.{ .goal = "Update the answer" }, loop));
-        hats = valid_hats;
-        try std.testing.expect(!try runner.stepOnce());
-        const job = try runner.createLoop(.{ .goal = "Update the answer" }, loop);
-        defer job.deinit(allocator);
-        try expectLoopRail(&runner, job.id, "Planner", 1);
-        try std.testing.expect(try runner.stepOnce());
-        try expectLoopRail(&runner, job.id, "Builder", 2);
-        try std.testing.expectError(error.FileNotFound, state.access(io, "worktrees", .{}));
-        try std.testing.expect(try runner.stepOnce());
-        try expectLoopRail(&runner, job.id, "Builder", 3);
-        const failed_gate = (try runner.store.snapshotTranscript(job.id)).?;
-        defer failed_gate.deinit(allocator);
-        try std.testing.expectEqual(.queued, failed_gate.state);
-        try std.testing.expectEqual(1, (try testWatchEvent(failed_gate, .gate_failed, 0)).workflow.?.gate_evaluated.exit_code.?);
-        try std.testing.expect(try runner.stepOnce());
-        try expectLoopRail(&runner, job.id, "Validator", 4);
-        try std.testing.expectEqual(0, reviewer.recordedCount());
-    }
-    {
-        var runner = try AssistantRunner.init(allocator, io, state, options);
-        defer runner.deinit();
-        try expectLoopRail(&runner, "dlg_1", "Validator", 4);
-        const pending_review = (try runner.store.snapshotTranscript("dlg_1")).?;
-        defer pending_review.deinit(allocator);
-        try std.testing.expectEqualStrings("openai/reviewer", pending_review.model_name);
-        try std.testing.expectEqualStrings("high", pending_review.reasoning_effort);
-        for ([_]u32{ 5, 6, 7 }, [_][]const u8{ "Builder", "Validator", "Committer" }) |iteration, name| {
-            try std.testing.expect(try runner.stepOnce());
-            try expectLoopRail(&runner, "dlg_1", name, iteration);
-        }
-        try std.testing.expect(try runner.stepOnce());
-        try std.testing.expect(!try runner.stepOnce());
-    }
-    var runner = try AssistantRunner.init(allocator, io, state, options);
-    defer runner.deinit();
-    try expectLoopRail(&runner, "dlg_1", "Committer", 7);
-    const transcript = (try runner.store.snapshotTranscript("#1")).?;
-    defer transcript.deinit(allocator);
-    try std.testing.expectEqual(.ready, transcript.state);
-    try std.testing.expectEqualStrings("Committed the approved edit", transcript.outcome);
-    try std.testing.expectEqual(1, transcript.boundary.generation);
-    try std.testing.expectEqualStrings("clean commit", (try testWatchEvent(transcript, .gate_passed, 2)).workflow.?.gate_evaluated.gate_name);
-    try std.testing.expectEqual(1, transcript.result.?.evidence.len);
-    try std.testing.expect(transcript.result.?.evidence[0] == .git_commit);
-    try std.testing.expectEqual(5, coder.recordedCount());
-    try std.testing.expectEqual(2, reviewer.recordedCount());
-    const planner = coder.recordedMessages(0)[1].content;
-    try std.testing.expect(std.mem.indexOf(u8, planner, "Check the original input before proposing edits.") != null);
-    try std.testing.expect(std.mem.indexOf(u8, planner, "Isolation: readonly") != null);
-    const retry = coder.recordedMessages(2)[1].content;
-    try std.testing.expect(std.mem.indexOf(u8, retry, "STALE-EXPLORATION") == null);
-    try std.testing.expect(std.mem.indexOf(u8, retry, "on_fail: Correct the answer.") != null);
-    try std.testing.expect(std.mem.indexOf(u8, reviewer.recordedMessages(0)[1].content, "Do not publish this") == null);
-    try std.testing.expect(std.mem.indexOf(u8, reviewer.recordedMessages(0)[1].content, "Isolation: readonly") != null);
-    try std.testing.expect(std.mem.indexOf(u8, coder.recordedMessages(3)[1].content, "Add revision marker") != null);
-    const expected = [_][]const u8{ "plan.ready", "build.ready", "review.changes_requested", "build.ready", "review.approved", "LOOP_COMPLETE" };
-    var count: usize = 0;
-    var offset: u64 = 0;
-    for (transcript.events) |event| {
-        if (event.kind != .hat_transition) continue;
-        try std.testing.expect(count < expected.len);
-        try std.testing.expectEqualStrings(expected[count], event.workflow.?.hat_transition.event);
-        try std.testing.expect(event.journal_offset.? > offset);
-        offset = event.journal_offset.?;
-        count += 1;
-    }
-    try std.testing.expectEqual(expected.len, count);
-    const original = try repo.readFileAlloc(io, "answer.txt", allocator, .limited(64));
-    defer allocator.free(original);
-    try std.testing.expectEqualStrings("wrong\n", original);
-}
-
-test "loop iteration and hard runtime budgets stop with one Needs You entry" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    for ([_]bool{ false, true }) |runtime| {
-        const Scripted = provider_mod.ScriptedChatProvider;
-        var worker = Scripted.init(allocator, "worker", &.{loopTestStep("delegate.emit('repeat', { summary: 'repeat' });")});
-        defer worker.deinit();
-        var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = worker.chatProvider() });
-        defer runner.deinit();
-        const loop: store_mod.LoopSpec = .{
-            .state_file = "",
-            .max_iterations = 1,
-            .max_runtime_ms = if (runtime) 1 else 5000,
-            .hats = &.{.{ .id = "step", .name = "Step", .triggers = &.{ "loop.start", "repeat" }, .publishes = &.{ "repeat", "LOOP_COMPLETE" } }},
-        };
-        const job = try runner.createLoop(.{ .goal = "Check budget" }, loop);
-        defer job.deinit(allocator);
-        if (runtime) {
-            const snap = (try runner.store.claimNextQueued()).?;
-            defer snap.deinit(allocator);
-            try io.sleep(.fromMilliseconds(10), .awake);
-            var cancelled = std.atomic.Value(bool).init(false);
-            try runner.runWorkSnapshot(snap, &cancelled);
-        } else try std.testing.expect(try runner.stepOnce());
-        try std.testing.expect(!try runner.stepOnce());
-        var projection = try runner.store.workProjection();
-        defer projection.deinit();
-        try std.testing.expectEqual(1, projection.entries.len);
-        try std.testing.expectEqual(1, projection.need_you);
-        try std.testing.expectEqual(.needs_you, projection.entries[0].guard.state);
-        const transcript = (try runner.store.snapshotTranscript(job.id)).?;
-        defer transcript.deinit(allocator);
-        const event = try testWatchEvent(transcript, .wake_disposition, 0);
-        try std.testing.expectEqual(if (runtime) store_mod.CapKind.runtime else .iterations, event.workflow.?.wake_disposition.cap.?);
-    }
-}
-
-test "unconfirmed imported loop cannot be armed and confirmed gates still run in the worktree" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const repo = try tmp.dir.createDirPathOpen(io, "repo", .{});
-    defer repo.close(io);
-    const state = try tmp.dir.createDirPathOpen(io, "state", .{});
-    defer state.close(io);
-    try initGateTestRepo(repo);
-    const source =
-        \\backpressure:
-        \\  gates: [make verify]
-        \\hats:
-        \\  builder:
-        \\    triggers: [loop.start]
-        \\    publishes: [LOOP_COMPLETE]
-    ;
-    var imported = try ralph_import.parse(allocator, source);
-    defer imported.deinit();
-    var worker = provider_mod.ScriptedChatProvider.init(allocator, "worker", &.{loopTestStep("writeFile('Makefile','verify:\\n\\ttouch checked\\n'); delegate.finish('Verified');")});
-    defer worker.deinit();
-    var runner = try AssistantRunner.init(allocator, io, state, .{ .workspace = repo, .provider = worker.chatProvider() });
-    defer runner.deinit();
-    try std.testing.expectEqualStrings("make verify", imported.gate_previews[0].command);
-    try std.testing.expectError(error.ImportedGatesNeedConfirmation, runner.createImportedLoop(.{ .goal = "Run verification" }, imported, false));
-    try std.testing.expect(!try runner.stepOnce());
-    const job = try runner.createImportedLoop(.{ .goal = "Run verification" }, imported, true);
-    defer job.deinit(allocator);
-    try std.testing.expect(try runner.stepOnce());
-    const result = (try runner.store.snapshotTranscript(job.id)).?;
-    defer result.deinit(allocator);
-    try std.testing.expectEqual(.ready, result.state);
-    try std.testing.expectEqual(0, (try testWatchEvent(result, .gate_passed, 0)).workflow.?.gate_evaluated.exit_code.?);
-    try std.testing.expectError(error.FileNotFound, repo.access(io, "checked", .{}));
-    var checkout = try Io.Dir.cwd().openDir(io, result.boundary.worktreePath(), .{});
-    defer checkout.close(io);
-    try checkout.access(io, "checked", .{});
-}
-
-test "soak preset starts no worker before its canary and arms the next checkpoint only after health" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var worker = provider_mod.ScriptedChatProvider.init(allocator, "worker", &.{.{ .reply = "Healthy canary" }});
-    defer worker.deinit();
-    var runner = AssistantRunner.initInMemory(allocator, io, .{ .workspace = tmp.dir, .provider = worker.chatProvider() });
-    defer runner.deinit();
-    runner.store.now_ms_override = 1000;
-    const canary = try runner.createPresetLoop(.{ .goal = "Watch deployment" }, "soak", .{});
-    defer canary.deinit(allocator);
-    try std.testing.expectEqual(.scheduled, canary.state);
-    runner.store.now_ms_override = 300_999;
-    try std.testing.expect(!try runner.stepOnce());
-    try std.testing.expectEqual(0, worker.recordedCount());
-    runner.store.now_ms_override = 301_000;
-    try std.testing.expect(try runner.stepOnce());
-    try std.testing.expectEqual(1, worker.recordedCount());
-    try std.testing.expectEqual(1_801_000, (try runner.tickWakes()).next_due_ms.?);
-}
-
 fn runWorkflowJs(bridge: DelegationBridge, source: []const u8) !void {
     const allocator = std.testing.allocator;
     const cancelled: std.atomic.Value(bool) = .init(false);
@@ -4813,7 +4066,7 @@ fn runWorkflowJs(bridge: DelegationBridge, source: []const u8) !void {
     try std.testing.expect(!result.failed);
 }
 
-test "QuickJS arms timers, barriers, watches, ladders and idle wakes with validated inputs" {
+test "QuickJS arms timers, barriers, and watches with validated inputs" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var dir = std.testing.tmpDir(.{});
@@ -4839,9 +4092,7 @@ test "QuickJS arms timers, barriers, watches, ladders and idle wakes with valida
         \\if (delegate.wake({goal:'Epoch millis', at:100000}).run_after_ms !== 100000) throw Error('epoch milliseconds lost');
         \\delegate.wake({goal:'Join', after:[timer.handle, at.id], mode:'any', onDependencyFailed:'cancel'});
         \\delegate.wake({goal:'Probe', when:{cmd:'printf healthy', intervalMs:5000, timeoutMs:60000, expectExit:0}});
-        \\delegate.wake({goal:'Idle', target:'main', idlePolicy:'when_idle', idleForMs:60000, missedPolicy:'fire_once'});
-        \\const ladder = delegate.wake({goal:'Ladder', ladder:[{goal:'Canary',inMs:5000}, {goal:'Final check',inMs:15000}]});
-        \\if (ladder.state !== 'scheduled' || ladder.run_after_ms !== 6000) throw Error('ladder not armed');
+        \\delegate.wake({goal:'Main reminder', target:'main', inMs:60000, missedPolicy:'fire_once'});
         \\if (delegate.wakeNow(timer.handle).state !== 'queued') throw Error('timer not promoted');
         \\let refused = false;
         \\try { delegate.snooze(timer.id, 1000); } catch (e) { refused = /armed or overdue/.test(e.message); }
@@ -4857,15 +4108,10 @@ test "QuickJS arms timers, barriers, watches, ladders and idle wakes with valida
     defer watch.deinit(allocator);
     try std.testing.expectEqualStrings("printf healthy", watch.workflow.wake.?.trigger.watch.?.cmd);
     try std.testing.expectEqual(0, watch.workflow.wake.?.trigger.watch.?.expect_exit.?);
-    const idle = (try runner.store.snapshotTranscript("#6")).?;
-    defer idle.deinit(allocator);
-    try std.testing.expectEqual(.main, idle.workflow.wake.?.target);
-    try std.testing.expectEqual(.when_idle, idle.workflow.wake.?.trigger.idle_policy);
-    try std.testing.expectEqual(.fire_once, idle.workflow.wake.?.missed_policy);
-    const final_rung = (try runner.store.snapshotTranscript("#8")).?;
-    defer final_rung.deinit(allocator);
-    try std.testing.expectEqualStrings("dlg_7", final_rung.workflow.wake.?.trigger.ladder.?.group_id);
-    try std.testing.expectEqual(16_000, final_rung.workflow.wake.?.trigger.run_after_ms.?);
+    const main_wake = (try runner.store.snapshotTranscript("#6")).?;
+    defer main_wake.deinit(allocator);
+    try std.testing.expectEqual(.main, main_wake.workflow.wake.?.target);
+    try std.testing.expectEqual(.fire_once, main_wake.workflow.wake.?.missed_policy);
 }
 
 test "QuickJS handoffs carry worker context and enforce inherited wake lineage and boundaries" {
@@ -4886,12 +4132,12 @@ test "QuickJS handoffs carry worker context and enforce inherited wake lineage a
         \\  stopCondition:'Find a missing citation', caps:{maxReschedules:1}});
         \\if (root.run_after_ms !== 1000 || root.reference !== '[[delegation:dlg_1]]') throw Error('not an immediate handoff');
         \\const start=delegate.start({goal:'Checks', gates:[{name:'passing',cmd:'true',timeoutMs:7000,onFail:'Retry'}],
-        \\  maxGateRetries:0, attention:'interrupting', softDeadlineMs:5000, packet:{refs:['start.md'], stopCondition:'All green'}});
+        \\  maxGateRetries:0, attention:'interrupting', packet:{refs:['start.md'], stopCondition:'All green'}});
         \\const workflow=delegate.open(start.id).workflow;
         \\if (workflow.gates[0].timeout_ms !== 7000 || workflow.gates[0].on_fail !== 'Retry' || workflow.max_gate_retries !== 0 ||
-        \\    workflow.attention !== 'interrupting' || workflow.soft_deadline_ms !== 5000 || workflow.handoff_packet.refs[0] !== 'start.md') throw Error('start options lost');
+        \\    workflow.attention !== 'interrupting' || workflow.handoff_packet.refs[0] !== 'start.md') throw Error('start options lost');
         \\delegate.cancel(start.id);
-        \\for (const opts of [{gates:[{name:'bad',cmd:' '}]}, {softDeadlineMs:0}, {softDeadlineMs:5000, caps:{maxRuntimeMs:5000}}, {attention:'loud'}, {packet:{refs:42}}]) {
+        \\for (const opts of [{gates:[{name:'bad',cmd:' '}]}, {attention:'loud'}, {packet:{refs:42}}]) {
         \\  let refused=false; try {delegate.start({goal:'Invalid',...opts});} catch (_) {refused=true;}
         \\  if (!refused) throw Error('accepted bad start');
         \\}
@@ -4910,173 +4156,6 @@ test "QuickJS handoffs carry worker context and enforce inherited wake lineage a
     try std.testing.expectEqualStrings("dlg_1", child.workflow.handoff_packet.?.lineage_root_id.?);
     try std.testing.expectEqualStrings("notes.md", child.workflow.handoff_packet.?.refs[0]);
     try std.testing.expectEqualStrings("Reschedule limit reached (1/1)", child.blocker_text);
-}
-
-test "QuickJS loop options and emit use the same hat engine across the ACP socket" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    const bus = @import("../acp/event_bus.zig");
-    var dir = std.testing.tmpDir(.{});
-    defer dir.cleanup();
-    const repo = try dir.dir.createDirPathOpen(io, "repo", .{});
-    defer repo.close(io);
-    const state = try dir.dir.createDirPathOpen(io, "state", .{});
-    defer state.close(io);
-    try initGateTestRepo(repo);
-    try repo.writeFile(io, .{ .sub_path = "ralph.yml", .data =
-        \\hats:
-        \\  verify:
-        \\    triggers: [loop.start]
-        \\    publishes: [LOOP_COMPLETE]
-        \\    gates:
-        \\      - name: tests
-        \\        cmd: make test
-    });
-    try repo.writeFile(io, .{ .sub_path = "clean.yml", .data =
-        \\hats:
-        \\  verify:
-        \\    triggers: [loop.start]
-        \\    publishes: [LOOP_COMPLETE]
-    });
-    var worker = provider_mod.ScriptedChatProvider.init(allocator, "worker", &.{});
-    defer worker.deinit();
-    var runner = try AssistantRunner.init(allocator, io, state, .{ .workspace = repo, .provider = worker.chatProvider() });
-    defer runner.deinit();
-    runner.store.now_ms_override = 1_000;
-    const foreground = try bus.DelegationServer.init(allocator, io, runner.foregroundBridge());
-    defer foreground.deinit();
-    var client = try bus.DelegationClient.initFromPath(allocator, io, foreground.socketPath());
-    defer client.deinit();
-    try runWorkflowJs(client.bridge(),
-        \\const timer=delegate.wake({goal:'Via ACP',inMs:30000});
-        \\if (delegate.snooze(timer.id,1000).run_after_ms !== 2000 || delegate.wakeNow(timer.id).state !== 'queued') throw Error('ACP wake controls');
-        \\delegate.cancel(timer.id);
-        \\const h=delegate.handoff({goal:'Later', refs:['acp.md']});
-        \\delegate.cancel(h.id);
-        \\const review=delegate.loop({preset:'review',goal:'Review the patch', caps:{maxIterations:5, softDeadlineMs:1000}, stateFile:'review.md'});
-        \\if (review.preset !== 'review' || review.hats[0].name !== 'Explorer' || review.state !== 'queued') throw Error('preset not resolved');
-        \\delegate.cancel(review.id);
-        \\let blocked=false; try {delegate.loop({import:'ralph.yml',goal:'Imported'});} catch (e) {blocked=/ImportedGatesNeedConfirmation/.test(e.message);}
-        \\if (!blocked) throw Error('unconfirmed import armed');
-        \\let selfConfirmed=false; try {delegate.loop({importPath:'ralph.yml',goal:'Imported',confirmedGates:true});} catch (e) {selfConfirmed=/GateConfirmationRequiresUser/.test(e.message);}
-        \\if (!selfConfirmed) throw Error('codemode self-confirmed imported gates');
-        \\let limited=false; try {delegate.loop({preset:'review',goal:'Unbounded',caps:{maxIterations:51}});} catch (e) {limited=e instanceof TypeError;}
-        \\if (!limited) throw Error('invalid loop cap accepted');
-        \\const imported=delegate.loop({importPath:'clean.yml',goal:'Imported without gates'});
-        \\if (imported.numeric_id !== 4 || imported.hats[0].gates.length !== 0) throw Error('gate-free import failed');
-        \\delegate.cancel(imported.id);
-        \\delegate.loop({goal:'Custom', stateFile:'hat.md', hats:[{id:'finish',triggers:['loop.start'],publishes:['LOOP_COMPLETE']}]});
-    );
-    const snap = (try runner.store.claimNextQueued()).?;
-    defer snap.deinit(allocator);
-    var action = WorkerActionState{
-        .allocator = allocator,
-        .assistant_runner = &runner,
-        .job_id = snap.id,
-        .captured_rev = snap.rev,
-        .can_split = false,
-        .source = snap,
-        .hat = snap.activeHat(),
-        .state_file = snap.workflow.loop_spec.?.state_file,
-    };
-    defer action.deinit();
-    const server = try bus.DelegationServer.init(allocator, io, action.bridge());
-    defer server.deinit();
-    var worker_client = try bus.DelegationClient.initFromPath(allocator, io, server.socketPath());
-    defer worker_client.deinit();
-    try runWorkflowJs(worker_client.bridge(),
-        \\for (const [event, payload] of [['unknown', {}], ['LOOP_COMPLETE', {stateFile:'wrong.md'}], ['LOOP_COMPLETE', {artifacts:['../bad']} ]]) {
-        \\  let refused=false; try {delegate.emit(event,payload);} catch (_) {refused=true;}
-        \\  if (!refused) throw Error('invalid emit accepted');
-        \\}
-        \\if (delegate.emit('LOOP_COMPLETE',{summary:'Verified through ACP',stateFile:'hat.md'}).action !== 'emit') throw Error('worker receipt');
-    );
-    const backend = runner.toolBackend();
-    const boundary = try runner.prepareBoundary(backend, snap.id, snap.rev, snap.boundary, snap.target);
-    defer boundary.deinit(allocator);
-    var tools = try backend.attach(snap.target, boundary);
-    defer _ = tools.teardown();
-    const cancelled: std.atomic.Value(bool) = .init(false);
-    try runner.applyOwnedWorkerOutcome(snap, &tools, action.terminal_outcome.?, &cancelled);
-    const complete = (try runner.store.snapshotTranscript("#5")).?;
-    defer complete.deinit(allocator);
-    try std.testing.expectEqual(.ready, complete.state);
-    try std.testing.expectEqualStrings("Verified through ACP", complete.outcome);
-}
-
-test "createPresetLoop persists the resolved target cwd without dangling stack memory" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const subdir = try tmp.dir.createDirPathOpen(io, "nested/project", .{});
-    defer subdir.close(io);
-    var expected_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const expected_cwd = expected_buf[0..try subdir.realPath(io, &expected_buf)];
-
-    var worker = provider_mod.ScriptedChatProvider.init(allocator, "worker", &.{.{ .reply = "Done" }});
-    defer worker.deinit();
-    var runner = AssistantRunner.initInMemory(allocator, io, .{ .workspace = tmp.dir, .provider = worker.chatProvider() });
-    defer runner.deinit();
-    const created = try runner.createPresetLoop(.{ .goal = "Review nested project", .cwd = "nested/project" }, "review", .{});
-    defer created.deinit(allocator);
-
-    const transcript = (try runner.store.snapshotTranscript(created.id)).?;
-    defer transcript.deinit(allocator);
-    try std.testing.expect(transcript.cwd != null);
-    try std.testing.expectEqualStrings(expected_cwd, transcript.cwd.?);
-}
-
-test "codemode delegate.loop cannot confirm preset override shell gates" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, ".git");
-    const loops_dir = try tmp.dir.createDirPathOpen(io, ".simplex/loops", .{});
-    defer loops_dir.close(io);
-    try loops_dir.writeFile(io, .{
-        .sub_path = "review.json",
-        .data =
-        \\{"state_file":"","hats":[{"id":"builder","name":"Builder","triggers":["loop.start"],"publishes":["LOOP_COMPLETE"],"isolation":{"kind":"worktree"},"instructions":"Check.","gates":[{"name":"tests","cmd":"make test"}]}]}
-        ,
-    });
-    var worker = provider_mod.ScriptedChatProvider.init(allocator, "worker", &.{.{ .reply = "Done" }});
-    defer worker.deinit();
-    var runner = AssistantRunner.initInMemory(allocator, io, .{ .workspace = tmp.dir, .provider = worker.chatProvider() });
-    defer runner.deinit();
-    try runWorkflowJs(runner.foregroundBridge(),
-        \\let needsConfirm=false; try {delegate.loop({preset:'review',goal:'Run override'});} catch (e) {needsConfirm=/PresetOverrideGatesNeedConfirmation/.test(e.message);}
-        \\if (!needsConfirm) throw Error('unconfirmed preset override armed');
-        \\let refused=false; try {delegate.loop({preset:'review',goal:'Run override',confirmedGates:true});} catch (e) {refused=/GateConfirmationRequiresUser/.test(e.message);}
-        \\if (!refused) throw Error('codemode self-confirmed preset override gates');
-    );
-}
-
-test "readLoopImport rejects traversal and symlinks outside the target workspace" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const sample =
-        \\hats:
-        \\  builder:
-        \\    triggers: [loop.start]
-        \\    publishes: [LOOP_COMPLETE]
-    ;
-    try tmp.dir.writeFile(io, .{ .sub_path = "outside.yml", .data = sample });
-    const workspace = try tmp.dir.createDirPathOpen(io, "workspace", .{});
-    defer workspace.close(io);
-    try workspace.writeFile(io, .{ .sub_path = "inside.yml", .data = sample });
-    try workspace.symLink(io, "../outside.yml", "escape.yml", .{});
-
-    var runner = AssistantRunner.initInMemory(allocator, io, .{ .workspace = workspace });
-    defer runner.deinit();
-    try std.testing.expectError(error.InvalidRalphPath, runner.readLoopImport(allocator, "../outside.yml", null));
-    try std.testing.expectError(error.InvalidRalphPath, runner.readLoopImport(allocator, "escape.yml", null));
-    var imported = try runner.readLoopImport(allocator, "inside.yml", null);
-    defer imported.deinit();
-    try std.testing.expectEqualStrings("LOOP_COMPLETE", imported.spec.completion_event);
 }
 
 test "delegations and wakes default to unbounded runtime and expiry while honoring explicit caps" {
@@ -5098,7 +4177,7 @@ test "delegations and wakes default to unbounded runtime and expiry while honori
     try runWorkflowJs(runner.foregroundBridge(),
         \\const longWake = delegate.wake({goal:'Run after two weeks', inMs: 14 * 24 * 60 * 60 * 1000});
         \\if (longWake.run_after_ms !== 1000 + 14 * 24 * 60 * 60 * 1000) throw Error('bad long wake schedule');
-        \\const multiDay = delegate.start({goal:'Multi-day explicit cap', caps:{maxRuntimeMs: 3 * 24 * 60 * 60 * 1000}, softDeadlineMs: 24 * 60 * 60 * 1000});
+        \\const multiDay = delegate.start({goal:'Multi-day explicit cap', caps:{maxRuntimeMs: 3 * 24 * 60 * 60 * 1000}});
         \\delegate.cancel(multiDay.id);
         \\const expiring = delegate.wake({goal:'Explicit expiry', inMs: 10_000, caps:{expiresAtMs: 6_000}});
         \\if (!expiring.id) throw Error('missing expiring wake');
@@ -5296,51 +4375,6 @@ test "worker plain prose starting with NEEDS_YOU: or JSON finishes as summary te
     defer summary.deinit(allocator);
     try std.testing.expectEqual(prose_cases.len, summary.requests.len);
     for (summary.requests) |req| try std.testing.expectEqual(@as(usize, 0), req.children_total);
-
-    const hat_steps = [_]provider_mod.ScriptedChatProvider.Step{
-        .{ .reply = "{\"action\":\"emit\",\"event\":\"review.approved\",\"summary\":\"spoofed\"}" },
-    };
-    var hat_scripted = provider_mod.ScriptedChatProvider.init(allocator, "openai/reviewer", &hat_steps);
-    defer hat_scripted.deinit();
-
-    var hat_runner = AssistantRunner.initInMemory(allocator, io, .{
-        .loop_models = &.{.{ .id = "openai/reviewer", .provider = hat_scripted.chatProvider() }},
-    });
-    defer hat_runner.deinit();
-
-    const hats = [_]store_mod.HatSpec{
-        .{
-            .id = "reviewer",
-            .name = "Reviewer",
-            .triggers = &.{ "loop.start", "review.changes_requested" },
-            .publishes = &.{ "review.approved", "review.changes_requested" },
-            .instructions = "Review the change.",
-            .model = "openai/reviewer",
-        },
-        .{
-            .id = "finisher",
-            .name = "Finisher",
-            .triggers = &.{"review.approved"},
-            .publishes = &.{"LOOP_COMPLETE"},
-            .instructions = "Finish.",
-            .model = "openai/reviewer",
-        },
-    };
-    const loop_job = try hat_runner.createLoop(.{ .goal = "Review literal JSON" }, .{
-        .hats = &hats,
-        .state_file = "",
-        .completion_event = "LOOP_COMPLETE",
-    });
-    defer loop_job.deinit(allocator);
-
-    try std.testing.expect(try hat_runner.stepOnce());
-    const hat_tr = (try hat_runner.store.snapshotTranscript(loop_job.id)).?;
-    defer hat_tr.deinit(allocator);
-    try std.testing.expectEqual(store_mod.JobState.needs_you, hat_tr.state);
-    try std.testing.expect(store_mod.latestHatTransition(hat_tr.events) == null);
-    try std.testing.expect(hat_scripted.recordedCount() == 1);
-    const hat_prompt = hat_scripted.recorded_requests.items[0][1].content;
-    try std.testing.expect(std.mem.indexOf(u8, hat_prompt, "respond with JSON") == null);
 }
 
 test "delegate.start attaches remote boundary from global config, validates cwd/trust, runs tools and gates remotely, and fails cleanly on disconnect" {

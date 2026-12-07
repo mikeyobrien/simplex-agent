@@ -210,7 +210,6 @@ fn status(entry: WorkEntry) []const u8 {
 
 pub fn glyph(entry: WorkEntry) []const u8 {
     if (entry.obligation != null) return "!";
-    if (entry.workflow.loop_spec != null and entry.armed()) return "↻";
     if (entry.guard.state == .scheduled) {
         if (entry.workflow.wake) |wake| {
             if (wake.trigger.watch != null) return "◎";
@@ -238,10 +237,6 @@ pub fn countdownDeadline(entry: WorkEntry) ?i64 {
 pub fn subtitle(allocator: Allocator, entry: WorkEntry, now_ms: i64) Allocator.Error!?[]const u8 {
     if (entry.overdue_ms) |duration| return try std.fmt.allocPrint(allocator, "Overdue by {f}", .{store.wakeDuration(duration)});
     if (!entry.armed()) return null;
-    if (entry.workflow.loop_spec) |loop| {
-        const hat = entry.hat_name orelse return try std.fmt.allocPrint(allocator, "Loop · {s}", .{loop.preset orelse "awaiting first hat"});
-        return try std.fmt.allocPrint(allocator, "{s} {d}/{d}", .{ hat, entry.hat_iteration, loop.max_iterations });
-    }
     const wake = entry.workflow.wake orelse return null;
     const trigger = wake.trigger;
     if (trigger.watch != null) {
@@ -250,15 +245,9 @@ pub fn subtitle(allocator: Allocator, entry: WorkEntry, now_ms: i64) Allocator.E
     }
     if (trigger.barrier) |barrier| return try std.fmt.allocPrint(allocator, "Barrier · {d}/{d} done", .{ entry.barrier_done, barrier.after.len });
     if (trigger.run_after_ms) |due| {
-        const countdown = if (due <= now_ms) "Due" else try std.fmt.allocPrint(allocator, "In {f}", .{store.wakeDuration(due -| now_ms)});
-        if (trigger.ladder) |rung| return try std.fmt.allocPrint(allocator, "{s} · rung {d}/{d}", .{ countdown, rung.rung_index +| 1, rung.rung_count });
-        return countdown;
+        return if (due <= now_ms) "Due" else try std.fmt.allocPrint(allocator, "In {f}", .{store.wakeDuration(due -| now_ms)});
     }
-    return switch (trigger.idle_policy) {
-        .when_idle => "Waiting for idle",
-        .when_active => "Waiting for return",
-        .any => "Armed",
-    };
+    return "Armed";
 }
 
 fn singleLine(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {

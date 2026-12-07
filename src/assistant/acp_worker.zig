@@ -66,7 +66,6 @@ pub const Attempt = struct {
         is_current: *const fn (*anyopaque) bool,
         report_tool: *const fn (*anyopaque, []const u8) void,
         has_outcome: *const fn (*anyopaque) bool,
-        take_soft_warning: *const fn (*anyopaque, Allocator) Allocator.Error!?[]u8,
         heartbeat: ?*const fn (*anyopaque) void = null,
     };
 
@@ -186,13 +185,6 @@ const Bridge = struct {
         };
         defer result.deinit(attempt.tools.backend.allocator);
         if (!self.isActive()) return failure(allocator, "The delegation attempt ended or its revision changed");
-        if (!attempt.hooks.has_outcome(attempt.hooks.ctx)) {
-            if (try attempt.hooks.take_soft_warning(attempt.hooks.ctx, allocator)) |warning| {
-                defer allocator.free(warning);
-                const text = try std.json.Stringify.valueAlloc(allocator, .{ .tool_output = result.value, .soft_budget_warning = warning }, .{});
-                return if (result.failed) .{ .err = .{ .message = text } } else .{ .json = text };
-            }
-        }
         if (result.failed) return failure(allocator, result.value);
         return .{ .json = try allocator.dupe(u8, result.value) };
     }

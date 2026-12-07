@@ -404,10 +404,6 @@ const Runtime = struct {
 
     fn handleEvent(self: *Runtime, event: terminal_mod.Event) !LoopOutcome {
         var outcome = LoopOutcome{};
-        switch (event) {
-            .wake, .tick, .resized, .ignored => {},
-            else => if (self.assistant_runner) |runner| runner.noteUserActivity(),
-        }
         const disarms_exit = switch (event) {
             .ctrl_c, .escape, .tick, .resized, .wake, .ignored => false,
             else => true,

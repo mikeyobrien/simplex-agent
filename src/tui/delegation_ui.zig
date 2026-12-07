@@ -1265,17 +1265,6 @@ fn formatRecentPillStrip(
         if (color) try buf.appendSlice(allocator, ansi_reset);
     }
 
-    if (entry.hat_name) |hat| {
-        const safe_hat = try singleLineClean(tmp, hat);
-        if (safe_hat.len > 0) {
-            if (color) try buf.appendSlice(allocator, pal.guide);
-            try buf.appendSlice(allocator, " · ");
-            if (color) try buf.appendSlice(allocator, pal.keyword);
-            try buf.print(allocator, "[{s}]", .{safe_hat});
-            if (color) try buf.appendSlice(allocator, ansi_reset);
-        }
-    }
-
     const age = try formatRelativeAge(tmp, entry.recent_ms, wall_ms);
     if (age.len > 0) {
         if (color) try buf.appendSlice(allocator, pal.guide);
@@ -2153,21 +2142,6 @@ fn appendWorkflowDetails(
             const lbl = try std.fmt.allocPrint(tmp, "Barrier ({s})", .{@tagName(barrier.mode)});
             try appendInspectorStyledLiteral(allocator, lines, lbl, safe, safe_cols, color);
         }
-        if (trigger.idle_policy != .any) {
-            try appendInspectorStyledLiteral(
-                allocator,
-                lines,
-                "Trigger",
-                if (trigger.idle_policy == .when_idle) "when idle" else "on return",
-                safe_cols,
-                color,
-            );
-        }
-    }
-    if (tr.workflow.loop_spec) |loop| {
-        const label = try store_mod.sanitizePublicText(tmp, loop.preset orelse "custom");
-        try appendInspectorStyledLiteral(allocator, lines, "Loop", label, safe_cols, color);
-        try appendInspectorStyledLiteral(allocator, lines, "State file", loop.state_file, safe_cols, color);
     }
     if (tr.workflow.handoff_packet) |packet| {
         try appendPeekSectionHeader(allocator, lines, "◈", "Handoff packet", pal.entity, safe_cols, color);
@@ -2196,17 +2170,13 @@ fn appendWorkflowDetails(
 }
 
 fn formatTranscriptEventEntry(allocator: Allocator, tmp: Allocator, ev: anytype) Allocator.Error![]u8 {
+    _ = tmp;
     if (ev.workflow) |workflow| switch (workflow) {
         .wake_probe => |probe| return std.fmt.allocPrint(allocator, "[{s}] #{d} · exit {?d}{s}", .{
             ev.kind.label(),
             probe.probe_count,
             probe.exit_code,
             if (probe.timed_out) " · timed out" else "",
-        }),
-        .hat_transition => |transition| return std.fmt.allocPrint(allocator, "[{s}] {s} · {s}", .{
-            ev.kind.label(),
-            try store_mod.sanitizePublicText(tmp, transition.event),
-            ev.text,
         }),
         else => {},
     };

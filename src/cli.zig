@@ -790,10 +790,6 @@ pub const NativeWorkers = struct {
         try self.checkSelection(allocator, io, model, needs_catalog, explicit_effort, null);
     }
 
-    pub fn preflightHat(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, model: ModelRef, effort: ?provider_mod.ReasoningEffort) !void {
-        try self.checkSelection(allocator, io, model, true, effort != null, effort);
-    }
-
     fn checkSelection(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, model: ModelRef, needs_catalog: bool, needs_effort: bool, effort: ?provider_mod.ReasoningEffort) !void {
         var active = try self.initProvider(allocator, io, model);
         defer active.deinit();

@@ -1,7 +1,5 @@
 const std = @import("std");
 const types = @import("wake_types.zig");
-const codemode = @import("../agent/codemode.zig");
-const ReasoningEffort = @import("../providers/provider.zig").ReasoningEffort;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Object = std.json.ObjectMap;
@@ -18,11 +16,8 @@ const max_cmd_bytes = 4096;
 const default_probe_timeout_ms: u64 = 15_000;
 const ms_per_day: i64 = 86_400_000;
 const max_probe_timeout_ms: u64 = ms_per_day;
-const max_ladder_rungs = 8;
 const max_reschedules: u32 = 64;
 const max_iterations: u32 = 50;
-const max_hats = 32;
-const default_hat_max_iterations: u32 = 4;
 const max_epoch_ms: i64 = 253_402_300_799_999;
 
 fn parse(comptime T: type, arena: Allocator, value: Value) Error!T {
@@ -150,31 +145,6 @@ pub fn watch(arena: Allocator, value: Value) Error!types.WatchProbeSpec {
     };
 }
 
-pub fn ladder(arena: Allocator, value: Value) Error!types.SoakLadder {
-    if (value != .array or value.array.items.len == 0 or value.array.items.len > max_ladder_rungs) return error.InvalidWorkflowOptions;
-    const rungs = try arena.alloc(types.SoakLadder.Rung, value.array.items.len);
-    for (rungs, value.array.items) |*rung, item| {
-        const input = try parse(struct {
-            inMs: i64,
-            title: ?[]const u8 = null,
-            goal: []const u8,
-            when: Value = .null,
-            gates: Value = .null,
-        }, arena, item);
-        if (!nonempty(input.goal)) return error.InvalidWorkflowOptions;
-        var probe = if (input.when != .null) try watch(arena, input.when) else null;
-        if (probe) |*spec| spec.timeout_ms +|= input.inMs;
-        rung.* = .{
-            .in_ms = try delay(input.inMs),
-            .title = input.title,
-            .goal = input.goal,
-            .watch = probe,
-            .gates = if (input.gates != .null) try parseGates(arena, input.gates) else &.{},
-        };
-    }
-    return .{ .rungs = rungs };
-}
-
 pub fn caps(arena: Allocator, value: Value, now_ms: i64, inherited: bool) Error!types.RunawayCaps {
     const input = try parse(struct {
         maxReschedules: ?u32 = null,
@@ -192,59 +162,6 @@ pub fn caps(arena: Allocator, value: Value, now_ms: i64, inherited: bool) Error!
     if (result.max_runtime_ms) |ms| if (ms <= 0) return error.InvalidLineageCaps;
     if (result.expires_at_ms) |expiry| if (expiry <= now_ms or expiry > max_epoch_ms) return error.InvalidLineageCaps;
     return result;
-}
-
-pub const LoopCaps = struct {
-    maxIterations: ?u32 = null,
-    maxRuntimeMs: ?i64 = null,
-    softDeadlineMs: ?i64 = null,
-
-    pub fn validate(self: LoopCaps) Error!void {
-        if (self.maxIterations) |n| if (n == 0 or n > max_iterations) return error.InvalidLineageCaps;
-        if (self.maxRuntimeMs) |ms| if (ms <= 0) return error.InvalidLineageCaps;
-        if (self.softDeadlineMs) |ms| if (ms <= 0) return error.InvalidLineageCaps;
-    }
-};
-
-pub fn hats(arena: Allocator, value: Value) Error![]const types.HatSpec {
-    if (value != .array or value.array.items.len == 0 or value.array.items.len > max_hats) return error.InvalidWorkflowOptions;
-    const specs = try arena.alloc(types.HatSpec, value.array.items.len);
-    for (specs, value.array.items) |*spec, item| {
-        const input = try parse(struct {
-            id: []const u8,
-            name: ?[]const u8 = null,
-            triggers: []const []const u8,
-            publishes: []const []const u8,
-            defaultPublishes: ?[]const u8 = null,
-            default_publishes: ?[]const u8 = null,
-            instructions: []const u8 = "",
-            skill: ?[]const u8 = null,
-            model: ?[]const u8 = null,
-            thinking: ?[]const u8 = null,
-            isolation: Value = .null,
-            gates: Value = .null,
-            freshContext: ?bool = null,
-            fresh_context: ?bool = null,
-            maxIterations: ?u32 = null,
-            max_iterations: ?u32 = null,
-        }, arena, item);
-        spec.* = .{
-            .id = input.id,
-            .name = input.name orelse input.id,
-            .triggers = input.triggers,
-            .publishes = input.publishes,
-            .default_publishes = try exclusiveAlias([]const u8, input.defaultPublishes, input.default_publishes, error.InvalidWorkflowOptions),
-            .instructions = input.instructions,
-            .skill = input.skill,
-            .model = input.model,
-            .thinking = if (input.thinking) |effort| ReasoningEffort.parse(effort) orelse return error.InvalidWorkflowOptions else null,
-            .isolation = if (input.isolation != .null) try codemode.parseDelegationIsolation(input.isolation) else .{ .kind = .readonly },
-            .gates = if (input.gates != .null) try parseGates(arena, input.gates) else &.{},
-            .fresh_context = (try exclusiveAlias(bool, input.freshContext, input.fresh_context, error.InvalidWorkflowOptions)) orelse true,
-            .max_iterations = (try exclusiveAlias(u32, input.maxIterations, input.max_iterations, error.InvalidWorkflowOptions)) orelse default_hat_max_iterations,
-        };
-    }
-    return specs;
 }
 
 pub fn delay(ms: i64) Error!i64 {

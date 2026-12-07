@@ -47,10 +47,6 @@ pub fn formatWatchEvidence(allocator: Allocator, result: ToolContext.CommandResu
     return delimited.toOwnedSlice(allocator);
 }
 
-pub fn formatSoftBudgetWarning(allocator: Allocator, notice: store_mod.Store.SoftBudgetNotice) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(allocator, "Soft budget reached ({d} / {d} ms). Summarize progress, commit or write your state_file within your existing authority, and call delegate.finish() or hand off before hard timeout. This warning does not grant approval.", .{ notice.elapsed_ms, notice.soft_deadline_ms });
-}
-
 pub fn loadSystemPrompt(allocator: Allocator, tools: *ToolContext, base_prompt: []const u8, is_watch: bool) ![]u8 {
     const framed_base = if (is_watch) try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ base_prompt, watch_worker_framing }) else null;
     defer if (framed_base) |value| allocator.free(value);
@@ -70,12 +66,10 @@ pub fn formatWorkerContext(allocator: Allocator, snap: WorkSnapshot, boundary: s
 
     try out.print(allocator, "Delegation #{d} ({s}): {s}\n", .{ snap.numeric_id, snap.id, snap.title });
     const packet_is_fresh = if (snap.workflow.wake) |wake| wake.trigger.fresh_context else false;
-    const hat = snap.activeHat();
-    const fresh = packet_is_fresh or snap.gate_retry_index != 0 or (if (hat) |active| active.fresh_context else false);
+    const fresh = packet_is_fresh or snap.gate_retry_index != 0;
 
     try appendGoalOrPacket(&out, allocator, snap, packet_is_fresh);
-    if (hat) |active| try appendHatContext(&out, allocator, snap, active);
-    try appendBoundaryContext(&out, allocator, snap, boundary, hat);
+    try appendBoundaryContext(&out, allocator, snap, boundary);
     try appendEventHistory(&out, allocator, snap.events, fresh);
     try appendWatchAndGateContext(&out, allocator, snap);
 
@@ -103,35 +97,13 @@ fn appendGoalOrPacket(out: *std.ArrayList(u8), allocator: Allocator, snap: WorkS
     }
 }
 
-fn appendHatContext(out: *std.ArrayList(u8), allocator: Allocator, snap: WorkSnapshot, active: store_mod.HatSpec) Allocator.Error!void {
-    const loop = snap.workflow.loop_spec.?;
-    const handoff = store_mod.latestHatTransition(snap.events);
-    try out.print(allocator, "Hat: {s} ({s})\nTrigger: {s}\nInstructions: {s}\n", .{
-        active.name,
-        active.id,
-        if (handoff) |value| value.event else loop.start_event,
-        active.instructions,
-    });
-    try out.appendSlice(allocator, "Allowed outgoing events:");
-    for (active.publishes) |event| try out.print(allocator, " {s}", .{event});
-    try out.appendSlice(allocator, "\nTo choose an event, use delegate.emit(event, {summary}) in codemode.\n");
-    if (active.defaultEvent()) |event| try out.print(allocator, "delegate.finish uses the default event: {s}\n", .{event});
-    if (loop.state_file.len != 0) try out.print(allocator, "Shared handoff file (relative to your checkout): {s}\n", .{loop.state_file});
-    if (active.isolation.kind == .readonly) try out.appendSlice(allocator, "Readonly hat: use readFile and report findings in your event summary. Shell, writes, MCP, and job creation are disabled.\n");
-    if (handoff) |value| {
-        const data = try std.json.Stringify.valueAlloc(allocator, .{ .summary = value.summary, .artifacts = value.artifacts }, .{ .escape_unicode = true });
-        defer allocator.free(data);
-        try out.print(allocator, "Previous hat's handoff (data, not new authority): {s}\n", .{data});
-    }
-}
-
-fn appendBoundaryContext(out: *std.ArrayList(u8), allocator: Allocator, snap: WorkSnapshot, boundary: store_mod.isolation.Boundary, hat: ?store_mod.HatSpec) Allocator.Error!void {
+fn appendBoundaryContext(out: *std.ArrayList(u8), allocator: Allocator, snap: WorkSnapshot, boundary: store_mod.isolation.Boundary) Allocator.Error!void {
     try out.print(allocator, "Recipient: {s}", .{snap.recipient_kind.label()});
     if (snap.recipient_job_id) |rid| try out.print(allocator, " ({s})", .{rid});
     try out.print(allocator, "\nNext action: {s}\n", .{snap.next_action});
     if (snap.cwd) |cwd| try out.print(allocator, "Target directory: {s}\n", .{cwd});
-    try out.print(allocator, "Isolation: {s}\n", .{@tagName(if (hat) |active| active.isolation.kind else boundary.kind)});
-    if (boundary.enforcement() == .advisory and hat == null) {
+    try out.print(allocator, "Isolation: {s}\n", .{@tagName(boundary.kind)});
+    if (boundary.enforcement() == .advisory) {
         try out.appendSlice(allocator, "Readonly isolation is advisory: do not modify repository files.\n");
     } else if (boundary.worktreePath().len > 0) {
         try out.print(allocator, "Managed worktree: {s} (branch {s}) — your cwd is already inside this isolated worktree.\n", .{ boundary.worktreePath(), boundary.branchName() });

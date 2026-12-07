@@ -1,6 +1,4 @@
 const std = @import("std");
-const isolation = @import("isolation.zig");
-const ReasoningEffort = @import("../providers/provider.zig").ReasoningEffort;
 const Allocator = std.mem.Allocator;
 
 pub const WakeTarget = enum { worker, main };
@@ -62,25 +60,6 @@ pub fn validateGates(specs: []const GateSpec) !void {
     }
 }
 
-pub const SoakLadder = struct {
-    rungs: []const Rung,
-
-    pub const Rung = struct {
-        in_ms: i64,
-        title: ?[]const u8 = null,
-        goal: []const u8,
-        watch: ?WatchProbeSpec = null,
-        gates: []const GateSpec = &.{},
-    };
-
-    pub const Ref = struct {
-        group_id: []const u8,
-        rung_index: u32,
-        rung_count: u32,
-    };
-};
-
-pub const IdlePolicy = enum { any, when_idle, when_active };
 pub const MissedPolicy = enum { ask, fire_once, drop };
 pub const WakeTrigger = struct {
     pub const Timer = union(enum) {
@@ -99,118 +78,12 @@ pub const WakeTrigger = struct {
     barrier: ?BarrierSpec = null,
     watch: ?WatchProbeSpec = null,
     fresh_context: bool = false,
-    soft_deadline_ms: ?i64 = null,
-    ladder: ?SoakLadder.Ref = null,
-    idle_policy: IdlePolicy = .any,
-    idle_for_ms: ?i64 = null,
-    max_defer_ms: ?i64 = null,
 };
 
 pub const WakeSpec = struct {
     trigger: WakeTrigger = .{},
     target: WakeTarget = .worker,
     missed_policy: MissedPolicy = .ask,
-};
-
-pub const HatSpec = struct {
-    id: []const u8,
-    name: []const u8,
-    triggers: []const []const u8,
-    publishes: []const []const u8,
-    default_publishes: ?[]const u8 = null,
-    instructions: []const u8 = "",
-    skill: ?[]const u8 = null,
-    model: ?[]const u8 = null,
-    thinking: ?ReasoningEffort = null,
-    isolation: isolation.Boundary.Spec = .{ .kind = .readonly },
-    gates: []const GateSpec = &.{},
-    fresh_context: bool = true,
-    max_iterations: u32 = 4,
-
-    pub fn canPublish(self: HatSpec, event: []const u8) bool {
-        for (self.publishes) |allowed| if (std.mem.eql(u8, allowed, event)) return true;
-        return false;
-    }
-
-    pub fn defaultEvent(self: HatSpec) ?[]const u8 {
-        return self.default_publishes orelse if (self.publishes.len == 1) self.publishes[0] else null;
-    }
-};
-
-pub const LoopSpec = struct {
-    preset: ?[]const u8 = null,
-    start_event: []const u8 = "loop.start",
-    completion_event: []const u8 = "LOOP_COMPLETE",
-    state_file: []const u8,
-    hats: []const HatSpec,
-    max_iterations: u32 = 12,
-    max_runtime_ms: ?i64 = null,
-    soft_deadline_ms: ?i64 = null,
-
-    pub fn route(self: LoopSpec, event: []const u8) ?HatSpec {
-        for (self.hats) |hat| {
-            for (hat.triggers) |trigger| if (std.mem.eql(u8, trigger, event)) return hat;
-        }
-        return null;
-    }
-
-    pub fn findHat(self: LoopSpec, id: []const u8) ?HatSpec {
-        for (self.hats) |hat| if (std.mem.eql(u8, hat.id, id)) return hat;
-        return null;
-    }
-
-    pub fn mutableBoundary(self: LoopSpec) isolation.Boundary.Spec {
-        for (self.hats) |hat| if (hat.isolation.kind != .readonly) return hat.isolation;
-        return .{ .kind = .readonly };
-    }
-
-    pub fn validate(self: LoopSpec) !void {
-        if (self.hats.len == 0 or self.hats.len > 32 or self.max_iterations == 0 or self.max_iterations > 50) return error.InvalidLoopLimits;
-        if (self.max_runtime_ms) |limit| if (limit <= 0) return error.InvalidLoopLimits;
-        if (!validEvent(self.start_event) or !validEvent(self.completion_event) or
-            std.mem.eql(u8, self.start_event, self.completion_event) or self.route(self.start_event) == null or
-            self.route(self.completion_event) != null) return error.InvalidLoopRouting;
-        if (self.state_file.len != 0) {
-            if (self.state_file.len > 1024 or std.fs.path.isAbsolute(self.state_file)) return error.InvalidLoopStateFile;
-            var path = std.mem.splitScalar(u8, self.state_file, '/');
-            while (path.next()) |part| {
-                if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidLoopStateFile;
-                for (part) |byte| if (std.ascii.isControl(byte) or byte == '\\') return error.InvalidLoopStateFile;
-            }
-        }
-        const boundary = self.mutableBoundary();
-        var can_complete = false;
-        for (self.hats, 0..) |hat, index| {
-            if (!validEvent(hat.id) or hat.name.len == 0 or hat.name.len > 80 or hat.max_iterations == 0 or
-                hat.triggers.len == 0 or hat.triggers.len > 32 or hat.publishes.len == 0 or hat.publishes.len > 32) return error.InvalidHat;
-            for (hat.name) |byte| if (std.ascii.isControl(byte)) return error.InvalidHat;
-            if (hat.isolation.kind != .readonly and hat.isolation.kind != .worktree and hat.isolation.kind != .container and hat.isolation.kind != .remote) return error.InvalidLoopBoundary;
-            if (!hat.isolation.valid() or (hat.isolation.kind != .readonly and
-                (hat.isolation.kind != boundary.kind or !std.mem.eql(u8, hat.isolation.profile orelse "", boundary.profile orelse "")))) return error.ConflictingLoopBoundaries;
-            for (self.hats[0..index]) |previous| if (std.mem.eql(u8, hat.id, previous.id)) return error.DuplicateHat;
-            for (hat.triggers, 0..) |event, trigger_index| {
-                if (!validEvent(event) or !std.mem.eql(u8, self.route(event).?.id, hat.id)) return error.InvalidLoopRouting;
-                for (hat.triggers[0..trigger_index]) |previous| if (std.mem.eql(u8, previous, event)) return error.InvalidLoopRouting;
-            }
-            for (hat.publishes, 0..) |event, event_index| {
-                if (!validEvent(event)) return error.InvalidLoopRouting;
-                if (std.mem.eql(u8, self.completion_event, event)) {
-                    can_complete = true;
-                } else if (self.route(event) == null) return error.InvalidLoopRouting;
-                for (hat.publishes[0..event_index]) |previous| if (std.mem.eql(u8, previous, event)) return error.InvalidLoopRouting;
-            }
-            if (hat.default_publishes) |event| if (!hat.canPublish(event)) return error.InvalidLoopRouting;
-            try validateGates(hat.gates);
-            if (hat.isolation.kind == .readonly and hat.gates.len != 0) return error.ReadonlyLoopGates;
-        }
-        if (!can_complete) return error.InvalidLoopRouting;
-    }
-
-    fn validEvent(event: []const u8) bool {
-        if (event.len == 0 or event.len > 96) return false;
-        for (event) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-' and byte != '.' and byte != ':') return false;
-        return true;
-    }
 };
 
 pub const RunawayCaps = struct {
@@ -241,9 +114,6 @@ pub const WorkflowSpec = struct {
     caps: ?RunawayCaps = null,
     gates: []const GateSpec = &.{},
     max_gate_retries: u32 = 3,
-    soft_deadline_ms: ?i64 = null,
-    loop_spec: ?LoopSpec = null,
-    soak_ladder: ?SoakLadder = null,
 
     pub fn clone(self: WorkflowSpec, allocator: Allocator) Allocator.Error!WorkflowSpec {
         return cloneValue(self, allocator);
@@ -254,7 +124,7 @@ pub const WorkflowSpec = struct {
     }
 };
 
-pub const WakeDisposition = enum { run_now, snooze, drop, ladder_cancelled, cap_tripped, expired };
+pub const WakeDisposition = enum { run_now, snooze, drop, cap_tripped, expired };
 pub const CapKind = enum { reschedules, iterations, runtime, expiry };
 
 pub const WatchMatch = enum { watch_expect_exit, watch_exit_changed, watch_output_changed };
@@ -285,7 +155,6 @@ pub const WorkflowEvent = union(enum) {
         reason: []const u8 = "",
         run_after_ms: ?i64 = null,
         cap: ?CapKind = null,
-        ladder_alert: bool = false,
     },
     wake_snoozed: struct { run_after_ms: i64 },
     wake_overdue: struct { overdue_ms: i64 },
@@ -308,17 +177,6 @@ pub const WorkflowEvent = union(enum) {
         retry_index: u32,
         feedback: []const u8 = "",
     },
-    hat_transition: struct {
-        from_hat: ?[]const u8 = null,
-        to_hat: ?[]const u8 = null,
-        event: []const u8,
-        iteration: u32,
-        child_job_id: ?[]const u8 = null,
-        summary: ?[]const u8 = null,
-        artifacts: []const []const u8 = &.{},
-        result: ?isolation.Result = null,
-    },
-    soft_budget_warned: struct { elapsed_ms: u64, soft_deadline_ms: u64 },
 
     pub fn clone(self: WorkflowEvent, allocator: Allocator) Allocator.Error!WorkflowEvent {
         return cloneValue(self, allocator);

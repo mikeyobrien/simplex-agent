@@ -4556,7 +4556,7 @@ pub const App = struct {
         const control: assistant_store_mod.Store.WakeAction = switch (action) {
             .run_now => .run_now,
             .snooze => .{ .snooze = 30 * 60_000 },
-            .cancel => if (guard.state == .scheduled) .drop else .cancel_loop,
+            .cancel => .drop,
             .drop => .drop,
             else => unreachable,
         };
@@ -4568,7 +4568,7 @@ pub const App = struct {
         try peek.setStatusBanner(self.allocator, switch (control) {
             .run_now => "Wake released to run.",
             .snooze => "Snoozed for 30 minutes.",
-            .drop, .cancel_loop => "Wake dismissed.",
+            .drop => "Wake dismissed.",
         });
         return self.workDirty(true);
     }
@@ -6366,25 +6366,6 @@ test "armed timers, watches, barriers and loops stay visible at all rail breakpo
     } }));
     const barrier = try store.createJob(.{ .goal = "Barrier", .workflow = .{ .wake = .{ .trigger = .{ .barrier = .{ .after = &.{timer.id} } } } } });
     defer barrier.deinit(allocator);
-    const loop = try store.createJob(.{ .goal = "Loop", .workflow = .{ .loop_spec = .{
-        .state_file = "loop.md",
-        .max_iterations = 5,
-        .hats = &.{
-            .{ .id = "plan", .name = "Planner", .triggers = &.{"loop.start"}, .publishes = &.{"plan.ready"} },
-            .{ .id = "build", .name = "Builder", .triggers = &.{"plan.ready"}, .publishes = &.{"LOOP_COMPLETE"} },
-        },
-    } } });
-    defer loop.deinit(allocator);
-    const planner = (try store.claimNextQueued()).?;
-    defer planner.deinit(allocator);
-    try std.testing.expectEqualStrings(loop.id, planner.id);
-    try std.testing.expectEqual(.applied, try store.applyStepOutcome(loop.id, planner.rev, .{ .publish_hat = .{
-        .event = "plan.ready",
-        .summary = "Plan ready",
-        .generation = 0,
-        .artifacts = &.{},
-        .evidence = &.{},
-    } }));
 
     var app = App.init(allocator);
     defer app.deinit();
@@ -6402,7 +6383,7 @@ test "armed timers, watches, barriers and loops stay visible at all rail breakpo
         var rendered: std.ArrayList(u8) = .empty;
         if (mode == .hidden) {
             const cue = app.work_row_text.?;
-            try std.testing.expect(std.mem.indexOf(u8, cue, "4 armed") != null);
+            try std.testing.expect(std.mem.indexOf(u8, cue, "3 armed") != null);
             try std.testing.expect(codeshape.displayWidth(cue) <= cols);
             try app.openWorkList(window);
             for (app.rendered_overlay.?.rows) |line| {
@@ -6418,7 +6399,7 @@ test "armed timers, watches, barriers and loops stay visible at all rail breakpo
                 try rendered.appendSlice(tmp, line);
             }
         }
-        for ([_][]const u8{ "◷ #1", "◎ #2", "⫘ #3", "↻ #4", "In 30s", "1 probe · next 5s", "Barrier · 0/1 done", "Builder 2/5" }) |label| {
+        for ([_][]const u8{ "◷ #1", "◎ #2", "⫘ #3", "In 30s", "1 probe · next 5s", "Barrier · 0/1 done" }) |label| {
             try std.testing.expect(std.mem.indexOf(u8, rendered.items, label) != null);
         }
     }
