@@ -197,20 +197,32 @@ test "100-worker fan-out stays quiet in chat and Work inspector restores exact d
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var split_buf: std.ArrayList(u8) = .empty;
-    defer split_buf.deinit(allocator);
-    try split_buf.appendSlice(allocator, "{\"action\":\"split\",\"tasks\":[");
+    var split_code: std.ArrayList(u8) = .empty;
+    defer split_code.deinit(allocator);
+    try split_code.appendSlice(allocator, "delegate.split([");
     for (0..100) |i| {
-        if (i > 0) try split_buf.append(allocator, ',');
-        try split_buf.print(allocator, "\"pkg-{d}\"", .{i + 1});
+        if (i > 0) try split_code.append(allocator, ',');
+        try split_code.print(allocator, "'pkg-{d}'", .{i + 1});
     }
-    try split_buf.appendSlice(allocator, "]}");
+    try split_code.appendSlice(allocator, "]);");
+    const split_args = try std.json.Stringify.valueAlloc(allocator, .{ .code = split_code.items }, .{});
+    defer allocator.free(split_args);
+    const split_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "split_1",
+        .name = "codemode",
+        .arguments = split_args,
+    }};
+    const question_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "question_1",
+        .name = "codemode",
+        .arguments = "{\"code\":\"delegate.question('Confirm deployment window?');\"}",
+    }};
 
     var steps: [103]provider_mod.ScriptedChatProvider.Step = undefined;
-    steps[0] = .{ .reply = split_buf.items };
+    steps[0] = .{ .tool_calls = .{ .tool_calls = &split_calls } };
     for (1..101) |i| steps[i] = .{ .reply = "ok" };
     steps[101] = .{ .reply = "All 100 packages verified cleanly." };
-    steps[102] = .{ .reply = "NEEDS_YOU: Confirm deployment window?" };
+    steps[102] = .{ .tool_calls = .{ .tool_calls = &question_calls } };
 
     var scripted = provider_mod.ScriptedChatProvider.init(allocator, "w", &steps);
     defer scripted.deinit();
@@ -1150,7 +1162,7 @@ const ContainerProvider = struct {
             if (std.mem.indexOf(u8, prompt, unexpected) != null) return error.InvalidResponse;
         }
         if (request.messages[request.messages.len - 1].role == .tool) {
-            return .{ .model = try allocator.dupe(u8, "worker"), .text = try allocator.dupe(u8, "NEEDS_YOU: Unexpected extra turn") };
+            return error.InvalidResponse;
         }
         const args = try std.json.Stringify.valueAlloc(allocator, .{ .code = self.code }, .{});
         errdefer allocator.free(args);

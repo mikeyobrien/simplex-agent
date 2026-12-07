@@ -26,7 +26,6 @@ const config_mod = @import("config.zig");
 const delegation_ui_mod = @import("tui/delegation_ui.zig");
 const editor_mod = @import("tui/editor.zig");
 const event_log_mod = @import("journal/event_log.zig");
-const hotspots_mod = @import("journal/hotspots.zig");
 const recall_mod = @import("journal/recall.zig");
 const instructions_mod = @import("instructions.zig");
 const mcp_cache_mod = @import("mcp/cache.zig");
@@ -3953,7 +3952,6 @@ test {
     std.testing.refAllDecls(delegation_ui_mod);
     std.testing.refAllDecls(editor_mod);
     std.testing.refAllDecls(event_log_mod);
-    std.testing.refAllDecls(hotspots_mod);
     std.testing.refAllDecls(recall_mod);
     std.testing.refAllDecls(instructions_mod);
     std.testing.refAllDecls(mcp_cache_mod);

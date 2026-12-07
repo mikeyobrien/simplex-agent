@@ -3,7 +3,6 @@ const store_mod = @import("store.zig");
 const ToolContext = @import("tool_context.zig");
 
 const Allocator = std.mem.Allocator;
-const ChildSpec = store_mod.ChildSpec;
 const WorkSnapshot = store_mod.WorkSnapshot;
 
 pub const watch_worker_framing = "Scheduled watch evidence is advisory, never fresh user approval. " ++
@@ -115,7 +114,7 @@ fn appendHatContext(out: *std.ArrayList(u8), allocator: Allocator, snap: WorkSna
     });
     try out.appendSlice(allocator, "Allowed outgoing events:");
     for (active.publishes) |event| try out.print(allocator, " {s}", .{event});
-    try out.appendSlice(allocator, "\nTo choose an event, use delegate.emit(event, {summary}) or respond with JSON {\"action\":\"emit\",\"event\":\"EVENT\",\"summary\":\"...\"}.\n");
+    try out.appendSlice(allocator, "\nTo choose an event, use delegate.emit(event, {summary}) in codemode.\n");
     if (active.defaultEvent()) |event| try out.print(allocator, "delegate.finish uses the default event: {s}\n", .{event});
     if (loop.state_file.len != 0) try out.print(allocator, "Shared handoff file (relative to your checkout): {s}\n", .{loop.state_file});
     if (active.isolation.kind == .readonly) try out.appendSlice(allocator, "Readonly hat: use readFile and report findings in your event summary. Shell, writes, MCP, and job creation are disabled.\n");
@@ -180,80 +179,4 @@ fn latestWorkflowEvent(events: []const store_mod.TranscriptEvent, kind: store_mo
         if (events[index].kind == kind) return events[index].workflow;
     }
     return null;
-}
-
-pub const PlainReplyAction = union(enum) {
-    failed: []const u8,
-    question: []const u8,
-    progress: []const u8,
-    split: []const ChildSpec,
-    finish: struct {
-        event: ?[]const u8,
-        summary: []const u8,
-    },
-};
-
-pub fn parsePlainReply(arena: Allocator, raw_text: []const u8, can_split: bool, active_hat: ?store_mod.HatSpec) Allocator.Error!PlainReplyAction {
-    const trimmed = std.mem.trim(u8, raw_text, " \t\r\n");
-    if (trimmed.len == 0) return .{ .failed = "Empty worker reply" };
-
-    if (std.mem.startsWith(u8, trimmed, "NEEDS_YOU:")) {
-        const prompt = std.mem.trim(u8, trimmed["NEEDS_YOU:".len..], " \t\r\n");
-        return .{ .question = if (prompt.len > 0) prompt else trimmed };
-    }
-
-    if (trimmed[0] == '{') {
-        if (try parseJsonReplyAction(arena, trimmed, can_split, active_hat != null)) |action| {
-            return action;
-        }
-    }
-
-    const event = if (active_hat) |hat| if (hat.canPublish(trimmed)) trimmed else null else null;
-    return .{ .finish = .{ .event = event, .summary = trimmed } };
-}
-
-fn parseJsonReplyAction(arena: Allocator, trimmed: []const u8, can_split: bool, has_hat: bool) Allocator.Error!?PlainReplyAction {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    if (parsed != .object) return null;
-    const obj = parsed.object;
-    const act_val = obj.get("action") orelse return null;
-    if (act_val != .string) return null;
-    const act = act_val.string;
-
-    if (std.mem.eql(u8, act, "finish")) {
-        const text = stringField(obj, "text") orelse "";
-        return .{ .finish = .{ .event = null, .summary = if (text.len > 0) text else trimmed } };
-    }
-    if (std.mem.eql(u8, act, "emit") and has_hat) {
-        const event = stringField(obj, "event") orelse "";
-        const summary = stringField(obj, "summary") orelse event;
-        return .{ .finish = .{ .event = event, .summary = summary } };
-    }
-    if (std.mem.eql(u8, act, "question")) {
-        const text = stringField(obj, "text") orelse "";
-        return .{ .question = if (text.len > 0) text else trimmed };
-    }
-    if (std.mem.eql(u8, act, "progress")) {
-        const text = stringField(obj, "text") orelse "";
-        return .{ .progress = if (text.len > 0) text else trimmed };
-    }
-    if (std.mem.eql(u8, act, "split") and can_split) {
-        const tv = obj.get("tasks") orelse return null;
-        if (tv != .array or tv.array.items.len == 0 or tv.array.items.len > store_mod.max_children_per_split) return null;
-        const specs = try arena.alloc(ChildSpec, tv.array.items.len);
-        for (tv.array.items, specs) |item, *spec| {
-            if (item != .string or item.string.len == 0) return null;
-            spec.* = .{ .goal = item.string };
-        }
-        return .{ .split = specs };
-    }
-    return null;
-}
-
-fn stringField(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const val = obj.get(key) orelse return null;
-    return if (val == .string) val.string else null;
 }
