@@ -877,20 +877,46 @@ const Runtime = struct {
         try self.handleSubmitWithCommands(outcome);
     }
 
+    fn appendBusyCommandNotice(self: *Runtime, pending: []const u8, outcome: *LoopOutcome) error{OutOfMemory}!void {
+        const split_idx = std.mem.indexOfAny(u8, pending, " \t\r\n") orelse pending.len;
+        const cmd_token = pending[0..split_idx];
+        if (cmd_token.len > 1) {
+            const msg = try std.fmt.allocPrint(
+                self.allocator,
+                "Wait for the current turn to finish (or press Ctrl+C) before running {s}.",
+                .{cmd_token},
+            );
+            defer self.allocator.free(msg);
+            try self.app.appendNotice(msg);
+        } else {
+            try self.app.appendNotice("Wait for the current turn to finish (or press Ctrl+C) before running that command.");
+        }
+        outcome.dirty = true;
+    }
+
     fn handleSubmitWhileBusy(self: *Runtime, outcome: *LoopOutcome) !void {
         const pending = std.mem.trim(u8, self.app.pendingText(), " \t\r\n");
-        if (commands_mod.parse(pending)) |command| switch (command) {
-            .show_tools, .invalid_show_tools => return self.handleSubmitWithCommands(outcome),
-            else => {},
-        };
+        if (commands_mod.parse(pending)) |command| {
+            if (commands_mod.isSafeWhileBusy(command)) {
+                return self.handleSubmitWithCommands(outcome);
+            }
+        }
         if (self.worker.isAdvisoryTurn()) {
             if (try self.pollWorkerCompletion()) outcome.dirty = true;
-            if (self.worker.isBusy()) return;
+            if (self.worker.isBusy()) {
+                if (pending.len != 0 and pending[0] == '/') {
+                    try self.appendBusyCommandNotice(pending, outcome);
+                }
+                return;
+            }
             return self.handleSubmitWithCommands(outcome);
         }
         const is_skill_invoke = if (skills_mod.parseSkillCommand(pending)) |cmd| cmd == .invoke else false;
-        if ((pending.len == 0 and self.app.pendingImages().len == 0) or
-            (pending.len != 0 and pending[0] == '/' and !is_skill_invoke)) return;
+        if (pending.len == 0 and self.app.pendingImages().len == 0) return;
+        if (pending.len != 0 and pending[0] == '/' and !is_skill_invoke) {
+            try self.appendBusyCommandNotice(pending, outcome);
+            return;
+        }
 
         const raw_expanded = try self.app.expandPendingText(self.allocator);
         defer self.allocator.free(raw_expanded);
@@ -939,7 +965,7 @@ const Runtime = struct {
         defer self.allocator.free(submitted_snapshot);
         switch (try commands_mod.tryExecute(self.buildCommandContext(), submitted_snapshot)) {
             .handled => {
-                try self.refreshUserProfile();
+                if (!self.worker.isBusy()) try self.refreshUserProfile();
                 self.persistPromptHistory(std.mem.trim(u8, submitted_snapshot, " \t\r\n"));
                 outcome.dirty = true;
             },
@@ -1413,7 +1439,9 @@ const Runtime = struct {
             entries.deinit(allocator);
         }
         if (self.acp_client) |acp| {
-            try appendModelCatalog(allocator, &entries, "agy", try acp.listModels(allocator));
+            if (!self.worker.isBusy() or !self.session.use_acp) {
+                try appendModelCatalog(allocator, &entries, "agy", try acp.listModels(allocator));
+            }
         }
         const fresh = if (self.environ_map) |env| try self.loadFreshConfigOrNull(env) else null;
         defer if (fresh) |cfg| cfg.deinit(self.allocator);
@@ -3452,10 +3480,18 @@ test "Enter completes slash commands without bypassing busy-turn command rules" 
     _ = app.addPendingSlice("Start a turn");
     try std.testing.expect(try worker.start(runtime.io, &session, &app, runtime.provider));
     try std.testing.expect(worker.isBusy());
+    for ("/clr") |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try std.testing.expectEqualStrings("/clear ", app.pendingText());
+    try std.testing.expectEqualStrings(
+        "Wait for the current turn to finish (or press Ctrl+C) before running /clear.",
+        app.copyLatest().?,
+    );
+    app.clearPending();
     for ("/hlp") |byte| _ = try runtime.handleEvent(.{ .char = byte });
     try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
-    try std.testing.expectEqualStrings("/help ", app.pendingText());
-    app.clearPending();
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "/help") != null);
+    try std.testing.expectEqualStrings("", app.pendingText());
     for ("/shw-tls") |byte| _ = try runtime.handleEvent(.{ .char = byte });
     try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
     try std.testing.expectEqualStrings("Nested tool cards: on", app.copyLatest().?);
@@ -6215,4 +6251,124 @@ test "fresh-install Assistant in clean temp HOME creates state dir and runs dele
     defer done_git.deinit(allocator);
     try std.testing.expectEqualStrings("Git worktree task done.", done_git.outcome);
     try std.testing.expect(std.mem.indexOf(u8, done_git.worktree_path, "/.simplex/assistant/worktrees/") != null);
+}
+
+test "Runtime runs safe slash commands mid-turn while blocking idle-only commands with a busy notice" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Fake = struct {
+        started: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        scripted: *provider_mod.ScriptedChatProvider,
+
+        fn complete(
+            raw: *anyopaque,
+            alloc: std.mem.Allocator,
+            inner_io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.started.store(true, .release);
+            while (!self.release.load(.acquire)) std.Thread.yield() catch {};
+            return self.scripted.chatProvider().complete(alloc, inner_io, request);
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "test", &.{.{ .reply = "Foreground reply." }});
+    defer scripted.deinit();
+    var fake: Fake = .{ .scripted = &scripted };
+    var runner = assistant_runner_mod.AssistantRunner.initInMemory(allocator, io, .{ .workspace = tmp.dir });
+    defer runner.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.delegation_store = &runner.store;
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    defer fake.release.store(true, .release);
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime: Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .provider = .{ .ptr = &fake, .vtable = &.{ .complete = Fake.complete } },
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .assistant_runner = &runner,
+        .window = .{ .rows = 20, .cols = 80 },
+        .last_spinner_ms = 0,
+    };
+
+    _ = app.addPendingSlice("Work on the main request");
+    _ = try runtime.handleEvent(.submit);
+    try std.testing.expect(worker.isBusy());
+    while (!fake.started.load(.acquire)) std.Thread.yield() catch {};
+    const history_len_before = session.history.items.len;
+    try std.testing.expectEqual(@as(usize, 1), history_len_before);
+
+    _ = app.addPendingSlice("/delegate Audit error paths");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try std.testing.expectEqualStrings("", app.pendingText());
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Delegated [[delegation:") != null);
+    try std.testing.expect(worker.isBusy());
+    {
+        const snap = try runner.store.summarySnapshot();
+        defer snap.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), snap.requests.len);
+    }
+
+    _ = app.addPendingSlice("/work");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try std.testing.expectEqualStrings("", app.pendingText());
+    try std.testing.expect(app.hasOverlay());
+    try std.testing.expect(worker.isBusy());
+    _ = try runtime.handleEvent(.escape);
+    try std.testing.expect(!app.hasOverlay());
+
+    _ = app.addPendingSlice("/status");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try std.testing.expectEqualStrings("", app.pendingText());
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Provider:") != null);
+    try std.testing.expect(worker.isBusy());
+
+    _ = app.addPendingSlice("/help");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try std.testing.expectEqualStrings("", app.pendingText());
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "/delegate") != null);
+    try std.testing.expect(worker.isBusy());
+
+    const entries_before_clear = app.entryCount();
+    _ = app.addPendingSlice("/clear");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try std.testing.expectEqualStrings("/clear", app.pendingText());
+    try std.testing.expectEqual(history_len_before, session.history.items.len);
+    try std.testing.expectEqual(entries_before_clear + 1, app.entryCount());
+    try std.testing.expectEqualStrings(
+        "Wait for the current turn to finish (or press Ctrl+C) before running /clear.",
+        app.copyLatest().?,
+    );
+    try std.testing.expect(worker.isBusy());
+    app.clearPending();
+
+    _ = app.addPendingSlice("/new");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try std.testing.expectEqualStrings("/new", app.pendingText());
+    try std.testing.expectEqual(history_len_before, session.history.items.len);
+    try std.testing.expectEqualStrings(
+        "Wait for the current turn to finish (or press Ctrl+C) before running /new.",
+        app.copyLatest().?,
+    );
+    try std.testing.expect(worker.isBusy());
+    app.clearPending();
+
+    fake.release.store(true, .release);
+    try waitForRuntimeTurn(&runtime);
+    try std.testing.expect(!worker.isBusy());
+    try std.testing.expectEqual(@as(usize, 2), session.history.items.len);
+    try std.testing.expectEqualStrings("Foreground reply.", app.copyLatest().?);
 }

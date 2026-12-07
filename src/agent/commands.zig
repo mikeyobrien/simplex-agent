@@ -439,6 +439,71 @@ pub fn parse(input: []const u8) ?Command {
     };
 }
 
+fn isReadOnlySpaceArg(arg: []const u8) bool {
+    const trimmed = std.mem.trim(u8, arg, " \t\r\n");
+    return trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "list");
+}
+
+pub fn isSafeWhileBusy(command: Command) bool {
+    return switch (command) {
+        .help,
+        .status,
+        .layout,
+        .invalid_layout,
+        .tool_reasoning,
+        .invalid_tool_reasoning,
+        .reasoning,
+        .invalid_reasoning,
+        .show_tools,
+        .invalid_show_tools,
+        .quit,
+        .recall,
+        .stats,
+        .invalid_stats,
+        .models,
+        .spaces,
+        .delegate,
+        .work,
+        .open,
+        .wake,
+        .steer,
+        .answer,
+        .done,
+        .cancel,
+        => true,
+
+        .space => |arg| isReadOnlySpaceArg(arg),
+        .skills => |skill_cmd| switch (skill_cmd) {
+            .list => true,
+            .invoke => false,
+        },
+        .mcp => |action| switch (action) {
+            .status, .tools => true,
+            .refresh, .stop, .usage => false,
+        },
+        .config => |action| switch (action) {
+            .show => true,
+            .set, .unset, .usage => false,
+        },
+        .provider => |maybe_alias| maybe_alias == null,
+        .model => |maybe_model| maybe_model == null,
+        .effort => |arg| arg == .show,
+
+        .clear,
+        .new,
+        .login,
+        .acp_reset,
+        .acp_usage,
+        .learn,
+        .deepen,
+        .recap,
+        .handoff,
+        .invalid_effort,
+        .unknown,
+        => false,
+    };
+}
+
 fn parseMcpAction(arg: []const u8) McpAction {
     var it = std.mem.tokenizeAny(u8, arg, " \t");
     const first = it.next() orelse return .status;
@@ -1348,7 +1413,7 @@ fn executeSpaceCommand(ctx: Context, raw_arg: []const u8) error{OutOfMemory}!voi
         return;
     }
     const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
-    if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "list")) {
+    if (isReadOnlySpaceArg(trimmed)) {
         try executeSpacesCommand(ctx);
         return;
     }
@@ -3530,4 +3595,96 @@ test "slash /skill:<name> applies optional model and effort without mutating con
         else => return error.TestUnexpectedResult,
     }
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "could not use model") != null);
+}
+
+test "isSafeWhileBusy classifies display, read-only, assistant control, and idle-only commands" {
+    const safe_inputs = [_][]const u8{
+        "/help",
+        "/status",
+        "/layout",
+        "/layout calm",
+        "/layout bogus",
+        "/tool-cards",
+        "/tool-cards compact",
+        "/tool-cards bogus",
+        "/thinking",
+        "/thinking on",
+        "/thinking bogus",
+        "/show-tools",
+        "/show-tools off",
+        "/show-tools bogus",
+        "/quit",
+        "/recall recent",
+        "/stats",
+        "/stats global",
+        "/stats bogus",
+        "/models",
+        "/models claude",
+        "/spaces",
+        "/space",
+        "/space list",
+        "/space LIST",
+        "/skills",
+        "/skill",
+        "/skill list",
+        "/skill:list",
+        "/mcp",
+        "/mcp status",
+        "/mcp tools",
+        "/mcp tools demo",
+        "/config",
+        "/config show",
+        "/provider",
+        "/model",
+        "/effort",
+        "/delegate Audit error paths",
+        "/work",
+        "/open #1",
+        "/wake",
+        "/wake list",
+        "/wake 5m check build",
+        "/steer #1 stay focused",
+        "/answer #1 proceed",
+        "/done #1",
+        "/cancel #1",
+    };
+    for (safe_inputs) |input| {
+        const parsed = parse(input) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(isSafeWhileBusy(parsed));
+    }
+
+    const idle_only_inputs = [_][]const u8{
+        "/clear",
+        "/new",
+        "/login",
+        "/acp",
+        "/acp reset",
+        "/model openai/gpt-5",
+        "/provider openai",
+        "/effort high",
+        "/effort default",
+        "/effort bogus",
+        "/config set layout calm",
+        "/config unset model",
+        "/config bogus",
+        "/mcp refresh",
+        "/mcp stop",
+        "/mcp bogus",
+        "/space add /tmp/demo",
+        "/space rm demo",
+        "/space new demo",
+        "/space bogus",
+        "/skill deploy",
+        "/skill:deploy prod",
+        "/learn capture checklist",
+        "/deepen tighten prompt",
+        "/recap",
+        "/handoff continue tomorrow",
+        "/nonexistent",
+        "/",
+    };
+    for (idle_only_inputs) |input| {
+        const parsed = parse(input) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(!isSafeWhileBusy(parsed));
+    }
 }
