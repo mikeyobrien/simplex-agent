@@ -3,6 +3,48 @@ const std = @import("std");
 pub const max_instruction_bytes: usize = 32 * 1024;
 pub const max_user_profile_bytes: usize = 8 * 1024;
 
+pub const UserProfileSig = struct {
+    inode: std.Io.File.INode,
+    size: u64,
+    mtime_ns: i96,
+    ctime_ns: i96,
+};
+
+pub fn statUserProfile(io: std.Io, user_path: []const u8) ?UserProfileSig {
+    if (user_path.len == 0) return null;
+    const st = std.Io.Dir.cwd().statFile(io, user_path, .{}) catch return null;
+    if (st.kind != .file) return null;
+    return .{
+        .inode = st.inode,
+        .size = st.size,
+        .mtime_ns = st.mtime.nanoseconds,
+        .ctime_ns = st.ctime.nanoseconds,
+    };
+}
+
+pub fn formatUserProfile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    user_path: []const u8,
+    max_bytes: usize,
+) error{OutOfMemory}!?[]u8 {
+    if (user_path.len == 0 or max_bytes == 0) return null;
+    const raw = readFileCapped(allocator, io, user_path, max_bytes + 1) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    } orelse return null;
+    defer allocator.free(raw);
+
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+
+    const slice = if (trimmed.len > max_bytes)
+        truncateUtf8(trimmed, max_bytes)
+    else
+        trimmed;
+    return try std.fmt.allocPrint(allocator, "\n\n# User profile from {s}\n\n{s}", .{ user_path, slice });
+}
+
 pub const LoadedInstructions = struct {
     system_prompt: []u8,
     paths: [][]u8,
@@ -138,26 +180,10 @@ pub fn load(
     }
 
     if (options.user_file) |user_path| {
-        if (user_path.len > 0 and options.max_user_bytes > 0) {
-            const raw_user = readFileCapped(allocator, io, user_path, options.max_user_bytes + 1) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => null,
-            };
-            if (raw_user) |buf| {
-                defer allocator.free(buf);
-                const trimmed_user = std.mem.trim(u8, buf, " \t\r\n");
-                if (trimmed_user.len > 0) {
-                    const user_slice = if (trimmed_user.len > options.max_user_bytes)
-                        truncateUtf8(trimmed_user, options.max_user_bytes)
-                    else
-                        trimmed_user;
-                    try prompt.appendSlice(allocator, "\n\n# User profile from ");
-                    try prompt.appendSlice(allocator, user_path);
-                    try prompt.appendSlice(allocator, "\n\n");
-                    try prompt.appendSlice(allocator, user_slice);
-                    try loaded_paths.append(allocator, try allocator.dupe(u8, user_path));
-                }
-            }
+        if (try formatUserProfile(allocator, io, user_path, options.max_user_bytes)) |section| {
+            defer allocator.free(section);
+            try prompt.appendSlice(allocator, section);
+            try loaded_paths.append(allocator, try allocator.dupe(u8, user_path));
         }
     }
 

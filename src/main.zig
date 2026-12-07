@@ -207,6 +207,7 @@ const Runtime = struct {
     skills_override: ?skills_mod.DiscoverOptions = null,
     foreground_path: ?[]const u8 = null,
     assistant_dir_path: ?[]const u8 = null,
+    user_profile: ?*UserProfilePrompt = null,
     launch_cwd: ?[]const u8 = null,
     terminal: ?*Terminal = null,
     editor_cmd_override: ?[]const u8 = null,
@@ -860,6 +861,7 @@ const Runtime = struct {
         }
 
         _ = try self.worker.pollCompletion(self.session, self.app);
+        try self.refreshUserProfile();
         const started = if (skill_expanded) |model_text|
             try self.worker.startWithPrompt(self.io, self.session, self.app, self.provider, raw_expanded, model_text)
         else
@@ -875,6 +877,7 @@ const Runtime = struct {
         defer self.allocator.free(submitted_snapshot);
         switch (try commands_mod.tryExecute(self.buildCommandContext(), submitted_snapshot)) {
             .handled => {
+                try self.refreshUserProfile();
                 self.persistPromptHistory(std.mem.trim(u8, submitted_snapshot, " \t\r\n"));
                 outcome.dirty = true;
             },
@@ -886,6 +889,7 @@ const Runtime = struct {
             .prompt => |expanded| {
                 defer expanded.deinit(self.allocator);
                 if (try self.blockIfUnconfigured(outcome)) return;
+                try self.refreshUserProfile();
                 if (try self.worker.startWithPrompt(
                     self.io,
                     self.session,
@@ -900,6 +904,7 @@ const Runtime = struct {
             },
             .not_a_command => {
                 if (try self.blockIfUnconfigured(outcome)) return;
+                try self.refreshUserProfile();
                 if (try self.worker.start(self.io, self.session, self.app, self.provider)) {
                     self.persistPromptHistory(submitted_snapshot);
                     self.markTurnStarted(outcome);
@@ -1007,6 +1012,11 @@ const Runtime = struct {
                 self.markTurnStarted(outcome);
             }
         }
+    }
+
+    fn refreshUserProfile(self: *Runtime) error{OutOfMemory}!void {
+        const up = self.user_profile orelse return;
+        _ = try up.sync(self.allocator, self.io, self.session, self.acp_client);
     }
 
     fn refreshPlacesFromDisk(self: *Runtime) error{OutOfMemory}!void {
@@ -1534,6 +1544,86 @@ const StartupPrompts = struct {
     }
 };
 
+const UserProfilePrompt = struct {
+    base_native: []const u8,
+    base_acp: []const u8,
+    user_md_path: ?[]u8 = null,
+    initialized: bool = false,
+    last_sig: ?instructions_mod.UserProfileSig = null,
+    owned_native: ?[]u8 = null,
+    owned_acp: ?[]u8 = null,
+
+    fn init(allocator: std.mem.Allocator, assistant_dir_path: ?[]const u8, base_native: []const u8, base_acp: []const u8) error{OutOfMemory}!UserProfilePrompt {
+        const user_md_path = if (assistant_dir_path) |dir|
+            try std.fs.path.join(allocator, &.{ dir, "USER.md" })
+        else
+            null;
+        return .{
+            .base_native = base_native,
+            .base_acp = base_acp,
+            .user_md_path = user_md_path,
+        };
+    }
+
+    fn deinit(self: *UserProfilePrompt, allocator: std.mem.Allocator) void {
+        if (self.user_md_path) |p| allocator.free(p);
+        if (self.owned_native) |p| allocator.free(p);
+        if (self.owned_acp) |p| allocator.free(p);
+    }
+
+    fn currentNative(self: *const UserProfilePrompt) []const u8 {
+        return self.owned_native orelse self.base_native;
+    }
+
+    fn currentAcp(self: *const UserProfilePrompt) []const u8 {
+        return self.owned_acp orelse self.base_acp;
+    }
+
+    fn sync(
+        self: *UserProfilePrompt,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        session: ?*Session,
+        acp: ?*acp_client_mod.AcpClient,
+    ) error{OutOfMemory}!bool {
+        const path = self.user_md_path orelse return false;
+        const sig = instructions_mod.statUserProfile(io, path);
+        if (self.initialized and std.meta.eql(sig, self.last_sig)) return false;
+
+        const section = if (sig != null)
+            try instructions_mod.formatUserProfile(allocator, io, path, instructions_mod.max_user_profile_bytes)
+        else
+            null;
+        defer if (section) |s| allocator.free(s);
+
+        const next_native: ?[]u8 = if (section) |s|
+            try std.fmt.allocPrint(allocator, "{s}{s}", .{ self.base_native, s })
+        else
+            null;
+        errdefer if (next_native) |p| allocator.free(p);
+        const next_acp: ?[]u8 = if (section) |s|
+            try std.fmt.allocPrint(allocator, "{s}{s}", .{ self.base_acp, s })
+        else
+            null;
+        errdefer if (next_acp) |p| allocator.free(p);
+
+        const effective_acp = next_acp orelse self.base_acp;
+        if (acp) |client| {
+            try client.setSystemPromptAppend(effective_acp);
+        }
+        if (self.owned_native) |old| allocator.free(old);
+        if (self.owned_acp) |old| allocator.free(old);
+        self.owned_native = next_native;
+        self.owned_acp = next_acp;
+        self.last_sig = sig;
+        self.initialized = true;
+        if (session) |s| {
+            s.system_prompt = self.currentNative();
+        }
+        return true;
+    }
+};
+
 fn buildStartupPrompts(
     allocator: std.mem.Allocator,
     assistant_mode: bool,
@@ -1976,7 +2066,7 @@ pub fn main(init: std.process.Init) !u8 {
             io,
             assistant_runner_mod.foreground_system_prompt,
             global_dir,
-            assistant_dir_path,
+            null,
             foreground_path,
             configured_workspace_dir != null,
             init.environ_map,
@@ -2068,12 +2158,21 @@ pub fn main(init: std.process.Init) !u8 {
     );
     defer prompts.deinit(allocator);
 
+    var user_profile = try UserProfilePrompt.init(
+        allocator,
+        if (assistant_mode) assistant_dir_path else null,
+        prompts.native,
+        prompts.acp_append,
+    );
+    defer user_profile.deinit(allocator);
+    _ = try user_profile.sync(allocator, io, null, null);
+
     var acp_client = try acp_client_mod.AcpClient.init(allocator, io, .{
         .binary = init.environ_map.get("SIMPLEX_AGY_BIN") orelse "agy",
         .cwd = foreground_path,
         .host_environ = init.environ_map,
         .mcp_recall_exe = self_exe,
-        .system_prompt_append = prompts.acp_append,
+        .system_prompt_append = user_profile.currentAcp(),
         .ensure_agent_profile = true,
         .delegation_bridge = if (maybe_assistant_runner) |*runner| runner.foregroundBridge() else null,
         .config_observer = if (maybe_assistant_runner) |*runner| .{ .ctx = runner, .onApplied = assistant_runner_mod.AssistantRunner.publishAcpSelection } else null,
@@ -2098,7 +2197,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var session = Session.init(allocator);
     defer session.deinit();
-    session.system_prompt = prompts.native;
+    session.system_prompt = user_profile.currentNative();
     session.provider_name = initial_provider_name;
     session.model_name = initial_model_name;
     session.context_window_tokens = if (wants_agy) null else active_provider.max_context_tokens;
@@ -2199,6 +2298,7 @@ pub fn main(init: std.process.Init) !u8 {
             .instruction_paths = loaded_instructions.paths,
             .foreground_path = foreground_path,
             .assistant_dir_path = assistant_dir_path,
+            .user_profile = if (assistant_mode) &user_profile else null,
             .launch_cwd = cwd_path,
             .config_paths = loaded_config.paths,
             .config_store = &config_store,
@@ -5087,4 +5187,44 @@ test "Alt+Backspace deletes previous word in both normal and Assistant modes wit
     try std.testing.expect(outcome.dirty);
     try std.testing.expect(!app.isWorkOpen());
     try std.testing.expectEqualStrings("hello ", app.pendingText());
+}
+
+test "UserProfilePrompt hot-reloads USER.md only on change for Native and ACP without reallocating when unchanged" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "USER.md", .data = "Initial preference: short replies.\n" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var acp = try acp_client_mod.AcpClient.init(allocator, io, .{
+        .cwd = dir_path,
+        .system_prompt_append = "BASE_ACP",
+    });
+    defer acp.deinit();
+
+    var up = try UserProfilePrompt.init(allocator, dir_path, "BASE_NATIVE", "BASE_ACP");
+    defer up.deinit(allocator);
+
+    try std.testing.expect(try up.sync(allocator, io, &session, &acp));
+    const v1_ptr = session.system_prompt.?.ptr;
+    try std.testing.expect(std.mem.indexOf(u8, session.system_prompt.?, "Initial preference: short replies.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, acp.system_prompt_append.?, "Initial preference: short replies.") != null);
+
+    try std.testing.expect(!(try up.sync(allocator, io, &session, &acp)));
+    try std.testing.expectEqual(v1_ptr, session.system_prompt.?.ptr);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "USER.md", .data = "Updated preference: target linux-amd64 and use Zig 0.17.\n" });
+    try std.testing.expect(try up.sync(allocator, io, &session, &acp));
+    try std.testing.expect(std.mem.indexOf(u8, session.system_prompt.?, "Updated preference: target linux-amd64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, acp.system_prompt_append.?, "Updated preference: target linux-amd64") != null);
+
+    try tmp.dir.deleteFile(io, "USER.md");
+    try std.testing.expect(try up.sync(allocator, io, &session, &acp));
+    try std.testing.expectEqualStrings("BASE_NATIVE", session.system_prompt.?);
+    try std.testing.expectEqualStrings("BASE_ACP", acp.system_prompt_append.?);
 }
