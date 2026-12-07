@@ -1,4 +1,5 @@
 const std = @import("std");
+const daemon_hub = @import("daemon_hub.zig");
 const runner_mod = @import("runner.zig");
 const store_mod = @import("store.zig");
 const stdio_rpc = @import("../stdio_rpc.zig");
@@ -110,6 +111,17 @@ const ReadLineResult = union(enum) {
     io_error,
 };
 
+const FirstLineWithRemainder = union(enum) {
+    line: struct {
+        line: []u8,
+        remainder: []u8,
+    },
+    eof,
+    timed_out,
+    too_large,
+    io_error,
+};
+
 fn readBoundedLine(
     allocator: Allocator,
     io: Io,
@@ -118,6 +130,27 @@ fn readBoundedLine(
     timeout_ms: i64,
     stopping: ?*const std.atomic.Value(bool),
 ) Allocator.Error!ReadLineResult {
+    const res = try readFirstLineWithRemainder(allocator, io, fd, max_bytes, timeout_ms, stopping);
+    return switch (res) {
+        .line => |parts| blk: {
+            allocator.free(parts.remainder);
+            break :blk .{ .line = parts.line };
+        },
+        .eof => .eof,
+        .timed_out => .timed_out,
+        .too_large => .too_large,
+        .io_error => .io_error,
+    };
+}
+
+fn readFirstLineWithRemainder(
+    allocator: Allocator,
+    io: Io,
+    fd: std.posix.fd_t,
+    max_bytes: usize,
+    timeout_ms: i64,
+    stopping: ?*const std.atomic.Value(bool),
+) Allocator.Error!FirstLineWithRemainder {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     var chunk: [4096]u8 = undefined;
@@ -127,7 +160,9 @@ fn readBoundedLine(
         if (stopping) |flag| if (flag.load(.acquire)) return .eof;
         if (std.mem.indexOfScalar(u8, buf.items, '\n')) |nl| {
             const line = try allocator.dupe(u8, std.mem.trim(u8, buf.items[0..nl], " \t\r\n"));
-            return .{ .line = line };
+            errdefer allocator.free(line);
+            const remainder = try allocator.dupe(u8, buf.items[nl + 1 ..]);
+            return .{ .line = .{ .line = line, .remainder = remainder } };
         }
         const remaining = deadline_ms - std.Io.Clock.awake.now(io).toMilliseconds();
         if (remaining <= 0) return .timed_out;
@@ -150,7 +185,9 @@ fn readBoundedLine(
                 if (buf.items.len + nl <= max_bytes) {
                     try buf.appendSlice(allocator, chunk[0..nl]);
                     const line = try allocator.dupe(u8, std.mem.trim(u8, buf.items, " \t\r\n"));
-                    return .{ .line = line };
+                    errdefer allocator.free(line);
+                    const remainder = try allocator.dupe(u8, chunk[nl + 1 .. n]);
+                    return .{ .line = .{ .line = line, .remainder = remainder } };
                 }
             }
             return .too_large;
@@ -160,7 +197,9 @@ fn readBoundedLine(
 
     if (buf.items.len == 0) return .eof;
     const line = try allocator.dupe(u8, std.mem.trim(u8, buf.items, " \t\r\n"));
-    return .{ .line = line };
+    errdefer allocator.free(line);
+    const remainder = try allocator.dupe(u8, "");
+    return .{ .line = .{ .line = line, .remainder = remainder } };
 }
 
 fn writeBoundedBytes(io: Io, fd: std.posix.fd_t, bytes: []const u8, timeout_ms: i32) bool {
@@ -196,10 +235,27 @@ fn waitWritable(io: Io, fd: std.posix.fd_t, deadline_ms: i64) bool {
     }
 }
 
+const WorkJsonParts = struct {
+    counts_json: []u8,
+    jobs_json: []u8,
+
+    fn deinit(self: WorkJsonParts, allocator: Allocator) void {
+        allocator.free(self.counts_json);
+        allocator.free(self.jobs_json);
+    }
+};
+
+const DispatchOutcome = union(enum) {
+    reply: []u8,
+    reply_and_shutdown: []u8,
+    upgraded_subscriber,
+};
+
 pub const Server = struct {
     allocator: Allocator,
     io: Io,
     runner: *AssistantRunner,
+    hub: *daemon_hub.SurfaceHub,
     abs_path: []u8,
     listen_fd: std.posix.fd_t,
     wake: WakePipe,
@@ -234,6 +290,10 @@ pub const Server = struct {
         try chmodOwnerOnly(owned_abs);
         setNonBlocking(listener.socket.handle);
 
+        const dir_path = std.fs.path.dirname(owned_abs) orelse "";
+        const hub = try daemon_hub.SurfaceHub.start(allocator, io, dir_path);
+        errdefer hub.stop();
+
         const self = try allocator.create(Server);
         errdefer allocator.destroy(self);
 
@@ -241,11 +301,18 @@ pub const Server = struct {
             .allocator = allocator,
             .io = io,
             .runner = runner,
+            .hub = hub,
             .abs_path = owned_abs,
             .listen_fd = listener.socket.handle,
             .wake = WakePipe.init(),
         };
         errdefer self.wake.deinit();
+
+        self.hub.setInlineHandler(.{
+            .ctx = self,
+            .on_line = handleInlineSubscriberLine,
+        });
+        errdefer self.hub.setInlineHandler(null);
 
         self.thread = try std.Thread.spawn(.{}, serveLoop, .{self});
         return self;
@@ -255,6 +322,21 @@ pub const Server = struct {
         return self.abs_path;
     }
 
+    pub fn surfaceHub(self: *Server) *daemon_hub.SurfaceHub {
+        return self.hub;
+    }
+
+    pub fn setCallbacks(self: *Server, callbacks: daemon_hub.Callbacks) void {
+        self.hub.setCallbacks(callbacks);
+    }
+
+    pub fn notifyWorkUpdate(self: *Server) void {
+        if (self.hub.subscriberCount() == 0) return;
+        const parts = self.encodeWorkParts() catch return;
+        defer parts.deinit(self.allocator);
+        self.hub.publishWorkUpdate(parts.counts_json, parts.jobs_json) catch {};
+    }
+
     pub fn stop(self: *Server) void {
         self.stopping.store(true, .release);
         self.wake.notify();
@@ -262,6 +344,8 @@ pub const Server = struct {
             t.join();
             self.thread = null;
         }
+        self.hub.setInlineHandler(null);
+        self.hub.stop();
         self.wake.deinit();
         _ = std.c.close(self.listen_fd);
         unlinkPath(self.abs_path);
@@ -296,63 +380,287 @@ pub const Server = struct {
             const rc = std.c.accept(self.listen_fd, null, null);
             if (rc < 0) break;
             const client_fd: std.posix.fd_t = @intCast(rc);
-            defer _ = std.c.close(client_fd);
             setNonBlocking(client_fd);
             disableSigpipe(client_fd);
-            self.handleClient(client_fd);
+            const close_fd = self.handleClient(client_fd);
+            if (close_fd) _ = std.c.close(client_fd);
         }
     }
 
-    fn handleClient(self: *Server, client_fd: std.posix.fd_t) void {
-        const read_res = readBoundedLine(
+    fn handleClient(self: *Server, client_fd: std.posix.fd_t) bool {
+        const read_res = readFirstLineWithRemainder(
             self.allocator,
             self.io,
             client_fd,
             max_request_bytes,
             server_read_timeout_ms,
             &self.stopping,
-        ) catch return;
-        const resp_line = switch (read_res) {
-            .line => |line| blk: {
-                defer self.allocator.free(line);
-                break :blk self.dispatchLine(line) catch return;
+        ) catch return true;
+        const outcome: DispatchOutcome = switch (read_res) {
+            .line => |parts| blk: {
+                defer self.allocator.free(parts.line);
+                defer self.allocator.free(parts.remainder);
+                break :blk self.dispatchClientLine(client_fd, parts.line, parts.remainder) catch return true;
             },
-            .too_large => encodeError(self.allocator, "request_too_large", "Request exceeds maximum allowed size.") catch return,
-            .timed_out => encodeError(self.allocator, "read_timeout", "Timed out waiting for control request.") catch return,
-            .eof, .io_error => return,
+            .too_large => .{ .reply = encodeError(self.allocator, "request_too_large", "Request exceeds maximum allowed size.") catch return true },
+            .timed_out => .{ .reply = encodeError(self.allocator, "read_timeout", "Timed out waiting for control request.") catch return true },
+            .eof, .io_error => return true,
         };
-        defer self.allocator.free(resp_line);
-        _ = writeBoundedBytes(self.io, client_fd, resp_line, server_write_timeout_ms);
+        switch (outcome) {
+            .upgraded_subscriber => return false,
+            .reply => |resp_line| {
+                defer self.allocator.free(resp_line);
+                _ = writeBoundedBytes(self.io, client_fd, resp_line, server_write_timeout_ms);
+                return true;
+            },
+            .reply_and_shutdown => |resp_line| {
+                defer self.allocator.free(resp_line);
+                _ = writeBoundedBytes(self.io, client_fd, resp_line, server_write_timeout_ms);
+                self.hub.requestShutdown();
+                return true;
+            },
+        }
     }
 
-    fn dispatchLine(self: *Server, line: []const u8) Allocator.Error![]u8 {
+    fn handleInlineSubscriberLine(ctx: *anyopaque, subscriber_id: u64, default_client_id: []const u8, line: []const u8) void {
+        const self: *Server = @ptrCast(@alignCast(ctx));
+        if (line.len == 0 or self.stopping.load(.acquire)) return;
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const obj = parsed.value.object;
+        const op_val = obj.get("op") orelse return;
+        if (op_val != .string) return;
+        const op = op_val.string;
+
+        if (std.mem.eql(u8, op, "unsubscribe")) {
+            self.hub.evictSubscriber(subscriber_id);
+            return;
+        }
+        if (std.mem.eql(u8, op, "draft_update")) {
+            const resp = self.handleDraftUpdate(obj, default_client_id) catch return;
+            self.allocator.free(resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "submit")) {
+            const resp = self.handleSubmit(obj, default_client_id) catch return;
+            self.allocator.free(resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "cancel_turn")) {
+            const resp = self.handleCancelTurn(obj, default_client_id) catch return;
+            self.allocator.free(resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "shutdown")) {
+            self.hub.publishNotice("Assistant daemon shutting down.") catch {};
+            self.hub.requestShutdown();
+            return;
+        }
+    }
+
+    fn dispatchClientLine(
+        self: *Server,
+        client_fd: std.posix.fd_t,
+        line: []const u8,
+        remainder: []const u8,
+    ) Allocator.Error!DispatchOutcome {
         if (line.len == 0) {
-            return encodeError(self.allocator, "invalid_request", "Empty control request.");
+            return .{ .reply = try encodeError(self.allocator, "invalid_request", "Empty control request.") };
         }
         const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return encodeError(self.allocator, "invalid_json", "Control request must be valid JSON."),
+            else => return .{ .reply = try encodeError(self.allocator, "invalid_json", "Control request must be valid JSON.") },
         };
         defer parsed.deinit();
         if (parsed.value != .object) {
-            return encodeError(self.allocator, "invalid_request", "Control request must be a JSON object.");
+            return .{ .reply = try encodeError(self.allocator, "invalid_request", "Control request must be a JSON object.") };
         }
         const obj = parsed.value.object;
         const op_val = obj.get("op") orelse {
-            return encodeError(self.allocator, "invalid_request", "Missing required 'op' field.");
+            return .{ .reply = try encodeError(self.allocator, "invalid_request", "Missing required 'op' field.") };
         };
         if (op_val != .string) {
-            return encodeError(self.allocator, "invalid_request", "'op' must be a string.");
+            return .{ .reply = try encodeError(self.allocator, "invalid_request", "'op' must be a string.") };
         }
         const op = op_val.string;
-        if (std.mem.eql(u8, op, "status")) return self.handleStatus();
-        if (std.mem.eql(u8, op, "trigger")) return self.handleTrigger(obj);
-        if (std.mem.eql(u8, op, "approve")) return self.handleApprove(obj);
-        if (std.mem.eql(u8, op, "cancel")) return self.handleCancel(obj);
-        return encodeError(self.allocator, "unsupported_op", "Unsupported control operation. Supported operations: status, trigger, approve, cancel.");
+        if (std.mem.eql(u8, op, "subscribe")) return self.handleSubscribe(client_fd, obj, remainder);
+        if (std.mem.eql(u8, op, "status")) return .{ .reply = try self.handleStatus() };
+        if (std.mem.eql(u8, op, "trigger")) return .{ .reply = try self.handleTrigger(obj) };
+        if (std.mem.eql(u8, op, "approve")) return .{ .reply = try self.handleApprove(obj) };
+        if (std.mem.eql(u8, op, "cancel")) return .{ .reply = try self.handleCancel(obj) };
+        if (std.mem.eql(u8, op, "draft_update")) return .{ .reply = try self.handleDraftUpdate(obj, "") };
+        if (std.mem.eql(u8, op, "submit")) return .{ .reply = try self.handleSubmit(obj, "") };
+        if (std.mem.eql(u8, op, "cancel_turn")) return .{ .reply = try self.handleCancelTurn(obj, "") };
+        if (std.mem.eql(u8, op, "shutdown")) return self.handleShutdown();
+        return .{ .reply = try encodeError(
+            self.allocator,
+            "unsupported_op",
+            "Unsupported control operation. Supported operations: status, trigger, approve, cancel, subscribe, draft_update, submit, cancel_turn, shutdown.",
+        ) };
     }
 
-    fn handleStatus(self: *Server) Allocator.Error![]u8 {
+    fn handleSubscribe(
+        self: *Server,
+        client_fd: std.posix.fd_t,
+        obj: std.json.ObjectMap,
+        remainder: []const u8,
+    ) Allocator.Error!DispatchOutcome {
+        const client_id = parseOptionalString(obj, "client_id") catch {
+            return .{ .reply = try encodeError(self.allocator, "invalid_request", "subscribe 'client_id' must be a string without NUL bytes.") };
+        };
+        if (client_id) |cid| {
+            if (cid.len > daemon_hub.max_client_id_bytes) {
+                return .{ .reply = try encodeError(self.allocator, "invalid_request", "subscribe 'client_id' exceeds maximum length.") };
+            }
+        }
+        const work_parts = try self.encodeWorkParts();
+        defer work_parts.deinit(self.allocator);
+        const work_raw = try stdio_rpc.encodeJson(self.allocator, .{
+            .counts = stdio_rpc.RawJson{ .raw = work_parts.counts_json },
+            .jobs = stdio_rpc.RawJson{ .raw = work_parts.jobs_json },
+        });
+        defer self.allocator.free(work_raw);
+
+        _ = self.hub.addSubscriber(
+            client_fd,
+            client_id,
+            work_raw,
+            self.runner.isSchedulerOwner(),
+            remainder,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooManySubscribers => {
+                return .{ .reply = try encodeError(self.allocator, "too_many_subscribers", "Maximum attached surface limit reached.") };
+            },
+        };
+        return .upgraded_subscriber;
+    }
+
+    fn handleDraftUpdate(
+        self: *Server,
+        obj: std.json.ObjectMap,
+        default_client_id: []const u8,
+    ) Allocator.Error![]u8 {
+        const text_val = obj.get("text") orelse {
+            return encodeError(self.allocator, "invalid_request", "draft_update requires a string 'text'.");
+        };
+        if (text_val != .string or std.mem.indexOfScalar(u8, text_val.string, 0) != null) {
+            return encodeError(self.allocator, "invalid_request", "draft_update 'text' must be a string without NUL bytes.");
+        }
+        if (text_val.string.len > daemon_hub.max_draft_bytes) {
+            return encodeError(self.allocator, "invalid_request", "draft_update 'text' exceeds maximum allowed length.");
+        }
+
+        var cursor: ?usize = null;
+        if (obj.get("cursor")) |cv| {
+            if (cv != .null) {
+                if (cv != .integer or cv.integer < 0) {
+                    return encodeError(self.allocator, "invalid_request", "draft_update 'cursor' must be a non-negative integer.");
+                }
+                cursor = @intCast(cv.integer);
+            }
+        }
+
+        var base_rev: ?u64 = null;
+        if (obj.get("base_rev")) |rv| {
+            if (rv != .null) {
+                if (rv != .integer or rv.integer < 0) {
+                    return encodeError(self.allocator, "invalid_request", "draft_update 'base_rev' must be a non-negative integer.");
+                }
+                base_rev = @intCast(rv.integer);
+            }
+        }
+
+        const parsed_client = parseOptionalString(obj, "client_id") catch {
+            return encodeError(self.allocator, "invalid_request", "draft_update 'client_id' must be a string without NUL bytes.");
+        };
+        const client_id = parsed_client orelse default_client_id;
+        if (client_id.len > daemon_hub.max_client_id_bytes) {
+            return encodeError(self.allocator, "invalid_request", "draft_update 'client_id' exceeds maximum length.");
+        }
+
+        const updated = try self.hub.updateDraft(text_val.string, cursor, base_rev, client_id);
+        defer updated.deinit(self.allocator);
+
+        return stdio_rpc.encodeJsonLine(self.allocator, .{
+            .ok = true,
+            .op = "draft_update",
+            .accepted = updated.accepted,
+            .seq = updated.seq,
+            .rev = updated.rev,
+            .cursor = updated.cursor,
+            .text = updated.text,
+            .origin_client_id = updated.origin_client_id,
+        });
+    }
+
+    fn handleSubmit(
+        self: *Server,
+        obj: std.json.ObjectMap,
+        default_client_id: []const u8,
+    ) Allocator.Error![]u8 {
+        const text = getRequiredString(obj, "text") orelse {
+            return encodeError(self.allocator, "invalid_request", "submit requires a non-empty string 'text'.");
+        };
+        if (text.len > daemon_hub.max_draft_bytes) {
+            return encodeError(self.allocator, "invalid_request", "submit 'text' exceeds maximum allowed length.");
+        }
+        const parsed_client = parseOptionalString(obj, "client_id") catch {
+            return encodeError(self.allocator, "invalid_request", "submit 'client_id' must be a string without NUL bytes.");
+        };
+        const client_id = parsed_client orelse default_client_id;
+        if (client_id.len > daemon_hub.max_client_id_bytes) {
+            return encodeError(self.allocator, "invalid_request", "submit 'client_id' exceeds maximum length.");
+        }
+
+        const submitted = try self.hub.submit(text, client_id);
+        return stdio_rpc.encodeJsonLine(self.allocator, .{
+            .ok = true,
+            .op = "submit",
+            .accepted = submitted.accepted,
+            .seq = submitted.seq,
+            .draft_rev = submitted.draft_rev,
+            .entry_id = submitted.entry_id,
+        });
+    }
+
+    fn handleCancelTurn(
+        self: *Server,
+        obj: std.json.ObjectMap,
+        default_client_id: []const u8,
+    ) Allocator.Error![]u8 {
+        const parsed_client = parseOptionalString(obj, "client_id") catch {
+            return encodeError(self.allocator, "invalid_request", "cancel_turn 'client_id' must be a string without NUL bytes.");
+        };
+        const client_id = parsed_client orelse default_client_id;
+        if (client_id.len > daemon_hub.max_client_id_bytes) {
+            return encodeError(self.allocator, "invalid_request", "cancel_turn 'client_id' exceeds maximum length.");
+        }
+
+        const cancelled = try self.hub.cancelTurn(client_id);
+        return stdio_rpc.encodeJsonLine(self.allocator, .{
+            .ok = true,
+            .op = "cancel_turn",
+            .cancelled = cancelled.cancelled,
+            .busy = cancelled.busy,
+            .seq = cancelled.seq,
+        });
+    }
+
+    fn handleShutdown(self: *Server) Allocator.Error!DispatchOutcome {
+        self.hub.publishNotice("Assistant daemon shutting down.") catch {};
+        const info = self.hub.daemonInfo();
+        const line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+            .ok = true,
+            .op = "shutdown",
+            .pid = info.pid,
+            .epoch = info.epoch,
+        });
+        return .{ .reply_and_shutdown = line };
+    }
+
+    fn encodeWorkParts(self: *Server) Allocator.Error!WorkJsonParts {
         const snap = try self.runner.store.summarySnapshot();
         defer snap.deinit(self.runner.allocator);
         var proj = try self.runner.store.workProjection();
@@ -407,23 +715,36 @@ pub const Server = struct {
             };
         }
 
+        const counts_json = try stdio_rpc.encodeJson(self.allocator, .{
+            .outstanding = snap.counts.totalOutstanding(),
+            .scheduled = snap.counts.scheduled,
+            .needs_you = snap.counts.needs_you,
+            .ready = snap.counts.ready,
+            .running = snap.counts.running,
+            .waiting = snap.counts.waiting,
+            .queued = snap.counts.queued,
+            .paused = snap.counts.paused,
+            .contact_lost = snap.counts.contact_lost,
+            .failed = snap.counts.failed,
+        });
+        errdefer self.allocator.free(counts_json);
+        const jobs_json = try stdio_rpc.encodeJson(self.allocator, jobs);
+        return .{
+            .counts_json = counts_json,
+            .jobs_json = jobs_json,
+        };
+    }
+
+    fn handleStatus(self: *Server) Allocator.Error![]u8 {
+        const parts = try self.encodeWorkParts();
+        defer parts.deinit(self.allocator);
+
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
             .op = "status",
             .scheduler_owner = self.runner.isSchedulerOwner(),
-            .counts = .{
-                .outstanding = snap.counts.totalOutstanding(),
-                .scheduled = snap.counts.scheduled,
-                .needs_you = snap.counts.needs_you,
-                .ready = snap.counts.ready,
-                .running = snap.counts.running,
-                .waiting = snap.counts.waiting,
-                .queued = snap.counts.queued,
-                .paused = snap.counts.paused,
-                .contact_lost = snap.counts.contact_lost,
-                .failed = snap.counts.failed,
-            },
-            .jobs = jobs,
+            .counts = stdio_rpc.RawJson{ .raw = parts.counts_json },
+            .jobs = stdio_rpc.RawJson{ .raw = parts.jobs_json },
         });
     }
 
@@ -521,6 +842,8 @@ pub const Server = struct {
         const transcript = try self.runner.store.snapshotTranscript(created.id);
         defer if (transcript) |tr| tr.deinit(self.runner.allocator);
 
+        self.notifyWorkUpdate();
+
         const handle = try std.fmt.allocPrint(self.allocator, "#{d}", .{created.numeric_id});
         defer self.allocator.free(handle);
         return stdio_rpc.encodeJsonLine(self.allocator, .{
@@ -568,6 +891,8 @@ pub const Server = struct {
         };
         defer receipt.deinit(self.runner.allocator);
 
+        self.notifyWorkUpdate();
+
         const handle = try std.fmt.allocPrint(self.allocator, "#{d}", .{receipt.numeric_id});
         defer self.allocator.free(handle);
         return stdio_rpc.encodeJsonLine(self.allocator, .{
@@ -595,12 +920,102 @@ pub const Server = struct {
         };
         defer self.runner.allocator.free(update.id);
 
+        self.notifyWorkUpdate();
+
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
             .op = "cancel",
             .id = update.id,
             .state = @tagName(update.state),
         });
+    }
+};
+
+pub const Subscription = struct {
+    allocator: Allocator,
+    io: Io,
+    fd: std.posix.fd_t,
+    buf: std.ArrayList(u8) = .empty,
+
+    pub fn connect(
+        allocator: Allocator,
+        io: Io,
+        socket_path: []const u8,
+        client_id: ?[]const u8,
+    ) ClientError!Subscription {
+        const connect_path = try resolveSocketAddrPath(allocator, io, socket_path);
+        defer allocator.free(connect_path);
+        const addr = std.Io.net.UnixAddress.init(connect_path) catch |err| switch (err) {
+            error.NameTooLong => return error.NameTooLong,
+        };
+        const stream = addr.connect(io) catch return error.AssistantUnavailable;
+        const fd = stream.socket.handle;
+        errdefer _ = std.c.close(fd);
+        setNonBlocking(fd);
+        disableSigpipe(fd);
+
+        const req = try stdio_rpc.encodeJsonLine(allocator, .{
+            .op = "subscribe",
+            .client_id = client_id,
+        });
+        defer allocator.free(req);
+        if (!writeBoundedBytes(io, fd, req, @intCast(client_timeout_ms))) return error.TimedOut;
+
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .fd = fd,
+        };
+    }
+
+    pub fn nextEvent(self: *Subscription, timeout_ms: i64) ClientError![]u8 {
+        var chunk: [4096]u8 = undefined;
+        const deadline_ms = std.Io.Clock.awake.now(self.io).toMilliseconds() + timeout_ms;
+
+        while (true) {
+            if (std.mem.indexOfScalar(u8, self.buf.items, '\n')) |nl| {
+                const line = try self.allocator.dupe(u8, std.mem.trim(u8, self.buf.items[0..nl], " \t\r\n"));
+                const remaining = self.buf.items.len - (nl + 1);
+                if (remaining > 0) {
+                    std.mem.copyForwards(u8, self.buf.items[0..remaining], self.buf.items[nl + 1 ..]);
+                }
+                self.buf.items.len = remaining;
+                return line;
+            }
+            const remaining_ms = deadline_ms - std.Io.Clock.awake.now(self.io).toMilliseconds();
+            if (remaining_ms <= 0) return error.TimedOut;
+            const wait_ms: i32 = @intCast(@min(remaining_ms, 100));
+            var pfds = [1]std.posix.pollfd{.{
+                .fd = self.fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&pfds, wait_ms) catch 0;
+            if (ready == 0) continue;
+
+            const n = std.posix.read(self.fd, &chunk) catch |err| switch (err) {
+                error.WouldBlock => continue,
+                else => return error.ProtocolError,
+            };
+            if (n == 0) return error.ProtocolError;
+            if (self.buf.items.len + n > max_response_bytes) return error.ResponseTooLarge;
+            try self.buf.appendSlice(self.allocator, chunk[0..n]);
+        }
+    }
+
+    pub fn sendCommand(self: *Subscription, payload: anytype) ClientError!void {
+        const line = try stdio_rpc.encodeJsonLine(self.allocator, payload);
+        defer self.allocator.free(line);
+        if (line.len > max_request_bytes) return error.RequestTooLarge;
+        if (!writeBoundedBytes(self.io, self.fd, line, @intCast(client_timeout_ms))) return error.TimedOut;
+    }
+
+    pub fn close(self: *Subscription) void {
+        if (self.fd >= 0) {
+            _ = std.c.close(self.fd);
+            self.fd = -1;
+        }
+        self.buf.deinit(self.allocator);
     }
 };
 
@@ -748,6 +1163,13 @@ pub fn formatHumanResponse(allocator: Allocator, response_json: []const u8) Allo
         return .{
             .ok = true,
             .text = try std.fmt.allocPrint(allocator, "Cancelled {s} ({s})\n", .{ id, state }),
+        };
+    }
+    if (std.mem.eql(u8, op, "shutdown")) {
+        const pid = jsonIntOr(obj, "pid", 0);
+        return .{
+            .ok = true,
+            .text = try std.fmt.allocPrint(allocator, "Assistant daemon stopping (pid {d}).\n", .{pid}),
         };
     }
     return .{
@@ -1228,4 +1650,340 @@ test "control socket enforces message size bounds and rejects malformed JSON wit
     const follow_up = try sendRequest(allocator, io, sock_path, .{ .op = "status" });
     defer allocator.free(follow_up);
     try std.testing.expect(std.mem.indexOf(u8, follow_up, "\"ok\":true") != null);
+}
+
+test "daemon single-owner invariant rejects second scheduler daemon while preserving live owner socket" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var owner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer owner.deinit();
+    try std.testing.expect(owner.isSchedulerOwner());
+    try owner.startControlSocket();
+    const sock_path = owner.controlSocketPath().?;
+
+    const second = try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir });
+    try std.testing.expect(second == null);
+
+    const status_resp = try sendRequest(allocator, io, sock_path, .{ .op = "status" });
+    defer allocator.free(status_resp);
+    try std.testing.expect(std.mem.indexOf(u8, status_resp, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, status_resp, "\"scheduler_owner\":true") != null);
+}
+
+test "multi-surface subscribe mirrors snapshots, live drafts, submit, cancel_turn, and survives client disconnect" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const CallbackSpy = struct {
+        io: Io,
+        mutex: Io.Mutex = .init,
+        submitted: std.ArrayList(u8) = .empty,
+        submitted_by: std.ArrayList(u8) = .empty,
+        cancel_count: usize = 0,
+        shutdown_count: usize = 0,
+
+        fn deinit(self: *@This(), alloc: Allocator) void {
+            self.submitted.deinit(alloc);
+            self.submitted_by.deinit(alloc);
+        }
+
+        fn onSubmit(ctx: *anyopaque, prompt: []const u8, client_id: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.submitted.clearRetainingCapacity();
+            self.submitted.appendSlice(allocator, prompt) catch {};
+            self.submitted_by.clearRetainingCapacity();
+            self.submitted_by.appendSlice(allocator, client_id) catch {};
+            return true;
+        }
+
+        fn onCancel(ctx: *anyopaque, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.cancel_count += 1;
+            return true;
+        }
+
+        fn onShutdown(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.shutdown_count += 1;
+        }
+    };
+
+    var spy = CallbackSpy{ .io = io };
+    defer spy.deinit(allocator);
+
+    var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    runner.setDaemonCallbacks(.{
+        .ctx = &spy,
+        .on_submit = CallbackSpy.onSubmit,
+        .on_cancel_turn = CallbackSpy.onCancel,
+        .on_shutdown = CallbackSpy.onShutdown,
+    });
+    const hub = runner.surfaceHub().?;
+    try hub.setMetadata("openai/gpt-5", "high");
+    const sock_path = runner.controlSocketPath().?;
+
+    var client_a = try Subscription.connect(allocator, io, sock_path, "laptop-a");
+    var client_a_open = true;
+    defer if (client_a_open) client_a.close();
+
+    var client_b = try Subscription.connect(allocator, io, sock_path, "phone-b");
+    defer client_b.close();
+
+    {
+        const snap_a = try client_a.nextEvent(2000);
+        defer allocator.free(snap_a);
+        const parsed_a = try std.json.parseFromSlice(std.json.Value, allocator, snap_a, .{});
+        defer parsed_a.deinit();
+        const obj_a = parsed_a.value.object;
+        try std.testing.expectEqualStrings("snapshot", obj_a.get("type").?.string);
+        try std.testing.expectEqualStrings("openai/gpt-5", obj_a.get("model").?.string);
+        try std.testing.expectEqualStrings("high", obj_a.get("effort").?.string);
+        try std.testing.expect(obj_a.get("daemon").?.object.get("pid").?.integer > 0);
+        try std.testing.expect(obj_a.get("daemon").?.object.get("epoch").?.integer > 0);
+        try std.testing.expectEqual(@as(i64, 0), obj_a.get("draft").?.object.get("rev").?.integer);
+
+        const snap_b = try client_b.nextEvent(2000);
+        defer allocator.free(snap_b);
+        const parsed_b = try std.json.parseFromSlice(std.json.Value, allocator, snap_b, .{});
+        defer parsed_b.deinit();
+        try std.testing.expectEqualStrings("snapshot", parsed_b.value.object.get("type").?.string);
+    }
+
+    {
+        const draft_resp = try sendRequest(allocator, io, sock_path, .{
+            .op = "draft_update",
+            .text = "hello from laptop",
+            .cursor = 17,
+            .base_rev = 0,
+            .client_id = "laptop-a",
+        });
+        defer allocator.free(draft_resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, draft_resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        try std.testing.expect(parsed.value.object.get("accepted").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("rev").?.integer);
+    }
+
+    for ([_]*Subscription{ &client_a, &client_b }) |sub| {
+        const ev = try sub.nextEvent(2000);
+        defer allocator.free(ev);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, ev, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("draft_update", obj.get("type").?.string);
+        try std.testing.expectEqual(@as(i64, 1), obj.get("rev").?.integer);
+        try std.testing.expectEqualStrings("hello from laptop", obj.get("text").?.string);
+        try std.testing.expectEqualStrings("laptop-a", obj.get("origin_client_id").?.string);
+    }
+
+    {
+        const submit_resp = try sendRequest(allocator, io, sock_path, .{
+            .op = "submit",
+            .text = "hello from laptop",
+            .client_id = "phone-b",
+        });
+        defer allocator.free(submit_resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, submit_resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("draft_rev").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("entry_id").?.integer);
+    }
+
+    for ([_]*Subscription{ &client_a, &client_b }) |sub| {
+        const cleared_ev = try sub.nextEvent(2000);
+        defer allocator.free(cleared_ev);
+        const parsed_clear = try std.json.parseFromSlice(std.json.Value, allocator, cleared_ev, .{});
+        defer parsed_clear.deinit();
+        const clear_obj = parsed_clear.value.object;
+        try std.testing.expectEqualStrings("draft_update", clear_obj.get("type").?.string);
+        try std.testing.expectEqual(@as(i64, 2), clear_obj.get("rev").?.integer);
+        try std.testing.expectEqualStrings("", clear_obj.get("text").?.string);
+
+        const entry_ev = try sub.nextEvent(2000);
+        defer allocator.free(entry_ev);
+        const parsed_entry = try std.json.parseFromSlice(std.json.Value, allocator, entry_ev, .{});
+        defer parsed_entry.deinit();
+        const entry_obj = parsed_entry.value.object;
+        try std.testing.expectEqualStrings("entry_append", entry_obj.get("type").?.string);
+        const entry = entry_obj.get("entry").?.object;
+        try std.testing.expectEqualStrings("user", entry.get("role").?.string);
+        try std.testing.expectEqualStrings("hello from laptop", entry.get("text").?.string);
+    }
+
+    try std.testing.expectEqualStrings("hello from laptop", spy.submitted.items);
+    try std.testing.expectEqualStrings("phone-b", spy.submitted_by.items);
+
+    client_a.close();
+    client_a_open = false;
+
+    var waited_ms: usize = 0;
+    while (hub.subscriberCount() > 1 and waited_ms < 2000) : (waited_ms += 10) {
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(usize, 1), hub.subscriberCount());
+
+    try hub.setTurnState(true, "streaming");
+    {
+        const state_ev = try client_b.nextEvent(2000);
+        defer allocator.free(state_ev);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, state_ev, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("turn_state", parsed.value.object.get("type").?.string);
+        try std.testing.expect(parsed.value.object.get("busy").?.bool);
+    }
+
+    try hub.publishStreamDelta(.text, "streaming chunk", false);
+    {
+        const delta_ev = try client_b.nextEvent(2000);
+        defer allocator.free(delta_ev);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, delta_ev, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("stream_delta", parsed.value.object.get("type").?.string);
+        try std.testing.expectEqualStrings("streaming chunk", parsed.value.object.get("delta").?.string);
+    }
+
+    {
+        const cancel_resp = try sendRequest(allocator, io, sock_path, .{
+            .op = "cancel_turn",
+            .client_id = "phone-b",
+        });
+        defer allocator.free(cancel_resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, cancel_resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        try std.testing.expect(parsed.value.object.get("cancelled").?.bool);
+        try std.testing.expect(!parsed.value.object.get("busy").?.bool);
+        try std.testing.expectEqual(@as(usize, 1), spy.cancel_count);
+
+        const idle_ev = try client_b.nextEvent(2000);
+        defer allocator.free(idle_ev);
+        const parsed_idle = try std.json.parseFromSlice(std.json.Value, allocator, idle_ev, .{});
+        defer parsed_idle.deinit();
+        try std.testing.expectEqualStrings("turn_state", parsed_idle.value.object.get("type").?.string);
+        try std.testing.expect(!parsed_idle.value.object.get("busy").?.bool);
+    }
+
+    {
+        const stop_resp = try sendRequest(allocator, io, sock_path, .{ .op = "shutdown" });
+        defer allocator.free(stop_resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, stop_resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("shutdown", parsed.value.object.get("op").?.string);
+        try std.testing.expectEqual(@as(usize, 1), spy.shutdown_count);
+
+        const notice_ev = try client_b.nextEvent(2000);
+        defer allocator.free(notice_ev);
+        const parsed_notice = try std.json.parseFromSlice(std.json.Value, allocator, notice_ev, .{});
+        defer parsed_notice.deinit();
+        try std.testing.expectEqualStrings("notice", parsed_notice.value.object.get("type").?.string);
+    }
+}
+
+test "existing E3 status, trigger, approve, and cancel requests remain backward compatible alongside live subscribe streams" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const assistant_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+        .default_cwd = assistant_path,
+    })).?;
+    defer runner.deinit();
+
+    const needs_ref = try runner.store.createJob(.{
+        .title = "Release approval gate",
+        .goal = "Await human confirmation",
+        .cwd = assistant_path,
+        .isolation = .readonly,
+    });
+    defer needs_ref.deinit(allocator);
+    {
+        const claimed = (try runner.store.claimNextQueued()).?;
+        defer claimed.deinit(allocator);
+        try std.testing.expectEqual(store_mod.StepApplyResult.applied, try runner.store.applyStepOutcome(claimed.id, claimed.rev, .{
+            .question = "Ship release v1?",
+        }));
+    }
+
+    try runner.startControlSocket();
+    const sock_path = runner.controlSocketPath().?;
+
+    var sub = try Subscription.connect(allocator, io, sock_path, "observer-1");
+    defer sub.close();
+
+    const snap = try sub.nextEvent(2000);
+    defer allocator.free(snap);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "\"type\":\"snapshot\"") != null);
+
+    const status_resp = try sendRequest(allocator, io, sock_path, .{ .op = "status" });
+    defer allocator.free(status_resp);
+    const parsed_status = try std.json.parseFromSlice(std.json.Value, allocator, status_resp, .{});
+    defer parsed_status.deinit();
+    try std.testing.expect(parsed_status.value.object.get("ok").?.bool);
+    try std.testing.expectEqualStrings("status", parsed_status.value.object.get("op").?.string);
+    try std.testing.expectEqual(@as(i64, 1), parsed_status.value.object.get("counts").?.object.get("needs_you").?.integer);
+
+    const trigger_resp = try sendRequest(allocator, io, sock_path, .{
+        .op = "trigger",
+        .goal = "Inspect daemon logs",
+        .cwd = assistant_path,
+    });
+    defer allocator.free(trigger_resp);
+    const parsed_trigger = try std.json.parseFromSlice(std.json.Value, allocator, trigger_resp, .{});
+    defer parsed_trigger.deinit();
+    try std.testing.expect(parsed_trigger.value.object.get("ok").?.bool);
+    const trig_id = parsed_trigger.value.object.get("id").?.string;
+
+    const trig_work_ev = try sub.nextEvent(2000);
+    defer allocator.free(trig_work_ev);
+    try std.testing.expect(std.mem.indexOf(u8, trig_work_ev, "\"type\":\"work_update\"") != null);
+
+    const approve_resp = try sendRequest(allocator, io, sock_path, .{
+        .op = "approve",
+        .id = needs_ref.id,
+        .answer = "Ship it",
+        .rev = 0,
+    });
+    defer allocator.free(approve_resp);
+    const parsed_approve = try std.json.parseFromSlice(std.json.Value, allocator, approve_resp, .{});
+    defer parsed_approve.deinit();
+    try std.testing.expect(parsed_approve.value.object.get("ok").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), parsed_approve.value.object.get("rev").?.integer);
+
+    const approve_work_ev = try sub.nextEvent(2000);
+    defer allocator.free(approve_work_ev);
+    try std.testing.expect(std.mem.indexOf(u8, approve_work_ev, "\"type\":\"work_update\"") != null);
+
+    const cancel_resp = try sendRequest(allocator, io, sock_path, .{
+        .op = "cancel",
+        .id = trig_id,
+    });
+    defer allocator.free(cancel_resp);
+    const parsed_cancel = try std.json.parseFromSlice(std.json.Value, allocator, cancel_resp, .{});
+    defer parsed_cancel.deinit();
+    try std.testing.expect(parsed_cancel.value.object.get("ok").?.bool);
+    try std.testing.expectEqualStrings("failed", parsed_cancel.value.object.get("state").?.string);
+
+    const cancel_work_ev = try sub.nextEvent(2000);
+    defer allocator.free(cancel_work_ev);
+    try std.testing.expect(std.mem.indexOf(u8, cancel_work_ev, "\"type\":\"work_update\"") != null);
 }

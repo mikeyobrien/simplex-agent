@@ -10,6 +10,7 @@ const places_mod = @import("places.zig");
 const acp_worker = @import("acp_worker.zig");
 const concurrency = @import("concurrency.zig");
 const control_socket_mod = @import("control_socket.zig");
+const daemon_hub_mod = @import("daemon_hub.zig");
 const gates = @import("gates.zig");
 const worker_context = @import("worker_context.zig");
 const workflow_options = @import("workflow_options.zig");
@@ -473,6 +474,7 @@ pub const AssistantRunner = struct {
     wake_pipe: WakePipe,
     scheduler_pipe: WakePipe,
     scheduler_thread: ?std.Thread = null,
+    control_socket_mutex: Io.Mutex = .init,
     control_socket: ?*control_socket_mod.Server = null,
     shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workers_started: bool = false,
@@ -490,6 +492,13 @@ pub const AssistantRunner = struct {
         var opts = options;
         opts.assistant_dir = assistant_dir;
         return initWithStore(allocator, io, try Store.open(allocator, io, assistant_dir), opts);
+    }
+
+    pub fn initScheduler(allocator: Allocator, io: Io, assistant_dir: std.Io.Dir, options: RunnerOptions) !?AssistantRunner {
+        var opts = options;
+        opts.assistant_dir = assistant_dir;
+        const store = (try Store.openScheduler(allocator, io, assistant_dir)) orelse return null;
+        return initWithStore(allocator, io, store, opts);
     }
 
     pub fn initInMemory(allocator: Allocator, io: Io, opts: RunnerOptions) AssistantRunner {
@@ -780,6 +789,7 @@ pub const AssistantRunner = struct {
             if (version != seen_version) {
                 seen_version = version;
                 self.signalWake();
+                self.notifyControlSocketWorkUpdate();
             }
             const tick = self.tickWakes() catch null;
             const timeout_ms = if (tick) |result| blk: {
@@ -801,7 +811,15 @@ pub const AssistantRunner = struct {
         self.store.setSchedulerNotifyFd(-1);
     }
 
+    fn notifyControlSocketWorkUpdate(self: *AssistantRunner) void {
+        self.control_socket_mutex.lockUncancelable(self.io);
+        defer self.control_socket_mutex.unlock(self.io);
+        if (self.control_socket) |server| server.notifyWorkUpdate();
+    }
+
     pub fn startControlSocket(self: *AssistantRunner) !void {
+        self.control_socket_mutex.lockUncancelable(self.io);
+        defer self.control_socket_mutex.unlock(self.io);
         if (self.control_socket != null) return;
         if (!self.store.is_scheduler_owner) return;
         const dir = self.opts.assistant_dir orelse return;
@@ -809,12 +827,16 @@ pub const AssistantRunner = struct {
     }
 
     pub fn startControlSocketAtPath(self: *AssistantRunner, abs_path: []const u8) !void {
+        self.control_socket_mutex.lockUncancelable(self.io);
+        defer self.control_socket_mutex.unlock(self.io);
         if (self.control_socket != null) return;
         if (!self.store.is_scheduler_owner) return;
         self.control_socket = try control_socket_mod.Server.startAtPath(self.allocator, self.io, self, abs_path);
     }
 
     pub fn stopControlSocket(self: *AssistantRunner) void {
+        self.control_socket_mutex.lockUncancelable(self.io);
+        defer self.control_socket_mutex.unlock(self.io);
         if (self.control_socket) |server| {
             self.control_socket = null;
             server.stop();
@@ -823,6 +845,18 @@ pub const AssistantRunner = struct {
 
     pub fn controlSocketPath(self: *const AssistantRunner) ?[]const u8 {
         return if (self.control_socket) |server| server.socketPath() else null;
+    }
+
+    pub fn surfaceHub(self: *AssistantRunner) ?*daemon_hub_mod.SurfaceHub {
+        self.control_socket_mutex.lockUncancelable(self.io);
+        defer self.control_socket_mutex.unlock(self.io);
+        return if (self.control_socket) |server| server.surfaceHub() else null;
+    }
+
+    pub fn setDaemonCallbacks(self: *AssistantRunner, callbacks: daemon_hub_mod.Callbacks) void {
+        self.control_socket_mutex.lockUncancelable(self.io);
+        defer self.control_socket_mutex.unlock(self.io);
+        if (self.control_socket) |server| server.setCallbacks(callbacks);
     }
 
     pub fn startWorkers(self: *AssistantRunner) !void {
@@ -2383,6 +2417,7 @@ fn unavailableBoundaryMessage(allocator: Allocator, spec: store_mod.isolation.Bo
 
 test {
     std.testing.refAllDecls(control_socket_mod);
+    std.testing.refAllDecls(daemon_hub_mod);
     std.testing.refAllDecls(worker_context);
     std.testing.refAllDecls(ToolContext);
 }

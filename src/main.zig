@@ -1993,13 +1993,37 @@ fn runAssistantControlCommand(
             .op = "cancel",
             .id = flags.id.?,
         }),
+        .stop => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
+            .op = "shutdown",
+        }),
         .help => unreachable,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.AssistantUnavailable => {
+            if (flags.action == .stop) {
+                if (flags.json) {
+                    const line = try stdio_rpc_mod.encodeJsonLine(allocator, .{
+                        .ok = true,
+                        .op = "shutdown",
+                        .running = false,
+                        .message = "Assistant daemon is not running.",
+                    });
+                    defer allocator.free(line);
+                    try cli_mod.writeStdout(io, line);
+                } else {
+                    const msg = try std.fmt.allocPrint(
+                        allocator,
+                        "Assistant daemon is not running (control socket unavailable at {s}).\n",
+                        .{socket_path},
+                    );
+                    defer allocator.free(msg);
+                    try cli_mod.writeStdout(io, msg);
+                }
+                return 0;
+            }
             const msg = try std.fmt.allocPrint(
                 allocator,
-                "Assistant is not running (control socket unavailable at {s}). Start it with 'simplex-agent assistant'.",
+                "Assistant is not running (control socket unavailable at {s}). Start it with 'simplex-agent assistant' or 'simplex-agent assistant daemon'.",
                 .{socket_path},
             );
             defer allocator.free(msg);
@@ -2061,6 +2085,238 @@ fn runAssistantControlCommand(
     return 1;
 }
 
+var daemon_shutdown_write_fd = std.atomic.Value(std.posix.fd_t).init(-1);
+var daemon_signal_received = std.atomic.Value(bool).init(false);
+
+fn notifyDaemonShutdown(_: std.posix.SIG) callconv(.c) void {
+    daemon_signal_received.store(true, .release);
+    wake_pipe_mod.WakePipe.notifyFd(daemon_shutdown_write_fd.load(.monotonic));
+}
+
+const DaemonShutdownSignals = struct {
+    previous_int: std.posix.Sigaction,
+    previous_term: std.posix.Sigaction,
+
+    fn install(pipe: wake_pipe_mod.WakePipe) DaemonShutdownSignals {
+        daemon_signal_received.store(false, .release);
+        daemon_shutdown_write_fd.store(pipe.write_fd, .release);
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = notifyDaemonShutdown },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        var signals: DaemonShutdownSignals = undefined;
+        std.posix.sigaction(.INT, &action, &signals.previous_int);
+        std.posix.sigaction(.TERM, &action, &signals.previous_term);
+        return signals;
+    }
+
+    fn restore(self: DaemonShutdownSignals) void {
+        std.posix.sigaction(.INT, &self.previous_int, null);
+        std.posix.sigaction(.TERM, &self.previous_term, null);
+        daemon_shutdown_write_fd.store(-1, .release);
+    }
+};
+
+const DaemonLifecycle = struct {
+    shutdown_pipe: wake_pipe_mod.WakePipe,
+    shutdown_requested: std.atomic.Value(bool) = .init(false),
+
+    fn shouldStop(self: *const DaemonLifecycle) bool {
+        return self.shutdown_requested.load(.acquire) or daemon_signal_received.load(.acquire);
+    }
+
+    fn requestStop(self: *DaemonLifecycle) void {
+        self.shutdown_requested.store(true, .release);
+        self.shutdown_pipe.notify();
+    }
+
+    fn onSubmit(ctx: *anyopaque, prompt: []const u8, _: []const u8) bool {
+        const self: *DaemonLifecycle = @ptrCast(@alignCast(ctx));
+        const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
+        if (std.mem.eql(u8, trimmed, "/shutdown")) {
+            self.requestStop();
+        }
+        return true;
+    }
+
+    fn onCancelTurn(_: *anyopaque, _: []const u8) bool {
+        return false;
+    }
+
+    fn onShutdown(ctx: *anyopaque) void {
+        const self: *DaemonLifecycle = @ptrCast(@alignCast(ctx));
+        self.requestStop();
+    }
+};
+
+fn runAssistantDaemonCommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    flags: cli_mod.AssistantDaemonFlags,
+) !u8 {
+    if (flags.action == .help) {
+        try cli_mod.writeStdout(io, cli_mod.assistant_daemon_usage);
+        return 0;
+    }
+
+    const global_dir = try instructions_mod.resolveGlobalDir(allocator, environ_map);
+    defer if (global_dir) |path| allocator.free(path);
+
+    const loaded_config = config_mod.load(allocator, io, .{ .global_dir = global_dir }) catch |err| switch (err) {
+        error.InvalidMaxWorkers => {
+            try cli_mod.writeStderr(io, "Config max_workers must be a positive integer (including profile limits).\n");
+            return 1;
+        },
+        else => return err,
+    };
+    defer loaded_config.deinit(allocator);
+
+    const chat_flags: cli_mod.ChatFlags = .{
+        .assistant_dir = flags.assistant_dir,
+        .max_workers = flags.max_workers,
+        .model = flags.model,
+        .effort = flags.effort,
+        .region = flags.region,
+    };
+    const max_workers = cli_mod.resolveMaxWorkers(chat_flags, environ_map, &loaded_config) catch {
+        try cli_mod.writeStderr(io, "SIMPLEX_MAX_WORKERS must be a positive integer.\n");
+        return 1;
+    };
+    const model = cli_mod.resolveModel(chat_flags, environ_map, &loaded_config) catch {
+        try cli_mod.writeStderr(io, "SIMPLEX_MODEL must be a qualified provider/model reference.\n");
+        return 1;
+    };
+    const wants_agy = if (model) |ref| ref.provider == .agy else false;
+    const opts = cli_mod.resolveEffectiveOptions(chat_flags, environ_map, &loaded_config);
+
+    const auth_path = chatgpt_oauth_mod.resolveAuthPath(allocator, environ_map) catch null;
+    defer if (auth_path) |path| allocator.free(path);
+    const self_exe = std.process.executablePathAlloc(io, allocator) catch null;
+    defer if (self_exe) |path| allocator.free(path);
+
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = std.Io.Dir.cwd().realPath(io, &cwd_buf) catch 0;
+    const cwd_path: []const u8 = if (cwd_len > 0) cwd_buf[0..cwd_len] else ".";
+
+    const configured_workspace_dir = blk: {
+        const path = loaded_config.assistant_workspace orelse break :blk null;
+        if (openAbsoluteDir(io, path)) |dir| break :blk dir;
+        try printStderr(io, "assistant.workspace must name an accessible absolute directory: {s}\n", .{path});
+        return 1;
+    };
+    defer if (configured_workspace_dir) |dir| dir.close(io);
+
+    const assistant_dir = try assistant_store_mod.openControlDir(allocator, io, .cwd(), global_dir, opts.assistant_dir);
+    defer assistant_dir.close(io);
+    var assistant_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const assistant_dir_path = assistant_dir_buf[0..try assistant_dir.realPath(io, &assistant_dir_buf)];
+
+    const foreground_dir = configured_workspace_dir orelse assistant_dir;
+    var foreground_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const foreground_path = foreground_buf[0..try foreground_dir.realPath(io, &foreground_buf)];
+
+    var hooks_runner = try hooks_mod.Runner.init(allocator, io, loaded_config.hooks, .{
+        .environ_map = environ_map,
+        .default_cwd = foreground_path,
+    });
+    defer hooks_runner.deinit();
+
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, assistant_dir, .{
+        .hooks = &hooks_runner,
+        .acp_workers = if (self_exe) |exe| .{
+            .executable = exe,
+            .binary = environ_map.get("SIMPLEX_AGY_BIN") orelse "agy",
+        } else null,
+        .native_workers = .{
+            .environ_map = environ_map,
+            .global_dir = global_dir,
+            .auth_path = auth_path,
+            .region_override = flags.region,
+        },
+        .workspace = .cwd(),
+        .environ_map = environ_map,
+        .default_cwd = cwd_path,
+        .max_workers = max_workers,
+        .container_profiles = loaded_config.container_profiles,
+        .remote_profiles = loaded_config.remote_profiles,
+        .remotes = loaded_config.remotes,
+    })) orelse {
+        try printStderr(
+            io,
+            "Another Assistant or daemon already owns scheduler.lock in {s}. Use 'simplex-agent assistant status' or 'simplex-agent assistant stop'.\n",
+            .{assistant_dir_path},
+        );
+        return 1;
+    };
+    defer runner.deinit();
+
+    if (wants_agy) {
+        runner.useAcpSelection();
+    } else {
+        try runner.publishNativeSelection(model, opts.effort);
+    }
+
+    runner.startWorkers() catch |err| switch (err) {
+        error.WorkerPoolTooLarge, error.ThreadQuotaExceeded, error.SystemResources, error.OutOfMemory => {
+            try cli_mod.writeStderr(io, "Could not start the Assistant worker pool. Lower max_workers or reduce the number of profiles.\n");
+            return 1;
+        },
+        else => return err,
+    };
+
+    var lifecycle = DaemonLifecycle{
+        .shutdown_pipe = wake_pipe_mod.WakePipe.init(),
+    };
+    defer lifecycle.shutdown_pipe.deinit();
+
+    if (runner.surfaceHub()) |hub| {
+        const model_label = if (model) |ref|
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ @tagName(ref.provider), ref.model })
+        else
+            try allocator.dupe(u8, "default");
+        defer allocator.free(model_label);
+        try hub.setMetadata(model_label, opts.effort.name());
+    }
+    runner.setDaemonCallbacks(.{
+        .ctx = &lifecycle,
+        .on_submit = DaemonLifecycle.onSubmit,
+        .on_cancel_turn = DaemonLifecycle.onCancelTurn,
+        .on_shutdown = DaemonLifecycle.onShutdown,
+    });
+
+    const signals = DaemonShutdownSignals.install(lifecycle.shutdown_pipe);
+    defer signals.restore();
+
+    const sock_path = runner.controlSocketPath() orelse "";
+    try printStderr(io, "Simplex Assistant daemon listening on {s} (pid {d})\n", .{ sock_path, std.c.getpid() });
+
+    while (!lifecycle.shouldStop()) {
+        if (lifecycle.shutdown_pipe.readFd()) |fd| {
+            var pfds = [_]std.posix.pollfd{.{
+                .fd = fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&pfds, 250) catch 0;
+            if (ready > 0 and (pfds[0].revents & std.posix.POLL.IN) != 0) {
+                lifecycle.shutdown_pipe.drain();
+            }
+        } else {
+            io.sleep(.fromMilliseconds(50), .awake) catch {};
+        }
+    }
+
+    runner.stopControlSocket();
+    if (runner.shutdownForExit(1500)) {
+        runner.store.closeCleanly();
+        std.process.exit(0);
+    }
+    runner.store.closeCleanly();
+    return 0;
+}
+
 fn dispatchNonInteractiveCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2070,6 +2326,13 @@ fn dispatchNonInteractiveCommand(
 ) !?u8 {
     switch (command) {
         .chat, .assistant => return null,
+        .assistant_daemon => {
+            const flags = cli_mod.parseAssistantDaemonFlags(args[3..]) orelse {
+                try cli_mod.writeStderr(io, cli_mod.assistant_daemon_usage);
+                return 1;
+            };
+            return try runAssistantDaemonCommand(allocator, io, environ_map, flags);
+        },
         .assistant_control => {
             const flags = cli_mod.parseAssistantControlFlags(args[2..]) orelse {
                 try cli_mod.writeStderr(io, cli_mod.assistant_control_usage);

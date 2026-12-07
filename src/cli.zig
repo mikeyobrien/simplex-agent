@@ -28,6 +28,8 @@ const cli_help_text =
     \\  simplex-agent assistant trigger --goal <text> [--title <t>] [--space <slug>] [--source <name>] [--payload <text>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>]
+    \\  simplex-agent assistant stop [--assistant-dir <dir>] [--json]
     \\  simplex-agent wake --due [--assistant-dir <dir>]
     \\  simplex-agent wake install-timer [--assistant-dir <dir>] [--interval <seconds>] [--unit-dir <dir>]
     \\  simplex-agent wake uninstall-timer [--unit-dir <dir>]
@@ -237,6 +239,7 @@ pub fn loadOAuthConfig(environ_map: *const std.process.Environ.Map) chatgpt_oaut
 pub const CliCommand = enum {
     chat,
     assistant,
+    assistant_daemon,
     assistant_control,
     wake,
     space,
@@ -298,6 +301,7 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
     if (std.mem.eql(u8, first, "assistant")) {
         const rest = args[2..];
         if (rest.len == 1 and (hasFlag(rest, "--help") or hasFlag(rest, "-h"))) return .help;
+        if (rest.len >= 1 and std.mem.eql(u8, rest[0], "daemon")) return .assistant_daemon;
         if (rest.len >= 1 and isAssistantControlSubcommand(rest[0])) return .assistant_control;
         if (parseChatFlags(rest) != null) return .assistant;
         return if (hasInvalidMaxWorkersFlag(rest)) .invalid_max_workers else .invalid_assistant_args;
@@ -358,7 +362,58 @@ fn isAssistantControlSubcommand(sub: []const u8) bool {
     return std.mem.eql(u8, sub, "status") or
         std.mem.eql(u8, sub, "trigger") or
         std.mem.eql(u8, sub, "approve") or
-        std.mem.eql(u8, sub, "cancel");
+        std.mem.eql(u8, sub, "cancel") or
+        std.mem.eql(u8, sub, "stop");
+}
+
+pub const assistant_daemon_usage =
+    \\Usage:
+    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [-m|--model <provider/model>] [--effort <level>] [--region <region>]
+    \\
+;
+
+pub const AssistantDaemonFlags = struct {
+    action: enum { run, help } = .run,
+    assistant_dir: ?[]const u8 = null,
+    max_workers: ?usize = null,
+    model: ?[]const u8 = null,
+    effort: ?EffortFlag = null,
+    region: ?[]const u8 = null,
+};
+
+pub fn parseAssistantDaemonFlags(args: []const [:0]const u8) ?AssistantDaemonFlags {
+    var flags: AssistantDaemonFlags = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "help")) {
+            return .{ .action = .help };
+        } else if (consumeFlagValue(args, &i, "--assistant-dir")) |dir| {
+            if (flags.assistant_dir != null or !validDirectoryFlag(dir)) return null;
+            flags.assistant_dir = dir;
+        } else if (consumeFlagValue(args, &i, "--max-workers")) |raw| {
+            const parsed = config_mod.parseMaxWorkers(raw) orelse return null;
+            if (flags.max_workers != null) return null;
+            flags.max_workers = parsed;
+        } else if (consumeFlagValue(args, &i, "--model") orelse consumeFlagValue(args, &i, "-m")) |raw| {
+            if (flags.model != null or std.mem.trim(u8, raw, " \t\r\n").len == 0) return null;
+            flags.model = raw;
+        } else if (consumeFlagValue(args, &i, "--effort")) |raw| {
+            if (flags.effort != null) return null;
+            if (std.ascii.eqlIgnoreCase(raw, "default")) {
+                flags.effort = .default;
+            } else {
+                const eff = provider_mod.ReasoningEffort.parse(raw) orelse return null;
+                flags.effort = .{ .level = eff };
+            }
+        } else if (consumeFlagValue(args, &i, "--region")) |raw| {
+            if (flags.region != null or std.mem.trim(u8, raw, " \t\r\n").len == 0) return null;
+            flags.region = raw;
+        } else {
+            return null;
+        }
+    }
+    return flags;
 }
 
 pub const assistant_control_usage =
@@ -367,11 +422,12 @@ pub const assistant_control_usage =
     \\  simplex-agent assistant trigger --goal <text> [--title <t>] [--space <slug>] [--place <slug>] [--cwd <path>] [--source <name>] [--payload <text>] [--isolation <readonly|worktree>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant stop [--assistant-dir <dir>] [--json]
     \\
 ;
 
 pub const AssistantControlFlags = struct {
-    action: enum { status, trigger, approve, cancel, help },
+    action: enum { status, trigger, approve, cancel, stop, help },
     assistant_dir: ?[]const u8 = null,
     json: bool = false,
     goal: ?[]const u8 = null,
@@ -396,6 +452,7 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         .{ "trigger", .trigger },
         .{ "approve", .approve },
         .{ "cancel", .cancel },
+        .{ "stop", .stop },
     }).get(args[0]) orelse return null;
 
     var flags: AssistantControlFlags = .{ .action = action };
@@ -456,7 +513,7 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
     }
 
     switch (flags.action) {
-        .status, .help => {},
+        .status, .stop, .help => {},
         .trigger => if (flags.goal == null) return null,
         .approve => if (flags.id == null or flags.answer == null) return null,
         .cancel => if (flags.id == null) return null,
@@ -1557,7 +1614,7 @@ pub fn runAuthCommand(
                 try writeStdout(io, "ChatGPT OAuth: not signed in. Run `simplex-agent login`.\n");
             }
         },
-        .chat, .assistant, .assistant_control, .wake, .space, .invalid_assistant_args, .invalid_max_workers, .config, .mcp_serve, .version, .help => unreachable,
+        .chat, .assistant, .assistant_daemon, .assistant_control, .wake, .space, .invalid_assistant_args, .invalid_max_workers, .config, .mcp_serve, .version, .help => unreachable,
     }
 }
 
@@ -1945,4 +2002,21 @@ test "parseCliCommand and parseAssistantControlFlags route assistant control sub
 
     const missing_goal = [_][:0]const u8{ "trigger", "--space", "backend" };
     try std.testing.expect(parseAssistantControlFlags(&missing_goal) == null);
+}
+
+test "parses assistant daemon and stop subcommands cleanly" {
+    try std.testing.expectEqual(CliCommand.assistant_daemon, parseCliCommand(&.{ "simplex-agent", "assistant", "daemon" }));
+    try std.testing.expectEqual(CliCommand.assistant_daemon, parseCliCommand(&.{ "simplex-agent", "assistant", "daemon", "--assistant-dir", "/tmp/a", "--max-workers", "4" }));
+    const dflags = parseAssistantDaemonFlags(&.{ "--assistant-dir", "/tmp/a", "--max-workers", "4", "--model", "openai/gpt-5", "--effort", "high" }).?;
+    try std.testing.expectEqualStrings("/tmp/a", dflags.assistant_dir.?);
+    try std.testing.expectEqual(@as(usize, 4), dflags.max_workers.?);
+    try std.testing.expectEqualStrings("openai/gpt-5", dflags.model.?);
+    try std.testing.expect(parseAssistantDaemonFlags(&.{ "--max-workers", "0" }) == null);
+    try std.testing.expect(parseAssistantDaemonFlags(&.{"--unknown"}) == null);
+
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&.{ "simplex-agent", "assistant", "stop" }));
+    const sflags = parseAssistantControlFlags(&.{ "stop", "--assistant-dir", "/tmp/a", "--json" }).?;
+    try std.testing.expectEqual(@as(@FieldType(AssistantControlFlags, "action"), .stop), sflags.action);
+    try std.testing.expectEqualStrings("/tmp/a", sflags.assistant_dir.?);
+    try std.testing.expect(sflags.json);
 }
