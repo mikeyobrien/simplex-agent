@@ -154,7 +154,7 @@ pub const Layout = struct {
 };
 
 pub const PendingInputs = struct {
-    parked: usize = 0,
+    queued: usize = 0,
     handoffs: usize = 0,
 };
 
@@ -2392,9 +2392,12 @@ pub const App = struct {
         var status_buf: [48]u8 = undefined;
         const status_with_elapsed = if (self.assistant_mode) status_word else std.fmt.bufPrint(&status_buf, "{s} ({s})", .{ status_word, elapsed }) catch status_word;
 
-        var parked_buf: [40]u8 = undefined;
-        const parked = if (self.pending_inputs.parked > 0)
-            std.fmt.bufPrint(&parked_buf, " · {d} parked", .{self.pending_inputs.parked}) catch unreachable
+        var queued_buf: [48]u8 = undefined;
+        const queued = if (self.pending_inputs.queued > 0)
+            std.fmt.bufPrint(&queued_buf, " · {d} follow-up{s}", .{
+                self.pending_inputs.queued,
+                if (self.pending_inputs.queued == 1) "" else "s",
+            }) catch unreachable
         else
             "";
         var handoff_buf: [48]u8 = undefined;
@@ -2409,7 +2412,7 @@ pub const App = struct {
 
         if (below > 0) {
             const full_label = std.fmt.bufPrint(&label_buf, "{s} {s}{s}{s} · ↓ {d} more", .{
-                spinner, status_with_elapsed, parked, handoffs, below,
+                spinner, status_with_elapsed, queued, handoffs, below,
             }) catch unreachable;
             if (fitsLabeledSeparator(cols, full_label)) {
                 return self.renderLabeledSeparator(cols, full_label, true);
@@ -2423,16 +2426,16 @@ pub const App = struct {
             }
         }
 
-        if (parked.len > 0 or handoffs.len > 0) {
+        if (queued.len > 0 or handoffs.len > 0) {
             for ([_][]const u8{ status_with_elapsed, status_word }) |status| {
-                const label = std.fmt.bufPrint(&label_buf, "{s} {s}{s}{s}", .{ spinner, status, parked, handoffs }) catch unreachable;
+                const label = std.fmt.bufPrint(&label_buf, "{s} {s}{s}{s}", .{ spinner, status, queued, handoffs }) catch unreachable;
                 if (fitsLabeledSeparator(cols, label)) {
                     return self.renderLabeledSeparator(cols, label, true);
                 }
             }
         }
-        if (parked.len > 0 and handoffs.len > 0) {
-            for ([_][]const u8{ parked, handoffs }) |suffix| {
+        if (queued.len > 0 and handoffs.len > 0) {
+            for ([_][]const u8{ queued, handoffs }) |suffix| {
                 const label = std.fmt.bufPrint(&label_buf, "{s} {s}{s}", .{ spinner, status_word, suffix }) catch unreachable;
                 if (fitsLabeledSeparator(cols, label)) {
                     return self.renderLabeledSeparator(cols, label, true);
@@ -4636,7 +4639,7 @@ test "sent handoff renders a green transcript band with the Assistant glyph and 
     try std.testing.expectEqualStrings(label, app.rowText(window, app.frameGeometry(window).layout.first_message_row));
 }
 
-test "busy separator keeps queued handoffs distinct from parked follow-ups" {
+test "busy separator keeps queued handoffs distinct from queued follow-ups" {
     var app = App.init(std.testing.allocator);
     defer app.deinit();
     app.setBusy(true);
@@ -4644,11 +4647,11 @@ test "busy separator keeps queued handoffs distinct from parked follow-ups" {
     app.pending_inputs = .{ .handoffs = 1 };
     const handoff_only = app.separatorLine(80);
     try std.testing.expect(std.mem.indexOf(u8, handoff_only, "1 handoff queued") != null);
-    try std.testing.expect(std.mem.indexOf(u8, handoff_only, "parked") == null);
+    try std.testing.expect(std.mem.indexOf(u8, handoff_only, "follow-up") == null);
 
-    app.pending_inputs = .{ .parked = 1, .handoffs = 2 };
+    app.pending_inputs = .{ .queued = 1, .handoffs = 2 };
     const mixed = app.separatorLine(80);
-    try std.testing.expect(std.mem.indexOf(u8, mixed, "1 parked · 2 handoffs queued") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mixed, "1 follow-up · 2 handoffs queued") != null);
 }
 
 test "inserts a blank row between user message and assistant response" {

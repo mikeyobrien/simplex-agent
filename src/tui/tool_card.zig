@@ -135,7 +135,6 @@ pub const ToolCard = struct {
 
 pub fn toolGlyph(name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, "bash")) return "$";
-    if (std.mem.eql(u8, name, "park")) return "◈";
     if (std.mem.eql(u8, name, "recall")) return "?";
     if (std.mem.eql(u8, name, "mcp")) return "◇";
     if (std.mem.eql(u8, name, "codemode")) return "λ";

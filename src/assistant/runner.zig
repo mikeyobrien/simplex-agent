@@ -1740,7 +1740,7 @@ pub const AssistantRunner = struct {
                 self.signalWake();
             }
 
-            const wire = try turn_policy.prepareWireMessages(self.allocator, system_prompt, &messages);
+            const wire = try turn_policy.prepareWireMessages(self.allocator, system_prompt, &messages, turn_policy.proactiveCompactBytesForModel(snap.model_name));
             defer self.allocator.free(wire);
 
             const step_effort = snap.reasoning_effort;

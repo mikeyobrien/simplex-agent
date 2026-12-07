@@ -648,34 +648,10 @@ fn formatMcpToolTitle(
             }
             return allocator.dupe(u8, "recall recent");
         }
-        if (std.mem.eql(u8, tl, "park")) {
-            return formatMcpParkTitle(allocator, ao);
-        }
     }
     if (std.mem.eql(u8, tl, "codemode")) return allocator.dupe(u8, "codemode");
-    if (std.mem.eql(u8, tl, "park")) return allocator.dupe(u8, "park");
     if (std.ascii.eqlIgnoreCase(srv, "simplex")) return allocator.dupe(u8, tl);
     return std.fmt.allocPrint(allocator, "{s}.{s}", .{ srv, tl });
-}
-
-fn formatMcpParkTitle(allocator: Allocator, ao: std.json.ObjectMap) error{OutOfMemory}![]u8 {
-    const action = getStringField(ao, "action") orelse "add";
-    if (std.ascii.eqlIgnoreCase(action, "clear")) {
-        if (ao.get("id")) |id_v| {
-            if (id_v == .integer and id_v.integer >= 0) {
-                return std.fmt.allocPrint(allocator, "park clear #{d}", .{id_v.integer});
-            }
-        }
-        return allocator.dupe(u8, "park clear all");
-    }
-    if (std.ascii.eqlIgnoreCase(action, "list")) {
-        return allocator.dupe(u8, "park list");
-    }
-    if (getStringField(ao, "message")) |m| {
-        const trimmed = std.mem.trim(u8, m, " \t\r\n");
-        if (trimmed.len > 0) return std.fmt.allocPrint(allocator, "park: {s}", .{trimmed});
-    }
-    return allocator.dupe(u8, "park");
 }
 
 fn formatMcpToolCommand(
@@ -992,16 +968,6 @@ test "parseIncomingLine normalizes call_mcp_tool for codemode and recall and bui
     try std.testing.expectEqualStrings("simplex.recall_search", rc_ev.name);
     try std.testing.expectEqualStrings("mcp", rc_ev.kind);
     try std.testing.expectEqualStrings("recall \"ECONNRESET\"", rc_ev.title);
-
-    const pk_line =
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"tc3","name":"call_mcp_tool","kind":"execute","status":"completed","title":"MCP Tool park","rawInput":{"ServerName":"simplex","ToolName":"park","Arguments":{"action":"add","message":"check logs"}}}}}
-    ;
-    const pk_msg = try parseIncomingLine(allocator, pk_line);
-    defer pk_msg.deinit(allocator);
-    const pk_ev = pk_msg.session_update.tool_call;
-    try std.testing.expectEqualStrings("simplex.park", pk_ev.name);
-    try std.testing.expectEqualStrings("mcp", pk_ev.kind);
-    try std.testing.expectEqualStrings("park: check logs", pk_ev.title);
 
     const rt_line =
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"tc4","name":"call_mcp_tool","kind":"execute","status":"completed","title":"MCP Tool recall_read_turn","rawInput":{"ServerName":"simplex","ToolName":"recall_read_turn","Arguments":{"session_id":"s1","turn_id":42}}}}}

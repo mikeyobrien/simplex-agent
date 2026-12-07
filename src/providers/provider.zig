@@ -518,7 +518,7 @@ pub fn isContextOverflowError(detail: []const u8) bool {
     return false;
 }
 
-fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+pub fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (needle.len > haystack.len) return false;
     var i: usize = 0;

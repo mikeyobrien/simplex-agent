@@ -34,8 +34,6 @@ const TurnError = chat_mod.TurnError;
 const UiUpdate = chat_mod.UiUpdate;
 const WakePipe = wake_pipe_mod.WakePipe;
 
-const max_parking_nudges = chat_mod.max_parking_nudges;
-const parking_limit_message = chat_mod.parking_limit_message;
 const log_write_message = chat_mod.log_write_message;
 const validateAndRecordCallIds = chat_mod.validateAndRecordCallIds;
 const freeUsedCallIds = chat_mod.freeUsedCallIds;
@@ -88,6 +86,8 @@ const ActiveTurn = struct {
     system_prompt: ?[]const u8,
     tools: []const ToolDefinition,
     provider_name: ?[]const u8 = null,
+    proactive_compact_bytes: usize = turn_policy.proactiveCompactBytes(null),
+    has_explicit_compact_budget: bool = false,
     reasoning_effort: ?provider_mod.ReasoningEffort = null,
     max_steps: ?usize = null,
     environ_map: ?*const std.process.Environ.Map = null,
@@ -106,7 +106,6 @@ const ActiveTurn = struct {
     has_initial_user: bool = true,
     scheduled_wake: bool = false,
     owned_system_prompt: ?[]u8 = null,
-    model_parked_count: usize = 0,
     notify_write_fd: std.posix.fd_t,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -386,20 +385,13 @@ const ActiveTurn = struct {
     }
 
     fn publishPendingInputsLocked(self: *ActiveTurn) void {
-        var counts = app_mod.PendingInputs{ .parked = self.model_parked_count };
+        var counts = app_mod.PendingInputs{};
         for (self.inbox.items) |input| switch (input) {
-            .user => counts.parked += 1,
+            .user => counts.queued += 1,
             .ready => counts.handoffs += 1,
         };
         self.ui_updates.append(self.allocator, .{ .pending_inputs = counts }) catch return;
         WakePipe.notifyFd(self.notify_write_fd);
-    }
-
-    pub fn setModelParkedCount(self: *ActiveTurn, count: usize) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.model_parked_count = count;
-        self.publishPendingInputsLocked();
     }
 
     pub fn popInbox(self: *ActiveTurn, users_only: bool) ?InboxInput {
@@ -593,35 +585,6 @@ const ActiveTurn = struct {
         try working.append(self.allocator, message);
     }
 
-    fn executeParkCall(
-        self: *ActiveTurn,
-        working: *std.ArrayList(OwnedMessage),
-        parking_lot: *tools_mod.ParkingLot,
-        call: ToolCall,
-        reply: ?event_log.Offset,
-    ) TurnError!void {
-        if (self.cancelled.load(.acquire)) return error.Cancelled;
-
-        const journal = try self.startToolExecution(call, reply);
-
-        const exec = try tools_mod.executeParkToolCall(
-            self.allocator,
-            self.io,
-            call,
-            &self.cancelled,
-            parking_lot,
-            journal,
-        );
-        defer exec.deinit(self.allocator);
-
-        self.setModelParkedCount(parking_lot.count());
-
-        const done_card = try tools_mod.makeFinishedCard(self.allocator, call, exec);
-        if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
-
-        try self.appendToolResultMessage(working, call, exec.output_json, null);
-    }
-
     pub fn recordReply(self: *ActiveTurn, response: ChatResponse, elapsed_ms: u64, ttft_ms: ?u64, is_final: bool) TurnError!?event_log.Offset {
         const journal = self.journal orelse return null;
         const calls = try self.allocator.alloc(event_log.ToolCall, response.tool_calls.len);
@@ -753,7 +716,6 @@ const ActiveTurn = struct {
         working: *std.ArrayList(OwnedMessage),
         calls: []const ToolCall,
         reply: ?event_log.Offset,
-        parking_lot: *tools_mod.ParkingLot,
         loop_guard: *LoopGuard,
     ) TurnError!GuardAction {
         const first_call = calls[0];
@@ -767,12 +729,7 @@ const ActiveTurn = struct {
             return action;
         }
 
-        if (std.mem.eql(u8, first_call.name, "codemode")) {
-            return self.executeCodemodeCall(working, first_call, reply, loop_guard);
-        }
-
-        try self.executeParkCall(working, parking_lot, first_call, reply);
-        return .none;
+        return self.executeCodemodeCall(working, first_call, reply, loop_guard);
     }
 
     fn makeNoticeResponse(self: *const ActiveTurn, model_name: []const u8, text: []const u8) error{OutOfMemory}!ChatResponse {
@@ -783,10 +740,6 @@ const ActiveTurn = struct {
             .model = model_copy,
             .text = text_copy,
         };
-    }
-
-    pub fn makeParkingLimitResponse(self: *const ActiveTurn, model_name: []const u8) error{OutOfMemory}!ChatResponse {
-        return self.makeNoticeResponse(model_name, parking_limit_message);
     }
 
     fn requestNativeReply(self: *ActiveTurn, wire: []const Message) ChatProvider.Error!ChatResponse {
@@ -824,38 +777,22 @@ const ActiveTurn = struct {
         self: *ActiveTurn,
         working: *std.ArrayList(OwnedMessage),
         kind: NativeReplyKind,
-        has_parked_items: bool,
         inbox_waiting: bool,
-        parking_lot: *tools_mod.ParkingLot,
         loop_guard: *LoopGuard,
         empty_reply_retries: *usize,
-        parking_nudges: *usize,
-    ) TurnError!bool {
+    ) TurnError!void {
         if (kind == .retry_empty) empty_reply_retries.* += 1;
         if (inbox_waiting) {
             _ = try self.drainInboxAndReset(working, loop_guard, empty_reply_retries);
         }
-        if (kind == .retry_empty) {
-            if (!inbox_waiting and empty_reply_retries.* == 2) {
-                const nudge = try self.allocator.dupe(u8, turn_policy.empty_reply_nudge_text);
-                try self.appendWorkingPrompt(working, nudge);
-            }
-            return true;
+        if (kind == .retry_empty and !inbox_waiting and empty_reply_retries.* == 2) {
+            const nudge = try self.allocator.dupe(u8, turn_policy.empty_reply_nudge_text);
+            try self.appendWorkingPrompt(working, nudge);
         }
-        if (has_parked_items) {
-            parking_nudges.* += 1;
-            if (parking_nudges.* > max_parking_nudges) return false;
-            const reminder = try parking_lot.formatUnfinishedPrompt(self.allocator);
-            try self.appendWorkingPrompt(working, reminder);
-        }
-        return true;
     }
 
     fn runLoop(self: *ActiveTurn, model_calls: *usize) TurnError!ChatResponse {
         if (self.acp) |acp| return self.runAcpLoop(acp, model_calls);
-
-        var parking_lot = tools_mod.ParkingLot{};
-        defer parking_lot.deinit(self.allocator);
 
         var working: std.ArrayList(OwnedMessage) = .empty;
         defer {
@@ -869,7 +806,8 @@ const ActiveTurn = struct {
         var loop_guard: LoopGuard = .{};
         var overflow_compactions: usize = 0;
         var empty_reply_retries: usize = 0;
-        var parking_nudges: usize = 0;
+        var compact_threshold_bytes = self.proactive_compact_bytes;
+        var has_known_compact_budget = self.has_explicit_compact_budget;
         var used_call_ids: std.StringHashMapUnmanaged(void) = .empty;
         defer freeUsedCallIds(self.allocator, &used_call_ids);
 
@@ -887,7 +825,7 @@ const ActiveTurn = struct {
                 }
             }
 
-            const wire = try turn_policy.prepareWireMessages(self.allocator, self.system_prompt, &working);
+            const wire = try turn_policy.prepareWireMessages(self.allocator, self.system_prompt, &working, compact_threshold_bytes);
             defer self.allocator.free(wire);
             const call_started = self.beginModelCall(model_calls);
 
@@ -908,8 +846,14 @@ const ActiveTurn = struct {
             defer if (!keep_response) response.deinit(self.allocator);
             if (self.cancelled.load(.acquire)) return error.Cancelled;
 
-            const has_parked_items = parking_lot.count() > 0;
-            const kind = NativeReplyKind.classify(response, has_parked_items, empty_reply_retries);
+            if (!has_known_compact_budget) {
+                if (turn_policy.modelContextWindowTokens(response.model)) |tokens| {
+                    compact_threshold_bytes = turn_policy.proactiveCompactBytes(tokens);
+                    has_known_compact_budget = true;
+                }
+            }
+
+            const kind = NativeReplyKind.classify(response, empty_reply_retries);
             if (kind == .tool_calls and self.scheduled_wake) {
                 return self.makeNoticeResponse(response.model, "Scheduled wake requested tool use. Review the handoff and approve any follow-up in a direct prompt.");
             }
@@ -918,7 +862,7 @@ const ActiveTurn = struct {
             }
 
             const is_final = switch (kind) {
-                .prose, .empty => !has_parked_items and self.tryBeginCloseIfInboxEmpty(),
+                .prose, .empty => self.tryBeginCloseIfInboxEmpty(),
                 .tool_calls, .retry_empty => false,
             };
             const inbox_waiting = !is_final and self.hasPendingInbox();
@@ -929,7 +873,6 @@ const ActiveTurn = struct {
             }
 
             if (kind == .tool_calls) {
-                parking_nudges = 0;
                 empty_reply_retries = 0;
             }
             try self.flushInterimReasoning(response.reasoning);
@@ -938,25 +881,19 @@ const ActiveTurn = struct {
                 try self.appendAssistantReply(&working, response);
             }
             if (kind == .tool_calls) {
-                const action = try self.dispatchToolReply(&working, response.tool_calls, reply, &parking_lot, &loop_guard);
+                const action = try self.dispatchToolReply(&working, response.tool_calls, reply, &loop_guard);
                 if (action.abortMessage()) |message| return self.makeNoticeResponse(response.model, message);
                 continue;
             }
 
-            const should_continue = try self.applyNonToolContinuation(
+            try self.applyNonToolContinuation(
                 &working,
                 kind,
-                has_parked_items,
                 inbox_waiting,
-                &parking_lot,
                 &loop_guard,
                 &empty_reply_retries,
-                &parking_nudges,
             );
-            if (!should_continue) break;
         }
-
-        return self.makeParkingLimitResponse("simplex");
     }
 
     fn freeAcceptedHandoffs(self: *ActiveTurn) void {
@@ -1135,6 +1072,7 @@ pub const TurnWorker = struct {
         const turn = try self.allocator.create(ActiveTurn);
         errdefer self.allocator.destroy(turn);
 
+        const resolved_context_tokens = session.context_window_tokens orelse turn_policy.modelContextWindowTokens(session.model_name);
         turn.* = .{
             .allocator = self.allocator,
             .io = io,
@@ -1143,6 +1081,8 @@ pub const TurnWorker = struct {
             .owned_system_prompt = system_prompt,
             .tools = if (scheduled) &.{} else session.tools,
             .provider_name = session.provider_name,
+            .proactive_compact_bytes = turn_policy.proactiveCompactBytes(resolved_context_tokens),
+            .has_explicit_compact_budget = resolved_context_tokens != null,
             .reasoning_effort = session.reasoning_effort,
             .max_steps = session.max_steps,
             .environ_map = session.environ_map,
@@ -1696,9 +1636,9 @@ test "the worker returns the final answer after more than sixteen consecutive to
     var steps: [tool_count + 1]Scripted.Step = undefined;
     inline for (0..tool_count) |i| {
         calls[i] = .{.{
-            .id = std.fmt.comptimePrint("park_{d}", .{i}),
-            .name = "park",
-            .arguments = "{\"reasoning\":\"check the parking lot\",\"action\":\"list\"}",
+            .id = std.fmt.comptimePrint("cm_{d}", .{i}),
+            .name = "codemode",
+            .arguments = std.fmt.comptimePrint("{{\"reasoning\":\"step {d}\",\"code\":\"return {d};\"}}", .{ i, i }),
         }};
         steps[i] = .{ .tool_calls = .{ .text = "", .tool_calls = &calls[i] } };
     }
@@ -1711,7 +1651,7 @@ test "the worker returns the final answer after more than sixteen consecutive to
     var session = Session.init(allocator);
     defer session.deinit();
 
-    typeText(&app, "Check the parking lot repeatedly");
+    typeText(&app, "Run 17 sequential tool checks");
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
     try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
@@ -1721,7 +1661,7 @@ test "the worker returns the final answer after more than sixteen consecutive to
     const final_request = fake.recordedMessages(tool_count);
     const last_result = final_request[final_request.len - 1];
     try std.testing.expectEqual(Role.tool, last_result.role);
-    try std.testing.expect(std.mem.indexOf(u8, last_result.content, "\"items\":[]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last_result.content, "16") != null);
     try std.testing.expectEqualStrings("Completed all tool checks.", app.copyLatest().?);
 }
 
@@ -1894,103 +1834,6 @@ test "streaming turn shows Thinking during reasoning deltas and switches back to
     try std.testing.expectEqual(app_mod.EntryKind.turn_summary, app.entries.items[3].kind);
 }
 
-test "parking lot blocker sends an invisible nudge not shown in transcript or stored in history" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-
-    const ParkNudgeProvider = struct {
-        step: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-        saw_nudge: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-
-        fn complete(
-            ctx: *anyopaque,
-            alloc: std.mem.Allocator,
-            _: std.Io,
-            request: provider_mod.ChatRequest,
-        ) ChatProvider.Error!ChatResponse {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            const idx = self.step.fetchAdd(1, .acq_rel);
-            if (idx == 0) {
-                const calls = try alloc.alloc(ToolCall, 1);
-                calls[0] = .{
-                    .id = try alloc.dupe(u8, "call_park_1"),
-                    .name = try alloc.dupe(u8, "park"),
-                    .arguments = try alloc.dupe(u8, "{\"reasoning\":\"park follow-up\",\"action\":\"add\",\"message\":\"check logs\"}"),
-                };
-                return .{
-                    .model = try alloc.dupe(u8, "gpt-6.2-sol"),
-                    .text = try alloc.dupe(u8, ""),
-                    .tool_calls = calls,
-                };
-            }
-            if (idx == 1) {
-                return .{
-                    .model = try alloc.dupe(u8, "gpt-6.2-sol"),
-                    .text = try alloc.dupe(u8, "Main task done."),
-                };
-            }
-            if (idx == 2) {
-                if (request.messages.len > 0 and std.mem.indexOf(u8, request.messages[request.messages.len - 1].content, "#1: check logs") != null) {
-                    self.saw_nudge.store(true, .release);
-                }
-                const calls = try alloc.alloc(ToolCall, 1);
-                calls[0] = .{
-                    .id = try alloc.dupe(u8, "call_clear_1"),
-                    .name = try alloc.dupe(u8, "park"),
-                    .arguments = try alloc.dupe(u8, "{\"reasoning\":\"done with parked item\",\"action\":\"clear\",\"id\":1}"),
-                };
-                return .{
-                    .model = try alloc.dupe(u8, "gpt-6.2-sol"),
-                    .text = try alloc.dupe(u8, ""),
-                    .tool_calls = calls,
-                };
-            }
-            return .{
-                .model = try alloc.dupe(u8, "gpt-6.2-sol"),
-                .text = try alloc.dupe(u8, "Checked logs too."),
-            };
-        }
-
-        const vtable = ChatProvider.VTable{ .complete = complete };
-
-        fn chatProvider(self: *@This()) ChatProvider {
-            return .{ .ptr = self, .vtable = &vtable };
-        }
-    };
-
-    var fake = ParkNudgeProvider{};
-    var app = App.init(allocator);
-    defer app.deinit();
-    var session = Session.init(allocator);
-    defer session.deinit();
-    var worker = TurnWorker.init(allocator);
-    defer worker.deinit();
-
-    typeText(&app, "finish task and check logs");
-    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
-
-    var poll_fds = [1]std.posix.pollfd{.{
-        .fd = worker.wakeFd().?,
-        .events = std.posix.POLL.IN,
-        .revents = 0,
-    }};
-    while (worker.isBusy()) {
-        _ = try std.posix.poll(&poll_fds, 1000);
-        _ = try worker.pollCompletion(&session, &app);
-    }
-
-    try std.testing.expectEqual(@as(usize, 4), fake.step.load(.acquire));
-    try std.testing.expect(fake.saw_nudge.load(.acquire));
-    try std.testing.expectEqualStrings("Checked logs too.", app.copyLatest().?);
-
-    for (app.entries.items) |entry| {
-        try std.testing.expect(std.mem.indexOf(u8, entry.text, "The parking lot still has") == null);
-    }
-    for (session.history.items) |msg| {
-        try std.testing.expect(std.mem.indexOf(u8, msg.contentSlice(), "The parking lot still has") == null);
-    }
-}
-
 test "codemode loop correlates failing diagnostic by call ID, applies correction, and persists full execution chain" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -2029,11 +1872,10 @@ test "codemode loop correlates failing diagnostic by call ID, applies correction
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
 
-    try std.testing.expectEqual(@as(usize, 2), session.tools.len);
+    try std.testing.expectEqual(@as(usize, 1), session.tools.len);
     try std.testing.expectEqualStrings("codemode", session.tools[0].name);
-    try std.testing.expectEqualStrings("park", session.tools[1].name);
-    try std.testing.expect(std.mem.indexOf(u8, tools_mod.default_system_prompt, "AGENTS.md") != null);
-    try std.testing.expect(std.mem.indexOf(u8, tools_mod.default_system_prompt, "reach for it early and often") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_mod.default_system_prompt, "AGENTS.md") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_mod.default_system_prompt, "recall") != null);
 
     const sid = blk: {
         var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
@@ -2165,7 +2007,7 @@ test "malformed, unknown, batched, and reused codemode calls never start a scrip
     try std.testing.expectEqual(Role.tool, batch_results[1].role);
     try std.testing.expectEqualStrings("batch_b", batch_results[1].tool_call_id.?);
     try std.testing.expectEqualStrings(
-        "{\"error\":\"batched tool calls are not allowed; call codemode or park at most once per reply\"}",
+        "{\"error\":\"batched tool calls are not allowed; call codemode at most once per reply\"}",
         batch_results[1].content,
     );
 
@@ -2696,7 +2538,7 @@ test {
     _ = acp_turn;
 }
 
-test "ACP mid-turn message steers concurrently, supports simplex.park with live badge, and blocks turn end until cleared" {
+test "ACP mid-turn follow-up message steers concurrently and completes cleanly without park" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2706,9 +2548,9 @@ test "ACP mid-turn message steers concurrently, supports simplex.park with live 
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
 
-    const steer_park_acp_py =
-        \\import json, os, queue, sys, threading
-        \\sid = "steer-park-1"
+    const steer_acp_py =
+        \\import json, queue, sys, threading
+        \\sid = "steer-1"
         \\entered = sys.argv[1]
         \\q = queue.Queue()
         \\def reader():
@@ -2741,21 +2583,12 @@ test "ACP mid-turn message steers concurrently, supports simplex.park with live 
         \\            steer_txt = steer_msg["params"]["prompt"][0]["text"]
         \\            emit({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
         \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","name":"run_command","kind":"execute","status":"completed","title":"echo step1","rawOutput":{"stdout":"step1\n"}}}})
-        \\            park_out = json.dumps({"ok":True,"action":"add","id":1,"parked_count":1,"items":[{"id":1,"message":steer_txt}]})
-        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call","toolCallId":"t2","name":"call_mcp_tool","kind":"execute","status":"in_progress","title":"MCP Tool park","rawInput":{"ServerName":"simplex","ToolName":"park","Arguments":{"action":"add","message":steer_txt,"reasoning":"Park follow-up"}}}}})
-        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call_update","toolCallId":"t2","name":"call_mcp_tool","kind":"execute","status":"completed","title":"MCP Tool park","rawInput":{"ServerName":"simplex","ToolName":"park","Arguments":{"action":"add","message":steer_txt,"reasoning":"Park follow-up"}},"rawOutput":park_out}}})
-        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Step 1 finished."}}}})
+        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Handled follow-up: " + steer_txt}}}})
         \\            emit({"jsonrpc":"2.0","id":steer_id,"result":{"stopReason":"end_turn"}})
-        \\        elif "The parking lot still has" in txt:
-        \\            clear_out = json.dumps({"ok":True,"action":"clear","id":1,"cleared":1,"parked_count":0,"items":[]})
-        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call","toolCallId":"t3","name":"call_mcp_tool","kind":"execute","status":"in_progress","title":"MCP Tool park","rawInput":{"ServerName":"simplex","ToolName":"park","Arguments":{"action":"clear","id":1,"reasoning":"Clear parked follow-up"}}}}})
-        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call_update","toolCallId":"t3","name":"call_mcp_tool","kind":"execute","status":"completed","title":"MCP Tool park","rawInput":{"ServerName":"simplex","ToolName":"park","Arguments":{"action":"clear","id":1,"reasoning":"Clear parked follow-up"}},"rawOutput":clear_out}}})
-        \\            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Handled parked follow-up."}}}})
-        \\            emit({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
     ;
-    try tmp.dir.writeFile(io, .{ .sub_path = "steer_park_acp.py", .data = steer_park_acp_py });
+    try tmp.dir.writeFile(io, .{ .sub_path = "steer_acp.py", .data = steer_acp_py });
 
-    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "steer_park_acp.py" });
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "steer_acp.py" });
     defer allocator.free(script_path);
     const entered_path = try std.fs.path.join(allocator, &.{ dir_path, "entered" });
     defer allocator.free(entered_path);
@@ -2805,7 +2638,6 @@ test "ACP mid-turn message steers concurrently, supports simplex.park with live 
 
     try std.testing.expect(try worker.enqueueUserMessage("also check logs"));
 
-    var saw_parked = false;
     var poll_fds = [1]std.posix.pollfd{.{
         .fd = worker.wakeFd().?,
         .events = std.posix.POLL.IN,
@@ -2814,60 +2646,67 @@ test "ACP mid-turn message steers concurrently, supports simplex.park with live 
     while (worker.isBusy()) {
         _ = try std.posix.poll(&poll_fds, 1000);
         _ = try worker.pollCompletion(&session, &app);
-        if (app.pending_inputs.parked > 0) saw_parked = true;
     }
 
-    try std.testing.expect(saw_parked);
-    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.parked);
-    try std.testing.expectEqualStrings("Handled parked follow-up.", app.copyLatest().?);
-
-    var saw_park_card = false;
-    for (0..app.entryCount()) |i| {
-        const txt = app.entryText(i);
-        try std.testing.expect(std.mem.indexOf(u8, txt, "The parking lot still has") == null);
-        if (app.entries.items[i].tool_card) |card| {
-            if (std.mem.eql(u8, card.tool_name, "park")) saw_park_card = true;
-        }
-    }
-    try std.testing.expect(saw_park_card);
-
-    for (session.history.items) |msg| {
-        try std.testing.expect(std.mem.indexOf(u8, msg.contentSlice(), "The parking lot still has") == null);
-    }
+    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.queued);
+    try std.testing.expectEqualStrings("Handled follow-up: also check logs", app.copyLatest().?);
 }
 
-test "Native codemode turn supports park alongside codemode, updates parked badge, and blocks turn end until cleared" {
+test "Native mid-turn follow-up message queues cleanly, updates badge, and is delivered without park" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    const Scripted = provider_mod.ScriptedChatProvider;
-    const park_add = [_]Scripted.ScriptedToolCall{.{
-        .id = "park_1",
-        .name = "park",
-        .arguments = "{\"reasoning\":\"Defer follow-up check\",\"action\":\"add\",\"message\":\"verify version\"}",
-    }};
-    const run_cm = [_]Scripted.ScriptedToolCall{.{
-        .id = "cm_1",
-        .name = "codemode",
-        .arguments = "{\"reasoning\":\"Check echo\",\"code\":\"return (await bash('printf native-cm')).stdout;\"}",
-    }};
-    const park_clear = [_]Scripted.ScriptedToolCall{.{
-        .id = "park_2",
-        .name = "park",
-        .arguments = "{\"reasoning\":\"Clear addressed item\",\"action\":\"clear\",\"id\":1}",
-    }};
+    const FollowUpProvider = struct {
+        step: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        saw_follow_up: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    const steps = [_]Scripted.Step{
-        .{ .tool_calls = .{ .text = "", .tool_calls = &park_add } },
-        .{ .reply = "Finished first task." },
-        .{ .tool_calls = .{ .text = "", .tool_calls = &run_cm } },
-        .{ .tool_calls = .{ .text = "", .tool_calls = &park_clear } },
-        .{ .reply = "Addressed parked item: native-cm." },
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            call_io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.step.fetchAdd(1, .acq_rel);
+            if (idx == 0) {
+                self.entered.store(true, .release);
+                while (!self.release.load(.acquire)) {
+                    call_io.sleep(.fromMilliseconds(5), .awake) catch {};
+                }
+                const calls = try alloc.alloc(ToolCall, 1);
+                calls[0] = .{
+                    .id = try alloc.dupe(u8, "cm_1"),
+                    .name = try alloc.dupe(u8, "codemode"),
+                    .arguments = try alloc.dupe(u8, "{\"reasoning\":\"Check echo\",\"code\":\"return (await bash('printf native-cm')).stdout;\"}"),
+                };
+                return .{
+                    .model = try alloc.dupe(u8, "gpt-5.3-codex"),
+                    .text = try alloc.dupe(u8, ""),
+                    .tool_calls = calls,
+                };
+            }
+            for (request.messages) |msg| {
+                if (msg.role == .user and std.mem.eql(u8, msg.content, "also verify version")) {
+                    self.saw_follow_up.store(true, .release);
+                }
+            }
+            return .{
+                .model = try alloc.dupe(u8, "gpt-5.3-codex"),
+                .text = try alloc.dupe(u8, "Addressed follow-up: native-cm."),
+            };
+        }
+
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{
+                .ptr = self,
+                .vtable = &.{ .complete = complete },
+            };
+        }
     };
 
-    var fake = Scripted.init(allocator, "scripted", &steps);
-    defer fake.deinit();
-
+    var fake = FollowUpProvider{};
     var app = App.init(allocator);
     defer app.deinit();
     var session = Session.init(allocator);
@@ -2875,41 +2714,49 @@ test "Native codemode turn supports park alongside codemode, updates parked badg
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
 
-    try std.testing.expectEqual(@as(usize, 2), session.tools.len);
+    try std.testing.expectEqual(@as(usize, 1), session.tools.len);
     try std.testing.expectEqualStrings("codemode", session.tools[0].name);
-    try std.testing.expectEqualStrings("park", session.tools[1].name);
 
     typeText(&app, "do main task");
     try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
 
-    var saw_parked = false;
+    while (!fake.entered.load(.acquire)) {
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+
+    try std.testing.expect(try worker.enqueueUserMessage("also verify version"));
+
+    var saw_queued = false;
     var poll_fds = [1]std.posix.pollfd{.{
         .fd = worker.wakeFd().?,
         .events = std.posix.POLL.IN,
         .revents = 0,
     }};
+    _ = try std.posix.poll(&poll_fds, 1000);
+    _ = try worker.pollCompletion(&session, &app);
+    if (app.pending_inputs.queued > 0) saw_queued = true;
+
+    fake.release.store(true, .release);
     while (worker.isBusy()) {
         _ = try std.posix.poll(&poll_fds, 1000);
         _ = try worker.pollCompletion(&session, &app);
-        if (app.pending_inputs.parked > 0) saw_parked = true;
+        if (app.pending_inputs.queued > 0) saw_queued = true;
     }
 
-    try std.testing.expect(saw_parked);
-    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.parked);
-    try std.testing.expectEqual(@as(usize, 5), fake.recordedCount());
-    try std.testing.expectEqualStrings("Addressed parked item: native-cm.", app.copyLatest().?);
+    try std.testing.expect(saw_queued);
+    try std.testing.expect(fake.saw_follow_up.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.queued);
+    try std.testing.expectEqual(@as(usize, 2), fake.step.load(.acquire));
+    try std.testing.expectEqualStrings("Addressed follow-up: native-cm.", app.copyLatest().?);
 
-    var saw_park_card = false;
     var saw_cm_card = false;
     var saw_nested_bash = false;
     for (app.entries.items) |entry| {
         if (entry.tool_card) |card| {
-            if (std.mem.eql(u8, card.tool_name, "park")) saw_park_card = true;
             if (std.mem.eql(u8, card.tool_name, "codemode")) saw_cm_card = true;
             if (std.mem.eql(u8, card.tool_name, "bash") and card.depth == 1) saw_nested_bash = true;
         }
     }
-    try std.testing.expect(saw_park_card);
     try std.testing.expect(saw_cm_card);
     try std.testing.expect(saw_nested_bash);
 }

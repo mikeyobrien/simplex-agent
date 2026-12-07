@@ -18,8 +18,6 @@ const Role = provider_mod.Role;
 const ToolCall = provider_mod.ToolCall;
 const ToolDefinition = provider_mod.ToolDefinition;
 
-pub const max_parking_nudges: usize = 8;
-pub const parking_limit_message = "Stopped because the parking lot still has unfinished items.";
 pub const log_write_message = "[error: could not write the workspace event log; restart to check unresolved Bash calls]";
 pub const TurnError = ChatProvider.Error || event_log.WriteError || tools_mod.BashError;
 
@@ -57,16 +55,13 @@ pub fn codemodeValidationError(
 ) error{OutOfMemory}!?[]u8 {
     if (calls.len > 1) {
         return try std.json.Stringify.valueAlloc(allocator, .{
-            .@"error" = "batched tool calls are not allowed; call codemode or park at most once per reply",
+            .@"error" = "batched tool calls are not allowed; call codemode at most once per reply",
         }, .{});
     }
     const call = calls[0];
-    if (std.mem.eql(u8, call.name, "park")) {
-        return null;
-    }
     if (!std.mem.eql(u8, call.name, "codemode")) {
         return try std.json.Stringify.valueAlloc(allocator, .{
-            .@"error" = "unknown tool; only codemode and park are available",
+            .@"error" = "unknown tool; only codemode is available",
             .tool = call.name,
         }, .{});
     }
@@ -247,6 +242,8 @@ pub const Session = struct {
     tools: []const ToolDefinition = tools_mod.default_tools[0..],
     system_prompt: ?[]const u8 = null,
     provider_name: ?[]const u8 = null,
+    model_name: ?[]const u8 = null,
+    context_window_tokens: ?usize = null,
     reasoning_effort: ?provider_mod.ReasoningEffort = null,
     max_steps: ?usize = null,
     environ_map: ?*const std.process.Environ.Map = null,
@@ -780,29 +777,20 @@ test "sends batched margin annotations as one model review turn and keeps notes 
     try std.testing.expectEqualStrings("Updated to surface fsync errors cleanly.", app.copyLatest().?);
 }
 
-test "turn cannot end until parked items in the parking lot are cleared" {
+test "unknown park tool call is rejected cleanly while codemode remains available" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    const add_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
+    const park_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
         .{
             .id = "park_1",
             .name = "park",
-            .arguments = "{\"reasoning\":\"finish primary task first\",\"action\":\"add\",\"message\":\"check zig version\"}",
-        },
-    };
-    const clear_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
-        .{
-            .id = "park_2",
-            .name = "park",
-            .arguments = "{\"reasoning\":\"zig version addressed\",\"action\":\"clear\",\"id\":1}",
+            .arguments = "{\"action\":\"add\",\"message\":\"check zig version\"}",
         },
     };
     const steps = [_]provider_mod.ScriptedChatProvider.Step{
-        .{ .tool_calls = .{ .text = "", .tool_calls = &add_calls } },
-        .{ .reply = "Finished the primary task." },
-        .{ .tool_calls = .{ .text = "", .tool_calls = &clear_calls } },
-        .{ .reply = "Zig version is 0.17.1." },
+        .{ .tool_calls = .{ .text = "", .tool_calls = &park_calls } },
+        .{ .reply = "Handled directly without park." },
     };
 
     var fake = provider_mod.ScriptedChatProvider.init(allocator, "gpt-6.2-sol", &steps);
@@ -813,12 +801,13 @@ test "turn cannot end until parked items in the parking lot are cleared" {
     var session = Session.init(allocator);
     defer session.deinit();
 
-    typeText(&app, "do primary task and check zig version");
+    typeText(&app, "do primary task");
     try submitTestTurn(io, &session, &app, fake.chatProvider());
 
-    try std.testing.expectEqual(@as(usize, 4), fake.recordedCount());
-    const third_call = fake.recordedMessages(2);
-    try std.testing.expect(std.mem.indexOf(u8, third_call[third_call.len - 1].content, "#1: check zig version") != null);
-    try std.testing.expectEqualStrings("Zig version is 0.17.1.", app.copyLatest().?);
-    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.parked);
+    try std.testing.expectEqual(@as(usize, 2), fake.recordedCount());
+    const second_call = fake.recordedMessages(1);
+    const tool_msg = second_call[second_call.len - 1];
+    try std.testing.expectEqual(Role.tool, tool_msg.role);
+    try std.testing.expect(std.mem.indexOf(u8, tool_msg.content, "only codemode is available") != null);
+    try std.testing.expectEqualStrings("Handled directly without park.", app.copyLatest().?);
 }

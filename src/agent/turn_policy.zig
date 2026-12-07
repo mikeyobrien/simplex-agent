@@ -11,7 +11,53 @@ pub const max_overflow_compactions: usize = 4;
 pub const max_empty_reply_retries: usize = 3;
 pub const empty_reply_nudge_text =
     "Your previous response was empty. Continue working on the task and either invoke a tool or provide your final answer.";
-pub const proactive_compact_bytes: usize = 512 * 1024;
+pub const default_context_window_tokens: usize = 200_000;
+pub const proactive_compact_bytes_per_token: usize = 3;
+pub const min_proactive_compact_bytes: usize = 64 * 1024;
+
+pub fn modelContextWindowTokens(model_name: ?[]const u8) ?usize {
+    const raw = model_name orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const id = if (std.mem.indexOfScalar(u8, trimmed, '/')) |slash| trimmed[slash + 1 ..] else trimmed;
+    if (id.len == 0) return null;
+
+    if (provider_mod.containsAsciiIgnoreCase(id, "[1m]") or
+        provider_mod.containsAsciiIgnoreCase(id, "-1m") or
+        provider_mod.containsAsciiIgnoreCase(id, ":1m"))
+    {
+        return 1_000_000;
+    }
+    if (provider_mod.containsAsciiIgnoreCase(id, "gemini-")) return 1_000_000;
+    if (provider_mod.containsAsciiIgnoreCase(id, "gpt-4.1")) return 1_000_000;
+    if (provider_mod.containsAsciiIgnoreCase(id, "gpt-5") or provider_mod.containsAsciiIgnoreCase(id, "gpt-6")) return 400_000;
+    if (provider_mod.containsAsciiIgnoreCase(id, "nova-pro") or provider_mod.containsAsciiIgnoreCase(id, "nova-lite")) return 300_000;
+    if (provider_mod.containsAsciiIgnoreCase(id, "claude-")) return 200_000;
+    if (provider_mod.containsAsciiIgnoreCase(id, "gpt-4o") or
+        provider_mod.containsAsciiIgnoreCase(id, "o1") or
+        provider_mod.containsAsciiIgnoreCase(id, "o3") or
+        provider_mod.containsAsciiIgnoreCase(id, "o4"))
+    {
+        return 200_000;
+    }
+    if (provider_mod.containsAsciiIgnoreCase(id, "llama") or
+        provider_mod.containsAsciiIgnoreCase(id, "deepseek") or
+        provider_mod.containsAsciiIgnoreCase(id, "qwen"))
+    {
+        return 128_000;
+    }
+    return null;
+}
+
+pub fn proactiveCompactBytes(context_window_tokens: ?usize) usize {
+    const tokens = context_window_tokens orelse default_context_window_tokens;
+    const scaled = std.math.mul(usize, tokens, proactive_compact_bytes_per_token) catch std.math.maxInt(usize);
+    return @max(scaled, min_proactive_compact_bytes);
+}
+
+pub fn proactiveCompactBytesForModel(model_name: ?[]const u8) usize {
+    return proactiveCompactBytes(modelContextWindowTokens(model_name));
+}
 const tool_trim_threshold_bytes: usize = 512;
 const tool_trim_preview_bytes: usize = 240;
 const tail_tool_trim_threshold_bytes: usize = 2048;
@@ -213,10 +259,10 @@ pub const NativeReplyKind = enum {
     prose,
     empty,
 
-    pub fn classify(response: ChatResponse, has_parked_items: bool, empty_reply_retries: usize) NativeReplyKind {
+    pub fn classify(response: ChatResponse, empty_reply_retries: usize) NativeReplyKind {
         if (response.tool_calls.len > 0) return .tool_calls;
         if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) return .prose;
-        if (!has_parked_items and empty_reply_retries < max_empty_reply_retries) return .retry_empty;
+        if (empty_reply_retries < max_empty_reply_retries) return .retry_empty;
         return .empty;
     }
 };
@@ -407,8 +453,9 @@ pub fn prepareWireMessages(
     allocator: std.mem.Allocator,
     system_prompt: ?[]const u8,
     working: *std.ArrayList(OwnedMessage),
+    compact_threshold_bytes: usize,
 ) error{OutOfMemory}![]provider_mod.Message {
-    if (totalWorkingBytes(working.items) > proactive_compact_bytes) {
+    if (totalWorkingBytes(working.items) > compact_threshold_bytes) {
         _ = try compactWorkingHistory(allocator, working);
     }
     return chat_mod.toWireMessages(allocator, system_prompt, working.items);
@@ -459,4 +506,18 @@ pub fn makeToolResultMessage(
     errdefer allocator.free(tool_call_id);
     const tool_name = try allocator.dupe(u8, call.name);
     return OwnedMessage.create(allocator, .tool, content, &.{}, tool_call_id, tool_name);
+}
+
+test "proactiveCompactBytes derives threshold from model context window with fallback" {
+    try std.testing.expectEqual(@as(?usize, 1_000_000), modelContextWindowTokens("agy/gemini-4-neon"));
+    try std.testing.expectEqual(@as(?usize, 1_000_000), modelContextWindowTokens("bedrock/us.anthropic.claude-sonnet-4-6[1m]"));
+    try std.testing.expectEqual(@as(?usize, 400_000), modelContextWindowTokens("chatgpt/gpt-5.3-codex"));
+    try std.testing.expectEqual(@as(?usize, 200_000), modelContextWindowTokens("bedrock/us.anthropic.claude-sonnet-4-6"));
+    try std.testing.expectEqual(@as(?usize, 128_000), modelContextWindowTokens("openai/qwen3-coder"));
+    try std.testing.expectEqual(@as(?usize, null), modelContextWindowTokens("custom/unknown-model"));
+    try std.testing.expectEqual(@as(?usize, null), modelContextWindowTokens(null));
+
+    try std.testing.expectEqual(@as(usize, 3_000_000), proactiveCompactBytesForModel("gemini-4-neon"));
+    try std.testing.expectEqual(@as(usize, 600_000), proactiveCompactBytesForModel("custom/unknown-model"));
+    try std.testing.expectEqual(min_proactive_compact_bytes, proactiveCompactBytes(1024));
 }

@@ -19,7 +19,6 @@ const max_line_bytes: usize = 4 * 1024 * 1024;
 pub const ServerContext = struct {
     workspace: Dir,
     mcp_manager: ?*mcp_manager_mod.Manager = null,
-    parking_lot: ?*tools_mod.ParkingLot = null,
     event_sender: ?*event_bus.EventSender = null,
     delegation: ?codemode_mod.DelegationBridge = null,
     job_bridge: ?codemode_mod.DelegationBridge = null,
@@ -378,9 +377,6 @@ pub fn runStdio(
     );
     defer mcp_mgr.deinit();
 
-    var parking_lot = tools_mod.ParkingLot{};
-    defer parking_lot.deinit(allocator);
-
     var event_sender = try event_bus.EventSender.initFromEnv(allocator, io, environ_map);
     defer if (event_sender) |*sender| sender.deinit();
 
@@ -393,7 +389,6 @@ pub fn runStdio(
     const ctx: ServerContext = .{
         .workspace = workspace,
         .mcp_manager = &mcp_mgr,
-        .parking_lot = &parking_lot,
         .event_sender = if (event_sender != null) &event_sender.? else null,
         .delegation = if (delegation_client) |*client| client.bridge() else null,
         .job_bridge = if (job_client) |*client| client.bridge() else null,
@@ -513,9 +508,6 @@ fn dispatchToolCall(
     if (std.mem.eql(u8, tool_name, "codemode")) {
         return handleCodemodeTool(allocator, io, ctx, args_obj);
     }
-    if (std.mem.eql(u8, tool_name, "park")) {
-        return handleParkTool(allocator, io, ctx, args_obj);
-    }
     if (std.mem.eql(u8, tool_name, "recall_search")) {
         return handleRecallSearchTool(allocator, io, ctx.workspace, args_obj);
     }
@@ -627,31 +619,6 @@ fn handleCodemodeTool(
     return .{
         .text = exec_res.value,
         .is_error = exec_res.failed,
-    };
-}
-
-fn handleParkTool(
-    allocator: Allocator,
-    io: Io,
-    ctx: ServerContext,
-    args_obj: ?std.json.ObjectMap,
-) !ToolCallOutput {
-    const lot = ctx.parking_lot orelse return errorToolOutput(allocator, "Parking lot is unavailable");
-    const args_json = if (args_obj) |ao|
-        try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = ao }, .{})
-    else
-        try allocator.dupe(u8, "{}");
-    defer allocator.free(args_json);
-    var cancelled = std.atomic.Value(bool).init(false);
-    const exec = try tools_mod.executeToolCallWithParkingLot(allocator, io, .{
-        .id = @constCast("mcp_park"),
-        .name = @constCast("park"),
-        .arguments = args_json,
-    }, ctx.cancelled orelse &cancelled, lot);
-    allocator.free(exec.output_preview);
-    return .{
-        .text = exec.output_json,
-        .is_error = !exec.ok,
     };
 }
 
@@ -836,8 +803,8 @@ fn buildToolsListResponse(
 
     const tools_array = if (ctx.worker != null) try std.fmt.allocPrint(allocator, "[{s}]", .{codemode_tool}) else try std.fmt.allocPrint(
         allocator,
-        "[{s},{s},{s}]",
-        .{ codemode_tool, park_tool_schema_json, recall_tools_schema_json },
+        "[{s},{s}]",
+        .{ codemode_tool, recall_tools_schema_json },
     );
     defer allocator.free(tools_array);
 
@@ -845,10 +812,6 @@ fn buildToolsListResponse(
         .tools = stdio_rpc.RawJson{ .raw = tools_array },
     });
 }
-
-const park_tool_schema_json =
-    \\{"name":"park","description":"Manage the turn's parking lot for follow-up user messages. When a new user message arrives mid-turn (or a secondary request should wait), either steer and address it right away or park it with action=\"add\". Clear each parked item with action=\"clear\" once addressed.","inputSchema":{"type":"object","properties":{"reasoning":{"type":"string","description":"Short Markdown phrase explaining why you are parking, listing, or clearing this item."},"action":{"type":"string","enum":["add","clear","list"],"description":"Action on the parking lot: add a message to hold for later in this turn, clear an addressed item (by id, or omit id to clear all), or list parked items. Defaults to add."},"message":{"type":"string","description":"The user message or follow-up item to park (required when action is add)."},"id":{"type":"integer","description":"Parked item ID to clear (optional when action is clear; omit to clear all)."}}}}
-;
 
 const worker_tool_description =
     "Run async JavaScript through the job's Simplex workspace tools: bash, readFile, writeFile, recall, mcp, and delegate.progress, delegate.question, delegate.split, delegate.finish, delegate.emit for active hats, and delegate.wake or delegate.handoff for non-hat workers. Return a value to send it back as the tool result.";
@@ -1095,35 +1058,24 @@ test "filterSelfProxyingServers drops recursive simplex mcp serve entries while 
     try std.testing.expectEqualStrings("external", loaded.servers[0].name);
 }
 
-test "mcp serve exposes park tool for add, list, and clear with parked_count and items" {
+test "mcp serve omits removed park tool and rejects calls to park" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var lot = tools_mod.ParkingLot{};
-    defer lot.deinit(allocator);
     const ctx: ServerContext = .{
         .workspace = tmp.dir,
-        .parking_lot = &lot,
     };
 
     const list_reply = (try handleRequestLineWithContext(allocator, io, ctx, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).?;
     defer allocator.free(list_reply);
-    try std.testing.expect(std.mem.indexOf(u8, list_reply, "\"name\":\"park\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_reply, "\"name\":\"codemode\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_reply, "\"name\":\"park\"") == null);
 
-    const add_reply = (try handleRequestLineWithContext(allocator, io, ctx, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"park\",\"arguments\":{\"action\":\"add\",\"message\":\"check failing tests\",\"reasoning\":\"Defer follow-up\"}}}")).?;
-    defer allocator.free(add_reply);
-    try std.testing.expect(std.mem.indexOf(u8, add_reply, "\"isError\":false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, add_reply, "\\\"parked_count\\\":1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, add_reply, "check failing tests") != null);
-    try std.testing.expectEqual(@as(usize, 1), lot.count());
-
-    const clear_reply = (try handleRequestLineWithContext(allocator, io, ctx, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"park\",\"arguments\":{\"action\":\"clear\",\"id\":1,\"reasoning\":\"Addressed follow-up\"}}}")).?;
-    defer allocator.free(clear_reply);
-    try std.testing.expect(std.mem.indexOf(u8, clear_reply, "\"isError\":false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, clear_reply, "\\\"parked_count\\\":0") != null);
-    try std.testing.expectEqual(@as(usize, 0), lot.count());
+    const call_reply = (try handleRequestLineWithContext(allocator, io, ctx, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"park\",\"arguments\":{\"action\":\"add\",\"message\":\"check failing tests\"}}}")).?;
+    defer allocator.free(call_reply);
+    try std.testing.expect(std.mem.indexOf(u8, call_reply, "\"isError\":true") != null);
 }
 
 test "mcp serve codemode streams nested bash and recall cards over SIMPLEX_EVENT_SOCKET" {

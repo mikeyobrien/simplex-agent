@@ -576,7 +576,6 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
 
 fn setToolCardMode(ctx: Context, mode: ToolReasoningMode) void {
     ctx.app.setToolReasoningMode(mode);
-    ctx.session.tools = tools_mod.toolsForMode(mode);
 }
 
 fn executeStatusCommand(ctx: Context) error{OutOfMemory}!void {
@@ -2801,7 +2800,7 @@ test "executes /layout, /model, /status, /clear, /quit, and rejects unknown comm
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(makeCtx(allocator, &app, &session, &box, &sample_paths), "/tool-cards codeshape")));
     try std.testing.expectEqual(ToolReasoningMode.codeshape, app.tool_reasoning_mode);
-    try std.testing.expectEqualStrings(tools_mod.codemode_codeshape_parameters_json, session.tools[0].parameters_json);
+    try std.testing.expectEqualStrings(tools_mod.codemode_parameters_json, session.tools[0].parameters_json);
     try std.testing.expectEqualStrings("Tool cards: codeshape", app.copyLatest().?);
 
     try std.testing.expect(!app.show_reasoning);

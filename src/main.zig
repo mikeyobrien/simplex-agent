@@ -479,7 +479,9 @@ const Runtime = struct {
         }
         if (try self.worker.pollCompletion(self.session, self.app)) {
             try self.refreshPlacesFromDisk();
-            try self.app.setModelLabel(self.currentModelName());
+            const model_label = self.currentModelName();
+            self.session.model_name = model_label;
+            try self.app.setModelLabel(model_label);
             if (self.session.use_acp) {
                 if (self.acp_client) |acp| self.app.setEffortLabel(acp.effortName());
             }
@@ -2061,7 +2063,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer session.deinit();
     session.system_prompt = prompts.native;
     session.provider_name = initial_provider_name;
-    session.tools = tools_mod.toolsForMode(opts.tool_reasoning);
+    session.model_name = initial_model_name;
     session.reasoning_effort = opts.effort;
     session.max_steps = opts.max_steps;
     session.environ_map = init.environ_map;
@@ -2793,7 +2795,7 @@ test "Enter completes slash commands without bypassing busy-turn command rules" 
     try std.testing.expectEqualStrings("", app.pendingText());
     try std.testing.expect(worker.isBusy());
     _ = try worker.pollCompletion(&session, &app);
-    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.parked);
+    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.queued);
 }
 
 test "slash picker follows typing, wraps instead of recalling history, and Tab only completes" {
@@ -3540,7 +3542,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
         _ = try runtime.handleEvent(.wake);
         const queued_line = app.separatorLine(runtime.window.cols);
         try std.testing.expect(std.mem.indexOf(u8, queued_line, "2 handoffs queued") != null);
-        try std.testing.expect(std.mem.indexOf(u8, queued_line, "parked") == null);
+        try std.testing.expect(std.mem.indexOf(u8, queued_line, "follow-up") == null);
         try std.testing.expectEqual(@as(usize, 1), app.entryCount());
         try tmp.dir.writeFile(io, .{ .sub_path = "release", .data = "" });
 
@@ -3559,7 +3561,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
     try waitForRuntimeTurn(&runtime);
     _ = try runtime.handleEvent(.wake);
     try std.testing.expect(!worker.isBusy());
-    try std.testing.expectEqual(0, app.pending_inputs.parked);
+    try std.testing.expectEqual(0, app.pending_inputs.queued);
     try std.testing.expectEqual(0, app.pending_inputs.handoffs);
     try std.testing.expectEqualStrings("Unsent draft", app.pendingText());
     try std.testing.expectEqual(0, native.recorded_requests.items.len);
