@@ -68,6 +68,7 @@ pub const Event = union(enum) {
     backspace,
     delete_forward,
     delete_word,
+    delete_word_backward,
     kill_line,
     cursor_up,
     cursor_down,
@@ -402,6 +403,7 @@ fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t, in_paste: *b
     const lead = input.nextByteWithTimeout(stdin_fd, escape_followup_timeout_ms) orelse return .escape;
 
     if (lead == '\r' or lead == '\n') return .{ .char = '\n' };
+    if (lead == key.backspace_del or lead == key.backspace_bs) return .delete_word_backward;
     if (lead == '<') return .{ .scroll = .top };
     if (lead == '>') return .{ .scroll = .bottom };
     if (lead == 'n' or lead == 'N') return .focus_next_link;
@@ -480,6 +482,7 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         if (std.mem.eql(u8, params, "27;2;13") or std.mem.eql(u8, params, "27;3;13")) return .{ .char = '\n' };
         if (std.mem.eql(u8, params, "27;5;98") or std.mem.eql(u8, params, "27;5;66")) return .toggle_work_rail;
         if (std.mem.eql(u8, params, "27;5;119") or std.mem.eql(u8, params, "27;5;87")) return .delete_word;
+        if (std.mem.eql(u8, params, "27;3;127") or std.mem.eql(u8, params, "27;3;8")) return .delete_word_backward;
         if (std.mem.eql(u8, params, "27;5;99") or std.mem.eql(u8, params, "27;5;67")) return .ctrl_c;
         if (std.mem.eql(u8, params, "27;5;100") or std.mem.eql(u8, params, "27;5;68")) return .deepen_prompt;
         if (std.mem.eql(u8, params, "27;5;103") or std.mem.eql(u8, params, "27;5;71")) return .open_editor;
@@ -580,6 +583,7 @@ fn parseCsiUEvent(params: []const u8) ?Event {
         }
     }
     const mods = modifier -| 1;
+    const has_alt = (mods & 2) != 0;
     const has_ctrl = (mods & 4) != 0;
     const has_super = (mods & 8) != 0;
     if (mods == 0 and repeat and (codepoint == 'd' or codepoint == 'u')) return .{ .repeated_work_key = @intCast(codepoint) };
@@ -596,6 +600,7 @@ fn parseCsiUEvent(params: []const u8) ?Event {
     if (has_ctrl and (codepoint == 'p' or codepoint == 'P')) return .cursor_up;
     if (has_ctrl and (codepoint == 'u' or codepoint == 'U')) return .kill_line;
     if (has_ctrl and (codepoint == 'w' or codepoint == 'W')) return .delete_word;
+    if (has_alt and !has_ctrl and !has_super and (codepoint == key.backspace_del or codepoint == key.backspace_bs)) return .delete_word_backward;
     if ((has_super or has_ctrl) and (codepoint == 'v' or codepoint == 'V')) return .paste_clipboard;
     if ((has_super or has_ctrl) and (codepoint == 'z' or codepoint == 'Z')) return if (repeat) null else .undo_deepen;
     if (codepoint == 13 and (mods == 1 or mods == 2)) return .{ .char = '\n' };
@@ -923,4 +928,27 @@ test "decodes Ctrl-D and Ctrl-Z as deepen_prompt and undo_deepen across raw byte
     try std.testing.expectEqual(Event.undo_deepen, parseCsiEvent("122;5", 'u').?);
     try std.testing.expectEqual(Event.undo_deepen, parseCsiEvent("122;9", 'u').?);
     try std.testing.expectEqual(Event.undo_deepen, parseCsiEvent("27;5;122", '~').?);
+}
+
+test "Alt+Backspace decodes to delete_word_backward across escape bytes, CSI-u, and modifyOtherKeys" {
+    var raw_term = Terminal{
+        .stdin_fd = -1,
+        .saved_termios = null,
+        .resize_watcher = .{},
+        .last_window = .{},
+    };
+    raw_term.input.data[0] = key.escape;
+    raw_term.input.data[1] = key.backspace_del;
+    raw_term.input.data[2] = key.escape;
+    raw_term.input.data[3] = key.backspace_bs;
+    raw_term.input.end = 4;
+    try std.testing.expectEqual(Event.delete_word_backward, raw_term.tryNextBufferedEvent().?);
+    try std.testing.expectEqual(Event.delete_word_backward, raw_term.tryNextBufferedEvent().?);
+
+    try std.testing.expectEqual(Event.delete_word_backward, parseCsiEvent("127;3", 'u').?);
+    try std.testing.expectEqual(Event.delete_word_backward, parseCsiEvent("127;3:1", 'u').?);
+    try std.testing.expectEqual(Event.delete_word_backward, parseCsiEvent("127;3:2", 'u').?);
+    try std.testing.expectEqual(Event.delete_word_backward, parseCsiEvent("8;3", 'u').?);
+    try std.testing.expectEqual(Event.delete_word_backward, parseCsiEvent("27;3;127", '~').?);
+    try std.testing.expectEqual(Event.delete_word_backward, parseCsiEvent("27;3;8", '~').?);
 }

@@ -480,12 +480,14 @@ const Runtime = struct {
             .delete_word => {
                 if (self.app.isAssistant()) {
                     try self.refreshPlacesFromDisk();
-                    try self.refreshPlacesFromDisk();
                     try self.app.openWorkList(self.window);
                     outcome.dirty = true;
                 } else if (!self.deepen.isBusy() and self.app.deleteWordBackward()) {
                     outcome.dirty = true;
                 }
+            },
+            .delete_word_backward => if (!self.deepen.isBusy() and self.app.deleteWordBackward()) {
+                outcome.dirty = true;
             },
             .kill_line => if (!self.deepen.isBusy() and self.app.killToLineStart()) {
                 outcome.dirty = true;
@@ -5053,4 +5055,35 @@ test "concurrent named provider profiles route foreground and delegated workers 
             try std.testing.expect(std.mem.indexOf(u8, out.written(), secret) == null);
         }
     }
+}
+
+test "Alt+Backspace deletes previous word in both normal and Assistant modes without opening Work list" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    _ = app.addPendingSlice("hello world");
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .provider = .{ .ptr = undefined, .vtable = undefined },
+        .window = .{ .rows = 24, .cols = 80 },
+    };
+
+    const outcome = try runtime.handleEvent(.delete_word_backward);
+    try std.testing.expect(outcome.dirty);
+    try std.testing.expect(!app.isWorkOpen());
+    try std.testing.expectEqualStrings("hello ", app.pendingText());
 }
