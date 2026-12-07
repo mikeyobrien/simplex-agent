@@ -14,6 +14,7 @@ const worker_context = @import("worker_context.zig");
 const workflow_options = @import("workflow_options.zig");
 const RemoteBoundary = @import("remote_boundary.zig");
 const ToolContext = @import("tool_context.zig");
+const hooks_mod = @import("../hooks.zig");
 const journal = @import("../journal/event_log.zig");
 const mcp_manager = @import("../mcp/manager.zig");
 const provider_mod = @import("../providers/provider.zig");
@@ -80,6 +81,7 @@ pub const RunnerOptions = struct {
     assistant_dir: ?std.Io.Dir = null,
     environ_map: ?*const std.process.Environ.Map = null,
     mcp: ?*mcp_manager.Manager = null,
+    hooks: ?*hooks_mod.Runner = null,
     max_workers: ?usize = null,
     container_profiles: []const config_mod.ContainerProfile = &.{},
     remote_profiles: []const config_mod.RemoteProfile = &.{},
@@ -1313,7 +1315,7 @@ pub const AssistantRunner = struct {
             if (self.shutdown.load(.acquire)) return false;
             const msg = try std.fmt.allocPrint(self.allocator, "Worker failed: {s}", .{workerSelectionError(err) orelse @errorName(err)});
             defer self.allocator.free(msg);
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = msg });
         };
         self.signalWake();
         return !self.shutdown.load(.acquire);
@@ -1471,7 +1473,7 @@ pub const AssistantRunner = struct {
             else => try std.fmt.allocPrint(self.allocator, "Could not attach {s} isolation ({s}). Check the target directory and the managed runtime before retrying.", .{ @tagName(snap.boundary.kind), @errorName(err) }),
         };
         defer self.allocator.free(msg);
-        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
+        _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = msg });
     }
 
     fn sleepInterruptible(self: *AssistantRunner, total_ms: u64, job_cancel: *std.atomic.Value(bool), job_id: []const u8, rev: u64) bool {
@@ -1494,6 +1496,7 @@ pub const AssistantRunner = struct {
             .workspace = self.opts.workspace,
             .environ_map = self.opts.environ_map,
             .mcp = self.opts.mcp,
+            .hooks = self.opts.hooks,
             .remote_driver = self.opts.remote_driver,
         };
     }
@@ -1515,7 +1518,7 @@ pub const AssistantRunner = struct {
         }
 
         if (job_cancel.load(.acquire)) {
-            if (!self.store.isRevCurrent(snap.id, snap.rev)) _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+            if (!self.store.isRevCurrent(snap.id, snap.rev)) _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
             return;
         }
         const provider_cfg = try self.loadProviderConfig(self.allocator);
@@ -1561,12 +1564,12 @@ pub const AssistantRunner = struct {
             if (job_cancel.load(.acquire)) {
                 if (self.store.isJobCancelledOrClosed(snap.id)) return;
                 if (!self.store.isRevCurrent(snap.id, snap.rev)) {
-                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                    _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
                 }
                 return;
             }
             if (!self.store.isRevCurrent(snap.id, snap.rev)) {
-                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
                 return;
             }
 
@@ -1617,7 +1620,7 @@ pub const AssistantRunner = struct {
             defer resp.deinit(self.allocator);
             if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
             if (!self.store.isRevCurrent(snap.id, snap.rev)) {
-                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
                 return;
             }
             transient_retries = 0;
@@ -1658,7 +1661,7 @@ pub const AssistantRunner = struct {
     ) !bool {
         if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return false;
         if (!self.store.isRevCurrent(snap.id, snap.rev)) {
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
             return false;
         }
         if (err == error.WorkerInterrupted) return false;
@@ -1669,11 +1672,11 @@ pub const AssistantRunner = struct {
                 self.signalWake();
                 return true;
             }
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Provider request timed out waiting for stream activity." });
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = "Provider request timed out waiting for stream activity." });
             return false;
         }
         if (err == error.WorkerProviderTurnCap) {
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Provider request reached the total turn time limit." });
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = "Provider request reached the total turn time limit." });
             return false;
         }
         if ((err == error.Unavailable or err == error.RateLimited) and transient_retries.* < self.opts.max_transient_retries) {
@@ -1690,7 +1693,7 @@ pub const AssistantRunner = struct {
             const backoff_ms = self.opts.transient_retry_base_ms << shift;
             if (!self.sleepInterruptible(backoff_ms, job_cancel, snap.id, snap.rev)) {
                 if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return false;
-                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
                 return false;
             }
             return true;
@@ -1705,7 +1708,7 @@ pub const AssistantRunner = struct {
         else
             try std.fmt.allocPrint(self.allocator, "Provider error: {s}", .{@errorName(err)});
         defer self.allocator.free(msg);
-        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
+        _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = msg });
         return false;
     }
 
@@ -1775,7 +1778,7 @@ pub const AssistantRunner = struct {
             }) catch |err| {
                 if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return false;
                 if (job_cancel.load(.acquire) and !self.store.isRevCurrent(snap.id, snap.rev)) {
-                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                    _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
                     return false;
                 }
                 if (boundary_kind == .container and err == error.BashOutcomeUnknown) {
@@ -1783,12 +1786,12 @@ pub const AssistantRunner = struct {
                     return false;
                 }
                 if (boundary_kind == .remote and err == error.BashOutcomeUnknown) {
-                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Remote execution failed: SSH connection lost or remote transport error (no local host fallback)." });
+                    _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = "Remote execution failed: SSH connection lost or remote transport error (no local host fallback)." });
                     return false;
                 }
                 const err_msg = try std.fmt.allocPrint(self.allocator, "codemode failed: {s}", .{@errorName(err)});
                 defer self.allocator.free(err_msg);
-                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = err_msg });
+                _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = err_msg });
                 return false;
             };
             defer exec_res.deinit(self.allocator);
@@ -1796,7 +1799,7 @@ pub const AssistantRunner = struct {
             if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return false;
             if (job_cancel.load(.acquire)) {
                 if (!self.store.isRevCurrent(snap.id, snap.rev)) {
-                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                    _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
                 }
                 return false;
             }
@@ -1808,7 +1811,7 @@ pub const AssistantRunner = struct {
 
             const guard_action = loop_guard.recordToolStep(tc.name, tc.arguments, exec_res.value, exec_res.failed);
             if (guard_action.abortMessage()) |msg| {
-                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
+                _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = msg });
                 return false;
             }
             const tool_msg = try turn_policy.makeToolResultMessage(self.allocator, tc, exec_res.value, guard_action.nudgeText());
@@ -1829,7 +1832,7 @@ pub const AssistantRunner = struct {
     ) !bool {
         const action = loop_guard.recordToolStep(tc.name, tc.arguments, err_out, true);
         if (action.abortMessage() != null) {
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = abort_message });
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = abort_message });
             return false;
         }
         const tool_msg = try turn_policy.makeToolResultMessage(self.allocator, tc, err_out, action.nudgeText());
@@ -1880,7 +1883,7 @@ pub const AssistantRunner = struct {
         defer if (result) |reply| reply.deinit(self.allocator) else |_| {};
         if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
         if (!self.store.isRevCurrent(snap.id, snap.rev)) {
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
             return;
         }
         if (cancelled.load(.acquire)) return;
@@ -1972,7 +1975,7 @@ pub const AssistantRunner = struct {
         switch (outcome) {
             .finish => |result| try self.finishWithEvidence(snap, ctx, result.summary, result.artifacts, cancelled),
             .question => |text| {
-                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .question = text });
+                _ = try self.applyOutcome(snap.id, snap.rev, .{ .question = text });
             },
             .split => |owned_specs| {
                 const specs = try self.allocator.alloc(ChildSpec, owned_specs.len);
@@ -1984,7 +1987,7 @@ pub const AssistantRunner = struct {
                         .next_action = os.next_action,
                     };
                 }
-                _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .split = specs });
+                _ = try self.applyOutcome(snap.id, snap.rev, .{ .split = specs });
             },
         }
     }
@@ -1992,7 +1995,7 @@ pub const AssistantRunner = struct {
     fn applyPlainReply(self: *AssistantRunner, snap: WorkSnapshot, ctx: *ToolContext, raw_text: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
         const trimmed = std.mem.trim(u8, raw_text, " \t\r\n");
         if (trimmed.len == 0) {
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Empty worker reply" });
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = "Empty worker reply" });
             return;
         }
         try self.finishWithEvidence(snap, ctx, trimmed, &.{}, cancelled);
@@ -2022,7 +2025,7 @@ pub const AssistantRunner = struct {
         }
         if (self.shutdown.load(.acquire)) return false;
         if (!self.store.isRevCurrent(snap.id, snap.rev)) {
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
             return false;
         }
         if (cancelled.load(.acquire)) return false;
@@ -2031,11 +2034,46 @@ pub const AssistantRunner = struct {
             "Completion gates could not finish within the lineage budget."
         else
             return true;
-        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .gate_failure = .{
+        _ = try self.applyOutcome(snap.id, snap.rev, .{ .gate_failure = .{
             .generation = ctx.boundary.generation,
             .feedback = feedback,
         } });
         return false;
+    }
+
+    fn applyOutcome(self: *AssistantRunner, job_id: []const u8, rev: u64, outcome: store_mod.StepOutcome) !store_mod.StepApplyResult {
+        const applied = try self.store.applyStepOutcome(job_id, rev, outcome);
+        if (applied == .applied) {
+            self.emitTransitionHooks(job_id);
+        }
+        return applied;
+    }
+
+    fn emitTransitionHooks(self: *AssistantRunner, job_id: []const u8) void {
+        const hooks_runner = self.opts.hooks orelse return;
+        const maybe_tr = self.store.snapshotTranscript(job_id) catch return;
+        const tr = maybe_tr orelse return;
+        defer tr.deinit(self.allocator);
+        switch (tr.state) {
+            .ready => hooks_runner.notifyDelegationReady(.{
+                .job_id = tr.id,
+                .title = tr.title,
+                .summary = tr.outcome,
+                .recipient = tr.recipient,
+            }),
+            .failed => hooks_runner.notifyDelegationFailed(.{
+                .job_id = tr.id,
+                .title = tr.title,
+                .summary = tr.outcome,
+                .recipient = tr.recipient,
+            }),
+            .needs_you => hooks_runner.notifyNeedsYou(.{
+                .job_id = tr.id,
+                .title = tr.title,
+                .prompt = tr.blocker_text,
+            }),
+            else => {},
+        }
     }
 
     fn finishWithEvidence(self: *AssistantRunner, snap: WorkSnapshot, ctx: *const ToolContext, summary: []const u8, artifacts: []const []const u8, cancelled: *const std.atomic.Value(bool)) !void {
@@ -2045,11 +2083,11 @@ pub const AssistantRunner = struct {
         if (cancelled.load(.acquire)) return;
         const evidence = ctx.inspectEvidence(arena.allocator(), artifacts, true) catch |err| {
             const msg = try std.fmt.allocPrint(arena.allocator(), "Could not record result evidence ({s}). The runtime was not removed; inspect the changes or artifact references before retrying.", .{@errorName(err)});
-            _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = msg });
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = msg });
             return;
         };
         if (cancelled.load(.acquire)) return;
-        _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .finish_with_evidence = .{
+        _ = try self.applyOutcome(snap.id, snap.rev, .{ .finish_with_evidence = .{
             .generation = ctx.boundary.generation,
             .summary = summary,
             .evidence = evidence,
@@ -4678,4 +4716,108 @@ test "remote watch probe executes exclusively through the remote driver and neve
     try std.testing.expectEqual(@as(usize, 1), worker.recordedCount());
     const worker_prompt = worker.recordedMessages(0)[1].content;
     try std.testing.expect(std.mem.indexOf(u8, worker_prompt, "remote-probe-payload") != null);
+}
+
+test "runner fires delegation_ready, delegation_failed, and needs_you lifecycle hooks off the caller thread with sanitized JSON" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "record_hook.sh",
+        .data =
+        \\#!/bin/sh
+        \\cat > "$1"
+        \\
+        ,
+    });
+    {
+        const script = try tmp.dir.openFile(io, "record_hook.sh", .{});
+        defer script.close(io);
+        try script.setPermissions(io, .fromMode(0o755));
+    }
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ root_path, "record_hook.sh" });
+    defer allocator.free(script_path);
+    const ready_out = try std.fs.path.join(allocator, &.{ root_path, "ready.json" });
+    defer allocator.free(ready_out);
+    const failed_out = try std.fs.path.join(allocator, &.{ root_path, "failed.json" });
+    defer allocator.free(failed_out);
+    const needs_out = try std.fs.path.join(allocator, &.{ root_path, "needs.json" });
+    defer allocator.free(needs_out);
+
+    const ready_argv = [_][]const u8{ script_path, ready_out };
+    const failed_argv = [_][]const u8{ script_path, failed_out };
+    const needs_argv = [_][]const u8{ script_path, needs_out };
+
+    var hooks_runner = try hooks_mod.Runner.init(allocator, io, .{
+        .delegation_ready = &.{.{ .argv = &ready_argv, .timeout_ms = 5000 }},
+        .delegation_failed = &.{.{ .argv = &failed_argv, .timeout_ms = 5000 }},
+        .has_delegation_failed = true,
+        .needs_you = &.{.{ .argv = &needs_argv, .timeout_ms = 5000 }},
+    }, .{ .default_cwd = root_path });
+    defer hooks_runner.deinit();
+
+    const q_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "call_q",
+        .name = "codemode",
+        .arguments = "{\"code\":\"delegate.question('Approve production rollout?');\"}",
+    }};
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "All checks passed cleanly" },
+        .{ .reply = "" },
+        .{ .tool_calls = .{ .tool_calls = &q_calls } },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+        .workspace = tmp.dir,
+        .hooks = &hooks_runner,
+    });
+    defer runner.deinit();
+
+    const j_ready = try runner.store.createJob(.{ .title = "Ready Job", .goal = "Finish cleanly" });
+    defer j_ready.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+
+    const j_failed = try runner.store.createJob(.{ .title = "Failed Job", .goal = "Fail with empty reply" });
+    defer j_failed.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+
+    const j_needs = try runner.store.createJob(.{ .title = "Approval Job", .goal = "Ask approval" });
+    defer j_needs.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+
+    try std.testing.expect(hooks_runner.waitForIdle(5000));
+
+    const ready_bytes = try tmp.dir.readFileAlloc(io, "ready.json", allocator, .limited(64 * 1024));
+    defer allocator.free(ready_bytes);
+    const ready_parsed = try std.json.parseFromSlice(std.json.Value, allocator, ready_bytes, .{});
+    defer ready_parsed.deinit();
+    try std.testing.expectEqualStrings("delegation_ready", ready_parsed.value.object.get("event").?.string);
+    try std.testing.expectEqualStrings("ready", ready_parsed.value.object.get("status").?.string);
+    try std.testing.expectEqualStrings(j_ready.id, ready_parsed.value.object.get("job_id").?.string);
+    try std.testing.expectEqualStrings("All checks passed cleanly", ready_parsed.value.object.get("summary").?.string);
+
+    const failed_bytes = try tmp.dir.readFileAlloc(io, "failed.json", allocator, .limited(64 * 1024));
+    defer allocator.free(failed_bytes);
+    const failed_parsed = try std.json.parseFromSlice(std.json.Value, allocator, failed_bytes, .{});
+    defer failed_parsed.deinit();
+    try std.testing.expectEqualStrings("delegation_failed", failed_parsed.value.object.get("event").?.string);
+    try std.testing.expectEqualStrings("failed", failed_parsed.value.object.get("status").?.string);
+    try std.testing.expectEqualStrings(j_failed.id, failed_parsed.value.object.get("job_id").?.string);
+
+    const needs_bytes = try tmp.dir.readFileAlloc(io, "needs.json", allocator, .limited(64 * 1024));
+    defer allocator.free(needs_bytes);
+    const needs_parsed = try std.json.parseFromSlice(std.json.Value, allocator, needs_bytes, .{});
+    defer needs_parsed.deinit();
+    try std.testing.expectEqualStrings("needs_you", needs_parsed.value.object.get("event").?.string);
+    try std.testing.expectEqualStrings(j_needs.id, needs_parsed.value.object.get("job_id").?.string);
+    try std.testing.expectEqualStrings("Approve production rollout?", needs_parsed.value.object.get("prompt").?.string);
 }

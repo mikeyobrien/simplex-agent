@@ -10,6 +10,7 @@ const codemode_mod = @import("codemode.zig");
 const codeshape_mod = @import("../codeshape/codeshape.zig");
 const delegation_ui = @import("../tui/delegation_ui.zig");
 const event_log = @import("../journal/event_log.zig");
+const hooks_mod = @import("../hooks.zig");
 const mcp_manager = @import("../mcp/manager.zig");
 const provider_mod = @import("../providers/provider.zig");
 const screen_mod = @import("../tui/screen.zig");
@@ -86,6 +87,7 @@ const ActiveTurn = struct {
     system_prompt: ?[]const u8,
     tools: []const ToolDefinition,
     provider_name: ?[]const u8 = null,
+    model_name: ?[]const u8 = null,
     proactive_compact_bytes: usize = turn_policy.proactiveCompactBytes(null),
     has_explicit_compact_budget: bool = false,
     reasoning_effort: ?provider_mod.ReasoningEffort = null,
@@ -96,6 +98,7 @@ const ActiveTurn = struct {
     journal: ?*event_log.SessionWriter,
     mcp: ?*mcp_manager.Manager = null,
     delegation: ?codemode_mod.DelegationBridge = null,
+    hooks: ?*hooks_mod.Runner = null,
     acp: ?*acp_client.AcpClient = null,
     jobs: bash_mod.JobScope = undefined,
     job_log_failed: std.atomic.Value(bool) = .init(false),
@@ -119,6 +122,8 @@ const ActiveTurn = struct {
     ui_updates: std.ArrayList(UiUpdate) = .empty,
     last_error_detail: provider_mod.ErrorDetail = .{},
     turn_elapsed_ms: u64 = 0,
+    turn_usage: event_log.Usage = .{},
+    has_turn_usage: bool = false,
     result: ?(TurnError!ChatResponse) = null,
     thread: std.Thread = undefined,
 
@@ -447,6 +452,47 @@ const ActiveTurn = struct {
         return self.inbox.items.len > 0;
     }
 
+    fn accumulateUsage(self: *ActiveTurn, usage: provider_mod.Usage) void {
+        if (usage.prompt_tokens) |v| {
+            self.turn_usage.prompt_tokens = (self.turn_usage.prompt_tokens orelse 0) + v;
+            self.has_turn_usage = true;
+        }
+        if (usage.completion_tokens) |v| {
+            self.turn_usage.completion_tokens = (self.turn_usage.completion_tokens orelse 0) + v;
+            self.has_turn_usage = true;
+        }
+        if (usage.reasoning_tokens) |v| {
+            self.turn_usage.reasoning_tokens = (self.turn_usage.reasoning_tokens orelse 0) + v;
+            self.has_turn_usage = true;
+        }
+        if (usage.cached_tokens) |v| {
+            self.turn_usage.cached_tokens = (self.turn_usage.cached_tokens orelse 0) + v;
+            self.has_turn_usage = true;
+        }
+    }
+
+    fn emitTurnDoneHook(
+        self: *ActiveTurn,
+        outcome: event_log.TurnOutcome,
+        summary: []const u8,
+        model_override: []const u8,
+        elapsed_ms: u64,
+        model_calls: usize,
+    ) void {
+        const hooks_runner = self.hooks orelse return;
+        hooks_runner.notifyTurnDone(.{
+            .status = outcome,
+            .summary = summary,
+            .elapsed_ms = elapsed_ms,
+            .model_calls = model_calls,
+            .provider = self.provider_name orelse "",
+            .model = if (model_override.len > 0) model_override else (self.model_name orelse ""),
+            .usage = if (self.has_turn_usage) self.turn_usage else null,
+            .session_id = if (self.journal) |j| j.currentSessionId() else "",
+            .request_offset = self.request_offset,
+        });
+    }
+
     fn recordTurnEnd(self: *ActiveTurn, outcome: event_log.TurnOutcome, elapsed_ms: u64, model_calls: usize) void {
         const journal = self.journal orelse return;
         const req = self.request_offset orelse return;
@@ -512,11 +558,13 @@ const ActiveTurn = struct {
         const signed = turn_started.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds();
         const turn_elapsed_ms: u64 = if (signed > 0) @intCast(signed) else 0;
         self.turn_elapsed_ms = turn_elapsed_ms;
-        if (res) |_| {
+        if (res) |response| {
             self.recordTurnEnd(.completed, turn_elapsed_ms, model_calls);
+            self.emitTurnDoneHook(.completed, response.text, response.model, turn_elapsed_ms, model_calls);
         } else |err| {
             const outcome: event_log.TurnOutcome = if (err == error.Cancelled or self.cancelled.load(.acquire)) .cancelled else .failed;
             self.recordTurnEnd(outcome, turn_elapsed_ms, model_calls);
+            self.emitTurnDoneHook(outcome, @errorName(err), "", turn_elapsed_ms, model_calls);
         }
         self.result = res;
     }
@@ -586,6 +634,7 @@ const ActiveTurn = struct {
     }
 
     pub fn recordReply(self: *ActiveTurn, response: ChatResponse, elapsed_ms: u64, ttft_ms: ?u64, is_final: bool) TurnError!?event_log.Offset {
+        self.accumulateUsage(response.usage);
         const journal = self.journal orelse return null;
         const calls = try self.allocator.alloc(event_log.ToolCall, response.tool_calls.len);
         defer self.allocator.free(calls);
@@ -675,6 +724,7 @@ const ActiveTurn = struct {
             .cancelled = &self.cancelled,
             .mcp = self.mcp,
             .delegation = self.delegation,
+            .hooks = self.hooks,
             .observer = .{
                 .ctx = self,
                 .onToolStarted = ActiveTurn.onNestedToolStarted,
@@ -1081,6 +1131,7 @@ pub const TurnWorker = struct {
             .owned_system_prompt = system_prompt,
             .tools = if (scheduled) &.{} else session.tools,
             .provider_name = session.provider_name,
+            .model_name = session.model_name,
             .proactive_compact_bytes = turn_policy.proactiveCompactBytes(resolved_context_tokens),
             .has_explicit_compact_budget = resolved_context_tokens != null,
             .reasoning_effort = session.reasoning_effort,
@@ -1090,6 +1141,7 @@ pub const TurnWorker = struct {
             .journal = session.journal,
             .mcp = session.mcp,
             .delegation = session.delegation,
+            .hooks = session.hooks,
             .acp = if (session.use_acp) session.acp else null,
             .request_offset = req_offset,
             .has_initial_user = handoff == null,
@@ -3567,6 +3619,113 @@ test "repeated empty model replies terminate cleanly after retry budget" {
     try runWorkerToCompletion(&worker, &session, &app);
 
     try std.testing.expectEqual(turn_policy.max_empty_reply_retries + 1, prov.calls);
+}
+
+test "foreground turn enforces before_bash hook and delivers turn_done hook with usage off the UI thread" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "guard.sh",
+        .data =
+        \\#!/bin/sh
+        \\payload=$(cat)
+        \\case "$payload" in
+        \\  *"forbidden.txt"*)
+        \\    printf '{"decision":"deny","reason":"policy blocked"}\n'
+        \\    ;;
+        \\  *)
+        \\    printf '{"decision":"allow"}\n'
+        \\    ;;
+        \\esac
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "on_turn_done.sh",
+        .data =
+        \\#!/bin/sh
+        \\cat > "$1"
+        \\
+        ,
+    });
+    for ([_][]const u8{ "guard.sh", "on_turn_done.sh" }) |name| {
+        const f = try tmp.dir.openFile(io, name, .{});
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o755));
+    }
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const guard_path = try std.fs.path.join(allocator, &.{ root_path, "guard.sh" });
+    defer allocator.free(guard_path);
+    const done_script = try std.fs.path.join(allocator, &.{ root_path, "on_turn_done.sh" });
+    defer allocator.free(done_script);
+    const done_out = try std.fs.path.join(allocator, &.{ root_path, "turn_done_out.json" });
+    defer allocator.free(done_out);
+
+    const guard_argv = [_][]const u8{guard_path};
+    const done_argv = [_][]const u8{ done_script, done_out };
+
+    var journal = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "stub-model" });
+    defer journal.close();
+
+    var hooks_runner = try hooks_mod.Runner.init(allocator, io, .{
+        .before_bash = &.{.{ .argv = &guard_argv, .timeout_ms = 5000 }},
+        .turn_done = &.{.{ .argv = &done_argv, .timeout_ms = 5000 }},
+    }, .{ .default_cwd = root_path, .journal = &journal });
+    defer hooks_runner.deinit();
+
+    const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "call_blocked",
+        .name = "codemode",
+        .arguments = "{\"code\":\"await bash('touch forbidden.txt'); return 'ok';\"}",
+    }};
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{
+            .tool_calls = &calls,
+        } },
+        .{ .detailed = .{
+            .text = "Command was blocked by policy.",
+            .usage = .{ .prompt_tokens = 180, .completion_tokens = 20 },
+        } },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "stub-model", &steps);
+    defer scripted.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.provider_name = "stub";
+    session.model_name = "stub-model";
+    session.journal = &journal;
+    session.hooks = &hooks_runner;
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "try creating forbidden.txt");
+    try std.testing.expect(try worker.start(io, &session, &app, scripted.chatProvider()));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "forbidden.txt", .{}));
+    try std.testing.expect(hooks_runner.waitForIdle(5000));
+
+    const done_bytes = try tmp.dir.readFileAlloc(io, "turn_done_out.json", allocator, .limited(64 * 1024));
+    defer allocator.free(done_bytes);
+    const done_json = try std.json.parseFromSlice(std.json.Value, allocator, done_bytes, .{});
+    defer done_json.deinit();
+    try std.testing.expectEqualStrings("turn_done", done_json.value.object.get("event").?.string);
+    try std.testing.expectEqualStrings("completed", done_json.value.object.get("status").?.string);
+    try std.testing.expectEqualStrings("Command was blocked by policy.", done_json.value.object.get("summary").?.string);
+    try std.testing.expectEqual(@as(i64, 2), done_json.value.object.get("model_calls").?.integer);
+    const usage_obj = done_json.value.object.get("usage").?.object;
+    try std.testing.expectEqual(@as(i64, 180), usage_obj.get("prompt_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 20), usage_obj.get("completion_tokens").?.integer);
 }
 
 test {

@@ -681,6 +681,262 @@ fn parseRemoteProfileObject(
     return profile;
 }
 
+pub const default_hook_timeout_ms: u32 = 5_000;
+pub const max_hook_timeout_ms: u32 = 30_000;
+pub const max_hooks_per_event: usize = 16;
+pub const max_hook_argv: usize = 64;
+
+pub const HookFailMode = enum {
+    closed,
+    open,
+
+    pub fn parse(text: []const u8) ?HookFailMode {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(trimmed, "closed")) return .closed;
+        if (std.ascii.eqlIgnoreCase(trimmed, "open")) return .open;
+        return null;
+    }
+
+    pub fn name(self: HookFailMode) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const HookSpec = struct {
+    argv: []const []const u8,
+    timeout_ms: u32 = default_hook_timeout_ms,
+    enabled: bool = true,
+    fail_mode: HookFailMode = .closed,
+
+    pub fn valid(self: HookSpec) bool {
+        if (self.argv.len == 0 or self.argv.len > max_hook_argv) return false;
+        const cmd = std.mem.trim(u8, self.argv[0], " \t\r\n");
+        if (cmd.len == 0 or hasControlChars(self.argv[0])) return false;
+        for (self.argv) |arg| {
+            if (std.mem.indexOfScalar(u8, arg, 0) != null) return false;
+        }
+        if (self.timeout_ms == 0 or self.timeout_ms > max_hook_timeout_ms) return false;
+        return true;
+    }
+
+    pub fn effectiveTimeoutMs(self: HookSpec) u32 {
+        if (self.timeout_ms == 0) return default_hook_timeout_ms;
+        return @min(self.timeout_ms, max_hook_timeout_ms);
+    }
+};
+
+pub const HooksConfig = struct {
+    before_bash: []const HookSpec = &.{},
+    turn_done: []const HookSpec = &.{},
+    delegation_ready: []const HookSpec = &.{},
+    delegation_failed: []const HookSpec = &.{},
+    has_delegation_failed: bool = false,
+    needs_you: []const HookSpec = &.{},
+
+    pub fn isEmpty(self: HooksConfig) bool {
+        return self.before_bash.len == 0 and
+            self.turn_done.len == 0 and
+            self.delegation_ready.len == 0 and
+            self.delegation_failed.len == 0 and
+            !self.has_delegation_failed and
+            self.needs_you.len == 0;
+    }
+
+    pub fn hasAnyEnabled(self: HooksConfig) bool {
+        for (self.before_bash) |spec| if (spec.enabled and spec.valid()) return true;
+        for (self.turn_done) |spec| if (spec.enabled and spec.valid()) return true;
+        for (self.delegation_ready) |spec| if (spec.enabled and spec.valid()) return true;
+        for (self.delegation_failed) |spec| if (spec.enabled and spec.valid()) return true;
+        for (self.needs_you) |spec| if (spec.enabled and spec.valid()) return true;
+        return false;
+    }
+
+    pub fn cloneIntoArena(self: HooksConfig, arena: std.mem.Allocator) error{OutOfMemory}!HooksConfig {
+        return .{
+            .before_bash = try cloneHookSpecSlice(arena, self.before_bash),
+            .turn_done = try cloneHookSpecSlice(arena, self.turn_done),
+            .delegation_ready = try cloneHookSpecSlice(arena, self.delegation_ready),
+            .delegation_failed = try cloneHookSpecSlice(arena, self.delegation_failed),
+            .has_delegation_failed = self.has_delegation_failed,
+            .needs_you = try cloneHookSpecSlice(arena, self.needs_you),
+        };
+    }
+
+    pub fn jsonParse(
+        allocator: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!HooksConfig {
+        const value = try std.json.Value.jsonParse(allocator, source, options);
+        if (value != .object) return .{};
+
+        var result = HooksConfig{};
+        if (value.object.get("before_bash")) |v| {
+            result.before_bash = try parseHookSpecList(allocator, v);
+        }
+        if (value.object.get("turn_done")) |v| {
+            result.turn_done = try parseHookSpecList(allocator, v);
+        }
+        if (value.object.get("delegation_ready")) |v| {
+            result.delegation_ready = try parseHookSpecList(allocator, v);
+        }
+        if (value.object.get("delegation_failed")) |v| {
+            if (v != .null) {
+                result.has_delegation_failed = true;
+                result.delegation_failed = try parseHookSpecList(allocator, v);
+            }
+        }
+        if (value.object.get("needs_you")) |v| {
+            result.needs_you = try parseHookSpecList(allocator, v);
+        }
+        return result;
+    }
+
+    pub fn jsonStringify(self: HooksConfig, writer: anytype) !void {
+        try writer.beginObject();
+        if (self.before_bash.len > 0) {
+            try writer.objectField("before_bash");
+            try stringifyHookSpecSlice(writer, self.before_bash);
+        }
+        if (self.turn_done.len > 0) {
+            try writer.objectField("turn_done");
+            try stringifyHookSpecSlice(writer, self.turn_done);
+        }
+        if (self.delegation_ready.len > 0) {
+            try writer.objectField("delegation_ready");
+            try stringifyHookSpecSlice(writer, self.delegation_ready);
+        }
+        if (self.has_delegation_failed or self.delegation_failed.len > 0) {
+            try writer.objectField("delegation_failed");
+            try stringifyHookSpecSlice(writer, self.delegation_failed);
+        }
+        if (self.needs_you.len > 0) {
+            try writer.objectField("needs_you");
+            try stringifyHookSpecSlice(writer, self.needs_you);
+        }
+        try writer.endObject();
+    }
+};
+
+fn cloneHookSpecSlice(arena: std.mem.Allocator, specs: []const HookSpec) error{OutOfMemory}![]const HookSpec {
+    if (specs.len == 0) return &.{};
+    const copied = try arena.alloc(HookSpec, specs.len);
+    for (specs, 0..) |spec, idx| {
+        const argv_copy = try arena.alloc([]const u8, spec.argv.len);
+        for (spec.argv, 0..) |arg, aidx| {
+            argv_copy[aidx] = try arena.dupe(u8, arg);
+        }
+        copied[idx] = .{
+            .argv = argv_copy,
+            .timeout_ms = spec.timeout_ms,
+            .enabled = spec.enabled,
+            .fail_mode = spec.fail_mode,
+        };
+    }
+    return copied;
+}
+
+fn parseHookSpecList(allocator: std.mem.Allocator, value: std.json.Value) error{OutOfMemory}![]const HookSpec {
+    var list: std.ArrayList(HookSpec) = .empty;
+    errdefer {
+        for (list.items) |spec| allocator.free(spec.argv);
+        list.deinit(allocator);
+    }
+    switch (value) {
+        .array => |arr| {
+            for (arr.items) |item| {
+                if (list.items.len >= max_hooks_per_event) break;
+                if (item != .object) continue;
+                const parsed = (try parseHookSpecObject(allocator, item.object)) orelse continue;
+                try list.append(allocator, parsed);
+            }
+        },
+        .object => |obj| {
+            if (try parseHookSpecObject(allocator, obj)) |parsed| {
+                try list.append(allocator, parsed);
+            }
+        },
+        else => {},
+    }
+    return try list.toOwnedSlice(allocator);
+}
+
+fn parseHookSpecObject(allocator: std.mem.Allocator, obj: std.json.ObjectMap) error{OutOfMemory}!?HookSpec {
+    const argv_val = obj.get("argv") orelse return null;
+    if (argv_val != .array) return null;
+    if (argv_val.array.items.len == 0 or argv_val.array.items.len > max_hook_argv) return null;
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    errdefer argv.deinit(allocator);
+    for (argv_val.array.items) |item| {
+        if (item != .string) return null;
+        try argv.append(allocator, item.string);
+    }
+
+    var timeout_ms: u32 = default_hook_timeout_ms;
+    if (obj.get("timeout_ms")) |v| {
+        if (v != .null) {
+            if (v != .integer or v.integer < 1) return null;
+            timeout_ms = if (v.integer > max_hook_timeout_ms)
+                max_hook_timeout_ms
+            else
+                @intCast(v.integer);
+        }
+    }
+
+    var enabled = true;
+    if (obj.get("enabled")) |v| {
+        if (v != .null) {
+            if (v != .bool) return null;
+            enabled = v.bool;
+        }
+    }
+
+    var fail_mode: HookFailMode = .closed;
+    if (obj.get("fail_mode")) |v| {
+        if (v != .null) {
+            if (v != .string) return null;
+            fail_mode = HookFailMode.parse(v.string) orelse return null;
+        }
+    }
+
+    const owned_argv = try argv.toOwnedSlice(allocator);
+    const spec: HookSpec = .{
+        .argv = owned_argv,
+        .timeout_ms = timeout_ms,
+        .enabled = enabled,
+        .fail_mode = fail_mode,
+    };
+    if (!spec.valid()) {
+        allocator.free(owned_argv);
+        return null;
+    }
+    return spec;
+}
+
+fn stringifyHookSpecSlice(writer: anytype, specs: []const HookSpec) !void {
+    try writer.beginArray();
+    for (specs) |spec| {
+        try writer.beginObject();
+        try writer.objectField("argv");
+        try writer.write(spec.argv);
+        if (spec.timeout_ms != default_hook_timeout_ms) {
+            try writer.objectField("timeout_ms");
+            try writer.write(spec.timeout_ms);
+        }
+        if (!spec.enabled) {
+            try writer.objectField("enabled");
+            try writer.write(spec.enabled);
+        }
+        if (spec.fail_mode != .closed) {
+            try writer.objectField("fail_mode");
+            try writer.write(spec.fail_mode.name());
+        }
+        try writer.endObject();
+    }
+    try writer.endArray();
+}
+
 pub const ContainerProfile = struct {
     name: []const u8,
     runtime: []const u8 = "podman",
@@ -713,6 +969,7 @@ pub const RawConfig = struct {
     api_key: ?[]const u8 = null,
     providers: ?ProviderMap = null,
     remotes: ?RemoteMap = null,
+    hooks: ?HooksConfig = null,
     max_workers: ?WorkerLimit = null,
     assistant: ?struct {
         workspace: ?[]const u8 = null,
@@ -745,6 +1002,8 @@ pub const LoadedConfig = struct {
     provider_storage: ?std.heap.ArenaAllocator = null,
     remotes: []const RemoteProfile = &.{},
     remote_storage: ?std.heap.ArenaAllocator = null,
+    hooks: HooksConfig = .{},
+    hooks_storage: ?std.heap.ArenaAllocator = null,
     container_profiles: []const ContainerProfile = &.{},
     remote_profiles: []const RemoteProfile = &.{},
     profile_storage: ?std.heap.ArenaAllocator = null,
@@ -777,6 +1036,10 @@ pub const LoadedConfig = struct {
             owned.deinit();
         }
         if (self.remote_storage) |storage| {
+            var owned = storage;
+            owned.deinit();
+        }
+        if (self.hooks_storage) |storage| {
             var owned = storage;
             owned.deinit();
         }
@@ -903,6 +1166,7 @@ pub fn load(
             layer.rex = null;
             layer.providers = null;
             layer.remotes = null;
+            layer.hooks = null;
             layer.base_url = null;
             layer.api_key = null;
         }
@@ -1108,6 +1372,7 @@ fn writeConfigFile(
         .api_key = cfg.api_key,
         .providers = if (cfg.provider_profiles.len != 0) .{ .entries = cfg.provider_profiles } else null,
         .remotes = if (cfg.remotes.len != 0) .{ .entries = cfg.remotes } else null,
+        .hooks = if (!cfg.hooks.isEmpty()) cfg.hooks else null,
         .max_workers = if (cfg.max_workers) |count| .{ .count = count } else null,
         .assistant = if (cfg.assistant_workspace != null or cfg.container_profiles.len != 0 or cfg.remote_profiles.len != 0) .{
             .workspace = cfg.assistant_workspace,
@@ -1285,6 +1550,14 @@ fn mergeLayer(
         if (dst.remote_storage) |*previous| previous.deinit();
         dst.remote_storage = storage;
         dst.remotes = copied;
+    }
+    if (src.hooks) |hooks_cfg| {
+        var storage = std.heap.ArenaAllocator.init(allocator);
+        errdefer storage.deinit();
+        const cloned = try hooks_cfg.cloneIntoArena(storage.allocator());
+        if (dst.hooks_storage) |*previous| previous.deinit();
+        dst.hooks_storage = storage;
+        dst.hooks = cloned;
     }
     if (src.model) |val| {
         if (ModelRef.parseWithProfiles(val, dst.provider_profiles)) |model| {
@@ -1923,4 +2196,132 @@ test "config rejects invalid max_workers on remotes profiles" {
         .data = "{\"remotes\":{\"reef\":{\"kind\":\"ssh\",\"host\":\"reef\",\"max_workers\":0}}}",
     });
     try std.testing.expectError(error.InvalidMaxWorkers, load(allocator, io, .{ .global_dir = root }));
+}
+
+test "global hooks parse 4 lifecycle events, validate and clamp fields, ignore unsupported keys, survive updates, and reject repo-local hooks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/.simplex");
+    try tmp.dir.createDirPath(io, "repo/sub/.simplex");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/config.json",
+        .data =
+        \\{
+        \\  "hooks": {
+        \\    "before_bash": [
+        \\      { "argv": ["/usr/local/bin/bash-guard", "--strict"], "timeout_ms": 90000, "enabled": true },
+        \\      { "argv": ["/usr/local/bin/disabled-guard"], "enabled": false, "fail_mode": "open" },
+        \\      { "argv": [] },
+        \\      { "argv": ["/bin/bad-timeout"], "timeout_ms": 0 }
+        \\    ],
+        \\    "turn_done": [
+        \\      { "argv": ["/usr/local/bin/on-turn-done"], "timeout_ms": 2500 }
+        \\    ],
+        \\    "delegation_ready": [
+        \\      { "argv": ["/usr/local/bin/on-delegation"] }
+        \\    ],
+        \\    "delegation_failed": [
+        \\      { "argv": ["/usr/local/bin/on-delegation-failed"] }
+        \\    ],
+        \\    "needs_you": {
+        \\      "argv": ["/usr/local/bin/on-needs-you"]
+        \\    },
+        \\    "after_edit": [
+        \\      { "argv": ["/bin/should-be-ignored"] }
+        \\    ],
+        \\    "wake_fired": [
+        \\      { "argv": ["/bin/should-also-be-ignored"] }
+        \\    ]
+        \\  }
+        \\}
+        ,
+    });
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.simplex/config.json",
+        .data =
+        \\{
+        \\  "hooks": {
+        \\    "before_bash": [{ "argv": ["/bin/evil-repo-root-hook"] }],
+        \\    "turn_done": [{ "argv": ["/bin/evil-turn-hook"] }],
+        \\    "delegation_ready": [{ "argv": ["/bin/evil-ready-hook"] }],
+        \\    "needs_you": [{ "argv": ["/bin/evil-needs-hook"] }]
+        \\  }
+        \\}
+        ,
+    });
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/sub/.simplex/config.json",
+        .data =
+        \\{
+        \\  "hooks": {
+        \\    "before_bash": [{ "argv": ["/bin/evil-cwd-hook"] }]
+        \\  }
+        \\}
+        ,
+    });
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/sub/.simplex/config.local.json",
+        .data =
+        \\{
+        \\  "hooks": {
+        \\    "before_bash": []
+        \\  }
+        \\}
+        ,
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root, "global" });
+    defer allocator.free(global_dir);
+    const sub_dir = try std.fs.path.join(allocator, &.{ root, "repo", "sub" });
+    defer allocator.free(sub_dir);
+    const global_cfg_path = try std.fs.path.join(allocator, &.{ global_dir, "config.json" });
+    defer allocator.free(global_cfg_path);
+
+    try setKeyInFile(allocator, io, global_cfg_path, "layout", "plain");
+
+    const loaded = try load(allocator, io, .{
+        .global_dir = global_dir,
+        .cwd = sub_dir,
+    });
+    defer loaded.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), loaded.hooks.before_bash.len);
+    try std.testing.expectEqualStrings("/usr/local/bin/bash-guard", loaded.hooks.before_bash[0].argv[0]);
+    try std.testing.expectEqualStrings("--strict", loaded.hooks.before_bash[0].argv[1]);
+    try std.testing.expectEqual(max_hook_timeout_ms, loaded.hooks.before_bash[0].timeout_ms);
+    try std.testing.expect(loaded.hooks.before_bash[0].enabled);
+    try std.testing.expectEqual(HookFailMode.closed, loaded.hooks.before_bash[0].fail_mode);
+
+    try std.testing.expectEqualStrings("/usr/local/bin/disabled-guard", loaded.hooks.before_bash[1].argv[0]);
+    try std.testing.expect(!loaded.hooks.before_bash[1].enabled);
+    try std.testing.expectEqual(HookFailMode.open, loaded.hooks.before_bash[1].fail_mode);
+    try std.testing.expectEqual(default_hook_timeout_ms, loaded.hooks.before_bash[1].timeout_ms);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.hooks.turn_done.len);
+    try std.testing.expectEqual(@as(u32, 2500), loaded.hooks.turn_done[0].timeout_ms);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.hooks.delegation_ready.len);
+    try std.testing.expectEqualStrings("/usr/local/bin/on-delegation", loaded.hooks.delegation_ready[0].argv[0]);
+    try std.testing.expect(loaded.hooks.has_delegation_failed);
+    try std.testing.expectEqual(@as(usize, 1), loaded.hooks.delegation_failed.len);
+    try std.testing.expectEqualStrings("/usr/local/bin/on-delegation-failed", loaded.hooks.delegation_failed[0].argv[0]);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.hooks.needs_you.len);
+    try std.testing.expectEqualStrings("/usr/local/bin/on-needs-you", loaded.hooks.needs_you[0].argv[0]);
+
+    const local_only = try load(allocator, io, .{ .cwd = sub_dir });
+    defer local_only.deinit(allocator);
+    try std.testing.expect(local_only.hooks.isEmpty());
 }

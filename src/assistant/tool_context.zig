@@ -6,6 +6,7 @@ const Remote = @import("remote_boundary.zig");
 const config = @import("../config.zig");
 const codemode = @import("../agent/codemode.zig");
 const instructions = @import("../instructions.zig");
+const hooks_mod = @import("../hooks.zig");
 const journal = @import("../journal/event_log.zig");
 const mcp_config = @import("../mcp/config.zig");
 const mcp_manager = @import("../mcp/manager.zig");
@@ -31,6 +32,7 @@ pub const Backend = struct {
     workspace: ?Dir,
     environ_map: ?*const std.process.Environ.Map,
     mcp: ?*mcp_manager.Manager,
+    hooks: ?*hooks_mod.Runner = null,
     remote_driver: ?Remote.Driver = null,
 
     fn containerHost(self: Backend) Container.Host {
@@ -400,6 +402,7 @@ pub fn execute(self: *ToolContext, code: []const u8, execution: Execution) codem
         .observer = call.observer,
         .mcp = self.manager(),
         .delegation = call.delegation,
+        .hooks = self.backend.hooks,
     });
 }
 

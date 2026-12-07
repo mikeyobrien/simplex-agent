@@ -26,6 +26,7 @@ const config_mod = @import("config.zig");
 const delegation_ui_mod = @import("tui/delegation_ui.zig");
 const editor_mod = @import("tui/editor.zig");
 const event_log_mod = @import("journal/event_log.zig");
+const hooks_mod = @import("hooks.zig");
 const recall_mod = @import("journal/recall.zig");
 const instructions_mod = @import("instructions.zig");
 const mcp_cache_mod = @import("mcp/cache.zig");
@@ -1485,6 +1486,9 @@ fn runHeadlessPrompt(
         }
         _ = try worker.pollCompletion(session, app);
     }
+    if (session.hooks) |hooks_runner| {
+        _ = hooks_runner.waitForIdle(config_mod.max_hook_timeout_ms);
+    }
 
     if (session.history.items.len > 0) {
         const last = session.history.items[session.history.items.len - 1];
@@ -2092,8 +2096,15 @@ pub fn main(init: std.process.Init) !u8 {
     const mcp_inventory = try mcp_mgr.formatPromptInventory(allocator);
     defer if (mcp_inventory) |inv| allocator.free(inv);
 
+    var hooks_runner = try hooks_mod.Runner.init(allocator, io, loaded_config.hooks, .{
+        .environ_map = init.environ_map,
+        .default_cwd = foreground_path,
+    });
+    defer hooks_runner.deinit();
+
     var maybe_assistant_runner: ?assistant_runner_mod.AssistantRunner = if (assistant_mode)
         try assistant_runner_mod.AssistantRunner.init(allocator, io, assistant_dir.?, .{
+            .hooks = &hooks_runner,
             .acp_workers = if (self_exe) |exe| .{
                 .executable = exe,
                 .binary = init.environ_map.get("SIMPLEX_AGY_BIN") orelse "agy",
@@ -2206,6 +2217,7 @@ pub fn main(init: std.process.Init) !u8 {
     session.environ_map = init.environ_map;
     session.mcp = &mcp_mgr;
     session.delegation = if (maybe_assistant_runner) |*runner| runner.foregroundBridge() else null;
+    session.hooks = &hooks_runner;
     session.acp = &acp_client;
     session.use_acp = wants_agy;
     if (maybe_assistant_runner) |*runner| {
@@ -2239,6 +2251,8 @@ pub fn main(init: std.process.Init) !u8 {
         initial_places_owned = false;
     }
     try session.attachJournal(&app, &journal);
+    hooks_runner.attachJournal(&journal);
+    defer hooks_runner.detachJournal();
 
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
@@ -3992,6 +4006,7 @@ test {
     std.testing.refAllDecls(delegation_ui_mod);
     std.testing.refAllDecls(editor_mod);
     std.testing.refAllDecls(event_log_mod);
+    std.testing.refAllDecls(hooks_mod);
     std.testing.refAllDecls(recall_mod);
     std.testing.refAllDecls(instructions_mod);
     std.testing.refAllDecls(mcp_cache_mod);

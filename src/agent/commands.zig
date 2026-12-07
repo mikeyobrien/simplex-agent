@@ -2147,6 +2147,7 @@ fn recallKindLabel(kind: @TypeOf(@as(@import("../journal/event_log.zig").Entry, 
         .recall_result => "recall result",
         .mcp_call => "mcp",
         .mcp_result => "mcp result",
+        .hook_event => "hook",
     };
 }
 

@@ -1,6 +1,7 @@
 const bash_mod = @import("bash.zig");
 const std = @import("std");
 const event_log = @import("../journal/event_log.zig");
+const hooks_mod = @import("../hooks.zig");
 const Boundary = @import("../assistant/isolation.zig").Boundary;
 const mcp_manager = @import("../mcp/manager.zig");
 const recall_mod = @import("../journal/recall.zig");
@@ -172,6 +173,7 @@ pub const HostOptions = struct {
     observer: ?HostObserver = null,
     mcp: ?*mcp_manager.Manager = null,
     delegation: ?DelegationBridge = null,
+    hooks: ?*hooks_mod.Runner = null,
 };
 
 pub fn extractCodemodeCode(allocator: std.mem.Allocator, arguments_json: []const u8) error{OutOfMemory}!?[]u8 {
@@ -772,7 +774,61 @@ const HostContext = struct {
         const reasoning = request.reasoning;
         const started = std.Io.Clock.awake.now(self.io);
 
-        const call_offset: ?event_log.Offset = if (self.requireExecutionOffset(out) catch return) |exec_off|
+        if (self.opts.inspection_only and request.wait_ms != null) {
+            self.setCallError(out, "Background bash jobs are disabled during prompt deepening", false);
+            return;
+        }
+        const effective_timeout_ms: ?u64 = if (self.opts.inspection_only)
+            @min(request.timeout_ms orelse 30_000, 30_000)
+        else
+            request.timeout_ms;
+
+        const exec_offset: ?event_log.Offset = self.requireExecutionOffset(out) catch return;
+
+        if (self.opts.hooks) |hooks_runner| {
+            var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const hook_cwd: []const u8 = if (self.opts.journal) |j|
+                j.cwd
+            else if (self.effectiveWorkspace()) |ws|
+                if (ws.realPath(self.io, &cwd_buf)) |n| cwd_buf[0..n] else |_| ""
+            else
+                "";
+            const decision = hooks_runner.checkBeforeBash(self.allocator, .{
+                .command = command,
+                .cwd = hook_cwd,
+                .background = request.wait_ms != null and request.wait_ms.? == 0,
+                .timeout_ms = effective_timeout_ms,
+                .call_id = self.opts.call_id,
+                .session_id = if (self.opts.journal) |j| j.currentSessionId() else "",
+                .execution_offset = exec_offset,
+                .journal = self.opts.journal,
+            }, &self.local_cancelled) catch |err| switch (err) {
+                error.Cancelled => {
+                    out.*.fatal_error = fatal_cancelled;
+                    return;
+                },
+                error.OutOfMemory => {
+                    out.*.fatal_error = fatal_oom;
+                    return;
+                },
+            };
+            defer decision.deinit(self.allocator);
+            if (!decision.allowed) {
+                if (decision.reason) |reason| {
+                    self.setCallErrorFmt(
+                        out,
+                        "before_bash hook denied command: {s}",
+                        .{reason},
+                        "before_bash hook denied command",
+                    );
+                } else {
+                    self.setCallError(out, "before_bash hook denied command", false);
+                }
+                return;
+            }
+        }
+
+        const call_offset: ?event_log.Offset = if (exec_offset) |exec_off|
             (self.appendJournalOrFatal(.{ .bash_call = .{
                 .execution = exec_off,
                 .command = command,
@@ -782,15 +838,6 @@ const HostContext = struct {
             } }, out) catch return).?
         else
             null;
-
-        if (self.opts.inspection_only and request.wait_ms != null) {
-            self.setCallError(out, "Background bash jobs are disabled during prompt deepening", false);
-            return;
-        }
-        const effective_timeout_ms: ?u64 = if (self.opts.inspection_only)
-            @min(request.timeout_ms orelse 30_000, 30_000)
-        else
-            request.timeout_ms;
         const opts: bash_mod.BashOptions = .{
             .workspace = self.effectiveWorkspace(),
             .blob_workspace = if (self.opts.journal) |journal| journal.workspace else self.opts.blob_workspace,
@@ -2483,4 +2530,105 @@ test "background Bash process groups are gone after kill, turn exit, or cancel e
         try std.testing.expectError(error.ProcessNotFound, std.posix.kill(leader, @fromBackingInt(@intCast(0))));
         try std.testing.expectError(error.ProcessNotFound, std.posix.kill(child, @fromBackingInt(@intCast(0))));
     }
+}
+
+test "codemode before_bash hook denies blocked shell commands without side effects and allows permitted commands" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "guard.sh",
+        .data =
+        \\#!/bin/sh
+        \\payload=$(cat)
+        \\case "$payload" in
+        \\  *"blocked_marker"*)
+        \\    printf '{"decision":"deny","reason":"blocked"}\n'
+        \\    ;;
+        \\  *)
+        \\    printf '{"decision":"allow"}\n'
+        \\    ;;
+        \\esac
+        \\
+        ,
+    });
+    {
+        const script_file = try tmp.dir.openFile(io, "guard.sh", .{});
+        defer script_file.close(io);
+        try script_file.setPermissions(io, .fromMode(0o755));
+    }
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ root_path, "guard.sh" });
+    defer allocator.free(script_path);
+
+    const argv = [_][]const u8{script_path};
+    var hooks_runner = try hooks_mod.Runner.init(allocator, io, .{
+        .before_bash = &.{.{ .argv = &argv, .timeout_ms = 5000 }},
+    }, .{ .default_cwd = root_path });
+    defer hooks_runner.deinit();
+
+    var journal = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "stub" });
+    defer journal.close();
+    const req_off = try journal.append(.{ .user_request = .{ .text = "test hooks" } });
+    const reply_off = try journal.append(.{ .model_reply = .{
+        .model = "stub",
+        .kind = .codemode,
+        .text = "",
+        .request = req_off,
+    } });
+    const exec_off = try journal.append(.{ .execution = .{ .reply = reply_off } });
+
+    const cancelled = std.atomic.Value(bool).init(false);
+    const denied_res = try execute(allocator, io, "await bash('touch blocked_marker.txt'); return 'ran';", .{
+        .workspace = tmp.dir,
+        .journal = &journal,
+        .execution_offset = exec_off,
+        .cancelled = &cancelled,
+        .hooks = &hooks_runner,
+    });
+    defer denied_res.deinit(allocator);
+
+    try std.testing.expect(denied_res.failed);
+    try std.testing.expectEqual(@as(usize, 0), denied_res.bash_calls);
+    try std.testing.expect(std.mem.indexOf(u8, denied_res.value, "before_bash hook denied command: blocked") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "blocked_marker.txt", .{}));
+
+    const allowed_res = try execute(allocator, io, "const r = await bash('printf permitted > allowed_marker.txt'); return r.exitCode;", .{
+        .workspace = tmp.dir,
+        .journal = &journal,
+        .execution_offset = exec_off,
+        .cancelled = &cancelled,
+        .hooks = &hooks_runner,
+    });
+    defer allowed_res.deinit(allocator);
+
+    try std.testing.expect(!allowed_res.failed);
+    try std.testing.expectEqual(@as(usize, 1), allowed_res.bash_calls);
+    const marker = try tmp.dir.readFileAlloc(io, "allowed_marker.txt", allocator, .limited(64));
+    defer allocator.free(marker);
+    try std.testing.expectEqualStrings("permitted", marker);
+
+    var reopened = try event_log.Log.openReadOnly(allocator, io, tmp.dir, journal.currentSessionId());
+    defer reopened.close();
+    var denied_events: usize = 0;
+    var allowed_events: usize = 0;
+    var bash_calls: usize = 0;
+    for (reopened.entries.items) |entry| {
+        if (entry.kind == .bash_call) bash_calls += 1;
+        if (entry.kind != .hook_event) continue;
+        const parsed = try reopened.read(allocator, entry.offset);
+        defer parsed.deinit();
+        const ev = parsed.value.event.hook_event;
+        try std.testing.expectEqual(event_log.HookTrigger.before_bash, ev.trigger);
+        if (ev.outcome == .denied) denied_events += 1;
+        if (ev.outcome == .allowed) allowed_events += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), denied_events);
+    try std.testing.expectEqual(@as(usize, 1), allowed_events);
+    try std.testing.expectEqual(@as(usize, 1), bash_calls);
 }

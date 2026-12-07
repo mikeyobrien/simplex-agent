@@ -140,6 +140,34 @@ pub const McpResult = struct {
     }
 };
 
+pub const HookTrigger = enum {
+    before_bash,
+    turn_done,
+    delegation_ready,
+    delegation_failed,
+    needs_you,
+};
+
+pub const HookOutcome = enum {
+    allowed,
+    denied,
+    notified,
+    timed_out,
+    failed,
+};
+
+pub const HookEvent = struct {
+    execution: ?Offset = null,
+    request: ?Offset = null,
+    trigger: HookTrigger,
+    outcome: HookOutcome,
+    argv0: []const u8 = "",
+    exit_code: ?i32 = null,
+    reason: ?[]const u8 = null,
+    job_id: ?[]const u8 = null,
+    elapsed_ms: u64 = 0,
+};
+
 pub const Event = union(enum) {
     session_start: SessionStart,
     user_request: UserRequest,
@@ -228,6 +256,7 @@ pub const Event = union(enum) {
         elapsed_ms: u64 = 0,
         model_calls: usize = 0,
     },
+    hook_event: HookEvent,
 };
 
 pub const Record = struct {
@@ -857,6 +886,10 @@ pub const Log = struct {
         wake_fired: struct { request: ?Offset = null },
         park_event: struct { execution: Offset },
         turn_end: struct { request: Offset },
+        hook_event: struct {
+            execution: ?Offset = null,
+            request: ?Offset = null,
+        },
     };
 
     const RecoveryRecord = struct {
@@ -932,6 +965,12 @@ pub const Log = struct {
             .wake_fired => |e| if (e.request) |req| .{ req, .user_request, false } else return .{ .turn_id = record.turn_id },
             .park_event => |e| .{ e.execution, .execution, false },
             .turn_end => |e| .{ e.request, .user_request, false },
+            .hook_event => |e| if (e.execution) |exec_off|
+                .{ exec_off, .execution, false }
+            else if (e.request) |req_off|
+                .{ req_off, .user_request, false }
+            else
+                return .{ .turn_id = record.turn_id },
         };
         const i = self.find(parent[0]) orelse return error.InvalidLink;
         const entry = self.entries.items[i];
@@ -2083,6 +2122,149 @@ test "loadLatestSessionFork follows fork chains without importing empty or advis
     try std.testing.expectEqualStrings("first root answer", snap.entries[1].assistant);
     try std.testing.expectEqualStrings("follow up in fork", snap.entries[2].user);
     try std.testing.expectEqualStrings("fork answer", snap.entries[3].assistant);
+}
+
+test "hook_event records round-trip on reopen and legacy journals without hook_event still replay cleanly" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var session_id_buf: [64]u8 = undefined;
+    var session_id_len: usize = 0;
+    var exec_off: Offset = 0;
+    var req_off: Offset = 0;
+    var hook_bash_off: Offset = 0;
+    var hook_turn_off: Offset = 0;
+    var hook_needs_off: Offset = 0;
+
+    {
+        var writer = try SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+            .session_id = "01900000-0000-7000-8000-000000000101",
+            .model = "stub",
+        });
+        defer writer.close();
+        const sid = writer.currentSessionId();
+        @memcpy(session_id_buf[0..sid.len], sid);
+        session_id_len = sid.len;
+
+        req_off = try writer.append(.{ .user_request = .{ .text = "run build" } });
+        const reply_off = try writer.append(.{ .model_reply = .{
+            .model = "stub",
+            .kind = .codemode,
+            .text = "",
+            .request = req_off,
+        } });
+        exec_off = try writer.append(.{ .execution = .{ .reply = reply_off } });
+        hook_bash_off = try writer.append(.{ .hook_event = .{
+            .execution = exec_off,
+            .trigger = .before_bash,
+            .outcome = .denied,
+            .argv0 = "/usr/local/bin/policy",
+            .exit_code = 0,
+            .reason = "blocked dangerous command",
+            .elapsed_ms = 12,
+        } });
+        _ = try writer.append(.{ .execution_result = .{
+            .execution = exec_off,
+            .value = "denied",
+            .failed = true,
+        } });
+        _ = try writer.append(.{ .turn_end = .{
+            .request = req_off,
+            .outcome = .completed,
+            .elapsed_ms = 50,
+            .model_calls = 1,
+        } });
+        hook_turn_off = try writer.append(.{ .hook_event = .{
+            .request = req_off,
+            .trigger = .turn_done,
+            .outcome = .notified,
+            .argv0 = "/usr/local/bin/notify",
+            .exit_code = 0,
+            .elapsed_ms = 8,
+        } });
+        hook_needs_off = try writer.append(.{ .hook_event = .{
+            .trigger = .needs_you,
+            .outcome = .timed_out,
+            .argv0 = "/usr/local/bin/alert",
+            .reason = "hook timed out after 5000ms",
+            .job_id = "dlg_42",
+            .elapsed_ms = 5000,
+        } });
+    }
+
+    var reopened = try Log.openReadOnly(allocator, io, tmp.dir, session_id_buf[0..session_id_len]);
+    defer reopened.close();
+
+    var found_bash: usize = 0;
+    var found_turn: usize = 0;
+    var found_needs: usize = 0;
+    for (reopened.entries.items) |entry| {
+        if (entry.kind != .hook_event) continue;
+        const parsed = try reopened.read(allocator, entry.offset);
+        defer parsed.deinit();
+        const ev = parsed.value.event.hook_event;
+        if (entry.offset == hook_bash_off) {
+            found_bash += 1;
+            try std.testing.expectEqual(HookTrigger.before_bash, ev.trigger);
+            try std.testing.expectEqual(HookOutcome.denied, ev.outcome);
+            try std.testing.expectEqual(exec_off, ev.execution.?);
+            try std.testing.expectEqual(exec_off, entry.parent.?);
+            try std.testing.expectEqual(req_off, entry.turn_id.?);
+            try std.testing.expectEqualStrings("/usr/local/bin/policy", ev.argv0);
+            try std.testing.expectEqual(@as(?i32, 0), ev.exit_code);
+            try std.testing.expectEqualStrings("blocked dangerous command", ev.reason.?);
+            try std.testing.expectEqual(@as(u64, 12), ev.elapsed_ms);
+        } else if (entry.offset == hook_turn_off) {
+            found_turn += 1;
+            try std.testing.expectEqual(HookTrigger.turn_done, ev.trigger);
+            try std.testing.expectEqual(HookOutcome.notified, ev.outcome);
+            try std.testing.expectEqual(req_off, ev.request.?);
+            try std.testing.expectEqual(req_off, entry.parent.?);
+        } else if (entry.offset == hook_needs_off) {
+            found_needs += 1;
+            try std.testing.expectEqual(HookTrigger.needs_you, ev.trigger);
+            try std.testing.expectEqual(HookOutcome.timed_out, ev.outcome);
+            try std.testing.expect(entry.parent == null);
+            try std.testing.expectEqualStrings("dlg_42", ev.job_id.?);
+            try std.testing.expectEqualStrings("hook timed out after 5000ms", ev.reason.?);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), found_bash);
+    try std.testing.expectEqual(@as(usize, 1), found_turn);
+    try std.testing.expectEqual(@as(usize, 1), found_needs);
+
+    {
+        var legacy = try SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+            .session_id = "01900000-0000-7000-8000-000000000102",
+            .model = "stub",
+        });
+        defer legacy.close();
+        const r = try legacy.append(.{ .user_request = .{ .text = "legacy hello" } });
+        _ = try legacy.append(.{ .model_reply = .{
+            .model = "stub",
+            .kind = .answer,
+            .text = "legacy world",
+            .request = r,
+            .final = true,
+        } });
+        _ = try legacy.append(.{ .turn_end = .{
+            .request = r,
+            .outcome = .completed,
+            .elapsed_ms = 10,
+            .model_calls = 1,
+        } });
+    }
+
+    var legacy_reopened = try Log.openReadOnly(allocator, io, tmp.dir, "01900000-0000-7000-8000-000000000102");
+    defer legacy_reopened.close();
+    try std.testing.expectEqual(@as(usize, 4), legacy_reopened.entries.items.len);
+    const snap = (try loadLatestSessionFork(allocator, io, tmp.dir)).?;
+    defer snap.deinit(allocator);
+    try std.testing.expectEqualStrings("01900000-0000-7000-8000-000000000102", snap.parent_session_id);
+    try std.testing.expectEqualStrings("legacy hello", snap.entries[0].user);
+    try std.testing.expectEqualStrings("legacy world", snap.entries[1].assistant);
 }
 
 test {

@@ -30,6 +30,7 @@ pub const BashOptions = struct {
     stdin_data: ?[]const u8 = null,
     timeout_ms: ?u64 = null,
     idle_timeout_ms: ?u64 = null,
+    max_capture_bytes: ?usize = null,
 };
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -427,7 +428,7 @@ fn collectBash(
         }
     }
 
-    const memory_limit = if (job == null) max_memory_capture_bytes else inline_stream_bytes;
+    const memory_limit = opts.max_capture_bytes orelse if (job == null) max_memory_capture_bytes else inline_stream_bytes;
     var stdout_cap: StreamCapture = .{ .memory_limit = memory_limit };
     defer stdout_cap.deinit(allocator, io);
     var stderr_cap: StreamCapture = .{ .memory_limit = memory_limit };
