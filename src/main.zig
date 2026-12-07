@@ -39,6 +39,7 @@ const metrics_mod = @import("metrics.zig");
 const openai_compat_mod = @import("providers/openai_compat.zig");
 const assistant_e2e_mod = @import("assistant/e2e_test.zig");
 const os_timer = @import("assistant/os_timer.zig");
+const assistant_control_socket_mod = @import("assistant/control_socket.zig");
 const assistant_runner_mod = @import("assistant/runner.zig");
 const assistant_store_mod = @import("assistant/store.zig");
 const places_mod = @import("assistant/places.zig");
@@ -1820,6 +1821,153 @@ fn runSpaceCommand(
     }
 }
 
+fn writeAssistantControlClientError(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    json_mode: bool,
+    code: []const u8,
+    message: []const u8,
+) !u8 {
+    if (json_mode) {
+        const line = try stdio_rpc_mod.encodeJsonLine(allocator, .{
+            .ok = false,
+            .@"error" = code,
+            .message = message,
+        });
+        defer allocator.free(line);
+        try cli_mod.writeStdout(io, line);
+    } else {
+        try printStderr(io, "{s}\n", .{message});
+    }
+    return 1;
+}
+
+fn runAssistantControlCommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    flags: cli_mod.AssistantControlFlags,
+) !u8 {
+    if (flags.action == .help) {
+        try cli_mod.writeStdout(io, cli_mod.assistant_control_usage);
+        return 0;
+    }
+
+    const global_dir = try instructions_mod.resolveGlobalDir(allocator, environ_map);
+    defer if (global_dir) |path| allocator.free(path);
+
+    const assistant_dir_path = assistant_control_socket_mod.resolveAssistantDirPath(
+        allocator,
+        io,
+        global_dir,
+        flags.assistant_dir orelse environ_map.get("SIMPLEX_ASSISTANT_DIR"),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return writeAssistantControlClientError(
+            allocator,
+            io,
+            flags.json,
+            "invalid_assistant_dir",
+            "Could not resolve Assistant state directory. Pass --assistant-dir <dir> or set HOME.",
+        ),
+    };
+    defer allocator.free(assistant_dir_path);
+
+    const socket_path = try assistant_control_socket_mod.socketPathForDir(allocator, assistant_dir_path);
+    defer allocator.free(socket_path);
+
+    const response = (switch (flags.action) {
+        .status => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
+            .op = "status",
+        }),
+        .trigger => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
+            .op = "trigger",
+            .goal = flags.goal.?,
+            .title = flags.title,
+            .space = flags.space,
+            .cwd = flags.cwd,
+            .source = flags.source,
+            .payload = flags.payload,
+            .isolation = flags.isolation,
+        }),
+        .approve => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
+            .op = "approve",
+            .id = flags.id.?,
+            .answer = flags.answer.?,
+            .rev = flags.rev,
+        }),
+        .cancel => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
+            .op = "cancel",
+            .id = flags.id.?,
+        }),
+        .help => unreachable,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.AssistantUnavailable => {
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "Assistant is not running (control socket unavailable at {s}). Start it with 'simplex-agent assistant'.",
+                .{socket_path},
+            );
+            defer allocator.free(msg);
+            return writeAssistantControlClientError(allocator, io, flags.json, "assistant_unavailable", msg);
+        },
+        error.NameTooLong => return writeAssistantControlClientError(
+            allocator,
+            io,
+            flags.json,
+            "socket_path_too_long",
+            "Assistant control socket path exceeds the system Unix socket path limit.",
+        ),
+        error.RequestTooLarge => return writeAssistantControlClientError(
+            allocator,
+            io,
+            flags.json,
+            "request_too_large",
+            "Control request exceeds the maximum allowed size.",
+        ),
+        error.ResponseTooLarge => return writeAssistantControlClientError(
+            allocator,
+            io,
+            flags.json,
+            "response_too_large",
+            "Control response exceeded the maximum allowed size.",
+        ),
+        error.TimedOut => return writeAssistantControlClientError(
+            allocator,
+            io,
+            flags.json,
+            "timeout",
+            "Timed out waiting for Assistant control socket response.",
+        ),
+        error.ProtocolError => return writeAssistantControlClientError(
+            allocator,
+            io,
+            flags.json,
+            "protocol_error",
+            "Assistant closed the control connection without a valid response.",
+        ),
+    };
+    defer allocator.free(response);
+
+    const formatted = try assistant_control_socket_mod.formatHumanResponse(allocator, response);
+    defer formatted.deinit(allocator);
+
+    if (flags.json) {
+        const line = try std.fmt.allocPrint(allocator, "{s}\n", .{response});
+        defer allocator.free(line);
+        try cli_mod.writeStdout(io, line);
+        return if (formatted.ok) 0 else 1;
+    }
+
+    if (formatted.ok) {
+        try cli_mod.writeStdout(io, formatted.text);
+        return 0;
+    }
+    try cli_mod.writeStderr(io, formatted.text);
+    return 1;
+}
+
 fn dispatchNonInteractiveCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1829,6 +1977,13 @@ fn dispatchNonInteractiveCommand(
 ) !?u8 {
     switch (command) {
         .chat, .assistant => return null,
+        .assistant_control => {
+            const flags = cli_mod.parseAssistantControlFlags(args[2..]) orelse {
+                try cli_mod.writeStderr(io, cli_mod.assistant_control_usage);
+                return 1;
+            };
+            return try runAssistantControlCommand(allocator, io, environ_map, flags);
+        },
         .wake => {
             const flags = cli_mod.parseWakeFlags(args[2..]) orelse {
                 try cli_mod.writeStderr(io, cli_mod.wake_usage);

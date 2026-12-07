@@ -24,6 +24,10 @@ const cli_help_text =
     \\  simplex-agent assistant [chat flags]       Start Simplex Assistant with a cross-repo Work list
     \\  simplex-agent assistant --max-workers <n>  Override each Assistant worker budget (positive integer)
     \\  simplex-agent assistant --assistant-dir <path>  Override the Assistant state directory
+    \\  simplex-agent assistant status [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant trigger --goal <text> [--title <t>] [--space <slug>] [--source <name>] [--payload <text>] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
     \\  simplex-agent wake --due [--assistant-dir <dir>]
     \\  simplex-agent wake install-timer [--assistant-dir <dir>] [--interval <seconds>] [--unit-dir <dir>]
     \\  simplex-agent wake uninstall-timer [--unit-dir <dir>]
@@ -233,6 +237,7 @@ pub fn loadOAuthConfig(environ_map: *const std.process.Environ.Map) chatgpt_oaut
 pub const CliCommand = enum {
     chat,
     assistant,
+    assistant_control,
     wake,
     space,
     invalid_assistant_args,
@@ -293,6 +298,7 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
     if (std.mem.eql(u8, first, "assistant")) {
         const rest = args[2..];
         if (rest.len == 1 and (hasFlag(rest, "--help") or hasFlag(rest, "-h"))) return .help;
+        if (rest.len >= 1 and isAssistantControlSubcommand(rest[0])) return .assistant_control;
         if (parseChatFlags(rest) != null) return .assistant;
         return if (hasInvalidMaxWorkersFlag(rest)) .invalid_max_workers else .invalid_assistant_args;
     }
@@ -346,6 +352,116 @@ fn consumeFlagValue(args: []const [:0]const u8, index: *usize, flag_name: []cons
         }
     }
     return null;
+}
+
+fn isAssistantControlSubcommand(sub: []const u8) bool {
+    return std.mem.eql(u8, sub, "status") or
+        std.mem.eql(u8, sub, "trigger") or
+        std.mem.eql(u8, sub, "approve") or
+        std.mem.eql(u8, sub, "cancel");
+}
+
+pub const assistant_control_usage =
+    \\Usage:
+    \\  simplex-agent assistant status [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant trigger --goal <text> [--title <t>] [--space <slug>] [--place <slug>] [--cwd <path>] [--source <name>] [--payload <text>] [--isolation <readonly|worktree>] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
+    \\
+;
+
+pub const AssistantControlFlags = struct {
+    action: enum { status, trigger, approve, cancel, help },
+    assistant_dir: ?[]const u8 = null,
+    json: bool = false,
+    goal: ?[]const u8 = null,
+    title: ?[]const u8 = null,
+    space: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
+    source: ?[]const u8 = null,
+    payload: ?[]const u8 = null,
+    isolation: ?[]const u8 = null,
+    id: ?[]const u8 = null,
+    answer: ?[]const u8 = null,
+    rev: ?u64 = null,
+};
+
+pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlFlags {
+    if (args.len == 0) return null;
+    if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h") or std.mem.eql(u8, args[0], "help")) {
+        return .{ .action = .help };
+    }
+    const action = std.StaticStringMap(@FieldType(AssistantControlFlags, "action")).initComptime(.{
+        .{ "status", .status },
+        .{ "trigger", .trigger },
+        .{ "approve", .approve },
+        .{ "cancel", .cancel },
+    }).get(args[0]) orelse return null;
+
+    var flags: AssistantControlFlags = .{ .action = action };
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            return .{ .action = .help };
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            flags.json = true;
+        } else if (consumeFlagValue(args, &i, "--assistant-dir")) |dir| {
+            if (flags.assistant_dir != null or !validDirectoryFlag(dir)) return null;
+            flags.assistant_dir = dir;
+        } else if (consumeFlagValue(args, &i, "--goal")) |goal| {
+            if (flags.action != .trigger or flags.goal != null or std.mem.trim(u8, goal, " \t\r\n").len == 0) return null;
+            flags.goal = goal;
+        } else if (consumeFlagValue(args, &i, "--title")) |title| {
+            if (flags.action != .trigger or flags.title != null) return null;
+            flags.title = title;
+        } else if (consumeFlagValue(args, &i, "--space") orelse consumeFlagValue(args, &i, "--place")) |space| {
+            if (flags.action != .trigger or flags.space != null or flags.cwd != null or std.mem.trim(u8, space, " \t\r\n").len == 0) return null;
+            flags.space = space;
+        } else if (consumeFlagValue(args, &i, "--cwd")) |cwd| {
+            if (flags.action != .trigger or flags.cwd != null or flags.space != null or !validDirectoryFlag(cwd)) return null;
+            flags.cwd = cwd;
+        } else if (consumeFlagValue(args, &i, "--source")) |source| {
+            if (flags.action != .trigger or flags.source != null) return null;
+            flags.source = source;
+        } else if (consumeFlagValue(args, &i, "--payload")) |payload| {
+            if (flags.action != .trigger or flags.payload != null) return null;
+            flags.payload = payload;
+        } else if (consumeFlagValue(args, &i, "--isolation")) |iso| {
+            if (flags.action != .trigger or flags.isolation != null or std.mem.trim(u8, iso, " \t\r\n").len == 0) return null;
+            flags.isolation = iso;
+        } else if (consumeFlagValue(args, &i, "--rev")) |raw_rev| {
+            if (flags.action != .approve or flags.rev != null) return null;
+            flags.rev = std.fmt.parseInt(u64, std.mem.trim(u8, raw_rev, " \t\r\n"), 10) catch return null;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            return null;
+        } else {
+            switch (flags.action) {
+                .approve => {
+                    if (flags.id == null) {
+                        if (std.mem.trim(u8, arg, " \t\r\n").len == 0) return null;
+                        flags.id = arg;
+                    } else if (flags.answer == null) {
+                        if (std.mem.trim(u8, arg, " \t\r\n").len == 0) return null;
+                        flags.answer = arg;
+                    } else return null;
+                },
+                .cancel => {
+                    if (flags.id != null or std.mem.trim(u8, arg, " \t\r\n").len == 0) return null;
+                    flags.id = arg;
+                },
+                else => return null,
+            }
+        }
+    }
+
+    switch (flags.action) {
+        .status, .help => {},
+        .trigger => if (flags.goal == null) return null,
+        .approve => if (flags.id == null or flags.answer == null) return null,
+        .cancel => if (flags.id == null) return null,
+    }
+    return flags;
 }
 
 pub const wake_usage =
@@ -1427,7 +1543,7 @@ pub fn runAuthCommand(
                 try writeStdout(io, "ChatGPT OAuth: not signed in. Run `simplex-agent login`.\n");
             }
         },
-        .chat, .assistant, .wake, .space, .invalid_assistant_args, .invalid_max_workers, .config, .mcp_serve, .version, .help => unreachable,
+        .chat, .assistant, .assistant_control, .wake, .space, .invalid_assistant_args, .invalid_max_workers, .config, .mcp_serve, .version, .help => unreachable,
     }
 }
 
@@ -1759,4 +1875,60 @@ test "named provider profile resolves --model alias, api_key_env, expanded heade
     try std.testing.expectEqualStrings("openai", legacy_active.providerName());
     try std.testing.expectEqualStrings("https://legacy.example/v1", legacy_active.inner.openai.config.base_url);
     try std.testing.expectEqualStrings("legacy-top-key", legacy_active.inner.openai.config.api_key.?);
+}
+
+test "parseCliCommand and parseAssistantControlFlags route assistant control subcommands and reject emit" {
+    const status_args = [_][:0]const u8{ "simplex-agent", "assistant", "status", "--assistant-dir", "/tmp/a", "--json" };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&status_args));
+    const status_flags = parseAssistantControlFlags(status_args[2..]).?;
+    try std.testing.expectEqual(@FieldType(AssistantControlFlags, "action").status, status_flags.action);
+    try std.testing.expectEqualStrings("/tmp/a", status_flags.assistant_dir.?);
+    try std.testing.expect(status_flags.json);
+
+    const trigger_args = [_][:0]const u8{
+        "simplex-agent", "assistant",                 "trigger",
+        "--goal",        "Investigate build failure", "--title",
+        "CI Failure",    "--space",                   "backend",
+        "--source",      "github",                    "--payload",
+        "exit 1",        "--isolation",               "worktree",
+        "--json",
+    };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&trigger_args));
+    const trigger_flags = parseAssistantControlFlags(trigger_args[2..]).?;
+    try std.testing.expectEqual(@FieldType(AssistantControlFlags, "action").trigger, trigger_flags.action);
+    try std.testing.expectEqualStrings("Investigate build failure", trigger_flags.goal.?);
+    try std.testing.expectEqualStrings("CI Failure", trigger_flags.title.?);
+    try std.testing.expectEqualStrings("backend", trigger_flags.space.?);
+    try std.testing.expectEqualStrings("github", trigger_flags.source.?);
+    try std.testing.expectEqualStrings("exit 1", trigger_flags.payload.?);
+    try std.testing.expectEqualStrings("worktree", trigger_flags.isolation.?);
+    try std.testing.expect(trigger_flags.json);
+
+    const approve_args = [_][:0]const u8{ "simplex-agent", "assistant", "approve", "dlg_4", "Proceed with deploy", "--rev", "3" };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&approve_args));
+    const approve_flags = parseAssistantControlFlags(approve_args[2..]).?;
+    try std.testing.expectEqual(@FieldType(AssistantControlFlags, "action").approve, approve_flags.action);
+    try std.testing.expectEqualStrings("dlg_4", approve_flags.id.?);
+    try std.testing.expectEqualStrings("Proceed with deploy", approve_flags.answer.?);
+    try std.testing.expectEqual(@as(?u64, 3), approve_flags.rev);
+
+    const cancel_args = [_][:0]const u8{ "simplex-agent", "assistant", "cancel", "#7", "--assistant-dir", "/tmp/b" };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&cancel_args));
+    const cancel_flags = parseAssistantControlFlags(cancel_args[2..]).?;
+    try std.testing.expectEqual(@FieldType(AssistantControlFlags, "action").cancel, cancel_flags.action);
+    try std.testing.expectEqualStrings("#7", cancel_flags.id.?);
+    try std.testing.expectEqualStrings("/tmp/b", cancel_flags.assistant_dir.?);
+
+    const emit_args = [_][:0]const u8{ "simplex-agent", "assistant", "emit", "event" };
+    try std.testing.expectEqual(CliCommand.invalid_assistant_args, parseCliCommand(&emit_args));
+    try std.testing.expect(parseAssistantControlFlags(emit_args[2..]) == null);
+
+    const zero_rev = [_][:0]const u8{ "approve", "dlg_1", "yes", "--rev", "0" };
+    try std.testing.expectEqual(@as(?u64, 0), parseAssistantControlFlags(&zero_rev).?.rev);
+
+    const bad_rev = [_][:0]const u8{ "approve", "dlg_1", "yes", "--rev", "-1" };
+    try std.testing.expect(parseAssistantControlFlags(&bad_rev) == null);
+
+    const missing_goal = [_][:0]const u8{ "trigger", "--space", "backend" };
+    try std.testing.expect(parseAssistantControlFlags(&missing_goal) == null);
 }

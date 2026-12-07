@@ -9,6 +9,7 @@ const instructions = @import("../instructions.zig");
 const places_mod = @import("places.zig");
 const acp_worker = @import("acp_worker.zig");
 const concurrency = @import("concurrency.zig");
+const control_socket_mod = @import("control_socket.zig");
 const gates = @import("gates.zig");
 const worker_context = @import("worker_context.zig");
 const workflow_options = @import("workflow_options.zig");
@@ -424,6 +425,7 @@ pub const AssistantRunner = struct {
     wake_pipe: WakePipe,
     scheduler_pipe: WakePipe,
     scheduler_thread: ?std.Thread = null,
+    control_socket: ?*control_socket_mod.Server = null,
     shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workers_started: bool = false,
     threads: std.ArrayList(std.Thread) = .empty,
@@ -465,6 +467,7 @@ pub const AssistantRunner = struct {
     }
 
     pub fn deinit(self: *AssistantRunner) void {
+        self.stopControlSocket();
         self.stopWorkers();
         if (!self.unconfirmed_disconnect.load(.acquire)) self.store.closeCleanly();
         self.store.deinit();
@@ -553,7 +556,23 @@ pub const AssistantRunner = struct {
         return update.id;
     }
 
-    fn cancelJobUpdate(self: *AssistantRunner, id_or_handle: []const u8) !Store.CancelUpdate {
+    pub fn approveJob(self: *AssistantRunner, id_or_handle: []const u8, raw_answer: []const u8, expected_rev: ?u64) !store_mod.SteerReceipt {
+        const receipt = self.store.answerAtRevision(id_or_handle, expected_rev, raw_answer) catch |err| {
+            if (err == error.NoPendingDecision and expected_rev != null) {
+                if (try self.store.snapshotTranscript(id_or_handle)) |tr| {
+                    defer tr.deinit(self.allocator);
+                    if (tr.state == .needs_you and tr.rev != expected_rev.?) {
+                        return error.StaleRevision;
+                    }
+                }
+            }
+            return err;
+        };
+        self.signalWake();
+        return receipt;
+    }
+
+    pub fn cancelJobUpdate(self: *AssistantRunner, id_or_handle: []const u8) !Store.CancelUpdate {
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
         const update = try self.store.cancelJobUpdate(id_or_handle);
@@ -734,6 +753,30 @@ pub const AssistantRunner = struct {
         self.store.setSchedulerNotifyFd(-1);
     }
 
+    pub fn startControlSocket(self: *AssistantRunner) !void {
+        if (self.control_socket != null) return;
+        if (!self.store.is_scheduler_owner) return;
+        const dir = self.opts.assistant_dir orelse return;
+        self.control_socket = try control_socket_mod.Server.start(self.allocator, self.io, self, dir);
+    }
+
+    pub fn startControlSocketAtPath(self: *AssistantRunner, abs_path: []const u8) !void {
+        if (self.control_socket != null) return;
+        if (!self.store.is_scheduler_owner) return;
+        self.control_socket = try control_socket_mod.Server.startAtPath(self.allocator, self.io, self, abs_path);
+    }
+
+    pub fn stopControlSocket(self: *AssistantRunner) void {
+        if (self.control_socket) |server| {
+            self.control_socket = null;
+            server.stop();
+        }
+    }
+
+    pub fn controlSocketPath(self: *const AssistantRunner) ?[]const u8 {
+        return if (self.control_socket) |server| server.socketPath() else null;
+    }
+
     pub fn startWorkers(self: *AssistantRunner) !void {
         if (self.workers_started) return;
         if (!self.store.is_scheduler_owner) return;
@@ -741,6 +784,7 @@ pub const AssistantRunner = struct {
         const count = try self.budgets.poolSize();
         try self.threads.ensureTotalCapacity(self.allocator, count);
         errdefer {
+            self.stopControlSocket();
             self.shutdown.store(true, .release);
             self.cancelAllActiveJobs();
             self.joinScheduler();
@@ -753,10 +797,12 @@ pub const AssistantRunner = struct {
         }
         self.store.setSchedulerNotifyFd(self.scheduler_pipe.write_fd);
         self.scheduler_thread = try std.Thread.spawn(.{}, schedulerLoop, .{self});
+        try self.startControlSocket();
         self.workers_started = true;
     }
 
     pub fn stopWorkers(self: *AssistantRunner) void {
+        self.stopControlSocket();
         if (!self.workers_started) return;
         self.shutdown.store(true, .release);
         self.cancelAllActiveJobs();
@@ -767,6 +813,7 @@ pub const AssistantRunner = struct {
     }
 
     pub fn shutdownForExit(self: *AssistantRunner, timeout_ms: u64) bool {
+        self.stopControlSocket();
         if (!self.workers_started) return false;
         self.shutdown.store(true, .release);
         self.cancelAllActiveJobs();
@@ -1321,6 +1368,63 @@ pub const AssistantRunner = struct {
         return !self.shutdown.load(.acquire);
     }
 
+    pub const ExternalTriggerOptions = struct {
+        goal: []const u8,
+        title: ?[]const u8 = null,
+        space: ?[]const u8 = null,
+        cwd: ?[]const u8 = null,
+        source: ?[]const u8 = null,
+        payload: ?[]const u8 = null,
+        isolation: store_mod.IsolationMode = .readonly,
+    };
+
+    pub fn createExternalTrigger(self: *AssistantRunner, options: ExternalTriggerOptions) !store_mod.AuthorizedRef {
+        if (!self.isSchedulerOwner()) return error.AssistantReadOnly;
+        if (options.isolation != .readonly and options.isolation != .worktree) {
+            return error.UnsafeTriggerIsolation;
+        }
+        if (options.space != null and options.cwd != null) {
+            return error.ConflictingTriggerTarget;
+        }
+
+        const clean_goal = try store_mod.sanitizePublicText(self.allocator, options.goal);
+        defer self.allocator.free(clean_goal);
+        const trimmed_goal = std.mem.trim(u8, clean_goal, " \t\r\n");
+        if (trimmed_goal.len == 0) return error.EmptyTriggerGoal;
+
+        var resolved_space_cwd: ?[]u8 = null;
+        defer if (resolved_space_cwd) |p| self.allocator.free(p);
+        const target_cwd: ?[]const u8 = if (options.space) |space_query| blk: {
+            resolved_space_cwd = try self.resolvePlacePath(self.allocator, space_query);
+            if (resolved_space_cwd == null) return error.UnknownSpace;
+            break :blk resolved_space_cwd.?;
+        } else options.cwd;
+
+        const raw_source = options.source orelse "external";
+        const trimmed_source = std.mem.trim(u8, raw_source, " \t\r\n");
+        const delimited_payload = try worker_context.formatExternalTriggerPayload(
+            self.allocator,
+            if (trimmed_source.len > 0) trimmed_source else "external",
+            options.payload,
+        );
+        defer self.allocator.free(delimited_payload);
+
+        return self.createJobWithOverrides(.{
+            .title = options.title,
+            .goal = trimmed_goal,
+            .cwd = target_cwd,
+            .isolation = options.isolation,
+            .boundary = .{ .kind = options.isolation },
+            .workflow = .{
+                .authority = .advisory,
+                .handoff_packet = .{
+                    .goal = trimmed_goal,
+                    .context = delimited_payload,
+                },
+            },
+        }, .{});
+    }
+
     pub fn createForegroundJob(self: *AssistantRunner, options: store_mod.CreateJobOptions) !store_mod.AuthorizedRef {
         return self.createJobWithOverrides(options, .{});
     }
@@ -1537,7 +1641,7 @@ pub const AssistantRunner = struct {
             turn_policy.modelContextWindowTokens(snap.model_name);
         const worker_compact_bytes = turn_policy.proactiveCompactBytes(worker_context_tokens);
 
-        const system_prompt = try worker_context.loadSystemPrompt(self.allocator, &tool_context, worker_system_prompt, worker_context.isWatch(snap));
+        const system_prompt = try worker_context.loadSystemPrompt(self.allocator, &tool_context, worker_system_prompt, snap);
         defer self.allocator.free(system_prompt);
 
         var messages: std.ArrayList(OwnedMessage) = .empty;
@@ -1843,7 +1947,7 @@ pub const AssistantRunner = struct {
 
     fn runAcpAttempt(self: *AssistantRunner, snap: WorkSnapshot, tools: *ToolContext, model: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
         const backend = self.opts.acp_workers orelse return error.AcpWorkersUnavailable;
-        const system_prompt = try worker_context.loadSystemPrompt(self.allocator, tools, worker_system_prompt, worker_context.isWatch(snap));
+        const system_prompt = try worker_context.loadSystemPrompt(self.allocator, tools, worker_system_prompt, snap);
         defer self.allocator.free(system_prompt);
         const prompt = try worker_context.formatWorkerContext(self.allocator, snap, tools.boundary);
         defer self.allocator.free(prompt);
@@ -2218,6 +2322,7 @@ fn unavailableBoundaryMessage(allocator: Allocator, spec: store_mod.isolation.Bo
 }
 
 test {
+    std.testing.refAllDecls(control_socket_mod);
     std.testing.refAllDecls(worker_context);
     std.testing.refAllDecls(ToolContext);
 }
