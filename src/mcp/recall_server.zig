@@ -788,10 +788,16 @@ fn buildToolsListResponse(
     const inventory: ?[]u8 = if (ctx.mcp_manager) |mgr| try mgr.formatPromptInventory(allocator) else null;
     defer if (inventory) |inv| allocator.free(inv);
 
-    const codemode_desc: []u8 = if (inventory) |inv|
-        try std.fmt.allocPrint(allocator, "{s} {s}", .{ codemode_tool_description, inv })
+    const base_desc: []const u8 = if (ctx.worker != null)
+        worker_tool_description
+    else if (ctx.delegation != null)
+        assistant_codemode_tool_description
     else
-        try allocator.dupe(u8, if (ctx.worker != null) worker_tool_description else codemode_tool_description);
+        codemode_tool_description;
+    const codemode_desc: []u8 = if (ctx.worker == null and inventory != null)
+        try std.fmt.allocPrint(allocator, "{s} {s}", .{ base_desc, inventory.? })
+    else
+        try allocator.dupe(u8, base_desc);
     defer allocator.free(codemode_desc);
 
     const codemode_tool = try stdio_rpc.encodeJson(allocator, .{
@@ -815,6 +821,14 @@ fn buildToolsListResponse(
 
 const worker_tool_description =
     "Run async JavaScript through the job's Simplex workspace tools: bash, readFile, writeFile, recall, mcp, and delegate.progress, delegate.question, delegate.split, delegate.finish, delegate.wake, delegate.wakeNow, delegate.snooze, and delegate.handoff. Return a value to send it back as the tool result.";
+
+const assistant_codemode_tool_description =
+    "Run an async JavaScript function body in Simplex Assistant's QuickJS sandbox (top-level await, Promise.all, Promise.allSettled). " ++
+    "Primary Assistant API (keep the foreground chat unblocked — delegate code edits, builds, tests, git ops, external fetches, and multi-step work immediately): " ++
+    "delegate.{start({title?, goal, place?, cwd?, recipient?, nextAction?, isolation?, model?, thinking?}), list(), open(id), steer(id, instruction), done(id), cancel(id), status(), models({provider?}?), wake({goal, inMs?, at?, after?, when?}), wakeNow(id), snooze(id, inMs), handoff({goal, refs?, stopCondition?, stateFile?})}. " ++
+    "Quick inline helpers (<15s read-only lookups or explicit USER.md edits only): " ++
+    "await bash(command, opts?), await recall(query, limit = 5), await mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}, readFile(path), and writeFile(path, content). " ++
+    "Return a value to pass back as the tool result.";
 
 const codemode_tool_description =
     "Run an async JavaScript function body in Simplex's QuickJS sandbox (supports top-level await, Promise.all, and Promise.allSettled) with async host functions: " ++
@@ -1253,4 +1267,35 @@ test "ACP-owned shell jobs survive MCP requests and are reaped when the ACP turn
     const after = (try handleRequestLineWithContext(allocator, io, ctx, inspect)).?;
     defer allocator.free(after);
     try std.testing.expect(std.mem.indexOf(u8, after, "No active shell job turn") != null);
+}
+
+test "mcp tools/list advertises delegate-first codemode description when foreground delegation bridge is active" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const DummyBridge = struct {
+        fn onCall(_: *anyopaque, alloc: Allocator, _: []const u8, _: []const std.json.Value) Allocator.Error!codemode_mod.DelegationCallResult {
+            return .{ .json = try alloc.dupe(u8, "{}") };
+        }
+    };
+    var token: u8 = 0;
+    const bridge: codemode_mod.DelegationBridge = .{ .ctx = &token, .onCall = DummyBridge.onCall };
+    const req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+
+    const assistant_reply = (try handleRequestLineWithContext(allocator, io, .{ .workspace = tmp.dir, .delegation = bridge }, req)).?;
+    defer allocator.free(assistant_reply);
+    const dlg_pos = std.mem.indexOf(u8, assistant_reply, "delegate.{start") orelse return error.TestExpectedEqual;
+    const bash_pos = std.mem.indexOf(u8, assistant_reply, "bash(") orelse return error.TestExpectedEqual;
+    try std.testing.expect(dlg_pos < bash_pos);
+
+    const plain_reply = (try handleRequestLineWithContext(allocator, io, .{ .workspace = tmp.dir }, req)).?;
+    defer allocator.free(plain_reply);
+    try std.testing.expect(std.mem.indexOf(u8, plain_reply, "delegate.{start") == null);
+
+    const worker_reply = (try handleRequestLineWithContext(allocator, io, .{ .workspace = tmp.dir, .worker = bridge }, req)).?;
+    defer allocator.free(worker_reply);
+    try std.testing.expect(std.mem.indexOf(u8, worker_reply, "delegate.finish") != null);
+    try std.testing.expect(std.mem.indexOf(u8, worker_reply, "recall_search") == null);
 }

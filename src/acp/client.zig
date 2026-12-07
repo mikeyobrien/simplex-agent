@@ -769,7 +769,7 @@ pub const AcpClient = struct {
     fn resolveAdvertisedEffortLocked(self: *const AcpClient, effort: []const u8) ?[]const u8 {
         if (self.available_efforts.len == 0) return effort;
         for (self.available_efforts) |e| {
-            if (std.mem.eql(u8, e, effort)) return e;
+            if (std.ascii.eqlIgnoreCase(e, effort)) return e;
         }
         const sibling: ?[]const u8 = if (std.ascii.eqlIgnoreCase(effort, "max"))
             "xhigh"
@@ -779,7 +779,7 @@ pub const AcpClient = struct {
             null;
         if (sibling) |alt| {
             for (self.available_efforts) |e| {
-                if (std.mem.eql(u8, e, alt)) return e;
+                if (std.ascii.eqlIgnoreCase(e, alt)) return e;
             }
         }
         return null;
@@ -1210,18 +1210,18 @@ const worker_agent_description = "Simplex delegation worker with only the job-sc
 const simplex_agent_body =
     \\You are Simplex running via ACP. All execution runs through the `simplex` MCP server via `call_mcp_tool` (`ServerName: "simplex"`), matching Simplex's native execution loop:
     \\- `codemode`: `{"code": "<JS function body>", "reasoning": "<concise imperative Markdown summary>"}` — executes an async JavaScript function body in a fresh QuickJS sandbox (supporting top-level `await`, `Promise.all`, and `Promise.allSettled`):
+    \\  - `delegate.{start(optsOrGoal), list(), status(), open(id), steer(id, instruction), done(id), cancel(id), models({ provider? }?), wake(opts), wakeNow(id), snooze(id, inMs), handoff(opts)}` -> when Simplex Assistant is active, this is the primary API: delegate code edits, builds, tests, git writes, external fetches, and multi-step work immediately so the foreground chat stays unblocked.
     \\  - `await bash(command, opts?)` -> `{ exitCode, timedOut, timeoutReason, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob }`. Large or binary outputs spill losslessly under `.simplex/blobs/`.
     \\  - Set `background: true` to start a turn-owned shell job, or set `waitMs` to yield a job ID only if the command is still running after waiting. Use `jobs.list()`, `jobs.status(jobId)`, `jobs.tail(jobId, bytes?)`, `jobs.send(jobId, text, close?)`, or `jobs.kill(jobId)`. Jobs persist across codemode calls in this turn, not after turn end or cancel.
     \\  - `readFile(path)` / `writeFile(path, content)` -> synchronous file helpers returning a string / `{ bytesWritten }`.
     \\  - `await recall(query, limit = 5)` -> searches earlier workspace session logs under `.simplex/sessions/*.jsonl`. It is fast and local—reach for it early and often (bundled with `Promise.all` alongside file/shell inspection) whenever prior decisions, preferences, bugs, commands, or unfinished work might exist, then verify against current files.
     \\  - `await mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}` -> lazily discovers and invokes configured MCP servers.
-    \\  - `delegate.{start(optsOrGoal), list(), status(), open(id), steer(id, instruction), done(id), cancel(id)}` -> available when Simplex Assistant is active to start, inspect, steer, cancel, or clear (`contact_lost`/`failed`/`paused`) background delegations.
     \\  Return a value from the JS body to send it back as the tool result. Always include concise, imperative Markdown `reasoning` on every `codemode` call.
     \\- `recall_search`: `{"query"?: string, "limit"?: number, "kind"?: string, "git_branch"?: string, "session_id"?: string, "lineage_root_id"?: string}` — searches past Simplex session logs in this workspace.
     \\- `recall_read_event`: `{"session_id": string, "offset": number}` — reads a specific journal event.
     \\- `recall_read_turn`: `{"session_id": string, "turn_id": number}` — reads all events in a turn.
     \\
-    \\Do not use Antigravity built-in shell, file, or task tools (such as `run_command` or `manage_task`); use `simplex`'s `codemode` tool for all shell commands, file inspection/edits, builds, tests, session recall, and proxied MCP calls.
+    \\Do not use Antigravity built-in shell, file, or task tools (such as `run_command` or `manage_task`). Route all tool execution through `simplex`'s `codemode` tool (and in Simplex Assistant mode, delegate edits, builds, tests, git ops, and multi-step work via `delegate.start(...)` rather than blocking the foreground turn).
     \\
 ;
 

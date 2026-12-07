@@ -31,10 +31,29 @@ const codemode_description =
     "Sync helpers: `readFile(path)` -> string, `writeFile(path, content)` -> `{bytesWritten}` (creates parent dirs). " ++
     "Use template literals (`` `...` ``) for multiline strings and prefer `writeFile` over shell heredocs. Call `codemode` at most once per reply.";
 
+const assistant_codemode_description =
+    "Run an async JavaScript function body in a fresh QuickJS sandbox (top-level `await`, `Promise.all`, `Promise.allSettled`). " ++
+    "Primary Assistant API (keep the foreground chat unblocked — delegate edits, builds, tests, git ops, external fetches, and multi-step work): " ++
+    "`delegate.{start({ title?, goal, place?, cwd?, recipient?, nextAction?, isolation?, model?, thinking? }), list(), open(id), steer(id, instruction), done(id), cancel(id), status(), models({ provider? }?), wake({ goal, inMs?, at?, after?, when? }), wakeNow(id), snooze(id, inMs), handoff({ goal, refs?, stopCondition?, stateFile? })}`. " ++
+    "Quick inline helpers (<15s read-only lookups or explicit `USER.md` edits only): " ++
+    "`await bash(command, {stdin?, timeoutMs?, idleTimeoutMs?}?) ` -> `{exitCode, timedOut, stdout, stderr, stdoutBlob, stderrBlob}`; " ++
+    "`await recall(query, limit = 5, {lineage_root_id}?)`; " ++
+    "`await mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?), resources(server?), readResource(server, uri)}`; " ++
+    "sync `readFile(path)` -> string, `writeFile(path, content)` -> `{bytesWritten}`. " ++
+    "Use template literals (`` `...` ``) for multiline strings. Call `codemode` at most once per reply.";
+
 pub const codemode_tools = [_]provider_mod.ToolDefinition{
     .{
         .name = "codemode",
         .description = codemode_description,
+        .parameters_json = codemode_parameters_json,
+    },
+};
+
+pub const assistant_tools = [_]provider_mod.ToolDefinition{
+    .{
+        .name = "codemode",
+        .description = assistant_codemode_description,
         .parameters_json = codemode_parameters_json,
     },
 };
@@ -47,6 +66,10 @@ pub const default_system_prompt = "You are simplex, a terminal coding agent. " +
 
 pub const codemode_system_prompt =
     "Use `codemode` for shell commands, file inspection/edits, session `recall`, and `mcp` calls; bundle independent calls with `Promise.all` and reach for `recall` early when prior session context may help.\n" ++
+    "Include a concise `reasoning` summary on each `codemode` call. Only structured `codemode` tool calls execute; assistant prose and fenced code blocks are never executed. Keep final answers clear and grounded in observed tool output.";
+
+pub const assistant_codemode_system_prompt =
+    "In Assistant mode, use `codemode` primarily for `delegate.*` (`start`, `list`, `open`, `steer`, `done`, `cancel`, `status`, `models`, `wake`, `handoff`) and only for fast read-only lookups (<15s), `recall`, or explicit `USER.md` edits — delegate edits, builds, tests, git writes, and multi-step work immediately so the composer stays unblocked.\n" ++
     "Include a concise `reasoning` summary on each `codemode` call. Only structured `codemode` tool calls execute; assistant prose and fenced code blocks are never executed. Keep final answers clear and grounded in observed tool output.";
 
 pub const ToolExecution = struct {

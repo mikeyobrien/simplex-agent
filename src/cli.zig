@@ -834,6 +834,20 @@ pub const ActiveProvider = struct {
         return if (name.len > 0) name else "no model";
     }
 
+    pub fn modelRef(self: *const ActiveProvider) ?ModelRef {
+        if (!self.isReady()) return null;
+        const model = self.modelName();
+        if (self.owned_provider_name) |alias| {
+            return .{ .provider = .profile, .profile_alias = alias, .model = model };
+        }
+        return switch (self.inner) {
+            .unconfigured => null,
+            .openai => .{ .provider = .openai, .model = model },
+            .chatgpt => .{ .provider = .chatgpt, .model = model },
+            .bedrock => .{ .provider = .bedrock, .model = model },
+        };
+    }
+
     pub fn setModel(self: *ActiveProvider, new_model: []const u8) error{OutOfMemory}!void {
         const duped = try self.allocator.dupe(u8, new_model);
         if (self.owned_model) |prev| self.allocator.free(prev);

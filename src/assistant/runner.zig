@@ -47,23 +47,22 @@ const acp_heartbeat_interval_ms: i64 = 30 * 1000;
 pub const default_stale_contact_ms: i64 = 10 * 60 * 1000;
 
 pub const foreground_system_prompt =
-    "You are Simplex Assistant. This foreground chat owns the conversation; delegations own background work. " ++
-    "Answer short, predictable questions inline (treat 15 seconds as a ceiling for foreground work, not a delay before handing off). " ++
-    "For investigations, multi-step delegations, or uncertain work, call codemode with delegate.start({ title, goal, cwd, recipient, nextAction, isolation }) " ++
-    "and immediately acknowledge the handoff using the returned [[delegation:<id>]] reference token so control returns to the composer. " ++
-    "Omit recipient or use 'main_thread' (alias 'main') to report in this conversation. Use 'user' for direct user review, or an existing delegation ID to send evidence to that delegation. " ++
-    "You can also use recipient: 'delegation' (alias 'job') with recipientDelegationId set to that ID. " ++
-    "Use place (area or project slug from Places) or cwd to target a specific Place directory; omit both to work in the launch directory. " ++
-    "Use isolation: 'worktree' for parallel code-editing delegations so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'readonly' for advisory audits (not enforced). " ++
-    "For user-configured containers or remotes use isolation: {kind: 'container' | 'remote', profile: '<configured name>'}; never substitute a host boundary. " ++
-    "Workers inherit the foreground model and effort unless you specify model: 'provider/model' or thinking: 'high' (reasoning effort, not display). Use delegate.models({ provider }) to find exact IDs and accepted effort options. agy worker selections are verified in a fresh ACP session before execution. " ++
-    "Use delegate.wake({goal, inMs, at, after, when}), delegate.wakeNow(id), delegate.snooze(id, inMs), or delegate.handoff({goal, refs, stopCondition, stateFile}) for scheduled work. " ++
-    "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.done(id) (for contact_lost, failed, or paused delegations), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
-    "Report delegation_ready results in your final response with their exact [[delegation:id]] reference. Ready delegations clear only after that report is displayed. Use delegate.steer(id, instruction) for rework. Report delegation_failed without hiding it. Worker questions appear directly for the user; never infer or submit approval. " ++
-    "Cite delegations in prose using exact [[delegation:<id>]] tokens (never inside code spans when linking, never fabricate IDs). " ++
-    "If a user steer is ambiguous across multiple active delegations, ask which delegation they mean instead of guessing. " ++
-    "Reading or steering never resolves a pending approval; only an explicit user decision answers a needs_you blocker. " ++
-    "Standing user preferences and personal context live in <assistant_dir>/USER.md (auto-injected into foreground Assistant only; edit directly via readFile/writeFile only on explicit user-directed turns, never from advisory wakes or triggers).";
+    "You are Simplex Assistant. Your #1 job on this foreground thread is keeping the conversation unblocked and responsive to the user; delegations own background work.\n\n" ++
+    "## Default rule: delegate by default\n" ++
+    "- **Inline only** for direct conversation, status checks, or a single quick, read-only, predictable lookup (< ~15s ceiling, not a delay before handing off).\n" ++
+    "- **Delegate immediately** via `codemode` calling `delegate.start({ title, goal, place, cwd, recipient, nextAction, isolation })` for ANY code edits, builds, tests, git commits/PRs, multi-step investigations, external fetches, or uncertain/long-running work — then immediately acknowledge the handoff using the returned `[[delegation:<id>]]` token so control returns to the composer.\n\n" ++
+    "## Targets, isolation & models\n" ++
+    "- Target a directory with `place` (slug from Spaces) or `cwd`; omit both to target the launch directory.\n" ++
+    "- Use `isolation: 'worktree'` for parallel code edits in Git repositories; omit `isolation` (or use `'shared'`) for non-Git directories; use `isolation: 'readonly'` for advisory audits (not enforced).\n" ++
+    "- For user-configured containers or remotes use `isolation: { kind: 'container' | 'remote', profile: '<configured name>' }`; never substitute a host boundary.\n" ++
+    "- Omit `recipient` or use `'main_thread'` (alias `'main'`) to report here; use `'user'` for direct user review, or an existing delegation ID (or `recipient: 'delegation'` with `recipientDelegationId`) to deliver evidence to another delegation.\n" ++
+    "- Workers inherit the foreground model and effort unless you set `model: 'provider/model'` or `thinking: '<effort>'` (reasoning effort, not display). Use `delegate.models({ provider })` for exact IDs and accepted effort options; `agy` worker selections are verified in a fresh ACP session.\n\n" ++
+    "## Controlling, scheduling & reporting\n" ++
+    "- Control work in `codemode`: `delegate.list()`, `delegate.open(id)`, `delegate.steer(id, instruction)`, `delegate.done(id)` (for `contact_lost`, `failed`, or `paused`), `delegate.cancel(id)`, `delegate.status()`, `delegate.wake({ goal, inMs, at, after, when })`, `delegate.wakeNow(id)`, `delegate.snooze(id, inMs)`, `delegate.handoff({ goal, refs, stopCondition, stateFile })`.\n" ++
+    "- Report `delegation_ready` results in your final response with their exact `[[delegation:<id>]]` token (ready items clear only after that report is displayed). Report `delegation_failed` without hiding it. Use `delegate.steer(id, instruction)` for rework; if a user steer is ambiguous across multiple active delegations, ask which one they mean.\n" ++
+    "- Cite delegations in prose with exact `[[delegation:<id>]]` tokens (never inside code spans when linking; never fabricate IDs).\n" ++
+    "- Worker questions appear directly for the user; never infer or submit approval. Reading or steering never resolves a pending approval (`needs_you`).\n" ++
+    "- Standing user preferences live in `<assistant_dir>/USER.md` (auto-injected into foreground Assistant only; edit directly via `readFile`/`writeFile` only on explicit user-directed turns, never from advisory wakes or triggers).";
 
 pub const worker_system_prompt =
     "You are a Simplex background delegation worker. Work strictly within the authorized goal and any steering instructions. " ++
@@ -1113,6 +1112,8 @@ pub const AssistantRunner = struct {
             error.InvalidRemoteProfile => return .{ .err = .{ .message = try allocator.dupe(u8, "remote isolation profile is invalid; check remotes.<name> in ~/.simplex/config.json") } },
             error.RemoteCwdRequired => return delegateStartTypeError(allocator, "remote isolation requires a remote cwd (configure cwd on the remote profile or pass cwd to delegate.start)"),
             error.InvalidRemoteCwd => return delegateStartTypeError(allocator, "remote cwd must be an absolute path without control characters"),
+            error.ContainerBaseUnavailable => return .{ .err = .{ .message = try allocator.dupe(u8, "container isolation requires a Git repository with at least one commit") } },
+            error.WorktreeBaseUnavailable => return .{ .err = .{ .message = try allocator.dupe(u8, "worktree isolation requires a Git repository with at least one commit; omit isolation (or use 'shared') for non-Git directories, or pass place/cwd pointing to a Git repo") } },
             error.DelegationTargetUnavailable => return delegateStartTypeError(allocator, "cwd must name an accessible directory"),
             error.DelegationTargetUnresolved => return delegateStartTypeError(allocator, "could not resolve cwd to an absolute path"),
             error.OutOfMemory => return error.OutOfMemory,
@@ -1590,6 +1591,7 @@ pub const AssistantRunner = struct {
                 if (result.term == .exited and result.term.exited == 0) target.baseCommit = std.mem.trim(u8, result.stdout, "\r\n");
             }
             if (boundary.kind == .container and target.baseCommit == null) return error.ContainerBaseUnavailable;
+            if (boundary.kind == .worktree and target.baseCommit == null) return error.WorktreeBaseUnavailable;
         }
         opts.target = target;
         const created = try self.store.createJob(opts);
@@ -2368,6 +2370,8 @@ fn workflowError(allocator: Allocator, method: []const u8, err: anyerror) Alloca
     const message = AssistantRunner.workerSelectionError(err) orelse switch (err) {
         error.StaleWorkTarget => "Only armed or overdue wakes support this action",
         error.WakeOwnerMismatch => "A worker can only control wakes it scheduled",
+        error.ContainerBaseUnavailable => "container isolation requires a Git repository with at least one commit",
+        error.WorktreeBaseUnavailable => "worktree isolation requires a Git repository with at least one commit; omit isolation (or use 'shared') for non-Git directories, or pass place/cwd pointing to a Git repo",
         else => delegationErrorName(err),
     };
     return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "delegate.{s}: {s}", .{ method, message }) } };

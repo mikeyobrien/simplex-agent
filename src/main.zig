@@ -1377,7 +1377,7 @@ const Runtime = struct {
                 self.session.reasoning_effort = profile_effort;
             }
             self.session.context_window_tokens = active.max_context_tokens;
-            if (self.assistant_runner) |runner| try runner.publishNativeSelection(null, self.session.reasoning_effort);
+            if (self.assistant_runner) |runner| try runner.publishNativeSelection(active.modelRef(), self.session.reasoning_effort);
             self.session.use_acp = false;
             self.session.provider_name = active.providerName();
             self.session.model_name = self.currentModelName();
@@ -1734,7 +1734,7 @@ fn buildStartupPrompts(
     errdefer if (instruction_owned) |p| allocator.free(p);
     const instruction = instruction_owned orelse base_prompt;
     const native_owned = if (assistant_mode)
-        try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ instruction, tools_mod.codemode_system_prompt })
+        try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ instruction, tools_mod.assistant_codemode_system_prompt })
     else
         null;
     return .{
@@ -2167,7 +2167,8 @@ fn attachAssistantRunner(
     if (wants_agy) {
         runner.useAcpSelection();
     } else {
-        try runner.publishNativeSelection(if (active_provider.isReady()) model else null, session.reasoning_effort);
+        const effective_model = model orelse active_provider.modelRef();
+        try runner.publishNativeSelection(if (active_provider.isReady()) effective_model else null, session.reasoning_effort);
     }
     app.attachDelegationStore(&runner.store);
     if (!runner.isSchedulerOwner()) {
@@ -2456,6 +2457,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var session = Session.init(allocator);
     defer session.deinit();
+    session.tools = if (assistant_mode) tools_mod.assistant_tools[0..] else tools_mod.default_tools[0..];
     session.system_prompt = user_profile.currentNative();
     session.provider_name = initial_provider_name;
     session.model_name = initial_model_name;
@@ -4796,7 +4798,8 @@ test "non-assistant ACP startup prompts preserve AGENTS instructions, skills, pl
     defer assistant.deinit(allocator);
     try std.testing.expect(std.mem.indexOf(u8, assistant.acp_append, "Follow repo rules.") != null);
     try std.testing.expect(std.mem.indexOf(u8, assistant.acp_append, "Available skills: refactor") != null);
-    try std.testing.expect(std.mem.indexOf(u8, assistant.native, tools_mod.codemode_system_prompt) != null);
+    try std.testing.expect(std.mem.indexOf(u8, assistant.native, tools_mod.assistant_codemode_system_prompt) != null);
+    try std.testing.expect(std.mem.indexOf(u8, assistant.native, tools_mod.codemode_system_prompt) == null);
 }
 
 test "Runtime lazily validates Rex host, routes click and keyboard opens off UI thread, and rechecks target at activation" {
@@ -5721,4 +5724,232 @@ test "mid-turn follow-up renders amber while queued, flips live to blue on drain
     for (replayed_app.rendered_rows.items) |row| {
         try std.testing.expect(!std.mem.startsWith(u8, row.text, app_mod.queued_user_band_bg));
     }
+}
+
+test "fresh-install Assistant startup prompt and tool schema put delegate-first unblocked behavior ahead of inline edits" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/project");
+    var home_dir = try tmp.dir.openDir(io, "home", .{});
+    defer home_dir.close(io);
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home_path = home_buf[0..try home_dir.realPath(io, &home_buf)];
+
+    var project_dir = try tmp.dir.openDir(io, "home/project", .{});
+    defer project_dir.close(io);
+    var project_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const project_path = project_buf[0..try project_dir.realPath(io, &project_buf)];
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", home_path);
+
+    const global_dir = try instructions_mod.resolveGlobalDir(allocator, &env);
+    defer if (global_dir) |d| allocator.free(d);
+    const assistant_dir = try assistant_store_mod.openControlDir(allocator, io, .cwd(), global_dir, null);
+    defer assistant_dir.close(io);
+    var assistant_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const assistant_path = assistant_buf[0..try assistant_dir.realPath(io, &assistant_buf)];
+
+    const loaded = try instructions_mod.loadForAssistant(
+        allocator,
+        io,
+        assistant_runner_mod.foreground_system_prompt,
+        global_dir,
+        null,
+        assistant_path,
+        false,
+        &env,
+    );
+    defer loaded.deinit(allocator);
+
+    var places = try places_mod.discover(allocator, io, .{
+        .assistant_dir = assistant_path,
+        .launch_cwd = project_path,
+        .home_dir = home_path,
+    });
+    defer places.deinit(allocator);
+    const places_inv = try places_mod.formatPromptInventoryWithDir(allocator, places, assistant_path);
+    defer if (places_inv) |p| allocator.free(p);
+
+    const prompts = try buildStartupPrompts(allocator, true, loaded.system_prompt, null, null, places_inv);
+    defer prompts.deinit(allocator);
+
+    const unblocked_pos = std.mem.indexOf(u8, prompts.native, "unblocked and responsive") orelse return error.TestExpectedEqual;
+    const delegate_pos = std.mem.indexOf(u8, prompts.native, "delegate.start(") orelse return error.TestExpectedEqual;
+    const spaces_pos = std.mem.indexOf(u8, prompts.native, "## Spaces") orelse return error.TestExpectedEqual;
+    try std.testing.expect(unblocked_pos < delegate_pos);
+    try std.testing.expect(delegate_pos < spaces_pos);
+    try std.testing.expect(std.mem.indexOf(u8, prompts.native, "code edits, builds, tests, git commits/PRs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompts.native, "[[delegation:<id>]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompts.native, tools_mod.assistant_codemode_system_prompt) != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompts.native, tools_mod.codemode_system_prompt) == null);
+
+    try std.testing.expectEqual(@as(usize, 1), tools_mod.assistant_tools.len);
+    const tool_desc = tools_mod.assistant_tools[0].description;
+    const tool_dlg_pos = std.mem.indexOf(u8, tool_desc, "delegate.{start") orelse return error.TestExpectedEqual;
+    const tool_bash_pos = std.mem.indexOf(u8, tool_desc, "bash(") orelse return error.TestExpectedEqual;
+    try std.testing.expect(tool_dlg_pos < tool_bash_pos);
+
+    const acp_profile = try acp_client_mod.renderSimplexAgentProfile(allocator, "/usr/local/bin/simplex-agent");
+    defer allocator.free(acp_profile);
+    try std.testing.expect(std.mem.indexOf(u8, acp_profile, "delegate.start(...)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, acp_profile, "foreground chat stays unblocked") != null);
+}
+
+test "fresh-install Assistant in clean temp HOME creates state dir and runs delegate.start across non-git and git targets" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const unique_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    const root_path = try std.fmt.allocPrint(allocator, "/tmp/simplex-fresh-home-{d}", .{unique_ns});
+    defer allocator.free(root_path);
+    try std.Io.Dir.cwd().createDirPath(io, root_path);
+    defer std.Io.Dir.cwd().deleteTree(io, root_path) catch {};
+
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root_path, .{});
+    defer root_dir.close(io);
+
+    try root_dir.createDirPath(io, "home/notes");
+    try root_dir.createDirPath(io, "home/repo");
+    try root_dir.writeFile(io, .{ .sub_path = "home/notes/todo.txt", .data = "buy milk\n" });
+    try root_dir.writeFile(io, .{ .sub_path = "home/repo/README.md", .data = "# fresh repo\n" });
+
+    var home_dir = try root_dir.openDir(io, "home", .{});
+    defer home_dir.close(io);
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home_path = home_buf[0..try home_dir.realPath(io, &home_buf)];
+
+    var notes_dir = try root_dir.openDir(io, "home/notes", .{});
+    defer notes_dir.close(io);
+    var notes_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const notes_path = notes_buf[0..try notes_dir.realPath(io, &notes_buf)];
+
+    var repo_dir = try root_dir.openDir(io, "home/repo", .{});
+    defer repo_dir.close(io);
+    var repo_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const repo_path = repo_buf[0..try repo_dir.realPath(io, &repo_buf)];
+
+    for ([_][]const []const u8{
+        &.{ "git", "init" },
+        &.{ "git", "config", "user.email", "test@simplex.invalid" },
+        &.{ "git", "config", "user.name", "Simplex Test" },
+        &.{ "git", "add", "README.md" },
+        &.{ "git", "commit", "-m", "initial" },
+    }) |argv| {
+        const res = try std.process.run(allocator, io, .{ .argv = argv, .cwd = .{ .dir = repo_dir } });
+        defer allocator.free(res.stdout);
+        defer allocator.free(res.stderr);
+        try std.testing.expect(res.term == .exited and res.term.exited == 0);
+    }
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", home_path);
+    try env.put("OPENAI_API_KEY", "sk-fresh-install-test");
+
+    const global_dir = try instructions_mod.resolveGlobalDir(allocator, &env);
+    defer if (global_dir) |d| allocator.free(d);
+    const loaded_cfg = try config_mod.load(allocator, io, .{ .global_dir = global_dir });
+    defer loaded_cfg.deinit(allocator);
+
+    const model_ref = config_mod.ModelRef.parse("openai/gpt-fresh").?;
+    var active_provider = try cli_mod.selectProviderWithOptions(allocator, io, &env, &loaded_cfg, null, .{ .model = model_ref });
+    defer active_provider.deinit();
+    try std.testing.expect(active_provider.isReady());
+    const derived = active_provider.modelRef() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("openai", derived.providerName());
+    try std.testing.expectEqualStrings("gpt-fresh", derived.model);
+
+    const assistant_dir = try assistant_store_mod.openControlDir(allocator, io, .cwd(), global_dir, null);
+    defer assistant_dir.close(io);
+
+    const worker_steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Non-git notes checked." },
+        .{ .reply = "Git worktree task done." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "gpt-fresh", &worker_steps);
+    defer scripted.deinit();
+
+    var runner = try assistant_runner_mod.AssistantRunner.init(allocator, io, assistant_dir, .{
+        .provider = scripted.chatProvider(),
+        .native_workers = .{ .environ_map = &env, .global_dir = global_dir },
+        .workspace = .cwd(),
+        .environ_map = &env,
+        .default_cwd = notes_path,
+        .max_workers = 1,
+    });
+    defer runner.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.reasoning_effort = .high;
+
+    try std.testing.expect(try attachAssistantRunner(allocator, io, &runner, &app, &session, &active_provider, null, false));
+    runner.stopWorkers();
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    const bad_wt = try codemode_mod.execute(
+        allocator,
+        io,
+        "try { delegate.start({ title: 'Edit notes', goal: 'Update todo', isolation: 'worktree' }); return 'unexpected-ok'; } catch (e) { return e.message; }",
+        .{ .cancelled = &cancelled, .delegation = runner.foregroundBridge() },
+    );
+    defer bad_wt.deinit(allocator);
+    try std.testing.expect(!bad_wt.failed);
+    try std.testing.expect(std.mem.indexOf(u8, bad_wt.value, "worktree isolation requires a Git repository") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bad_wt.value, "'shared'") != null);
+
+    const empty_snap = try runner.store.summarySnapshot();
+    defer empty_snap.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), empty_snap.counts.queued);
+
+    const non_git_ok = try codemode_mod.execute(
+        allocator,
+        io,
+        "return delegate.start({ title: 'Edit notes', goal: 'Update todo' }).id;",
+        .{ .cancelled = &cancelled, .delegation = runner.foregroundBridge() },
+    );
+    defer non_git_ok.deinit(allocator);
+    try std.testing.expect(!non_git_ok.failed);
+
+    const repo_json = try std.json.Stringify.valueAlloc(allocator, repo_path, .{});
+    defer allocator.free(repo_json);
+    const git_script = try std.fmt.allocPrint(
+        allocator,
+        "return delegate.start({{ title: 'Edit repo', goal: 'Inspect README', cwd: {s}, isolation: 'worktree' }}).id;",
+        .{repo_json},
+    );
+    defer allocator.free(git_script);
+    const git_ok = try codemode_mod.execute(allocator, io, git_script, .{ .cancelled = &cancelled, .delegation = runner.foregroundBridge() });
+    defer git_ok.deinit(allocator);
+    try std.testing.expect(!git_ok.failed);
+
+    const non_git_tr = (try runner.store.snapshotTranscript(non_git_ok.value)).?;
+    defer non_git_tr.deinit(allocator);
+    try std.testing.expectEqualStrings("openai/gpt-fresh", non_git_tr.model_name);
+    try std.testing.expectEqual(assistant_store_mod.IsolationMode.shared, non_git_tr.boundary.kind);
+
+    const git_tr = (try runner.store.snapshotTranscript(git_ok.value)).?;
+    defer git_tr.deinit(allocator);
+    try std.testing.expectEqualStrings("openai/gpt-fresh", git_tr.model_name);
+    try std.testing.expectEqual(assistant_store_mod.IsolationMode.worktree, git_tr.boundary.kind);
+
+    runner.opts.native_workers = null;
+    runner.shutdown.store(false, .release);
+    try std.testing.expect(try runner.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
+
+    const done_non_git = (try runner.store.snapshotTranscript(non_git_ok.value)).?;
+    defer done_non_git.deinit(allocator);
+    try std.testing.expectEqualStrings("Non-git notes checked.", done_non_git.outcome);
+
+    const done_git = (try runner.store.snapshotTranscript(git_ok.value)).?;
+    defer done_git.deinit(allocator);
+    try std.testing.expectEqualStrings("Git worktree task done.", done_git.outcome);
+    try std.testing.expect(std.mem.indexOf(u8, done_git.worktree_path, "/.simplex/assistant/worktrees/") != null);
 }

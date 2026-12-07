@@ -8,7 +8,11 @@ See also [Assistant & Isolation Boundaries](assistant-and-isolation.md) for role
 
 ## Routing and steering
 
-A decision model is recommended for routing; a regular LLM can make the same decision. Answer inline when the request is short and predictable (for example, report progress already recorded). Treat 15 seconds as a ceiling for foreground work, not a delay before handing it off. If work is likely to exceed that budget, or its duration is uncertain, acknowledge the handoff with a short, recognizable task name and return control to the composer. Do not wait for the worker to finish before accepting the next message.
+The foreground thread's primary job is staying unblocked and responsive to the user. Assistant mode routes **delegate-by-default**:
+
+- **Answer inline** only for direct conversation, status checks, or a single quick, read-only, predictable lookup (treat 15 seconds as a ceiling for foreground work, not a delay before handing off).
+- **Delegate immediately** via `delegate.start({ title, goal, place|cwd, isolation })` for any code edits, builds, tests, git commits/PRs, multi-step investigations, external fetches, or uncertain/long-running work — acknowledge the handoff immediately with its `[[delegation:<id>]]` token and return control to the composer without waiting for the worker to finish.
+- Use `isolation: 'worktree'` for parallel code edits in Git repositories; omit `isolation` (or use `'shared'`) for non-Git target directories (requesting `worktree` on a non-Git target fails fast at `delegate.start` rather than queuing a doomed worker or silently downgrading the boundary).
 
 A user can ask an unrelated question, request status, or steer a running task from the main thread. “Cold starts only” targets the relevant investigation; if two jobs fit, ask which one. Distinguish **instruction sent** from **worker acknowledged**. A result produced before a scope change must not silently count as the revised result. The main assistant can request rework against the new scope, including from another delegation, while keeping it under the original request.
 
