@@ -1204,7 +1204,7 @@ fn elapsedSince(io: Io, started: std.Io.Timestamp) u64 {
     return if (ms > 0) @intCast(ms) else 0;
 }
 
-const simplex_agent_description = "Minimal Simplex ACP executor routed entirely through Simplex MCP tools (codemode, recall, and proxied MCP servers) with no built-in agy execution tools.";
+const simplex_agent_description = "Minimal Simplex ACP executor routed entirely through Simplex MCP tools (codemode, park, recall, and proxied MCP servers) with no built-in agy execution tools.";
 const worker_agent_description = "Simplex delegation worker with only the job-scoped Simplex MCP tools.";
 
 const simplex_agent_body =
@@ -1217,11 +1217,13 @@ const simplex_agent_body =
     \\  - `await recall(query, limit = 5)` -> searches earlier workspace session logs under `.simplex/sessions/*.jsonl`. It is fast and local—reach for it early and often (bundled with `Promise.all` alongside file/shell inspection) whenever prior decisions, preferences, bugs, commands, or unfinished work might exist, then verify against current files.
     \\  - `await mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}` -> lazily discovers and invokes configured MCP servers.
     \\  Return a value from the JS body to send it back as the tool result. Always include concise, imperative Markdown `reasoning` on every `codemode` call.
+    \\- `park`: `{"action": "add"|"clear"|"list", "message"?: string, "id"?: number, "reasoning"?: string}` — manages the turn's parking lot for mid-turn follow-up messages.
     \\- `recall_search`: `{"query"?: string, "limit"?: number, "kind"?: string, "git_branch"?: string, "session_id"?: string, "lineage_root_id"?: string}` — searches past Simplex session logs in this workspace.
     \\- `recall_read_event`: `{"session_id": string, "offset": number}` — reads a specific journal event.
     \\- `recall_read_turn`: `{"session_id": string, "turn_id": number}` — reads all events in a turn.
     \\
     \\Do not use Antigravity built-in shell, file, or task tools (such as `run_command` or `manage_task`). Route all tool execution through `simplex`'s `codemode` tool (and in Simplex Assistant mode, delegate edits, builds, tests, git ops, and multi-step work via `delegate.start(...)` rather than blocking the foreground turn).
+    \\When a new user message arrives mid-turn while you are working on a task, decide whether to steer immediately or defer it with `simplex`'s `park` tool (`action="add"`, `message="..."`). Once you finish the current task, address every parked item and clear it with `park` (`action="clear"`, `id=...`) before ending your turn.
     \\
 ;
 

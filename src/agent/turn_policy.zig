@@ -259,10 +259,10 @@ pub const NativeReplyKind = enum {
     prose,
     empty,
 
-    pub fn classify(response: ChatResponse, empty_reply_retries: usize) NativeReplyKind {
+    pub fn classify(response: ChatResponse, has_parked_items: bool, empty_reply_retries: usize) NativeReplyKind {
         if (response.tool_calls.len > 0) return .tool_calls;
         if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) return .prose;
-        if (empty_reply_retries < max_empty_reply_retries) return .retry_empty;
+        if (!has_parked_items and empty_reply_retries < max_empty_reply_retries) return .retry_empty;
         return .empty;
     }
 };

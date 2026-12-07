@@ -11,6 +11,7 @@ const tools_mod = @import("../agent/tools.zig");
 const ChatResponse = provider_mod.ChatResponse;
 const OwnedMessage = chat_mod.OwnedMessage;
 const TurnError = chat_mod.TurnError;
+const max_parking_nudges = chat_mod.max_parking_nudges;
 
 const max_inline_mirrored_bytes: usize = 32 * 1024;
 const max_handoff_turns: usize = 10;
@@ -43,6 +44,10 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
     const Turn = @TypeOf(turn.*);
     const Tracker = AcpTurnTracker(Turn);
     if (turn.cancelled.load(.acquire)) return error.Cancelled;
+    var parking_lot = tools_mod.ParkingLot{};
+    defer parking_lot.deinit(turn.allocator);
+    var parking_nudges: usize = 0;
+
     var synced_history_count: usize = turn.messages.len;
     var current_images: []const image.Attachment = &.{};
     var current_prompt = if (turn.has_initial_user) blk: {
@@ -67,6 +72,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
 
         var tracker = Tracker{
             .turn = turn,
+            .parking_lot = &parking_lot,
             .synced_history_count = &synced_history_count,
         };
         defer tracker.deinit();
@@ -100,12 +106,13 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
         else
             outcome.text;
         try turn.noteReadyReports(display_text);
+        const lot_non_empty = parking_lot.count() > 0;
         const next_input = while (true) {
             if (try turn.nextAcpInput()) |input| break input;
-            if (turn.tryBeginCloseIfInboxEmpty()) break null;
+            if (lot_non_empty or turn.tryBeginCloseIfInboxEmpty()) break null;
         };
         defer if (next_input) |input| input.deinit(turn.allocator);
-        const is_final = next_input == null;
+        const is_final = next_input == null and !lot_non_empty;
         const journal_response = ChatResponse{
             .model = outcome.model,
             .text = outcome.text,
@@ -138,16 +145,25 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
         }
 
         current_images = &.{};
-        const input = next_input.?;
-        if (input.is_user) {
-            current_images = try turn.recordAcpUserMessage(input.text, input.images);
-            synced_history_count += 1;
-        }
-        const next_prompt = try turn.allocator.dupe(u8, input.text);
+        const next_prompt = if (next_input) |input| blk: {
+            parking_nudges = 0;
+            if (input.is_user) {
+                current_images = try turn.recordAcpUserMessage(input.text, input.images);
+                synced_history_count += 1;
+            }
+            break :blk try turn.allocator.dupe(u8, input.text);
+        } else blk: {
+            parking_nudges += 1;
+            if (parking_nudges > max_parking_nudges) break;
+            break :blk try parking_lot.formatUnfinishedPrompt(turn.allocator);
+        };
         acp.last_synced_history_len = synced_history_count;
         turn.allocator.free(current_prompt);
         current_prompt = next_prompt;
     }
+
+    acp.last_synced_history_len = synced_history_count + 1;
+    return turn.makeParkingLimitResponse(acp.modelName());
 }
 
 fn buildFinalAcpResponse(
@@ -179,6 +195,7 @@ fn AcpTurnTracker(comptime Turn: type) type {
         const Self = @This();
 
         turn: *Turn,
+        parking_lot: *tools_mod.ParkingLot,
         synced_history_count: *usize,
         segment_text: std.ArrayList(u8) = .empty,
         had_tool_calls: bool = false,
@@ -315,6 +332,11 @@ fn AcpTurnTracker(comptime Turn: type) type {
             tool.finished = true;
             tool.failed = failed;
             tool.elapsed_ms = if (now_ms > tool.started_at_ms) @intCast(now_ms - tool.started_at_ms) else 0;
+            if (!tool.failed and (std.mem.eql(u8, tool.name, "simplex.park") or std.mem.eql(u8, tool.name, "park"))) {
+                if (syncParkingLotFromParkOutput(allocator, self.parking_lot, tool.output)) {
+                    self.turn.setModelParkedCount(self.parking_lot.count());
+                }
+            }
             const state: @FieldType(tools_mod.ToolCard, "state") = if (tool.failed) .failed else .success;
             if (buildAcpToolCard(allocator, tool.*, state)) |card| {
                 _ = self.turn.pushUiUpdate(.{ .tool_finished = card });
@@ -328,6 +350,73 @@ fn replaceOwnedSlice(allocator: std.mem.Allocator, slot: *[]u8, value: []const u
         allocator.free(slot.*);
         slot.* = copy;
     } else |_| {}
+}
+
+pub fn syncParkingLotFromParkOutput(
+    allocator: std.mem.Allocator,
+    lot: *tools_mod.ParkingLot,
+    raw_output: []const u8,
+) bool {
+    const trimmed = std.mem.trim(u8, raw_output, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return false;
+    defer parsed.deinit();
+    return applyParkJsonValue(allocator, lot, parsed.value, 0);
+}
+
+fn applyParkJsonValue(
+    allocator: std.mem.Allocator,
+    lot: *tools_mod.ParkingLot,
+    val: std.json.Value,
+    depth: u8,
+) bool {
+    if (depth > 3) return false;
+    switch (val) {
+        .string => |s| {
+            const inner = std.json.parseFromSlice(std.json.Value, allocator, s, .{}) catch return false;
+            defer inner.deinit();
+            return applyParkJsonValue(allocator, lot, inner.value, depth + 1);
+        },
+        .object => |obj| {
+            if (obj.get("items")) |items_val| {
+                if (items_val == .array) {
+                    _ = lot.clearAll(allocator);
+                    var max_id: usize = 0;
+                    for (items_val.array.items) |item| {
+                        if (item != .object) continue;
+                        const msg_v = item.object.get("message") orelse continue;
+                        if (msg_v != .string) continue;
+                        const id_usize: usize = if (item.object.get("id")) |id_v|
+                            if (id_v == .integer and id_v.integer > 0) @intCast(id_v.integer) else lot.next_id
+                        else
+                            lot.next_id;
+                        const duped = allocator.dupe(u8, msg_v.string) catch return false;
+                        lot.items.append(allocator, .{ .id = id_usize, .message = duped }) catch {
+                            allocator.free(duped);
+                            return false;
+                        };
+                        if (id_usize > max_id) max_id = id_usize;
+                    }
+                    if (max_id >= lot.next_id) lot.next_id = max_id + 1;
+                    return true;
+                }
+            }
+            inline for (.{ "text", "result", "output" }) |key| {
+                if (obj.get(key)) |nested| {
+                    if (applyParkJsonValue(allocator, lot, nested, depth + 1)) return true;
+                }
+            }
+            if (obj.get("content")) |content_val| {
+                if (content_val == .array) {
+                    for (content_val.array.items) |entry| {
+                        if (applyParkJsonValue(allocator, lot, entry, depth + 1)) return true;
+                    }
+                }
+            }
+            return false;
+        },
+        else => return false,
+    }
 }
 
 pub fn isAcpBashTool(kind: []const u8, name: []const u8) bool {
@@ -347,6 +436,9 @@ fn acpCardToolName(tool: TrackedAcpTool) []const u8 {
     if (tool.is_bash) return "bash";
     if (std.mem.eql(u8, tool.name, "simplex.codemode") or std.mem.eql(u8, tool.name, "codemode")) {
         return "codemode";
+    }
+    if (std.mem.eql(u8, tool.name, "simplex.park") or std.mem.eql(u8, tool.name, "park")) {
+        return "park";
     }
     if (std.mem.startsWith(u8, tool.name, "simplex.recall_") or std.mem.eql(u8, tool.name, "recall")) {
         return "recall";

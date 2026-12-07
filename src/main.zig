@@ -3498,7 +3498,8 @@ test "Enter completes slash commands without bypassing busy-turn command rules" 
     try std.testing.expectEqualStrings("", app.pendingText());
     try std.testing.expect(worker.isBusy());
     _ = try worker.pollCompletion(&session, &app);
-    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.queued);
+    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.held);
+    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.parked);
 }
 
 test "slash picker follows typing, wraps instead of recalling history, and Tab only completes" {
@@ -4243,8 +4244,9 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
     if (scenario == .busy) {
         _ = try runtime.handleEvent(.wake);
         const queued_line = app.separatorLine(runtime.window.cols);
-        try std.testing.expect(std.mem.indexOf(u8, queued_line, "2 handoffs queued") != null);
-        try std.testing.expect(std.mem.indexOf(u8, queued_line, "follow-up") == null);
+        try std.testing.expect(std.mem.indexOf(u8, queued_line, "2 handoffs held") != null);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, queued_line, "held"));
+        try std.testing.expect(std.mem.indexOf(u8, queued_line, "parked") == null);
         try std.testing.expectEqual(@as(usize, 1), app.entryCount());
         try tmp.dir.writeFile(io, .{ .sub_path = "release", .data = "" });
 
@@ -4257,13 +4259,14 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
         }
         try std.testing.expect(worker.isBusy());
         try std.testing.expectEqualStrings("⋔ Handoff sent · dlg_1 · Cold start trace", app.copyLatest().?);
-        try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(runtime.window.cols), "1 handoff queued") != null);
+        try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(runtime.window.cols), "1 handoff held") != null);
         try tmp.dir.writeFile(io, .{ .sub_path = "release_handoff", .data = "" });
     }
     try waitForRuntimeTurn(&runtime);
     _ = try runtime.handleEvent(.wake);
     try std.testing.expect(!worker.isBusy());
-    try std.testing.expectEqual(0, app.pending_inputs.queued);
+    try std.testing.expectEqual(0, app.pending_inputs.held);
+    try std.testing.expectEqual(0, app.pending_inputs.parked);
     try std.testing.expectEqual(0, app.pending_inputs.handoffs);
     try std.testing.expectEqualStrings("Unsent draft", app.pendingText());
     try std.testing.expectEqual(0, native.recorded_requests.items.len);
@@ -5968,6 +5971,10 @@ test "mid-turn follow-up renders amber while queued, flips live to blue on drain
 
     _ = app.addPendingSlice("queued follow-up");
     try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    _ = try runtime.handleEvent(.wake);
+    try std.testing.expectEqual(@as(usize, 1), app.pending_inputs.held);
+    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.parked);
+    try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(runtime.window.cols), "1 held") != null);
     try std.testing.expectEqual(@as(usize, 2), app.entries.items.len);
     try std.testing.expect(app.entries.items[1].queued);
     try app.prepareLayout(runtime.window.cols);
@@ -6087,7 +6094,8 @@ test "fresh-install Assistant startup prompt and tool schema put delegate-first 
     try std.testing.expect(std.mem.indexOf(u8, prompts.native, tools_mod.assistant_codemode_system_prompt) != null);
     try std.testing.expect(std.mem.indexOf(u8, prompts.native, tools_mod.codemode_system_prompt) == null);
 
-    try std.testing.expectEqual(@as(usize, 1), tools_mod.assistant_tools.len);
+    try std.testing.expectEqual(@as(usize, 2), tools_mod.assistant_tools.len);
+    try std.testing.expectEqualStrings("park", tools_mod.assistant_tools[1].name);
     const tool_desc = tools_mod.assistant_tools[0].description;
     const tool_dlg_pos = std.mem.indexOf(u8, tool_desc, "delegate.{start") orelse return error.TestExpectedEqual;
     const tool_bash_pos = std.mem.indexOf(u8, tool_desc, "bash(") orelse return error.TestExpectedEqual;

@@ -156,7 +156,8 @@ pub const Layout = struct {
 };
 
 pub const PendingInputs = struct {
-    queued: usize = 0,
+    held: usize = 0,
+    parked: usize = 0,
     handoffs: usize = 0,
 };
 
@@ -2608,27 +2609,29 @@ pub const App = struct {
         var status_buf: [48]u8 = undefined;
         const status_with_elapsed = if (self.assistant_mode) status_word else std.fmt.bufPrint(&status_buf, "{s} ({s})", .{ status_word, elapsed }) catch status_word;
 
-        var queued_buf: [48]u8 = undefined;
-        const queued = if (self.pending_inputs.queued > 0)
-            std.fmt.bufPrint(&queued_buf, " · {d} follow-up{s}", .{
-                self.pending_inputs.queued,
-                if (self.pending_inputs.queued == 1) "" else "s",
-            }) catch unreachable
+        var held_buf: [40]u8 = undefined;
+        const held = if (self.pending_inputs.held > 0)
+            std.fmt.bufPrint(&held_buf, " · {d} held", .{self.pending_inputs.held}) catch unreachable
+        else
+            "";
+        var parked_buf: [40]u8 = undefined;
+        const parked = if (self.pending_inputs.parked > 0)
+            std.fmt.bufPrint(&parked_buf, " · {d} parked", .{self.pending_inputs.parked}) catch unreachable
         else
             "";
         var handoff_buf: [48]u8 = undefined;
         const handoffs = if (self.pending_inputs.handoffs > 0)
-            std.fmt.bufPrint(&handoff_buf, " · {d} handoff{s} queued", .{
+            std.fmt.bufPrint(&handoff_buf, " · {d} handoff{s} held", .{
                 self.pending_inputs.handoffs,
                 if (self.pending_inputs.handoffs == 1) "" else "s",
             }) catch unreachable
         else
             "";
-        var label_buf: [192]u8 = undefined;
+        var label_buf: [224]u8 = undefined;
 
         if (below > 0) {
-            const full_label = std.fmt.bufPrint(&label_buf, "{s} {s}{s}{s} · ↓ {d} more", .{
-                spinner, status_with_elapsed, queued, handoffs, below,
+            const full_label = std.fmt.bufPrint(&label_buf, "{s} {s}{s}{s}{s} · ↓ {d} more", .{
+                spinner, status_with_elapsed, held, parked, handoffs, below,
             }) catch unreachable;
             if (fitsLabeledSeparator(cols, full_label)) {
                 return self.renderLabeledSeparator(cols, full_label, true);
@@ -2642,16 +2645,21 @@ pub const App = struct {
             }
         }
 
-        if (queued.len > 0 or handoffs.len > 0) {
+        if (held.len > 0 or parked.len > 0 or handoffs.len > 0) {
             for ([_][]const u8{ status_with_elapsed, status_word }) |status| {
-                const label = std.fmt.bufPrint(&label_buf, "{s} {s}{s}{s}", .{ spinner, status, queued, handoffs }) catch unreachable;
+                const label = std.fmt.bufPrint(&label_buf, "{s} {s}{s}{s}{s}", .{ spinner, status, held, parked, handoffs }) catch unreachable;
                 if (fitsLabeledSeparator(cols, label)) {
                     return self.renderLabeledSeparator(cols, label, true);
                 }
             }
-        }
-        if (queued.len > 0 and handoffs.len > 0) {
-            for ([_][]const u8{ queued, handoffs }) |suffix| {
+            if (held.len > 0 and parked.len > 0 and handoffs.len > 0) {
+                const held_and_parked = std.fmt.bufPrint(&label_buf, "{s} {s}{s}{s}", .{ spinner, status_word, held, parked }) catch unreachable;
+                if (fitsLabeledSeparator(cols, held_and_parked)) {
+                    return self.renderLabeledSeparator(cols, held_and_parked, true);
+                }
+            }
+            for ([_][]const u8{ held, parked, handoffs }) |suffix| {
+                if (suffix.len == 0) continue;
                 const label = std.fmt.bufPrint(&label_buf, "{s} {s}{s}", .{ spinner, status_word, suffix }) catch unreachable;
                 if (fitsLabeledSeparator(cols, label)) {
                     return self.renderLabeledSeparator(cols, label, true);
@@ -4863,19 +4871,35 @@ test "sent handoff renders a green transcript band with the Assistant glyph and 
     try std.testing.expectEqualStrings(label, app.rowText(window, app.frameGeometry(window).layout.first_message_row));
 }
 
-test "busy separator keeps queued handoffs distinct from queued follow-ups" {
+test "busy separator distinguishes held inbox follow-ups, parked items, and held handoffs" {
     var app = App.init(std.testing.allocator);
     defer app.deinit();
     app.setBusy(true);
 
     app.pending_inputs = .{ .handoffs = 1 };
     const handoff_only = app.separatorLine(80);
-    try std.testing.expect(std.mem.indexOf(u8, handoff_only, "1 handoff queued") != null);
-    try std.testing.expect(std.mem.indexOf(u8, handoff_only, "follow-up") == null);
+    try std.testing.expect(std.mem.indexOf(u8, handoff_only, "1 handoff held") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, handoff_only, "held"));
+    try std.testing.expect(std.mem.indexOf(u8, handoff_only, "parked") == null);
 
-    app.pending_inputs = .{ .queued = 1, .handoffs = 2 };
-    const mixed = app.separatorLine(80);
-    try std.testing.expect(std.mem.indexOf(u8, mixed, "1 follow-up · 2 handoffs queued") != null);
+    app.pending_inputs = .{ .held = 1 };
+    const held_only = app.separatorLine(80);
+    try std.testing.expect(std.mem.indexOf(u8, held_only, "1 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, held_only, "handoff") == null);
+    try std.testing.expect(std.mem.indexOf(u8, held_only, "parked") == null);
+
+    app.pending_inputs = .{ .parked = 2 };
+    const parked_only = app.separatorLine(80);
+    try std.testing.expect(std.mem.indexOf(u8, parked_only, "2 parked") != null);
+    try std.testing.expect(std.mem.indexOf(u8, parked_only, "held") == null);
+
+    app.pending_inputs = .{ .held = 1, .parked = 1 };
+    const held_and_parked = app.separatorLine(80);
+    try std.testing.expect(std.mem.indexOf(u8, held_and_parked, "1 held · 1 parked") != null);
+
+    app.pending_inputs = .{ .held = 1, .parked = 1, .handoffs = 2 };
+    const all_three = app.separatorLine(80);
+    try std.testing.expect(std.mem.indexOf(u8, all_three, "1 held · 1 parked · 2 handoffs held") != null);
 }
 
 test "inserts a blank row between user message and assistant response" {
