@@ -69,6 +69,7 @@ pub const Command = union(enum) {
     clear,
     new,
     quit,
+    shutdown,
     status,
     login,
     models: ?[]const u8,
@@ -137,6 +138,7 @@ pub const Result = union(enum) {
     not_a_command,
     handled,
     quit,
+    shutdown,
     prompt: ExpandedPrompt,
     deepen: []u8,
 };
@@ -278,6 +280,7 @@ const CommandName = enum {
     done,
     cancel,
     status,
+    shutdown,
     quit,
 };
 
@@ -328,7 +331,8 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .done, .args = "<#N|id>", .description = "Accept and mark a finished delegation handled", .assistant_only = true },
     .{ .name = .cancel, .args = "<#N|id>", .description = "Cancel a delegation or disarm a wake", .assistant_only = true },
     .{ .name = .status, .description = "Show provider, model, layout, and session counts" },
-    .{ .name = .quit, .description = "Exit simplex", .aliases = &.{"exit"} },
+    .{ .name = .shutdown, .description = "Stop the Assistant daemon and exit", .assistant_only = true },
+    .{ .name = .quit, .description = "Exit simplex (detaches in Assistant mode)", .aliases = &.{"exit"} },
 };
 
 fn lookupCommand(name: []const u8) ?CommandName {
@@ -389,6 +393,7 @@ pub fn parse(input: []const u8) ?Command {
         .clear => .clear,
         .new => .new,
         .quit => .quit,
+        .shutdown => .shutdown,
         .status => .status,
         .login => .login,
         .models => .{ .models = optional_arg },
@@ -457,6 +462,7 @@ pub fn isSafeWhileBusy(command: Command) bool {
         .show_tools,
         .invalid_show_tools,
         .quit,
+        .shutdown,
         .recall,
         .stats,
         .invalid_stats,
@@ -586,6 +592,7 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
         },
         .new => try executeNewCommand(ctx),
         .quit => return .quit,
+        .shutdown => return .shutdown,
         .status => try executeStatusCommand(ctx),
         .login => try executeLoginCommand(ctx),
         .models => |maybe_filter| try executeModelsCommand(ctx, maybe_filter),

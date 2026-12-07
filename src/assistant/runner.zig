@@ -600,12 +600,48 @@ pub const AssistantRunner = struct {
     }
 
     pub fn steerJob(self: *AssistantRunner, id: []const u8, instruction: []const u8) !store_mod.SteerReceipt {
+        return self.steerJobAtRevision(id, instruction, null);
+    }
+
+    pub fn steerJobAtRevision(self: *AssistantRunner, id: []const u8, instruction: []const u8, expected_rev: ?u64) !store_mod.SteerReceipt {
+        if (expected_rev) |rev| {
+            const tr = (try self.store.snapshotTranscript(id)) orelse return error.DelegationUnavailable;
+            defer tr.deinit(self.allocator);
+            if (tr.rev != rev) return error.StaleRevision;
+        }
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
         const receipt = try self.store.steer(id, instruction);
         self.cancelClosedAttemptsLocked(receipt.id);
         self.signalWake();
         return receipt;
+    }
+
+    pub const DoneReceipt = struct {
+        id: []u8,
+        numeric_id: u64,
+        rev: u64,
+
+        pub fn deinit(self: DoneReceipt, allocator: Allocator) void {
+            allocator.free(self.id);
+        }
+    };
+
+    pub fn doneJob(self: *AssistantRunner, id_or_handle: []const u8, expected_rev: ?u64) !DoneReceipt {
+        const tr = (try self.store.snapshotTranscript(id_or_handle)) orelse return error.DelegationUnavailable;
+        defer tr.deinit(self.allocator);
+        if (expected_rev) |rev| {
+            if (tr.rev != rev) return error.StaleRevision;
+        }
+        const id_copy = try self.allocator.dupe(u8, tr.id);
+        errdefer self.allocator.free(id_copy);
+        _ = try self.store.markHandled(tr.id);
+        self.signalWake();
+        return .{
+            .id = id_copy,
+            .numeric_id = tr.numeric_id,
+            .rev = tr.rev,
+        };
     }
 
     pub fn cancelJob(self: *AssistantRunner, id_or_handle: []const u8) ![]u8 {
@@ -811,7 +847,7 @@ pub const AssistantRunner = struct {
         self.store.setSchedulerNotifyFd(-1);
     }
 
-    fn notifyControlSocketWorkUpdate(self: *AssistantRunner) void {
+    pub fn notifyControlSocketWorkUpdate(self: *AssistantRunner) void {
         self.control_socket_mutex.lockUncancelable(self.io);
         defer self.control_socket_mutex.unlock(self.io);
         if (self.control_socket) |server| server.notifyWorkUpdate();

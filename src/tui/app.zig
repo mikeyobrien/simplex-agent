@@ -319,6 +319,15 @@ pub const OverlayActionResult = struct {
     mutated_store: bool = false,
 };
 
+pub const WorkActionBridge = struct {
+    ctx: *anyopaque,
+    answer: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, rev: u64, answer: []const u8) anyerror![]u8,
+    steer: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, rev: u64, instruction: []const u8) anyerror![]u8,
+    done: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, rev: u64) anyerror![]u8,
+    cancel: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8) anyerror![]u8,
+    control_wake: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, action: assistant_store_mod.Store.WakeAction) anyerror![]u8 = null,
+};
+
 const StreamBlockCache = struct {
     entry_index: usize = 0,
     width: usize = 0,
@@ -405,7 +414,9 @@ pub const App = struct {
     scratch_len: usize = 0,
     highlight_scratch: std.ArrayList(u8) = .empty,
     assistant_mode: bool = false,
+    attached_daemon_mode: bool = false,
     delegation_store: ?*assistant_store_mod.Store = null,
+    work_action_bridge: ?WorkActionBridge = null,
     rendered_links: std.ArrayList(delegation_ui.RenderedLinkSpan) = .empty,
     focused_link: ?delegation_ui.LinkAnchor = null,
     rendered_file_links: std.ArrayList(RenderedFileLinkSpan) = .empty,
@@ -633,6 +644,25 @@ pub const App = struct {
 
     pub fn isExitArmed(self: *const App) bool {
         return self.exit_armed;
+    }
+
+    pub fn isBusy(self: *const App) bool {
+        return self.activity != .idle;
+    }
+
+    pub fn busyPhase(self: *const App) ?BusyPhase {
+        return switch (self.activity) {
+            .idle => null,
+            .working => |state| state.phase,
+        };
+    }
+
+    pub fn setAttachedDaemonMode(self: *App, attached: bool) void {
+        self.attached_daemon_mode = attached;
+    }
+
+    pub fn setWorkActionBridge(self: *App, bridge: ?WorkActionBridge) void {
+        self.work_action_bridge = bridge;
     }
 
     pub fn setBusyPhase(self: *App, phase: BusyPhase) void {
@@ -2531,7 +2561,11 @@ pub const App = struct {
     }
 
     fn exitArmedSeparatorLine(self: *App, cols: usize) []const u8 {
-        const candidates = [_][]const u8{
+        const candidates = if (self.attached_daemon_mode) [_][]const u8{
+            "Press Ctrl+C again to detach",
+            "Ctrl+C again to detach",
+            "Ctrl+C to detach",
+        } else [_][]const u8{
             "Press Ctrl+C again to exit",
             "Ctrl+C again to exit",
             "Ctrl+C to exit",
@@ -3076,6 +3110,11 @@ pub const App = struct {
         self.composer.setText(self.allocator, text);
     }
 
+    pub fn setComposerDraftAndCursor(self: *App, text: []const u8, cursor: usize) void {
+        self.composer.setTextAndCursor(self.allocator, text, cursor);
+        self.refreshSlashMenu();
+    }
+
     pub fn clearTranscript(self: *App) void {
         for (self.entries.items) |*entry| entry.deinit(self.allocator);
         self.entries.clearRetainingCapacity();
@@ -3307,6 +3346,31 @@ pub const App = struct {
         const entry_index = self.entries.items.len;
         try self.entries.append(self.allocator, .{ .kind = .handoff_sent, .text = text });
         if (self.scroll == .auto) self.anchorAutoScrollAt(entry_index);
+        self.version += 1;
+    }
+
+    pub fn appendHandoffSentRaw(self: *App, raw_text: []const u8) error{OutOfMemory}!void {
+        const text = try self.allocator.dupe(u8, raw_text);
+        errdefer self.allocator.free(text);
+        const entry_index = self.entries.items.len;
+        try self.entries.append(self.allocator, .{ .kind = .handoff_sent, .text = text });
+        if (self.scroll == .auto) self.anchorAutoScrollAt(entry_index);
+        self.version += 1;
+    }
+
+    pub fn appendDelegationQueuedRaw(self: *App, raw_text: []const u8, delegation_id: ?[]const u8) error{OutOfMemory}!void {
+        if (delegation_id) |target_id| {
+            for (self.entries.items) |entry| {
+                if (entry.delegation_id) |id| {
+                    if (std.mem.eql(u8, id, target_id)) return;
+                }
+            }
+        }
+        const text = try self.allocator.dupe(u8, raw_text);
+        errdefer self.allocator.free(text);
+        const id: ?[]u8 = if (delegation_id) |did| try self.allocator.dupe(u8, did) else null;
+        errdefer if (id) |did| self.allocator.free(did);
+        try self.entries.append(self.allocator, .{ .kind = .delegation_queued, .text = text, .delegation_id = id });
         self.version += 1;
     }
 
@@ -3862,7 +3926,7 @@ pub const App = struct {
         self.work_projection = null;
     }
 
-    fn refreshWorkProjection(self: *App) error{OutOfMemory}!void {
+    pub fn refreshWorkProjection(self: *App) error{OutOfMemory}!void {
         const store = self.delegation_store orelse return;
         if (self.work_projection) |projection| {
             if (projection.version == store.currentVersion()) return;
@@ -4461,6 +4525,18 @@ pub const App = struct {
         const allocator = self.allocator;
         const picked_text = try allocator.dupe(u8, entry.question_choices[choice_index]);
         defer allocator.free(picked_text);
+        if (self.work_action_bridge) |bridge| {
+            const message = bridge.answer(bridge.ctx, allocator, entry.id, entry.guard.rev, picked_text) catch |err| {
+                const stale = err == error.StaleWorkTarget or err == error.DelegationUnavailable or err == error.StaleRevision;
+                if (stale) try self.refreshWorkProjection();
+                try wl.setStatusBanner(allocator, if (stale) "Target changed. Nothing sent. Review updated choices." else "Not sent.");
+                return self.workDirty(false);
+            };
+            defer allocator.free(message);
+            try self.advanceWork(wl, choices, selected_index);
+            try wl.setStatusBanner(allocator, message);
+            return self.workDirty(true);
+        }
         const receipt = store.answerDecision(entry.id, entry.guard, picked_text) catch |err| {
             const stale = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
             if (stale) try self.refreshWorkProjection();
@@ -4491,6 +4567,27 @@ pub const App = struct {
         const allocator = self.allocator;
         const picked_text = try allocator.dupe(u8, entry.question_choices[choice_index]);
         defer allocator.free(picked_text);
+        if (self.work_action_bridge) |bridge| {
+            const message = bridge.answer(bridge.ctx, allocator, peek.delegation_id, guard.rev, picked_text) catch |err| {
+                const stale = err == error.StaleWorkTarget or err == error.DelegationUnavailable or err == error.StaleRevision;
+                if (stale) {
+                    try self.refreshWorkProjection();
+                    peek.work_entry = if (self.work_projection) |projection| projection.find(peek.delegation_id) else null;
+                }
+                try peek.setStatusBanner(allocator, if (stale) "Target changed. Nothing sent. Review updated choices." else "Not sent.");
+                return self.workDirty(false);
+            };
+            defer allocator.free(message);
+            try self.returnAfterInspectorMutation(window, peek.delegation_id, message);
+            if (self.overlay == .transcript_peek) {
+                try self.refreshWorkProjection();
+                self.overlay.transcript_peek.work_entry = if (self.work_projection) |projection|
+                    projection.find(self.overlay.transcript_peek.delegation_id)
+                else
+                    null;
+            }
+            return self.workDirty(true);
+        }
         const receipt = store.answerDecision(peek.delegation_id, guard, picked_text) catch |err| {
             const stale = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
             if (stale) {
@@ -4544,6 +4641,26 @@ pub const App = struct {
             const target = wl.target_id.?;
             const guard = wl.guard.?;
             const answering = wl.input_mode == .answer;
+            if (self.work_action_bridge) |bridge| {
+                const message = (if (answering)
+                    bridge.answer(bridge.ctx, allocator, target, guard.rev, wl.input_buf.items)
+                else
+                    bridge.steer(bridge.ctx, allocator, target, guard.rev, wl.input_buf.items)) catch |err| {
+                    wl.stale_input = err == error.StaleWorkTarget or err == error.DelegationUnavailable or err == error.StaleRevision;
+                    try wl.setStatusBanner(allocator, if (wl.stale_input) "Target changed. Nothing sent. Esc to reread." else "Not sent. Draft kept.");
+                    return self.workDirty(false);
+                };
+                defer allocator.free(message);
+                for (choices, 0..) |entry, index| {
+                    if (std.mem.eql(u8, entry.id, target)) {
+                        try self.advanceWork(wl, choices, index);
+                        break;
+                    }
+                }
+                try wl.setStatusBanner(allocator, message);
+                wl.cancelInput(allocator);
+                return self.workDirty(true);
+            }
             const receipt = (if (answering) store.answerDecision(target, guard, wl.input_buf.items) else store.steerAtRevision(target, guard, wl.input_buf.items)) catch |err| {
                 wl.stale_input = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
                 try wl.setStatusBanner(allocator, if (wl.stale_input) "Target changed. Nothing sent. Esc to reread." else "Not sent. Draft kept.");
@@ -4616,6 +4733,16 @@ pub const App = struct {
                     const index = selected orelse return .{};
                     const entry = choices[index];
                     if (byte == 'd' and entry.actions.handle) {
+                        if (self.work_action_bridge) |bridge| {
+                            const message = bridge.done(bridge.ctx, allocator, entry.id, entry.guard.rev) catch {
+                                try wl.setStatusBanner(allocator, "Could not handle. Nothing changed.");
+                                return self.workDirty(false);
+                            };
+                            defer allocator.free(message);
+                            try self.advanceWork(wl, choices, index);
+                            try wl.setStatusBanner(allocator, message);
+                            return self.workDirty(true);
+                        }
                         const receipt = store.handleAtRevision(entry.id, entry.guard, self.work_now_ms) catch {
                             try wl.setStatusBanner(allocator, "Could not handle. Nothing changed.");
                             return self.workDirty(false);
@@ -4669,6 +4796,20 @@ pub const App = struct {
                 const text = std.mem.trim(u8, peek.input_buf.items, " \t\r\n");
                 if (text.len == 0 or peek.stale_input) return .{};
                 const guard = peek.guard.?;
+                if (self.work_action_bridge) |bridge| {
+                    const message = (if (peek.input_mode == .answer)
+                        bridge.answer(bridge.ctx, self.allocator, peek.delegation_id, guard.rev, text)
+                    else
+                        bridge.steer(bridge.ctx, self.allocator, peek.delegation_id, guard.rev, text)) catch |err| {
+                        peek.stale_input = err == error.StaleWorkTarget or err == error.DelegationUnavailable or err == error.StaleRevision;
+                        try peek.setStatusBanner(self.allocator, if (peek.stale_input) "Target changed. Nothing sent. Esc to reread." else "Not sent. Draft kept.");
+                        return self.workDirty(false);
+                    };
+                    defer self.allocator.free(message);
+                    peek.cancelInput();
+                    try self.returnAfterInspectorMutation(window, peek.delegation_id, message);
+                    return self.workDirty(true);
+                }
                 const receipt = (if (peek.input_mode == .answer)
                     store.answerDecision(peek.delegation_id, guard, text)
                 else
@@ -4723,6 +4864,22 @@ pub const App = struct {
             .drop => .drop,
             else => unreachable,
         };
+        if (self.work_action_bridge) |bridge| {
+            const msg_res = if (action == .cancel)
+                bridge.cancel(bridge.ctx, self.allocator, peek.delegation_id)
+            else if (bridge.control_wake) |cw|
+                cw(bridge.ctx, self.allocator, peek.delegation_id, control)
+            else
+                error.Unsupported;
+            const message = msg_res catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try peek.setStatusBanner(self.allocator, if (err == error.LineageCapReached) "Not run: lineage limit reached." else "Wake changed or is unavailable. No action taken.");
+                return self.workDirty(false);
+            };
+            defer self.allocator.free(message);
+            try peek.setStatusBanner(self.allocator, message);
+            return self.workDirty(true);
+        }
         store.controlWake(peek.delegation_id, guard, control) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try peek.setStatusBanner(self.allocator, if (err == error.LineageCapReached) "Not run: lineage limit reached." else "Wake changed or is unavailable. No action taken.");
@@ -4796,6 +4953,15 @@ pub const App = struct {
                     return self.applyInspectorAction(peek, control, entry.guard);
                 }
                 if (byte == 'd' and entry.actions.handle) {
+                    if (self.work_action_bridge) |bridge| {
+                        const message = bridge.done(bridge.ctx, self.allocator, entry.id, entry.guard.rev) catch {
+                            try peek.setStatusBanner(self.allocator, "Could not handle. Nothing changed.");
+                            return self.workDirty(false);
+                        };
+                        defer self.allocator.free(message);
+                        try self.returnAfterInspectorMutation(window, entry.id, message);
+                        return self.workDirty(true);
+                    }
                     const receipt = store.handleAtRevision(entry.id, entry.guard, self.work_now_ms) catch {
                         try peek.setStatusBanner(self.allocator, "Could not handle. Nothing changed.");
                         return self.workDirty(false);

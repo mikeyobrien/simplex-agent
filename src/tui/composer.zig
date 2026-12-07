@@ -450,6 +450,17 @@ pub const Composer = struct {
         _ = self.addSlice(allocator, input);
     }
 
+    pub fn setTextAndCursor(self: *Composer, allocator: std.mem.Allocator, input: []const u8, cursor: usize) void {
+        self.clear(allocator);
+        _ = self.addSlice(allocator, input);
+        var clamped = @min(cursor, self.pending_len);
+        while (clamped > 0 and clamped < self.pending_len and (self.pending[clamped] & 0xC0) == 0x80) {
+            clamped -= 1;
+        }
+        self.cursor = clamped;
+        self.revision += 1;
+    }
+
     pub fn visualLineCount(self: *const Composer, available_cols: usize) usize {
         var iter = VisualLineIter.init(self.text(), available_cols);
         var count: usize = 0;

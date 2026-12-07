@@ -452,6 +452,31 @@ pub const Server = struct {
             self.allocator.free(resp);
             return;
         }
+        if (std.mem.eql(u8, op, "approve")) {
+            const resp = self.handleApprove(obj) catch return;
+            self.allocator.free(resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "steer")) {
+            const resp = self.handleSteer(obj) catch return;
+            self.allocator.free(resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "done")) {
+            const resp = self.handleDone(obj) catch return;
+            self.allocator.free(resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "cancel")) {
+            const resp = self.handleCancel(obj) catch return;
+            self.allocator.free(resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "wake_control")) {
+            const resp = self.handleWakeControl(obj) catch return;
+            self.allocator.free(resp);
+            return;
+        }
         if (std.mem.eql(u8, op, "shutdown")) {
             self.hub.publishNotice("Assistant daemon shutting down.") catch {};
             self.hub.requestShutdown();
@@ -488,7 +513,10 @@ pub const Server = struct {
         if (std.mem.eql(u8, op, "status")) return .{ .reply = try self.handleStatus() };
         if (std.mem.eql(u8, op, "trigger")) return .{ .reply = try self.handleTrigger(obj) };
         if (std.mem.eql(u8, op, "approve")) return .{ .reply = try self.handleApprove(obj) };
+        if (std.mem.eql(u8, op, "steer")) return .{ .reply = try self.handleSteer(obj) };
+        if (std.mem.eql(u8, op, "done")) return .{ .reply = try self.handleDone(obj) };
         if (std.mem.eql(u8, op, "cancel")) return .{ .reply = try self.handleCancel(obj) };
+        if (std.mem.eql(u8, op, "wake_control")) return .{ .reply = try self.handleWakeControl(obj) };
         if (std.mem.eql(u8, op, "draft_update")) return .{ .reply = try self.handleDraftUpdate(obj, "") };
         if (std.mem.eql(u8, op, "submit")) return .{ .reply = try self.handleSubmit(obj, "") };
         if (std.mem.eql(u8, op, "cancel_turn")) return .{ .reply = try self.handleCancelTurn(obj, "") };
@@ -496,7 +524,7 @@ pub const Server = struct {
         return .{ .reply = try encodeError(
             self.allocator,
             "unsupported_op",
-            "Unsupported control operation. Supported operations: status, trigger, approve, cancel, subscribe, draft_update, submit, cancel_turn, shutdown.",
+            "Unsupported control operation. Supported operations: status, trigger, approve, steer, done, cancel, wake_control, subscribe, draft_update, submit, cancel_turn, shutdown.",
         ) };
     }
 
@@ -929,6 +957,128 @@ pub const Server = struct {
             .state = @tagName(update.state),
         });
     }
+
+    fn handleSteer(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        const id = getRequiredString(obj, "id") orelse {
+            return encodeError(self.allocator, "invalid_request", "steer requires a non-empty string 'id'.");
+        };
+        const instr_val = obj.get("instruction") orelse {
+            return encodeError(self.allocator, "invalid_request", "steer requires a string 'instruction'.");
+        };
+        if (instr_val != .string or std.mem.indexOfScalar(u8, instr_val.string, 0) != null) {
+            return encodeError(self.allocator, "invalid_request", "steer 'instruction' must be a string without NUL bytes.");
+        }
+        var expected_rev: ?u64 = null;
+        if (obj.get("rev")) |rev_val| {
+            if (rev_val != .null) {
+                if (rev_val != .integer or rev_val.integer < 0) {
+                    return encodeError(self.allocator, "invalid_request", "steer 'rev' must be a non-negative integer.");
+                }
+                expected_rev = @intCast(rev_val.integer);
+            }
+        }
+
+        const receipt = self.runner.steerJobAtRevision(id, instr_val.string, expected_rev) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
+            error.DelegationUnavailable => return encodeError(self.allocator, "not_found", "Delegation not found."),
+            error.StaleRevision => return encodeError(self.allocator, "stale_revision", "Revision mismatch: delegation has moved to a different revision."),
+            error.JobClosed => return encodeError(self.allocator, "already_closed", "Delegation is closed."),
+            error.EmptyInstruction => return encodeError(self.allocator, "invalid_request", "steer 'instruction' must not be empty."),
+            error.AlreadyDeliveredToParent => return encodeError(self.allocator, "already_delivered", "Child result was already delivered to its parent."),
+            else => return encodeError(self.allocator, "steer_failed", runner_mod.delegationErrorName(err)),
+        };
+        defer receipt.deinit(self.runner.allocator);
+
+        self.notifyWorkUpdate();
+
+        const handle = try std.fmt.allocPrint(self.allocator, "#{d}", .{receipt.numeric_id});
+        defer self.allocator.free(handle);
+        return stdio_rpc.encodeJsonLine(self.allocator, .{
+            .ok = true,
+            .op = "steer",
+            .id = receipt.id,
+            .numeric_id = receipt.numeric_id,
+            .handle = handle,
+            .rev = receipt.rev,
+            .ack_rev = receipt.ack_rev,
+        });
+    }
+
+    fn handleDone(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        const id = getRequiredString(obj, "id") orelse {
+            return encodeError(self.allocator, "invalid_request", "done requires a non-empty string 'id'.");
+        };
+        var expected_rev: ?u64 = null;
+        if (obj.get("rev")) |rev_val| {
+            if (rev_val != .null) {
+                if (rev_val != .integer or rev_val.integer < 0) {
+                    return encodeError(self.allocator, "invalid_request", "done 'rev' must be a non-negative integer.");
+                }
+                expected_rev = @intCast(rev_val.integer);
+            }
+        }
+
+        const receipt = self.runner.doneJob(id, expected_rev) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
+            error.DelegationUnavailable => return encodeError(self.allocator, "not_found", "Delegation not found."),
+            error.StaleRevision => return encodeError(self.allocator, "stale_revision", "Revision mismatch: delegation has moved to a different revision."),
+            error.NotUserFacing => return encodeError(self.allocator, "not_user_facing", "Child delegations are delivered to their parent."),
+            error.JobNotReady => return encodeError(self.allocator, "not_ready", "Delegation is not ready to be marked handled."),
+            else => return encodeError(self.allocator, "done_failed", runner_mod.delegationErrorName(err)),
+        };
+        defer receipt.deinit(self.runner.allocator);
+
+        self.notifyWorkUpdate();
+
+        const handle = try std.fmt.allocPrint(self.allocator, "#{d}", .{receipt.numeric_id});
+        defer self.allocator.free(handle);
+        return stdio_rpc.encodeJsonLine(self.allocator, .{
+            .ok = true,
+            .op = "done",
+            .id = receipt.id,
+            .numeric_id = receipt.numeric_id,
+            .handle = handle,
+            .rev = receipt.rev,
+            .state = "handled",
+        });
+    }
+
+    fn handleWakeControl(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        const id = getRequiredString(obj, "id") orelse {
+            return encodeError(self.allocator, "invalid_request", "wake_control requires a non-empty string 'id'.");
+        };
+        const action_str = getRequiredString(obj, "action") orelse {
+            return encodeError(self.allocator, "invalid_request", "wake_control requires a non-empty string 'action'.");
+        };
+        const action: store_mod.Store.WakeAction = if (std.mem.eql(u8, action_str, "run_now"))
+            .run_now
+        else if (std.mem.eql(u8, action_str, "snooze"))
+            .{ .snooze = 30 * 60_000 }
+        else if (std.mem.eql(u8, action_str, "drop"))
+            .drop
+        else
+            return encodeError(self.allocator, "invalid_request", "wake_control 'action' must be run_now, snooze, or drop.");
+
+        const update = self.runner.controlWake(id, action) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
+            error.DelegationUnavailable => return encodeError(self.allocator, "not_found", "Wake not found."),
+            error.LineageCapReached => return encodeError(self.allocator, "lineage_cap", "Lineage limit reached."),
+            else => return encodeError(self.allocator, "wake_control_failed", runner_mod.delegationErrorName(err)),
+        };
+        defer self.runner.allocator.free(update.id);
+
+        self.notifyWorkUpdate();
+
+        return stdio_rpc.encodeJsonLine(self.allocator, .{
+            .ok = true,
+            .op = "wake_control",
+            .id = update.id,
+            .action = action_str,
+        });
+    }
 };
 
 pub const Subscription = struct {
@@ -995,6 +1145,33 @@ pub const Subscription = struct {
 
             const n = std.posix.read(self.fd, &chunk) catch |err| switch (err) {
                 error.WouldBlock => continue,
+                else => return error.ProtocolError,
+            };
+            if (n == 0) return error.ProtocolError;
+            if (self.buf.items.len + n > max_response_bytes) return error.ResponseTooLarge;
+            try self.buf.appendSlice(self.allocator, chunk[0..n]);
+        }
+    }
+
+    pub fn socketFd(self: *const Subscription) ?std.posix.fd_t {
+        return if (self.fd >= 0) self.fd else null;
+    }
+
+    pub fn tryReadEvent(self: *Subscription) ClientError!?[]u8 {
+        var chunk: [4096]u8 = undefined;
+        while (true) {
+            if (std.mem.indexOfScalar(u8, self.buf.items, '\n')) |nl| {
+                const line = try self.allocator.dupe(u8, std.mem.trim(u8, self.buf.items[0..nl], " \t\r\n"));
+                const remaining = self.buf.items.len - (nl + 1);
+                if (remaining > 0) {
+                    std.mem.copyForwards(u8, self.buf.items[0..remaining], self.buf.items[nl + 1 ..]);
+                }
+                self.buf.items.len = remaining;
+                return line;
+            }
+            if (self.fd < 0) return error.ProtocolError;
+            const n = std.posix.read(self.fd, &chunk) catch |err| switch (err) {
+                error.WouldBlock => return null,
                 else => return error.ProtocolError,
             };
             if (n == 0) return error.ProtocolError;

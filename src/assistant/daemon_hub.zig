@@ -37,15 +37,88 @@ pub const InlineHandler = struct {
     on_line: *const fn (ctx: *anyopaque, subscriber_id: u64, client_id: []const u8, line: []const u8) void,
 };
 
+pub const ToolCardSnapshot = struct {
+    tool_name: []u8,
+    reasoning: []u8,
+    command: []u8,
+    output: []u8,
+    state: []u8,
+    exit_code: ?i32 = null,
+    started_at_ms: i64 = 0,
+    elapsed_ms: u64 = 0,
+    depth: u8 = 0,
+
+    pub fn clone(self: ToolCardSnapshot, allocator: Allocator) Allocator.Error!ToolCardSnapshot {
+        const tool_name = try allocator.dupe(u8, self.tool_name);
+        errdefer allocator.free(tool_name);
+        const reasoning = try allocator.dupe(u8, self.reasoning);
+        errdefer allocator.free(reasoning);
+        const command = try allocator.dupe(u8, self.command);
+        errdefer allocator.free(command);
+        const output = try allocator.dupe(u8, self.output);
+        errdefer allocator.free(output);
+        const state = try allocator.dupe(u8, self.state);
+        return .{
+            .tool_name = tool_name,
+            .reasoning = reasoning,
+            .command = command,
+            .output = output,
+            .state = state,
+            .exit_code = self.exit_code,
+            .started_at_ms = self.started_at_ms,
+            .elapsed_ms = self.elapsed_ms,
+            .depth = self.depth,
+        };
+    }
+
+    pub fn deinit(self: ToolCardSnapshot, allocator: Allocator) void {
+        allocator.free(self.tool_name);
+        allocator.free(self.reasoning);
+        allocator.free(self.command);
+        allocator.free(self.output);
+        allocator.free(self.state);
+    }
+};
+
+pub const ToolCardView = struct {
+    tool_name: []const u8,
+    reasoning: []const u8,
+    command: []const u8,
+    output: []const u8,
+    state: []const u8,
+    exit_code: ?i32 = null,
+    started_at_ms: i64 = 0,
+    elapsed_ms: u64 = 0,
+    depth: u8 = 0,
+
+    pub fn fromSnapshot(card: ToolCardSnapshot) ToolCardView {
+        return .{
+            .tool_name = card.tool_name,
+            .reasoning = card.reasoning,
+            .command = card.command,
+            .output = card.output,
+            .state = card.state,
+            .exit_code = card.exit_code,
+            .started_at_ms = card.started_at_ms,
+            .elapsed_ms = card.elapsed_ms,
+            .depth = card.depth,
+        };
+    }
+};
+
 pub const TranscriptEntry = struct {
     id: u64,
     role: []u8,
     text: []u8,
     ts_ms: i64,
+    delegation_id: ?[]u8 = null,
+    tool_card: ?ToolCardSnapshot = null,
 
     pub fn deinit(self: TranscriptEntry, allocator: Allocator) void {
         allocator.free(self.role);
         allocator.free(self.text);
+        if (self.delegation_id) |id| allocator.free(id);
+        if (self.tool_card) |card| card.deinit(allocator);
     }
 };
 
@@ -631,6 +704,15 @@ pub const SurfaceHub = struct {
     }
 
     pub fn appendEntry(self: *SurfaceHub, role: []const u8, text: []const u8) Allocator.Error!u64 {
+        return self.appendEntryWithDelegation(role, text, null);
+    }
+
+    pub fn appendEntryWithDelegation(
+        self: *SurfaceHub,
+        role: []const u8,
+        text: []const u8,
+        delegation_id: ?[]const u8,
+    ) Allocator.Error!u64 {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
 
         self.mutex.lockUncancelable(self.io);
@@ -640,6 +722,8 @@ pub const SurfaceHub = struct {
             errdefer self.allocator.free(role_copy);
             const text_copy = try self.allocator.dupe(u8, text);
             errdefer self.allocator.free(text_copy);
+            const delegation_copy: ?[]u8 = if (delegation_id) |did| try self.allocator.dupe(u8, did) else null;
+            errdefer if (delegation_copy) |did| self.allocator.free(did);
 
             const id = self.next_entry_id;
             const next_seq = self.seq + 1;
@@ -651,6 +735,7 @@ pub const SurfaceHub = struct {
                     .role = role,
                     .text = text,
                     .ts_ms = now_ms,
+                    .delegation_id = delegation_id,
                 },
             });
             defer self.allocator.free(event_line);
@@ -662,6 +747,7 @@ pub const SurfaceHub = struct {
                 .role = role_copy,
                 .text = text_copy,
                 .ts_ms = now_ms,
+                .delegation_id = delegation_copy,
             });
             self.trimEntriesLocked();
             self.seq = next_seq;
@@ -670,6 +756,137 @@ pub const SurfaceHub = struct {
         };
         self.wake.notify();
         return entry_id;
+    }
+
+    pub fn appendToolCard(self: *SurfaceHub, card: ToolCardView) Allocator.Error!u64 {
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        const summary = if (card.command.len > 0) card.command else card.tool_name;
+
+        self.mutex.lockUncancelable(self.io);
+        const entry_id = blk: {
+            defer self.mutex.unlock(self.io);
+            const role_copy = try self.allocator.dupe(u8, "tool");
+            errdefer self.allocator.free(role_copy);
+            const text_copy = try self.allocator.dupe(u8, summary);
+            errdefer self.allocator.free(text_copy);
+            const card_copy = ToolCardSnapshot{
+                .tool_name = try self.allocator.dupe(u8, card.tool_name),
+                .reasoning = try self.allocator.dupe(u8, card.reasoning),
+                .command = try self.allocator.dupe(u8, card.command),
+                .output = try self.allocator.dupe(u8, card.output),
+                .state = try self.allocator.dupe(u8, card.state),
+                .exit_code = card.exit_code,
+                .started_at_ms = card.started_at_ms,
+                .elapsed_ms = card.elapsed_ms,
+                .depth = card.depth,
+            };
+            errdefer card_copy.deinit(self.allocator);
+
+            const id = self.next_entry_id;
+            const next_seq = self.seq + 1;
+            const event_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                .type = "entry_append",
+                .seq = next_seq,
+                .entry = .{
+                    .id = id,
+                    .role = "tool",
+                    .text = summary,
+                    .ts_ms = now_ms,
+                    .tool_card = card,
+                },
+            });
+            defer self.allocator.free(event_line);
+
+            try self.entries.ensureUnusedCapacity(self.allocator, 1);
+            self.next_entry_id += 1;
+            self.entries.appendAssumeCapacity(.{
+                .id = id,
+                .role = role_copy,
+                .text = text_copy,
+                .ts_ms = now_ms,
+                .tool_card = card_copy,
+            });
+            self.trimEntriesLocked();
+            self.seq = next_seq;
+            self.broadcastLocked(event_line);
+            break :blk id;
+        };
+        self.wake.notify();
+        return entry_id;
+    }
+
+    pub fn updateToolCard(self: *SurfaceHub, entry_id: u64, card: ToolCardView) Allocator.Error!void {
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        const summary = if (card.command.len > 0) card.command else card.tool_name;
+
+        self.mutex.lockUncancelable(self.io);
+        var updated = false;
+        {
+            defer self.mutex.unlock(self.io);
+            for (self.entries.items) |*entry| {
+                if (entry.id != entry_id) continue;
+                const text_copy = try self.allocator.dupe(u8, summary);
+                errdefer self.allocator.free(text_copy);
+                const card_copy = ToolCardSnapshot{
+                    .tool_name = try self.allocator.dupe(u8, card.tool_name),
+                    .reasoning = try self.allocator.dupe(u8, card.reasoning),
+                    .command = try self.allocator.dupe(u8, card.command),
+                    .output = try self.allocator.dupe(u8, card.output),
+                    .state = try self.allocator.dupe(u8, card.state),
+                    .exit_code = card.exit_code,
+                    .started_at_ms = card.started_at_ms,
+                    .elapsed_ms = card.elapsed_ms,
+                    .depth = card.depth,
+                };
+                errdefer card_copy.deinit(self.allocator);
+
+                const next_seq = self.seq + 1;
+                const event_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                    .type = "entry_update",
+                    .seq = next_seq,
+                    .entry = .{
+                        .id = entry_id,
+                        .role = "tool",
+                        .text = summary,
+                        .ts_ms = now_ms,
+                        .tool_card = card,
+                    },
+                });
+                defer self.allocator.free(event_line);
+
+                self.allocator.free(entry.text);
+                entry.text = text_copy;
+                if (entry.tool_card) |old_card| old_card.deinit(self.allocator);
+                entry.tool_card = card_copy;
+                entry.ts_ms = now_ms;
+                self.seq = next_seq;
+                self.broadcastLocked(event_line);
+                updated = true;
+                break;
+            }
+        }
+        if (updated) self.wake.notify();
+    }
+
+    pub fn clearEntries(self: *SurfaceHub) Allocator.Error!void {
+        self.mutex.lockUncancelable(self.io);
+        {
+            defer self.mutex.unlock(self.io);
+            const next_seq = self.seq + 1;
+            const event_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                .type = "entries_clear",
+                .seq = next_seq,
+            });
+            defer self.allocator.free(event_line);
+
+            for (self.entries.items) |entry| entry.deinit(self.allocator);
+            self.entries.clearRetainingCapacity();
+            self.streaming_text.clearRetainingCapacity();
+            self.streaming_reasoning.clearRetainingCapacity();
+            self.seq = next_seq;
+            self.broadcastLocked(event_line);
+        }
+        self.wake.notify();
     }
 
     pub fn publishStreamDelta(
@@ -855,6 +1072,8 @@ pub const SurfaceHub = struct {
             role: []const u8,
             text: []const u8,
             ts_ms: i64,
+            delegation_id: ?[]const u8 = null,
+            tool_card: ?ToolCardView = null,
         };
         const entries = try self.allocator.alloc(EntryView, self.entries.items.len);
         defer self.allocator.free(entries);
@@ -864,6 +1083,8 @@ pub const SurfaceHub = struct {
                 .role = e.role,
                 .text = e.text,
                 .ts_ms = e.ts_ms,
+                .delegation_id = e.delegation_id,
+                .tool_card = if (e.tool_card) |card| ToolCardView.fromSnapshot(card) else null,
             };
         }
 

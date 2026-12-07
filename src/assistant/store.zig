@@ -1025,6 +1025,7 @@ pub const Store = struct {
     file: ?File = null,
     lock_file: ?File = null,
     is_scheduler_owner: bool = true,
+    allow_remote_actions: bool = false,
     mutex: Io.Mutex = .init,
     jobs: std.ArrayList(JobRecord) = .empty,
     next_numeric_id: u64 = 1,
@@ -1054,26 +1055,34 @@ pub const Store = struct {
         };
     }
 
+    pub fn openObserver(allocator: Allocator, io: Io, dir: Dir) !Store {
+        return openWithMode(allocator, io, dir, null, .observer_only);
+    }
+
     pub fn openWithClock(allocator: Allocator, io: Io, dir: Dir, now_ms: ?i64) !Store {
         return openWithMode(allocator, io, dir, now_ms, .allow_observer);
     }
 
-    fn openWithMode(allocator: Allocator, io: Io, dir: Dir, now_ms: ?i64, mode: enum { allow_observer, scheduler_only }) !Store {
+    fn openWithMode(allocator: Allocator, io: Io, dir: Dir, now_ms: ?i64, mode: enum { allow_observer, scheduler_only, observer_only }) !Store {
         var self = Store.initInMemory(allocator, io);
         self.now_ms_override = now_ms;
         errdefer self.deinit();
 
-        const lock_file = try dir.createFile(io, scheduler_lock_file_name, .{
-            .read = true,
-            .truncate = false,
-            .permissions = .fromMode(0o600),
-        });
-        self.is_scheduler_owner = lock_file.tryLock(io, .exclusive) catch |err| {
-            lock_file.close(io);
-            return err;
-        };
-        self.lock_file = lock_file;
-        if (!self.is_scheduler_owner and mode == .scheduler_only) return error.SchedulerBusy;
+        if (mode == .observer_only) {
+            self.is_scheduler_owner = false;
+        } else {
+            const lock_file = try dir.createFile(io, scheduler_lock_file_name, .{
+                .read = true,
+                .truncate = false,
+                .permissions = .fromMode(0o600),
+            });
+            self.is_scheduler_owner = lock_file.tryLock(io, .exclusive) catch |err| {
+                lock_file.close(io);
+                return err;
+            };
+            self.lock_file = lock_file;
+            if (!self.is_scheduler_owner and mode == .scheduler_only) return error.SchedulerBusy;
+        }
 
         const file = try dir.createFile(io, store_file_name, .{
             .read = true,
@@ -3331,7 +3340,7 @@ pub const Store = struct {
                     .location = j.location,
                     .isolation = j.boundary.kind,
                     .guard = guard,
-                    .actions = if (self.is_scheduler_owner) workActions(j) else .{},
+                    .actions = if (self.is_scheduler_owner or self.allow_remote_actions) workActions(j) else .{},
                     .obligation = obligation,
                     .opened_ms = if (guard.decision_seq > 0) j.events.items[guard.decision_seq - 1].timestamp_ms else j.created_at_ms,
                     .recent = recent,

@@ -1,0 +1,678 @@
+const std = @import("std");
+const acp_client_mod = @import("../acp/client.zig");
+const app_mod = @import("../tui/app.zig");
+const chat_mod = @import("../agent/chat.zig");
+const commands_mod = @import("../agent/commands.zig");
+const daemon_hub_mod = @import("daemon_hub.zig");
+const provider_mod = @import("../providers/provider.zig");
+const runner_mod = @import("runner.zig");
+const store_mod = @import("store.zig");
+const turn_worker_mod = @import("../agent/turn_worker.zig");
+const wake_pipe_mod = @import("../tui/wake_pipe.zig");
+
+const Allocator = std.mem.Allocator;
+const App = app_mod.App;
+const AssistantRunner = runner_mod.AssistantRunner;
+const ChatProvider = provider_mod.ChatProvider;
+const Io = std.Io;
+const Session = chat_mod.Session;
+const SurfaceHub = daemon_hub_mod.SurfaceHub;
+const TurnWorker = turn_worker_mod.TurnWorker;
+const WakePipe = wake_pipe_mod.WakePipe;
+
+pub const UserProfileSync = struct {
+    ctx: *anyopaque,
+    sync: *const fn (ctx: *anyopaque) error{OutOfMemory}!void,
+};
+
+pub const CommandExecutor = struct {
+    ctx: *anyopaque,
+    execute: *const fn (ctx: *anyopaque, input: []const u8) error{OutOfMemory}!commands_mod.Result,
+};
+
+pub const MetadataHook = struct {
+    ctx: *anyopaque,
+    refresh: *const fn (ctx: *anyopaque) error{OutOfMemory}!void,
+};
+
+const DaemonCommand = union(enum) {
+    submit: struct {
+        prompt: []u8,
+        client_id: []u8,
+    },
+    cancel_turn: struct {
+        client_id: []u8,
+    },
+
+    fn deinit(self: DaemonCommand, allocator: Allocator) void {
+        switch (self) {
+            .submit => |s| {
+                allocator.free(s.prompt);
+                allocator.free(s.client_id);
+            },
+            .cancel_turn => |c| allocator.free(c.client_id),
+        }
+    }
+};
+
+const AttentionKey = struct {
+    seq: usize,
+    rev: u64,
+};
+
+const TrackedToolCard = struct {
+    hub_entry_id: u64,
+    state: app_mod.ToolState,
+    output_len: usize,
+    command_len: usize,
+    elapsed_ms: u64,
+};
+
+const TurnPhase = enum {
+    idle,
+    thinking,
+    streaming,
+    running_tools,
+};
+
+pub const HubMirror = struct {
+    allocator: Allocator,
+    synced_entry_count: usize = 0,
+    active_stream_idx: ?usize = null,
+    sent_stream_len: usize = 0,
+    active_reasoning_idx: ?usize = null,
+    sent_reasoning_len: usize = 0,
+    tool_cards: std.AutoHashMapUnmanaged(usize, TrackedToolCard) = .empty,
+    last_busy: bool = false,
+    last_phase: TurnPhase = .idle,
+    last_model: ?[]u8 = null,
+    last_effort: ?[]u8 = null,
+
+    pub fn init(allocator: Allocator) HubMirror {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *HubMirror) void {
+        self.tool_cards.deinit(self.allocator);
+        if (self.last_model) |m| self.allocator.free(m);
+        if (self.last_effort) |e| self.allocator.free(e);
+    }
+
+    pub fn markInitialEntriesSynced(self: *HubMirror, app: *const App, hub: *SurfaceHub) Allocator.Error!void {
+        for (app.entries.items) |entry| {
+            try self.publishFinalEntry(entry, hub);
+        }
+        self.synced_entry_count = app.entries.items.len;
+        _ = try self.syncMetadata(app, hub);
+    }
+
+    pub fn skipPublishedEntry(self: *HubMirror, expected_index: usize) void {
+        if (self.synced_entry_count == expected_index) {
+            self.synced_entry_count = expected_index + 1;
+        }
+    }
+
+    pub fn resetActiveStreams(self: *HubMirror) void {
+        self.active_stream_idx = null;
+        self.sent_stream_len = 0;
+        self.active_reasoning_idx = null;
+        self.sent_reasoning_len = 0;
+    }
+
+    pub fn sync(self: *HubMirror, app: *const App, session: *const Session, hub: *SurfaceHub) Allocator.Error!void {
+        const meta_changed = try self.syncMetadata(app, hub);
+
+        if (app.entries.items.len < self.synced_entry_count) {
+            self.synced_entry_count = 0;
+            self.resetActiveStreams();
+            self.tool_cards.clearRetainingCapacity();
+            try hub.clearEntries();
+        }
+
+        if (session.reasoning_entry_index) |r_idx| {
+            if (r_idx < app.entries.items.len) {
+                if (self.active_reasoning_idx != r_idx) {
+                    self.active_reasoning_idx = r_idx;
+                    self.sent_reasoning_len = 0;
+                }
+                const txt = app.entries.items[r_idx].text;
+                if (txt.len > self.sent_reasoning_len) {
+                    const reset = self.sent_reasoning_len == 0;
+                    try hub.publishStreamDelta(.reasoning, txt[self.sent_reasoning_len..], reset);
+                    self.sent_reasoning_len = txt.len;
+                }
+            }
+        }
+
+        if (session.streaming_entry_index) |s_idx| {
+            if (s_idx < app.entries.items.len) {
+                if (self.active_stream_idx != s_idx) {
+                    self.active_stream_idx = s_idx;
+                    self.sent_stream_len = 0;
+                }
+                const txt = app.entries.items[s_idx].text;
+                if (txt.len > self.sent_stream_len) {
+                    const reset = self.sent_stream_len == 0;
+                    try hub.publishStreamDelta(.text, txt[self.sent_stream_len..], reset);
+                    self.sent_stream_len = txt.len;
+                }
+            }
+        }
+
+        while (self.synced_entry_count < app.entries.items.len) {
+            const idx = self.synced_entry_count;
+            if (session.streaming_entry_index != null and session.streaming_entry_index.? == idx) break;
+            if (session.reasoning_entry_index != null and
+                session.reasoning_entry_index.? == idx and
+                session.streaming_entry_index == null and
+                app.isBusy() and
+                app.busyPhase() == .thinking)
+            {
+                break;
+            }
+
+            const entry = app.entries.items[idx];
+            if (entry.kind == .tool_card) {
+                if (entry.tool_card) |card| {
+                    const view = toolCardView(card);
+                    const hub_id = try hub.appendToolCard(view);
+                    try self.tool_cards.put(self.allocator, idx, .{
+                        .hub_entry_id = hub_id,
+                        .state = card.state,
+                        .output_len = card.output.len,
+                        .command_len = card.command.len,
+                        .elapsed_ms = card.elapsed_ms,
+                    });
+                } else {
+                    _ = try hub.appendEntry("notice", entry.text);
+                }
+            } else {
+                try self.publishFinalEntry(entry, hub);
+                if (self.active_stream_idx != null and self.active_stream_idx.? == idx) {
+                    self.active_stream_idx = null;
+                    self.sent_stream_len = 0;
+                    try hub.publishStreamDelta(.text, "", true);
+                }
+                if (self.active_reasoning_idx != null and self.active_reasoning_idx.? == idx) {
+                    self.active_reasoning_idx = null;
+                    self.sent_reasoning_len = 0;
+                    try hub.publishStreamDelta(.reasoning, "", true);
+                }
+            }
+            self.synced_entry_count += 1;
+        }
+
+        var has_running_tool = false;
+        var tool_iter = self.tool_cards.iterator();
+        while (tool_iter.next()) |kv| {
+            const idx = kv.key_ptr.*;
+            if (idx >= app.entries.items.len) continue;
+            const entry = app.entries.items[idx];
+            const card = entry.tool_card orelse continue;
+            if (card.state == .running) has_running_tool = true;
+            const tracked = kv.value_ptr;
+            if (tracked.state != card.state or
+                tracked.output_len != card.output.len or
+                tracked.command_len != card.command.len or
+                (card.state != .running and tracked.elapsed_ms != card.elapsed_ms))
+            {
+                try hub.updateToolCard(tracked.hub_entry_id, toolCardView(card));
+                tracked.state = card.state;
+                tracked.output_len = card.output.len;
+                tracked.command_len = card.command.len;
+                tracked.elapsed_ms = card.elapsed_ms;
+            }
+        }
+
+        const busy = app.isBusy();
+        const phase: TurnPhase = if (!busy)
+            .idle
+        else if (has_running_tool)
+            .running_tools
+        else if (session.streaming_entry_index != null)
+            .streaming
+        else
+            .thinking;
+
+        if (!busy) {
+            self.resetActiveStreams();
+        }
+        if (busy != self.last_busy or phase != self.last_phase or meta_changed) {
+            try hub.setTurnState(busy, @tagName(phase));
+            self.last_busy = busy;
+            self.last_phase = phase;
+        }
+    }
+
+    fn syncMetadata(self: *HubMirror, app: *const App, hub: *SurfaceHub) Allocator.Error!bool {
+        const model = app.model_label orelse "default";
+        const effort = app.effort_label orelse "medium";
+        const model_same = if (self.last_model) |m| std.mem.eql(u8, m, model) else false;
+        const effort_same = if (self.last_effort) |e| std.mem.eql(u8, e, effort) else false;
+        if (model_same and effort_same) return false;
+
+        try hub.setMetadata(model, effort);
+        const model_copy = try self.allocator.dupe(u8, model);
+        errdefer self.allocator.free(model_copy);
+        const effort_copy = try self.allocator.dupe(u8, effort);
+        if (self.last_model) |old| self.allocator.free(old);
+        if (self.last_effort) |old| self.allocator.free(old);
+        self.last_model = model_copy;
+        self.last_effort = effort_copy;
+        return true;
+    }
+
+    fn publishFinalEntry(_: *HubMirror, entry: app_mod.Entry, hub: *SurfaceHub) Allocator.Error!void {
+        switch (entry.kind) {
+            .user_prose => _ = try hub.appendEntry("user", entry.text),
+            .assistant_prose => _ = try hub.appendEntry("assistant", entry.text),
+            .assistant_reasoning => _ = try hub.appendEntry("reasoning", entry.text),
+            .literal => _ = try hub.appendEntry("notice", entry.text),
+            .turn_summary => _ = try hub.appendEntry("turn_summary", entry.text),
+            .handoff_sent => _ = try hub.appendEntry("handoff_sent", entry.text),
+            .delegation_queued => _ = try hub.appendEntryWithDelegation("delegation_queued", entry.text, entry.delegation_id),
+            .tool_card => {
+                if (entry.tool_card) |card| {
+                    _ = try hub.appendToolCard(toolCardView(card));
+                } else {
+                    _ = try hub.appendEntry("notice", entry.text);
+                }
+            },
+        }
+    }
+
+    fn toolCardView(card: app_mod.ToolCard) daemon_hub_mod.ToolCardView {
+        return .{
+            .tool_name = card.tool_name,
+            .reasoning = card.reasoning,
+            .command = card.command,
+            .output = card.output,
+            .state = @tagName(card.state),
+            .exit_code = card.exit_code,
+            .started_at_ms = card.started_at_ms,
+            .elapsed_ms = card.elapsed_ms,
+            .depth = card.depth,
+        };
+    }
+};
+
+pub const DaemonEngine = struct {
+    allocator: Allocator,
+    io: Io,
+    runner: *AssistantRunner,
+    session: *Session,
+    worker: *TurnWorker,
+    app: *App,
+    provider: ChatProvider,
+    acp_client: ?*acp_client_mod.AcpClient = null,
+    user_profile_sync: ?UserProfileSync = null,
+    command_executor: ?CommandExecutor = null,
+    metadata_hook: ?MetadataHook = null,
+    setup_notice: ?[]const u8 = null,
+    external_stop: ?*const std.atomic.Value(bool) = null,
+    command_pipe: WakePipe,
+    cmd_mutex: Io.Mutex = .init,
+    pending_cmds: std.ArrayList(DaemonCommand) = .empty,
+    shutdown_requested: std.atomic.Value(bool) = .init(false),
+    mirror: HubMirror,
+    last_work_version: u64 = 0,
+    attention_snapshot_version: ?u64 = null,
+    shown_attention: std.AutoHashMapUnmanaged(u64, AttentionKey) = .empty,
+
+    pub const InitOptions = struct {
+        runner: *AssistantRunner,
+        session: *Session,
+        worker: *TurnWorker,
+        app: *App,
+        provider: ChatProvider,
+        acp_client: ?*acp_client_mod.AcpClient = null,
+        user_profile_sync: ?UserProfileSync = null,
+        command_executor: ?CommandExecutor = null,
+        metadata_hook: ?MetadataHook = null,
+        setup_notice: ?[]const u8 = null,
+        external_stop: ?*const std.atomic.Value(bool) = null,
+    };
+
+    pub fn init(allocator: Allocator, io: Io, opts: InitOptions) DaemonEngine {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .runner = opts.runner,
+            .session = opts.session,
+            .worker = opts.worker,
+            .app = opts.app,
+            .provider = opts.provider,
+            .acp_client = opts.acp_client,
+            .user_profile_sync = opts.user_profile_sync,
+            .command_executor = opts.command_executor,
+            .metadata_hook = opts.metadata_hook,
+            .setup_notice = opts.setup_notice,
+            .external_stop = opts.external_stop,
+            .command_pipe = WakePipe.init(),
+            .mirror = HubMirror.init(allocator),
+            .last_work_version = opts.runner.store.currentVersion(),
+        };
+    }
+
+    pub fn deinit(self: *DaemonEngine) void {
+        self.cmd_mutex.lockUncancelable(self.io);
+        for (self.pending_cmds.items) |cmd| cmd.deinit(self.allocator);
+        self.pending_cmds.deinit(self.allocator);
+        self.cmd_mutex.unlock(self.io);
+        self.shown_attention.deinit(self.allocator);
+        self.mirror.deinit();
+        self.command_pipe.deinit();
+    }
+
+    pub fn attachToRunner(self: *DaemonEngine) Allocator.Error!void {
+        if (self.runner.surfaceHub()) |hub| {
+            try self.mirror.markInitialEntriesSynced(self.app, hub);
+        }
+        self.runner.setDaemonCallbacks(.{
+            .ctx = self,
+            .on_submit = onSubmitCallback,
+            .on_cancel_turn = onCancelTurnCallback,
+            .on_shutdown = onShutdownCallback,
+        });
+    }
+
+    pub fn shouldStop(self: *const DaemonEngine) bool {
+        if (self.shutdown_requested.load(.acquire)) return true;
+        if (self.external_stop) |flag| {
+            if (flag.load(.acquire)) return true;
+        }
+        return false;
+    }
+
+    pub fn requestStop(self: *DaemonEngine) void {
+        self.shutdown_requested.store(true, .release);
+        self.command_pipe.notify();
+    }
+
+    pub fn wakeWriteFd(self: *const DaemonEngine) std.posix.fd_t {
+        return self.command_pipe.write_fd;
+    }
+
+    pub fn run(self: *DaemonEngine) !void {
+        try self.step();
+        while (!self.shouldStop()) {
+            self.waitForActivity(100);
+            try self.step();
+        }
+        if (self.worker.isBusy()) {
+            _ = self.worker.cancel(self.session, self.app) catch {};
+        }
+    }
+
+    pub fn step(self: *DaemonEngine) !void {
+        self.command_pipe.drain();
+        self.runner.drainWake();
+
+        try self.processPendingCommands();
+
+        if (try self.worker.pollCompletion(self.session, self.app)) {
+            if (self.metadata_hook) |hook| {
+                hook.refresh(hook.ctx) catch {};
+            }
+        }
+
+        const current_work_version = self.runner.store.currentVersion();
+        if (current_work_version != self.last_work_version) {
+            self.last_work_version = current_work_version;
+            self.runner.notifyControlSocketWorkUpdate();
+        }
+
+        try self.showWorkAttention();
+        try self.dispatchReadyHandoffs();
+
+        const post_work_version = self.runner.store.currentVersion();
+        if (post_work_version != self.last_work_version) {
+            self.last_work_version = post_work_version;
+            self.runner.notifyControlSocketWorkUpdate();
+        }
+
+        if (self.runner.surfaceHub()) |hub| {
+            try self.mirror.sync(self.app, self.session, hub);
+        }
+    }
+
+    fn waitForActivity(self: *DaemonEngine, timeout_ms: i32) void {
+        var pfds: [3]std.posix.pollfd = undefined;
+        var count: usize = 0;
+
+        if (self.command_pipe.readFd()) |fd| {
+            pfds[count] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+            count += 1;
+        }
+        if (self.worker.wakeFd()) |fd| {
+            pfds[count] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+            count += 1;
+        }
+        if (self.runner.wakeFd()) |fd| {
+            pfds[count] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+            count += 1;
+        }
+
+        if (count == 0) {
+            self.io.sleep(.fromMilliseconds(@intCast(@max(timeout_ms, 1))), .awake) catch {};
+            return;
+        }
+        _ = std.posix.poll(pfds[0..count], timeout_ms) catch 0;
+    }
+
+    fn onSubmitCallback(ctx: *anyopaque, prompt: []const u8, client_id: []const u8) bool {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const prompt_copy = self.allocator.dupe(u8, prompt) catch return false;
+        const client_copy = self.allocator.dupe(u8, client_id) catch {
+            self.allocator.free(prompt_copy);
+            return false;
+        };
+
+        self.cmd_mutex.lockUncancelable(self.io);
+        self.pending_cmds.append(self.allocator, .{
+            .submit = .{
+                .prompt = prompt_copy,
+                .client_id = client_copy,
+            },
+        }) catch {
+            self.cmd_mutex.unlock(self.io);
+            self.allocator.free(prompt_copy);
+            self.allocator.free(client_copy);
+            return false;
+        };
+        self.cmd_mutex.unlock(self.io);
+        self.command_pipe.notify();
+        return true;
+    }
+
+    fn onCancelTurnCallback(ctx: *anyopaque, client_id: []const u8) bool {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const client_copy = self.allocator.dupe(u8, client_id) catch return false;
+
+        self.cmd_mutex.lockUncancelable(self.io);
+        self.pending_cmds.append(self.allocator, .{
+            .cancel_turn = .{ .client_id = client_copy },
+        }) catch {
+            self.cmd_mutex.unlock(self.io);
+            self.allocator.free(client_copy);
+            return false;
+        };
+        self.cmd_mutex.unlock(self.io);
+        self.command_pipe.notify();
+        return true;
+    }
+
+    fn onShutdownCallback(ctx: *anyopaque) void {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        self.requestStop();
+    }
+
+    fn processPendingCommands(self: *DaemonEngine) !void {
+        var batch: std.ArrayList(DaemonCommand) = .empty;
+        defer {
+            for (batch.items) |cmd| cmd.deinit(self.allocator);
+            batch.deinit(self.allocator);
+        }
+
+        self.cmd_mutex.lockUncancelable(self.io);
+        std.mem.swap(std.ArrayList(DaemonCommand), &self.pending_cmds, &batch);
+        self.cmd_mutex.unlock(self.io);
+
+        for (batch.items) |cmd| {
+            switch (cmd) {
+                .submit => |s| try self.handleSubmit(s.prompt),
+                .cancel_turn => try self.handleCancelTurn(),
+            }
+        }
+    }
+
+    fn handleCancelTurn(self: *DaemonEngine) !void {
+        if (try self.worker.cancel(self.session, self.app)) {
+            self.mirror.resetActiveStreams();
+        }
+    }
+
+    fn handleSubmit(self: *DaemonEngine, raw_prompt: []const u8) !void {
+        const trimmed = std.mem.trim(u8, raw_prompt, " \t\r\n");
+        if (trimmed.len == 0) return;
+
+        if (std.mem.eql(u8, trimmed, "/shutdown")) {
+            if (self.runner.surfaceHub()) |hub| {
+                hub.publishNotice("Assistant daemon shutting down.") catch {};
+            }
+            self.requestStop();
+            return;
+        }
+
+        if (trimmed[0] == '/' and !self.worker.isBusy()) {
+            if (self.command_executor) |exec| {
+                switch (try exec.execute(exec.ctx, trimmed)) {
+                    .not_a_command => {},
+                    .handled => {
+                        if (self.metadata_hook) |hook| hook.refresh(hook.ctx) catch {};
+                        return;
+                    },
+                    .quit => return,
+                    .shutdown => {
+                        if (self.runner.surfaceHub()) |hub| {
+                            hub.publishNotice("Assistant daemon shutting down.") catch {};
+                        }
+                        self.requestStop();
+                        return;
+                    },
+                    .deepen => |draft| {
+                        self.allocator.free(draft);
+                        try self.app.appendNotice("Use Ctrl+D in an interactive surface to deepen drafts.");
+                        return;
+                    },
+                    .prompt => |expanded| {
+                        defer expanded.deinit(self.allocator);
+                        try self.startForegroundTurn(expanded.display_text, expanded.model_text, true);
+                        return;
+                    },
+                }
+            }
+        }
+
+        if (self.worker.isBusy()) {
+            if (self.worker.isAdvisoryTurn()) {
+                try self.app.appendNotice("Waiting for scheduled wake turn to finish before accepting new prompts.");
+                return;
+            }
+            const pre_len = self.app.entries.items.len;
+            const enqueued = self.worker.enqueueUserMessage(trimmed) catch false;
+            if (enqueued) {
+                try self.app.appendQueuedUserWithImages(trimmed, &.{});
+                self.mirror.skipPublishedEntry(pre_len);
+                return;
+            }
+        }
+
+        if (self.setup_notice) |notice| {
+            try self.app.appendNotice(notice);
+            return;
+        }
+
+        try self.startForegroundTurn(trimmed, trimmed, true);
+    }
+
+    fn startForegroundTurn(
+        self: *DaemonEngine,
+        display_text: []const u8,
+        model_text: []const u8,
+        user_already_in_hub: bool,
+    ) !void {
+        if (self.user_profile_sync) |up| {
+            try up.sync(up.ctx);
+        }
+        const pre_len = self.app.entries.items.len;
+        const started = try self.worker.startWithPrompt(
+            self.io,
+            self.session,
+            self.app,
+            self.provider,
+            display_text,
+            model_text,
+        );
+        if (started and user_already_in_hub and self.app.entries.items.len > pre_len and self.app.entries.items[pre_len].kind == .user_prose) {
+            self.mirror.skipPublishedEntry(pre_len);
+        }
+    }
+
+    fn showWorkAttention(self: *DaemonEngine) !void {
+        if (!self.runner.isSchedulerOwner()) return;
+        const version = self.runner.store.currentVersion();
+        if (self.attention_snapshot_version == version) return;
+        var projection = try self.runner.store.workProjection();
+        defer projection.deinit();
+        for (projection.entries) |entry| {
+            if (entry.attention_seq == 0) continue;
+            const seq = entry.attention_seq;
+            const rev = entry.guard.rev;
+            if (self.shown_attention.get(entry.numeric_id)) |prior| {
+                if (prior.seq == seq and prior.rev == rev) continue;
+            }
+            if (!entry.report_pending and !(entry.obligation == .overdue_wake and self.attention_snapshot_version == null)) {
+                const notice = if (entry.obligation == .answer) blk: {
+                    if (entry.question_choices.len == 0) {
+                        break :blk try std.fmt.allocPrint(self.allocator, "Worker #{d} · {s} needs your decision:\n{s}\nReply in the composer: /answer #{d} <your decision>", .{ entry.numeric_id, entry.title, entry.context, entry.numeric_id });
+                    }
+                    var buf: std.ArrayList(u8) = .empty;
+                    errdefer buf.deinit(self.allocator);
+                    try buf.print(self.allocator, "Worker #{d} · {s} needs your decision:\n{s}", .{ entry.numeric_id, entry.title, entry.context });
+                    for (entry.question_choices, 0..) |choice, idx| {
+                        try buf.print(self.allocator, "\n  {d}. {s}", .{ idx + 1, choice });
+                    }
+                    try buf.print(self.allocator, "\nPress Ctrl+W to quick-pick or reply: /answer #{d} <your decision>", .{entry.numeric_id});
+                    break :blk try buf.toOwnedSlice(self.allocator);
+                } else try std.fmt.allocPrint(self.allocator, "Work #{d} · {s} · {s}\n{s}\nPress Ctrl+W to inspect.", .{
+                    entry.numeric_id,
+                    entry.title,
+                    if (entry.obligation == .review) "ready for review" else if (entry.obligation != null or entry.guard.state == .needs_you) entry.guard.state.shortLabel() else "wake fired",
+                    entry.context,
+                });
+                defer self.allocator.free(notice);
+                try self.app.appendNotice(notice);
+            }
+            try self.shown_attention.put(self.allocator, entry.numeric_id, .{ .seq = seq, .rev = rev });
+        }
+        self.attention_snapshot_version = projection.version;
+    }
+
+    fn dispatchReadyHandoffs(self: *DaemonEngine) !void {
+        if (self.setup_notice != null) return;
+        const events = try self.runner.store.pendingReadyHandoffs();
+        defer {
+            for (events) |event| event.deinit(self.runner.allocator);
+            self.runner.allocator.free(events);
+        }
+        for (events) |event| {
+            if (self.worker.isBusy()) {
+                if (event.scheduled_wake) continue;
+                _ = try self.worker.enqueueHandoff(&self.runner.store, event);
+            } else {
+                _ = try self.worker.startHandoff(self.io, self.session, self.app, self.provider, &self.runner.store, event);
+            }
+        }
+    }
+};

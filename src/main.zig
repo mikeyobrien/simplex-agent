@@ -39,8 +39,10 @@ const metrics_mod = @import("metrics.zig");
 const openai_compat_mod = @import("providers/openai_compat.zig");
 const assistant_e2e_mod = @import("assistant/e2e_test.zig");
 const os_timer = @import("assistant/os_timer.zig");
+const attach_client_mod = @import("assistant/attach_client.zig");
 const assistant_control_socket_mod = @import("assistant/control_socket.zig");
 const assistant_runner_mod = @import("assistant/runner.zig");
+const daemon_engine_mod = @import("assistant/daemon_engine.zig");
 const assistant_store_mod = @import("assistant/store.zig");
 const places_mod = @import("assistant/places.zig");
 const provider_mod = @import("providers/provider.zig");
@@ -969,7 +971,7 @@ const Runtime = struct {
                 self.persistPromptHistory(std.mem.trim(u8, submitted_snapshot, " \t\r\n"));
                 outcome.dirty = true;
             },
-            .quit => outcome.quit = true,
+            .quit, .shutdown => outcome.quit = true,
             .deepen => |draft| {
                 defer self.allocator.free(draft);
                 try self.startDeepen(draft, outcome);
@@ -2124,57 +2126,99 @@ fn notifyDaemonShutdown(_: std.posix.SIG) callconv(.c) void {
 const DaemonShutdownSignals = struct {
     previous_int: std.posix.Sigaction,
     previous_term: std.posix.Sigaction,
+    previous_hup: std.posix.Sigaction,
 
-    fn install(pipe: wake_pipe_mod.WakePipe) DaemonShutdownSignals {
+    fn install(write_fd: std.posix.fd_t) DaemonShutdownSignals {
         daemon_signal_received.store(false, .release);
-        daemon_shutdown_write_fd.store(pipe.write_fd, .release);
+        daemon_shutdown_write_fd.store(write_fd, .release);
         const action: std.posix.Sigaction = .{
             .handler = .{ .handler = notifyDaemonShutdown },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        const hup_ignore: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.IGN },
             .mask = std.posix.sigemptyset(),
             .flags = 0,
         };
         var signals: DaemonShutdownSignals = undefined;
         std.posix.sigaction(.INT, &action, &signals.previous_int);
         std.posix.sigaction(.TERM, &action, &signals.previous_term);
+        std.posix.sigaction(.HUP, &hup_ignore, &signals.previous_hup);
         return signals;
     }
 
     fn restore(self: DaemonShutdownSignals) void {
         std.posix.sigaction(.INT, &self.previous_int, null);
         std.posix.sigaction(.TERM, &self.previous_term, null);
+        std.posix.sigaction(.HUP, &self.previous_hup, null);
         daemon_shutdown_write_fd.store(-1, .release);
     }
 };
 
-const DaemonLifecycle = struct {
-    shutdown_pipe: wake_pipe_mod.WakePipe,
-    shutdown_requested: std.atomic.Value(bool) = .init(false),
+const DaemonRuntimeBridge = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    active_provider: *ActiveProvider,
+    acp_client: *acp_client_mod.AcpClient,
+    loaded_config: *const config_mod.LoadedConfig,
+    region_override: ?[]const u8,
+    auth_path: ?[]const u8,
+    instruction_paths: []const []const u8,
+    foreground_path: []const u8,
+    assistant_dir_path: []const u8,
+    launch_cwd: []const u8,
+    app: *App,
+    session: *Session,
+    runner: *assistant_runner_mod.AssistantRunner,
+    mcp_manager: *mcp_manager_mod.Manager,
+    config_store: *ConfigStore,
+    user_profile: *UserProfilePrompt,
+    stats_registry_path: ?[]const u8,
+    global_dir: ?[]const u8,
 
-    fn shouldStop(self: *const DaemonLifecycle) bool {
-        return self.shutdown_requested.load(.acquire) or daemon_signal_received.load(.acquire);
+    fn syncUserProfile(ctx: *anyopaque) error{OutOfMemory}!void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        _ = try self.user_profile.sync(self.allocator, self.io, self.session, self.acp_client);
     }
 
-    fn requestStop(self: *DaemonLifecycle) void {
-        self.shutdown_requested.store(true, .release);
-        self.shutdown_pipe.notify();
-    }
-
-    fn onSubmit(ctx: *anyopaque, prompt: []const u8, _: []const u8) bool {
-        const self: *DaemonLifecycle = @ptrCast(@alignCast(ctx));
-        const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
-        if (std.mem.eql(u8, trimmed, "/shutdown")) {
-            self.requestStop();
+    fn refreshMetadata(ctx: *anyopaque) error{OutOfMemory}!void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const model_label: []const u8 = if (self.session.use_acp)
+            self.acp_client.modelName()
+        else
+            self.active_provider.displayModelLabel();
+        self.session.model_name = model_label;
+        try self.app.setModelLabel(model_label);
+        if (self.session.use_acp) {
+            self.app.setEffortLabel(self.acp_client.effortName());
+        } else if (self.session.reasoning_effort) |eff| {
+            self.app.setEffortLabel(eff.name());
         }
-        return true;
     }
 
-    fn onCancelTurn(_: *anyopaque, _: []const u8) bool {
-        return false;
-    }
-
-    fn onShutdown(ctx: *anyopaque) void {
-        const self: *DaemonLifecycle = @ptrCast(@alignCast(ctx));
-        self.requestStop();
+    fn executeCommand(ctx: *anyopaque, input: []const u8) error{OutOfMemory}!commands_mod.Result {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const cmd_ctx = commands_mod.Context{
+            .allocator = self.allocator,
+            .io = self.io,
+            .app = self.app,
+            .session = self.session,
+            .assistant_runner = self.runner,
+            .mcp = self.mcp_manager,
+            .set_config = .{ .ctx = self.config_store, .set = ConfigStore.setErased },
+            .provider_name = if (self.session.use_acp) "agy" else self.active_provider.providerName(),
+            .model_name = if (self.session.use_acp) self.acp_client.modelName() else self.active_provider.displayModelLabel(),
+            .config_paths = self.loaded_config.paths,
+            .instruction_paths = self.instruction_paths,
+            .foreground_path = self.foreground_path,
+            .assistant_dir_path = self.assistant_dir_path,
+            .launch_cwd = self.launch_cwd,
+            .environ_map = self.environ_map,
+            .stats_registry_path = self.stats_registry_path,
+        };
+        return commands_mod.tryExecute(cmd_ctx, input);
     }
 };
 
@@ -2217,12 +2261,35 @@ fn runAssistantDaemonCommand(
         return 1;
     };
     const wants_agy = if (model) |ref| ref.provider == .agy else false;
-    const opts = cli_mod.resolveEffectiveOptions(chat_flags, environ_map, &loaded_config);
+    var opts = cli_mod.resolveEffectiveOptions(chat_flags, environ_map, &loaded_config);
 
     const auth_path = chatgpt_oauth_mod.resolveAuthPath(allocator, environ_map) catch null;
     defer if (auth_path) |path| allocator.free(path);
     const self_exe = std.process.executablePathAlloc(io, allocator) catch null;
     defer if (self_exe) |path| allocator.free(path);
+
+    var active_provider = cli_mod.selectProviderWithOptions(
+        allocator,
+        io,
+        environ_map,
+        &loaded_config,
+        auth_path,
+        .{
+            .model = model,
+            .region_override = flags.region,
+        },
+    ) catch |err| switch (err) {
+        error.MissingRegion, error.MissingBaseUrl, error.NotLoggedIn, error.UnknownProviderProfile => return 1,
+        else => return err,
+    };
+    defer active_provider.deinit();
+    const provider = active_provider.chatProvider();
+
+    if (!wants_agy and flags.effort == null and environ_map.get("SIMPLEX_EFFORT") == null and loaded_config.effort == null) {
+        if (active_provider.default_effort) |profile_effort| {
+            opts.effort = profile_effort;
+        }
+    }
 
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const cwd_len = std.Io.Dir.cwd().realPath(io, &cwd_buf) catch 0;
@@ -2280,61 +2347,212 @@ fn runAssistantDaemonCommand(
     };
     defer runner.deinit();
 
-    if (wants_agy) {
-        runner.useAcpSelection();
-    } else {
-        try runner.publishNativeSelection(model, opts.effort);
+    const loaded_instructions = try instructions_mod.loadForAssistant(
+        allocator,
+        io,
+        assistant_runner_mod.foreground_system_prompt,
+        global_dir,
+        null,
+        foreground_path,
+        configured_workspace_dir != null,
+        environ_map,
+    );
+    defer loaded_instructions.deinit(allocator);
+
+    const mcp_cfg = mcp_config_mod.load(allocator, io, global_dir, foreground_path) catch mcp_config_mod.LoadedConfig{};
+    const mcp_cache_path = mcp_config_mod.resolveCachePath(allocator, environ_map) catch null;
+    defer if (mcp_cache_path) |p| allocator.free(p);
+    var mcp_mgr = try mcp_manager_mod.Manager.init(
+        allocator,
+        io,
+        mcp_cfg,
+        mcp_cache_path,
+        environ_map,
+        foreground_dir,
+    );
+    defer mcp_mgr.deinit();
+    mcp_mgr.blob_workspace = assistant_dir;
+
+    const mcp_inventory = try mcp_mgr.formatPromptInventory(allocator);
+    defer if (mcp_inventory) |inv| allocator.free(inv);
+
+    const discovered_skills = skills_mod.discoverForPath(allocator, io, foreground_path, environ_map) catch skills_mod.Catalog{};
+    defer discovered_skills.deinit(allocator);
+    const skills_inventory = try skills_mod.formatPromptInventory(allocator, discovered_skills);
+    defer if (skills_inventory) |inv| allocator.free(inv);
+
+    var initial_places: places_mod.PlaceCatalog = .{};
+    defer initial_places.deinit(allocator);
+    {
+        var active_roots: []const []const u8 = &.{};
+        defer allocator.free(active_roots);
+        var initial_projection: ?assistant_store_mod.WorkProjection = runner.store.workProjection() catch null;
+        defer if (initial_projection) |*proj| proj.deinit();
+        if (initial_projection) |proj| {
+            active_roots = delegation_ui_mod.buildProjectRoots(allocator, proj) catch &.{};
+        }
+        initial_places = try places_mod.discover(allocator, io, .{
+            .assistant_dir = assistant_dir_path,
+            .extra_project_roots = active_roots,
+            .launch_cwd = cwd_path,
+            .home_dir = environ_map.get("HOME"),
+        });
     }
+    const places_inventory = try places_mod.formatPromptInventoryWithDir(allocator, initial_places, assistant_dir_path);
+    defer if (places_inventory) |inv| allocator.free(inv);
 
-    runner.startWorkers() catch |err| switch (err) {
-        error.WorkerPoolTooLarge, error.ThreadQuotaExceeded, error.SystemResources, error.OutOfMemory => {
-            try cli_mod.writeStderr(io, "Could not start the Assistant worker pool. Lower max_workers or reduce the number of profiles.\n");
-            return 1;
-        },
-        else => return err,
-    };
+    const prompts = try buildStartupPrompts(
+        allocator,
+        true,
+        loaded_instructions.system_prompt,
+        mcp_inventory,
+        skills_inventory,
+        places_inventory,
+    );
+    defer prompts.deinit(allocator);
 
-    var lifecycle = DaemonLifecycle{
-        .shutdown_pipe = wake_pipe_mod.WakePipe.init(),
-    };
-    defer lifecycle.shutdown_pipe.deinit();
+    var user_profile = try UserProfilePrompt.init(
+        allocator,
+        assistant_dir_path,
+        prompts.native,
+        prompts.acp_append,
+    );
+    defer user_profile.deinit(allocator);
+    _ = try user_profile.sync(allocator, io, null, null);
 
-    if (runner.surfaceHub()) |hub| {
-        const model_label = if (model) |ref|
-            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ @tagName(ref.provider), ref.model })
-        else
-            try allocator.dupe(u8, "default");
-        defer allocator.free(model_label);
-        try hub.setMetadata(model_label, opts.effort.name());
-    }
-    runner.setDaemonCallbacks(.{
-        .ctx = &lifecycle,
-        .on_submit = DaemonLifecycle.onSubmit,
-        .on_cancel_turn = DaemonLifecycle.onCancelTurn,
-        .on_shutdown = DaemonLifecycle.onShutdown,
+    var acp_client = try acp_client_mod.AcpClient.init(allocator, io, .{
+        .binary = environ_map.get("SIMPLEX_AGY_BIN") orelse "agy",
+        .cwd = foreground_path,
+        .host_environ = environ_map,
+        .mcp_recall_exe = self_exe,
+        .system_prompt_append = user_profile.currentAcp(),
+        .ensure_agent_profile = true,
+        .delegation_bridge = runner.foregroundBridge(),
+        .config_observer = .{ .ctx = &runner, .onApplied = assistant_runner_mod.AssistantRunner.publishAcpSelection },
     });
+    defer acp_client.deinit();
+    acp_client.setEffort(opts.effort.name()) catch {};
 
-    const signals = DaemonShutdownSignals.install(lifecycle.shutdown_pipe);
+    const agy_model_notice: ?[]u8 = if (wants_agy) blk: {
+        const explicit = flags.model != null or environ_map.get("SIMPLEX_MODEL") != null;
+        break :blk connectStartupAgy(allocator, &acp_client, model.?.model, explicit) catch return 1;
+    } else null;
+    defer if (agy_model_notice) |n| allocator.free(n);
+
+    const initial_provider_name: []const u8 = if (wants_agy) "agy" else active_provider.providerName();
+    const initial_model_name: []const u8 = if (wants_agy) acp_client.modelName() else active_provider.displayModelLabel();
+    const raw_initial_effort: []const u8 = if (wants_agy) (acp_client.effortName() orelse opts.effort.name()) else opts.effort.name();
+    const initial_effort_name: []const u8 = if (provider_mod.ReasoningEffort.parse(raw_initial_effort)) |eff| eff.name() else raw_initial_effort;
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    try configureApp(&app, opts, environ_map, true, foreground_path, initial_model_name, initial_effort_name, agy_model_notice);
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.tools = tools_mod.assistant_tools[0..];
+    session.system_prompt = user_profile.currentNative();
+    session.provider_name = initial_provider_name;
+    session.model_name = initial_model_name;
+    session.context_window_tokens = if (wants_agy) null else active_provider.max_context_tokens;
+    session.reasoning_effort = opts.effort;
+    session.max_steps = opts.max_steps;
+    session.environ_map = environ_map;
+    session.mcp = &mcp_mgr;
+    session.delegation = runner.foregroundBridge();
+    session.hooks = &hooks_runner;
+    session.acp = &acp_client;
+    session.use_acp = wants_agy;
+
+    if (!try attachAssistantRunner(allocator, io, &runner, &app, &session, &active_provider, model, wants_agy)) {
+        return 1;
+    }
+
+    const maybe_fork = event_log_mod.loadLatestSessionFork(allocator, io, assistant_dir) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    };
+    defer if (maybe_fork) |fork| fork.deinit(allocator);
+
+    var journal = event_log_mod.SessionWriter.openLazyAt(allocator, io, assistant_dir, foreground_dir, .{
+        .provider = initial_provider_name,
+        .model = initial_model_name,
+        .effort = initial_effort_name,
+        .layout = @tagName(opts.layout),
+        .forked_from = if (maybe_fork) |fork| fork.parent_session_id else null,
+    }) catch |err| {
+        std.log.err("cannot open session journal: {s}", .{@errorName(err)});
+        return err;
+    };
+    defer journal.close();
+    if (maybe_fork) |fork| {
+        try session.attachFork(&app, fork);
+    }
+    try session.attachJournal(&app, &journal);
+    hooks_runner.attachJournal(&journal);
+    defer hooks_runner.detachJournal();
+
+    const setup_notice = if (!wants_agy) providerSetupNotice(&active_provider) else null;
+    if (setup_notice) |notice| {
+        try app.appendNotice(notice);
+    }
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var config_store = ConfigStore{
+        .io = io,
+        .environ_map = environ_map,
+    };
+    const stats_registry_path = try stats_mod.resolveRegistryPath(allocator, environ_map);
+    defer if (stats_registry_path) |p| allocator.free(p);
+
+    var bridge = DaemonRuntimeBridge{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = environ_map,
+        .active_provider = &active_provider,
+        .acp_client = &acp_client,
+        .loaded_config = &loaded_config,
+        .region_override = flags.region,
+        .auth_path = auth_path,
+        .instruction_paths = loaded_instructions.paths,
+        .foreground_path = foreground_path,
+        .assistant_dir_path = assistant_dir_path,
+        .launch_cwd = cwd_path,
+        .app = &app,
+        .session = &session,
+        .runner = &runner,
+        .mcp_manager = &mcp_mgr,
+        .config_store = &config_store,
+        .user_profile = &user_profile,
+        .stats_registry_path = stats_registry_path,
+        .global_dir = global_dir,
+    };
+
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = provider,
+        .acp_client = &acp_client,
+        .user_profile_sync = .{ .ctx = &bridge, .sync = DaemonRuntimeBridge.syncUserProfile },
+        .command_executor = .{ .ctx = &bridge, .execute = DaemonRuntimeBridge.executeCommand },
+        .metadata_hook = .{ .ctx = &bridge, .refresh = DaemonRuntimeBridge.refreshMetadata },
+        .setup_notice = setup_notice,
+        .external_stop = &daemon_signal_received,
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const signals = DaemonShutdownSignals.install(engine.wakeWriteFd());
     defer signals.restore();
 
     const sock_path = runner.controlSocketPath() orelse "";
     try printStderr(io, "Simplex Assistant daemon listening on {s} (pid {d})\n", .{ sock_path, std.c.getpid() });
 
-    while (!lifecycle.shouldStop()) {
-        if (lifecycle.shutdown_pipe.readFd()) |fd| {
-            var pfds = [_]std.posix.pollfd{.{
-                .fd = fd,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            }};
-            const ready = std.posix.poll(&pfds, 250) catch 0;
-            if (ready > 0 and (pfds[0].revents & std.posix.POLL.IN) != 0) {
-                lifecycle.shutdown_pipe.drain();
-            }
-        } else {
-            io.sleep(.fromMilliseconds(50), .awake) catch {};
-        }
-    }
+    try engine.run();
 
     runner.stopControlSocket();
     if (runner.shutdownForExit(1500)) {
@@ -2342,6 +2560,640 @@ fn runAssistantDaemonCommand(
         std.process.exit(0);
     }
     runner.store.closeCleanly();
+    return 0;
+}
+
+const AttachedRuntime = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    app: *App,
+    screen: *Screen,
+    window: app_mod.Window,
+    client: *attach_client_mod.AttachClient,
+    observer_store: *assistant_store_mod.Store,
+    assistant_dir_path: []const u8,
+    launch_cwd: []const u8,
+    prompt_history_path: ?[]const u8 = null,
+    terminal: ?*Terminal = null,
+    exit_armed_at_ms: ?i64 = null,
+    last_spinner_ms: i64 = 0,
+    disconnected: bool = false,
+
+    fn nowMs(self: *const AttachedRuntime) i64 {
+        return std.Io.Clock.awake.now(self.io).toMilliseconds();
+    }
+
+    fn wallMs(self: *const AttachedRuntime) i64 {
+        return std.Io.Clock.real.now(self.io).toMilliseconds();
+    }
+
+    fn persistPromptHistory(self: *const AttachedRuntime, text: []const u8) void {
+        const path = self.prompt_history_path orelse return;
+        composer_mod.PromptHistory.appendToFile(self.allocator, self.io, path, text) catch {};
+    }
+
+    fn armExit(self: *AttachedRuntime, now_ms: i64) void {
+        self.exit_armed_at_ms = now_ms;
+        _ = self.app.setExitArmed(true);
+    }
+
+    fn disarmExit(self: *AttachedRuntime) bool {
+        self.exit_armed_at_ms = null;
+        return self.app.setExitArmed(false);
+    }
+
+    fn isExitArmedAt(self: *const AttachedRuntime, now_ms: i64) bool {
+        const armed_at = self.exit_armed_at_ms orelse return false;
+        return now_ms - armed_at <= exit_confirm_window_ms;
+    }
+
+    fn expireArmedExitIfDue(self: *AttachedRuntime, now_ms: i64) bool {
+        if (self.exit_armed_at_ms == null or self.isExitArmedAt(now_ms)) return false;
+        return self.disarmExit();
+    }
+
+    fn nextPollTimeoutMs(self: *const AttachedRuntime) i32 {
+        var timeout: i32 = 1000;
+        const now_ms = self.nowMs();
+        if (self.client.nextDraftFlushTimeoutMs(now_ms)) |draft_ms| {
+            timeout = @min(timeout, draft_ms);
+        }
+        if (self.app.isScrolling()) {
+            timeout = @min(timeout, smooth_scroll_tick_ms);
+        }
+        if (self.app.isBusy()) {
+            timeout = @min(timeout, @as(i32, @intCast(spinner_tick_ms)));
+        }
+        if (self.exit_armed_at_ms) |armed_at| {
+            const remaining = exit_confirm_window_ms - (now_ms - armed_at);
+            timeout = @min(timeout, @as(i32, @intCast(@max(remaining, 1))));
+        }
+        if (self.app.countdownPollMs(self.window, self.app.work_wall_ms)) |interval| {
+            const elapsed = @max(0, self.wallMs() -| self.app.work_wall_ms);
+            const wait: i32 = @intCast(@max(0, @as(i64, interval) - elapsed));
+            timeout = @min(timeout, wait);
+        }
+        return timeout;
+    }
+
+    fn refreshPlacesFromDisk(self: *AttachedRuntime) error{OutOfMemory}!void {
+        var active_roots: []const []const u8 = &.{};
+        defer self.allocator.free(active_roots);
+        var proj_opt: ?assistant_store_mod.WorkProjection = self.observer_store.workProjection() catch null;
+        defer if (proj_opt) |*proj| proj.deinit();
+        if (proj_opt) |proj| {
+            active_roots = delegation_ui_mod.buildProjectRoots(self.allocator, proj) catch &.{};
+        }
+        const catalog = places_mod.discover(self.allocator, self.io, .{
+            .assistant_dir = self.assistant_dir_path,
+            .extra_project_roots = active_roots,
+            .launch_cwd = self.launch_cwd,
+            .home_dir = self.environ_map.get("HOME"),
+        }) catch return;
+        self.app.setPlacesCatalog(catalog) catch |err| {
+            catalog.deinit(self.allocator);
+            return err;
+        };
+    }
+
+    fn handleScroll(self: *AttachedRuntime, direction: terminal_mod.ScrollDirection) bool {
+        return switch (direction) {
+            .up_line => self.app.scrollBy(self.window, -1),
+            .down_line => self.app.scrollBy(self.window, 1),
+            .up_wheel => self.app.smoothScrollBy(self.window, -wheel_scroll_lines),
+            .down_wheel => self.app.smoothScrollBy(self.window, wheel_scroll_lines),
+            .up_page => self.app.scrollPage(self.window, false),
+            .down_page => self.app.scrollPage(self.window, true),
+            .top => self.app.scrollToTop(self.window),
+            .bottom => self.app.scrollToBottom(self.window),
+        };
+    }
+
+    fn applyOverlayKey(self: *AttachedRuntime, key: app_mod.OverlayKey, outcome: *LoopOutcome) !void {
+        const res = try self.app.handleOverlayKey(self.window, key);
+        if (res.dirty) outcome.dirty = true;
+        if (res.mutated_store) {
+            _ = self.observer_store.refreshObserver() catch false;
+            if (self.app.refreshDelegations(self.nowMs())) outcome.dirty = true;
+        }
+    }
+
+    fn handleOverlayEvent(self: *AttachedRuntime, event: terminal_mod.Event, outcome: *LoopOutcome) !bool {
+        switch (event) {
+            .wake, .tick, .resized => return false,
+            .ctrl_c => {
+                if (self.app.closeOverlay(self.window)) outcome.dirty = true;
+                return true;
+            },
+            .escape => {
+                try self.applyOverlayKey(.escape, outcome);
+                return true;
+            },
+            .submit => {
+                try self.applyOverlayKey(.enter, outcome);
+                return true;
+            },
+            .backspace => {
+                try self.applyOverlayKey(.backspace, outcome);
+                return true;
+            },
+            .cursor_up => {
+                try self.applyOverlayKey(.up, outcome);
+                return true;
+            },
+            .cursor_down => {
+                try self.applyOverlayKey(.down, outcome);
+                return true;
+            },
+            .scroll => |dir| {
+                const key: app_mod.OverlayKey = switch (dir) {
+                    .up_line, .up_wheel => .up,
+                    .down_line, .down_wheel => .down,
+                    .up_page => .page_up,
+                    .down_page => .page_down,
+                    .top => .top,
+                    .bottom => .bottom,
+                };
+                try self.applyOverlayKey(key, outcome);
+                return true;
+            },
+            .wheel => |wheel| {
+                const delta = if (wheel.direction == .up_wheel) -wheel_scroll_lines else wheel_scroll_lines;
+                if (self.app.handleOverlayScroll(self.window, delta)) outcome.dirty = true;
+                return true;
+            },
+            .mouse => |mouse| {
+                if (self.app.handleMouseAt(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col, self.nowMs())) {
+                    outcome.dirty = true;
+                }
+                return true;
+            },
+            .char, .tab, .repeated_work_key => {
+                if (eventByte(event)) |byte| try self.applyOverlayKey(.{ .char = byte }, outcome);
+                return true;
+            },
+            .open_work_list, .delete_word => {
+                if (self.app.overlay == .work_list) {
+                    if (self.app.closeOverlay(self.window)) outcome.dirty = true;
+                } else {
+                    try self.refreshPlacesFromDisk();
+                    try self.app.openWorkList(self.window);
+                    outcome.dirty = true;
+                }
+                return true;
+            },
+            else => return true,
+        }
+    }
+
+    fn handleSubmit(self: *AttachedRuntime, outcome: *LoopOutcome) !void {
+        if (self.app.completeSlashCommand(self.window)) outcome.dirty = true;
+        if (self.app.hasFocusedLink() and self.app.composer.isEmpty() and self.app.pendingImages().len == 0) {
+            if (try self.app.openFocusedLink(self.window)) {
+                outcome.dirty = true;
+                return;
+            }
+        }
+        const submitted = try self.app.expandPendingText(self.allocator);
+        defer self.allocator.free(submitted);
+        const trimmed = std.mem.trim(u8, submitted, " \t\r\n");
+        if (trimmed.len == 0) return;
+
+        if (commands_mod.parse(trimmed)) |cmd| {
+            switch (cmd) {
+                .quit => {
+                    self.app.clearPending();
+                    outcome.quit = true;
+                    return;
+                },
+                .shutdown => {
+                    self.app.clearPending();
+                    self.client.sendShutdown() catch {};
+                    outcome.quit = true;
+                    return;
+                },
+                .work => {
+                    self.app.clearPending();
+                    try self.refreshPlacesFromDisk();
+                    try self.app.openWorkList(self.window);
+                    outcome.dirty = true;
+                    return;
+                },
+                .open => |target| {
+                    self.app.clearPending();
+                    const trimmed_target = std.mem.trim(u8, target, " \t\r\n");
+                    if (trimmed_target.len == 0 or !try self.app.openTranscriptPeek(self.window, trimmed_target, false, null)) {
+                        try self.app.appendNotice("Delegation not found. Usage: /open <#N|delegation-id>");
+                    }
+                    outcome.dirty = true;
+                    return;
+                },
+                .layout => |maybe_mode| {
+                    self.app.clearPending();
+                    if (maybe_mode) |mode| self.app.setLayoutMode(mode);
+                    const msg = try std.fmt.allocPrint(self.allocator, "Layout: {s}", .{self.app.layout_mode.name()});
+                    defer self.allocator.free(msg);
+                    try self.app.appendNotice(msg);
+                    outcome.dirty = true;
+                    return;
+                },
+                .reasoning => |setting| {
+                    self.app.clearPending();
+                    const next = switch (setting) {
+                        .toggle => !self.app.show_reasoning,
+                        .on => true,
+                        .off => false,
+                    };
+                    self.app.setShowReasoning(next);
+                    try self.app.appendNotice(if (next) "Thinking display: on" else "Thinking display: off");
+                    outcome.dirty = true;
+                    return;
+                },
+                .show_tools => |setting| {
+                    self.app.clearPending();
+                    const next = switch (setting) {
+                        .toggle => !self.app.show_tools,
+                        .on => true,
+                        .off => false,
+                    };
+                    self.app.setShowTools(next);
+                    try self.app.appendNotice(if (next) "Nested tool cards: visible" else "Nested tool cards: hidden");
+                    outcome.dirty = true;
+                    return;
+                },
+                .tool_reasoning => |maybe_mode| {
+                    self.app.clearPending();
+                    if (maybe_mode) |mode| self.app.setToolReasoningMode(mode);
+                    const msg = try std.fmt.allocPrint(self.allocator, "Tool cards: {s}", .{self.app.tool_reasoning_mode.name()});
+                    defer self.allocator.free(msg);
+                    try self.app.appendNotice(msg);
+                    outcome.dirty = true;
+                    return;
+                },
+                else => {},
+            }
+        }
+
+        _ = try self.app.recordPromptHistory(trimmed);
+        self.persistPromptHistory(trimmed);
+        self.client.sendSubmit(self.app, trimmed) catch {
+            self.disconnected = true;
+            try self.app.appendNotice("Assistant daemon disconnected.");
+            outcome.dirty = true;
+            outcome.quit = true;
+            return;
+        };
+        outcome.dirty = true;
+    }
+
+    fn openExternalEditor(self: *AttachedRuntime) !bool {
+        if (self.app.hasSelection()) return false;
+        const term = self.terminal orelse return false;
+        const expanded = try self.app.expandPendingText(self.allocator);
+        defer self.allocator.free(expanded);
+        self.screen.clearImages(self.io) catch {};
+        screen_mod.suspendAltScreen(self.io) catch {};
+        term.suspendRawMode();
+        const edited = editor_mod.editText(self.allocator, self.io, self.environ_map, expanded);
+        term.resumeRawMode();
+        screen_mod.resumeAltScreen(self.io) catch {};
+        self.window = term.windowSize();
+        self.screen.invalidate();
+        const updated = edited catch return false;
+        defer self.allocator.free(updated);
+        self.app.replacePendingText(updated);
+        try self.client.flushDraftNow(self.app);
+        return true;
+    }
+
+    fn handleEvent(self: *AttachedRuntime, event: terminal_mod.Event) !LoopOutcome {
+        var outcome = LoopOutcome{};
+        const disarms_exit = switch (event) {
+            .ctrl_c, .escape, .tick, .resized, .wake, .ignored => false,
+            else => true,
+        };
+        if (disarms_exit and self.disarmExit()) outcome.dirty = true;
+
+        if (event == .toggle_work_rail) {
+            outcome.dirty = self.app.toggleWorkRail(self.window) or outcome.dirty;
+            return outcome;
+        }
+        if (event == .escape and !self.app.hasOverlay() and self.app.closeWorkDrawer(self.window)) {
+            outcome.dirty = true;
+            return outcome;
+        }
+        if (event == .escape and self.app.hasVisibleSlashMenu(self.window)) {
+            _ = self.app.dismissSlashMenu();
+            outcome.dirty = true;
+            return outcome;
+        }
+        if (self.app.hasOverlay() and try self.handleOverlayEvent(event, &outcome)) {
+            return outcome;
+        }
+
+        switch (event) {
+            .ctrl_c => {
+                if (self.app.isBusy()) {
+                    try self.client.sendCancelTurn();
+                    _ = self.disarmExit();
+                    outcome.dirty = true;
+                } else {
+                    const now_ms = self.nowMs();
+                    if (self.isExitArmedAt(now_ms)) {
+                        _ = self.disarmExit();
+                        outcome.quit = true;
+                    } else {
+                        if (self.app.pendingText().len > 0 or self.app.pendingImages().len != 0) {
+                            self.app.clearPending();
+                        }
+                        _ = self.app.clearSelection();
+                        self.armExit(now_ms);
+                        outcome.dirty = true;
+                    }
+                }
+            },
+            .escape => {
+                if (self.app.isBusy()) {
+                    try self.client.sendCancelTurn();
+                    _ = self.disarmExit();
+                    outcome.dirty = true;
+                } else if (self.disarmExit() or self.app.clearFocusedLinkState() or self.app.clearSelection() or self.app.discardPendingAnnotations()) {
+                    outcome.dirty = true;
+                }
+            },
+            .mouse => |mouse| {
+                if (self.app.handleMouseAt(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col, self.nowMs())) {
+                    outcome.dirty = true;
+                }
+            },
+            .wheel => |wheel| {
+                const delta = if (wheel.direction == .up_wheel) -wheel_scroll_lines else wheel_scroll_lines;
+                const changed = self.app.scrollWorkRail(self.window, wheel.row, wheel.col, delta) orelse self.handleScroll(wheel.direction);
+                if (changed) outcome.dirty = true;
+            },
+            .scroll => |direction| if (self.handleScroll(direction)) {
+                outcome.dirty = true;
+            },
+            .wake => {
+                const poll = try self.client.pollEvents(self.app);
+                if (poll.dirty) outcome.dirty = true;
+                if (poll.work_updated) {
+                    if (self.app.refreshDelegations(self.nowMs())) outcome.dirty = true;
+                }
+                if (poll.disconnected) {
+                    self.disconnected = true;
+                    try self.app.appendNotice("Assistant daemon disconnected.");
+                    outcome.dirty = true;
+                    outcome.quit = true;
+                }
+            },
+            .tick => {
+                const now_ms = self.nowMs();
+                try self.client.flushDraftIfDue(self.app, now_ms);
+                if (self.expireArmedExitIfDue(now_ms)) outcome.dirty = true;
+                if (self.app.stepScroll(self.window)) outcome.dirty = true;
+                if (self.observer_store.refreshObserver() catch false) {
+                    if (self.app.refreshDelegations(now_ms)) outcome.dirty = true;
+                }
+                if (self.app.tickWorkCountdown(self.window, self.wallMs())) outcome.dirty = true;
+                if (self.app.isBusy()) {
+                    if (self.app.tickToolCards(now_ms)) outcome.dirty = true;
+                    if (now_ms - self.last_spinner_ms >= spinner_tick_ms) {
+                        self.last_spinner_ms = now_ms;
+                    }
+                }
+            },
+            .toggle_tools => if (self.app.toggleToolsExpandedInWindow(self.window)) {
+                outcome.dirty = true;
+            },
+            .open_editor => if (try self.openExternalEditor()) {
+                outcome.dirty = true;
+            },
+            .open_work_list, .delete_word => {
+                try self.refreshPlacesFromDisk();
+                try self.app.openWorkList(self.window);
+                outcome.dirty = true;
+            },
+            .focus_next_link => if (self.app.cycleFocusedLink(self.window, true)) {
+                outcome.dirty = true;
+            },
+            .focus_prev_link => if (self.app.cycleFocusedLink(self.window, false)) {
+                outcome.dirty = true;
+            },
+            .paste_start => if (self.app.beginPaste()) {
+                outcome.dirty = true;
+            },
+            .paste_end => if (try self.app.finishPaste()) {
+                outcome.dirty = true;
+            },
+            .resized => |new_window| {
+                self.window = new_window;
+                self.screen.invalidate();
+                outcome.dirty = true;
+            },
+            .submit => try self.handleSubmit(&outcome),
+            .backspace => {
+                self.app.backspace();
+                outcome.dirty = true;
+            },
+            .delete_forward => if (self.app.deleteForward()) {
+                outcome.dirty = true;
+            },
+            .delete_word_backward => if (self.app.deleteWordBackward()) {
+                outcome.dirty = true;
+            },
+            .kill_line => if (self.app.killToLineStart()) {
+                outcome.dirty = true;
+            },
+            .cursor_up => if (self.app.moveSlashSelection(self.window, true) or try self.app.cursorUp(self.window)) {
+                outcome.dirty = true;
+            },
+            .cursor_down => if (self.app.moveSlashSelection(self.window, false) or self.app.cursorDown(self.window)) {
+                outcome.dirty = true;
+            },
+            .cursor_left => if (self.app.moveCursorLeft()) {
+                outcome.dirty = true;
+            },
+            .cursor_right => if (self.app.moveCursorRight()) {
+                outcome.dirty = true;
+            },
+            .cursor_home => if (self.app.moveCursorLineStart()) {
+                outcome.dirty = true;
+            },
+            .cursor_end => if (self.app.moveCursorLineEnd()) {
+                outcome.dirty = true;
+            },
+            .char, .tab, .repeated_work_key => {
+                if (event == .tab and self.app.completeSlashCommand(self.window)) {
+                    outcome.dirty = true;
+                } else if (eventByte(event)) |byte| {
+                    _ = self.app.clearFocusedLinkState();
+                    self.app.addPendingByte(byte);
+                    outcome.dirty = true;
+                }
+            },
+            .paste_clipboard, .deepen_prompt, .undo_deepen, .ignored, .toggle_work_rail => {},
+        }
+
+        if (!outcome.quit) {
+            const now_ms = self.nowMs();
+            self.client.noteLocalComposerChange(self.app, now_ms);
+            try self.client.flushDraftIfDue(self.app, now_ms);
+        }
+        return outcome;
+    }
+
+    fn processBatch(self: *AttachedRuntime, terminal: *Terminal, first_event: terminal_mod.Event) !LoopOutcome {
+        var outcome = try self.handleEvent(first_event);
+        while (!outcome.quit) {
+            const buffered = terminal.tryNextBufferedEvent() orelse break;
+            const next = try self.handleEvent(buffered);
+            outcome.dirty = outcome.dirty or next.dirty;
+            outcome.quit = outcome.quit or next.quit;
+        }
+        return outcome;
+    }
+
+    fn render(self: *AttachedRuntime) !void {
+        self.app.work_wall_ms = self.wallMs();
+        try self.screen.render(self.io, self.app, self.window);
+    }
+};
+
+fn runAttachedAssistantTui(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    chat_flags: cli_mod.ChatFlags,
+    loaded_config: *const config_mod.LoadedConfig,
+    max_workers: ?usize,
+    global_dir: ?[]const u8,
+) !u8 {
+    const opts = cli_mod.resolveEffectiveOptions(chat_flags, environ_map, loaded_config);
+    const self_exe = std.process.executablePathAlloc(io, allocator) catch null;
+    defer if (self_exe) |p| allocator.free(p);
+
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = std.Io.Dir.cwd().realPath(io, &cwd_buf) catch 0;
+    const cwd_path: []const u8 = if (cwd_len > 0) cwd_buf[0..cwd_len] else ".";
+
+    const configured_workspace_dir = blk: {
+        const path = loaded_config.assistant_workspace orelse break :blk null;
+        if (openAbsoluteDir(io, path)) |dir| break :blk dir;
+        try printStderr(io, "assistant.workspace must name an accessible absolute directory: {s}\n", .{path});
+        return 1;
+    };
+    defer if (configured_workspace_dir) |dir| dir.close(io);
+
+    const assistant_dir = try assistant_store_mod.openControlDir(allocator, io, .cwd(), global_dir, opts.assistant_dir);
+    defer assistant_dir.close(io);
+    var assistant_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const assistant_dir_path = assistant_dir_buf[0..try assistant_dir.realPath(io, &assistant_dir_buf)];
+
+    const foreground_dir = configured_workspace_dir orelse assistant_dir;
+    var foreground_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const foreground_path = foreground_buf[0..try foreground_dir.realPath(io, &foreground_buf)];
+
+    const sock_path = try assistant_control_socket_mod.socketPathForDir(allocator, assistant_dir_path);
+    defer allocator.free(sock_path);
+
+    var observer_store = try assistant_store_mod.Store.openObserver(allocator, io, assistant_dir);
+    defer observer_store.deinit();
+    observer_store.allow_remote_actions = true;
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    try configureApp(&app, opts, environ_map, true, foreground_path, "connecting...", opts.effort.name(), null);
+    app.setAttachedDaemonMode(true);
+    app.attachDelegationStore(&observer_store);
+    app.inline_images = kitty.supported(environ_map);
+
+    {
+        var active_roots: []const []const u8 = &.{};
+        defer allocator.free(active_roots);
+        var proj_opt: ?assistant_store_mod.WorkProjection = observer_store.workProjection() catch null;
+        defer if (proj_opt) |*proj| proj.deinit();
+        if (proj_opt) |proj| {
+            active_roots = delegation_ui_mod.buildProjectRoots(allocator, proj) catch &.{};
+        }
+        const places = places_mod.discover(allocator, io, .{
+            .assistant_dir = assistant_dir_path,
+            .extra_project_roots = active_roots,
+            .launch_cwd = cwd_path,
+            .home_dir = environ_map.get("HOME"),
+        }) catch places_mod.PlaceCatalog{};
+        app.setPlacesCatalog(places) catch {
+            places.deinit(allocator);
+        };
+    }
+
+    var client = if (self_exe) |exe|
+        attach_client_mod.AttachClient.connectOrSpawnDaemon(allocator, io, sock_path, null, &app, &observer_store, .{
+            .executable = exe,
+            .assistant_dir_path = assistant_dir_path,
+            .environ_map = environ_map,
+            .max_workers = max_workers,
+            .model_arg = chat_flags.model,
+            .effort_arg = if (chat_flags.effort) |e| switch (e) {
+                .default => "default",
+                .level => |lvl| lvl.name(),
+            } else null,
+            .region_arg = chat_flags.region,
+        }) catch |err| {
+            try printStderr(io, "Could not connect to or start Assistant daemon at {s}: {s}\n", .{ sock_path, @errorName(err) });
+            return 1;
+        }
+    else
+        attach_client_mod.AttachClient.connectAndApply(allocator, io, sock_path, null, &app, &observer_store) catch |err| {
+            try printStderr(io, "Could not connect to Assistant daemon at {s}: {s}\n", .{ sock_path, @errorName(err) });
+            return 1;
+        };
+    defer client.deinit();
+    app.setWorkActionBridge(client.workActionBridge());
+
+    const prompt_history_path = try composer_mod.PromptHistory.resolvePath(allocator, environ_map);
+    defer if (prompt_history_path) |p| allocator.free(p);
+    if (prompt_history_path) |history_path| {
+        app.prompt_history.loadFromFile(allocator, io, history_path) catch {};
+    }
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var terminal = try Terminal.init();
+    defer terminal.deinit();
+
+    var runtime = AttachedRuntime{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = environ_map,
+        .app = &app,
+        .screen = &screen,
+        .window = terminal.windowSize(),
+        .client = &client,
+        .observer_store = &observer_store,
+        .assistant_dir_path = assistant_dir_path,
+        .launch_cwd = cwd_path,
+        .prompt_history_path = prompt_history_path,
+        .terminal = &terminal,
+    };
+
+    try screen_mod.enterAltScreen(io);
+    defer {
+        app.inline_images = false;
+        app.needs_full_layout = true;
+        screen_mod.leaveAltScreenAndPrintViewport(io, &app, runtime.window) catch {};
+    }
+    defer screen.clearImages(io) catch {};
+
+    try runtime.render();
+
+    while (try terminal.nextEventWithExtraWake(client.wakeFd(), null, runtime.nextPollTimeoutMs())) |first_event| {
+        const outcome = try runtime.processBatch(&terminal, first_event);
+        if (outcome.dirty) try runtime.render();
+        if (outcome.quit) break;
+    }
     return 0;
 }
 
@@ -2532,6 +3384,18 @@ pub fn main(init: std.process.Init) !u8 {
         try cli_mod.writeStderr(io, "SIMPLEX_MAX_WORKERS must be a positive integer.\n");
         return 1;
     } else null;
+
+    if (assistant_mode and chat_flags.prompt == null) {
+        return try runAttachedAssistantTui(
+            allocator,
+            io,
+            init.environ_map,
+            chat_flags,
+            &loaded_config,
+            max_workers,
+            global_dir,
+        );
+    }
 
     const auth_path = chatgpt_oauth_mod.resolveAuthPath(allocator, init.environ_map) catch null;
     defer if (auth_path) |path| allocator.free(path);
@@ -4572,6 +5436,8 @@ test {
     std.testing.refAllDecls(openai_compat_mod);
     std.testing.refAllDecls(assistant_e2e_mod);
     std.testing.refAllDecls(assistant_runner_mod);
+    std.testing.refAllDecls(daemon_engine_mod);
+    std.testing.refAllDecls(attach_client_mod);
     std.testing.refAllDecls(assistant_store_mod);
     std.testing.refAllDecls(provider_mod);
     std.testing.refAllDecls(screen_mod);

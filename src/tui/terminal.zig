@@ -124,6 +124,11 @@ const PollSet = struct {
         const mask = std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL;
         return (self.fds[index].revents & mask) != 0;
     }
+
+    fn hasOptionalActivity(self: *const PollSet, slot: ?usize) bool {
+        const index = slot orelse return false;
+        return self.hasActivity(index);
+    }
 };
 
 const InputBuffer = struct {
@@ -274,7 +279,7 @@ pub const Terminal = struct {
             return self.decodeBufferedEvent();
         }
 
-        if (poll_set.isReadable(wake_slot) or poll_set.isReadable(extra_wake_slot)) return .wake;
+        if (poll_set.hasOptionalActivity(wake_slot) or poll_set.hasOptionalActivity(extra_wake_slot)) return .wake;
         return .ignored;
     }
 
