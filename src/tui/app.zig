@@ -52,7 +52,8 @@ const exit_armed_border_style = "\x1b[2;33m";
 const exit_armed_label_style = "\x1b[0;33m";
 const done_border_style = "\x1b[2m" ++ codeshape.palette.string;
 const done_label_style = "\x1b[0m" ++ codeshape.palette.string;
-const user_band_bg = "\x1b[48;2;24;38;54m";
+pub const user_band_bg = "\x1b[48;2;24;38;54m";
+pub const queued_user_band_bg = "\x1b[48;2;56;44;18m";
 const handoff_band_bg = "\x1b[48;2;24;44;30m";
 const placeholder_fg = "\x1b[38;2;111;111;111m";
 const default_fg = "\x1b[39m";
@@ -98,6 +99,7 @@ pub const EntryKind = enum {
 pub const Entry = struct {
     kind: EntryKind,
     text: []u8,
+    queued: bool = false,
     images: []const image.Attachment = &.{},
     image_revision: u64 = 0,
     tool_card: ?ToolCard = null,
@@ -1864,7 +1866,8 @@ pub const App = struct {
     }
 
     fn formatUserWithImages(self: *App, entry: *const Entry, width: usize) error{OutOfMemory}![][]u8 {
-        if (entry.images.len == 0) return self.formatUserEntry(entry.text, width);
+        const band_bg = if (entry.queued) queued_user_band_bg else user_band_bg;
+        if (entry.images.len == 0) return self.formatUserEntry(entry.text, width, band_bg);
         var rows: std.ArrayList([]u8) = .empty;
         errdefer {
             for (rows.items) |row| self.allocator.free(row);
@@ -1878,11 +1881,16 @@ pub const App = struct {
         for (entry.images, 1..) |attachment, index| {
             var buffer: [80]u8 = undefined;
             const label = image.badge(&buffer, attachment, index);
+            const clipped = label[0..codeshape.nextColumnEnd(label, width)];
             try rows.ensureUnusedCapacity(self.allocator, 1);
-            rows.appendAssumeCapacity(try styleBandRow(self.allocator, label[0..codeshape.nextColumnEnd(label, width)], width, user_band_bg));
+            const row = if (self.color)
+                try styleBandRow(self.allocator, clipped, width, band_bg)
+            else
+                try self.allocator.dupe(u8, clipped);
+            rows.appendAssumeCapacity(row);
         }
         if (entry.text.len != 0) {
-            const prose = try self.formatUserEntry(entry.text, width);
+            const prose = try self.formatUserEntry(entry.text, width, band_bg);
             errdefer codeshape.freeRows(self.allocator, prose);
             try rows.appendSlice(self.allocator, prose);
             self.allocator.free(prose);
@@ -1890,7 +1898,7 @@ pub const App = struct {
         return rows.toOwnedSlice(self.allocator);
     }
 
-    fn formatUserEntry(self: *App, text: []const u8, width: usize) error{OutOfMemory}![][]u8 {
+    fn formatUserEntry(self: *App, text: []const u8, width: usize, band_bg: []const u8) error{OutOfMemory}![][]u8 {
         const plain_rows = try codeshape.formatProseStyled(self.allocator, text, width, .{
             .color = self.color,
             .layout = self.layout_mode,
@@ -1898,6 +1906,7 @@ pub const App = struct {
             .first_prefix = user_gutter,
             .rest_prefix = user_gutter,
         });
+        if (!self.color) return plain_rows;
         defer codeshape.freeRows(self.allocator, plain_rows);
 
         const styled_rows = try self.allocator.alloc([]u8, plain_rows.len);
@@ -1908,7 +1917,7 @@ pub const App = struct {
         }
 
         for (plain_rows, 0..) |plain, index| {
-            styled_rows[index] = try styleBandRow(self.allocator, plain, width, user_band_bg);
+            styled_rows[index] = try styleBandRow(self.allocator, plain, width, band_bg);
             built += 1;
         }
         return styled_rows;
@@ -3205,11 +3214,19 @@ pub const App = struct {
     }
 
     pub fn send(self: *App) error{OutOfMemory}!void {
+        return self.sendWithQueued(false);
+    }
+
+    pub fn sendQueued(self: *App) error{OutOfMemory}!void {
+        return self.sendWithQueued(true);
+    }
+
+    fn sendWithQueued(self: *App, queued: bool) error{OutOfMemory}!void {
         if (self.composer.isEmpty() and self.pendingImages().len == 0) return;
         const expanded = try self.expandPendingText(self.allocator);
         defer self.allocator.free(expanded);
         _ = try self.recordPromptHistory(expanded);
-        try self.appendUserWithImages(expanded, self.pendingImages());
+        try self.appendUserWithImagesQueued(expanded, self.pendingImages(), queued);
         self.clearPending();
     }
 
@@ -3308,7 +3325,19 @@ pub const App = struct {
     }
 
     pub fn appendUserWithImages(self: *App, text: []const u8, images: []const image.Attachment) error{OutOfMemory}!void {
-        if (images.len == 0) return self.appendEntry(.user_prose, text);
+        return self.appendUserWithImagesQueued(text, images, false);
+    }
+
+    pub fn appendQueuedUserWithImages(self: *App, text: []const u8, images: []const image.Attachment) error{OutOfMemory}!void {
+        return self.appendUserWithImagesQueued(text, images, true);
+    }
+
+    fn appendUserWithImagesQueued(self: *App, text: []const u8, images: []const image.Attachment, queued: bool) error{OutOfMemory}!void {
+        if (images.len == 0) {
+            try self.appendEntry(.user_prose, text);
+            self.entries.items[self.entries.items.len - 1].queued = queued;
+            return;
+        }
         const owned = if (images.ptr == self.pendingImages().ptr)
             try self.allocator.dupe(image.Attachment, images)
         else
@@ -3317,9 +3346,42 @@ pub const App = struct {
         errdefer if (from_draft) self.allocator.free(owned) else image.free(self.allocator, owned);
         try self.appendEntry(.user_prose, text);
         const entry = &self.entries.items[self.entries.items.len - 1];
+        entry.queued = queued;
         entry.images = owned;
         entry.image_revision = self.version;
         if (from_draft) self.pending_images.clearRetainingCapacity();
+    }
+
+    pub fn markQueuedUsersProcessed(self: *App, count: usize) bool {
+        if (count == 0) return false;
+        var remaining = count;
+        var first_changed: ?usize = null;
+        for (self.entries.items, 0..) |*entry, idx| {
+            if (entry.kind != .user_prose or !entry.queued) continue;
+            entry.queued = false;
+            if (first_changed == null) first_changed = idx;
+            remaining -= 1;
+            if (remaining == 0) break;
+        }
+        if (first_changed) |idx| {
+            self.version += 1;
+            self.invalidateEntryLayout(idx);
+            return true;
+        }
+        return false;
+    }
+
+    pub fn clearQueuedUsers(self: *App) void {
+        var first_changed: ?usize = null;
+        for (self.entries.items, 0..) |*entry, idx| {
+            if (entry.kind != .user_prose or !entry.queued) continue;
+            entry.queued = false;
+            if (first_changed == null) first_changed = idx;
+        }
+        if (first_changed) |idx| {
+            self.version += 1;
+            self.invalidateEntryLayout(idx);
+        }
     }
 
     pub fn appendEntry(self: *App, kind: EntryKind, text: []const u8) error{OutOfMemory}!void {
@@ -6937,4 +6999,54 @@ test "Work inspector quick-pick answers via Store.answerDecision and rejects sta
         try std.testing.expectEqual(assistant_store_mod.EventKind.answer, last.kind);
         try std.testing.expectEqualStrings("Keep DB", last.text);
     }
+}
+
+test "queued user entry renders warm amber band until processed and emits no ANSI when color is disabled" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    try std.testing.expect(!std.mem.eql(u8, user_band_bg, queued_user_band_bg));
+
+    try sendText(&app, "processed msg");
+    for ("queued follow-up") |byte| app.addPendingByte(byte);
+    try app.sendQueued();
+
+    try std.testing.expect(!app.entries.items[0].queued);
+    try std.testing.expect(app.entries.items[1].queued);
+
+    const window = Window{ .rows = 10, .cols = 32 };
+    try app.prepareLayout(window.cols);
+    const first_row = app.frameGeometry(window).layout.first_message_row;
+    const processed_row = app.rowText(window, first_row);
+    const queued_row = app.rowText(window, first_row + 2);
+
+    try std.testing.expect(std.mem.startsWith(u8, processed_row, user_band_bg ++ " processed msg"));
+    try std.testing.expect(std.mem.endsWith(u8, processed_row, ansi_reset));
+    try std.testing.expect(std.mem.startsWith(u8, queued_row, queued_user_band_bg ++ " queued follow-up"));
+    try std.testing.expect(std.mem.endsWith(u8, queued_row, ansi_reset));
+    try std.testing.expectEqual(window.cols, displayWidth(queued_row));
+
+    const version_before = app.version;
+    try std.testing.expect(app.markQueuedUsersProcessed(1));
+    try std.testing.expect(!app.entries.items[1].queued);
+    try std.testing.expect(app.version > version_before);
+
+    try app.prepareLayout(window.cols);
+    const flipped_row = app.rowText(window, first_row + 2);
+    try std.testing.expect(std.mem.startsWith(u8, flipped_row, user_band_bg ++ " queued follow-up"));
+    try std.testing.expect(std.mem.endsWith(u8, flipped_row, ansi_reset));
+
+    const png = [_]u8{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+    try app.appendQueuedUserWithImages("mono queued", &.{.{ .format = .png, .bytes = &png }});
+    app.setColor(false);
+    try app.prepareLayout(window.cols);
+    for (app.rendered_rows.items) |row| {
+        try std.testing.expect(std.mem.indexOfScalar(u8, row.text, 0x1b) == null);
+    }
+    var saw_mono = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.indexOf(u8, row.text, "mono queued") != null) saw_mono = true;
+    }
+    try std.testing.expect(saw_mono);
 }

@@ -916,7 +916,7 @@ const Runtime = struct {
         if (enqueued) {
             self.session.reasoning_entry_index = null;
             self.session.streaming_entry_index = null;
-            try self.app.send();
+            try self.app.sendQueued();
             self.persistPromptHistory(raw_expanded);
             outcome.dirty = true;
             return;
@@ -5567,4 +5567,158 @@ test "Runtime /skill:<name> applies frontmatter effort for that invocation and r
     try std.testing.expectEqual(@as(?provider_mod.ReasoningEffort, .max), provider_impl.seen_effort);
     try std.testing.expectEqual(@as(?provider_mod.ReasoningEffort, .low), session.reasoning_effort);
     try std.testing.expectEqualStrings("deep audit done", app.copyLatest().?);
+}
+
+test "mid-turn follow-up renders amber while queued, flips live to blue on drain, and clears cleanly on cancel" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const TwoGateProvider = struct {
+        step: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        entered_first: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release_first: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        entered_second: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release_second: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        saw_follow_up: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            call_io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.step.fetchAdd(1, .acq_rel);
+            if (idx == 0) {
+                self.entered_first.store(true, .release);
+                while (!self.release_first.load(.acquire)) {
+                    call_io.sleep(.fromMilliseconds(2), .awake) catch {};
+                }
+                return .{
+                    .model = try alloc.dupe(u8, "gpt-6.2-sol"),
+                    .text = try alloc.dupe(u8, "Part one complete."),
+                };
+            }
+            for (request.messages) |msg| {
+                if (msg.role == .user and std.mem.eql(u8, msg.content, "queued follow-up")) {
+                    self.saw_follow_up.store(true, .release);
+                }
+            }
+            self.entered_second.store(true, .release);
+            while (!self.release_second.load(.acquire)) {
+                call_io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+            return .{
+                .model = try alloc.dupe(u8, "gpt-6.2-sol"),
+                .text = try alloc.dupe(u8, "Handled follow-up."),
+            };
+        }
+
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var provider = TwoGateProvider{};
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal = try event_log_mod.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+        .provider = "openai",
+        .model = "gpt-6.2-sol",
+    });
+    defer journal.close();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.tools = &.{};
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    defer {
+        provider.release_first.store(true, .release);
+        provider.release_second.store(true, .release);
+    }
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider.chatProvider(),
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 16, .cols = 60 },
+        .last_spinner_ms = 0,
+    };
+
+    _ = app.addPendingSlice("initial task");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try std.testing.expect(worker.isBusy());
+    while (!provider.entered_first.load(.acquire)) {
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+
+    _ = app.addPendingSlice("queued follow-up");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try std.testing.expectEqual(@as(usize, 2), app.entries.items.len);
+    try std.testing.expect(app.entries.items[1].queued);
+    try app.prepareLayout(runtime.window.cols);
+    var saw_amber = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.startsWith(u8, row.text, app_mod.queued_user_band_bg ++ " queued follow-up")) saw_amber = true;
+    }
+    try std.testing.expect(saw_amber);
+
+    provider.release_first.store(true, .release);
+    while (!provider.entered_second.load(.acquire)) {
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+
+    const wake_outcome = try runtime.handleEvent(.wake);
+    try std.testing.expect(wake_outcome.dirty);
+    try std.testing.expect(worker.isBusy());
+    try std.testing.expect(provider.saw_follow_up.load(.acquire));
+    try std.testing.expect(!app.entries.items[1].queued);
+    try app.prepareLayout(runtime.window.cols);
+    var saw_blue = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.startsWith(u8, row.text, app_mod.user_band_bg ++ " queued follow-up")) saw_blue = true;
+    }
+    try std.testing.expect(saw_blue);
+
+    _ = app.addPendingSlice("cancelled follow-up");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    const cancelled_idx = app.entries.items.len - 1;
+    try std.testing.expect(app.entries.items[cancelled_idx].queued);
+
+    const cancel_outcome = try runtime.handleEvent(.escape);
+    try std.testing.expect(cancel_outcome.dirty);
+    try std.testing.expect(!worker.isBusy());
+    try std.testing.expect(!app.entries.items[cancelled_idx].queued);
+    try app.prepareLayout(runtime.window.cols);
+    for (app.rendered_rows.items) |row| {
+        try std.testing.expect(!std.mem.startsWith(u8, row.text, app_mod.queued_user_band_bg));
+    }
+
+    const fork = (try event_log_mod.loadLatestSessionFork(allocator, io, tmp.dir)) orelse return error.MissingJournalReplay;
+    defer fork.deinit(allocator);
+    var replayed_app = App.init(allocator);
+    defer replayed_app.deinit();
+    var replayed_session = Session.init(allocator);
+    defer replayed_session.deinit();
+    try replayed_session.attachFork(&replayed_app, fork);
+    try std.testing.expect(replayed_app.entries.items.len > 0);
+    for (replayed_app.entries.items) |entry| {
+        try std.testing.expect(!entry.queued);
+    }
+    try replayed_app.prepareLayout(runtime.window.cols);
+    for (replayed_app.rendered_rows.items) |row| {
+        try std.testing.expect(!std.mem.startsWith(u8, row.text, app_mod.queued_user_band_bg));
+    }
 }

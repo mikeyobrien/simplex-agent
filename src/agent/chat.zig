@@ -217,6 +217,7 @@ pub const UiUpdate = union(enum) {
     delegation_queued: codemode_mod.DelegationQueued,
     handoff_sent: struct { id: []u8, title: []u8 },
     pending_inputs: app_mod.PendingInputs,
+    queued_user_dequeued: usize,
 
     pub fn deinit(self: UiUpdate, allocator: std.mem.Allocator) void {
         switch (self) {
@@ -227,7 +228,7 @@ pub const UiUpdate = union(enum) {
                 allocator.free(handoff.id);
                 allocator.free(handoff.title);
             },
-            .thinking_started, .pending_inputs => {},
+            .thinking_started, .pending_inputs, .queued_user_dequeued => {},
         }
     }
 };
@@ -462,6 +463,7 @@ pub const Session = struct {
             .delegation_queued => |queued| try app.appendDelegationQueued(queued),
             .handoff_sent => |handoff| try app.appendHandoffSent(handoff.id, handoff.title),
             .pending_inputs => |counts| app.pending_inputs = counts,
+            .queued_user_dequeued => |count| _ = app.markQueuedUsersProcessed(count),
         }
     }
 
@@ -487,6 +489,7 @@ pub const Session = struct {
 
         const response = result catch |err| {
             app.finalizeRunningToolCards(true);
+            app.clearQueuedUsers();
             if (has_initial_user) self.popLastMessage();
             if (self.use_acp) {
                 if (self.acp) |acp| {
@@ -524,6 +527,7 @@ pub const Session = struct {
         };
         defer response.deinit(self.allocator);
         app.finalizeRunningToolCards(false);
+        app.clearQueuedUsers();
 
         if (response.reasoning) |reasoning| {
             const trimmed = std.mem.trim(u8, reasoning, " \t\r\n");
@@ -548,6 +552,7 @@ pub const Session = struct {
         self.resetTurnEntries();
         if (has_initial_user) self.popLastMessage();
         app.finalizeRunningToolCards(true);
+        app.clearQueuedUsers();
         app.setBusy(false);
         try app.appendNotice("[cancelled]");
     }

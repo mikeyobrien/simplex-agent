@@ -276,9 +276,22 @@ const ActiveTurn = struct {
         working: *std.ArrayList(OwnedMessage),
     ) TurnError!bool {
         self.mutex.lockUncancelable(self.io);
+        if (self.cancelled.load(.acquire)) {
+            self.mutex.unlock(self.io);
+            return error.Cancelled;
+        }
         var drained = self.inbox;
         self.inbox = .empty;
-        if (drained.items.len > 0) self.publishPendingInputsLocked();
+        if (drained.items.len > 0) {
+            var dequeued_users: usize = 0;
+            for (drained.items) |input| {
+                if (input == .user) dequeued_users += 1;
+            }
+            if (dequeued_users > 0) {
+                self.appendUiUpdateLocked(.{ .queued_user_dequeued = dequeued_users }) catch {};
+            }
+            self.publishPendingInputsLocked();
+        }
         self.mutex.unlock(self.io);
         defer {
             for (drained.items) |input| input.deinit(self.allocator);
@@ -408,6 +421,9 @@ const ActiveTurn = struct {
                 if (item.user.images.len != 0) return null;
             }
             const input = self.inbox.orderedRemove(idx);
+            if (input == .user) {
+                self.appendUiUpdateLocked(.{ .queued_user_dequeued = 1 }) catch {};
+            }
             self.publishPendingInputsLocked();
             return input;
         }
@@ -3726,6 +3742,126 @@ test "foreground turn enforces before_bash hook and delivers turn_done hook with
     const usage_obj = done_json.value.object.get("usage").?.object;
     try std.testing.expectEqual(@as(i64, 180), usage_obj.get("prompt_tokens").?.integer);
     try std.testing.expectEqual(@as(i64, 20), usage_obj.get("completion_tokens").?.integer);
+}
+
+test "ACP queued follow-up flips from amber to blue as soon as ACP steers it while turn is still busy" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    const steer_gate_py =
+        \\import json, os, queue, sys, threading, time
+        \\sid = "steer-color-1"
+        \\entered, steered, release = sys.argv[1], sys.argv[2], sys.argv[3]
+        \\q = queue.Queue()
+        \\def reader():
+        \\    for raw in sys.stdin:
+        \\        raw = raw.strip()
+        \\        if raw:
+        \\            q.put(json.loads(raw))
+        \\    q.put(None)
+        \\threading.Thread(target=reader, daemon=True).start()
+        \\def emit(obj):
+        \\    print(json.dumps(obj), flush=True)
+        \\while True:
+        \\    msg = q.get()
+        \\    if msg is None:
+        \\        break
+        \\    mid = msg.get("id")
+        \\    method = msg.get("method")
+        \\    if method == "initialize":
+        \\        emit({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}})
+        \\    elif method == "session/new":
+        \\        emit({"jsonrpc":"2.0","id":mid,"result":{"sessionId":sid,"configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon"}]}]}})
+        \\    elif method == "session/prompt":
+        \\        with open(entered, "w") as f:
+        \\            f.write("1")
+        \\        steer_msg = q.get(timeout=5)
+        \\        steer_id = steer_msg["id"]
+        \\        with open(steered, "w") as f:
+        \\            f.write("1")
+        \\        while not os.path.exists(release):
+        \\            time.sleep(0.01)
+        \\        emit({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+        \\        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP follow-up done"}}}})
+        \\        emit({"jsonrpc":"2.0","id":steer_id,"result":{"stopReason":"end_turn"}})
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "steer_gate.py", .data = steer_gate_py });
+
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "steer_gate.py" });
+    defer allocator.free(script_path);
+    const entered_path = try std.fs.path.join(allocator, &.{ dir_path, "entered" });
+    defer allocator.free(entered_path);
+    const steered_path = try std.fs.path.join(allocator, &.{ dir_path, "steered" });
+    defer allocator.free(steered_path);
+    const release_path = try std.fs.path.join(allocator, &.{ dir_path, "release" });
+    defer allocator.free(release_path);
+
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+
+    const args = [_][]const u8{ script_path, entered_path, steered_path, release_path };
+    var acp = try acp_client.AcpClient.init(allocator, io, .{
+        .binary = "python3",
+        .extra_args = &args,
+        .cwd = dir_path,
+        .host_environ = &host_env,
+    });
+    defer acp.deinit();
+    try acp.connect();
+
+    var fake_native = provider_mod.ScriptedChatProvider.init(allocator, "gpt-5", &.{});
+    defer fake_native.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.use_acp = true;
+    session.provider_name = "agy";
+    session.acp = &acp;
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "initial acp prompt");
+    try std.testing.expect(try worker.start(io, &session, &app, fake_native.chatProvider()));
+
+    while (true) {
+        if (tmp.dir.access(io, "entered", .{})) |_| break else |_| {}
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+
+    typeText(&app, "acp queued follow-up");
+    try std.testing.expect(try worker.enqueueUserMessage("acp queued follow-up"));
+    try app.sendQueued();
+    const follow_up_idx = app.entries.items.len - 1;
+    try std.testing.expect(app.entries.items[follow_up_idx].queued);
+
+    while (true) {
+        if (tmp.dir.access(io, "steered", .{})) |_| break else |_| {}
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+
+    try std.testing.expect(try worker.pollCompletion(&session, &app));
+    try std.testing.expect(worker.isBusy());
+    try std.testing.expect(!app.entries.items[follow_up_idx].queued);
+    try app.prepareLayout(60);
+    var saw_blue = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.startsWith(u8, row.text, app_mod.user_band_bg ++ " acp queued follow-up")) saw_blue = true;
+    }
+    try std.testing.expect(saw_blue);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "release", .data = "1" });
+    try runWorkerToCompletion(&worker, &session, &app);
+    try std.testing.expectEqualStrings("ACP follow-up done", app.copyLatest().?);
 }
 
 test {
