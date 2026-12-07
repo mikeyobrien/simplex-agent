@@ -200,27 +200,35 @@ pub const EventKind = enum {
     }
 };
 
+pub const max_question_choices: usize = 8;
+pub const max_question_choice_bytes: usize = 120;
+
 pub const TranscriptEvent = struct {
     kind: EventKind,
     timestamp_ms: i64,
     rev: u64 = 0,
     text: []u8,
+    choices: [][]u8 = &.{},
     journal_offset: ?u64 = null,
     workflow: ?WorkflowEvent = null,
 
     pub fn deinit(self: TranscriptEvent, allocator: Allocator) void {
         allocator.free(self.text);
+        freeOwnedStrings(allocator, self.choices);
         if (self.workflow) |event| event.deinit(allocator);
     }
 
     pub fn clone(self: TranscriptEvent, allocator: Allocator) Allocator.Error!TranscriptEvent {
         const text = try allocator.dupe(u8, self.text);
         errdefer allocator.free(text);
+        const choices = try dupeOwnedStrings(allocator, self.choices);
+        errdefer freeOwnedStrings(allocator, choices);
         return .{
             .kind = self.kind,
             .timestamp_ms = self.timestamp_ms,
             .rev = self.rev,
             .text = text,
+            .choices = choices,
             .journal_offset = self.journal_offset,
             .workflow = if (self.workflow) |event| try event.clone(allocator) else null,
         };
@@ -260,6 +268,7 @@ pub const StepOutcome = union(enum) {
     finish: []const u8,
     finish_with_evidence: struct { generation: u64, summary: []const u8, evidence: []const isolation.Evidence },
     question: []const u8,
+    question_with_choices: struct { text: []const u8, choices: []const []const u8 },
     split: []const ChildSpec,
     progress: []const u8,
     failed: []const u8,
@@ -402,6 +411,7 @@ pub const WorkEntry = struct {
     reported: bool,
     recent_ms: i64,
     context: []const u8,
+    question_choices: []const []const u8 = &.{},
     evidence: []const u8,
     next_action: []const u8,
 };
@@ -463,6 +473,7 @@ pub const TranscriptSnapshot = struct {
     next_action: []u8,
     waiting_reason: []u8,
     blocker_text: []u8,
+    question_choices: [][]u8 = &.{},
     last_progress: []u8,
     outcome: []u8,
     result: ?isolation.Result,
@@ -494,6 +505,7 @@ pub const TranscriptSnapshot = struct {
         self.boundary.deinit(allocator);
         allocator.free(self.waiting_reason);
         allocator.free(self.blocker_text);
+        freeOwnedStrings(allocator, self.question_choices);
         allocator.free(self.last_progress);
         allocator.free(self.outcome);
         if (self.result) |result| result.deinit(allocator);
@@ -625,11 +637,13 @@ pub const PendingQuestion = struct {
     rev: u64,
     title: []u8,
     text: []u8,
+    choices: [][]u8 = &.{},
 
     pub fn deinit(self: PendingQuestion, allocator: Allocator) void {
         allocator.free(self.id);
         allocator.free(self.title);
         allocator.free(self.text);
+        freeOwnedStrings(allocator, self.choices);
     }
 };
 
@@ -709,6 +723,7 @@ const JobRecord = struct {
     authorized: bool = true,
     waiting_reason: []u8,
     blocker_text: []u8,
+    question_choices: [][]u8 = &.{},
     last_progress: []u8,
     outcome: []u8,
     result: ?isolation.Result = null,
@@ -776,6 +791,7 @@ const JobRecord = struct {
         allocator.free(self.model_name);
         allocator.free(self.waiting_reason);
         allocator.free(self.blocker_text);
+        freeOwnedStrings(allocator, self.question_choices);
         allocator.free(self.last_progress);
         allocator.free(self.outcome);
         if (self.result) |result| result.deinit(allocator);
@@ -942,6 +958,58 @@ fn stripInlineMarkdown(allocator: Allocator, raw: []const u8) Allocator.Error![]
         _ = out.pop();
     }
     return out.toOwnedSlice(allocator);
+}
+
+pub fn sanitizeQuestionChoice(allocator: Allocator, raw: []const u8) error{ OutOfMemory, InvalidQuestionChoices }![]u8 {
+    const clean = try sanitizePublicText(allocator, raw);
+    defer allocator.free(clean);
+    for (clean) |*ch| {
+        if (ch.* == '\n') ch.* = ' ';
+    }
+    const trimmed = std.mem.trim(u8, clean, " \t\r\n");
+    if (trimmed.len == 0 or trimmed.len > max_question_choice_bytes) return error.InvalidQuestionChoices;
+    return allocator.dupe(u8, trimmed);
+}
+
+pub fn sanitizeQuestionChoices(allocator: Allocator, raw_choices: []const []const u8) error{ OutOfMemory, InvalidQuestionChoices }![][]u8 {
+    if (raw_choices.len == 0) return &.{};
+    if (raw_choices.len > max_question_choices) return error.InvalidQuestionChoices;
+    const out = try allocator.alloc([]u8, raw_choices.len);
+    var copied: usize = 0;
+    errdefer {
+        for (out[0..copied]) |item| allocator.free(item);
+        allocator.free(out);
+    }
+    for (raw_choices, out) |raw, *dst| {
+        dst.* = try sanitizeQuestionChoice(allocator, raw);
+        copied += 1;
+    }
+    return out;
+}
+
+fn freeOwnedStrings(allocator: Allocator, items: [][]u8) void {
+    for (items) |item| allocator.free(item);
+    if (items.len > 0) allocator.free(items);
+}
+
+fn clearOwnedStrings(allocator: Allocator, slot: *[][]u8) void {
+    freeOwnedStrings(allocator, slot.*);
+    slot.* = &.{};
+}
+
+fn dupeOwnedStrings(allocator: Allocator, items: []const []const u8) Allocator.Error![][]u8 {
+    if (items.len == 0) return &.{};
+    const out = try allocator.alloc([]u8, items.len);
+    var copied: usize = 0;
+    errdefer {
+        for (out[0..copied]) |item| allocator.free(item);
+        allocator.free(out);
+    }
+    for (items, out) |item, *dst| {
+        dst.* = try allocator.dupe(u8, item);
+        copied += 1;
+    }
+    return out;
 }
 
 fn replaceOwned(allocator: Allocator, slot: *[]u8, value: []const u8) Allocator.Error!void {
@@ -1111,6 +1179,9 @@ pub const Store = struct {
         } else if (job.state != state) {
             job.settled_order = null;
             job.settled_failed = false;
+        }
+        if (job.state == .needs_you and state != .needs_you) {
+            clearOwnedStrings(self.allocator, &job.question_choices);
         }
         job.setState(state, timestamp);
     }
@@ -2358,7 +2429,10 @@ pub const Store = struct {
                 try self.deliverToRecipientJobLocked(idx, now_ms);
             },
             .question => |raw_text| {
-                try self.askQuestionLocked(job, raw_text, now_ms);
+                try self.askQuestionLocked(job, raw_text, &.{}, now_ms);
+            },
+            .question_with_choices => |q| {
+                try self.askQuestionLocked(job, q.text, q.choices, now_ms);
             },
             .split => |specs| {
                 try self.applySplitLocked(idx, specs, now_ms);
@@ -2491,25 +2565,37 @@ pub const Store = struct {
                 job.gate_retry_index, job.workflow.max_gate_retries, feedback,
             });
             defer self.allocator.free(reason);
-            try self.askQuestionLocked(job, reason, now_ms);
+            try self.askQuestionLocked(job, reason, &.{}, now_ms);
         }
     }
 
-    fn askQuestionLocked(self: *Store, j: *JobRecord, raw_text: []const u8, now_ms: i64) !void {
+    fn askQuestionLocked(self: *Store, j: *JobRecord, raw_text: []const u8, raw_choices: []const []const u8, now_ms: i64) !void {
         const clean = try sanitizePublicText(self.allocator, raw_text);
         defer self.allocator.free(clean);
+        const clean_choices = try sanitizeQuestionChoices(self.allocator, raw_choices);
+        var transferred = false;
+        errdefer if (!transferred) freeOwnedStrings(self.allocator, clean_choices);
+        const event_choices = try dupeOwnedStrings(self.allocator, clean_choices);
+        errdefer if (!transferred) freeOwnedStrings(self.allocator, event_choices);
+        const event_text = try self.allocator.dupe(u8, clean);
+        errdefer if (!transferred) self.allocator.free(event_text);
+        try j.events.ensureUnusedCapacity(self.allocator, 1);
+        try replaceOwned(self.allocator, &j.blocker_text, clean);
+        transferred = true;
         self.setJobStateLocked(j, .needs_you, now_ms);
         j.updated_at_ms = now_ms;
         j.last_contact_ms = now_ms;
         j.announced = false;
-        try replaceOwned(self.allocator, &j.blocker_text, clean);
-        try j.events.append(self.allocator, .{
+        freeOwnedStrings(self.allocator, j.question_choices);
+        j.question_choices = clean_choices;
+        j.events.appendAssumeCapacity(.{
             .kind = .question,
             .timestamp_ms = now_ms,
             .rev = j.rev,
-            .text = try self.allocator.dupe(u8, clean),
+            .text = event_text,
+            .choices = event_choices,
         });
-        try self.persistEventLocked(j.id, .question, now_ms, j.rev, clean);
+        try self.persistQuestionEventLocked(j.id, now_ms, j.rev, clean, j.question_choices);
         try self.persistJobStateLocked(j);
     }
 
@@ -2757,6 +2843,7 @@ pub const Store = struct {
         if (kind == .answer) {
             self.allocator.free(j.blocker_text);
             j.blocker_text = &.{};
+            clearOwnedStrings(self.allocator, &j.question_choices);
             self.setJobStateLocked(j, .queued, timestamp);
         } else {
             self.allocator.free(j.last_steer_text);
@@ -2901,6 +2988,8 @@ pub const Store = struct {
         errdefer if (lineage) |id| self.allocator.free(id);
         const workflow = try j.workflow.clone(self.allocator);
         errdefer workflow.deinit(self.allocator);
+        const question_choices = try dupeOwnedStrings(self.allocator, j.question_choices);
+        errdefer freeOwnedStrings(self.allocator, question_choices);
 
         return .{
             .id = try self.allocator.dupe(u8, j.id),
@@ -2927,6 +3016,7 @@ pub const Store = struct {
             .next_action = try self.allocator.dupe(u8, j.next_action),
             .waiting_reason = try self.allocator.dupe(u8, j.waiting_reason),
             .blocker_text = try self.allocator.dupe(u8, j.blocker_text),
+            .question_choices = question_choices,
             .last_progress = try self.allocator.dupe(u8, j.last_progress),
             .result = result,
             .outcome = try self.allocator.dupe(u8, j.outcome),
@@ -3063,12 +3153,16 @@ pub const Store = struct {
             errdefer self.allocator.free(id);
             const title = try self.allocator.dupe(u8, j.title);
             errdefer self.allocator.free(title);
+            const text = try self.allocator.dupe(u8, j.blocker_text);
+            errdefer self.allocator.free(text);
+            const choices = try dupeOwnedStrings(self.allocator, j.question_choices);
             out.appendAssumeCapacity(.{
                 .id = id,
                 .numeric_id = j.numeric_id,
                 .rev = j.rev,
                 .title = title,
-                .text = try self.allocator.dupe(u8, j.blocker_text),
+                .text = text,
+                .choices = choices,
             });
         }
         return out.toOwnedSlice(self.allocator);
@@ -3244,6 +3338,11 @@ pub const Store = struct {
                     .reported = j.state == .handled and j.events.items.len > 0 and j.events.items[j.events.items.len - 1].kind == .reported,
                     .recent_ms = j.handled_at_ms orelse j.finished_at_ms orelse j.updated_at_ms,
                     .context = try copyWorkText(allocator, if (obligation != null and guard.decision_seq != 0 and j.state == .needs_you) j.events.items[guard.decision_seq - 1].text else if (j.outcome.len != 0 and !j.state.isActive()) j.outcome else j.last_progress),
+                    .question_choices = if (obligation == .answer and j.question_choices.len > 0) blk: {
+                        const copied = try allocator.alloc([]const u8, j.question_choices.len);
+                        for (j.question_choices, copied) |choice, *dst| dst.* = try copyWorkText(allocator, choice);
+                        break :blk copied;
+                    } else &.{},
                     .evidence = try copyWorkText(allocator, evidence),
                     .next_action = try copyWorkText(allocator, j.next_action),
                 };
@@ -3704,6 +3803,7 @@ pub const Store = struct {
             .authorized = j.authorized,
             .waiting_reason = j.waiting_reason,
             .blocker_text = j.blocker_text,
+            .question_choices = if (j.question_choices.len > 0) j.question_choices else null,
             .last_progress = j.last_progress,
             .outcome = j.outcome,
             .last_steer_text = j.last_steer_text,
@@ -3722,6 +3822,23 @@ pub const Store = struct {
 
     fn persistEventLocked(self: *Store, job_id: []const u8, kind: EventKind, timestamp_ms: i64, rev: u64, text: []const u8) !void {
         _ = try self.appendJobEventLocked(job_id, kind, timestamp_ms, rev, text);
+    }
+
+    fn persistQuestionEventLocked(self: *Store, job_id: []const u8, timestamp_ms: i64, rev: u64, text: []const u8, choices: []const []const u8) !void {
+        if (choices.len == 0) {
+            _ = try self.appendJobEventLocked(job_id, .question, timestamp_ms, rev, text);
+            return;
+        }
+        _ = try self.appendOffsetRecordLocked(.{
+            .schema = schema_version,
+            .record = "job_event",
+            .id = job_id,
+            .kind = @tagName(EventKind.question),
+            .timestamp_ms = timestamp_ms,
+            .rev = rev,
+            .text = text,
+            .choices = choices,
+        });
     }
 
     fn appendJobEventLocked(self: *Store, job_id: []const u8, kind: EventKind, timestamp_ms: i64, rev: u64, text: []const u8) !?u64 {
@@ -3902,12 +4019,16 @@ pub const Store = struct {
             const ts = getInt(obj, "timestamp_ms") orelse 0;
             const rev: u64 = @intCast(getInt(obj, "rev") orelse 0);
             const text = getString(obj, "text") orelse "";
+            const choices = try parseOptionalChoices(self.allocator, obj, "choices");
+            errdefer freeOwnedStrings(self.allocator, choices);
             try j.events.ensureUnusedCapacity(self.allocator, 1);
+            const event_text = try self.allocator.dupe(u8, text);
             j.events.appendAssumeCapacity(.{
                 .kind = kind,
                 .timestamp_ms = ts,
                 .rev = rev,
-                .text = try self.allocator.dupe(u8, text),
+                .text = event_text,
+                .choices = choices,
                 .journal_offset = offset,
             });
             return;
@@ -4168,6 +4289,14 @@ pub const Store = struct {
         if (getBool(obj, "authorized")) |v| j.authorized = v;
         if (getString(obj, "waiting_reason")) |v| try replaceOwned(self.allocator, &j.waiting_reason, v);
         if (getString(obj, "blocker_text")) |v| try replaceOwned(self.allocator, &j.blocker_text, v);
+        if (obj.contains("question_choices")) {
+            const choices = try parseOptionalChoices(self.allocator, obj, "question_choices");
+            freeOwnedStrings(self.allocator, j.question_choices);
+            j.question_choices = choices;
+        }
+        if (j.state != .needs_you) {
+            clearOwnedStrings(self.allocator, &j.question_choices);
+        }
         if (getString(obj, "last_progress")) |v| try replaceOwned(self.allocator, &j.last_progress, v);
         if (getString(obj, "outcome")) |v| try replaceOwned(self.allocator, &j.outcome, v);
         if (getString(obj, "last_steer_text")) |v| try replaceOwned(self.allocator, &j.last_steer_text, v);
@@ -4180,6 +4309,28 @@ fn parseField(comptime T: type, allocator: Allocator, obj: std.json.ObjectMap, k
         error.OutOfMemory => error.OutOfMemory,
         else => error.CorruptDelegationStore,
     };
+}
+
+fn parseOptionalChoices(allocator: Allocator, obj: std.json.ObjectMap, key: []const u8) error{ OutOfMemory, CorruptDelegationStore }![][]u8 {
+    const val = obj.get(key) orelse return &.{};
+    if (val == .null) return &.{};
+    if (val != .array or val.array.items.len > max_question_choices) return error.CorruptDelegationStore;
+    if (val.array.items.len == 0) return &.{};
+    const out = try allocator.alloc([]u8, val.array.items.len);
+    var copied: usize = 0;
+    errdefer {
+        for (out[0..copied]) |item| allocator.free(item);
+        allocator.free(out);
+    }
+    for (val.array.items, out) |item, *dst| {
+        if (item != .string) return error.CorruptDelegationStore;
+        dst.* = sanitizeQuestionChoice(allocator, item.string) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidQuestionChoices => return error.CorruptDelegationStore,
+        };
+        copied += 1;
+    }
+    return out;
 }
 
 fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -5351,4 +5502,112 @@ test "store replays legacy journals with soak_ladder, loop_spec, hat_transition,
     const next_job = try replay.createJob(.{ .goal = "Fresh work after legacy replay" });
     defer next_job.deinit(allocator);
     try std.testing.expectEqualStrings("dlg_4", next_job.id);
+}
+
+test "question_with_choices persists and replays across journal reload, rejects stale WorkGuard, clears on answer, and preserves 1-arg questions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var j1_id: []u8 = undefined;
+    var j2_id: []u8 = undefined;
+    var stale_guard: WorkGuard = undefined;
+    {
+        var store = try Store.open(allocator, io, tmp.dir);
+        defer store.deinit();
+
+        const r1 = try store.createJob(.{ .title = "Plain question", .goal = "Ask without choices" });
+        j1_id = r1.id;
+        allocator.free(r1.title);
+
+        const r2 = try store.createJob(.{ .title = "Quick-pick question", .goal = "Ask with choices" });
+        j2_id = r2.id;
+        allocator.free(r2.title);
+
+        const c1 = (try store.claimNextQueued()).?;
+        defer c1.deinit(allocator);
+        try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(c1.id, c1.rev, .{ .question = "Proceed with plain question?" }));
+
+        const c2 = (try store.claimNextQueued()).?;
+        defer c2.deinit(allocator);
+
+        try std.testing.expectError(error.InvalidQuestionChoices, store.applyStepOutcome(c2.id, c2.rev, .{
+            .question_with_choices = .{ .text = "Choose?", .choices = &.{"   "} },
+        }));
+        try std.testing.expectError(error.InvalidQuestionChoices, store.applyStepOutcome(c2.id, c2.rev, .{
+            .question_with_choices = .{ .text = "Choose?", .choices = &.{"\x1b[31m\x1b[0m"} },
+        }));
+        const too_many = [_][]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "9" };
+        try std.testing.expectError(error.InvalidQuestionChoices, store.applyStepOutcome(c2.id, c2.rev, .{
+            .question_with_choices = .{ .text = "Choose?", .choices = &too_many },
+        }));
+        const too_long: [max_question_choice_bytes + 1]u8 = @splat('x');
+        try std.testing.expectError(error.InvalidQuestionChoices, store.applyStepOutcome(c2.id, c2.rev, .{
+            .question_with_choices = .{ .text = "Choose?", .choices = &.{&too_long} },
+        }));
+
+        try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(c2.id, c2.rev, .{
+            .question_with_choices = .{
+                .text = "Deploy strategy?",
+                .choices = &.{ "\x1b[31mCanary\x1b[0m", "Full\nrollout", "  Hold  " },
+            },
+        }));
+
+        store.closeCleanly();
+    }
+    defer allocator.free(j1_id);
+    defer allocator.free(j2_id);
+
+    {
+        var reopened = try Store.open(allocator, io, tmp.dir);
+        defer reopened.deinit();
+
+        var proj = try reopened.workProjection();
+        defer proj.deinit();
+        const e1 = proj.find(j1_id).?;
+        const e2 = proj.find(j2_id).?;
+        try std.testing.expectEqual(@as(usize, 0), e1.question_choices.len);
+        try std.testing.expectEqual(@as(usize, 3), e2.question_choices.len);
+        try std.testing.expectEqualStrings("Canary", e2.question_choices[0]);
+        try std.testing.expectEqualStrings("Full rollout", e2.question_choices[1]);
+        try std.testing.expectEqualStrings("Hold", e2.question_choices[2]);
+        stale_guard = e2.guard;
+
+        const tr2 = (try reopened.snapshotTranscript(j2_id)).?;
+        defer tr2.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 3), tr2.question_choices.len);
+        try std.testing.expectEqualStrings("Canary", tr2.question_choices[0]);
+        const last_ev = tr2.events[tr2.events.len - 1];
+        try std.testing.expectEqual(EventKind.question, last_ev.kind);
+        try std.testing.expectEqual(@as(usize, 3), last_ev.choices.len);
+
+        const pending = try reopened.pendingQuestions();
+        defer {
+            for (pending) |q| q.deinit(allocator);
+            allocator.free(pending);
+        }
+        try std.testing.expectEqual(@as(usize, 2), pending.len);
+
+        const receipt = try reopened.answerDecision(j2_id, e2.guard, e2.question_choices[0]);
+        defer receipt.deinit(allocator);
+        try std.testing.expectError(error.StaleWorkTarget, reopened.answerDecision(j2_id, stale_guard, "Hold"));
+
+        const after_tr = (try reopened.snapshotTranscript(j2_id)).?;
+        defer after_tr.deinit(allocator);
+        try std.testing.expectEqual(JobState.queued, after_tr.state);
+        try std.testing.expectEqual(@as(usize, 0), after_tr.question_choices.len);
+
+        reopened.closeCleanly();
+    }
+
+    {
+        var after_reload = try Store.open(allocator, io, tmp.dir);
+        defer after_reload.deinit();
+
+        const tr2 = (try after_reload.snapshotTranscript(j2_id)).?;
+        defer tr2.deinit(allocator);
+        try std.testing.expectEqual(JobState.queued, tr2.state);
+        try std.testing.expectEqual(@as(usize, 0), tr2.question_choices.len);
+    }
 }

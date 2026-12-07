@@ -89,6 +89,7 @@ pub const OverlayHitAction = union(enum) {
     start_steer,
     start_answer,
     mark_handled,
+    pick_choice: struct { index: usize, guard: store_mod.WorkGuard },
     wake_action: struct { action: side_rail.Action, guard: store_mod.WorkGuard },
 
     pub fn deinit(self: OverlayHitAction, allocator: Allocator) void {
@@ -969,7 +970,20 @@ fn writeWorkRow(allocator: Allocator, rows: [][]u8, index: usize, plain: []const
 }
 
 pub fn workActionLine(allocator: Allocator, actions: store_mod.WorkActions, tail: []const u8) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(allocator, " {s}{s}{s}{s}", .{
+    return workActionLineWithChoices(allocator, actions, 0, tail);
+}
+
+pub fn workActionLineWithChoices(allocator: Allocator, actions: store_mod.WorkActions, choice_count: usize, tail: []const u8) Allocator.Error![]u8 {
+    var pick_buf: [24]u8 = undefined;
+    const pick_hint: []const u8 = if (actions.answer and choice_count > 0)
+        (if (choice_count == 1)
+            "1 Pick · "
+        else
+            std.fmt.bufPrint(&pick_buf, "1-{d} Pick · ", .{@min(choice_count, store_mod.max_question_choices)}) catch "")
+    else
+        "";
+    return std.fmt.allocPrint(allocator, " {s}{s}{s}{s}{s}", .{
+        pick_hint,
         if (actions.answer) "a Answer · " else "",
         if (actions.steer) "s Steer · " else "",
         if (actions.handle) "d Handle · " else "",
@@ -1868,6 +1882,7 @@ pub fn renderWorkLenses(
 
     const wall_ms = wl.wall_ms orelse projection.captured_at_ms;
     var preview: std.ArrayList([]const u8) = .empty;
+    var preview_choice_rows: [store_mod.max_question_choices]?usize = @splat(null);
     if ((wide or dock > 0) and choice != null) {
         const entry = choice.?;
         if (try side_rail.subtitle(tmp, entry, wall_ms)) |detail| {
@@ -1875,6 +1890,13 @@ pub fn renderWorkLenses(
         }
         try appendContext(tmp, &preview, if (entry.obligation == .answer) "Decision" else "Context", preview_width);
         try appendContext(tmp, &preview, if (entry.context.len == 0) entry.title else entry.context, preview_width);
+        if (entry.obligation == .answer and entry.question_choices.len > 0) {
+            for (entry.question_choices, 0..) |option, opt_idx| {
+                if (opt_idx < store_mod.max_question_choices) preview_choice_rows[opt_idx] = preview.items.len;
+                const numbered = try std.fmt.allocPrint(tmp, "{d}. {s}", .{ opt_idx + 1, option });
+                try appendContext(tmp, &preview, numbered, preview_width);
+            }
+        }
         if (entry.evidence.len > 0) try appendContext(tmp, &preview, try std.fmt.allocPrint(tmp, "Recorded evidence: {s}", .{entry.evidence}), preview_width);
         if (entry.obligation != .answer) try appendContext(tmp, &preview, entry.next_action, preview_width);
         try preview.append(tmp, "");
@@ -1923,6 +1945,23 @@ pub fn renderWorkLenses(
             .end_col = split,
             .action = .{ .select_work_index = index },
         });
+        if (wide and wl.input_mode == .none and wl.tab != .recent) {
+            if (choice) |active_entry| {
+                if (active_entry.actions.answer and active_entry.question_choices.len > 0) {
+                    for (preview_choice_rows[0..@min(active_entry.question_choices.len, store_mod.max_question_choices)], 0..) |maybe_row, opt_idx| {
+                        if (maybe_row == offset and split + 3 < cols) {
+                            try hits.append(allocator, .{
+                                .row = header + offset,
+                                .start_col = split + 3,
+                                .end_col = cols,
+                                .action = .{ .pick_choice = .{ .index = opt_idx, .guard = active_entry.guard } },
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if (dock > 0) {
@@ -1948,7 +1987,8 @@ pub fn renderWorkLenses(
             cursor_col = @min(cols, codeshape.displayWidth(line) + 1);
         } else {
             const actions = if (choice) |entry| entry.actions else store_mod.WorkActions{};
-            const footer = try workActionLine(tmp, actions, "Enter open · p tab · Esc");
+            const choice_count = if (choice) |entry| entry.question_choices.len else 0;
+            const footer = try workActionLineWithChoices(tmp, actions, choice_count, "Enter open · p tab · Esc");
             try writeWorkRow(allocator, output, rows - 1, footer, cols, if (color) pal.inline_code else "");
         }
         const toast = try std.fmt.allocPrint(tmp, " {s}{s}", .{ wl.status_banner orelse "", if (can_undo and wl.input_mode == .none) " · u Undo" else "" });
@@ -2220,6 +2260,34 @@ fn renderWakeFooterButtons(
     out_rows[row] = rendered;
 }
 
+fn appendChoiceLines(
+    allocator: Allocator,
+    tmp: Allocator,
+    lines: *std.ArrayList([]u8),
+    choices: []const []const u8,
+    cols: usize,
+    color: bool,
+    line_map: ?*[store_mod.max_question_choices]?usize,
+) Allocator.Error!void {
+    const inner_width = @max(@as(usize, 1), cols -| 2);
+    for (choices, 0..) |choice, idx| {
+        if (line_map) |map| {
+            if (idx < store_mod.max_question_choices) map[idx] = lines.items.len;
+        }
+        const numbered = try std.fmt.allocPrint(tmp, "{d}. {s}", .{ idx + 1, choice });
+        const wrapped = try codeshape.formatLiteral(allocator, numbered, inner_width);
+        defer codeshape.freeRows(allocator, wrapped);
+        for (wrapped, 0..) |row, ri| {
+            if (color) {
+                const body_style = if (ri == 0) pal.number else pal.default_fg;
+                try lines.append(allocator, try std.fmt.allocPrint(allocator, "{s}│ {s}{s}{s}{s}", .{ pal.guide, ansi_reset, body_style, row, ansi_reset }));
+            } else {
+                try lines.append(allocator, try std.fmt.allocPrint(allocator, "│ {s}", .{row}));
+            }
+        }
+    }
+}
+
 pub fn renderTranscriptPeekOverlay(
     allocator: Allocator,
     maybe_tr: ?TranscriptSnapshot,
@@ -2354,6 +2422,7 @@ pub fn renderTranscriptPeekOverlay(
         for (lines.items) |l| allocator.free(l);
         lines.deinit(allocator);
     }
+    var choice_line_map: [store_mod.max_question_choices]?usize = @splat(null);
 
     if (maybe_tr) |tr| {
         if (tp.evidence_view) {
@@ -2433,7 +2502,7 @@ pub fn renderTranscriptPeekOverlay(
                 try lines.append(allocator, try allocator.dupe(u8, ""));
             }
 
-            for (tr.events) |ev| {
+            for (tr.events, 0..) |ev, ev_idx| {
                 const accent = switch (ev.kind) {
                     .request => pal.entity,
                     .question => pal.number,
@@ -2464,6 +2533,10 @@ pub fn renderTranscriptPeekOverlay(
                         "│ ",
                         pal.guide ++ "│ " ++ ansi_reset,
                     );
+                    if (ev.kind == .question and ev.choices.len > 0) {
+                        const is_active = tr.state == .needs_you and tp.work_entry != null and tp.work_entry.?.actions.answer and !tp.work_read_only and tp.input_mode == .none and (ev_idx + 1 == tp.work_entry.?.guard.decision_seq);
+                        try appendChoiceLines(allocator, tmp, &lines, ev.choices, safe_cols, color, if (is_active) &choice_line_map else null);
+                    }
                     try lines.append(allocator, try allocator.dupe(u8, ""));
                 } else {
                     const raw_entry = try formatTranscriptEventEntry(allocator, tmp, ev);
@@ -2508,6 +2581,10 @@ pub fn renderTranscriptPeekOverlay(
                     "│ ",
                     pal.guide ++ "│ " ++ ansi_reset,
                 );
+                if (tr.question_choices.len > 0) {
+                    const is_active = tr.state == .needs_you and tp.work_entry != null and tp.work_entry.?.actions.answer and !tp.work_read_only and tp.input_mode == .none;
+                    try appendChoiceLines(allocator, tmp, &lines, tr.question_choices, safe_cols, color, if (is_active) &choice_line_map else null);
+                }
                 try lines.append(allocator, try allocator.dupe(u8, ""));
             }
 
@@ -2544,11 +2621,27 @@ pub fn renderTranscriptPeekOverlay(
     }
 
     if (body_height > 0) {
+        const active_entry: ?store_mod.WorkEntry = if (!tp.work_read_only and tp.input_mode == .none and tp.work_entry != null and tp.work_entry.?.actions.answer) tp.work_entry.? else null;
         for (0..body_height) |off| {
             const l_idx = tp.scroll_top + off;
             if (l_idx >= lines.items.len) break;
             allocator.free(out_rows[body_start + off]);
             out_rows[body_start + off] = try padOrClipRow(allocator, lines.items[l_idx], safe_cols);
+            if (active_entry) |entry| {
+                if (!tp.evidence_view and entry.question_choices.len > 0) {
+                    for (choice_line_map[0..@min(entry.question_choices.len, store_mod.max_question_choices)], 0..) |maybe_line, opt_idx| {
+                        if (maybe_line == l_idx) {
+                            try hits.append(allocator, .{
+                                .row = body_start + off,
+                                .start_col = 0,
+                                .end_col = safe_cols,
+                                .action = .{ .pick_choice = .{ .index = opt_idx, .guard = entry.guard } },
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2576,7 +2669,8 @@ pub fn renderTranscriptPeekOverlay(
             if (tp.work_entry != null and (actions.run_now or actions.snooze or actions.cancel or actions.drop)) {
                 try renderWakeFooterButtons(allocator, tmp, out_rows, &hits, tp.work_entry.?, f_row, footer_rows, safe_cols);
             } else {
-                const footer = try workActionLine(allocator, actions, if (tp.evidence_view) "v Transcript · Esc back" else "v Evidence · Esc back");
+                const choice_count = if (tp.work_entry) |entry| entry.question_choices.len else 0;
+                const footer = try workActionLineWithChoices(allocator, actions, choice_count, if (tp.evidence_view) "v Transcript · Esc back" else "v Evidence · Esc back");
                 defer allocator.free(footer);
                 try writeWorkRow(allocator, out_rows, f_row, footer, safe_cols, if (color) pal.inline_code else "");
             }
@@ -3217,4 +3311,80 @@ test "formatWorkCueAt surfaces counts across need_you, running, waiting, queued,
     const stripped = try codeshape.stripAnsi(allocator, colored);
     defer allocator.free(stripped);
     try std.testing.expectEqualStrings(full, stripped);
+}
+
+test "Work list and inspector render numbered quick-pick choices with WorkGuard hits and footer hints" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const ref = try store.createJob(.{ .title = "Deploy choice", .goal = "Choose target" });
+    defer ref.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(claimed.id, claimed.rev, .{
+        .question_with_choices = .{
+            .text = "Deploy target?",
+            .choices = &.{ "Staging", "Production", "Cancel" },
+        },
+    });
+
+    var proj = try store.workProjection();
+    defer proj.deinit();
+    const entry = proj.find(ref.id).?;
+
+    var wl = WorkListState{};
+    defer wl.deinit(allocator);
+    const list_overlay = try renderWorkLenses(allocator, proj, &wl, &.{}, 18, 100, false, false, .{});
+    defer list_overlay.deinit(allocator);
+
+    const list_joined = try std.mem.join(allocator, "\n", list_overlay.rows);
+    defer allocator.free(list_joined);
+    try std.testing.expect(std.mem.indexOf(u8, list_joined, "1. Staging") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_joined, "2. Production") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_joined, "3. Cancel") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_joined, "1-3 Pick") != null);
+
+    var list_pick_hits: usize = 0;
+    for (list_overlay.hits) |hit| {
+        if (hit.action == .pick_choice) {
+            try std.testing.expectEqual(entry.guard, hit.action.pick_choice.guard);
+            list_pick_hits += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), list_pick_hits);
+
+    const tr = (try store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    var tp = TranscriptPeekState{
+        .delegation_id = try allocator.dupe(u8, ref.id),
+        .work_entry = entry,
+    };
+    defer tp.deinit(allocator);
+    const peek_overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 20, 80, false);
+    defer peek_overlay.deinit(allocator);
+
+    const peek_joined = try std.mem.join(allocator, "\n", peek_overlay.rows);
+    defer allocator.free(peek_joined);
+    try std.testing.expect(std.mem.indexOf(u8, peek_joined, "1. Staging") != null);
+    try std.testing.expect(std.mem.indexOf(u8, peek_joined, "2. Production") != null);
+    try std.testing.expect(std.mem.indexOf(u8, peek_joined, "3. Cancel") != null);
+    try std.testing.expect(std.mem.indexOf(u8, peek_joined, "1-3 Pick") != null);
+
+    var peek_pick_hits: usize = 0;
+    for (peek_overlay.hits) |hit| {
+        if (hit.action == .pick_choice) {
+            try std.testing.expectEqual(entry.guard, hit.action.pick_choice.guard);
+            peek_pick_hits += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), peek_pick_hits);
+
+    tp.work_read_only = true;
+    const ro_overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 20, 80, false);
+    defer ro_overlay.deinit(allocator);
+    for (ro_overlay.hits) |hit| {
+        try std.testing.expect(hit.action != .pick_choice);
+    }
 }

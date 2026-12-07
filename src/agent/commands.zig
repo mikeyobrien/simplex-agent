@@ -109,13 +109,27 @@ pub const Command = union(enum) {
     unknown: []const u8,
 };
 
+pub const SkillInvocationRestore = struct {
+    previous_model: ?[]u8 = null,
+    had_effort: bool = false,
+    previous_effort: ?ReasoningEffort = null,
+    previous_acp_effort: ?[]u8 = null,
+
+    pub fn deinit(self: SkillInvocationRestore, allocator: std.mem.Allocator) void {
+        if (self.previous_model) |m| allocator.free(m);
+        if (self.previous_acp_effort) |e| allocator.free(e);
+    }
+};
+
 pub const ExpandedPrompt = struct {
     display_text: []u8,
     model_text: []u8,
+    skill_restore: ?SkillInvocationRestore = null,
 
     pub fn deinit(self: ExpandedPrompt, allocator: std.mem.Allocator) void {
         allocator.free(self.display_text);
         allocator.free(self.model_text);
+        if (self.skill_restore) |restore| restore.deinit(allocator);
     }
 };
 
@@ -1168,12 +1182,123 @@ fn executeSkillCommand(
             };
             errdefer ctx.allocator.free(model_text);
             const display_text = try ctx.allocator.dupe(u8, raw_input);
+            errdefer ctx.allocator.free(display_text);
+            const skill_restore = try applySkillInvocationOverrides(ctx, skill);
             return .{ .prompt = .{
                 .display_text = display_text,
                 .model_text = model_text,
+                .skill_restore = skill_restore,
             } };
         },
     }
+}
+
+fn applySkillInvocationOverrides(
+    ctx: Context,
+    skill: skills_mod.Skill,
+) error{OutOfMemory}!?SkillInvocationRestore {
+    if (skill.model == null and skill.effort == null) return null;
+
+    var restore: SkillInvocationRestore = .{
+        .previous_effort = ctx.session.reasoning_effort,
+    };
+    errdefer restore.deinit(ctx.allocator);
+    if (ctx.session.acp) |acp| {
+        if (acp.effortName()) |eff| {
+            restore.previous_acp_effort = try ctx.allocator.dupe(u8, eff);
+        }
+    }
+
+    var target_effort: ?ReasoningEffort = null;
+    if (skill.effort) |raw_effort| {
+        switch (config_mod.parseEffortSetting(raw_effort)) {
+            .default => target_effort = config_mod.default_effort,
+            .level => |eff| target_effort = eff,
+            .invalid => {
+                try appendFormatted(
+                    ctx,
+                    "Skill \"{s}\" specifies invalid effort \"{s}\" (expected none, minimal, low, medium, high, or xhigh); keeping current effort.",
+                    .{ skill.name, raw_effort },
+                );
+            },
+        }
+    }
+
+    var changed = false;
+    model_done: {
+        if (skill.model) |raw_model| {
+            const resolved = try resolveProviderProfiles(ctx);
+            defer resolved.deinit(ctx.allocator);
+            if (parseModelSelection(raw_model, ctx.provider_name, resolved.profiles)) |model_ref| {
+                const qualified = try model_ref.allocQualified(ctx.allocator);
+                defer ctx.allocator.free(qualified);
+                if (ctx.set_model) |setter| {
+                    const active_before = try formatActiveModel(ctx.allocator, ctx.provider_name, ctx.model_name, resolved.profiles);
+                    errdefer ctx.allocator.free(active_before);
+                    const keep_previous = active_before.len > 0 and !std.mem.eql(u8, active_before, "no model");
+                    setter.call(model_ref) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => {
+                            ctx.allocator.free(active_before);
+                            const detail: ?[]const u8 = switch (err) {
+                                error.MissingRegion => "Set AWS_REGION, --region, or /config set region <region>.",
+                                error.MissingBaseUrl => "Set OPENAI_API_KEY, SIMPLEX_BASE_URL, or /config set base_url <url>.",
+                                error.NotLoggedIn => "Run /login first.",
+                                error.UnknownProviderProfile => "Define this alias under \"providers\" in ~/.simplex/config.json.",
+                                else => if (model_ref.provider == .agy and ctx.session.acp != null) ctx.session.acp.?.lastErrorMessage() else null,
+                            };
+                            if (detail) |message| {
+                                try appendFormatted(ctx, "Skill \"{s}\" could not use model \"{s}\": {s} ({s}); keeping current model.", .{ skill.name, qualified, @errorName(err), message });
+                            } else {
+                                try appendFormatted(ctx, "Skill \"{s}\" could not use model \"{s}\": {s}; keeping current model.", .{ skill.name, qualified, @errorName(err) });
+                            }
+                            break :model_done;
+                        },
+                    };
+                    if (keep_previous) {
+                        restore.previous_model = active_before;
+                    } else {
+                        ctx.allocator.free(active_before);
+                    }
+                    restore.had_effort = true;
+                    changed = true;
+                } else {
+                    try appendFormatted(ctx, "Skill \"{s}\" requested model \"{s}\" but model switching is unavailable; keeping current model.", .{ skill.name, qualified });
+                }
+            } else {
+                try appendFormatted(ctx, "Skill \"{s}\" specifies invalid model \"{s}\"; keeping current model.", .{ skill.name, raw_model });
+            }
+        }
+    }
+
+    if (target_effort) |eff| {
+        const label = eff.name();
+        ctx.session.reasoning_effort = eff;
+        if (ctx.session.use_acp) {
+            if (ctx.session.acp) |acp| {
+                try acp.setEffort(label);
+                const raw_active = acp.effortName() orelse label;
+                const active = if (ReasoningEffort.parse(raw_active)) |parsed_eff| parsed_eff.name() else raw_active;
+                ctx.app.setEffortLabel(active);
+                if (!std.mem.eql(u8, active, label)) {
+                    try appendFormatted(ctx, "Skill \"{s}\" requested effort \"{s}\" (agy ACP uses \"{s}\").", .{ skill.name, label, active });
+                }
+            } else {
+                ctx.app.setEffortLabel(label);
+            }
+        } else {
+            if (ctx.session.acp) |acp| try acp.setEffort(label);
+            ctx.app.setEffortLabel(label);
+        }
+        restore.had_effort = true;
+        changed = true;
+    }
+
+    if (!changed) {
+        restore.deinit(ctx.allocator);
+        return null;
+    }
+    return restore;
 }
 
 fn splitTargetAndRest(raw: []const u8) ?struct { target: []const u8, body: []const u8 } {
@@ -3274,4 +3399,135 @@ test "slash /provider, /model, /models, and global-only /config guard work with 
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "global") != null);
     _ = try tryExecute(ctx, "/config set --project api_key sk-evil");
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "global") != null);
+}
+
+test "slash /skill:<name> applies optional model and effort without mutating config and handles invalid values gracefully" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/.simplex/skills/custom");
+    try tmp.dir.createDirPath(io, "repo/.simplex/skills/bad-meta");
+    try tmp.dir.createDirPath(io, "repo/.simplex/skills/unavail");
+    try tmp.dir.createDirPath(io, "repo/.simplex/skills/plain");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.simplex/skills/custom/SKILL.md",
+        .data = "---\nname: custom\ndescription: Uses profile model and xhigh effort\nmodel: reef-qwen4/qwen4-35b-a3b\neffort: xhigh\n---\nInspect carefully.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.simplex/skills/bad-meta/SKILL.md",
+        .data = "---\nname: bad-meta\ndescription: Invalid model and effort\nmodel: bogus-provider/nonexistent\neffort: turbo\n---\nStill runs.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.simplex/skills/unavail/SKILL.md",
+        .data = "---\nname: unavail\ndescription: Unavailable model\nmodel: openai/fail-me\n---\nFallback body.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.simplex/skills/plain/SKILL.md",
+        .data = "---\nname: plain\ndescription: No overrides\n---\nPlain body.\n",
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
+    defer allocator.free(repo_dir);
+
+    const FakeCtl = struct {
+        set_calls: usize = 0,
+        config_calls: usize = 0,
+        last_model: [128]u8 = undefined,
+        last_model_len: usize = 0,
+        fn setModel(raw: *anyopaque, model: config_mod.ModelRef) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, model.model, "fail-me")) return error.MissingBaseUrl;
+            self.set_calls += 1;
+            const qualified = try model.allocQualified(std.testing.allocator);
+            defer std.testing.allocator.free(qualified);
+            @memcpy(self.last_model[0..qualified.len], qualified);
+            self.last_model_len = qualified.len;
+        }
+        fn setConfig(raw: *anyopaque, _: std.mem.Allocator, _: config_mod.Scope, _: []const u8, _: ?[]const u8) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.config_calls += 1;
+            return error.ShouldNotSaveConfig;
+        }
+    };
+
+    var ctl = FakeCtl{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.reasoning_effort = .low;
+
+    const profiles = [_]config_mod.ProviderProfile{.{
+        .alias = @constCast("reef-qwen4"),
+        .base_url = @constCast("https://reef.example/v1"),
+    }};
+
+    const ctx = Context{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "openai",
+        .model_name = "gpt-5.4",
+        .provider_profiles = &profiles,
+        .set_model = .{ .ctx = &ctl, .set = FakeCtl.setModel },
+        .set_config = .{ .ctx = &ctl, .set = FakeCtl.setConfig },
+        .io = io,
+        .skills_override = .{ .cwd = repo_dir },
+    };
+
+    switch (try tryExecute(ctx, "/skill:plain hello")) {
+        .prompt => |expanded| {
+            defer expanded.deinit(allocator);
+            try std.testing.expect(expanded.skill_restore == null);
+            try std.testing.expectEqual(@as(usize, 0), ctl.set_calls);
+            try std.testing.expectEqual(@as(?ReasoningEffort, .low), session.reasoning_effort);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    switch (try tryExecute(ctx, "/skill:custom check invariants")) {
+        .prompt => |expanded| {
+            defer expanded.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 1), ctl.set_calls);
+            try std.testing.expectEqual(@as(usize, 0), ctl.config_calls);
+            try std.testing.expectEqualStrings("reef-qwen4/qwen4-35b-a3b", ctl.last_model[0..ctl.last_model_len]);
+            try std.testing.expectEqual(@as(?ReasoningEffort, .max), session.reasoning_effort);
+            try std.testing.expect(expanded.skill_restore != null);
+            try std.testing.expectEqualStrings("openai/gpt-5.4", expanded.skill_restore.?.previous_model.?);
+            try std.testing.expectEqual(@as(?ReasoningEffort, .low), expanded.skill_restore.?.previous_effort);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    session.reasoning_effort = .medium;
+
+    switch (try tryExecute(ctx, "/skill:bad-meta run")) {
+        .prompt => |expanded| {
+            defer expanded.deinit(allocator);
+            try std.testing.expect(expanded.skill_restore == null);
+            try std.testing.expectEqual(@as(usize, 1), ctl.set_calls);
+            try std.testing.expectEqual(@as(usize, 0), ctl.config_calls);
+            try std.testing.expectEqual(@as(?ReasoningEffort, .medium), session.reasoning_effort);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "specifies invalid model") != null);
+
+    switch (try tryExecute(ctx, "/skill:unavail run")) {
+        .prompt => |expanded| {
+            defer expanded.deinit(allocator);
+            try std.testing.expect(expanded.skill_restore == null);
+            try std.testing.expectEqual(@as(usize, 1), ctl.set_calls);
+            try std.testing.expectEqual(@as(usize, 0), ctl.config_calls);
+            try std.testing.expectEqual(@as(?ReasoningEffort, .medium), session.reasoning_effort);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "could not use model") != null);
 }

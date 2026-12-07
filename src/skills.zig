@@ -60,6 +60,8 @@ pub const Skill = struct {
     license: ?[]u8 = null,
     compatibility: ?[]u8 = null,
     allowed_tools: ?[]u8 = null,
+    model: ?[]u8 = null,
+    effort: ?[]u8 = null,
     disable_model_invocation: bool = false,
     user_invocable: bool = true,
 
@@ -71,6 +73,8 @@ pub const Skill = struct {
         if (self.license) |v| allocator.free(v);
         if (self.compatibility) |v| allocator.free(v);
         if (self.allowed_tools) |v| allocator.free(v);
+        if (self.model) |v| allocator.free(v);
+        if (self.effort) |v| allocator.free(v);
     }
 };
 
@@ -106,6 +110,8 @@ pub const ParsedSkillDoc = struct {
     license: ?[]u8 = null,
     compatibility: ?[]u8 = null,
     allowed_tools: ?[]u8 = null,
+    model: ?[]u8 = null,
+    effort: ?[]u8 = null,
     disable_model_invocation: bool = false,
     user_invocable: bool = true,
     body_start: usize = 0,
@@ -116,6 +122,8 @@ pub const ParsedSkillDoc = struct {
         if (self.license) |v| allocator.free(v);
         if (self.compatibility) |v| allocator.free(v);
         if (self.allowed_tools) |v| allocator.free(v);
+        if (self.model) |v| allocator.free(v);
+        if (self.effort) |v| allocator.free(v);
     }
 };
 
@@ -520,6 +528,16 @@ pub fn parseFrontmatter(
                     if (raw_val.len > 0) {
                         try assignScalar(allocator, &result.license, unquoteYamlScalar(raw_val));
                     }
+                } else if (std.ascii.eqlIgnoreCase(key, "model")) {
+                    const val = std.mem.trim(u8, unquoteYamlScalar(raw_val), " \t");
+                    if (val.len > 0) {
+                        try assignScalar(allocator, &result.model, val);
+                    }
+                } else if (std.ascii.eqlIgnoreCase(key, "effort")) {
+                    const val = std.mem.trim(u8, unquoteYamlScalar(raw_val), " \t");
+                    if (val.len > 0) {
+                        try assignScalar(allocator, &result.effort, val);
+                    }
                 } else if (std.ascii.eqlIgnoreCase(key, "disable-model-invocation")) {
                     result.disable_model_invocation = std.ascii.eqlIgnoreCase(unquoteYamlScalar(raw_val), "true");
                 } else if (std.ascii.eqlIgnoreCase(key, "user-invocable")) {
@@ -662,6 +680,10 @@ fn loadDirectSkillDir(
     errdefer if (compat_copy) |v| allocator.free(v);
     const allowed_copy = if (parsed.allowed_tools) |v| try allocator.dupe(u8, v) else null;
     errdefer if (allowed_copy) |v| allocator.free(v);
+    const model_copy = if (parsed.model) |v| try allocator.dupe(u8, v) else null;
+    errdefer if (model_copy) |v| allocator.free(v);
+    const effort_copy = if (parsed.effort) |v| try allocator.dupe(u8, v) else null;
+    errdefer if (effort_copy) |v| allocator.free(v);
 
     const new_skill = Skill{
         .name = skill_name,
@@ -672,6 +694,8 @@ fn loadDirectSkillDir(
         .license = license_copy,
         .compatibility = compat_copy,
         .allowed_tools = allowed_copy,
+        .model = model_copy,
+        .effort = effort_copy,
         .disable_model_invocation = parsed.disable_model_invocation,
         .user_invocable = parsed.user_invocable,
     };
@@ -994,4 +1018,72 @@ test "discover merges .agents and .simplex across user, repo-root, nested-cwd, s
     const expanded_args = try expandInvocation(allocator, io, catalog.find("user-agents-only").?, "my-arg");
     defer allocator.free(expanded_args);
     try std.testing.expect(std.mem.indexOf(u8, expanded_args, "Agents body my-arg") != null);
+}
+
+test "parseFrontmatter and discover parse optional model and effort fields while leaving plain skills unchanged" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const with_both =
+        "---\n" ++
+        "name: deep-review\n" ++
+        "description: Review diffs carefully\n" ++
+        "model: agy/gemini-4-neon\n" ++
+        "effort: xhigh\n" ++
+        "---\n" ++
+        "Check invariants.\n";
+    const parsed_both = try parseFrontmatter(allocator, with_both);
+    defer parsed_both.deinit(allocator);
+    try std.testing.expectEqualStrings("agy/gemini-4-neon", parsed_both.model.?);
+    try std.testing.expectEqualStrings("xhigh", parsed_both.effort.?);
+
+    const quoted =
+        "---\n" ++
+        "name: fast-lint\n" ++
+        "description: Quick check\n" ++
+        "model: \"reef-qwen4/qwen4-35b-a3b\"\n" ++
+        "effort: 'low'\n" ++
+        "---\n" ++
+        "Lint body.\n";
+    const parsed_quoted = try parseFrontmatter(allocator, quoted);
+    defer parsed_quoted.deinit(allocator);
+    try std.testing.expectEqualStrings("reef-qwen4/qwen4-35b-a3b", parsed_quoted.model.?);
+    try std.testing.expectEqualStrings("low", parsed_quoted.effort.?);
+
+    const empty_fields =
+        "---\n" ++
+        "name: plain\n" ++
+        "description: Plain skill\n" ++
+        "model:   \n" ++
+        "effort: \"\"\n" ++
+        "---\n" ++
+        "Plain body.\n";
+    const parsed_empty = try parseFrontmatter(allocator, empty_fields);
+    defer parsed_empty.deinit(allocator);
+    try std.testing.expect(parsed_empty.model == null);
+    try std.testing.expect(parsed_empty.effort == null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/.simplex/skills/deep-review");
+    try tmp.dir.createDirPath(io, "repo/.simplex/skills/plain");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.simplex/skills/deep-review/SKILL.md", .data = with_both });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.simplex/skills/plain/SKILL.md", .data = "---\nname: plain\ndescription: No overrides\n---\nJust follow steps.\n" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
+    defer allocator.free(repo_dir);
+
+    const catalog = try discover(allocator, io, .{ .cwd = repo_dir });
+    defer catalog.deinit(allocator);
+
+    const deep = catalog.find("deep-review").?;
+    try std.testing.expectEqualStrings("agy/gemini-4-neon", deep.model.?);
+    try std.testing.expectEqualStrings("xhigh", deep.effort.?);
+
+    const plain = catalog.find("plain").?;
+    try std.testing.expect(plain.model == null);
+    try std.testing.expect(plain.effort == null);
 }

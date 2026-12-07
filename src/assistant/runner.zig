@@ -68,7 +68,7 @@ pub const foreground_system_prompt =
 pub const worker_system_prompt =
     "You are a Simplex background delegation worker. Work strictly within the authorized goal and any steering instructions. " ++
     "Use codemode (bash, readFile, writeFile, recall, mcp) to gather real evidence when needed. " ++
-    "Inside codemode you may call delegate.progress(message) to report concise milestones, delegate.split(tasks) when can_split is true to fan out independent subtasks, delegate.question(prompt) if user approval or a missing decision blocks progress, or delegate.finish(summary) when done. Optionally attach tool output blobs with delegate.finish(summary, { artifacts: [blobPath] }). " ++
+    "Inside codemode you may call delegate.progress(message) to report concise milestones, delegate.split(tasks) when can_split is true to fan out independent subtasks, delegate.question(prompt, opts?) if user approval or a missing decision blocks progress (optionally pass { choices: ['Option A', ...] } for up to 8 quick-pick options), or delegate.finish(summary) when done. Optionally attach tool output blobs with delegate.finish(summary, { artifacts: [blobPath] }). " ++
     "You can schedule an advisory follow-up with delegate.wake({goal, inMs}) or a fresh handoff with delegate.handoff({goal, refs, stateFile}). These inherit your lineage and cannot widen your boundary. " ++
     "If you do not call delegate.finish(summary) in codemode, your final plain-text reply finishes the delegation as its public summary. Never rely on text prefixes or JSON in prose to trigger actions. " ++
     "Never output private reasoning, raw provider payloads, or unfiltered terminal escapes; do not perform unauthorized edits.";
@@ -190,7 +190,7 @@ const WorkerActionState = struct {
 
     const OwnedStepOutcome = union(enum) {
         finish: struct { summary: []u8, artifacts: []const []const u8 },
-        question: []u8,
+        question: struct { text: []u8, choices: []const []const u8 },
         split: []OwnedChildSpec,
 
         fn deinit(self: OwnedStepOutcome, allocator: Allocator) void {
@@ -200,7 +200,11 @@ const WorkerActionState = struct {
                     for (result.artifacts) |artifact| allocator.free(artifact);
                     allocator.free(result.artifacts);
                 },
-                .question => |s| allocator.free(s),
+                .question => |q| {
+                    allocator.free(q.text);
+                    for (q.choices) |choice| allocator.free(choice);
+                    if (q.choices.len > 0) allocator.free(q.choices);
+                },
                 .split => |list| {
                     for (list) |item| item.deinit(allocator);
                     allocator.free(list);
@@ -301,14 +305,7 @@ const WorkerActionState = struct {
             return .{ .json = try allocator.dupe(u8, "{\"ok\":true}") };
         }
         if (std.mem.eql(u8, method, "finish")) return self.handleFinish(allocator, args);
-        if (std.mem.eql(u8, method, "question")) {
-            if (args.len < 1 or args[0] != .string or std.mem.trim(u8, args[0].string, " \t\r\n").len == 0) {
-                return delegateError(allocator, "delegate.question(prompt) requires a non-empty string", true);
-            }
-            if (self.terminal_outcome) |prev| prev.deinit(self.allocator);
-            self.terminal_outcome = .{ .question = try self.allocator.dupe(u8, args[0].string) };
-            return .{ .json = try allocator.dupe(u8, "{\"ok\":true,\"action\":\"question\"}") };
-        }
+        if (std.mem.eql(u8, method, "question")) return self.handleQuestion(allocator, args);
         if (std.mem.eql(u8, method, "split")) return self.handleSplit(allocator, args);
         if (std.mem.eql(u8, method, "wake") or std.mem.eql(u8, method, "handoff")) {
             if (self.terminal_outcome != null) return terminalActionError(allocator);
@@ -318,6 +315,58 @@ const WorkerActionState = struct {
             return self.assistant_runner.handleDelegateWakeControl(allocator, args, std.mem.eql(u8, method, "snooze"), self.source);
         }
         return self.assistant_runner.handleForegroundDelegateCall(allocator, method, args);
+    }
+
+    fn delegateQuestionChoicesError(allocator: Allocator) error{OutOfMemory}!DelegationCallResult {
+        return .{ .err = .{
+            .message = try allocator.dupe(u8, "delegate.question(prompt, { choices }) expects up to 8 non-empty choice strings (max 120 bytes each)"),
+            .is_type_error = true,
+        } };
+    }
+
+    fn handleQuestion(self: *WorkerActionState, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
+        if (args.len == 0 or args.len > 2 or args[0] != .string or std.mem.trim(u8, args[0].string, " \t\r\n").len == 0) {
+            return delegateError(allocator, "delegate.question(prompt) requires a non-empty string", true);
+        }
+        const raw_items = if (args.len > 1 and args[1] != .null) blk: {
+            const options = args[1];
+            if (options != .object) return delegateQuestionChoicesError(allocator);
+            const choices_val = options.object.get("choices") orelse break :blk &.{};
+            if (choices_val == .null) break :blk &.{};
+            if (choices_val != .array or choices_val.array.items.len > store_mod.max_question_choices) {
+                return delegateQuestionChoicesError(allocator);
+            }
+            break :blk choices_val.array.items;
+        } else &.{};
+
+        const copies: [][]const u8 = if (raw_items.len > 0) try self.allocator.alloc([]const u8, raw_items.len) else &.{};
+        var copied: usize = 0;
+        errdefer {
+            for (copies[0..copied]) |choice| self.allocator.free(choice);
+            if (copies.len > 0) self.allocator.free(copies);
+        }
+        for (raw_items, 0..) |item, i| {
+            if (item != .string) {
+                for (copies[0..copied]) |choice| self.allocator.free(choice);
+                if (copies.len > 0) self.allocator.free(copies);
+                return delegateQuestionChoicesError(allocator);
+            }
+            copies[i] = store_mod.sanitizeQuestionChoice(self.allocator, item.string) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidQuestionChoices => {
+                    for (copies[0..copied]) |choice| self.allocator.free(choice);
+                    if (copies.len > 0) self.allocator.free(copies);
+                    return delegateQuestionChoicesError(allocator);
+                },
+            };
+            copied += 1;
+        }
+        const text = try self.allocator.dupe(u8, args[0].string);
+        errdefer self.allocator.free(text);
+        const reply = try allocator.dupe(u8, "{\"ok\":true,\"action\":\"question\"}");
+        if (self.terminal_outcome) |prev| prev.deinit(self.allocator);
+        self.terminal_outcome = .{ .question = .{ .text = text, .choices = copies } };
+        return .{ .json = reply };
     }
 
     fn handleFinish(self: *WorkerActionState, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
@@ -2078,8 +2127,15 @@ pub const AssistantRunner = struct {
     fn applyOwnedWorkerOutcome(self: *AssistantRunner, snap: WorkSnapshot, ctx: *ToolContext, outcome: WorkerActionState.OwnedStepOutcome, cancelled: *const std.atomic.Value(bool)) !void {
         switch (outcome) {
             .finish => |result| try self.finishWithEvidence(snap, ctx, result.summary, result.artifacts, cancelled),
-            .question => |text| {
-                _ = try self.applyOutcome(snap.id, snap.rev, .{ .question = text });
+            .question => |q| {
+                _ = try self.applyOutcome(
+                    snap.id,
+                    snap.rev,
+                    if (q.choices.len > 0)
+                        .{ .question_with_choices = .{ .text = q.text, .choices = q.choices } }
+                    else
+                        .{ .question = q.text },
+                );
             },
             .split => |owned_specs| {
                 const specs = try self.allocator.alloc(ChildSpec, owned_specs.len);
@@ -4925,4 +4981,91 @@ test "runner fires delegation_ready, delegation_failed, and needs_you lifecycle 
     try std.testing.expectEqualStrings("needs_you", needs_parsed.value.object.get("event").?.string);
     try std.testing.expectEqualStrings(j_needs.id, needs_parsed.value.object.get("job_id").?.string);
     try std.testing.expectEqualStrings("Approve production rollout?", needs_parsed.value.object.get("prompt").?.string);
+}
+
+test "worker delegate.question supports optional choices[] validation via codemode and preserves 1-arg compatibility" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var runner = AssistantRunner.initInMemory(allocator, io, .{});
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{ .title = "Choices worker", .goal = "Ask with choices" });
+    defer ref.deinit(allocator);
+
+    const snap = (try runner.store.claimNextQueued()).?;
+    defer snap.deinit(allocator);
+
+    var state = WorkerActionState.init(&runner, snap);
+    defer state.deinit();
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    const invalid_cases = [_][]const u8{
+        "delegate.question('Pick?', 'not-an-object')",
+        "delegate.question('Pick?', { choices: ['   '] })",
+        "delegate.question('Pick?', { choices: ['\x1b[31m\x1b[0m'] })",
+        "delegate.question('Pick?', { choices: [123] })",
+        "delegate.question('Pick?', { choices: ['1','2','3','4','5','6','7','8','9'] })",
+        "delegate.question('Pick?', { choices: ['a'.repeat(121)] })",
+    };
+    for (invalid_cases) |script| {
+        const res = try codemode_mod.execute(allocator, io, script, .{
+            .cancelled = &cancelled,
+            .delegation = state.bridge(),
+        });
+        defer res.deinit(allocator);
+        try std.testing.expect(res.failed);
+        try std.testing.expect(state.terminal_outcome == null);
+    }
+
+    {
+        const res = try codemode_mod.execute(allocator, io, "delegate.question('Proceed?')", .{
+            .cancelled = &cancelled,
+            .delegation = state.bridge(),
+        });
+        defer res.deinit(allocator);
+        try std.testing.expect(!res.failed);
+        try std.testing.expectEqualStrings("Proceed?", state.terminal_outcome.?.question.text);
+        try std.testing.expectEqual(@as(usize, 0), state.terminal_outcome.?.question.choices.len);
+    }
+
+    {
+        const res = try codemode_mod.execute(
+            allocator,
+            io,
+            "delegate.question('Pick rollout?', { choices: ['\x1b[32mCanary\x1b[0m', 'Full rollout'] })",
+            .{ .cancelled = &cancelled, .delegation = state.bridge() },
+        );
+        defer res.deinit(allocator);
+        try std.testing.expect(!res.failed);
+        const q = state.terminal_outcome.?.question;
+        try std.testing.expectEqualStrings("Pick rollout?", q.text);
+        try std.testing.expectEqual(@as(usize, 2), q.choices.len);
+        try std.testing.expectEqualStrings("Canary", q.choices[0]);
+        try std.testing.expectEqualStrings("Full rollout", q.choices[1]);
+
+        _ = try runner.store.applyStepOutcome(snap.id, snap.rev, .{
+            .question_with_choices = .{ .text = q.text, .choices = q.choices },
+        });
+    }
+
+    {
+        const answer_res = try runner.handleForegroundDelegateCall(allocator, "answer", &.{
+            .{ .string = ref.id },
+            .{ .string = "Canary" },
+        });
+        defer switch (answer_res) {
+            .json => |b| allocator.free(b),
+            .err => |e| allocator.free(e.message),
+            .started => |s| {
+                allocator.free(s.json);
+                s.queued.deinit(allocator);
+            },
+        };
+        try std.testing.expect(answer_res == .err);
+    }
+
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.needs_you, tr.state);
+    try std.testing.expectEqual(@as(usize, 2), tr.question_choices.len);
 }

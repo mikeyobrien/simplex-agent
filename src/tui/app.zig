@@ -4275,6 +4275,26 @@ pub const App = struct {
                 const res = self.handleOverlayKey(window, .{ .char = 'd' }) catch return false;
                 return res.dirty;
             },
+            .pick_choice => |pick| {
+                const store = self.delegation_store orelse return false;
+                switch (self.overlay) {
+                    .transcript_peek => |*peek| {
+                        const res = self.submitQuickPickInspector(window, store, peek, pick.guard, pick.index) catch return false;
+                        return res.dirty;
+                    },
+                    .work_list => |*wl| {
+                        if (wl.input_mode != .none or wl.tab == .recent) return false;
+                        const projection = self.work_projection orelse return false;
+                        const choices = delegation_ui.buildWorkChoices(self.allocator, projection, wl.tab) catch return false;
+                        defer self.allocator.free(choices);
+                        const selected = delegation_ui.selectedChoice(choices, wl.mark().*) orelse return false;
+                        if (!std.meta.eql(choices[selected].guard, pick.guard)) return false;
+                        const res = self.submitQuickPickWorkList(store, wl, choices, selected, pick.index) catch return false;
+                        return res.dirty;
+                    },
+                    .none => return false,
+                }
+            },
         }
     }
 
@@ -4355,6 +4375,73 @@ pub const App = struct {
             try wl.setStatusBanner(self.allocator, message);
             _ = self.closeOverlay(window);
         } else try self.overlay.transcript_peek.setStatusBanner(self.allocator, message);
+    }
+
+    fn submitQuickPickWorkList(
+        self: *App,
+        store: *assistant_store_mod.Store,
+        wl: *delegation_ui.WorkListState,
+        choices: []const assistant_store_mod.WorkEntry,
+        selected_index: usize,
+        choice_index: usize,
+    ) error{OutOfMemory}!OverlayActionResult {
+        if (wl.tab == .recent or selected_index >= choices.len) return .{};
+        const entry = choices[selected_index];
+        if (!entry.actions.answer or choice_index >= entry.question_choices.len) return .{};
+        const allocator = self.allocator;
+        const picked_text = try allocator.dupe(u8, entry.question_choices[choice_index]);
+        defer allocator.free(picked_text);
+        const receipt = store.answerDecision(entry.id, entry.guard, picked_text) catch |err| {
+            const stale = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
+            if (stale) try self.refreshWorkProjection();
+            try wl.setStatusBanner(allocator, if (stale) "Target changed. Nothing sent. Review updated choices." else "Not sent.");
+            return self.workDirty(false);
+        };
+        defer receipt.deinit(allocator);
+        try self.advanceWork(wl, choices, selected_index);
+        const message = try std.fmt.allocPrint(allocator, "Answered #{d}", .{receipt.numeric_id});
+        defer allocator.free(message);
+        try wl.setStatusBanner(allocator, message);
+        return self.workDirty(true);
+    }
+
+    fn submitQuickPickInspector(
+        self: *App,
+        window: Window,
+        store: *assistant_store_mod.Store,
+        peek: *delegation_ui.TranscriptPeekState,
+        guard: assistant_store_mod.WorkGuard,
+        choice_index: usize,
+    ) error{OutOfMemory}!OverlayActionResult {
+        if (peek.work_read_only or peek.input_mode != .none) return .{};
+        const entry = peek.work_entry orelse return .{};
+        if (!std.meta.eql(entry.guard, guard) or !entry.actions.answer or choice_index >= entry.question_choices.len) {
+            return .{};
+        }
+        const allocator = self.allocator;
+        const picked_text = try allocator.dupe(u8, entry.question_choices[choice_index]);
+        defer allocator.free(picked_text);
+        const receipt = store.answerDecision(peek.delegation_id, guard, picked_text) catch |err| {
+            const stale = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
+            if (stale) {
+                try self.refreshWorkProjection();
+                peek.work_entry = if (self.work_projection) |projection| projection.find(peek.delegation_id) else null;
+            }
+            try peek.setStatusBanner(allocator, if (stale) "Target changed. Nothing sent. Review updated choices." else "Not sent.");
+            return self.workDirty(false);
+        };
+        defer receipt.deinit(allocator);
+        const formatted = try receipt.formatAlloc(allocator);
+        defer allocator.free(formatted);
+        try self.returnAfterInspectorMutation(window, receipt.id, formatted);
+        if (self.overlay == .transcript_peek) {
+            try self.refreshWorkProjection();
+            self.overlay.transcript_peek.work_entry = if (self.work_projection) |projection|
+                projection.find(self.overlay.transcript_peek.delegation_id)
+            else
+                null;
+        }
+        return self.workDirty(true);
     }
 
     fn handleWorkKey(self: *App, window: Window, store: *assistant_store_mod.Store, wl: *delegation_ui.WorkListState, key: OverlayKey) error{OutOfMemory}!OverlayActionResult {
@@ -4447,6 +4534,12 @@ pub const App = struct {
                     self.clearWorkUndo();
                     try wl.setStatusBanner(allocator, "Restored. No worker restarted.");
                     return self.workDirty(true);
+                },
+                '1'...'8' => {
+                    if (wl.tab == .recent) return .{};
+                    const index = selected orelse return .{};
+                    const choice_index: usize = byte - '1';
+                    return self.submitQuickPickWorkList(store, wl, choices, index, choice_index);
                 },
                 'a', 's', 'd' => {
                     if (wl.tab == .recent) return .{};
@@ -4617,6 +4710,14 @@ pub const App = struct {
                     else => {},
                 }
                 if (peek.work_read_only) return .{};
+                if (byte >= '1' and byte <= '8') {
+                    const viewed = peek.work_entry orelse return .{};
+                    const choice_index: usize = byte - '1';
+                    if (viewed.actions.answer and choice_index < viewed.question_choices.len) {
+                        return self.submitQuickPickInspector(window, store, peek, viewed.guard, choice_index);
+                    }
+                    return .{};
+                }
                 try self.refreshWorkProjection();
                 const projection = self.work_projection orelse return .{};
                 const entry = projection.find(peek.delegation_id) orelse return .{};
@@ -6772,4 +6873,68 @@ test "Rex file links track wrapped labels and wide Unicode display columns for c
     const kb_uri = app.takePendingFileOpen() orelse return error.TestUnexpectedResult;
     defer allocator.free(kb_uri);
     try std.testing.expectEqualStrings(uri, kb_uri);
+}
+
+test "Work inspector quick-pick answers via Store.answerDecision and rejects stale WorkGuard when question changes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const ref = try store.createJob(.{ .title = "Approval gate", .goal = "Decide next step" });
+    defer ref.deinit(allocator);
+    const c1 = (try store.claimNextQueued()).?;
+    defer c1.deinit(allocator);
+    _ = try store.applyStepOutcome(c1.id, c1.rev, .{
+        .question_with_choices = .{
+            .text = "Approve staging deploy?",
+            .choices = &.{ "Approve staging", "Abort" },
+        },
+    });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.delegation_store = &store;
+    const win: Window = .{ .rows = 24, .cols = 100 };
+
+    try std.testing.expect(try app.openTranscriptPeek(win, ref.id, false, null));
+
+    {
+        var proj = try store.workProjection();
+        defer proj.deinit();
+        const old_entry = proj.find(ref.id).?;
+        const r = try store.answerDecision(ref.id, old_entry.guard, "Abort");
+        defer r.deinit(allocator);
+        const c2 = (try store.claimNextQueued()).?;
+        defer c2.deinit(allocator);
+        _ = try store.applyStepOutcome(c2.id, c2.rev, .{
+            .question_with_choices = .{
+                .text = "Drop production database?",
+                .choices = &.{ "Delete DB", "Keep DB" },
+            },
+        });
+    }
+
+    const stale_res = try app.handleOverlayKey(win, .{ .char = '1' });
+    try std.testing.expect(stale_res.dirty);
+    try std.testing.expect(!stale_res.mutated_store);
+    {
+        const tr = (try store.snapshotTranscript(ref.id)).?;
+        defer tr.deinit(allocator);
+        try std.testing.expectEqual(assistant_store_mod.JobState.needs_you, tr.state);
+        try std.testing.expectEqualStrings("Drop production database?", tr.blocker_text);
+    }
+
+    const ok_res = try app.handleOverlayKey(win, .{ .char = '2' });
+    try std.testing.expect(ok_res.dirty);
+    try std.testing.expect(ok_res.mutated_store);
+    {
+        const tr = (try store.snapshotTranscript(ref.id)).?;
+        defer tr.deinit(allocator);
+        try std.testing.expectEqual(assistant_store_mod.JobState.queued, tr.state);
+        try std.testing.expectEqual(@as(usize, 0), tr.question_choices.len);
+        const last = tr.events[tr.events.len - 1];
+        try std.testing.expectEqual(assistant_store_mod.EventKind.answer, last.kind);
+        try std.testing.expectEqualStrings("Keep DB", last.text);
+    }
 }

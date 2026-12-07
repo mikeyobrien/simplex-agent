@@ -227,6 +227,7 @@ const Runtime = struct {
     overlay_paste: bool = false,
     shown_attention: std.AutoHashMapUnmanaged(u64, struct { rev: u64, seq: usize }) = .empty,
     attention_snapshot_version: ?u64 = null,
+    pending_skill_restore: ?commands_mod.SkillInvocationRestore = null,
 
     fn persistPromptHistory(self: *const Runtime, text: []const u8) void {
         const path = self.prompt_history_path orelse return;
@@ -555,12 +556,71 @@ const Runtime = struct {
         }
     }
 
+    fn deinitSkillRestore(self: *Runtime) void {
+        if (self.pending_skill_restore) |restore| {
+            restore.deinit(self.allocator);
+            self.pending_skill_restore = null;
+        }
+    }
+
+    fn restoreSkillSelection(self: *Runtime, slot: *?commands_mod.SkillInvocationRestore) error{OutOfMemory}!void {
+        const restore = slot.* orelse return;
+        slot.* = null;
+        defer restore.deinit(self.allocator);
+
+        if (restore.previous_model) |prev_model| {
+            const fresh = if (self.environ_map) |env|
+                (self.loadFreshConfigOrNull(env) catch null)
+            else
+                null;
+            defer if (fresh) |cfg| cfg.deinit(self.allocator);
+            const profiles: []const config_mod.ProviderProfile = if (fresh) |cfg|
+                cfg.provider_profiles
+            else if (self.loaded_config) |cfg|
+                cfg.provider_profiles
+            else
+                &.{};
+            if (config_mod.ModelRef.parseWithProfiles(prev_model, profiles)) |prev_ref| {
+                Runtime.setModelErased(self, prev_ref) catch {};
+            }
+        }
+        if (restore.had_effort) {
+            self.session.reasoning_effort = restore.previous_effort;
+            const target_label: ?[]const u8 = restore.previous_acp_effort orelse if (restore.previous_effort) |eff| eff.name() else null;
+            if (self.acp_client) |acp| {
+                if (target_label) |label| {
+                    acp.setEffort(label) catch {};
+                }
+            }
+            if (self.assistant_runner) |runner| {
+                if (!self.session.use_acp) runner.publishNativeEffort(self.session.reasoning_effort);
+            }
+            if (self.session.use_acp) {
+                if (self.acp_client) |acp| {
+                    self.app.setEffortLabel(acp.effortName() orelse target_label);
+                } else {
+                    self.app.setEffortLabel(target_label);
+                }
+            } else {
+                self.app.setEffortLabel(if (self.session.reasoning_effort) |eff| eff.name() else null);
+            }
+        }
+    }
+
+    fn pollWorkerCompletion(self: *Runtime) !bool {
+        const finished = try self.worker.pollCompletion(self.session, self.app);
+        if (finished) {
+            try self.restoreSkillSelection(&self.pending_skill_restore);
+        }
+        return finished;
+    }
+
     fn handleWake(self: *Runtime, outcome: *LoopOutcome) !void {
         if (self.assistant_runner) |runner| {
             runner.drainWake();
             if (self.app.refreshDelegations(self.nowMs())) outcome.dirty = true;
         }
-        if (try self.worker.pollCompletion(self.session, self.app)) {
+        if (try self.pollWorkerCompletion()) {
             try self.refreshPlacesFromDisk();
             const model_label = self.currentModelName();
             self.session.model_name = model_label;
@@ -824,7 +884,7 @@ const Runtime = struct {
             else => {},
         };
         if (self.worker.isAdvisoryTurn()) {
-            if (try self.worker.pollCompletion(self.session, self.app)) outcome.dirty = true;
+            if (try self.pollWorkerCompletion()) outcome.dirty = true;
             if (self.worker.isBusy()) return;
             return self.handleSubmitWithCommands(outcome);
         }
@@ -862,7 +922,7 @@ const Runtime = struct {
             return;
         }
 
-        _ = try self.worker.pollCompletion(self.session, self.app);
+        _ = try self.pollWorkerCompletion();
         try self.refreshUserProfile();
         const started = if (skill_expanded) |model_text|
             try self.worker.startWithPrompt(self.io, self.session, self.app, self.provider, raw_expanded, model_text)
@@ -888,9 +948,16 @@ const Runtime = struct {
                 defer self.allocator.free(draft);
                 try self.startDeepen(draft, outcome);
             },
-            .prompt => |expanded| {
+            .prompt => |expanded_const| {
+                var expanded = expanded_const;
                 defer expanded.deinit(self.allocator);
-                if (try self.blockIfUnconfigured(outcome)) return;
+                var skill_restore = expanded.skill_restore;
+                expanded.skill_restore = null;
+                errdefer if (skill_restore) |restore| restore.deinit(self.allocator);
+                if (try self.blockIfUnconfigured(outcome)) {
+                    try self.restoreSkillSelection(&skill_restore);
+                    return;
+                }
                 try self.refreshUserProfile();
                 if (try self.worker.startWithPrompt(
                     self.io,
@@ -900,8 +967,13 @@ const Runtime = struct {
                     expanded.display_text,
                     expanded.model_text,
                 )) {
+                    self.deinitSkillRestore();
+                    self.pending_skill_restore = skill_restore;
+                    skill_restore = null;
                     self.persistPromptHistory(expanded.display_text);
                     self.markTurnStarted(outcome);
+                } else {
+                    try self.restoreSkillSelection(&skill_restore);
                 }
             },
             .not_a_command => {
@@ -930,12 +1002,21 @@ const Runtime = struct {
                 if (prior.seq == seq and prior.rev == rev) continue;
             }
             if (!entry.report_pending and !(entry.obligation == .overdue_wake and self.attention_snapshot_version == null)) {
-                const notice = if (entry.obligation == .answer)
-                    try std.fmt.allocPrint(self.allocator, "Worker #{d} · {s} needs your decision:\n{s}\nReply in the composer: /answer #{d} <your decision>", .{ entry.numeric_id, entry.title, entry.context, entry.numeric_id })
-                else
-                    try std.fmt.allocPrint(self.allocator, "Work #{d} · {s} · {s}\n{s}\nPress Ctrl+W to inspect.", .{
-                        entry.numeric_id, entry.title, if (entry.obligation == .review) "ready for review" else if (entry.obligation != null or entry.guard.state == .needs_you) entry.guard.state.shortLabel() else "wake fired", entry.context,
-                    });
+                const notice = if (entry.obligation == .answer) blk: {
+                    if (entry.question_choices.len == 0) {
+                        break :blk try std.fmt.allocPrint(self.allocator, "Worker #{d} · {s} needs your decision:\n{s}\nReply in the composer: /answer #{d} <your decision>", .{ entry.numeric_id, entry.title, entry.context, entry.numeric_id });
+                    }
+                    var buf: std.ArrayList(u8) = .empty;
+                    errdefer buf.deinit(self.allocator);
+                    try buf.print(self.allocator, "Worker #{d} · {s} needs your decision:\n{s}", .{ entry.numeric_id, entry.title, entry.context });
+                    for (entry.question_choices, 0..) |choice, idx| {
+                        try buf.print(self.allocator, "\n  {d}. {s}", .{ idx + 1, choice });
+                    }
+                    try buf.print(self.allocator, "\nPress Ctrl+W to quick-pick or reply: /answer #{d} <your decision>", .{entry.numeric_id});
+                    break :blk try buf.toOwnedSlice(self.allocator);
+                } else try std.fmt.allocPrint(self.allocator, "Work #{d} · {s} · {s}\n{s}\nPress Ctrl+W to inspect.", .{
+                    entry.numeric_id, entry.title, if (entry.obligation == .review) "ready for review" else if (entry.obligation != null or entry.guard.state == .needs_you) entry.guard.state.shortLabel() else "wake fired", entry.context,
+                });
                 defer self.allocator.free(notice);
                 try self.app.appendNotice(notice);
                 outcome.dirty = true;
@@ -1114,6 +1195,11 @@ const Runtime = struct {
             self.app.clearPending();
             try self.app.appendNotice(msg);
             return null;
+        }
+        if (skill.model != null or skill.effort != null) {
+            const msg = try std.fmt.allocPrint(self.allocator, "Skill \"{s}\" specifies model/effort overrides; invoke when idle to apply them.", .{skill.name});
+            defer self.allocator.free(msg);
+            try self.app.appendNotice(msg);
         }
         return skills_mod.expandInvocation(self.allocator, self.io, skill, inv.args) catch return null;
     }
@@ -1459,6 +1545,13 @@ fn runHeadlessPrompt(
                 defer catalog.deinit(allocator);
                 if (catalog.find(inv.name)) |skill| {
                     if (skill.user_invocable) {
+                        if (skill.effort) |raw_effort| {
+                            switch (config_mod.parseEffortSetting(raw_effort)) {
+                                .default => session.reasoning_effort = config_mod.default_effort,
+                                .level => |eff| session.reasoning_effort = eff,
+                                .invalid => {},
+                            }
+                        }
                         expanded_skill = try skills_mod.expandInvocation(allocator, io, skill, inv.args);
                     }
                 }
@@ -2486,6 +2579,7 @@ pub fn main(init: std.process.Init) !u8 {
         };
         defer runtime.shown_attention.deinit(allocator);
         defer runtime.deepen.deinit(allocator);
+        defer runtime.deinitSkillRestore();
 
         try runInteractiveLoop(&runtime, &terminal);
     }
@@ -5398,4 +5492,79 @@ test "UserProfilePrompt hot-reloads USER.md only on change for Native and ACP wi
     try std.testing.expect(try up.sync(allocator, io, &session, &acp));
     try std.testing.expectEqualStrings("BASE_NATIVE", session.system_prompt.?);
     try std.testing.expectEqualStrings("BASE_ACP", acp.system_prompt_append.?);
+}
+
+test "Runtime /skill:<name> applies frontmatter effort for that invocation and restores previous effort on completion" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/.simplex/skills/deep-audit");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.simplex/skills/deep-audit/SKILL.md",
+        .data = "---\nname: deep-audit\ndescription: High effort audit\neffort: xhigh\n---\nVerify every boundary condition.\n",
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
+    defer allocator.free(repo_dir);
+
+    const CaptureEffortProvider = struct {
+        seen_effort: ?provider_mod.ReasoningEffort = null,
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+        fn complete(ptr: *anyopaque, alloc: std.mem.Allocator, _: std.Io, req: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.seen_effort = req.reasoning_effort;
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, "deep audit done"),
+            };
+        }
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var provider_impl = CaptureEffortProvider{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.reasoning_effort = .low;
+    app.setEffortLabel("low");
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider_impl.chatProvider(),
+        .skills_override = .{ .cwd = repo_dir },
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 12, .cols = 60 },
+        .last_spinner_ms = 0,
+    };
+    defer runtime.deinitSkillRestore();
+
+    _ = app.addPendingSlice("/skill:deep-audit inspect main.zig");
+    _ = try runtime.handleEvent(.submit);
+    try std.testing.expectEqual(@as(?provider_mod.ReasoningEffort, .max), session.reasoning_effort);
+
+    while (worker.isBusy()) {
+        _ = try runtime.handleEvent(.wake);
+        std.Thread.yield() catch {};
+    }
+    _ = try runtime.handleEvent(.wake);
+
+    try std.testing.expectEqual(@as(?provider_mod.ReasoningEffort, .max), provider_impl.seen_effort);
+    try std.testing.expectEqual(@as(?provider_mod.ReasoningEffort, .low), session.reasoning_effort);
+    try std.testing.expectEqualStrings("deep audit done", app.copyLatest().?);
 }
