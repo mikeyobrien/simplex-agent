@@ -6664,10 +6664,10 @@ test "UserProfilePrompt hot-reloads USER.md only on change for Native and ACP wi
     try std.testing.expect(!(try up.sync(allocator, io, &session, &acp)));
     try std.testing.expectEqual(v1_ptr, session.system_prompt.?.ptr);
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "USER.md", .data = "Updated preference: target linux-amd64 and use Zig 0.17.\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "USER.md", .data = "Updated preference: buildbox is at 192.0.2.10 and use Zig 0.17.\n" });
     try std.testing.expect(try up.sync(allocator, io, &session, &acp));
-    try std.testing.expect(std.mem.indexOf(u8, session.system_prompt.?, "Updated preference: target linux-amd64") != null);
-    try std.testing.expect(std.mem.indexOf(u8, acp.system_prompt_append.?, "Updated preference: target linux-amd64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, session.system_prompt.?, "Updated preference: buildbox is at 192.0.2.10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, acp.system_prompt_append.?, "Updated preference: buildbox is at 192.0.2.10") != null);
 
     try tmp.dir.deleteFile(io, "USER.md");
     try std.testing.expect(try up.sync(allocator, io, &session, &acp));

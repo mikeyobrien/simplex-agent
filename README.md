@@ -166,7 +166,8 @@ A draft can hold up to eight images and 20 MiB total. The transcript shows attac
 | `/show-tools [true\|false]` | Show or hide nested codemode tool cards (hidden by default); omit the value to toggle |
 | `/mcp` | Inspect, refresh, list tools on, or stop lazy MCP servers |
 | `/recall <query>` | Search past workspace sessions from the local journal |
-| `/hotspots`, `/stats [session\|project\|global]` | View workspace activity and read-only session telemetry |
+| `/stats [session\|project\|global]` | View read-only session telemetry |
+| `/hooks` | Show effective global lifecycle hooks and warn if workspace hooks were ignored |
 | `/learn [prompt]` | Create or update a reusable skill; omit the prompt to distill recent work |
 | `/skills`, `/skill:<name> [prompt]` | List discovered skills or invoke one directly |
 | `/config`, `/status`, `/clear`, `/help` | Manage settings, inspect session state, start fresh, or list commands |

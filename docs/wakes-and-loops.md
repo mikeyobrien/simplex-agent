@@ -1,6 +1,6 @@
 # Scheduled Wakes, Fresh-Context Handoffs, Backpressure Gates & Hat Loops
 
-**Status:** Shipped (v1 in-process scheduler, v2 OS-triggered wakes via `simplex-agent wake --due` / `install-timer`, deterministic backpressure gates, and Ralph Hat Loops sharing one backward-compatible schema).
+**Status:** Shipped for scheduled wakes, zero-token watch probes, fresh-context handoffs, deterministic backpressure gates, and OS wake timers (`simplex-agent wake --due` / `install-timer`). Note: in `v0.3.0` (BL4), Ralph Hat Loops (`loop_presets.zig`, `ralph_import.zig`, `/loop`, `delegate.loop`, `delegate.emit`) and tiered soak ladders were removed to keep the harness lean; `src/assistant/store.zig` continues to replay legacy `delegations.jsonl` records containing `loop_spec`, `hat_transition`, or `soak_ladder` cleanly without error.
 
 Simplex Assistant already separates the live foreground conversation from background delegated workers (`src/assistant/store.zig`, `src/assistant/runner.zig`), pins per-worker `(model, effort)` and isolation boundaries (`src/assistant/isolation.zig`, `src/assistant/tool_context.zig`), and surfaces active work in the Option D left Work rail (`src/tui/side_rail.zig`).
 
