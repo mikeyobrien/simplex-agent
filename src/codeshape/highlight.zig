@@ -155,8 +155,8 @@ pub const Osc8Kind = enum {
     close,
 };
 
-pub fn classifyOsc8(seq: []const u8) Osc8Kind {
-    if (!std.mem.startsWith(u8, seq, "\x1b]8;")) return .none;
+pub fn extractOsc8Uri(seq: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, seq, "\x1b]8;")) return null;
     const without_prefix = seq[4..];
     const body = if (std.mem.endsWith(u8, without_prefix, "\x1b\\"))
         without_prefix[0 .. without_prefix.len - 2]
@@ -164,8 +164,13 @@ pub fn classifyOsc8(seq: []const u8) Osc8Kind {
         without_prefix[0 .. without_prefix.len - 1]
     else
         without_prefix;
-    const sep = std.mem.indexOfScalar(u8, body, ';') orelse return .none;
-    return if (body[sep + 1 ..].len == 0) .close else .open;
+    const sep = std.mem.indexOfScalar(u8, body, ';') orelse return null;
+    return body[sep + 1 ..];
+}
+
+pub fn classifyOsc8(seq: []const u8) Osc8Kind {
+    const uri = extractOsc8Uri(seq) orelse return .none;
+    return if (uri.len == 0) .close else .open;
 }
 
 pub const RowScan = struct {
@@ -1190,9 +1195,14 @@ pub const Autolink = struct {
 pub fn matchAutolink(text: []const u8, start: usize) ?Autolink {
     if (start >= text.len or text[start] != '<') return null;
     const inner = text[start + 1 ..];
-    if (!std.mem.startsWith(u8, inner, "http://") and !std.mem.startsWith(u8, inner, "https://")) return null;
+    const min_len: usize = if (std.mem.startsWith(u8, inner, "https://"))
+        9
+    else if (std.mem.startsWith(u8, inner, "http://") or std.mem.startsWith(u8, inner, "file://"))
+        8
+    else
+        return null;
     const close = std.mem.indexOfAny(u8, inner, "> \t\r\n") orelse return null;
-    if (inner[close] != '>' or close <= 8) return null;
+    if (inner[close] != '>' or close < min_len) return null;
     return .{
         .url_start = start + 1,
         .url_end = start + 1 + close,
@@ -1319,13 +1329,16 @@ fn appendHyperlink(
 
 fn matchUrl(text: []const u8, start: usize) ?usize {
     const rest = text[start..];
-    if (!std.mem.startsWith(u8, rest, "http://") and !std.mem.startsWith(u8, rest, "https://")) {
+    const min_len: usize = if (std.mem.startsWith(u8, rest, "https://"))
+        9
+    else if (std.mem.startsWith(u8, rest, "http://") or std.mem.startsWith(u8, rest, "file://"))
+        8
+    else
         return null;
-    }
     var end = start;
     while (end < text.len and !std.ascii.isWhitespace(text[end]) and text[end] != ')' and text[end] != '>' and text[end] != ']') : (end += 1) {}
-    while (end > start + 8 and (text[end - 1] == '.' or text[end - 1] == ',' or text[end - 1] == ';' or text[end - 1] == ':' or text[end - 1] == '!' or text[end - 1] == '?')) : (end -= 1) {}
-    return if (end > start + 8) end else null;
+    while (end > start + min_len and (text[end - 1] == '.' or text[end - 1] == ',' or text[end - 1] == ';' or text[end - 1] == ':' or text[end - 1] == '!' or text[end - 1] == '?')) : (end -= 1) {}
+    return if (end >= start + min_len) end else null;
 }
 
 fn matchQuotedString(text: []const u8, start: usize) ?usize {

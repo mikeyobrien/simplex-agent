@@ -12,6 +12,7 @@ const places_mod = @import("../assistant/places.zig");
 const scroll_mod = @import("scroll.zig");
 const slash_menu = @import("slash_menu.zig");
 const tool_card_mod = @import("tool_card.zig");
+const rex_mod = @import("../rex.zig");
 
 const Composer = composer_mod.Composer;
 const PromptHistory = composer_mod.PromptHistory;
@@ -157,6 +158,47 @@ pub const PendingInputs = struct {
     handoffs: usize = 0,
 };
 
+pub const FileLinkAnchor = struct {
+    entry_index: usize,
+    occurrence_index: usize,
+
+    pub fn eql(self: FileLinkAnchor, other: FileLinkAnchor) bool {
+        return self.entry_index == other.entry_index and self.occurrence_index == other.occurrence_index;
+    }
+};
+
+pub const RenderedFileLinkSpan = struct {
+    rendered_row: usize,
+    start_col: usize,
+    end_col: usize,
+    entry_index: usize,
+    occurrence_index: usize,
+    raw_uri: []u8,
+    line: ?usize = null,
+
+    pub fn deinit(self: RenderedFileLinkSpan, allocator: std.mem.Allocator) void {
+        allocator.free(self.raw_uri);
+    }
+
+    pub fn contains(self: RenderedFileLinkSpan, rendered_row: usize, col: usize) bool {
+        return self.rendered_row == rendered_row and col >= self.start_col and col < self.end_col;
+    }
+
+    pub fn anchor(self: RenderedFileLinkSpan) FileLinkAnchor {
+        return .{ .entry_index = self.entry_index, .occurrence_index = self.occurrence_index };
+    }
+};
+
+const PendingFileLinkPress = struct {
+    anchor: FileLinkAnchor,
+    rendered_row: usize,
+    press_col: usize,
+    layout_version: u64,
+    rendered_width: usize,
+    first_visible_row: usize,
+    window: Window,
+};
+
 pub const FrameStateKey = struct {
     version: u64,
     meta_revision: u64,
@@ -175,6 +217,8 @@ pub const FrameStateKey = struct {
     work_store_version: u64 = 0,
     overlay_revision: u64 = 0,
     focused_link: ?delegation_ui.LinkAnchor = null,
+    focused_file_link: ?FileLinkAnchor = null,
+    rex_file_links_active: bool = false,
 };
 
 pub const FrameGeometry = struct {
@@ -375,6 +419,14 @@ pub const App = struct {
     delegation_store: ?*assistant_store_mod.Store = null,
     rendered_links: std.ArrayList(delegation_ui.RenderedLinkSpan) = .empty,
     focused_link: ?delegation_ui.LinkAnchor = null,
+    rendered_file_links: std.ArrayList(RenderedFileLinkSpan) = .empty,
+    focused_file_link: ?FileLinkAnchor = null,
+    pending_file_link_press: ?PendingFileLinkPress = null,
+    pending_open_file_uri: ?[]u8 = null,
+    rex_file_links_active: bool = false,
+    rex_io: ?std.Io = null,
+    rex_workspace_root: ?[]u8 = null,
+    saw_file_uri: bool = false,
     overlay: delegation_ui.Overlay = .none,
     rendered_overlay: ?delegation_ui.RenderedOverlay = null,
     rail: side_rail.State = .{},
@@ -412,6 +464,9 @@ pub const App = struct {
         self.clearRenderedRows();
         self.rendered_rows.deinit(self.allocator);
         self.rendered_links.deinit(self.allocator);
+        self.rendered_file_links.deinit(self.allocator);
+        if (self.pending_open_file_uri) |uri| self.allocator.free(uri);
+        if (self.rex_workspace_root) |ws| self.allocator.free(ws);
         self.overlay.deinit(self.allocator);
         if (self.rendered_overlay) |ro| ro.deinit(self.allocator);
         if (self.work_return) |*state| state.deinit(self.allocator);
@@ -458,6 +513,60 @@ pub const App = struct {
 
     pub fn pendingText(self: *const App) []const u8 {
         return self.composer.text();
+    }
+
+    pub fn setRexFileLinks(
+        self: *App,
+        io: ?std.Io,
+        workspace_root: ?[]const u8,
+        active: bool,
+    ) error{OutOfMemory}!void {
+        const ws_changed = if (self.rex_workspace_root) |existing|
+            if (workspace_root) |next| !std.mem.eql(u8, existing, next) else true
+        else
+            workspace_root != null;
+        if (ws_changed) {
+            if (self.rex_workspace_root) |old| self.allocator.free(old);
+            self.rex_workspace_root = if (workspace_root) |next| try self.allocator.dupe(u8, next) else null;
+        }
+        self.rex_io = io;
+        const effective_active = active and io != null and self.rex_workspace_root != null;
+        if (self.rex_file_links_active != effective_active or (effective_active and ws_changed)) {
+            self.rex_file_links_active = effective_active;
+            self.pending_file_link_press = null;
+            if (!effective_active) {
+                self.focused_file_link = null;
+            }
+            self.needs_full_layout = true;
+            self.version += 1;
+        }
+    }
+
+    pub fn takePendingFileOpen(self: *App) ?[]u8 {
+        const uri = self.pending_open_file_uri orelse return null;
+        self.pending_open_file_uri = null;
+        return uri;
+    }
+
+    pub fn hasFileUriCandidate(self: *const App) bool {
+        return self.saw_file_uri;
+    }
+
+    fn queueFileOpen(self: *App, raw_uri: []const u8) error{OutOfMemory}!void {
+        const copy = try self.allocator.dupe(u8, raw_uri);
+        if (self.pending_open_file_uri) |old| self.allocator.free(old);
+        self.pending_open_file_uri = copy;
+    }
+
+    fn invalidatePendingFilePress(self: *App) void {
+        self.pending_file_link_press = null;
+    }
+
+    fn fileLinkSpanAt(self: *const App, rendered_row: usize, col: usize) ?RenderedFileLinkSpan {
+        for (self.rendered_file_links.items) |span| {
+            if (span.contains(rendered_row, col)) return span;
+        }
+        return null;
     }
 
     pub fn setColor(self: *App, enabled: bool) void {
@@ -705,6 +814,8 @@ pub const App = struct {
             .work_store_version = self.work_cue_revision,
             .overlay_revision = self.overlay_revision,
             .focused_link = self.focused_link,
+            .focused_file_link = self.focused_file_link,
+            .rex_file_links_active = self.rex_file_links_active,
         };
     }
 
@@ -762,6 +873,7 @@ pub const App = struct {
         if (stale_controls) return true;
 
         if (self.overlay.isActive()) {
+            self.invalidatePendingFilePress();
             self.rail.resizing = false;
             self.rail.resize_dragged = false;
             if (action != .press) return false;
@@ -844,6 +956,7 @@ pub const App = struct {
         const chat_col = col -| offset;
         switch (action) {
             .press => {
+                self.invalidatePendingFilePress();
                 const layout = self.layoutFor(window);
                 if (layout.drawer_start) |start| {
                     if (row >= start and row < start + side_rail.drawer_rows) {
@@ -877,12 +990,26 @@ pub const App = struct {
                                 .entry_index = span.entry_index,
                                 .occurrence_index = span.occurrence_index,
                             };
+                            self.focused_file_link = null;
                             _ = self.openTranscriptPeek(window, id_copy, false, anchor) catch return false;
                             return true;
                         }
                     }
+                    if (self.rex_file_links_active) {
+                        if (self.fileLinkSpanAt(rendered_index, chat_col)) |file_span| {
+                            self.pending_file_link_press = .{
+                                .anchor = file_span.anchor(),
+                                .rendered_row = rendered_index,
+                                .press_col = chat_col,
+                                .layout_version = self.rendered_version,
+                                .rendered_width = self.rendered_width,
+                                .first_visible_row = self.firstVisibleRow(layout.history_rows),
+                                .window = window,
+                            };
+                        }
+                    }
                 }
-                if (self.activity != .idle) return false;
+                if (self.activity != .idle) return self.pending_file_link_press != null;
                 const rendered_index = clicked_index orelse return self.clearSelection();
                 const target = &self.rendered_rows.items[rendered_index];
                 const entry_index = target.entry_index orelse return self.clearSelection();
@@ -902,6 +1029,7 @@ pub const App = struct {
                 return true;
             },
             .drag => {
+                self.invalidatePendingFilePress();
                 var sel = self.selection orelse return false;
                 if (!sel.dragging) return false;
                 const rendered_index = self.renderedIndexAt(window, row) orelse return false;
@@ -918,33 +1046,64 @@ pub const App = struct {
                 return true;
             },
             .release => {
-                var sel = self.selection orelse return false;
-                if (!sel.dragging) return false;
-                if (self.renderedIndexAt(window, row)) |rendered_index| {
-                    const target = &self.rendered_rows.items[rendered_index];
-                    if (target.entry_index == sel.entry_index) {
-                        const plain_cols = displayWidth(target.plain);
-                        sel.focus_row = rendered_index;
-                        sel.focus_col = if (plain_cols > 0) @min(chat_col, plain_cols - 1) else 0;
-                    }
-                }
-                sel.dragging = false;
-                self.selection = sel;
+                const pending_press = self.pending_file_link_press;
+                self.pending_file_link_press = null;
 
-                if (sel.isCollapsed()) {
-                    self.selection = null;
-                    return true;
-                }
-                const excerpt = self.extractSelectedExcerpt(self.allocator) catch null;
-                if (excerpt) |text| {
-                    defer self.allocator.free(text);
-                    if (text.len == 0) {
-                        self.selection = null;
+                var selection_changed = false;
+                var collapsed_or_none = true;
+                if (self.selection) |active_sel| {
+                    if (active_sel.dragging) {
+                        var sel = active_sel;
+                        if (self.renderedIndexAt(window, row)) |rendered_index| {
+                            const target = &self.rendered_rows.items[rendered_index];
+                            if (target.entry_index == sel.entry_index) {
+                                const plain_cols = displayWidth(target.plain);
+                                sel.focus_row = rendered_index;
+                                sel.focus_col = if (plain_cols > 0) @min(chat_col, plain_cols - 1) else 0;
+                            }
+                        }
+                        sel.dragging = false;
+                        self.selection = sel;
+                        selection_changed = true;
+
+                        if (sel.isCollapsed()) {
+                            self.selection = null;
+                        } else {
+                            collapsed_or_none = false;
+                            const excerpt = self.extractSelectedExcerpt(self.allocator) catch null;
+                            if (excerpt) |text| {
+                                defer self.allocator.free(text);
+                                if (text.len == 0) {
+                                    self.selection = null;
+                                }
+                            } else {
+                                self.selection = null;
+                            }
+                        }
                     }
-                } else {
-                    self.selection = null;
                 }
-                return true;
+
+                if (collapsed_or_none and self.rex_file_links_active and col >= offset) {
+                    if (pending_press) |press| {
+                        const layout = self.layoutFor(window);
+                        const not_stale = press.window.eql(window) and
+                            press.rendered_width == self.rendered_width and
+                            press.layout_version == self.rendered_version and
+                            press.first_visible_row == self.firstVisibleRow(layout.history_rows);
+                        if (not_stale) {
+                            if (self.renderedIndexAt(window, row)) |rendered_index| {
+                                if (self.fileLinkSpanAt(rendered_index, chat_col)) |release_span| {
+                                    if (release_span.anchor().eql(press.anchor)) {
+                                        self.queueFileOpen(release_span.raw_uri) catch return selection_changed;
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                return selection_changed;
             },
         }
     }
@@ -1056,6 +1215,7 @@ pub const App = struct {
             self.rendered_width != safe_width or
             self.rendered_entry_count > self.entries.items.len;
 
+        self.invalidatePendingFilePress();
         if (full_rebuild) {
             if (self.rendered_width != safe_width or measure_changed) {
                 self.selection = null;
@@ -1075,6 +1235,11 @@ pub const App = struct {
         while (entry_index < self.entries.items.len) : (entry_index += 1) {
             const entry = &self.entries.items[entry_index];
             if (!self.entryVisible(entry)) continue;
+            if ((entry.kind == .assistant_prose or entry.kind == .user_prose) and !self.saw_file_uri) {
+                if (rex_mod.containsIgnoreCase(entry.text, "file://")) {
+                    self.saw_file_uri = true;
+                }
+            }
 
             const prev_is_tool = self.rendered_rows.items.len > 0 and blk: {
                 const last_entry_idx = self.rendered_rows.items[self.rendered_rows.items.len - 1].entry_index orelse break :blk false;
@@ -1135,13 +1300,20 @@ pub const App = struct {
             }
 
             try self.rendered_rows.ensureUnusedCapacity(self.allocator, composed.len);
+            const process_rex_files = self.rex_file_links_active and
+                self.rex_io != null and
+                self.rex_workspace_root != null and
+                (entry.kind == .assistant_prose or entry.kind == .user_prose);
+            var rex_state: RexFileRowState = .{};
+            defer rex_state.deinit(self.allocator);
+
             if (maybe_prep) |prep| {
                 var active_occ: ?usize = null;
                 var next_occ: usize = 0;
                 var active_unavail: bool = false;
                 for (composed) |row| {
                     const row_idx = self.rendered_rows.items.len;
-                    const fin = try delegation_ui.finalizeLinkRow(
+                    var fin = try delegation_ui.finalizeLinkRow(
                         self.allocator,
                         row.text,
                         row.plain,
@@ -1157,6 +1329,16 @@ pub const App = struct {
                     );
                     self.allocator.free(row.text);
                     self.allocator.free(row.plain);
+                    if (process_rex_files) {
+                        const rewritten = try self.processRexFileLinksRow(
+                            fin.text,
+                            entry_index,
+                            row_idx,
+                            &rex_state,
+                        );
+                        self.allocator.free(fin.text);
+                        fin.text = rewritten;
+                    }
                     self.rendered_rows.appendAssumeCapacity(.{
                         .text = fin.text,
                         .plain = fin.plain,
@@ -1186,10 +1368,21 @@ pub const App = struct {
                 var image_row: usize = 0;
                 var next_image: usize = 0;
                 for (composed, 0..) |row, row_index| {
+                    const rendered_row_idx = self.rendered_rows.items.len;
                     const preview = if (row_index == image_row) self.nextInlineImage(entry, safe_width, &next_image, &image_row) else null;
+                    var final_text = row.text;
+                    if (process_rex_files) {
+                        final_text = try self.processRexFileLinksRow(
+                            row.text,
+                            entry_index,
+                            rendered_row_idx,
+                            &rex_state,
+                        );
+                        self.allocator.free(row.text);
+                    }
                     self.rendered_rows.appendAssumeCapacity(.{
                         .inline_image = preview,
-                        .text = row.text,
+                        .text = final_text,
                         .plain = row.plain,
                         .entry_index = entry_index,
                     });
@@ -1203,10 +1396,193 @@ pub const App = struct {
             self.allocator.free(composed);
         }
 
+        if (self.focused_file_link) |focused| {
+            var still_present = false;
+            for (self.rendered_file_links.items) |span| {
+                if (span.anchor().eql(focused)) {
+                    still_present = true;
+                    break;
+                }
+            }
+            if (!still_present) self.focused_file_link = null;
+        }
         self.rendered_entry_count = self.entries.items.len;
         self.rendered_width = safe_width;
         self.rendered_version = self.version;
         self.needs_full_layout = false;
+    }
+
+    const RexFileRowState = struct {
+        next_occurrence: usize = 0,
+        continued_uri: ?[]u8 = null,
+        continued_occurrence: usize = 0,
+
+        fn deinit(self: *RexFileRowState, allocator: std.mem.Allocator) void {
+            if (self.continued_uri) |uri| allocator.free(uri);
+            self.continued_uri = null;
+        }
+    };
+
+    fn processRexFileLinksRow(
+        self: *App,
+        styled_in: []const u8,
+        entry_index: usize,
+        rendered_row: usize,
+        state: *RexFileRowState,
+    ) error{OutOfMemory}![]u8 {
+        if (std.mem.indexOf(u8, styled_in, "\x1b]8;") == null) {
+            state.deinit(self.allocator);
+            return self.allocator.dupe(u8, styled_in);
+        }
+
+        const io = self.rex_io orelse return self.allocator.dupe(u8, styled_in);
+        const workspace_root = self.rex_workspace_root orelse return self.allocator.dupe(u8, styled_in);
+
+        const ActiveFileSpan = struct {
+            start_col: usize,
+            occurrence: usize,
+            uri: []const u8,
+            line: ?usize,
+            focused: bool,
+            last_was_no_underline: bool = false,
+        };
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.allocator);
+        try out.ensureTotalCapacity(self.allocator, styled_in.len);
+
+        var col: usize = 0;
+        var saw_non_space = false;
+        var active: ?ActiveFileSpan = null;
+        var next_continued_uri: ?[]u8 = null;
+        errdefer if (next_continued_uri) |u| self.allocator.free(u);
+        var next_continued_occ: usize = 0;
+
+        var index: usize = 0;
+        while (index < styled_in.len) {
+            const esc_len = codeshape.escapeSequenceLen(styled_in, index);
+            if (esc_len > 0) {
+                const seq = styled_in[index .. index + esc_len];
+                switch (codeshape.classifyOsc8(seq)) {
+                    .open => {
+                        const uri = codeshape.extractOsc8Uri(seq) orelse "";
+                        const validated = rex_mod.validateWorkspaceFileUri(self.allocator, io, workspace_root, uri) catch null;
+                        if (validated) |target| {
+                            defer target.deinit(self.allocator);
+                            const occ: usize = blk: {
+                                if (!saw_non_space) {
+                                    if (state.continued_uri) |prev_uri| {
+                                        if (std.mem.eql(u8, prev_uri, uri)) {
+                                            const reused = state.continued_occurrence;
+                                            state.deinit(self.allocator);
+                                            break :blk reused;
+                                        }
+                                    }
+                                }
+                                state.deinit(self.allocator);
+                                const fresh = state.next_occurrence;
+                                state.next_occurrence += 1;
+                                break :blk fresh;
+                            };
+                            const is_focused = if (self.focused_file_link) |focused|
+                                focused.eql(.{ .entry_index = entry_index, .occurrence_index = occ })
+                            else
+                                false;
+                            active = .{
+                                .start_col = col,
+                                .occurrence = occ,
+                                .uri = uri,
+                                .line = target.line,
+                                .focused = is_focused,
+                            };
+                            if (is_focused and self.color) {
+                                try out.appendSlice(self.allocator, "\x1b[7;1m");
+                            }
+                            index += esc_len;
+                            continue;
+                        }
+                        try out.appendSlice(self.allocator, seq);
+                        index += esc_len;
+                        continue;
+                    },
+                    .close => {
+                        if (active) |span| {
+                            if (col > span.start_col) {
+                                try self.rendered_file_links.append(self.allocator, .{
+                                    .rendered_row = rendered_row,
+                                    .start_col = span.start_col,
+                                    .end_col = col,
+                                    .entry_index = entry_index,
+                                    .occurrence_index = span.occurrence,
+                                    .raw_uri = try self.allocator.dupe(u8, span.uri),
+                                    .line = span.line,
+                                });
+                            }
+                            if (span.focused and self.color) {
+                                try out.appendSlice(self.allocator, "\x1b[0m");
+                            }
+                            const rest = styled_in[index + esc_len ..];
+                            if (!span.last_was_no_underline and std.mem.startsWith(u8, rest, "\x1b[0m")) {
+                                if (next_continued_uri) |old| self.allocator.free(old);
+                                next_continued_uri = try self.allocator.dupe(u8, span.uri);
+                                next_continued_occ = span.occurrence;
+                            }
+                            active = null;
+                            index += esc_len;
+                            continue;
+                        }
+                        try out.appendSlice(self.allocator, seq);
+                        index += esc_len;
+                        continue;
+                    },
+                    .none => {
+                        if (active) |*span| {
+                            if (std.mem.eql(u8, seq, codeshape.palette.no_underline)) {
+                                span.last_was_no_underline = true;
+                            }
+                            if (!span.focused) {
+                                try out.appendSlice(self.allocator, seq);
+                            }
+                        } else {
+                            try out.appendSlice(self.allocator, seq);
+                        }
+                        index += esc_len;
+                        continue;
+                    },
+                }
+            }
+
+            const g = codeshape.nextGrapheme(styled_in, index);
+            const slice = styled_in[index .. index + g.len];
+            if (slice.len != 1 or slice[0] != ' ') {
+                saw_non_space = true;
+            }
+            try out.appendSlice(self.allocator, slice);
+            col += g.width;
+            index += g.len;
+        }
+
+        if (active) |span| {
+            if (col > span.start_col) {
+                try self.rendered_file_links.append(self.allocator, .{
+                    .rendered_row = rendered_row,
+                    .start_col = span.start_col,
+                    .end_col = col,
+                    .entry_index = entry_index,
+                    .occurrence_index = span.occurrence,
+                    .raw_uri = try self.allocator.dupe(u8, span.uri),
+                    .line = span.line,
+                });
+            }
+            if (span.focused and self.color) {
+                try out.appendSlice(self.allocator, "\x1b[0m");
+            }
+        }
+
+        state.deinit(self.allocator);
+        state.continued_uri = next_continued_uri;
+        state.continued_occurrence = next_continued_occ;
+        return out.toOwnedSlice(self.allocator);
     }
 
     fn formatEntry(self: *App, entry_index: usize, entry: *Entry, width: usize) error{OutOfMemory}![][]u8 {
@@ -1542,6 +1918,7 @@ pub const App = struct {
     }
 
     pub fn resize(self: *App, old_window: Window, new_window: Window) void {
+        self.invalidatePendingFilePress();
         const anchor = self.captureViewportAnchor(old_window);
         if (self.drawer_open and self.layoutFor(new_window).drawer_start == null) {
             self.drawer_open = false;
@@ -1571,6 +1948,7 @@ pub const App = struct {
     }
 
     pub fn scrollBy(self: *App, window: Window, delta: isize) bool {
+        self.invalidatePendingFilePress();
         self.last_window = window;
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
@@ -1578,6 +1956,7 @@ pub const App = struct {
     }
 
     pub fn smoothScrollBy(self: *App, window: Window, delta: isize) bool {
+        self.invalidatePendingFilePress();
         self.last_window = window;
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
@@ -1593,6 +1972,7 @@ pub const App = struct {
     }
 
     pub fn scrollToBottom(self: *App, window: Window) bool {
+        self.invalidatePendingFilePress();
         self.last_window = window;
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
@@ -1600,6 +1980,7 @@ pub const App = struct {
     }
 
     pub fn scrollToTop(self: *App, window: Window) bool {
+        self.invalidatePendingFilePress();
         self.last_window = window;
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
@@ -1612,6 +1993,7 @@ pub const App = struct {
 
     pub fn stepScroll(self: *App, window: Window) bool {
         if (!self.scroll.isAnimating()) return false;
+        self.invalidatePendingFilePress();
         self.last_window = window;
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
@@ -2813,6 +3195,13 @@ pub const App = struct {
             const popped_link = self.rendered_links.pop().?;
             popped_link.deinit(self.allocator);
         }
+        while (self.rendered_file_links.items.len > 0) {
+            const last_link = self.rendered_file_links.items[self.rendered_file_links.items.len - 1];
+            if (last_link.entry_index < entry_index) break;
+            const popped_link = self.rendered_file_links.pop().?;
+            popped_link.deinit(self.allocator);
+        }
+        self.invalidatePendingFilePress();
         self.rendered_entry_count = @min(self.rendered_entry_count, entry_index);
     }
 
@@ -2824,6 +3213,9 @@ pub const App = struct {
         self.rendered_rows.clearRetainingCapacity();
         for (self.rendered_links.items) |link| link.deinit(self.allocator);
         self.rendered_links.clearRetainingCapacity();
+        for (self.rendered_file_links.items) |link| link.deinit(self.allocator);
+        self.rendered_file_links.clearRetainingCapacity();
+        self.invalidatePendingFilePress();
     }
 
     fn renderedIndexAt(self: *const App, window: Window, viewport_row: usize) ?usize {
@@ -2977,7 +3369,16 @@ pub const App = struct {
     }
 
     pub fn hasFocusedLink(self: *const App) bool {
-        return self.focused_link != null;
+        return self.focused_link != null or self.focused_file_link != null;
+    }
+
+    pub fn clearFocusedLinkState(self: *App) bool {
+        if (!self.hasFocusedLink()) return false;
+        self.focused_link = null;
+        self.focused_file_link = null;
+        self.needs_full_layout = true;
+        self.version += 1;
+        return true;
     }
 
     fn clearWorkUndo(self: *App) void {
@@ -3541,30 +3942,82 @@ pub const App = struct {
     pub fn cycleFocusedLink(self: *App, window: Window, forward: bool) bool {
         if (self.overlay.isActive()) return false;
         self.prepareLayout(window.cols) catch {};
-        if (self.rendered_links.items.len == 0) return false;
+        if (self.rendered_links.items.len == 0 and self.rendered_file_links.items.len == 0) return false;
 
-        var unique: std.ArrayList(delegation_ui.LinkAnchor) = .empty;
+        const FocusItem = struct {
+            target: union(enum) {
+                delegation: delegation_ui.LinkAnchor,
+                file: FileLinkAnchor,
+            },
+            first_row: usize,
+            first_col: usize,
+
+            fn sameTarget(a: @This(), b: @This()) bool {
+                return switch (a.target) {
+                    .delegation => |da| switch (b.target) {
+                        .delegation => |db| da.eql(db),
+                        .file => false,
+                    },
+                    .file => |fa| switch (b.target) {
+                        .file => |fb| fa.eql(fb),
+                        .delegation => false,
+                    },
+                };
+            }
+
+            fn lessThan(_: void, a: @This(), b: @This()) bool {
+                if (a.first_row != b.first_row) return a.first_row < b.first_row;
+                return a.first_col < b.first_col;
+            }
+        };
+
+        var unique: std.ArrayList(FocusItem) = .empty;
         defer unique.deinit(self.allocator);
+
         for (self.rendered_links.items) |span| {
-            const a = delegation_ui.LinkAnchor{
-                .entry_index = span.entry_index,
-                .occurrence_index = span.occurrence_index,
+            const item: FocusItem = .{
+                .target = .{ .delegation = .{ .entry_index = span.entry_index, .occurrence_index = span.occurrence_index } },
+                .first_row = span.rendered_row,
+                .first_col = span.start_col,
             };
             var dup = false;
             for (unique.items) |existing| {
-                if (existing.eql(a)) {
+                if (existing.sameTarget(item)) {
                     dup = true;
                     break;
                 }
             }
-            if (!dup) unique.append(self.allocator, a) catch return false;
+            if (!dup) unique.append(self.allocator, item) catch return false;
+        }
+        for (self.rendered_file_links.items) |span| {
+            const item: FocusItem = .{
+                .target = .{ .file = span.anchor() },
+                .first_row = span.rendered_row,
+                .first_col = span.start_col,
+            };
+            var dup = false;
+            for (unique.items) |existing| {
+                if (existing.sameTarget(item)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) unique.append(self.allocator, item) catch return false;
         }
         if (unique.items.len == 0) return false;
+        std.mem.sort(FocusItem, unique.items, {}, FocusItem.lessThan);
 
-        const next_idx: usize = if (self.focused_link) |cur| blk: {
+        const cur_item: ?FocusItem = if (self.focused_link) |cur|
+            .{ .target = .{ .delegation = cur }, .first_row = 0, .first_col = 0 }
+        else if (self.focused_file_link) |cur|
+            .{ .target = .{ .file = cur }, .first_row = 0, .first_col = 0 }
+        else
+            null;
+
+        const next_idx: usize = if (cur_item) |cur| blk: {
             var pos: ?usize = null;
             for (unique.items, 0..) |u, idx| {
-                if (u.eql(cur)) {
+                if (u.sameTarget(cur)) {
                     pos = idx;
                     break;
                 }
@@ -3575,21 +4028,43 @@ pub const App = struct {
             break :blk if (forward) 0 else unique.items.len - 1;
         } else if (forward) 0 else unique.items.len - 1;
 
-        self.focused_link = unique.items[next_idx];
+        switch (unique.items[next_idx].target) {
+            .delegation => |a| {
+                self.focused_link = a;
+                self.focused_file_link = null;
+            },
+            .file => |a| {
+                self.focused_file_link = a;
+                self.focused_link = null;
+            },
+        }
         self.needs_full_layout = true;
         self.version += 1;
         self.prepareLayout(window.cols) catch {};
 
         const layout = self.layoutFor(window);
         const first = self.firstVisibleRow(layout.history_rows);
-        for (self.rendered_links.items) |span| {
-            if (span.entry_index == self.focused_link.?.entry_index and span.occurrence_index == self.focused_link.?.occurrence_index) {
-                if (span.rendered_row < first or span.rendered_row >= first + layout.history_rows) {
-                    const max_scroll = self.rendered_rows.items.len -| layout.history_rows;
-                    const target = @min(span.rendered_row -| (layout.history_rows / 2), max_scroll);
-                    self.scroll = .{ .manual = .{ .top = target, .target = target } };
+        const target_row: ?usize = blk: {
+            if (self.focused_link) |focused| {
+                for (self.rendered_links.items) |span| {
+                    if (span.entry_index == focused.entry_index and span.occurrence_index == focused.occurrence_index) {
+                        break :blk span.rendered_row;
+                    }
                 }
-                break;
+            } else if (self.focused_file_link) |focused| {
+                for (self.rendered_file_links.items) |span| {
+                    if (span.anchor().eql(focused)) {
+                        break :blk span.rendered_row;
+                    }
+                }
+            }
+            break :blk null;
+        };
+        if (target_row) |row_idx| {
+            if (row_idx < first or row_idx >= first + layout.history_rows) {
+                const max_scroll = self.rendered_rows.items.len -| layout.history_rows;
+                const target = @min(row_idx -| (layout.history_rows / 2), max_scroll);
+                self.scroll = .{ .manual = .{ .top = target, .target = target } };
             }
         }
         return true;
@@ -3597,15 +4072,25 @@ pub const App = struct {
 
     pub fn openFocusedLink(self: *App, window: Window) error{OutOfMemory}!bool {
         if (self.overlay.isActive()) return false;
-        const focused = self.focused_link orelse return false;
         try self.prepareLayout(window.cols);
-        for (self.rendered_links.items) |span| {
-            if (span.entry_index == focused.entry_index and span.occurrence_index == focused.occurrence_index) {
-                const id_copy = try self.allocator.dupe(u8, span.delegation_id);
-                defer self.allocator.free(id_copy);
-                const anchor = self.captureChatReturnAnchorForLink(window, span.entry_index, span.occurrence_index, span.rendered_row);
-                _ = try self.openTranscriptPeek(window, id_copy, false, anchor);
-                return true;
+        if (self.focused_link) |focused| {
+            for (self.rendered_links.items) |span| {
+                if (span.entry_index == focused.entry_index and span.occurrence_index == focused.occurrence_index) {
+                    const id_copy = try self.allocator.dupe(u8, span.delegation_id);
+                    defer self.allocator.free(id_copy);
+                    const anchor = self.captureChatReturnAnchorForLink(window, span.entry_index, span.occurrence_index, span.rendered_row);
+                    _ = try self.openTranscriptPeek(window, id_copy, false, anchor);
+                    return true;
+                }
+            }
+        }
+        if (self.focused_file_link) |focused| {
+            if (!self.rex_file_links_active) return false;
+            for (self.rendered_file_links.items) |span| {
+                if (span.anchor().eql(focused)) {
+                    try self.queueFileOpen(span.raw_uri);
+                    return true;
+                }
             }
         }
         return false;
@@ -6105,4 +6590,163 @@ test "narrow-screen work_row refreshes live counts and title across delegation l
     try std.testing.expect(app.refreshDelegations(10_000));
     try std.testing.expect(app.work_row_text == null);
     try std.testing.expectEqual(@as(?usize, null), app.layoutFor(narrow).work_row);
+}
+
+test "Rex file links suppress OSC 8 only on eligible workspace files while preserving web links and non-Rex OSC 8" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.zig", .data = "pub fn main() void {}\n" });
+
+    var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ws_path = ws_buf[0..try tmp.dir.realPath(io, &ws_buf)];
+    const msg = try std.fmt.allocPrint(
+        allocator,
+        "Check [main.zig](file://{s}/main.zig#L12) and [docs](https://example.com/docs) and [missing](file://{s}/nope.zig).",
+        .{ ws_path, ws_path },
+    );
+    defer allocator.free(msg);
+
+    const window: Window = .{ .rows = 24, .cols = 80 };
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    try app.appendEntry(.assistant_prose, msg);
+    try app.prepareLayout(window.cols);
+
+    try std.testing.expectEqual(@as(usize, 0), app.rendered_file_links.items.len);
+    var saw_non_rex_file = false;
+    var saw_non_rex_web = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.indexOf(u8, row.text, "\x1b]8;;file://") != null) saw_non_rex_file = true;
+        if (std.mem.indexOf(u8, row.text, "\x1b]8;;https://example.com/docs\x1b\\") != null) saw_non_rex_web = true;
+    }
+    try std.testing.expect(saw_non_rex_file);
+    try std.testing.expect(saw_non_rex_web);
+
+    try app.setRexFileLinks(io, ws_path, true);
+    try app.prepareLayout(window.cols);
+
+    try std.testing.expectEqual(@as(usize, 1), app.rendered_file_links.items.len);
+    const span = app.rendered_file_links.items[0];
+    try std.testing.expectEqual(@as(?usize, 12), span.line);
+
+    const eligible_osc = try std.fmt.allocPrint(allocator, "\x1b]8;;file://{s}/main.zig#L12\x1b\\", .{ws_path});
+    defer allocator.free(eligible_osc);
+    var saw_rex_web = false;
+    var docs_row_idx: ?usize = null;
+    var docs_col: usize = 0;
+    for (app.rendered_rows.items, 0..) |row, r_idx| {
+        try std.testing.expect(std.mem.indexOf(u8, row.text, eligible_osc) == null);
+        if (std.mem.indexOf(u8, row.text, "\x1b]8;;https://example.com/docs\x1b\\") != null) {
+            saw_rex_web = true;
+            if (std.mem.indexOf(u8, row.plain, "docs")) |pos| {
+                docs_row_idx = r_idx;
+                docs_col = displayWidth(row.plain[0..pos]);
+            }
+        }
+    }
+    try std.testing.expect(saw_rex_web);
+    const layout = app.layoutFor(window);
+    const vrow = layout.first_message_row + docs_row_idx.?;
+    const docs_pos = docs_col;
+    _ = app.handleMouse(window, .press, vrow, docs_pos);
+    _ = app.handleMouse(window, .release, vrow, docs_pos);
+    try std.testing.expect(app.takePendingFileOpen() == null);
+}
+
+test "Rex file links track wrapped labels and wide Unicode display columns for click vs drag, scroll, resize, and keyboard activation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "guide.md", .data = "# guide\n" });
+
+    var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ws_path = ws_buf[0..try tmp.dir.realPath(io, &ws_buf)];
+    const uri = try std.fmt.allocPrint(allocator, "file://{s}/guide.md#L3", .{ws_path});
+    defer allocator.free(uri);
+
+    const msg = try std.fmt.allocPrint(
+        allocator,
+        "日本語 [長いリンク]({s})\n\n[日本語の長いファイルリンクlabel_end]({s})",
+        .{ uri, uri },
+    );
+    defer allocator.free(msg);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    try app.setRexFileLinks(io, ws_path, true);
+    try app.appendEntry(.assistant_prose, msg);
+
+    const narrow: Window = .{ .rows = 24, .cols = 22 };
+    try app.prepareLayout(narrow.cols);
+
+    try std.testing.expect(app.rendered_file_links.items.len >= 3);
+    const wide_prefix_span = app.rendered_file_links.items[0];
+    try std.testing.expectEqual(@as(usize, 7), wide_prefix_span.start_col);
+    try std.testing.expectEqual(@as(usize, 17), wide_prefix_span.end_col);
+
+    const first_span = app.rendered_file_links.items[1];
+    const second_span = app.rendered_file_links.items[2];
+    try std.testing.expect(first_span.rendered_row < second_span.rendered_row);
+    try std.testing.expect(first_span.anchor().eql(second_span.anchor()));
+    for (app.rendered_rows.items) |row| {
+        try std.testing.expect(std.mem.indexOf(u8, row.text, "\x1b]8;") == null);
+    }
+
+    const layout = app.layoutFor(narrow);
+    const wide_vrow = layout.first_message_row + wide_prefix_span.rendered_row;
+    const row0 = layout.first_message_row + first_span.rendered_row;
+    const row1 = layout.first_message_row + second_span.rendered_row;
+
+    _ = app.handleMouse(narrow, .press, wide_vrow, 6);
+    _ = app.handleMouse(narrow, .release, wide_vrow, 6);
+    try std.testing.expect(app.takePendingFileOpen() == null);
+
+    _ = app.handleMouse(narrow, .press, wide_vrow, 17);
+    _ = app.handleMouse(narrow, .release, wide_vrow, 17);
+    try std.testing.expect(app.takePendingFileOpen() == null);
+
+    _ = app.handleMouse(narrow, .press, row1, second_span.start_col);
+    _ = app.handleMouse(narrow, .release, row1, second_span.start_col);
+    const clicked_uri = app.takePendingFileOpen() orelse return error.TestUnexpectedResult;
+    defer allocator.free(clicked_uri);
+    try std.testing.expectEqualStrings(uri, clicked_uri);
+
+    _ = app.handleMouse(narrow, .press, row0, first_span.start_col);
+    _ = app.handleMouse(narrow, .drag, row0, first_span.start_col + 2);
+    _ = app.handleMouse(narrow, .release, row0, first_span.start_col + 2);
+    try std.testing.expect(app.takePendingFileOpen() == null);
+    try std.testing.expect(app.hasSelection());
+    _ = app.clearSelection();
+
+    _ = app.handleMouse(narrow, .press, row0, first_span.start_col);
+    const wider: Window = .{ .rows = 24, .cols = 60 };
+    app.resize(narrow, wider);
+    _ = app.handleMouse(wider, .release, row0, first_span.start_col);
+    try std.testing.expect(app.takePendingFileOpen() == null);
+
+    for (0..25) |_| {
+        try app.appendEntry(.assistant_prose, "filler line for scrolling");
+    }
+    const tall_win: Window = .{ .rows = 12, .cols = 40 };
+    try app.prepareLayout(tall_win.cols);
+    _ = app.scrollToTop(tall_win);
+    const top_layout = app.layoutFor(tall_win);
+    const top_first = app.firstVisibleRow(top_layout.history_rows);
+    const link_span = app.rendered_file_links.items[0];
+    const link_vrow = top_layout.first_message_row + (link_span.rendered_row - top_first);
+    _ = app.handleMouse(tall_win, .press, link_vrow, link_span.start_col);
+    _ = app.scrollBy(tall_win, 2);
+    _ = app.handleMouse(tall_win, .release, link_vrow, link_span.start_col);
+    try std.testing.expect(app.takePendingFileOpen() == null);
+
+    try std.testing.expect(app.cycleFocusedLink(tall_win, true));
+    try std.testing.expect(app.hasFocusedLink());
+    try std.testing.expect(try app.openFocusedLink(tall_win));
+    const kb_uri = app.takePendingFileOpen() orelse return error.TestUnexpectedResult;
+    defer allocator.free(kb_uri);
+    try std.testing.expectEqualStrings(uri, kb_uri);
 }

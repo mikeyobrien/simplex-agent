@@ -53,6 +53,7 @@ const tool_card_mod = @import("tui/tool_card.zig");
 const tools_mod = @import("agent/tools.zig");
 const turn_worker_mod = @import("agent/turn_worker.zig");
 const wake_pipe_mod = @import("tui/wake_pipe.zig");
+const rex_mod = @import("rex.zig");
 
 const App = app_mod.App;
 const ActiveProvider = cli_mod.ActiveProvider;
@@ -209,6 +210,7 @@ const Runtime = struct {
     launch_cwd: ?[]const u8 = null,
     terminal: ?*Terminal = null,
     editor_cmd_override: ?[]const u8 = null,
+    rex_links: ?*rex_mod.Controller = null,
     app: *App,
     session: *Session,
     worker: *TurnWorker,
@@ -259,11 +261,43 @@ const Runtime = struct {
     }
 
     fn clearFocusedLink(self: *Runtime) bool {
-        if (!self.app.hasFocusedLink()) return false;
-        self.app.focused_link = null;
-        self.app.needs_full_layout = true;
-        self.app.version += 1;
-        return true;
+        return self.app.clearFocusedLinkState();
+    }
+
+    fn maybeStartRexHostProbe(self: *Runtime) void {
+        const rex = self.rex_links orelse return;
+        if (!self.app.hasFileUriCandidate()) return;
+        _ = rex.startHostProbeIfNeeded(self.worker.wake_pipe.write_fd) catch {};
+    }
+
+    fn dispatchPendingFileOpen(self: *Runtime, outcome: *LoopOutcome) !void {
+        const uri = self.app.takePendingFileOpen() orelse return;
+        defer self.allocator.free(uri);
+        const rex = self.rex_links orelse return;
+        if (try rex.openFileAsync(uri, self.worker.wake_pipe.write_fd)) |err_msg| {
+            defer self.allocator.free(err_msg);
+            try self.app.appendNotice(err_msg);
+            outcome.dirty = true;
+        }
+    }
+
+    fn pollRexLinks(self: *Runtime, outcome: *LoopOutcome) !void {
+        const rex = self.rex_links orelse return;
+        const res = try rex.poll();
+        defer res.deinit(self.allocator);
+        if (res.host_changed) {
+            try self.app.setRexFileLinks(self.io, rex.workspace_root, res.host_active);
+            outcome.dirty = true;
+        }
+        if (res.open_outcome) |open_out| {
+            switch (open_out) {
+                .opened => {},
+                .failed => |fail| {
+                    try self.app.appendNotice(fail.message);
+                    outcome.dirty = true;
+                },
+            }
+        }
     }
 
     fn markTurnStarted(self: *Runtime, outcome: *LoopOutcome) void {
@@ -432,6 +466,7 @@ const Runtime = struct {
         const before = if (self.assistant_runner) |runner| runner.store.currentVersion() else 0;
         if (!self.app.handleMouseAt(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col, self.nowMs())) return;
         outcome.dirty = true;
+        self.dispatchPendingFileOpen(outcome) catch {};
         if (self.assistant_runner) |runner| {
             if (runner.store.currentVersion() != before) runner.signalWake();
         }
@@ -450,6 +485,8 @@ const Runtime = struct {
             }
             outcome.dirty = true;
         }
+        try self.pollRexLinks(outcome);
+        self.maybeStartRexHostProbe();
         if (self.app.refreshDelegations(self.nowMs())) outcome.dirty = true;
         try self.showWorkAttention(outcome);
         try self.dispatchReadyHandoffs(outcome);
@@ -491,7 +528,10 @@ const Runtime = struct {
     fn handleSubmitKey(self: *Runtime, outcome: *LoopOutcome) !void {
         if (self.app.completeSlashCommand(self.window)) outcome.dirty = true;
         if (self.app.hasFocusedLink() and self.app.composer.isEmpty() and self.app.pendingImages().len == 0) {
-            if (try self.app.openFocusedLink(self.window)) outcome.dirty = true;
+            if (try self.app.openFocusedLink(self.window)) {
+                outcome.dirty = true;
+                try self.dispatchPendingFileOpen(outcome);
+            }
         } else {
             try self.handleSubmit(outcome);
         }
@@ -1019,6 +1059,7 @@ const Runtime = struct {
 
     fn render(self: *Runtime) !void {
         try self.screen.render(self.io, self.app, self.window);
+        self.maybeStartRexHostProbe();
     }
 
     fn setupNotice(self: *const Runtime) ?[]const u8 {
@@ -2094,10 +2135,22 @@ pub fn main(init: std.process.Init) !u8 {
             app.prompt_history.loadFromFile(allocator, io, history_path) catch {};
         }
 
+        var rex_controller = try rex_mod.Controller.init(allocator, io, .{
+            .enabled = loaded_config.rex_enabled orelse true,
+            .configured_editor = .{
+                .argv = loaded_config.rex_editor_argv,
+                .line_style = loaded_config.rex_editor_line_style,
+            },
+            .environ_map = init.environ_map,
+            .workspace_root = foreground_path,
+        });
+        defer rex_controller.deinit();
+
         var runtime = Runtime{
             .allocator = allocator,
             .io = io,
             .provider = provider,
+            .rex_links = &rex_controller,
             .active_provider = &active_provider,
             .acp_client = &acp_client,
             .loaded_config = &loaded_config,
@@ -3824,6 +3877,7 @@ test {
     std.testing.refAllDecls(tools_mod);
     std.testing.refAllDecls(turn_worker_mod);
     std.testing.refAllDecls(wake_pipe_mod);
+    std.testing.refAllDecls(rex_mod);
 }
 
 test "applyStartupAgyModel falls back to default model for stale config model but rejects explicit invalid model" {
@@ -4339,4 +4393,148 @@ test "non-assistant ACP startup prompts preserve AGENTS instructions, skills, pl
     try std.testing.expect(std.mem.indexOf(u8, assistant.acp_append, "Follow repo rules.") != null);
     try std.testing.expect(std.mem.indexOf(u8, assistant.acp_append, "Available skills: refactor") != null);
     try std.testing.expect(std.mem.indexOf(u8, assistant.native, tools_mod.codemode_system_prompt) != null);
+}
+
+test "Runtime lazily validates Rex host, routes click and keyboard opens off UI thread, and rechecks target at activation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/target.zig", .data = "pub fn ok() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "secret\n" });
+
+    var ws_dir = try tmp.dir.openDir(io, "ws", .{});
+    defer ws_dir.close(io);
+    var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ws_path = ws_buf[0..try ws_dir.realPath(io, &ws_buf)];
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("REX_BLOCK", "block:rt-anchor");
+    try env.put("REX_SERVER", "unix:///tmp/rex-test.sock");
+
+    const FakeRex = struct {
+        allocator: std.mem.Allocator,
+        split_calls: std.atomic.Value(usize) = .init(0),
+        inspect_calls: std.atomic.Value(usize) = .init(0),
+
+        fn run(
+            ctx: ?*anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            argv: []const []const u8,
+            _: ?*const std.process.Environ.Map,
+            _: u64,
+        ) error{OutOfMemory}!rex_mod.CommandOutput {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            for (argv) |arg| {
+                if (std.mem.eql(u8, arg, "split")) {
+                    _ = self.split_calls.fetchAdd(1, .monotonic);
+                    return .{
+                        .stdout = try alloc.dupe(u8, "{\"anchor_id\":\"block:rt-anchor\",\"block_ids\":[\"block:rt-split-1\"]}"),
+                        .stderr = try alloc.dupe(u8, ""),
+                        .exit_code = 0,
+                    };
+                }
+            }
+            _ = self.inspect_calls.fetchAdd(1, .monotonic);
+            return .{
+                .stdout = try alloc.dupe(u8, "{\"block\":{\"block_id\":\"block:rt-anchor\",\"placement\":\"placed\"}}"),
+                .stderr = try alloc.dupe(u8, ""),
+                .exit_code = 0,
+            };
+        }
+    };
+    var fake_rex = FakeRex{ .allocator = allocator };
+
+    var rex_controller = try rex_mod.Controller.init(allocator, io, .{
+        .environ_map = &env,
+        .workspace_root = ws_path,
+        .configured_editor = .{ .argv = &.{"nvim"}, .line_style = "plus" },
+        .runner = .{ .ctx = &fake_rex, .runFn = FakeRex.run },
+    });
+    defer rex_controller.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "unused", &.{});
+    defer scripted.deinit();
+    const provider = scripted.chatProvider();
+
+    const window: app_mod.Window = .{ .rows = 24, .cols = 80 };
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider,
+        .rex_links = &rex_controller,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = window,
+        .last_spinner_ms = 0,
+    };
+    defer runtime.shown_attention.deinit(allocator);
+
+    try app.appendEntry(.assistant_prose, "Plain message without links.");
+    try app.prepareLayout(window.cols);
+    runtime.maybeStartRexHostProbe();
+    try std.testing.expectEqual(@as(usize, 0), fake_rex.inspect_calls.load(.acquire));
+
+    const msg = try std.fmt.allocPrint(allocator, "Open [target.zig](file://{s}/target.zig#L9)", .{ws_path});
+    defer allocator.free(msg);
+    try app.appendEntry(.assistant_prose, msg);
+    try app.prepareLayout(window.cols);
+    runtime.maybeStartRexHostProbe();
+
+    while (rex_controller.probe_job) |probe| {
+        if (probe.job.done.load(.acquire)) break;
+        std.Thread.yield() catch {};
+    }
+    const wake1 = try runtime.handleEvent(.wake);
+    try std.testing.expect(wake1.dirty);
+    try std.testing.expectEqual(@as(usize, 1), fake_rex.inspect_calls.load(.acquire));
+    try std.testing.expect(app.rex_file_links_active);
+
+    try app.prepareLayout(window.cols);
+    try std.testing.expectEqual(@as(usize, 1), app.rendered_file_links.items.len);
+    const span = app.rendered_file_links.items[0];
+    const layout = app.frameGeometry(window).layout;
+    const vrow = layout.first_message_row + span.rendered_row;
+
+    _ = try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = vrow, .col = span.start_col } });
+    _ = try runtime.handleEvent(.{ .mouse = .{ .kind = .release, .row = vrow, .col = span.start_col } });
+    while (rex_controller.open_job) |open| {
+        if (open.job.done.load(.acquire)) break;
+        std.Thread.yield() catch {};
+    }
+    _ = try runtime.handleEvent(.wake);
+    try std.testing.expectEqual(@as(usize, 1), fake_rex.split_calls.load(.acquire));
+    try std.testing.expectEqualStrings("block:rt-split-1", rex_controller.last_opened_block_id.?);
+
+    const focus_out = try runtime.handleEvent(.focus_next_link);
+    try std.testing.expect(focus_out.dirty);
+    try ws_dir.deleteFile(io, "target.zig");
+    try ws_dir.symLink(io, "../outside.txt", "target.zig", .{});
+    const submit_out = try runtime.handleEvent(.submit);
+    try std.testing.expect(submit_out.dirty);
+    while (rex_controller.open_job) |open| {
+        if (open.job.done.load(.acquire)) break;
+        std.Thread.yield() catch {};
+    }
+    const wake2 = try runtime.handleEvent(.wake);
+    try std.testing.expect(wake2.dirty);
+
+    try std.testing.expectEqual(@as(usize, 1), fake_rex.split_calls.load(.acquire));
+    const last_entry = app.entryText(app.entryCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, last_entry, "outside the workspace") != null);
 }

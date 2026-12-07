@@ -11,6 +11,7 @@ pub const nextGrapheme = highlight.nextGrapheme;
 pub const graphemeExtenderTailLen = highlight.graphemeExtenderTailLen;
 pub const escapeSequenceLen = highlight.escapeSequenceLen;
 pub const Osc8Kind = highlight.Osc8Kind;
+pub const extractOsc8Uri = highlight.extractOsc8Uri;
 pub const classifyOsc8 = highlight.classifyOsc8;
 pub const nextColumnEnd = highlight.nextColumnEnd;
 pub const renderedProseWidth = highlight.renderedProseWidth;
@@ -1552,8 +1553,8 @@ fn appendViewportClampedSegment(
     quote_depth: usize,
 ) error{OutOfMemory}!void {
     const seg_width = renderedProseWidth(segment);
-    if (seg_width <= viewport_width) {
-        const fitted_indent = @min(indent_cols, viewport_width - seg_width);
+    if (seg_width <= viewport_width or hasMarkdownLinkOrImage(segment)) {
+        const fitted_indent = @min(indent_cols, viewport_width -| seg_width);
         try out.append(allocator, .{
             .text = try prependSpaces(allocator, fitted_indent, segment),
             .kind = kind,

@@ -140,6 +140,13 @@ pub const RawConfig = struct {
         container_profiles: ?[]const ContainerProfile = null,
         remote_profiles: ?[]const RemoteProfile = null,
     } = null,
+    rex: ?struct {
+        enabled: ?bool = null,
+        editor: ?struct {
+            argv: ?[]const []const u8 = null,
+            line_style: ?[]const u8 = null,
+        } = null,
+    } = null,
 };
 
 pub const LoadedConfig = struct {
@@ -158,6 +165,10 @@ pub const LoadedConfig = struct {
     container_profiles: []const ContainerProfile = &.{},
     remote_profiles: []const RemoteProfile = &.{},
     profile_storage: ?std.heap.ArenaAllocator = null,
+    rex_enabled: ?bool = null,
+    rex_editor_argv: []const []const u8 = &.{},
+    rex_editor_line_style: ?[]u8 = null,
+    rex_storage: ?std.heap.ArenaAllocator = null,
     paths: [][]u8 = &.{},
 
     pub fn deinit(self: LoadedConfig, allocator: std.mem.Allocator) void {
@@ -166,7 +177,12 @@ pub const LoadedConfig = struct {
         if (self.region) |v| allocator.free(v);
         if (self.api_key) |v| allocator.free(v);
         if (self.assistant_workspace) |v| allocator.free(v);
+        if (self.rex_editor_line_style) |v| allocator.free(v);
         if (self.profile_storage) |storage| {
+            var owned = storage;
+            owned.deinit();
+        }
+        if (self.rex_storage) |storage| {
             var owned = storage;
             owned.deinit();
         }
@@ -282,6 +298,7 @@ pub fn load(
         if (index >= global_layer_count) {
             layer.assistant = null;
             layer.max_workers = null;
+            layer.rex = null;
         }
         try mergeLayer(allocator, &result, layer, options.validate_worker_limits);
         try loaded_paths.append(allocator, try allocator.dupe(u8, path));
@@ -453,6 +470,13 @@ fn writeConfigFile(
             .container_profiles = if (cfg.container_profiles.len != 0) cfg.container_profiles else null,
             .remote_profiles = if (cfg.remote_profiles.len != 0) cfg.remote_profiles else null,
         } else null,
+        .rex = if (cfg.rex_enabled != null or cfg.rex_editor_argv.len != 0 or cfg.rex_editor_line_style != null) .{
+            .enabled = cfg.rex_enabled,
+            .editor = if (cfg.rex_editor_argv.len != 0 or cfg.rex_editor_line_style != null) .{
+                .argv = if (cfg.rex_editor_argv.len != 0) cfg.rex_editor_argv else null,
+                .line_style = cfg.rex_editor_line_style,
+            } else null,
+        } else null,
     };
 
     var json_out: std.Io.Writer.Allocating = .init(allocator);
@@ -509,6 +533,26 @@ fn mergeLayer(
         dst.profile_storage = storage;
         dst.container_profiles = containers;
         dst.remote_profiles = remotes;
+    }
+    if (src.rex) |rex| {
+        if (rex.enabled) |enabled| dst.rex_enabled = enabled;
+        if (rex.editor) |editor| {
+            if (editor.argv) |argv| {
+                var storage = std.heap.ArenaAllocator.init(allocator);
+                errdefer storage.deinit();
+                const arena = storage.allocator();
+                const copied = try arena.alloc([]const u8, argv.len);
+                for (argv, 0..) |item, idx| {
+                    copied[idx] = try arena.dupe(u8, item);
+                }
+                if (dst.rex_storage) |*previous| previous.deinit();
+                dst.rex_storage = storage;
+                dst.rex_editor_argv = copied;
+            }
+            if (editor.line_style) |style| {
+                if (style.len > 0) try replaceOwned(allocator, &dst.rex_editor_line_style, style);
+            }
+        }
     }
     if (src.layout) |raw| {
         if (LayoutMode.parse(raw)) |mode| dst.layout = mode;
@@ -835,4 +879,42 @@ test "config rejects invalid max_workers on the global setting and both profile 
             try std.testing.expectError(error.InvalidMaxWorkers, load(allocator, io, .{ .global_dir = root }));
         }
     }
+}
+
+test "rex config loads from global config and is ignored in project-local layers" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "proj/.simplex");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/config.json",
+        .data = "{\"rex\":{\"enabled\":true,\"editor\":{\"argv\":[\"nvim\",\"-u\",\"NONE\"],\"line_style\":\"plus\"}}}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/.simplex/config.json",
+        .data = "{\"rex\":{\"enabled\":false,\"editor\":{\"argv\":[\"evil-sh\"],\"line_style\":\"none\"}}}\n",
+    });
+
+    var g_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var g_dir = try tmp.dir.openDir(io, "global", .{});
+    defer g_dir.close(io);
+    const g_path = g_buf[0..try g_dir.realPath(io, &g_buf)];
+
+    var p_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var p_dir = try tmp.dir.openDir(io, "proj", .{});
+    defer p_dir.close(io);
+    const p_path = p_buf[0..try p_dir.realPath(io, &p_buf)];
+
+    const loaded = try load(allocator, io, .{ .global_dir = g_path, .cwd = p_path });
+    defer loaded.deinit(allocator);
+
+    try std.testing.expectEqual(@as(?bool, true), loaded.rex_enabled);
+    try std.testing.expectEqual(@as(usize, 3), loaded.rex_editor_argv.len);
+    try std.testing.expectEqualStrings("nvim", loaded.rex_editor_argv[0]);
+    try std.testing.expectEqualStrings("-u", loaded.rex_editor_argv[1]);
+    try std.testing.expectEqualStrings("NONE", loaded.rex_editor_argv[2]);
+    try std.testing.expectEqualStrings("plus", loaded.rex_editor_line_style.?);
 }
