@@ -5196,11 +5196,12 @@ test "Alt+Backspace deletes previous word in both normal and Assistant modes wit
         .screen = &screen,
         .provider = .{ .ptr = undefined, .vtable = undefined },
         .window = .{ .rows = 24, .cols = 80 },
+        .last_spinner_ms = 0,
     };
 
     const outcome = try runtime.handleEvent(.delete_word_backward);
     try std.testing.expect(outcome.dirty);
-    try std.testing.expect(!app.isWorkOpen());
+    try std.testing.expect(!app.drawer_open);
     try std.testing.expectEqualStrings("hello ", app.pendingText());
 }
 

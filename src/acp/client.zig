@@ -350,11 +350,11 @@ pub const AcpClient = struct {
         return .{ .err = .{ .message = try allocator.dupe(u8, "Scheduled wakes cannot use tools; ask for direct user approval.") } };
     }
 
-    pub fn setSystemPromptAppend(self: *AcpClient, prompt: ?[]const u8) error{OutOfMemory}!void {
+    pub fn setSystemPromptAppend(self: *AcpClient, append_prompt: ?[]const u8) error{OutOfMemory}!void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        const next = if (prompt) |p| try self.allocator.dupe(u8, p) else null;
+        const next = if (append_prompt) |p| try self.allocator.dupe(u8, p) else null;
         if (self.system_prompt_append) |old| self.allocator.free(old);
         self.system_prompt_append = next;
     }
