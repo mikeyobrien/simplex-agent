@@ -43,20 +43,32 @@ pub const Budgets = struct {
     override: ?usize = null,
     containers: []const config.ContainerProfile = &.{},
     remotes: []const config.RemoteProfile = &.{},
+    configured_remotes: []const config.RemoteProfile = &.{},
 
     pub fn lane(self: Budgets, boundary: Boundary.Spec) Lane {
         return switch (boundary.kind) {
             .shared, .readonly, .worktree => .host,
             .container => .{ .container = profileIndex(self.containers, boundary.profile) },
-            .remote => .{ .remote = profileIndex(self.remotes, boundary.profile) },
+            .remote => .{ .remote = self.remoteProfileIndex(boundary.profile) },
         };
+    }
+
+    fn remoteProfileIndex(self: Budgets, maybe_name: ?[]const u8) ?usize {
+        if (profileIndex(self.configured_remotes, maybe_name)) |idx| return idx;
+        if (profileIndex(self.remotes, maybe_name)) |idx| return self.configured_remotes.len + idx;
+        return null;
+    }
+
+    fn remoteProfileAt(self: Budgets, index: usize) config.RemoteProfile {
+        if (index < self.configured_remotes.len) return self.configured_remotes[index];
+        return self.remotes[index - self.configured_remotes.len];
     }
 
     pub fn limit(self: Budgets, key: Lane) usize {
         return switch (key) {
             .host => self.override orelse self.host_auto,
             .container => |index| if (index) |i| self.profileLimit(self.containers[i].max_workers) else 1,
-            .remote => |index| if (index) |i| self.profileLimit(self.remotes[i].max_workers) else 1,
+            .remote => |index| if (index) |i| self.profileLimit(self.remoteProfileAt(i).max_workers) else 1,
         };
     }
 
@@ -66,7 +78,8 @@ pub const Budgets = struct {
         count = try addWorkers(count, self.limit(.{ .container = null }));
         count = try addWorkers(count, self.limit(.{ .remote = null }));
         for (self.containers, 0..) |_, index| count = try addWorkers(count, self.limit(.{ .container = index }));
-        for (self.remotes, 0..) |_, index| count = try addWorkers(count, self.limit(.{ .remote = index }));
+        for (self.configured_remotes, 0..) |_, index| count = try addWorkers(count, self.limit(.{ .remote = index }));
+        for (self.remotes, 0..) |_, index| count = try addWorkers(count, self.limit(.{ .remote = self.configured_remotes.len + index }));
         return count;
     }
 
@@ -111,6 +124,10 @@ test "profile defaults are independent of host hardware and overridden per lane"
     try std.testing.expectEqual(5, budgets.limit(container));
     try std.testing.expectEqual(5, budgets.limit(remote));
     try std.testing.expectEqual(17, try budgets.poolSize());
+    budgets.override = null;
+    budgets.configured_remotes = &.{.{ .name = "reef", .host = "dev@reef", .max_workers = .{ .count = 4 } }};
+    const reef_lane = budgets.lane(.{ .kind = .remote, .profile = "reef" });
+    try std.testing.expectEqual(4, budgets.limit(reef_lane));
     budgets.override = std.math.maxInt(usize);
     try std.testing.expectError(error.WorkerPoolTooLarge, budgets.poolSize());
 }

@@ -1602,6 +1602,7 @@ fn runWakeCommand(allocator: std.mem.Allocator, io: std.Io, env: *const std.proc
         .max_workers = max_workers,
         .container_profiles = config.container_profiles,
         .remote_profiles = config.remote_profiles,
+        .remotes = config.remotes,
     });
 }
 
@@ -2020,6 +2021,7 @@ pub fn main(init: std.process.Init) !u8 {
             .max_workers = max_workers,
             .container_profiles = loaded_config.container_profiles,
             .remote_profiles = loaded_config.remote_profiles,
+            .remotes = loaded_config.remotes,
         })
     else
         null;

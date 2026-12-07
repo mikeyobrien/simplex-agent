@@ -139,6 +139,9 @@ fn appendBoundaryContext(out: *std.ArrayList(u8), allocator: Allocator, snap: Wo
     if (boundary.kind == .container) {
         try out.print(allocator, "Container profile: {s}. Tool cwd is under /workspace. Only foreground bash (including stdin), readFile and writeFile are available; no host MCP, recall or background jobs.\n", .{boundary.profile.?});
     }
+    if (boundary.kind == .remote) {
+        try out.print(allocator, "Remote profile: {s}. Tools execute exclusively on the remote host. Only foreground bash (including stdin), readFile and writeFile are available; no host MCP, recall or background jobs.\n", .{boundary.profile.?});
+    }
     try out.print(allocator, "Revision: {d} · can_split={s}\n", .{ snap.rev, if (snap.can_split) "true" else "false" });
 }
 

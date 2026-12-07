@@ -184,7 +184,7 @@ pub const LoopSpec = struct {
             if (!validEvent(hat.id) or hat.name.len == 0 or hat.name.len > 80 or hat.max_iterations == 0 or
                 hat.triggers.len == 0 or hat.triggers.len > 32 or hat.publishes.len == 0 or hat.publishes.len > 32) return error.InvalidHat;
             for (hat.name) |byte| if (std.ascii.isControl(byte)) return error.InvalidHat;
-            if (hat.isolation.kind != .readonly and hat.isolation.kind != .worktree and hat.isolation.kind != .container) return error.InvalidLoopBoundary;
+            if (hat.isolation.kind != .readonly and hat.isolation.kind != .worktree and hat.isolation.kind != .container and hat.isolation.kind != .remote) return error.InvalidLoopBoundary;
             if (!hat.isolation.valid() or (hat.isolation.kind != .readonly and
                 (hat.isolation.kind != boundary.kind or !std.mem.eql(u8, hat.isolation.profile orelse "", boundary.profile orelse "")))) return error.ConflictingLoopBoundaries;
             for (self.hats[0..index]) |previous| if (std.mem.eql(u8, hat.id, previous.id)) return error.DuplicateHat;

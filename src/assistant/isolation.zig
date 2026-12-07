@@ -80,7 +80,7 @@ pub const Boundary = struct {
 
         pub fn valid(self: Spec) bool {
             return switch (self.kind) {
-                .container, .remote => if (self.profile) |profile| isOpaqueId(profile) else false,
+                .container, .remote => if (self.profile) |profile| isProfileId(profile) else false,
                 .shared, .readonly, .worktree => self.profile == null,
             };
         }
@@ -186,6 +186,11 @@ pub const Boundary = struct {
         return "";
     }
 
+    pub fn remoteId(self: Boundary) []const u8 {
+        if (self.runtime) |runtime| if (runtime.handle == .remote) return runtime.handle.remote;
+        return "";
+    }
+
     pub fn clone(self: Boundary, allocator: Allocator) Allocator.Error!Boundary {
         var copy = self;
         copy.profile = try dupeOptional(allocator, self.profile);
@@ -281,6 +286,11 @@ fn isOpaqueId(value: []const u8) bool {
     return true;
 }
 
+fn isProfileId(value: []const u8) bool {
+    if (value.len == 0 or value[0] == '.' or value[0] == '-') return false;
+    return isOpaqueId(value);
+}
+
 test "readonly boundary reports guidance without claiming host writes are blocked" {
     const boundary = try Boundary.init(.{ .kind = .readonly }, std.testing.allocator);
     defer boundary.deinit(std.testing.allocator);
@@ -298,4 +308,7 @@ test "typed targets cannot address a sibling directory through their subdir" {
 test "runtime handles and artifact references do not accept bearer URLs" {
     try std.testing.expect(!(Boundary.Handle{ .remote = "https://example.invalid/?token=secret" }).validFor(.remote));
     try std.testing.expect(!(Evidence{ .artifact = "https://example.invalid/?token=secret" }).valid());
+    try std.testing.expect(!(Boundary.Spec{ .kind = .remote, .profile = "-oProxyCommand=evil" }).valid());
+    try std.testing.expect(!(Boundary.Spec{ .kind = .remote, .profile = "../evil" }).valid());
+    try std.testing.expect((Boundary.Spec{ .kind = .remote, .profile = "reef" }).valid());
 }

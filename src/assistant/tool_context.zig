@@ -2,6 +2,7 @@ const std = @import("std");
 const bash = @import("../agent/bash.zig");
 const Container = @import("container_boundary.zig");
 const container_tools = @import("container_tools.zig");
+const Remote = @import("remote_boundary.zig");
 const config = @import("../config.zig");
 const codemode = @import("../agent/codemode.zig");
 const instructions = @import("../instructions.zig");
@@ -30,9 +31,20 @@ pub const Backend = struct {
     workspace: ?Dir,
     environ_map: ?*const std.process.Environ.Map,
     mcp: ?*mcp_manager.Manager,
+    remote_driver: ?Remote.Driver = null,
 
     fn containerHost(self: Backend) Container.Host {
         return .{ .allocator = self.allocator, .io = self.io, .state_dir = self.state_dir, .environ_map = self.environ_map };
+    }
+
+    pub fn remoteHost(self: Backend) Remote.Host {
+        return .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .state_dir = self.state_dir,
+            .environ_map = self.environ_map,
+            .driver = self.remote_driver,
+        };
     }
 
     pub fn checkAvailable(self: Backend, spec: Boundary.Spec) !void {
@@ -43,7 +55,10 @@ pub const Backend = struct {
                 const loaded = try self.containerHost().profile(spec.profile.?);
                 loaded.deinit(self.allocator);
             },
-            .remote => return error.BoundaryUnavailable,
+            .remote => {
+                const loaded = try self.remoteHost().profile(spec.profile.?);
+                loaded.deinit(self.allocator);
+            },
         }
     }
 
@@ -58,12 +73,21 @@ pub const Backend = struct {
             defer loaded.deinit(self.allocator);
             prepared.runtime = try Container.prepare(host, try Container.findProfile(loaded, spec.profile.?), target orelse return error.ContainerBaseUnavailable, generation_key.id, generation_key.generation);
             prepared.generation = generation_key.generation;
+        } else if (spec.kind == .remote) {
+            const generation_key = key orelse return error.MissingPrepareIntent;
+            const host = self.remoteHost();
+            const loaded = try host.profile(spec.profile.?);
+            defer loaded.deinit(self.allocator);
+            const profile = try Remote.findProfile(loaded, spec.profile.?);
+            const cwd = try Remote.resolveCwd(self.allocator, profile, target);
+            defer self.allocator.free(cwd);
+            prepared.runtime = try Remote.prepare(host, profile, cwd, generation_key.id, generation_key.generation);
+            prepared.generation = generation_key.generation;
         } else if (spec.kind == .worktree) {
             const generation_key = key orelse return error.MissingPrepareIntent;
             prepared.runtime = try self.prepareWorktree(target, generation_key);
             prepared.generation = generation_key.generation;
         }
-        if (spec.kind == .remote) return error.BoundaryUnavailable;
         prepared.status = .prepared;
         return prepared;
     }
@@ -143,7 +167,18 @@ pub const Backend = struct {
                 if (ctx.container) |*container| try container.attach();
                 return ctx;
             },
-            .remote => return error.BoundaryUnavailable,
+            .remote => {
+                const host = self.remoteHost();
+                const id = remoteId(prepared) orelse return error.InvalidRemoteHandle;
+                const profile_name = prepared.profile.?;
+                ctx.remote_config = try host.profile(profile_name);
+                const profile = try Remote.findProfile(ctx.remote_config.?, profile_name);
+                const cwd = try Remote.resolveCwd(self.allocator, profile, target);
+                defer self.allocator.free(cwd);
+                ctx.remote = try Remote.init(host, profile, id, cwd);
+                try ctx.remote.?.attach();
+                return ctx;
+            },
         }
         if (target) |t| {
             if (t.subdir.len != 0) ctx.subdir = ctx.checkout.?.openDir(self.io, t.subdir, .{}) catch return error.TargetSubdirectoryUnavailable;
@@ -168,7 +203,20 @@ pub const Backend = struct {
                     .unknown => .unknown,
                 };
             },
-            .remote => return .unknown,
+            .remote => {
+                _ = remoteId(prepared) orelse return .unknown;
+                const name = prepared.profile orelse return .unknown;
+                const host = self.remoteHost();
+                const loaded = host.profile(name) catch return .unknown;
+                defer loaded.deinit(self.allocator);
+                const profile = Remote.findProfile(loaded, name) catch return .unknown;
+                return switch (Remote.probe(host, profile, profile.cwd, 1500)) {
+                    .attachable => .attachable,
+                    .stopped => .stopped,
+                    .missing => .missing,
+                    .unknown => .unknown,
+                };
+            },
             .worktree => {
                 const dir = openWorktree(self.io, prepared) catch |err| return switch (err) {
                     error.FileNotFound => .missing,
@@ -210,11 +258,18 @@ recall_root: ?Dir = null,
 job_mcp: ?mcp_manager.Manager = null,
 container_config: ?config.LoadedConfig = null,
 container: ?Container = null,
+remote_config: ?config.LoadedConfig = null,
+remote: ?Remote = null,
 readonly_hat: bool = false,
 
 fn containerId(prepared: Boundary) ?[]const u8 {
     const runtime = prepared.runtime orelse return null;
     return if (runtime.handle == .container) runtime.handle.container else null;
+}
+
+fn remoteId(prepared: Boundary) ?[]const u8 {
+    const runtime = prepared.runtime orelse return null;
+    return if (runtime.handle == .remote) runtime.handle.remote else null;
 }
 
 pub fn disconnect(self: *const ToolContext) bool {
@@ -243,6 +298,10 @@ pub fn loadInstructions(self: *ToolContext, base_prompt: []const u8) !instructio
         const container = self.container orelse return error.BoundaryNotPrepared;
         return container.loadInstructions(base_prompt);
     }
+    if (self.boundary.kind == .remote) {
+        const remote = self.remote orelse return error.BoundaryNotPrepared;
+        return remote.loadInstructions(base_prompt);
+    }
     const backend = self.backend;
     const global_dir = if (backend.environ_map) |env| try instructions.resolveGlobalDir(backend.allocator, env) else null;
     defer if (global_dir) |path| backend.allocator.free(path);
@@ -269,7 +328,7 @@ pub fn loadInstructions(self: *ToolContext, base_prompt: []const u8) !instructio
 }
 
 fn manager(self: *ToolContext) ?*mcp_manager.Manager {
-    if (self.boundary.kind == .container or self.readonly_hat) return null;
+    if (self.boundary.kind == .container or self.boundary.kind == .remote or self.readonly_hat) return null;
     return if (self.job_mcp) |*mcp| mcp else self.backend.mcp;
 }
 
@@ -285,7 +344,7 @@ pub fn runCommand(self: *const ToolContext, command: []const u8, cancelled: *con
     if (self.boundary.status != .prepared) return error.BoundaryNotPrepared;
     switch (self.boundary.kind) {
         .container => return container_tools.runCommand(self.container orelse return error.BoundaryNotPrepared, command, cancelled, timeout_ms),
-        .remote => return error.BoundaryUnavailable,
+        .remote => return Remote.runCommand(self.remote orelse return error.BoundaryNotPrepared, command, cancelled, timeout_ms),
         .worktree => if (self.checkout == null) return error.BoundaryNotPrepared,
         .shared, .readonly => {},
     }
@@ -301,7 +360,7 @@ pub fn runCommand(self: *const ToolContext, command: []const u8, cancelled: *con
 
 fn commandLogWorkspace(self: *const ToolContext) !Dir {
     if (self.backend.state_dir) |dir| return dir;
-    if (self.boundary.kind == .container) return error.ArtifactStoreUnavailable;
+    if (self.boundary.kind == .container or self.boundary.kind == .remote) return error.ArtifactStoreUnavailable;
     return self.workspace() orelse Dir.cwd();
 }
 
@@ -329,6 +388,7 @@ pub fn execute(self: *ToolContext, code: []const u8, execution: Execution) codem
     var call = execution;
     call.readonly = self.readonly_hat;
     if (self.boundary.kind == .container) return container_tools.execute(self.container orelse return error.BashOutcomeUnknown, code, call);
+    if (self.boundary.kind == .remote) return Remote.execute(self.remote orelse return error.BashOutcomeUnknown, code, call);
     return codemode.execute(self.backend.allocator, self.backend.io, code, .{
         .readonly = self.readonly_hat,
         .workspace = self.workspace(),
@@ -416,11 +476,13 @@ fn inspectWorktree(self: *const ToolContext, arena: Allocator, evidence: *std.Ar
 pub fn teardown(self: *ToolContext) CleanupStatus {
     if (self.container) |container| container.deinit();
     if (self.container_config) |loaded| loaded.deinit(self.backend.allocator);
+    if (self.remote) |remote| remote.deinit();
+    if (self.remote_config) |loaded| loaded.deinit(self.backend.allocator);
     if (self.job_mcp) |*mgr| mgr.deinit();
     if (self.subdir) |dir| dir.close(self.backend.io);
     if (self.checkout) |dir| dir.close(self.backend.io);
     if (self.recall_root) |dir| dir.close(self.backend.io);
-    return if (self.boundary.kind == .worktree or self.boundary.kind == .container) .retained else .released;
+    return if (self.boundary.kind == .worktree or self.boundary.kind == .container or self.boundary.kind == .remote) .retained else .released;
 }
 
 test "ToolContext rejects a worktree without prepare intent and an unsupported saved runtime" {
@@ -482,4 +544,158 @@ test "attached container commands use its runtime cwd and never retry on the hos
     try std.testing.expectEqualStrings("container", blob[33000..]);
     try std.testing.expectError(error.BashOutcomeUnknown, tools.runCommand("touch host-marker", &cancelled, 5000));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "host-marker", .{}));
+}
+
+test {
+    std.testing.refAllDecls(Remote);
+}
+
+test "attached remote ToolContext executes codemode, watch probes, and completion gates strictly via remote driver with zero host fallback" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const gates = @import("gates.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "local");
+    try tmp.dir.createDirPath(io, "remote");
+    try tmp.dir.createDirPath(io, "state");
+    try tmp.dir.writeFile(io, .{ .sub_path = "local/AGENTS.md", .data = "LOCAL_SECRET_INSTRUCTIONS" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "remote/AGENTS.md", .data = "REMOTE_INSTRUCTIONS_ONLY" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root, "global" });
+    defer allocator.free(global_dir);
+    const remote_cwd = try std.fs.path.join(allocator, &.{ root, "remote" });
+    defer allocator.free(remote_cwd);
+
+    var local_dir = try tmp.dir.openDir(io, "local", .{});
+    defer local_dir.close(io);
+    var state_dir = try tmp.dir.openDir(io, "state", .{});
+    defer state_dir.close(io);
+
+    const cfg_json = try std.json.Stringify.valueAlloc(allocator, .{
+        .remotes = .{
+            .reef = .{
+                .kind = "ssh",
+                .host = "dev@reef",
+                .cwd = remote_cwd,
+                .connect_timeout_secs = 5,
+            },
+        },
+    }, .{});
+    defer allocator.free(cfg_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "global/config.json", .data = cfg_json });
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", global_dir);
+
+    var loopback = Remote.TestLoopbackDriver{ .expected_host = "dev@reef" };
+    const backend: Backend = .{
+        .allocator = allocator,
+        .io = io,
+        .state_dir = state_dir,
+        .workspace = local_dir,
+        .environ_map = &env,
+        .mcp = null,
+        .remote_driver = loopback.driver(),
+    };
+
+    const spec: Boundary.Spec = .{ .kind = .remote, .profile = "reef" };
+    try backend.checkAvailable(spec);
+    const prepared = try backend.prepare(null, spec, .{ .id = "dlg_7", .generation = 1 });
+    defer prepared.deinit(allocator);
+    try std.testing.expectEqual(.attachable, backend.probe(prepared));
+
+    var tools = try backend.attach(null, prepared);
+    defer _ = tools.teardown();
+
+    const loaded_instructions = try tools.loadInstructions("BASE");
+    defer loaded_instructions.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, loaded_instructions.system_prompt, "REMOTE_INSTRUCTIONS_ONLY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, loaded_instructions.system_prompt, "LOCAL_SECRET_INSTRUCTIONS") == null);
+
+    const noop_observer: codemode.HostObserver = .{
+        .ctx = @ptrCast(&tools),
+        .onToolStarted = struct {
+            fn f(_: *anyopaque, card: @import("../agent/tools.zig").ToolCard) void {
+                allocator.free(card.tool_name);
+                allocator.free(card.command);
+                allocator.free(card.output);
+            }
+        }.f,
+        .onToolFinished = struct {
+            fn f(_: *anyopaque, card: @import("../agent/tools.zig").ToolCard) void {
+                allocator.free(card.tool_name);
+                allocator.free(card.command);
+                allocator.free(card.output);
+            }
+        }.f,
+    };
+    const noop_bridge: codemode.DelegationBridge = .{
+        .ctx = @ptrCast(&tools),
+        .onCall = struct {
+            fn f(_: *anyopaque, alloc: Allocator, _: []const u8, _: []const std.json.Value) Allocator.Error!codemode.DelegationCallResult {
+                return .{ .json = try alloc.dupe(u8, "null") };
+            }
+        }.f,
+    };
+    const cancelled = std.atomic.Value(bool).init(false);
+
+    const exec_res = try tools.execute(
+        \\writeFile("sub dir/it's a file.txt", "line1\nline2");
+        \\const content = readFile("sub dir/it's a file.txt");
+        \\const out = await bash("pwd && cat 'sub dir/it'\\''s a file.txt'");
+        \\return JSON.stringify({ content, exitCode: out.exitCode, stdout: out.stdout });
+    , .{
+        .call_id = "tc_1",
+        .cancelled = &cancelled,
+        .observer = noop_observer,
+        .delegation = noop_bridge,
+    });
+    defer exec_res.deinit(allocator);
+    try std.testing.expect(!exec_res.failed);
+    try std.testing.expect(std.mem.indexOf(u8, exec_res.value, remote_cwd) != null);
+    try std.testing.expect(std.mem.indexOf(u8, exec_res.value, "line1\\nline2") != null);
+    try std.testing.expectError(error.FileNotFound, local_dir.access(io, "sub dir/it's a file.txt", .{}));
+
+    const blocked = try tools.execute("recall('test')", .{
+        .call_id = "tc_2",
+        .cancelled = &cancelled,
+        .observer = noop_observer,
+        .delegation = noop_bridge,
+    });
+    defer blocked.deinit(allocator);
+    try std.testing.expect(blocked.failed);
+    try std.testing.expect(std.mem.indexOf(u8, blocked.value, "host fallback is disabled") != null);
+
+    var gate_arena = std.heap.ArenaAllocator.init(allocator);
+    defer gate_arena.deinit();
+    const pass_gate = try gates.evaluate(gate_arena.allocator(), &tools, .{
+        .name = "remote-file-check",
+        .cmd = "test -f \"sub dir/it's a file.txt\" && printf remote-gate-ok",
+    }, &cancelled, 5_000);
+    try std.testing.expect(pass_gate.passed());
+    try std.testing.expectEqualStrings("remote-gate-ok", pass_gate.stdout);
+
+    loopback.fail_after_calls = loopback.calls;
+    loopback.disconnect_exit_255 = true;
+
+    const fail_gate = try gates.evaluate(gate_arena.allocator(), &tools, .{
+        .name = "disconnect-check",
+        .cmd = "touch host-fallback-marker",
+    }, &cancelled, 5_000);
+    try std.testing.expect(!fail_gate.passed());
+    try std.testing.expectEqualStrings("RemoteDisconnected", fail_gate.execution_error.?);
+    try std.testing.expectError(error.FileNotFound, local_dir.access(io, "host-fallback-marker", .{}));
+    try std.testing.expectError(error.BashOutcomeUnknown, tools.execute("await bash('touch host-fallback-marker')", .{
+        .call_id = "tc_3",
+        .cancelled = &cancelled,
+        .observer = noop_observer,
+        .delegation = noop_bridge,
+    }));
+    try std.testing.expectError(error.FileNotFound, local_dir.access(io, "host-fallback-marker", .{}));
 }

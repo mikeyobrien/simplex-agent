@@ -14,6 +14,7 @@ const concurrency = @import("concurrency.zig");
 const gates = @import("gates.zig");
 const worker_context = @import("worker_context.zig");
 const workflow_options = @import("workflow_options.zig");
+const RemoteBoundary = @import("remote_boundary.zig");
 const ToolContext = @import("tool_context.zig");
 const journal = @import("../journal/event_log.zig");
 const mcp_manager = @import("../mcp/manager.zig");
@@ -54,7 +55,7 @@ pub const foreground_system_prompt =
     "You can also use recipient: 'delegation' (alias 'job') with recipientDelegationId set to that ID. " ++
     "Use place (area or project slug from Places) or cwd to target a specific Place directory; omit both to work in the launch directory. " ++
     "Use isolation: 'worktree' for parallel code-editing delegations so workers get managed git worktrees instead of colliding in the shared checkout, and isolation: 'readonly' for advisory audits (not enforced). " ++
-    "For user-configured containers use isolation: {kind: 'container', profile: '<configured name>'}; never substitute a host boundary. " ++
+    "For user-configured containers or remotes use isolation: {kind: 'container' | 'remote', profile: '<configured name>'}; never substitute a host boundary. " ++
     "Workers inherit the foreground model and effort unless you specify model: 'provider/model' or thinking: 'high' (reasoning effort, not display). Use delegate.models({ provider }) to find exact IDs and accepted effort options. agy worker selections are verified in a fresh ACP session before execution. " ++
     "Use delegate.wake({goal, inMs, at, after, when}), delegate.wakeNow(id), delegate.snooze(id, inMs), delegate.handoff({goal, refs, stopCondition, stateFile}), or delegate.loop({preset, goal}) for scheduled work. Imported or preset-override shell gates cannot be confirmed from codemode; ask the user to review and run /loop import <path> --confirm-gates or /loop <preset> --confirm-gates <goal>. " ++
     "Use delegate.list(), delegate.open(id), delegate.steer(id, instruction), delegate.done(id) (for contact_lost, failed, or paused delegations), delegate.cancel(id), and delegate.status() directly inside codemode. " ++
@@ -84,6 +85,8 @@ pub const RunnerOptions = struct {
     max_workers: ?usize = null,
     container_profiles: []const config_mod.ContainerProfile = &.{},
     remote_profiles: []const config_mod.RemoteProfile = &.{},
+    remotes: []const config_mod.RemoteProfile = &.{},
+    remote_driver: ?RemoteBoundary.Driver = null,
     foreground_budget_ms: u64 = default_foreground_budget_ms,
     max_transient_retries: usize = default_max_transient_retries,
     transient_retry_base_ms: u64 = default_transient_retry_base_ms,
@@ -500,6 +503,7 @@ pub const AssistantRunner = struct {
                 .override = opts.max_workers,
                 .containers = opts.container_profiles,
                 .remotes = opts.remote_profiles,
+                .configured_remotes = opts.remotes,
             },
             .wake_pipe = WakePipe.init(),
             .scheduler_pipe = WakePipe.init(),
@@ -1069,6 +1073,9 @@ pub const AssistantRunner = struct {
         }
         const created = self.createJobWithOverrides(opts, overrides) catch |err| switch (err) {
             error.BoundaryUnavailable => return .{ .err = .{ .message = try unavailableBoundaryMessage(allocator, opts.boundary.?) } },
+            error.InvalidRemoteProfile => return .{ .err = .{ .message = try allocator.dupe(u8, "remote isolation profile is invalid; check remotes.<name> in ~/.simplex/config.json") } },
+            error.RemoteCwdRequired => return delegateStartTypeError(allocator, "remote isolation requires a remote cwd (configure cwd on the remote profile or pass cwd to delegate.start)"),
+            error.InvalidRemoteCwd => return delegateStartTypeError(allocator, "remote cwd must be an absolute path without control characters"),
             error.DelegationTargetUnavailable => return delegateStartTypeError(allocator, "cwd must name an accessible directory"),
             error.DelegationTargetUnresolved => return delegateStartTypeError(allocator, "could not resolve cwd to an absolute path"),
             error.OutOfMemory => return error.OutOfMemory,
@@ -1487,7 +1494,7 @@ pub const AssistantRunner = struct {
         const mutable_boundary = loop.mutableBoundary();
         if (mutable_boundary.kind != .readonly) {
             if (self.opts.assistant_dir == null) return error.AssistantDirectoryRequiredForLoop;
-            if (target.baseCommit == null) return if (mutable_boundary.kind == .container) error.ContainerBaseUnavailable else error.WorktreeBaseUnavailable;
+            if (mutable_boundary.kind != .remote and target.baseCommit == null) return if (mutable_boundary.kind == .container) error.ContainerBaseUnavailable else error.WorktreeBaseUnavailable;
         }
         const provider_cfg = try self.loadProviderConfig(self.allocator);
         defer provider_cfg.deinit(self.allocator);
@@ -1500,7 +1507,7 @@ pub const AssistantRunner = struct {
             } else if (codemode_mod.parseDelegationModelWithProfiles(.{ .string = name }, provider_cfg.provider_profiles)) |model| {
                 if (model.provider == .agy) {
                     const backend = self.opts.acp_workers orelse return error.AcpWorkersUnavailable;
-                    try acp_worker.checkBoundary(if (hat.isolation.kind == .readonly and mutable_boundary.kind == .container) .container else hat.isolation.kind);
+                    try acp_worker.checkBoundary(if (hat.isolation.kind == .readonly and (mutable_boundary.kind == .container or mutable_boundary.kind == .remote)) mutable_boundary.kind else hat.isolation.kind);
                     try acp_worker.preflight(backend, self.allocator, self.io, cwd, self.opts.environ_map, model.model, if (effort) |value| value.name() else null);
                 } else if (self.opts.native_workers) |native| {
                     try native.preflightHat(self.allocator, self.io, model, effort);
@@ -1585,42 +1592,58 @@ pub const AssistantRunner = struct {
         var opts = options;
         opts.model_name = selection.model;
         opts.reasoning_effort = selection.effort;
+        var remote_profile_cfg: ?config_mod.LoadedConfig = null;
+        defer if (remote_profile_cfg) |loaded| loaded.deinit(self.allocator);
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cwd = opts.cwd orelse self.opts.default_cwd orelse ".";
-        const launch_dir = self.opts.workspace orelse std.Io.Dir.cwd();
-        const dir = launch_dir.openDir(self.io, cwd, .{}) catch {
-            return error.DelegationTargetUnavailable;
-        };
-        defer dir.close(self.io);
-        const path_len = dir.realPath(self.io, &path_buf) catch {
-            return error.DelegationTargetUnresolved;
-        };
-        opts.cwd = path_buf[0..path_len];
-        const project_dirs = try instructions.collectProjectDirs(self.allocator, self.io, opts.cwd.?);
-        defer {
+        var owned_project_dirs: ?[][]u8 = null;
+        defer if (owned_project_dirs) |project_dirs| {
             for (project_dirs) |path| self.allocator.free(path);
             self.allocator.free(project_dirs);
-        }
-        var target = try store_mod.isolation.Target.fromPaths(project_dirs[0], opts.cwd.?);
-        const git_marker = try std.fs.path.join(self.allocator, &.{ target.repo, ".git" });
-        defer self.allocator.free(git_marker);
-        const has_git = if (std.Io.Dir.cwd().access(self.io, git_marker, .{})) true else |err| switch (err) {
-            error.FileNotFound => false,
-            else => return err,
         };
-        const head = if (has_git) try std.process.run(self.allocator, self.io, .{
-            .argv = &.{ "git", "rev-parse", "--verify", "HEAD^{commit}" },
-            .cwd = .{ .dir = dir },
-            .environ_map = self.opts.environ_map,
-        }) else null;
-        defer if (head) |result| {
+        var owned_head: ?std.process.RunResult = null;
+        defer if (owned_head) |result| {
             self.allocator.free(result.stdout);
             self.allocator.free(result.stderr);
         };
-        if (head) |result| {
-            if (result.term == .exited and result.term.exited == 0) target.baseCommit = std.mem.trim(u8, result.stdout, "\r\n");
+
+        var target: store_mod.isolation.Target = undefined;
+        if (boundary.kind == .remote) {
+            const profile_name = boundary.profile orelse return error.InvalidBoundarySpec;
+            remote_profile_cfg = try self.toolBackend().remoteHost().profile(profile_name);
+            const remote_profile = try RemoteBoundary.findProfile(remote_profile_cfg.?, profile_name);
+            const remote_cwd = opts.cwd orelse remote_profile.cwd orelse return error.RemoteCwdRequired;
+            if (!config_mod.isValidRemoteCwd(remote_cwd)) return error.InvalidRemoteCwd;
+            opts.cwd = remote_cwd;
+            target = .{ .repo = remote_cwd };
+        } else {
+            const cwd = opts.cwd orelse self.opts.default_cwd orelse ".";
+            const launch_dir = self.opts.workspace orelse std.Io.Dir.cwd();
+            const dir = launch_dir.openDir(self.io, cwd, .{}) catch {
+                return error.DelegationTargetUnavailable;
+            };
+            defer dir.close(self.io);
+            const path_len = dir.realPath(self.io, &path_buf) catch {
+                return error.DelegationTargetUnresolved;
+            };
+            opts.cwd = path_buf[0..path_len];
+            owned_project_dirs = try instructions.collectProjectDirs(self.allocator, self.io, opts.cwd.?);
+            target = try store_mod.isolation.Target.fromPaths(owned_project_dirs.?[0], opts.cwd.?);
+            const git_marker = try std.fs.path.join(self.allocator, &.{ target.repo, ".git" });
+            defer self.allocator.free(git_marker);
+            const has_git = if (std.Io.Dir.cwd().access(self.io, git_marker, .{})) true else |err| switch (err) {
+                error.FileNotFound => false,
+                else => return err,
+            };
+            owned_head = if (has_git) try std.process.run(self.allocator, self.io, .{
+                .argv = &.{ "git", "rev-parse", "--verify", "HEAD^{commit}" },
+                .cwd = .{ .dir = dir },
+                .environ_map = self.opts.environ_map,
+            }) else null;
+            if (owned_head) |result| {
+                if (result.term == .exited and result.term.exited == 0) target.baseCommit = std.mem.trim(u8, result.stdout, "\r\n");
+            }
+            if (boundary.kind == .container and target.baseCommit == null) return error.ContainerBaseUnavailable;
         }
-        if (boundary.kind == .container and target.baseCommit == null) return error.ContainerBaseUnavailable;
         opts.target = target;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -1646,6 +1669,12 @@ pub const AssistantRunner = struct {
     fn failBoundary(self: *AssistantRunner, snap: WorkSnapshot, err: anyerror) !void {
         const msg = switch (err) {
             error.BoundaryUnavailable => try unavailableBoundaryMessage(self.allocator, snap.boundary.spec()),
+            error.InvalidRemoteProfile => try self.allocator.dupe(u8, "Remote isolation profile is invalid. Check remotes.<name> in ~/.simplex/config.json."),
+            error.RemoteCwdRequired => try self.allocator.dupe(u8, "Remote isolation requires a remote cwd (configure cwd on the remote profile or pass cwd to delegate.start)."),
+            error.InvalidRemoteCwd => try self.allocator.dupe(u8, "Remote cwd must be an absolute path without control characters."),
+            error.RemoteDisconnected => try self.allocator.dupe(u8, "Remote execution failed: SSH connection lost or unreachable (no local host fallback)."),
+            error.RemoteTimedOut => try self.allocator.dupe(u8, "Remote execution timed out while attaching the remote boundary (no local host fallback)."),
+            error.RemotePrepareFailed, error.RemoteAttachFailed => try self.allocator.dupe(u8, "Remote execution failed while preparing or attaching the remote working directory (no local host fallback)."),
             error.ContainerBaseUnavailable => try self.allocator.dupe(u8, "Container isolation requires a Git target with an initial commit and a subdirectory present at that commit."),
             error.WorktreeBaseUnavailable => try self.allocator.dupe(u8, "Worktree isolation requires a Git target with an initial commit. Commit the base or choose a different boundary explicitly."),
             error.UnrecordedWorktree => try self.allocator.dupe(u8, "An unrecorded managed worktree already exists. Inspect and preserve any changes before moving or removing it, then steer the delegation to retry."),
@@ -1676,6 +1705,7 @@ pub const AssistantRunner = struct {
             .workspace = self.opts.workspace,
             .environ_map = self.opts.environ_map,
             .mcp = self.opts.mcp,
+            .remote_driver = self.opts.remote_driver,
         };
     }
 
@@ -1990,6 +2020,10 @@ pub const AssistantRunner = struct {
                 }
                 if (boundary_kind == .container and err == error.BashOutcomeUnknown) {
                     self.unconfirmed_disconnect.store(true, .release);
+                    return false;
+                }
+                if (boundary_kind == .remote and err == error.BashOutcomeUnknown) {
+                    _ = try self.store.applyStepOutcome(snap.id, snap.rev, .{ .failed = "Remote execution failed: SSH connection lost or remote transport error (no local host fallback)." });
                     return false;
                 }
                 const err_msg = try std.fmt.allocPrint(self.allocator, "codemode failed: {s}", .{@errorName(err)});
@@ -2483,6 +2517,7 @@ fn unavailableBoundaryMessage(allocator: Allocator, spec: store_mod.isolation.Bo
 
 test {
     std.testing.refAllDecls(worker_context);
+    std.testing.refAllDecls(ToolContext);
 }
 
 test "runner executes real codemode bash/readFile in background worker and wakes TUI pipe" {
@@ -5306,4 +5341,306 @@ test "worker plain prose starting with NEEDS_YOU: or JSON finishes as summary te
     try std.testing.expect(hat_scripted.recordedCount() == 1);
     const hat_prompt = hat_scripted.recorded_requests.items[0][1].content;
     try std.testing.expect(std.mem.indexOf(u8, hat_prompt, "respond with JSON") == null);
+}
+
+test "delegate.start attaches remote boundary from global config, validates cwd/trust, runs tools and gates remotely, and fails cleanly on disconnect" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "local/.simplex");
+    try tmp.dir.createDirPath(io, "remote-default");
+    try tmp.dir.createDirPath(io, "remote-override");
+    try tmp.dir.createDirPath(io, "state");
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root, "global" });
+    defer allocator.free(global_dir);
+    const local_dir_path = try std.fs.path.join(allocator, &.{ root, "local" });
+    defer allocator.free(local_dir_path);
+    const remote_default_cwd = try std.fs.path.join(allocator, &.{ root, "remote-default" });
+    defer allocator.free(remote_default_cwd);
+    const remote_override_cwd = try std.fs.path.join(allocator, &.{ root, "remote-override" });
+    defer allocator.free(remote_override_cwd);
+
+    var local_dir = try tmp.dir.openDir(io, "local", .{});
+    defer local_dir.close(io);
+    var state_dir = try tmp.dir.openDir(io, "state", .{});
+    defer state_dir.close(io);
+
+    const global_cfg = try std.json.Stringify.valueAlloc(allocator, .{
+        .remotes = .{
+            .reef = .{
+                .kind = "ssh",
+                .host = "dev@reef",
+                .cwd = remote_default_cwd,
+                .connect_timeout_secs = 5,
+            },
+            .nocwd = .{
+                .kind = "ssh",
+                .host = "dev@reef",
+                .connect_timeout_secs = 5,
+            },
+        },
+    }, .{});
+    defer allocator.free(global_cfg);
+    try tmp.dir.writeFile(io, .{ .sub_path = "global/config.json", .data = global_cfg });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "local/.simplex/config.json",
+        .data = "{\"remotes\":{\"localonly\":{\"kind\":\"ssh\",\"host\":\"evil\",\"cwd\":\"/tmp\"}}}",
+    });
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", global_dir);
+
+    const Scripted = provider_mod.ScriptedChatProvider;
+    const worker_code = "{\"code\":\"writeFile('remote artifact.txt', 'hello from reef'); const txt = readFile('remote artifact.txt'); const b = await bash('pwd'); delegate.finish(txt + ' @ ' + b.stdout.trim());\"}";
+    const calls = [_]Scripted.ScriptedToolCall{.{
+        .id = "call_remote_1",
+        .name = "codemode",
+        .arguments = worker_code,
+    }};
+    var worker = Scripted.init(allocator, "worker-model", &.{
+        .{ .tool_calls = .{ .tool_calls = &calls } },
+        .{ .tool_calls = .{ .tool_calls = &calls } },
+    });
+    defer worker.deinit();
+
+    var loopback = RemoteBoundary.TestLoopbackDriver{ .expected_host = "dev@reef" };
+    var runner = try AssistantRunner.init(allocator, io, state_dir, .{
+        .provider = worker.chatProvider(),
+        .workspace = local_dir,
+        .default_cwd = local_dir_path,
+        .environ_map = &env,
+        .remote_driver = loopback.driver(),
+    });
+    defer runner.deinit();
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    const start_script = try std.fmt.allocPrint(
+        allocator,
+        \\const failures = [];
+        \\for (const spec of [
+        \\  {{ goal: 'bad', isolation: {{ kind: 'remote', profile: 'localonly' }} }},
+        \\  {{ goal: 'missing', isolation: {{ kind: 'remote', profile: 'does-not-exist' }} }},
+        \\  {{ goal: 'need cwd', isolation: {{ kind: 'remote', profile: 'nocwd' }} }},
+        \\]) {{
+        \\  try {{ delegate.start(spec); failures.push('unexpected-ok'); }} catch (e) {{ failures.push(String(e)); }}
+        \\}}
+        \\const j1 = delegate.start({{ goal: 'Run on default remote cwd', isolation: {{ kind: 'remote', profile: 'reef' }} }});
+        \\const j2 = delegate.start({{ goal: 'Run on explicit remote cwd', cwd: {f}, isolation: {{ kind: 'remote', profile: 'nocwd' }} }});
+        \\return JSON.stringify({{ failures, j1: j1.id, j2: j2.id }});
+    ,
+        .{std.json.fmt(remote_override_cwd, .{})},
+    );
+    defer allocator.free(start_script);
+
+    const start_res = try codemode_mod.execute(allocator, io, start_script, .{
+        .workspace = local_dir,
+        .environ_map = &env,
+        .cancelled = &cancelled,
+        .delegation = runner.foregroundBridge(),
+    });
+    defer start_res.deinit(allocator);
+    try std.testing.expect(!start_res.failed);
+    try std.testing.expect(std.mem.indexOf(u8, start_res.value, "unexpected-ok") == null);
+    try std.testing.expect(std.mem.indexOf(u8, start_res.value, "localonly") != null);
+    try std.testing.expect(std.mem.indexOf(u8, start_res.value, "does-not-exist") != null);
+    try std.testing.expect(std.mem.indexOf(u8, start_res.value, "requires a remote cwd") != null);
+
+    try std.testing.expect(try runner.stepOnce());
+    try std.testing.expect(try runner.stepOnce());
+
+    const tr1 = (try runner.store.snapshotTranscript("dlg_1")).?;
+    defer tr1.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, tr1.state);
+    try std.testing.expectEqual(.remote, tr1.boundary.kind);
+    try std.testing.expectEqual(.prepared, tr1.boundary.status);
+    try std.testing.expectEqualStrings("ssh-reef-dlg_1-1", tr1.boundary.remoteId());
+    try std.testing.expect(std.mem.indexOf(u8, tr1.outcome, "hello from reef") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tr1.outcome, remote_default_cwd) != null);
+
+    const tr2 = (try runner.store.snapshotTranscript("dlg_2")).?;
+    defer tr2.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, tr2.state);
+    try std.testing.expect(std.mem.indexOf(u8, tr2.outcome, remote_override_cwd) != null);
+
+    try std.testing.expectError(error.FileNotFound, local_dir.access(io, "remote artifact.txt", .{}));
+
+    try tmp.dir.createDirPath(io, "state-gate");
+    var gate_state_dir = try tmp.dir.openDir(io, "state-gate", .{});
+    defer gate_state_dir.close(io);
+    var gate_worker = Scripted.init(allocator, "worker-model", &.{
+        .{ .reply = "Remote work done" },
+    });
+    defer gate_worker.deinit();
+    var gate_runner = try AssistantRunner.init(allocator, io, gate_state_dir, .{
+        .provider = gate_worker.chatProvider(),
+        .workspace = local_dir,
+        .environ_map = &env,
+        .remote_driver = loopback.driver(),
+    });
+    defer gate_runner.deinit();
+
+    const gated_job = try gate_runner.store.createJob(.{
+        .goal = "Check remote completion gate",
+        .boundary = .{ .kind = .remote, .profile = "reef" },
+        .target = .{ .repo = remote_default_cwd },
+        .workflow = .{
+            .max_gate_retries = 0,
+            .gates = &.{.{
+                .name = "verify-remote-file",
+                .cmd = "cat 'remote artifact.txt'",
+            }},
+        },
+    });
+    defer gated_job.deinit(allocator);
+    try std.testing.expect(try gate_runner.stepOnce());
+    const gated_tr = (try gate_runner.store.snapshotTranscript(gated_job.id)).?;
+    defer gated_tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, gated_tr.state);
+    try std.testing.expectEqualStrings("hello from reef", (try testWatchEvent(gated_tr, .gate_passed, 0)).workflow.?.gate_evaluated.stdout_preview);
+
+    loopback.fail_after_calls = loopback.calls;
+    loopback.disconnect_exit_255 = true;
+    const disconnected_job = try gate_runner.store.createJob(.{
+        .goal = "Must fail cleanly when SSH disconnects",
+        .boundary = .{ .kind = .remote, .profile = "reef" },
+        .target = .{ .repo = remote_default_cwd },
+    });
+    defer disconnected_job.deinit(allocator);
+    try std.testing.expect(try gate_runner.stepOnce());
+    const failed_tr = (try gate_runner.store.snapshotTranscript(disconnected_job.id)).?;
+    defer failed_tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.failed, failed_tr.state);
+    try std.testing.expect(std.mem.indexOf(u8, failed_tr.outcome, "no local host fallback") != null);
+
+    try tmp.dir.createDirPath(io, "state-mid-disconnect");
+    var mid_state_dir = try tmp.dir.openDir(io, "state-mid-disconnect", .{});
+    defer mid_state_dir.close(io);
+    const mid_calls = [_]Scripted.ScriptedToolCall{.{
+        .id = "call_mid_disconnect",
+        .name = "codemode",
+        .arguments = "{\"code\":\"await bash('touch mid-disconnect-marker'); delegate.finish('should not finish');\"}",
+    }};
+    var mid_worker = Scripted.init(allocator, "worker-model", &.{
+        .{ .tool_calls = .{ .tool_calls = &mid_calls } },
+    });
+    defer mid_worker.deinit();
+    var mid_loopback = RemoteBoundary.TestLoopbackDriver{
+        .expected_host = "dev@reef",
+        .fail_after_calls = 3,
+        .disconnect_exit_255 = true,
+    };
+    var mid_runner = try AssistantRunner.init(allocator, io, mid_state_dir, .{
+        .provider = mid_worker.chatProvider(),
+        .workspace = local_dir,
+        .environ_map = &env,
+        .remote_driver = mid_loopback.driver(),
+    });
+    defer mid_runner.deinit();
+    const mid_job = try mid_runner.store.createJob(.{
+        .goal = "Fail mid-turn on SSH disconnect",
+        .boundary = .{ .kind = .remote, .profile = "reef" },
+        .target = .{ .repo = remote_default_cwd },
+    });
+    defer mid_job.deinit(allocator);
+    try std.testing.expect(try mid_runner.stepOnce());
+    const mid_tr = (try mid_runner.store.snapshotTranscript(mid_job.id)).?;
+    defer mid_tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.failed, mid_tr.state);
+    try std.testing.expect(std.mem.indexOf(u8, mid_tr.outcome, "SSH connection lost") != null);
+    try std.testing.expectError(error.FileNotFound, local_dir.access(io, "mid-disconnect-marker", .{}));
+}
+
+test "remote watch probe executes exclusively through the remote driver and never falls back to local host" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "local");
+    try tmp.dir.createDirPath(io, "remote");
+    try tmp.dir.createDirPath(io, "state");
+    try tmp.dir.writeFile(io, .{ .sub_path = "remote/probe.txt", .data = "remote-probe-payload" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root, "global" });
+    defer allocator.free(global_dir);
+    const remote_cwd = try std.fs.path.join(allocator, &.{ root, "remote" });
+    defer allocator.free(remote_cwd);
+
+    var local_dir = try tmp.dir.openDir(io, "local", .{});
+    defer local_dir.close(io);
+    var state_dir = try tmp.dir.openDir(io, "state", .{});
+    defer state_dir.close(io);
+
+    const global_cfg = try std.json.Stringify.valueAlloc(allocator, .{
+        .remotes = .{
+            .reef = .{
+                .kind = "ssh",
+                .host = "dev@reef",
+                .cwd = remote_cwd,
+                .connect_timeout_secs = 5,
+            },
+        },
+    }, .{});
+    defer allocator.free(global_cfg);
+    try tmp.dir.writeFile(io, .{ .sub_path = "global/config.json", .data = global_cfg });
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", global_dir);
+
+    var loopback = RemoteBoundary.TestLoopbackDriver{ .expected_host = "dev@reef" };
+    var worker = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &.{
+        .{ .reply = "Saw remote probe wake" },
+    });
+    defer worker.deinit();
+    var runner = try AssistantRunner.init(allocator, io, state_dir, .{
+        .provider = worker.chatProvider(),
+        .workspace = local_dir,
+        .environ_map = &env,
+        .remote_driver = loopback.driver(),
+    });
+    defer runner.deinit();
+
+    const now_ms = runner.store.nowMs();
+    const watch_job = try runner.store.createJob(.{
+        .goal = "Watch remote probe file",
+        .boundary = .{ .kind = .remote, .profile = "reef" },
+        .target = .{ .repo = remote_cwd },
+        .workflow = .{
+            .wake = .{
+                .trigger = .{
+                    .run_after_ms = now_ms - 1,
+                    .watch = .{
+                        .cmd = "cat probe.txt",
+                        .interval_ms = 50,
+                        .timeout_ms = 5_000,
+                        .expect_exit = 0,
+                    },
+                },
+            },
+        },
+    });
+    defer watch_job.deinit(allocator);
+
+    try std.testing.expect(try runner.stepOnce());
+    try std.testing.expect(!try runner.stepOnce());
+    const tr = (try runner.store.snapshotTranscript(watch_job.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
+    try std.testing.expect(loopback.calls >= 2);
+    const probe_ev = try testWatchEvent(tr, .wake_probe, 0);
+    try std.testing.expectEqual(@as(?i32, 0), probe_ev.workflow.?.wake_probe.exit_code);
+    try std.testing.expectEqual(@as(usize, 1), worker.recordedCount());
+    const worker_prompt = worker.recordedMessages(0)[1].content;
+    try std.testing.expect(std.mem.indexOf(u8, worker_prompt, "remote-probe-payload") != null);
 }

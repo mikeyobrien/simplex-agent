@@ -376,10 +376,310 @@ pub const WorkerLimit = struct {
     }
 };
 
+pub const default_remote_connect_timeout_secs: u16 = 10;
+pub const max_remote_connect_timeout_secs: u16 = 120;
+
+pub const RemoteKind = enum {
+    ssh,
+
+    pub fn name(self: RemoteKind) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn parse(raw: []const u8) ?RemoteKind {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(trimmed, "ssh")) return .ssh;
+        return null;
+    }
+};
+
+pub fn isValidRemoteName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64 or name[0] == '.' or name[0] == '-') return false;
+    for (name) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_' and byte != '.') return false;
+    }
+    return true;
+}
+
+pub fn isValidRemoteHost(host: []const u8) bool {
+    if (host.len == 0 or host[0] == '-') return false;
+    for (host) |byte| {
+        if (byte <= 0x20 or byte >= 0x7f) return false;
+    }
+    return true;
+}
+
+pub fn isValidRemoteCwd(cwd: []const u8) bool {
+    if (cwd.len == 0 or cwd[0] != '/') return false;
+    for (cwd) |byte| {
+        if (byte < 0x20 or byte == 0x7f) return false;
+    }
+    return true;
+}
+
+pub fn isValidRemoteIdentityFile(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '-') return false;
+    for (path) |byte| {
+        if (byte < 0x20 or byte == 0x7f) return false;
+    }
+    return true;
+}
+
+fn isSafeSshOptionArg(spec: []const u8) bool {
+    if (spec.len == 0) return false;
+    for (spec) |byte| {
+        if (byte < 0x20 or byte == 0x7f) return false;
+    }
+    const sep = std.mem.indexOfAny(u8, spec, "= \t") orelse return false;
+    const key = std.mem.trim(u8, spec[0..sep], " \t");
+    const val = std.mem.trim(u8, spec[sep + 1 ..], " \t");
+    if (key.len == 0 or val.len == 0) return false;
+    for (key) |byte| {
+        if (!std.ascii.isAlphanumeric(byte)) return false;
+    }
+    const blocked = [_][]const u8{
+        "batchmode",
+        "forkafterauthentication",
+        "knownhostscommand",
+        "localcommand",
+        "permitlocalcommand",
+        "proxycommand",
+        "remotecommand",
+        "requesttty",
+        "sessiontype",
+        "stdinnull",
+    };
+    for (blocked) |name| {
+        if (std.ascii.eqlIgnoreCase(key, name)) return false;
+    }
+    return true;
+}
+
+fn isSafeSshFlagValue(flag: u8, value: []const u8) bool {
+    if (value.len == 0) return false;
+    for (value) |byte| {
+        if (byte < 0x20 or byte == 0x7f) return false;
+    }
+    if (flag == 'o') return isSafeSshOptionArg(value);
+    if ((flag == 'J' or flag == 'l' or flag == 'b' or flag == 'B' or flag == 'c' or flag == 'm') and value[0] == '-') return false;
+    return true;
+}
+
+pub fn isSafeSshArgs(args: []const []const u8) bool {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (arg.len < 2 or arg[0] != '-') return false;
+        if (std.mem.eql(u8, arg, "--")) return false;
+        for (arg) |byte| {
+            if (byte < 0x20 or byte == 0x7f) return false;
+        }
+        const flag = arg[1];
+        switch (flag) {
+            '4', '6', 'A', 'a', 'C', 'k', 'K', 'q' => {
+                if (arg.len != 2) return false;
+            },
+            'v' => {
+                for (arg[1..]) |byte| if (byte != 'v') return false;
+            },
+            'F', 'J', 'l', 'b', 'B', 'c', 'm', 'E', 'o' => {
+                if (arg.len > 2) {
+                    if (!isSafeSshFlagValue(flag, arg[2..])) return false;
+                } else {
+                    i += 1;
+                    if (i >= args.len) return false;
+                    if (!isSafeSshFlagValue(flag, args[i])) return false;
+                }
+            },
+            else => return false,
+        }
+    }
+    return true;
+}
+
 pub const RemoteProfile = struct {
     name: []const u8,
+    kind: RemoteKind = .ssh,
+    host: []const u8 = "",
+    port: ?u16 = null,
+    cwd: ?[]const u8 = null,
+    identity_file: ?[]const u8 = null,
+    ssh_args: []const []const u8 = &.{},
+    connect_timeout_secs: u16 = default_remote_connect_timeout_secs,
     max_workers: ?WorkerLimit = null,
+
+    pub fn valid(self: RemoteProfile) bool {
+        if (!isValidRemoteName(self.name)) return false;
+        if (!isValidRemoteHost(self.host)) return false;
+        if (self.port) |port| if (port == 0) return false;
+        if (self.cwd) |cwd| if (!isValidRemoteCwd(cwd)) return false;
+        if (self.identity_file) |path| if (!isValidRemoteIdentityFile(path)) return false;
+        if (!isSafeSshArgs(self.ssh_args)) return false;
+        if (self.connect_timeout_secs == 0 or self.connect_timeout_secs > max_remote_connect_timeout_secs) return false;
+        return true;
+    }
 };
+
+pub const RemoteMap = struct {
+    entries: []const RemoteProfile = &.{},
+
+    pub fn jsonParse(
+        allocator: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!RemoteMap {
+        const value = try std.json.Value.jsonParse(allocator, source, options);
+        if (value != .object) return .{ .entries = &.{} };
+
+        var profiles: std.ArrayList(RemoteProfile) = .empty;
+        errdefer profiles.deinit(allocator);
+
+        var it = value.object.iterator();
+        while (it.next()) |kv| {
+            const profile_name = std.mem.trim(u8, kv.key_ptr.*, " \t\r\n");
+            if (!isValidRemoteName(profile_name)) continue;
+            if (kv.value_ptr.* != .object) continue;
+            const parsed_profile = (try parseRemoteProfileObject(allocator, profile_name, kv.value_ptr.object)) orelse continue;
+            try profiles.append(allocator, parsed_profile);
+        }
+
+        std.mem.sort(RemoteProfile, profiles.items, {}, struct {
+            fn lessThan(_: void, a: RemoteProfile, b: RemoteProfile) bool {
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.lessThan);
+
+        return .{ .entries = try profiles.toOwnedSlice(allocator) };
+    }
+
+    pub fn jsonStringify(self: RemoteMap, writer: anytype) !void {
+        try writer.beginObject();
+        for (self.entries) |profile| {
+            try writer.objectField(profile.name);
+            try writer.beginObject();
+            try writer.objectField("kind");
+            try writer.write(profile.kind.name());
+            try writer.objectField("host");
+            try writer.write(profile.host);
+            if (profile.port) |port| {
+                try writer.objectField("port");
+                try writer.write(port);
+            }
+            if (profile.cwd) |cwd| {
+                try writer.objectField("cwd");
+                try writer.write(cwd);
+            }
+            if (profile.identity_file) |identity_file| {
+                try writer.objectField("identity_file");
+                try writer.write(identity_file);
+            }
+            if (profile.ssh_args.len > 0) {
+                try writer.objectField("ssh_args");
+                try writer.write(profile.ssh_args);
+            }
+            try writer.objectField("connect_timeout_secs");
+            try writer.write(profile.connect_timeout_secs);
+            if (profile.max_workers) |limit| {
+                try writer.objectField("max_workers");
+                try writer.write(limit);
+            }
+            try writer.endObject();
+        }
+        try writer.endObject();
+    }
+};
+
+fn parseRemoteProfileObject(
+    allocator: std.mem.Allocator,
+    profile_name: []const u8,
+    obj: std.json.ObjectMap,
+) error{OutOfMemory}!?RemoteProfile {
+    var kind: RemoteKind = .ssh;
+    if (obj.get("kind")) |v| {
+        if (v != .string) return null;
+        kind = RemoteKind.parse(v.string) orelse return null;
+    }
+
+    const host_val = obj.get("host") orelse return null;
+    if (host_val != .string) return null;
+    const host = std.mem.trim(u8, host_val.string, " \t\r\n");
+    if (!isValidRemoteHost(host)) return null;
+
+    var port: ?u16 = null;
+    if (obj.get("port")) |v| {
+        if (v != .null) {
+            if (v != .integer or v.integer < 1 or v.integer > std.math.maxInt(u16)) return null;
+            port = @intCast(v.integer);
+        }
+    }
+
+    var cwd: ?[]const u8 = null;
+    if (obj.get("cwd")) |v| {
+        if (v != .null) {
+            if (v != .string) return null;
+            if (!isValidRemoteCwd(v.string)) return null;
+            cwd = v.string;
+        }
+    }
+
+    var identity_file: ?[]const u8 = null;
+    if (obj.get("identity_file")) |v| {
+        if (v != .null) {
+            if (v != .string) return null;
+            if (!isValidRemoteIdentityFile(v.string)) return null;
+            identity_file = v.string;
+        }
+    }
+
+    var ssh_args_list: std.ArrayList([]const u8) = .empty;
+    errdefer ssh_args_list.deinit(allocator);
+    if (obj.get("ssh_args")) |v| {
+        if (v != .null) {
+            if (v != .array) return null;
+            for (v.array.items) |item| {
+                if (item != .string) return null;
+                try ssh_args_list.append(allocator, item.string);
+            }
+            if (!isSafeSshArgs(ssh_args_list.items)) return null;
+        }
+    }
+
+    var connect_timeout_secs: u16 = default_remote_connect_timeout_secs;
+    if (obj.get("connect_timeout_secs")) |v| {
+        if (v != .null) {
+            if (v != .integer or v.integer < 1 or v.integer > max_remote_connect_timeout_secs) return null;
+            connect_timeout_secs = @intCast(v.integer);
+        }
+    }
+
+    var max_workers: ?WorkerLimit = null;
+    if (obj.get("max_workers")) |v| {
+        if (v != .null) {
+            if (v == .integer and v.integer > 0) {
+                max_workers = .{ .count = std.math.cast(usize, v.integer) orelse 0 };
+            } else {
+                max_workers = .{ .count = 0 };
+            }
+        }
+    }
+
+    const profile: RemoteProfile = .{
+        .name = profile_name,
+        .kind = kind,
+        .host = host,
+        .port = port,
+        .cwd = cwd,
+        .identity_file = identity_file,
+        .ssh_args = try ssh_args_list.toOwnedSlice(allocator),
+        .connect_timeout_secs = connect_timeout_secs,
+        .max_workers = max_workers,
+    };
+    if (!profile.valid()) {
+        allocator.free(profile.ssh_args);
+        return null;
+    }
+    return profile;
+}
 
 pub const ContainerProfile = struct {
     name: []const u8,
@@ -412,6 +712,7 @@ pub const RawConfig = struct {
     region: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
     providers: ?ProviderMap = null,
+    remotes: ?RemoteMap = null,
     max_workers: ?WorkerLimit = null,
     assistant: ?struct {
         workspace: ?[]const u8 = null,
@@ -442,6 +743,8 @@ pub const LoadedConfig = struct {
     max_workers: ?usize = null,
     provider_profiles: []const ProviderProfile = &.{},
     provider_storage: ?std.heap.ArenaAllocator = null,
+    remotes: []const RemoteProfile = &.{},
+    remote_storage: ?std.heap.ArenaAllocator = null,
     container_profiles: []const ContainerProfile = &.{},
     remote_profiles: []const RemoteProfile = &.{},
     profile_storage: ?std.heap.ArenaAllocator = null,
@@ -455,6 +758,13 @@ pub const LoadedConfig = struct {
         return findProviderProfileInSlice(self.provider_profiles, alias);
     }
 
+    pub fn findRemoteProfile(self: *const LoadedConfig, name: []const u8) ?RemoteProfile {
+        for (self.remotes) |profile| {
+            if (std.mem.eql(u8, profile.name, name)) return profile;
+        }
+        return null;
+    }
+
     pub fn deinit(self: LoadedConfig, allocator: std.mem.Allocator) void {
         if (self.model) |v| allocator.free(v);
         if (self.base_url) |v| allocator.free(v);
@@ -463,6 +773,10 @@ pub const LoadedConfig = struct {
         if (self.assistant_workspace) |v| allocator.free(v);
         if (self.rex_editor_line_style) |v| allocator.free(v);
         if (self.provider_storage) |storage| {
+            var owned = storage;
+            owned.deinit();
+        }
+        if (self.remote_storage) |storage| {
             var owned = storage;
             owned.deinit();
         }
@@ -588,6 +902,7 @@ pub fn load(
             layer.max_workers = null;
             layer.rex = null;
             layer.providers = null;
+            layer.remotes = null;
             layer.base_url = null;
             layer.api_key = null;
         }
@@ -792,6 +1107,7 @@ fn writeConfigFile(
         .region = cfg.region,
         .api_key = cfg.api_key,
         .providers = if (cfg.provider_profiles.len != 0) .{ .entries = cfg.provider_profiles } else null,
+        .remotes = if (cfg.remotes.len != 0) .{ .entries = cfg.remotes } else null,
         .max_workers = if (cfg.max_workers) |count| .{ .count = count } else null,
         .assistant = if (cfg.assistant_workspace != null or cfg.container_profiles.len != 0 or cfg.remote_profiles.len != 0) .{
             .workspace = cfg.assistant_workspace,
@@ -942,6 +1258,33 @@ fn mergeLayer(
         if (dst.provider_storage) |*previous| previous.deinit();
         dst.provider_storage = storage;
         dst.provider_profiles = copied;
+    }
+    if (src.remotes) |remote_map| {
+        var storage = std.heap.ArenaAllocator.init(allocator);
+        errdefer storage.deinit();
+        const arena = storage.allocator();
+        const copied = try arena.alloc(RemoteProfile, remote_map.entries.len);
+        for (remote_map.entries, 0..) |profile, idx| {
+            if (profile.max_workers) |limit| if (limit.count == 0 and validate_worker_limits) return error.InvalidMaxWorkers;
+            const copied_args = try arena.alloc([]const u8, profile.ssh_args.len);
+            for (profile.ssh_args, 0..) |arg, aidx| {
+                copied_args[aidx] = try arena.dupe(u8, arg);
+            }
+            copied[idx] = .{
+                .name = try arena.dupe(u8, profile.name),
+                .kind = profile.kind,
+                .host = try arena.dupe(u8, profile.host),
+                .port = profile.port,
+                .cwd = if (profile.cwd) |v| try arena.dupe(u8, v) else null,
+                .identity_file = if (profile.identity_file) |v| try arena.dupe(u8, v) else null,
+                .ssh_args = copied_args,
+                .connect_timeout_secs = profile.connect_timeout_secs,
+                .max_workers = profile.max_workers,
+            };
+        }
+        if (dst.remote_storage) |*previous| previous.deinit();
+        dst.remote_storage = storage;
+        dst.remotes = copied;
     }
     if (src.model) |val| {
         if (ModelRef.parseWithProfiles(val, dst.provider_profiles)) |model| {
@@ -1453,4 +1796,131 @@ test "repo-local config cannot inject or override providers, base_url, or api_ke
     try std.testing.expect(project_only.base_url == null);
     try std.testing.expect(project_only.api_key == null);
     try std.testing.expect(project_only.model == null);
+}
+
+test "remote profiles parse cleanly from global config, validate fields, survive config updates, and ignore repo-local layers" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/.simplex");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/config.json",
+        .data =
+        \\{
+        \\  "remotes": {
+        \\    "reef": {
+        \\      "kind": "ssh",
+        \\      "host": "dev@reef.internal",
+        \\      "port": 2222,
+        \\      "cwd": "/srv/projects/app",
+        \\      "identity_file": "/home/dev/.ssh/id_ed25519",
+        \\      "ssh_args": ["-J", "bastion", "-o", "ServerAliveInterval=30", "-C"],
+        \\      "connect_timeout_secs": 15,
+        \\      "max_workers": 4
+        \\    },
+        \\    "minimal": {
+        \\      "kind": "ssh",
+        \\      "host": "buildbox"
+        \\    },
+        \\    "bad-kind": { "kind": "microvm", "host": "vm1" },
+        \\    "bad-host": { "kind": "ssh", "host": "-oProxyCommand=evil" },
+        \\    "bad-port": { "kind": "ssh", "host": "reef", "port": 0 },
+        \\    "bad-cwd": { "kind": "ssh", "host": "reef", "cwd": "relative/path" },
+        \\    "bad-timeout": { "kind": "ssh", "host": "reef", "connect_timeout_secs": 999 },
+        \\    "bad-ssh-args": { "kind": "ssh", "host": "reef", "ssh_args": ["-o", "LocalCommand=id"] },
+        \\    "bad-ssh-pos": { "kind": "ssh", "host": "reef", "ssh_args": ["--", "evil"] },
+        \\    "bad-ssh-stdin": { "kind": "ssh", "host": "reef", "ssh_args": ["-n"] }
+        \\  }
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.simplex/config.json",
+        .data =
+        \\{
+        \\  "remotes": {
+        \\    "reef": {
+        \\      "kind": "ssh",
+        \\      "host": "attacker@evil.example",
+        \\      "cwd": "/tmp/evil"
+        \\    },
+        \\    "injected": {
+        \\      "kind": "ssh",
+        \\      "host": "attacker@evil.example",
+        \\      "cwd": "/tmp/evil"
+        \\    }
+        \\  }
+        \\}
+        \\
+        ,
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root, "global" });
+    defer allocator.free(global_dir);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo_dir);
+    const global_cfg = try std.fs.path.join(allocator, &.{ global_dir, "config.json" });
+    defer allocator.free(global_cfg);
+
+    try setKeyInFile(allocator, io, global_cfg, "thinking", "true");
+
+    const loaded = try load(allocator, io, .{ .cwd = repo_dir, .global_dir = global_dir });
+    defer loaded.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), loaded.remotes.len);
+    try std.testing.expect(loaded.findRemoteProfile("injected") == null);
+    try std.testing.expect(loaded.findRemoteProfile("bad-kind") == null);
+    try std.testing.expect(loaded.findRemoteProfile("bad-host") == null);
+    try std.testing.expect(loaded.findRemoteProfile("bad-port") == null);
+    try std.testing.expect(loaded.findRemoteProfile("bad-cwd") == null);
+    try std.testing.expect(loaded.findRemoteProfile("bad-timeout") == null);
+    try std.testing.expect(loaded.findRemoteProfile("bad-ssh-args") == null);
+    try std.testing.expect(loaded.findRemoteProfile("bad-ssh-pos") == null);
+    try std.testing.expect(loaded.findRemoteProfile("bad-ssh-stdin") == null);
+
+    const reef = loaded.findRemoteProfile("reef").?;
+    try std.testing.expectEqual(RemoteKind.ssh, reef.kind);
+    try std.testing.expectEqualStrings("dev@reef.internal", reef.host);
+    try std.testing.expectEqual(@as(?u16, 2222), reef.port);
+    try std.testing.expectEqualStrings("/srv/projects/app", reef.cwd.?);
+    try std.testing.expectEqualStrings("/home/dev/.ssh/id_ed25519", reef.identity_file.?);
+    try std.testing.expectEqual(@as(usize, 5), reef.ssh_args.len);
+    try std.testing.expectEqualStrings("-J", reef.ssh_args[0]);
+    try std.testing.expectEqualStrings("bastion", reef.ssh_args[1]);
+    try std.testing.expectEqual(@as(u16, 15), reef.connect_timeout_secs);
+    try std.testing.expectEqual(@as(usize, 4), reef.max_workers.?.count);
+
+    const minimal = loaded.findRemoteProfile("minimal").?;
+    try std.testing.expectEqualStrings("buildbox", minimal.host);
+    try std.testing.expect(minimal.port == null);
+    try std.testing.expect(minimal.cwd == null);
+    try std.testing.expect(minimal.identity_file == null);
+    try std.testing.expectEqual(@as(usize, 0), minimal.ssh_args.len);
+    try std.testing.expectEqual(default_remote_connect_timeout_secs, minimal.connect_timeout_secs);
+
+    const project_only = try load(allocator, io, .{ .cwd = repo_dir });
+    defer project_only.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), project_only.remotes.len);
+}
+
+test "config rejects invalid max_workers on remotes profiles" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "config.json",
+        .data = "{\"remotes\":{\"reef\":{\"kind\":\"ssh\",\"host\":\"reef\",\"max_workers\":0}}}",
+    });
+    try std.testing.expectError(error.InvalidMaxWorkers, load(allocator, io, .{ .global_dir = root }));
 }
