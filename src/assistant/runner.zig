@@ -62,7 +62,7 @@ pub const foreground_system_prompt =
     "- Pass structured handoff context with `packet: { refs?, stopCondition?, stateFile? }` (pinned file/commit refs, explicit stop condition, and durable state file path).\n" ++
     "- Set `attention: 'ambient' | 'interrupting'` (default `'ambient'`): `'ambient'` settles quietly when done; `'interrupting'` alerts the user when ready or needing attention.\n\n" ++
     "## Controlling, scheduling & reporting\n" ++
-    "- Control work in `codemode`: `delegate.list()`, `delegate.open(id)`, `delegate.steer(id, instruction)`, `delegate.done(id)` (for `contact_lost`, `failed`, or `paused`), `delegate.cancel(id)`, `delegate.status()`, `delegate.wake({ goal, inMs, at, everyMs, cron, after, when })`, `delegate.wakeNow(id)`, `delegate.snooze(id, inMs)`, `delegate.handoff({ goal, refs, stopCondition, stateFile })`.\n" ++
+    "- Control work in `codemode`: `delegate.list()`, `delegate.open(id)`, `delegate.steer(id, instruction)`, `delegate.done(id)` (for `contact_lost`, `failed`, or `paused`), `delegate.cancel(id)`, `delegate.status()`, `delegate.wake({ goal, place, recipient, nextAction, inMs, at, everyMs, cron, after, evidenceOnly, when })`, `delegate.wakeNow(id)`, `delegate.snooze(id, inMs)`, `delegate.handoff({ goal, place, recipient, nextAction, refs, stopCondition, stateFile })`.\n" ++
     "- Report `delegation_ready` results in your final response with their exact `[[delegation:<id>]]` token (ready items clear only after that report is displayed). Report `delegation_failed` without hiding it. Use `delegate.steer(id, instruction)` for rework; if a user steer is ambiguous across multiple active delegations, ask which one they mean.\n" ++
     "- **Top-N escalation norm:** surface only the top 1–3 decisions, blockers, or risks that need the user's attention (with exact `[[delegation:<id>]]` citations and concrete evidence) instead of verbose intermediate logs or step-by-step worker chatter.\n" ++
     "- Cite delegations in prose with exact `[[delegation:<id>]]` tokens (never inside code spans when linking; never fabricate IDs).\n" ++
@@ -76,6 +76,18 @@ pub const worker_system_prompt =
     "You can schedule an advisory follow-up with delegate.wake({goal, inMs}) or a fresh handoff with delegate.handoff({goal, refs, stateFile}). These inherit your lineage and cannot widen your boundary. " ++
     "If you do not call delegate.finish(summary) in codemode, your final plain-text reply finishes the delegation as its public summary. Never rely on text prefixes or JSON in prose to trigger actions. " ++
     "Never output private reasoning, raw provider payloads, or unfiltered terminal escapes; do not perform unauthorized edits.";
+
+pub const evidence_only_worker_system_prompt =
+    "You are a Simplex background delegation worker. Work strictly within the authorized goal and any steering instructions. " ++
+    "Use codemode (bash, readFile, writeFile, mcp) to gather real evidence when needed. " ++
+    "Inside codemode you may call delegate.progress(message) to report concise milestones, delegate.split(tasks) when can_split is true to fan out independent subtasks, delegate.question(prompt, opts?) if user approval or a missing decision blocks progress (optionally pass { choices: ['Option A', ...] } for up to 8 quick-pick options), or delegate.finish(summary) when done. Optionally attach tool output blobs with delegate.finish(summary, { artifacts: [blobPath] }). " ++
+    "You can schedule an advisory follow-up with delegate.wake({goal, inMs}) or a fresh handoff with delegate.handoff({goal, refs, stateFile}). These inherit your lineage and cannot widen your boundary. " ++
+    "If you do not call delegate.finish(summary) in codemode, your final plain-text reply finishes the delegation as its public summary. Never rely on text prefixes or JSON in prose to trigger actions. " ++
+    "Never output private reasoning, raw provider payloads, or unfiltered terminal escapes; do not perform unauthorized edits.";
+
+pub fn workerSystemPrompt(evidence_only: bool) []const u8 {
+    return if (evidence_only) evidence_only_worker_system_prompt else worker_system_prompt;
+}
 
 pub const RunnerOptions = struct {
     provider: ?ChatProvider = null,
@@ -1213,28 +1225,8 @@ pub const AssistantRunner = struct {
                     }
                     opts.cwd = resolved_place_cwd.?;
                 }
-                const recipient = obj.get("recipient");
-                if (recipient) |rv| {
-                    if (rv != .string) return delegateStartTypeError(allocator, "recipient must be a string");
-                    if (RecipientKind.parse(rv.string)) |kind| {
-                        opts.recipient_kind = kind;
-                    } else {
-                        opts.recipient_kind = .delegation;
-                        opts.recipient_job_id = rv.string;
-                    }
-                }
-                const recipient_id = obj.get("recipientDelegationId");
-                const legacy_recipient_id = obj.get("recipientJobId");
-                if (recipient_id != null and legacy_recipient_id != null) {
-                    return delegateStartTypeError(allocator, "specify only one of recipientDelegationId and recipientJobId");
-                }
-                if (recipient_id orelse legacy_recipient_id) |rjv| {
-                    if (rjv != .string) return delegateStartTypeError(allocator, "recipientDelegationId must be a delegation ID string");
-                    if (recipient != null and (opts.recipient_kind != .delegation or opts.recipient_job_id != null)) {
-                        return delegateStartTypeError(allocator, "use recipientDelegationId alone or with recipient: 'delegation' (alias 'job')");
-                    }
-                    opts.recipient_kind = .delegation;
-                    opts.recipient_job_id = rjv.string;
+                if (parseRecipientOptions(obj, &opts)) |msg| {
+                    return delegateStartTypeError(allocator, msg);
                 }
                 if (obj.get("isolation")) |value| {
                     opts.boundary = codemode_mod.parseDelegationIsolation(value) catch {
@@ -1282,9 +1274,19 @@ pub const AssistantRunner = struct {
         defer arena.deinit();
         const provider_cfg = try self.loadProviderConfig(allocator);
         defer provider_cfg.deinit(allocator);
-        const input = parseWakeOptions(arena.allocator(), args[0].object, handoff, source, self.store.nowMs(), provider_cfg.provider_profiles) catch |err| return optionError(allocator, method, err);
-        const created = (if (source) |parent| self.createWorkerWake(input.options, parent) else self.createJobWithOverrides(input.options, input.overrides)) catch |err|
-            return workflowError(allocator, method, err);
+        var parse_error_detail: ?[]const u8 = null;
+        const input = parseWakeOptions(self, arena.allocator(), args[0].object, handoff, source, self.store.nowMs(), provider_cfg.provider_profiles, &parse_error_detail) catch |err| {
+            if (parse_error_detail) |msg| return delegateError(allocator, msg, true);
+            return optionError(allocator, method, err);
+        };
+        const created = (if (source) |parent| self.createWorkerWake(input.options, parent) else self.createJobWithOverrides(input.options, input.overrides)) catch |err| switch (err) {
+            error.MissingRecipientDelegationId => return delegateError(allocator, "recipient 'delegation' (alias 'job') requires recipientDelegationId", true),
+            error.UnknownRecipientDelegation => return .{ .err = .{
+                .message = try std.fmt.allocPrint(allocator, "unknown recipient '{s}': use 'main_thread', 'user', or an existing delegation ID", .{input.options.recipient_job_id.?}),
+                .is_type_error = true,
+            } },
+            else => return workflowError(allocator, method, err),
+        };
         defer created.deinit(self.allocator);
         return startedReply(allocator, created);
     }
@@ -1813,6 +1815,7 @@ pub const AssistantRunner = struct {
             if (!tool_context.disconnect() and self.shutdown.load(.acquire)) self.unconfirmed_disconnect.store(true, .release);
             _ = tool_context.teardown();
         }
+        tool_context.disable_recall = worker_context.isEvidenceOnly(snap);
 
         if (job_cancel.load(.acquire)) {
             if (!self.store.isRevCurrent(snap.id, snap.rev)) _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
@@ -1834,7 +1837,7 @@ pub const AssistantRunner = struct {
             turn_policy.modelContextWindowTokens(snap.model_name);
         const worker_compact_bytes = turn_policy.proactiveCompactBytes(worker_context_tokens);
 
-        const system_prompt = try worker_context.loadSystemPrompt(self.allocator, &tool_context, worker_system_prompt, snap);
+        const system_prompt = try worker_context.loadSystemPrompt(self.allocator, &tool_context, workerSystemPrompt(tool_context.disable_recall), snap);
         defer self.allocator.free(system_prompt);
 
         var messages: std.ArrayList(OwnedMessage) = .empty;
@@ -1896,7 +1899,7 @@ pub const AssistantRunner = struct {
             }
             const resp = self.completeProviderBounded(provider, snap, job_cancel, turn_deadline_ms, .{
                 .messages = wire,
-                .tools = tools_mod.worker_tools,
+                .tools = if (tool_context.disable_recall) tools_mod.worker_tools_no_recall else tools_mod.worker_tools,
                 .reasoning_effort = step_effort,
                 .error_detail = &err_detail,
             }) catch |err| {
@@ -2140,7 +2143,7 @@ pub const AssistantRunner = struct {
 
     fn runAcpAttempt(self: *AssistantRunner, snap: WorkSnapshot, tools: *ToolContext, model: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
         const backend = self.opts.acp_workers orelse return error.AcpWorkersUnavailable;
-        const system_prompt = try worker_context.loadSystemPrompt(self.allocator, tools, worker_system_prompt, snap);
+        const system_prompt = try worker_context.loadSystemPrompt(self.allocator, tools, workerSystemPrompt(tools.disable_recall), snap);
         defer self.allocator.free(system_prompt);
         const prompt = try worker_context.formatWorkerContext(self.allocator, snap, tools.boundary);
         defer self.allocator.free(prompt);
@@ -2416,23 +2419,71 @@ fn parseWorkflow(arena: Allocator, obj: std.json.ObjectMap, goal: []const u8) !s
     };
 }
 
-fn parseWakeOptions(arena: Allocator, obj: std.json.ObjectMap, handoff: bool, source: ?WorkSnapshot, now_ms: i64, profiles: []const config_mod.ProviderProfile) !WakeOptions {
-    const common = [_][]const u8{ "goal", "title", "target", "packet", "cwd", "isolation", "model", "thinking", "gates", "maxGateRetries", "attention", "caps" };
+fn parseRecipientOptions(obj: std.json.ObjectMap, opts: *store_mod.CreateJobOptions) ?[]const u8 {
+    const recipient = obj.get("recipient");
+    if (recipient) |rv| {
+        if (rv != .string) return "recipient must be a string";
+        if (RecipientKind.parse(rv.string)) |kind| {
+            opts.recipient_kind = kind;
+        } else {
+            opts.recipient_kind = .delegation;
+            opts.recipient_job_id = rv.string;
+        }
+    }
+    const recipient_id = obj.get("recipientDelegationId");
+    const legacy_recipient_id = obj.get("recipientJobId");
+    if (recipient_id != null and legacy_recipient_id != null) {
+        return "specify only one of recipientDelegationId and recipientJobId";
+    }
+    if (recipient_id orelse legacy_recipient_id) |rjv| {
+        if (rjv != .string) return "recipientDelegationId must be a delegation ID string";
+        if (recipient != null and (opts.recipient_kind != .delegation or opts.recipient_job_id != null)) {
+            return "use recipientDelegationId alone or with recipient: 'delegation' (alias 'job')";
+        }
+        opts.recipient_kind = .delegation;
+        opts.recipient_job_id = rjv.string;
+    }
+    return null;
+}
+
+fn parseWakeOptions(self: *AssistantRunner, arena: Allocator, obj: std.json.ObjectMap, handoff: bool, source: ?WorkSnapshot, now_ms: i64, profiles: []const config_mod.ProviderProfile, detail_out: *?[]const u8) !WakeOptions {
+    const common = [_][]const u8{ "goal", "title", "target", "packet", "place", "cwd", "recipient", "recipientDelegationId", "recipientJobId", "nextAction", "isolation", "model", "thinking", "gates", "maxGateRetries", "attention", "caps" };
     try workflow_options.checkKeys(obj, if (handoff)
         &(common ++ [_][]const u8{ "refs", "stopCondition", "stateFile" })
     else
-        &(common ++ [_][]const u8{ "inMs", "at", "everyMs", "cron", "after", "mode", "onDependencyFailed", "when", "fresh", "missedPolicy" }));
+        &(common ++ [_][]const u8{ "inMs", "at", "everyMs", "cron", "after", "mode", "onDependencyFailed", "evidenceOnly", "when", "fresh", "missedPolicy" }));
     const goal = try workflow_options.field([]const u8, arena, obj, "goal") orelse return error.InvalidWorkflowOptions;
     if (!workflow_options.nonempty(goal)) return error.InvalidWorkflowOptions;
     var opts: store_mod.CreateJobOptions = .{
         .goal = goal,
         .title = try workflow_options.field([]const u8, arena, obj, "title"),
         .cwd = try workflow_options.field([]const u8, arena, obj, "cwd"),
+        .next_action = try workflow_options.field([]const u8, arena, obj, "nextAction") orelse "",
         .boundary = if (obj.get("isolation")) |value| try codemode_mod.parseDelegationIsolation(value) else null,
         .workflow = try parseWorkflow(arena, obj, goal),
         .now_ms = now_ms,
     };
     if (opts.cwd) |cwd| if (!workflow_options.nonempty(cwd)) return error.InvalidWorkflowOptions;
+    if (obj.get("place")) |pv| {
+        if (pv != .string or !workflow_options.nonempty(pv.string)) {
+            detail_out.* = "place must be a non-empty area or project slug";
+            return error.InvalidWorkflowOptions;
+        }
+        if (opts.cwd != null) {
+            detail_out.* = "specify either place or cwd, not both";
+            return error.InvalidWorkflowOptions;
+        }
+        const resolved = try self.resolvePlacePath(arena, pv.string);
+        if (resolved == null) {
+            detail_out.* = try std.fmt.allocPrint(arena, "unknown place '{s}': check Spaces in the prompt or run /spaces", .{pv.string});
+            return error.InvalidWorkflowOptions;
+        }
+        opts.cwd = resolved.?;
+    }
+    if (parseRecipientOptions(obj, &opts)) |msg| {
+        detail_out.* = msg;
+        return error.InvalidWorkflowOptions;
+    }
     const model = if (obj.get("model")) |value| codemode_mod.parseDelegationModelWithProfiles(value, profiles) orelse return error.InvalidWorkerModel else null;
     const effort = if (try workflow_options.field([]const u8, arena, obj, "thinking")) |text| ReasoningEffort.parse(text) orelse return error.InvalidWorkerEffort else null;
     if (obj.get("caps")) |value| opts.workflow.caps = try workflow_options.caps(arena, value, now_ms, source != null or opts.workflow.handoff_packet != null and opts.workflow.handoff_packet.?.parent_id != null);
@@ -2440,20 +2491,27 @@ fn parseWakeOptions(arena: Allocator, obj: std.json.ObjectMap, handoff: bool, so
         if (opts.workflow.handoff_packet != null) return error.InvalidWorkflowOptions;
         opts.workflow.handoff_packet = try workflow_options.makePacket(goal, try workflow_options.field([]const []const u8, arena, obj, "refs") orelse &.{}, try workflow_options.field([]const u8, arena, obj, "stopCondition") orelse "", try workflow_options.field([]const u8, arena, obj, "stateFile"), null);
     }
+    const explicit_fresh = try workflow_options.field(bool, arena, obj, "fresh");
     var wake: store_mod.WakeSpec = .{
         .target = try workflow_options.field(store_mod.WakeTarget, arena, obj, "target") orelse .worker,
         .missed_policy = try workflow_options.field(store_mod.MissedPolicy, arena, obj, "missedPolicy") orelse .ask,
         .trigger = .{
-            .fresh_context = handoff or (try workflow_options.field(bool, arena, obj, "fresh") orelse false),
+            .fresh_context = handoff or (explicit_fresh orelse false),
         },
     };
     if (obj.contains("after")) {
+        const evidence_only = try workflow_options.field(bool, arena, obj, "evidenceOnly") orelse false;
+        if (evidence_only) {
+            if (explicit_fresh) |fresh_flag| if (!fresh_flag) return error.InvalidWakeBarrier;
+            wake.trigger.fresh_context = true;
+        }
         wake.trigger.barrier = .{
             .after = (try workflow_options.field([]const []const u8, arena, obj, "after")).?,
             .mode = try workflow_options.field(@FieldType(store_mod.BarrierSpec, "mode"), arena, obj, "mode") orelse .all,
             .on_dependency_failed = try workflow_options.field(@FieldType(store_mod.BarrierSpec, "on_dependency_failed"), arena, obj, "onDependencyFailed") orelse .wake,
+            .evidence_only = evidence_only,
         };
-    } else if (obj.contains("mode") or obj.contains("onDependencyFailed")) return error.InvalidWakeBarrier;
+    } else if (obj.contains("mode") or obj.contains("onDependencyFailed") or obj.contains("evidenceOnly")) return error.InvalidWakeBarrier;
     if (obj.get("when")) |value| wake.trigger.watch = try workflow_options.watch(arena, value);
     const relative = try workflow_options.field(i64, arena, obj, "inMs");
     const absolute = obj.get("at");
@@ -2549,6 +2607,7 @@ fn unavailableBoundaryMessage(allocator: Allocator, spec: store_mod.isolation.Bo
 
 test {
     std.testing.refAllDecls(workflow_options);
+    std.testing.refAllDecls(acp_worker);
     std.testing.refAllDecls(control_socket_mod);
     std.testing.refAllDecls(daemon_hub_mod);
     std.testing.refAllDecls(worker_context);
@@ -5589,4 +5648,218 @@ test "foreground delegate.wake creates everyMs and cron wakes while background w
     });
     defer res.deinit(allocator);
     try std.testing.expect(!res.failed);
+}
+
+test "delegate.wake and delegate.handoff preserve place, recipient, and nextAction across journal replay" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "assistant");
+    var assistant_dir = try tmp.dir.openDir(io, "assistant", .{});
+    defer assistant_dir.close(io);
+    var asst_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const asst_path = asst_buf[0..try assistant_dir.realPath(io, &asst_buf)];
+    const ops_space = try places_mod.createSpace(allocator, io, asst_path, "ops", "Operations space");
+    defer ops_space.deinit(allocator);
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    var wake_id: []u8 = &.{};
+    defer allocator.free(wake_id);
+    var handoff_id: []u8 = &.{};
+    defer allocator.free(handoff_id);
+    var target_id: []u8 = &.{};
+    defer allocator.free(target_id);
+
+    {
+        var runner = try AssistantRunner.init(allocator, io, assistant_dir, .{
+            .workspace = tmp.dir,
+            .default_cwd = root_path,
+            .assistant_dir = assistant_dir,
+        });
+        defer runner.deinit();
+        runner.store.now_ms_override = 10_000;
+
+        const cancelled = std.atomic.Value(bool).init(false);
+        const res = try codemode_mod.execute(allocator, io,
+            \\const target = delegate.start({ goal: 'Target collector', recipient: 'main_thread' });
+            \\const w = delegate.wake({
+            \\  goal: 'Check ops status',
+            \\  inMs: 5000,
+            \\  place: 'ops',
+            \\  recipient: 'user',
+            \\  nextAction: 'Approve ops rollout',
+            \\});
+            \\const h = delegate.handoff({
+            \\  goal: 'Continue ops rollout',
+            \\  place: 'ops',
+            \\  recipient: target.id,
+            \\  nextAction: 'Merge evidence into target collector',
+            \\  refs: ['ops/runbook.md'],
+            \\});
+            \\const badCases = [
+            \\  () => delegate.wake({ goal: 'x', inMs: 1000, place: 'ops', cwd: '.' }),
+            \\  () => delegate.handoff({ goal: 'x', place: 'ops', cwd: '.' }),
+            \\  () => delegate.wake({ goal: 'x', inMs: 1000, place: 'no-such-space' }),
+            \\  () => delegate.handoff({ goal: 'x', place: 'no-such-space' }),
+            \\  () => delegate.wake({ goal: 'x', inMs: 1000, recipient: 'dlg_999' }),
+            \\  () => delegate.handoff({ goal: 'x', recipient: 'job' }),
+            \\  () => delegate.wake({ goal: 'x', inMs: 1000, evidenceOnly: true }),
+            \\  () => delegate.wake({ goal: 'x', after: [target.id], evidenceOnly: true, fresh: false }),
+            \\];
+            \\for (const fn of badCases) {
+            \\  let threw = false;
+            \\  try { fn(); } catch (_) { threw = true; }
+            \\  if (!threw) throw new Error('expected invalid wake/handoff options to fail');
+            \\}
+            \\return { targetId: target.id, wakeId: w.id, handoffId: h.id };
+        , .{
+            .workspace = tmp.dir,
+            .cancelled = &cancelled,
+            .delegation = runner.foregroundBridge(),
+        });
+        defer res.deinit(allocator);
+        try std.testing.expect(!res.failed);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.value, .{});
+        defer parsed.deinit();
+        target_id = try allocator.dupe(u8, parsed.value.object.get("targetId").?.string);
+        wake_id = try allocator.dupe(u8, parsed.value.object.get("wakeId").?.string);
+        handoff_id = try allocator.dupe(u8, parsed.value.object.get("handoffId").?.string);
+    }
+
+    {
+        var replayed = try AssistantRunner.init(allocator, io, assistant_dir, .{
+            .workspace = tmp.dir,
+            .default_cwd = root_path,
+            .assistant_dir = assistant_dir,
+        });
+        defer replayed.deinit();
+
+        const wake_tr = (try replayed.store.snapshotTranscript(wake_id)).?;
+        defer wake_tr.deinit(allocator);
+        try std.testing.expectEqualStrings(ops_space.path, wake_tr.cwd.?);
+        try std.testing.expectEqualStrings("user", wake_tr.recipient);
+        try std.testing.expectEqualStrings("Approve ops rollout", wake_tr.next_action);
+
+        const handoff_tr = (try replayed.store.snapshotTranscript(handoff_id)).?;
+        defer handoff_tr.deinit(allocator);
+        try std.testing.expectEqualStrings(ops_space.path, handoff_tr.cwd.?);
+        try std.testing.expectEqualStrings(target_id, handoff_tr.recipient);
+        try std.testing.expectEqualStrings("Merge evidence into target collector", handoff_tr.next_action);
+        try std.testing.expect(handoff_tr.workflow.wake.?.trigger.fresh_context);
+    }
+}
+
+test "evidenceOnly barrier reviewer starts fresh, receives evidence refs without prose, cannot recall, and sees no recall in worker prompt" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const journal_mod = @import("../journal/event_log.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer = try journal_mod.SessionWriter.open(allocator, io, tmp.dir);
+    defer writer.close();
+    _ = try writer.append(.{ .user_request = .{ .text = "SECRET_JOURNAL_RECALL_NEEDLE_77" } });
+
+    const commit_sha = "1111111111111111111111111111111111111111";
+    const base_sha = "2222222222222222222222222222222222222222";
+    const patch_digest = "patch_evidence_999";
+    const artifact_digest = "artifact_evidence_888";
+
+    const review_code =
+        \\let recallErr = '';
+        \\try {
+        \\  await recall('SECRET_JOURNAL_RECALL_NEEDLE_77', 5);
+        \\  throw new Error('recall should have been disabled');
+        \\} catch (err) {
+        \\  recallErr = String(err);
+        \\}
+        \\delegate.finish('Independent verdict: recall blocked (' + recallErr + ')');
+    ;
+    const review_args = try std.json.Stringify.valueAlloc(allocator, .{ .code = review_code }, .{});
+    defer allocator.free(review_args);
+    const review_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "call_review_1",
+        .name = "codemode",
+        .arguments = review_args,
+    }};
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker", &.{
+        .{ .tool_calls = .{ .tool_calls = &review_calls } },
+    });
+    defer scripted.deinit();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+        .workspace = tmp.dir,
+    });
+    defer runner.deinit();
+    runner.store.now_ms_override = 1000;
+
+    const dep = try runner.store.createJob(.{ .title = "Author patch", .goal = "Implement feature" });
+    defer dep.deinit(allocator);
+    const dep_snap = (try runner.store.claimNextQueued()).?;
+    defer dep_snap.deinit(allocator);
+    const evidence = [_]store_mod.isolation.Evidence{
+        .{ .git_commit = commit_sha },
+        .{ .patch = .{ .baseCommit = base_sha, .digest = patch_digest } },
+        .{ .artifact = artifact_digest },
+    };
+    try std.testing.expectEqual(store_mod.StepApplyResult.applied, try runner.store.applyStepOutcome(dep.id, dep_snap.rev, .{
+        .finish_with_evidence = .{
+            .generation = dep_snap.boundary.generation,
+            .summary = "UPSTREAM_PROSE_SECRET_RATIONALE_99",
+            .evidence = &evidence,
+        },
+    }));
+
+    const cancelled = std.atomic.Value(bool).init(false);
+    const wake_js = try std.fmt.allocPrint(
+        allocator,
+        "return delegate.wake({{ goal: 'Review implementation independently', after: ['{s}'], evidenceOnly: true }});",
+        .{dep.id},
+    );
+    defer allocator.free(wake_js);
+    const wake_res = try codemode_mod.execute(allocator, io, wake_js, .{
+        .workspace = tmp.dir,
+        .cancelled = &cancelled,
+        .delegation = runner.foregroundBridge(),
+    });
+    defer wake_res.deinit(allocator);
+    try std.testing.expect(!wake_res.failed);
+    const parsed_wake = try std.json.parseFromSlice(std.json.Value, allocator, wake_res.value, .{});
+    defer parsed_wake.deinit();
+    const reviewer_id = parsed_wake.value.object.get("id").?.string;
+
+    runner.store.now_ms_override = 2000;
+    const tick = try runner.store.evaluateWakes();
+    try std.testing.expect(tick.changed);
+    try std.testing.expect(try runner.stepOnce());
+
+    try std.testing.expectEqual(@as(usize, 1), scripted.recorded_requests.items.len);
+    const system_prompt = scripted.recorded_requests.items[0][0].content;
+    const user_prompt = scripted.recorded_requests.items[0][1].content;
+
+    const lower_sys = try std.ascii.allocLowerString(allocator, system_prompt);
+    defer allocator.free(lower_sys);
+    try std.testing.expect(std.mem.indexOf(u8, lower_sys, "recall") == null);
+    try std.testing.expect(std.mem.indexOf(u8, workerSystemPrompt(false), "recall") != null);
+    try std.testing.expect(std.mem.indexOf(u8, workerSystemPrompt(true), "recall") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_mod.worker_tools_no_recall[0].description, "recall") == null);
+
+    try std.testing.expect(std.mem.indexOf(u8, user_prompt, "Fresh context handoff") != null);
+    try std.testing.expect(std.mem.indexOf(u8, user_prompt, "commit " ++ commit_sha) != null);
+    try std.testing.expect(std.mem.indexOf(u8, user_prompt, "patch " ++ patch_digest) != null);
+    try std.testing.expect(std.mem.indexOf(u8, user_prompt, "artifact " ++ artifact_digest) != null);
+    try std.testing.expect(std.mem.indexOf(u8, user_prompt, "UPSTREAM_PROSE_SECRET_RATIONALE_99") == null);
+
+    const reviewer_tr = (try runner.store.snapshotTranscript(reviewer_id)).?;
+    defer reviewer_tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, reviewer_tr.state);
+    try std.testing.expect(std.mem.indexOf(u8, reviewer_tr.outcome, "recall blocked") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reviewer_tr.outcome, "disabled") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reviewer_tr.outcome, "SECRET_JOURNAL_RECALL_NEEDLE_77") == null);
 }

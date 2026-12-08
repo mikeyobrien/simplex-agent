@@ -30,6 +30,7 @@ pub const BarrierSpec = struct {
     after: []const []const u8,
     mode: enum { all, any } = .all,
     on_dependency_failed: enum { wake, cancel } = .wake,
+    evidence_only: bool = false,
 };
 
 pub const WatchProbeSpec = struct {
