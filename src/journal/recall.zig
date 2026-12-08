@@ -1300,6 +1300,85 @@ test "streaming tokenizer matches tokenizeAll and empty-query recency handles ex
     try std.testing.expectEqualStrings("newest healthy msg", recent[0].snippet);
 }
 
+test "hand-labelled recall corpus ranks camelCase and snake_case identifier target first and abstains on unrelated query" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const target_sid = "00000000-0000-4000-8000-000000000101";
+    const distractor_sid = "00000000-0000-4000-8000-000000000102";
+    const unrelated_sid = "00000000-0000-4000-8000-000000000103";
+
+    const target_text = "Fix retryBudget_backoffLimit overflow in SessionWriter";
+    const distractor_text = "Review retry budget metrics for batch jobs";
+    const unrelated_text = "Adjust terminal border contrast and font metrics";
+
+    var target_offset: event_log.Offset = undefined;
+    {
+        var log = try event_log.Log.create(allocator, io, tmp.dir, target_sid);
+        defer log.close();
+        const session = try log.startSession();
+        target_offset = try log.append(.{
+            .session = session,
+            .timestamp_ms = 1000,
+            .event = .{ .user_request = .{ .text = target_text } },
+        });
+    }
+
+    var distractor_offset: event_log.Offset = undefined;
+    {
+        var log = try event_log.Log.create(allocator, io, tmp.dir, distractor_sid);
+        defer log.close();
+        const session = try log.startSession();
+        distractor_offset = try log.append(.{
+            .session = session,
+            .timestamp_ms = 2000,
+            .event = .{ .user_request = .{ .text = distractor_text } },
+        });
+    }
+
+    {
+        var log = try event_log.Log.create(allocator, io, tmp.dir, unrelated_sid);
+        defer log.close();
+        const session = try log.startSession();
+        _ = try log.append(.{
+            .session = session,
+            .timestamp_ms = 3000,
+            .event = .{ .user_request = .{ .text = unrelated_text } },
+        });
+    }
+
+    const ranked = try search(allocator, io, tmp.dir, .{ .query = "retry budget backoff", .limit = 5 });
+    defer {
+        for (ranked) |h| h.deinit(allocator);
+        allocator.free(ranked);
+    }
+    try std.testing.expectEqual(@as(usize, 2), ranked.len);
+    try std.testing.expectEqualStrings(target_sid, ranked[0].session_id);
+    try std.testing.expectEqual(target_offset, ranked[0].offset);
+    try std.testing.expectEqualStrings(target_text, ranked[0].snippet);
+    try std.testing.expectEqualStrings(distractor_sid, ranked[1].session_id);
+    try std.testing.expectEqual(distractor_offset, ranked[1].offset);
+    try std.testing.expect(ranked[0].score > ranked[1].score);
+
+    const split_only = try search(allocator, io, tmp.dir, .{ .query = "backoff limit", .limit = 5 });
+    defer {
+        for (split_only) |h| h.deinit(allocator);
+        allocator.free(split_only);
+    }
+    try std.testing.expectEqual(@as(usize, 1), split_only.len);
+    try std.testing.expectEqualStrings(target_sid, split_only[0].session_id);
+    try std.testing.expectEqual(target_offset, split_only[0].offset);
+
+    const unrelated = try search(allocator, io, tmp.dir, .{ .query = "kubernetes helm ingress", .limit = 5 });
+    defer {
+        for (unrelated) |h| h.deinit(allocator);
+        allocator.free(unrelated);
+    }
+    try std.testing.expectEqual(@as(usize, 0), unrelated.len);
+}
+
 test "lineage recall finds prior handoff turns without importing unrelated foreground context" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

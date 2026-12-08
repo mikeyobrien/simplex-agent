@@ -1248,6 +1248,39 @@ test "encodes OpenAI tool schemas and tool messages and parses streaming tool_ca
     try std.testing.expectEqualStrings("{\"command\":\"ls\"}", response.tool_calls[0].arguments);
 }
 
+test "interleaved multi-index SSE tool calls keep distinct ids, names, and arguments without cross-merging" {
+    const allocator = std.testing.allocator;
+    var sse = SseAccumulator.init(allocator);
+    defer sse.deinit();
+
+    const lines = [_][]const u8{
+        "data: {\"model\":\"inkling-2-mini\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_alpha\",\"function\":{\"name\":\"codemode\",\"arguments\":\"{\\\"code\\\":\\\"bash('touch \"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_beta\",\"function\":{\"name\":\"park\",\"arguments\":\"{\\\"reason\\\":\\\"wait\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"side_effect_0')\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"ing on review\\\"}\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"}\"}}]}}]}",
+        "data: [DONE]",
+    };
+
+    for (lines) |line| {
+        if (try sse.feedLine(line, null, null) == .done) break;
+    }
+
+    const response = try sse.toResponse(allocator, "fallback");
+    defer response.deinit(allocator);
+
+    try std.testing.expectEqualStrings("inkling-2-mini", response.model);
+    try std.testing.expectEqual(@as(usize, 2), response.tool_calls.len);
+
+    try std.testing.expectEqualStrings("call_alpha", response.tool_calls[0].id);
+    try std.testing.expectEqualStrings("codemode", response.tool_calls[0].name);
+    try std.testing.expectEqualStrings("{\"code\":\"bash('touch side_effect_0')\"}", response.tool_calls[0].arguments);
+
+    try std.testing.expectEqualStrings("call_beta", response.tool_calls[1].id);
+    try std.testing.expectEqualStrings("park", response.tool_calls[1].name);
+    try std.testing.expectEqualStrings("{\"reason\":\"waiting on review\"}", response.tool_calls[1].arguments);
+}
+
 test "encodes reasoning_effort in OpenAI-compat requests only when configured" {
     const allocator = std.testing.allocator;
     const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
