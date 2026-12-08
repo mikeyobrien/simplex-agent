@@ -1,10 +1,13 @@
 const std = @import("std");
 const codeshape = @import("../codeshape/codeshape.zig");
 const store = @import("../assistant/store.zig");
+const delegation_ui = @import("delegation_ui.zig");
 
 const Allocator = std.mem.Allocator;
 const WorkEntry = store.WorkEntry;
 const pal = codeshape.palette;
+const dim = "\x1b[2m";
+const reset = "\x1b[0m";
 
 pub const compact_min = 98;
 pub const wide_min = 118;
@@ -18,8 +21,21 @@ pub const double_click_ms: i64 = 400;
 pub const prose_measure = 76;
 pub const drawer_rows = 3;
 
+const max_recent: usize = 5;
+const badge_width_min: usize = 24;
+const wide_meta_width_min: usize = 38;
+const wide_footer_width_min: usize = 27;
+
 pub const Override = enum { auto, pinned, collapsed };
 pub const Mode = enum { hidden, compact, wide };
+pub const Group = enum { needs_you, active, recent };
+pub const FooterAction = enum { open_work, hide_rail };
+
+pub const HeaderContext = struct {
+    space_label: []const u8 = "Work",
+    work_roots: []const []const u8 = &.{},
+    selected: ?u64 = null,
+};
 
 pub const Dock = struct {
     mode: Mode = .hidden,
@@ -58,30 +74,9 @@ pub fn dock(cols: usize, assistant: bool, visibility: Override, projection: ?sto
     };
 }
 
-fn maxScrollTop(entry_count: usize, usable_rows: usize, stride: usize) usize {
-    const capacity = (usable_rows + stride - 1) / stride;
-    return entry_count -| capacity;
+pub fn footerActionAt(cols: usize, col: usize) FooterAction {
+    return if (col < cols / 2) .open_work else .hide_rail;
 }
-
-fn hasOverdueEntry(entries: []const WorkEntry) bool {
-    for (entries) |entry| {
-        if (entry.overdue_ms != null) return true;
-    }
-    return false;
-}
-
-const Group = enum { needs_you, active, recent };
-const Band = struct {
-    group: Group,
-    entries: []const WorkEntry = &.{},
-    start: usize = 0,
-    height: usize = 0,
-    stride: usize = 1,
-
-    fn maxTop(self: Band) usize {
-        return maxScrollTop(self.entries.len, self.height -| 1, self.stride);
-    }
-};
 
 pub const DividerClick = struct {
     at_ms: i64,
@@ -96,101 +91,190 @@ pub const State = struct {
     resize_press_ms: i64 = 0,
     resize_press_row: usize = 0,
     last_divider_click: ?DividerClick = null,
-    compact_top: usize = 0,
-    group_top: [3]usize = @splat(0),
+    scroll_top: usize = 0,
     selected: ?u64 = null,
 };
 
 pub const Row = union(enum) {
     empty,
-    label: []const u8,
-    job: struct { entry: WorkEntry, progress: bool = false },
+    all_clear,
+    header: struct { title: []const u8, active_count: usize, space_count: usize = 1 },
+    rule,
+    section: struct { group: Group, count: usize },
+    folder: struct { label: []const u8, count: usize },
+    job: struct { entry: WorkEntry, detail: bool = false, indented: bool = false },
+    footer,
+};
+
+const BodyScan = struct {
+    target: ?usize,
+    index: usize = 0,
+    found: Row = .empty,
+
+    fn emit(self: *BodyScan, row: Row) bool {
+        if (self.target) |want| {
+            if (self.index == want) {
+                self.found = row;
+                return true;
+            }
+        }
+        self.index += 1;
+        return false;
+    }
 };
 
 pub const View = struct {
     mode: Mode,
     rows: usize,
     entries: []const WorkEntry,
-    bands: [3]Band,
-    compact_stride: usize,
+    needs: usize,
+    active_end: usize,
+    header: HeaderContext,
 
-    pub fn init(mode: Mode, rows: usize, projection: ?store.WorkProjection) View {
+    pub fn init(mode: Mode, rows: usize, projection: ?store.WorkProjection, header: HeaderContext) View {
         const entries = if (projection) |work| work.entries else &.{};
         const needs = if (projection) |work| work.need_you else 0;
         const active_end = needs + if (projection) |work| work.ambient else 0;
-        const armed = if (projection) |work| work.armed_count > 0 else false;
-
-        const available = rows -| 1;
-        const has_active = active_end > needs;
-        const need_stride: usize = if (rows >= 8 and hasOverdueEntry(entries[0..needs])) 2 else 1;
-        const recent_count = entries.len - active_end;
-
-        const reserved_primary: usize = (if (needs > 0) @as(usize, 2) else 0) + (if (has_active) @as(usize, 3) else 0);
-        const available_for_recent = available -| reserved_primary;
-        const recent_height: usize = if (recent_count > 0 and available_for_recent >= 2)
-            @min(@min(recent_count, 2) + 1, available_for_recent)
-        else
-            0;
-
-        const body_height = available - recent_height;
-        const need_height: usize = if (needs == 0) 0 else blk: {
-            const need_cap = if (has_active) @min(body_height, @max(2, body_height / 2)) else body_height;
-            break :blk @min(needs * need_stride + 1, need_cap);
-        };
-        const active_height: usize = if (has_active) body_height - need_height else 0;
-
         return .{
             .mode = mode,
             .rows = rows,
             .entries = entries,
-            .compact_stride = if (rows >= 3 and armed) 2 else 1,
-            .bands = .{
-                .{ .group = .needs_you, .entries = entries[0..needs], .start = 1, .height = need_height, .stride = need_stride },
-                .{ .group = .active, .entries = entries[needs..active_end], .start = 1 + need_height, .height = active_height, .stride = 2 },
-                .{ .group = .recent, .entries = entries[active_end..], .start = rows - recent_height, .height = recent_height },
-            },
+            .needs = needs,
+            .active_end = active_end,
+            .header = header,
         };
+    }
+
+    fn bodyStart(self: View) usize {
+        if (self.rows >= 4) return 2;
+        if (self.rows >= 3) return 1;
+        return self.rows;
+    }
+
+    fn footerRow(self: View) usize {
+        return if (self.rows >= 2) self.rows - 1 else self.rows;
+    }
+
+    fn bodyRows(self: View) usize {
+        return self.footerRow() -| self.bodyStart();
+    }
+
+    fn scanBody(self: View, selected: ?u64, target: ?usize) BodyScan {
+        var scan: BodyScan = .{ .target = target };
+        if (self.entries.len == 0) {
+            _ = scan.emit(.all_clear);
+            return scan;
+        }
+
+        const needs = self.entries[0..self.needs];
+        const active = self.entries[self.needs..self.active_end];
+        const recent_all = self.entries[self.active_end..];
+        const recent = recent_all[0..@min(recent_all.len, max_recent)];
+
+        if (self.mode == .compact) {
+            for (needs) |entry| if (scan.emit(.{ .job = .{ .entry = entry } })) return scan;
+            for (active) |entry| if (scan.emit(.{ .job = .{ .entry = entry } })) return scan;
+            for (recent) |entry| if (scan.emit(.{ .job = .{ .entry = entry } })) return scan;
+            return scan;
+        }
+
+        var emitted_section = false;
+        if (needs.len > 0) {
+            if (scan.emit(.{ .section = .{ .group = .needs_you, .count = needs.len } })) return scan;
+            for (needs) |entry| {
+                if (scan.emit(.{ .job = .{ .entry = entry } })) return scan;
+                if (scan.emit(.{ .job = .{ .entry = entry, .detail = true } })) return scan;
+            }
+            emitted_section = true;
+        }
+
+        if (active.len > 0) {
+            if (emitted_section and scan.emit(.empty)) return scan;
+            if (scan.emit(.{ .section = .{ .group = .active, .count = active.len } })) return scan;
+            if (self.header.work_roots.len > 1) {
+                for (self.header.work_roots) |root| {
+                    const count = countRoot(active, root);
+                    if (count == 0) continue;
+                    const label = delegation_ui.repoLabel(root, self.header.work_roots);
+                    if (scan.emit(.{ .folder = .{ .label = label, .count = count } })) return scan;
+                    for (active) |entry| {
+                        if (!std.mem.eql(u8, entry.target_root, root)) continue;
+                        if (emitActiveJob(&scan, entry, selected, true)) return scan;
+                    }
+                }
+                for (active) |entry| {
+                    if (containsRoot(self.header.work_roots, entry.target_root)) continue;
+                    if (emitActiveJob(&scan, entry, selected, false)) return scan;
+                }
+            } else {
+                for (active) |entry| {
+                    if (emitActiveJob(&scan, entry, selected, false)) return scan;
+                }
+            }
+            emitted_section = true;
+        }
+
+        if (recent.len > 0) {
+            if (emitted_section and scan.emit(.empty)) return scan;
+            if (scan.emit(.{ .section = .{ .group = .recent, .count = recent.len } })) return scan;
+            for (recent) |entry| {
+                if (scan.emit(.{ .job = .{ .entry = entry } })) return scan;
+                if (selected == entry.numeric_id) {
+                    if (scan.emit(.{ .job = .{ .entry = entry, .detail = true } })) return scan;
+                }
+            }
+        }
+
+        return scan;
     }
 
     pub fn rowAt(self: View, state: State, row: usize) Row {
         if (row >= self.rows or self.mode == .hidden) return .empty;
-        if (row == 0) return .{ .label = " Work · Ctrl+B" };
-        if (self.entries.len == 0) return if (row == 1) .{ .label = " All clear" } else .empty;
-        if (self.mode == .compact) {
-            const offset = row - 1;
-            const index = @min(state.compact_top, self.compactMaxTop()) + offset / self.compact_stride;
-            return if (index < self.entries.len) .{ .job = .{ .entry = self.entries[index], .progress = offset % self.compact_stride != 0 } } else .empty;
-        }
-        for (self.bands) |band| {
-            if (row < band.start or row >= band.start + band.height) continue;
-            if (row == band.start) return .{ .label = switch (band.group) {
-                .needs_you => " Needs You",
-                .active => " Active",
-                .recent => " Recent",
-            } };
-            const offset = row - band.start - 1;
-            const index = @min(state.group_top[@backingInt(band.group)], band.maxTop()) + offset / band.stride;
-            if (index >= band.entries.len) break;
-            return .{ .job = .{ .entry = band.entries[index], .progress = offset % band.stride != 0 } };
-        }
-        return .empty;
-    }
-
-    fn compactMaxTop(self: View) usize {
-        return maxScrollTop(self.entries.len, self.rows -| 1, self.compact_stride);
+        if (row == 0) return .{ .header = .{
+            .title = self.header.space_label,
+            .active_count = self.active_end,
+            .space_count = @max(@as(usize, 1), self.header.work_roots.len),
+        } };
+        if (row == self.footerRow()) return .footer;
+        if (self.rows >= 4 and row == 1) return .rule;
+        const body_start = self.bodyStart();
+        if (row < body_start) return .empty;
+        const selected = state.selected orelse self.header.selected;
+        const max_top = self.scanBody(selected, null).index -| self.bodyRows();
+        const top = @min(state.scroll_top, max_top);
+        return self.scanBody(selected, top + (row - body_start)).found;
     }
 
     pub fn scroll(self: View, state: *State, row: usize, delta: isize) bool {
         if (row >= self.rows or self.mode == .hidden) return false;
-        if (self.mode == .compact) return shift(&state.compact_top, self.compactMaxTop(), delta);
-        for (self.bands) |band| {
-            if (row >= band.start and row < band.start + band.height) {
-                return shift(&state.group_top[@backingInt(band.group)], band.maxTop(), delta);
-            }
-        }
-        return false;
+        const selected = state.selected orelse self.header.selected;
+        const max_top = self.scanBody(selected, null).index -| self.bodyRows();
+        return shift(&state.scroll_top, max_top, delta);
     }
 };
+
+fn emitActiveJob(scan: *BodyScan, entry: WorkEntry, selected: ?u64, indented: bool) bool {
+    if (scan.emit(.{ .job = .{ .entry = entry, .indented = indented } })) return true;
+    if (entry.overdue_ms != null or selected == entry.numeric_id) {
+        if (scan.emit(.{ .job = .{ .entry = entry, .detail = true, .indented = indented } })) return true;
+    }
+    return false;
+}
+
+fn countRoot(entries: []const WorkEntry, root: []const u8) usize {
+    var count: usize = 0;
+    for (entries) |entry| {
+        if (std.mem.eql(u8, entry.target_root, root)) count += 1;
+    }
+    return count;
+}
+
+fn containsRoot(roots: []const []const u8, target: []const u8) bool {
+    for (roots) |root| {
+        if (std.mem.eql(u8, root, target)) return true;
+    }
+    return false;
+}
 
 fn shift(top: *usize, max_top: usize, delta: isize) bool {
     const prior = @min(top.*, max_top);
@@ -209,20 +293,41 @@ fn status(entry: WorkEntry) []const u8 {
 }
 
 pub fn glyph(entry: WorkEntry) []const u8 {
-    if (entry.obligation != null) return "!";
+    if (entry.obligation) |kind| return switch (kind) {
+        .failure => "×",
+        .answer, .review, .overdue_wake => "◆",
+    };
     if (entry.guard.state == .scheduled) {
         if (entry.workflow.wake) |wake| {
             if (wake.trigger.watch != null) return "◎";
-            if (wake.trigger.barrier != null) return "⫘";
+            if (wake.trigger.barrier != null) return "◷";
         }
     }
     return switch (entry.guard.state) {
         .running => "●",
-        .queued, .waiting => "○",
+        .queued, .waiting => "◌",
         .scheduled => "◷",
-        .paused, .contact_lost, .needs_you => "∥",
+        .paused, .contact_lost, .needs_you => "◆",
         .ready, .handled => "✓",
         .failed => "×",
+    };
+}
+
+fn glyphStyle(entry: WorkEntry, color: bool) []const u8 {
+    if (!color) return "";
+    if (entry.obligation) |kind| return switch (kind) {
+        .failure => pal.negation ++ pal.bold,
+        .answer, .review, .overdue_wake => pal.number ++ pal.bold,
+    };
+    if (entry.guard.state == .failed) return pal.negation;
+    if (entry.recent) return pal.string;
+    return switch (entry.guard.state) {
+        .running => pal.entity,
+        .scheduled => pal.keyword,
+        .queued, .waiting => dim,
+        .paused, .contact_lost, .needs_you => pal.number,
+        .ready, .handled => pal.string,
+        .failed => pal.negation,
     };
 }
 
@@ -250,6 +355,54 @@ pub fn subtitle(allocator: Allocator, entry: WorkEntry, now_ms: i64) Allocator.E
     return "Armed";
 }
 
+fn isRawShellNoise(text: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, text, " \t");
+    return std.mem.startsWith(u8, trimmed, "$ ") or std.mem.startsWith(u8, trimmed, "ssh ");
+}
+
+fn compactDuration(allocator: Allocator, ms: i64) Allocator.Error![]const u8 {
+    const secs: u64 = @intCast(@divFloor(@max(0, ms), 1000));
+    if (secs >= 86_400) return std.fmt.allocPrint(allocator, "{d}d", .{secs / 86_400});
+    if (secs >= 3600) return std.fmt.allocPrint(allocator, "{d}h", .{secs / 3600});
+    if (secs >= 60) return std.fmt.allocPrint(allocator, "{d}m", .{secs / 60});
+    return std.fmt.allocPrint(allocator, "{d}s", .{secs});
+}
+
+fn compactAge(allocator: Allocator, ms: i64) Allocator.Error![]const u8 {
+    if (ms < 5_000) return "now";
+    return compactDuration(allocator, ms);
+}
+
+fn compactBadge(allocator: Allocator, entry: WorkEntry, now_ms: i64) Allocator.Error![]const u8 {
+    if (entry.overdue_ms) |duration| {
+        if (duration < 1000) return "now";
+        return std.fmt.allocPrint(allocator, "+{s}", .{try compactDuration(allocator, duration)});
+    }
+    if (entry.obligation) |kind| return switch (kind) {
+        .failure => "err",
+        .answer, .review, .overdue_wake => compactAge(allocator, now_ms -| entry.opened_ms),
+    };
+    if (entry.recent) return compactAge(allocator, now_ms -| entry.recent_ms);
+    if (entry.guard.state == .scheduled) {
+        if (entry.workflow.wake) |wake| {
+            if (wake.trigger.barrier) |barrier| {
+                return std.fmt.allocPrint(allocator, "{d}/{d}", .{ entry.barrier_done, barrier.after.len });
+            }
+            if (countdownDeadline(entry)) |due| {
+                const remaining = due -| now_ms;
+                return if (remaining <= 0) "due" else compactDuration(allocator, remaining);
+            }
+        }
+        return "arm";
+    }
+    return switch (entry.guard.state) {
+        .running => compactAge(allocator, now_ms -| (if (entry.created_at_ms > 0) entry.created_at_ms else entry.opened_ms)),
+        .queued, .waiting => "wait",
+        .failed => "err",
+        else => compactAge(allocator, now_ms -| entry.opened_ms),
+    };
+}
+
 fn singleLine(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
     const safe = try store.sanitizePublicText(allocator, text);
     for (safe) |*byte| {
@@ -258,39 +411,185 @@ fn singleLine(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
     return safe;
 }
 
-fn jobRowStyle(entry: WorkEntry, is_selected: bool, is_progress: bool, color: bool) []const u8 {
-    if (!color) return "";
-    if (is_selected) return "\x1b[7m";
-    if (is_progress or entry.recent) return pal.muted;
-    if (entry.obligation != null) return pal.number;
-    return "";
+fn clipText(allocator: Allocator, text: []const u8, max_cols: usize) Allocator.Error![]const u8 {
+    if (max_cols == 0) return "";
+    if (codeshape.displayWidth(text) <= max_cols) return text;
+    if (max_cols == 1) return "…";
+    var end: usize = 0;
+    var used: usize = 0;
+    while (end < text.len) {
+        const g = codeshape.nextGrapheme(text, end);
+        if (used + g.width > max_cols - 1) break;
+        used += g.width;
+        end += g.len;
+    }
+    return std.mem.concat(allocator, u8, &.{ text[0..end], "…" });
+}
+
+fn appendStyled(allocator: Allocator, out: *std.ArrayList(u8), text: []const u8, style: []const u8) Allocator.Error!void {
+    if (text.len == 0) return;
+    if (style.len == 0) {
+        try out.appendSlice(allocator, text);
+        return;
+    }
+    try out.appendSlice(allocator, style);
+    try out.appendSlice(allocator, text);
+    try out.appendSlice(allocator, reset);
+}
+
+fn renderTwoCol(
+    allocator: Allocator,
+    inner_cols: usize,
+    left_prefix: []const u8,
+    prefix_style: []const u8,
+    left_text: []const u8,
+    left_style: []const u8,
+    right_text: []const u8,
+    right_style: []const u8,
+) Allocator.Error![]const u8 {
+    if (inner_cols == 0) return "";
+    var out: std.ArrayList(u8) = .empty;
+    const prefix_width = codeshape.displayWidth(left_prefix);
+    if (prefix_width >= inner_cols) {
+        try appendStyled(allocator, &out, try clipText(allocator, left_prefix, inner_cols), prefix_style);
+        return out.items;
+    }
+    try appendStyled(allocator, &out, left_prefix, prefix_style);
+
+    const remaining = inner_cols - prefix_width;
+    const right_width = codeshape.displayWidth(right_text);
+    const show_right = right_width > 0 and remaining >= right_width + 2;
+    const left_budget = if (show_right) remaining - right_width - 1 else remaining;
+    const clipped_left = try clipText(allocator, left_text, left_budget);
+    try appendStyled(allocator, &out, clipped_left, left_style);
+
+    if (show_right) {
+        const used = prefix_width + codeshape.displayWidth(clipped_left) + right_width;
+        try out.appendNTimes(allocator, ' ', inner_cols -| used);
+        try appendStyled(allocator, &out, right_text, right_style);
+    }
+    return out.items;
 }
 
 pub fn renderRow(allocator: Allocator, row: Row, cols: usize, selected: ?u64, color: bool, now_ms: i64) Allocator.Error![]const u8 {
+    if (cols <= 1) return "";
+    const inner_cols = cols - 1;
     switch (row) {
         .empty => return "",
-        .label => |label| return styled(allocator, label, cols, if (color) pal.muted else ""),
+        .all_clear => return styled(allocator, " All clear", inner_cols, if (color) dim else ""),
+        .rule => {
+            var out: std.ArrayList(u8) = .empty;
+            try out.append(allocator, ' ');
+            const rule_len = inner_cols -| 1;
+            if (color and rule_len > 0) try out.appendSlice(allocator, dim);
+            for (0..rule_len) |_| try out.appendSlice(allocator, "─");
+            if (color and rule_len > 0) try out.appendSlice(allocator, reset);
+            return out.items;
+        },
+        .header => |header| {
+            const label = if (header.space_count > 1 and cols >= wide_width_min)
+                try std.fmt.allocPrint(allocator, "Work · {d} spaces", .{header.space_count})
+            else
+                try singleLine(allocator, header.title);
+            const count = if (header.active_count > 0)
+                try std.fmt.allocPrint(allocator, "{d}", .{header.active_count})
+            else
+                "";
+            return renderTwoCol(
+                allocator,
+                inner_cols,
+                " ",
+                "",
+                label,
+                if (color) pal.bold else "",
+                count,
+                if (color) dim else "",
+            );
+        },
+        .section => |section| {
+            const label = switch (section.group) {
+                .needs_you => "NEEDS YOU",
+                .active => "ACTIVE",
+                .recent => "RECENT",
+            };
+            const count = try std.fmt.allocPrint(allocator, "{d}", .{section.count});
+            const label_style = if (!color) "" else if (section.group == .needs_you) pal.number ++ pal.bold else dim;
+            const count_style = if (!color) "" else if (section.group == .needs_you) pal.number else dim;
+            return renderTwoCol(allocator, inner_cols, " ", "", label, label_style, count, count_style);
+        },
+        .folder => |folder| {
+            const label = try singleLine(allocator, folder.label);
+            const count = try std.fmt.allocPrint(allocator, "{d}", .{folder.count});
+            return renderTwoCol(
+                allocator,
+                inner_cols,
+                " ▾ ",
+                if (color) dim else "",
+                label,
+                "",
+                count,
+                if (color) dim else "",
+            );
+        },
+        .footer => {
+            const text = if (cols < wide_footer_width_min) " ^T Work · ^B Hide" else " Ctrl+T Work · Ctrl+B Hide";
+            return styled(allocator, text, inner_cols, if (color) dim else "");
+        },
         .job => |job| {
             const entry = job.entry;
             const is_selected = selected == entry.numeric_id;
-            const text = if (job.progress) blk: {
-                const detail = (try subtitle(allocator, entry, now_ms)) orelse if (entry.context.len != 0) entry.context else status(entry);
-                break :blk try std.fmt.allocPrint(allocator, "   {s}", .{try singleLine(allocator, detail)});
-            } else try std.fmt.allocPrint(allocator, "{s}{s} #{d} {s}", .{
-                if (is_selected) "›" else " ",
-                glyph(entry),
-                entry.numeric_id,
-                try singleLine(allocator, entry.title),
-            });
-            return styled(allocator, text, cols, jobRowStyle(entry, is_selected, job.progress, color));
+            if (job.detail) {
+                const detail_raw = (try subtitle(allocator, entry, now_ms)) orelse
+                    if (entry.context.len != 0 and !isRawShellNoise(entry.context)) entry.context else status(entry);
+                const detail_clean = try singleLine(allocator, detail_raw);
+                const indent = if (job.indented) "    " else "   ";
+                const text = try std.fmt.allocPrint(allocator, "{s}#{d} · {s}", .{ indent, entry.numeric_id, detail_clean });
+                return styled(allocator, text, inner_cols, if (color) dim else "");
+            }
+
+            var out: std.ArrayList(u8) = .empty;
+            if (job.indented) try out.append(allocator, ' ');
+            if (is_selected) {
+                try appendStyled(allocator, &out, "▎", if (color) pal.entity else "");
+            } else {
+                try out.append(allocator, ' ');
+            }
+            try appendStyled(allocator, &out, glyph(entry), glyphStyle(entry, color));
+            try out.append(allocator, ' ');
+
+            const prefix_width: usize = if (job.indented) 4 else 3;
+            const remaining = inner_cols -| prefix_width;
+            const title = try singleLine(allocator, entry.title);
+            const title_style = if (!color) "" else if (is_selected) pal.bold else if (entry.recent) dim else "";
+
+            const right_meta = if (cols >= badge_width_min) blk: {
+                const badge = try compactBadge(allocator, entry, now_ms);
+                break :blk if (cols >= wide_meta_width_min)
+                    try std.fmt.allocPrint(allocator, "#{d} · {s}", .{ entry.numeric_id, badge })
+                else
+                    badge;
+            } else "";
+            const right_width = codeshape.displayWidth(right_meta);
+            const show_right = right_width > 0 and remaining >= right_width + 5;
+            const title_budget = if (show_right) remaining - right_width - 1 else remaining;
+            const clipped_title = try clipText(allocator, title, title_budget);
+            try appendStyled(allocator, &out, clipped_title, title_style);
+
+            if (show_right) {
+                const used = prefix_width + codeshape.displayWidth(clipped_title) + right_width;
+                try out.appendNTimes(allocator, ' ', inner_cols -| used);
+                const meta_style = if (!color) "" else if (entry.obligation == .failure) pal.negation else if (entry.obligation != null) pal.number else dim;
+                try appendStyled(allocator, &out, right_meta, meta_style);
+            }
+            return out.items;
         },
     }
 }
 
 fn styled(allocator: Allocator, text: []const u8, cols: usize, style: []const u8) Allocator.Error![]const u8 {
-    const clipped = if (codeshape.displayWidth(text) <= cols or cols == 0) text[0..codeshape.nextColumnEnd(text, cols)] else try std.mem.concat(allocator, u8, &.{ text[0..codeshape.nextColumnEnd(text, cols - 1)], "…" });
+    const clipped = try clipText(allocator, text, cols);
     if (style.len == 0) return clipped;
-    return std.mem.concat(allocator, u8, &.{ style, clipped, "\x1b[0m" });
+    return std.mem.concat(allocator, u8, &.{ style, clipped, reset });
 }
 
 pub const Action = enum {
@@ -413,11 +712,11 @@ pub fn drawerRow(allocator: Allocator, entry: WorkEntry, row: usize, cols: usize
     return styled(allocator, line.items, cols, if (color) pal.number else "");
 }
 
-test "dock clamps preferred rail width within min and max bounds and renders to actual width" {
+test "dock clamps preferred rail width within min and max bounds and preserves right-edge margin" {
     const allocator = std.testing.allocator;
     var work_store = store.Store.initInMemory(allocator, std.testing.io);
     defer work_store.deinit();
-    const title = "Investigate sidebar resizing across long job titles cleanly";
+    const title = "Investigate sidebar resizing across long titles";
     const job = try work_store.createJob(.{ .goal = "Resize rail", .title = title });
     defer job.deinit(allocator);
     const claimed = (try work_store.claimNextQueued()).?;
@@ -446,10 +745,192 @@ test "dock clamps preferred rail width within min and max bounds and renders to 
     defer arena.deinit();
     const row = Row{ .job = .{ .entry = projection.entries[0] } };
     const clipped = try renderRow(arena.allocator(), row, min_width, null, false, 1000);
-    try std.testing.expectEqual(min_width, codeshape.displayWidth(clipped));
+    try std.testing.expectEqual(min_width - 1, codeshape.displayWidth(clipped));
     try std.testing.expect(std.mem.endsWith(u8, clipped, "…"));
 
     const expanded = try renderRow(arena.allocator(), row, 66, null, false, 1000);
     try std.testing.expect(std.mem.indexOf(u8, expanded, title) != null);
     try std.testing.expect(!std.mem.endsWith(u8, expanded, "…"));
+    try std.testing.expect(codeshape.displayWidth(expanded) <= 65);
+}
+
+test "active rows stay calm 1-line, suppress raw shell noise, and expand only for needs_you or selection" {
+    const allocator = std.testing.allocator;
+    var work_store = store.Store.initInMemory(allocator, std.testing.io);
+    defer work_store.deinit();
+    work_store.now_ms_override = 10_000;
+
+    const active = try work_store.createJob(.{ .goal = "Retest leaks", .title = "Retest 7 TB 2.1 leak tasks" });
+    defer active.deinit(allocator);
+    const active_claimed = (try work_store.claimNextQueued()).?;
+    defer active_claimed.deinit(allocator);
+    _ = try work_store.appendEvent(active.id, .progress, "$ PID=$(cat /tmp/tb21.pid) && kill -0 $PID");
+
+    const barrier = try work_store.createJob(.{
+        .goal = "Audit UI",
+        .title = "Blinded UI/UX Audit",
+        .workflow = .{ .wake = .{ .trigger = .{ .barrier = .{ .after = &.{active.id} } } } },
+    });
+    defer barrier.deinit(allocator);
+
+    const ask = try work_store.createJob(.{ .goal = "Restart spark-2", .title = "Approve spark-2 restart" });
+    defer ask.deinit(allocator);
+    const ask_claimed = (try work_store.claimNextQueued()).?;
+    defer ask_claimed.deinit(allocator);
+    _ = try work_store.applyStepOutcome(ask.id, ask_claimed.rev, .{ .question = "Proceed with restart?" });
+
+    var projection = try work_store.workProjection();
+    defer projection.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+
+    const view = View.init(.wide, 24, projection, .{ .space_label = "simple-agent" });
+    const state: State = .{};
+    var saw_barrier_glyph = false;
+    var saw_needs_you_detail = false;
+    for (0..24) |r| {
+        const line = try renderRow(tmp, view.rowAt(state, r), 34, null, false, 250_000);
+        try std.testing.expect(codeshape.displayWidth(line) <= 33);
+        try std.testing.expect(std.mem.indexOf(u8, line, "$ PID=") == null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "⫘") == null);
+        if (std.mem.indexOf(u8, line, "◷ Blinded UI/UX Audit") != null and std.mem.indexOf(u8, line, "0/1") != null) {
+            saw_barrier_glyph = true;
+        }
+        if (std.mem.indexOf(u8, line, "#3 · Proceed with restart?") != null) {
+            saw_needs_you_detail = true;
+        }
+    }
+    try std.testing.expect(saw_barrier_glyph);
+    try std.testing.expect(saw_needs_you_detail);
+
+    const sel_state: State = .{ .selected = active.numeric_id };
+    const sel_view = View.init(.wide, 24, projection, .{ .space_label = "simple-agent", .selected = active.numeric_id });
+    var saw_selected_bar = false;
+    var saw_clean_selected_detail = false;
+    for (0..24) |r| {
+        const row = sel_view.rowAt(sel_state, r);
+        const colored = try renderRow(tmp, row, 34, active.numeric_id, true, 250_000);
+        try std.testing.expect(std.mem.indexOf(u8, colored, "\x1b[7m") == null);
+        const plain = try codeshape.stripAnsi(tmp, colored);
+        try std.testing.expect(codeshape.displayWidth(plain) <= 33);
+        try std.testing.expect(std.mem.indexOf(u8, plain, "$ PID=") == null);
+        if (std.mem.startsWith(u8, plain, "▎● Retest 7 TB 2.1")) saw_selected_bar = true;
+        if (std.mem.indexOf(u8, plain, "#1 · running") != null) saw_clean_selected_detail = true;
+    }
+    try std.testing.expect(saw_selected_bar);
+    try std.testing.expect(saw_clean_selected_detail);
+}
+
+test "flowing layout places RECENT directly after ACTIVE without dead void and supports scrolling and compact 21c width" {
+    const allocator = std.testing.allocator;
+    var work_store = store.Store.initInMemory(allocator, std.testing.io);
+    defer work_store.deinit();
+    work_store.now_ms_override = 10_000;
+
+    for (0..2) |i| {
+        const title = if (i == 0) "Active task one" else "Active task two";
+        const j = try work_store.createJob(.{ .goal = title, .title = title });
+        defer j.deinit(allocator);
+        const c = (try work_store.claimNextQueued()).?;
+        defer c.deinit(allocator);
+    }
+    for (0..6) |i| {
+        work_store.now_ms_override = 20_000 + @as(i64, @intCast(i)) * 1000;
+        const j = try work_store.createJob(.{ .goal = "Done task", .title = "Done task" });
+        defer j.deinit(allocator);
+        const res = try work_store.cancelJob(j.id);
+        defer allocator.free(res);
+    }
+
+    var projection = try work_store.workProjection();
+    defer projection.deinit();
+
+    const view = View.init(.wide, 24, projection, .{ .space_label = "assistant" });
+    const state: State = .{};
+    try std.testing.expect(view.rowAt(state, 0) == .header);
+    try std.testing.expectEqualStrings("assistant", view.rowAt(state, 0).header.title);
+    try std.testing.expect(view.rowAt(state, 1) == .rule);
+    try std.testing.expectEqual(Group.active, view.rowAt(state, 2).section.group);
+    try std.testing.expect(view.rowAt(state, 5) == .empty);
+    try std.testing.expectEqual(Group.recent, view.rowAt(state, 6).section.group);
+    try std.testing.expectEqual(@as(usize, 5), view.rowAt(state, 6).section.count);
+    try std.testing.expect(view.rowAt(state, 23) == .footer);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const compact_view = View.init(.compact, 8, projection, .{ .space_label = "assistant" });
+    var scroll_state: State = .{};
+    for (0..8) |r| {
+        const line = try renderRow(tmp, compact_view.rowAt(scroll_state, r), 21, null, false, 100_000);
+        try std.testing.expect(codeshape.displayWidth(line) <= 20);
+        try std.testing.expect(std.mem.indexOf(u8, line, "ACTIVE") == null);
+    }
+    const compact_footer = try renderRow(tmp, compact_view.rowAt(scroll_state, 7), 21, null, false, 100_000);
+    try std.testing.expectEqualStrings(" ^T Work · ^B Hide", compact_footer);
+    try std.testing.expect(compact_view.scroll(&scroll_state, 3, 1));
+    try std.testing.expectEqual(@as(usize, 1), scroll_state.scroll_top);
+
+    try std.testing.expectEqual(FooterAction.open_work, footerActionAt(21, 3));
+    try std.testing.expectEqual(FooterAction.hide_rail, footerActionAt(21, 14));
+    try std.testing.expectEqual(FooterAction.open_work, footerActionAt(34, 5));
+    try std.testing.expectEqual(FooterAction.open_work, footerActionAt(34, 16));
+    try std.testing.expectEqual(FooterAction.hide_rail, footerActionAt(34, 17));
+    try std.testing.expectEqual(FooterAction.hide_rail, footerActionAt(34, 20));
+    try std.testing.expectEqual(FooterAction.open_work, footerActionAt(42, 16));
+    try std.testing.expectEqual(FooterAction.hide_rail, footerActionAt(42, 21));
+}
+
+test "multi-space active jobs group under repoLabel folders and show #id · age at >=38 cols" {
+    const allocator = std.testing.allocator;
+    var work_store = store.Store.initInMemory(allocator, std.testing.io);
+    defer work_store.deinit();
+    work_store.now_ms_override = 10_000;
+
+    const a = try work_store.createJob(.{ .goal = "Build PWA", .title = "Build Simplex PWA", .target = .{ .repo = "/Users/dev/projects/simple-agent" } });
+    defer a.deinit(allocator);
+    const ca = (try work_store.claimNextQueued()).?;
+    defer ca.deinit(allocator);
+
+    const b = try work_store.createJob(.{ .goal = "Deploy NVFP4", .title = "Deploy NVFP4 upgrades", .target = .{ .repo = "/Users/dev/projects/spark-2-infra" } });
+    defer b.deinit(allocator);
+    const cb = (try work_store.claimNextQueued()).?;
+    defer cb.deinit(allocator);
+
+    var projection = try work_store.workProjection();
+    defer projection.deinit();
+    const roots = try delegation_ui.buildProjectRoots(allocator, projection);
+    defer allocator.free(roots);
+
+    const view = View.init(.wide, 20, projection, .{ .space_label = "assistant", .work_roots = roots });
+    const state: State = .{};
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+
+    const header_line = try renderRow(tmp, view.rowAt(state, 0), 42, null, false, 130_000);
+    try std.testing.expect(std.mem.indexOf(u8, header_line, "Work · 2 spaces") != null);
+    try std.testing.expect(codeshape.displayWidth(header_line) <= 41);
+
+    try std.testing.expectEqualStrings("simple-agent", view.rowAt(state, 3).folder.label);
+    try std.testing.expect(view.rowAt(state, 4).job.indented);
+    try std.testing.expectEqualStrings("spark-2-infra", view.rowAt(state, 5).folder.label);
+
+    const folder_line = try renderRow(tmp, view.rowAt(state, 3), 42, null, false, 130_000);
+    try std.testing.expect(std.mem.indexOf(u8, folder_line, "▾ simple-agent") != null);
+    const job_line = try renderRow(tmp, view.rowAt(state, 4), 42, null, false, 130_000);
+    try std.testing.expect(std.mem.indexOf(u8, job_line, "#1 · 2m") != null);
+    try std.testing.expect(codeshape.displayWidth(job_line) <= 41);
+
+    const cjk_job = try work_store.createJob(.{ .goal = "CJK", .title = "字界👋🏽漢字テスト長いタイトル" });
+    defer cjk_job.deinit(allocator);
+    var p2 = try work_store.workProjection();
+    defer p2.deinit();
+    const cjk_row = Row{ .job = .{ .entry = p2.entries[2] } };
+    for ([_]usize{ min_width, 21, 34, 42 }) |w| {
+        const rendered = try renderRow(tmp, cjk_row, w, null, false, 130_000);
+        try std.testing.expect(codeshape.displayWidth(rendered) <= w - 1);
+    }
 }

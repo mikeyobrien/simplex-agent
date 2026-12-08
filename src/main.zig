@@ -6173,10 +6173,13 @@ test "Assistant rail clicks preserve the composer, select Work, and open guarded
     const scroll_before = app.scroll;
     try std.testing.expect((try runtime.handleEvent(.{ .wheel = .{ .direction = .down_wheel, .row = 5, .col = 3 } })).dirty);
     const scrolled = try screen.renderFrame(&app, wide);
-    try std.testing.expect(std.mem.find(u8, scrolled, "#5 A queued worker") != null);
+    try std.testing.expect(app.rail.scroll_top > 0);
+    try std.testing.expect(std.mem.find(u8, scrolled, "A queued worker") != null);
     try std.testing.expectEqual(scroll_before, app.scroll);
+    try std.testing.expect((try runtime.handleEvent(.{ .wheel = .{ .direction = .up_wheel, .row = 5, .col = 3 } })).dirty);
+    _ = try screen.renderFrame(&app, wide);
 
-    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 2, .col = 3 } })).dirty);
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 3, .col = 3 } })).dirty);
     const opened = try screen.renderFrame(&app, wide);
     try std.testing.expect(!app.hasOverlay());
     try std.testing.expect(std.mem.find(u8, opened, "Work #1 · Needs an answer") != null);
@@ -6190,7 +6193,7 @@ test "Assistant rail clicks preserve the composer, select Work, and open guarded
     try std.testing.expectEqualStrings("draft stays put", app.pendingText());
     try std.testing.expectEqual(draft_cursor, app.composer.cursor);
 
-    _ = try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 2, .col = 3 } });
+    _ = try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 3, .col = 3 } });
     _ = try screen.renderFrame(&app, wide);
     const action_row = app.frameGeometry(wide).layout.drawer_start.? + 2;
     try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = action_row, .col = 45 } })).dirty);
@@ -6212,7 +6215,7 @@ test "Assistant rail clicks preserve the composer, select Work, and open guarded
     const compact: app_mod.Window = .{ .cols = 104, .rows = 18 };
     _ = try runtime.handleEvent(.{ .resized = compact });
     _ = try screen.renderFrame(&app, compact);
-    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 2, .col = 2 } })).dirty);
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 3, .col = 2 } })).dirty);
     _ = try screen.renderFrame(&app, compact);
     try std.testing.expectEqual(.now, app.overlay.work_list.tab);
     try std.testing.expectEqualStrings("dlg_2", app.overlay.work_list.mark().selected.?);
