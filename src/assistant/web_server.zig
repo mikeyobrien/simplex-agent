@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 
 const control_socket = @import("control_socket.zig");
 const daemon_hub = @import("daemon_hub.zig");
+const image_mod = @import("../image.zig");
 const runner_mod = @import("runner.zig");
 const store_mod = @import("store.zig");
 const stdio_rpc = @import("../stdio_rpc.zig");
@@ -15,6 +16,7 @@ pub const daemon_json_file_name = "daemon.json";
 
 pub const max_http_header_bytes: usize = 16 * 1024;
 pub const max_http_body_bytes: usize = 256 * 1024;
+pub const max_upload_body_bytes: usize = daemon_hub.max_upload_bytes;
 pub const max_ws_message_bytes: usize = 256 * 1024;
 pub const max_ws_write_bytes: usize = 2 * 1024 * 1024;
 pub const max_hub_write_bytes: usize = 512 * 1024;
@@ -165,7 +167,7 @@ pub fn readDaemonWebUrl(allocator: Allocator, io: Io, assistant_dir_path: []cons
 fn readFileAbsoluteAlloc(allocator: Allocator, io: Io, path: []const u8, max_bytes: usize) ![]u8 {
     const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
     defer file.close(io);
-    var read_buf: [1024]u8 = undefined;
+    var read_buf: [8192]u8 = undefined;
     var reader = file.reader(io, &read_buf);
     return reader.interface.allocRemaining(allocator, .limited(max_bytes)) catch |err| switch (err) {
         error.StreamTooLong => error.StreamTooLong,
@@ -181,7 +183,7 @@ fn writeFileAbsoluteOwnerOnly(io: Io, path: []const u8, data: []const u8) !void 
     });
     defer file.close(io);
 
-    var write_buf: [1024]u8 = undefined;
+    var write_buf: [8192]u8 = undefined;
     var writer = file.writer(io, &write_buf);
     try writer.interface.writeAll(data);
     try writer.interface.flush();
@@ -683,17 +685,17 @@ pub const WebServer = struct {
     }
 
     fn handleClientReadable(self: *WebServer, conn: *ClientConn, now: i64) void {
-        var tmp: [8192]u8 = undefined;
+        var tmp: [16384]u8 = undefined;
         while (!conn.closed) {
             const flags = std.posix.MSG.DONTWAIT;
             const rc = std.c.recv(conn.fd, &tmp, tmp.len, flags);
             if (rc > 0) {
                 conn.last_activity_ms = now;
                 const n: usize = @intCast(rc);
-                const max_read = if (conn.phase == .http_reading)
-                    max_http_header_bytes + max_http_body_bytes + 64
-                else
-                    max_ws_message_bytes + 4096;
+                const max_read = if (conn.phase == .http_reading) blk: {
+                    const sample = if (conn.read_buf.items.len > 0) conn.read_buf.items else tmp[0..n];
+                    break :blk httpReadLimit(sample);
+                } else max_ws_message_bytes + 4096;
                 if (conn.read_buf.items.len + n > max_read) {
                     if (conn.phase == .http_reading) {
                         self.sendSimpleJson(conn, 413, "Payload Too Large", "{\"error\":\"payload_too_large\"}", null);
@@ -786,8 +788,24 @@ pub const WebServer = struct {
         const parse_outcome = parseHttpRequest(conn.read_buf.items);
         switch (parse_outcome) {
             .incomplete => {
-                if (conn.read_buf.items.len > max_http_header_bytes and std.mem.indexOf(u8, conn.read_buf.items, "\r\n\r\n") == null) {
-                    self.sendSimpleJson(conn, 431, "Request Header Fields Too Large", "{\"error\":\"headers_too_large\"}", null);
+                if (std.mem.indexOf(u8, conn.read_buf.items, "\r\n\r\n") == null) {
+                    if (conn.read_buf.items.len > max_http_header_bytes) {
+                        self.sendSimpleJson(conn, 431, "Request Header Fields Too Large", "{\"error\":\"headers_too_large\"}", null);
+                    }
+                    return;
+                }
+                if (parseHttpHeadersOnly(conn.read_buf.items)) |hdr_req| {
+                    if (std.mem.eql(u8, hdr_req.method, "POST") and std.mem.eql(u8, hdr_req.path, "/api/uploads")) {
+                        const auth = self.authenticateRequest(&hdr_req);
+                        if (auth == .none) {
+                            self.sendSimpleJson(conn, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", null);
+                            return;
+                        }
+                        if (auth == .cookie and !checkCookieOrigin(&hdr_req)) {
+                            self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
+                            return;
+                        }
+                    }
                 }
                 return;
             },
@@ -941,6 +959,12 @@ pub const WebServer = struct {
     }
 
     fn dispatchAuthenticatedApi(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        if (std.mem.eql(u8, req.method, "GET") or std.mem.eql(u8, req.method, "HEAD")) {
+            if (std.mem.startsWith(u8, req.path, "/api/uploads/")) {
+                self.handleGetUpload(conn, req);
+                return;
+            }
+        }
         if (std.mem.eql(u8, req.method, "GET")) {
             if (std.mem.eql(u8, req.path, "/api/status")) {
                 const json = self.encodeApiStatusJson() catch {
@@ -988,6 +1012,10 @@ pub const WebServer = struct {
         }
 
         if (std.mem.eql(u8, req.method, "POST")) {
+            if (std.mem.eql(u8, req.path, "/api/uploads")) {
+                self.handlePostUpload(conn, req);
+                return;
+            }
             if (std.mem.startsWith(u8, req.path, "/api/delegations/") and std.mem.endsWith(u8, req.path, "/cancel")) {
                 const prefix_len = "/api/delegations/".len;
                 const suffix_len = "/cancel".len;
@@ -1079,6 +1107,187 @@ pub const WebServer = struct {
         }
 
         self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
+    }
+
+    fn handlePostUpload(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        if (req.body.len > max_upload_body_bytes) {
+            self.sendSimpleJson(conn, 413, "Payload Too Large", "{\"error\":\"payload_too_large\"}", null);
+            return;
+        }
+
+        const assistant_dir = self.control.surfaceHub().assistantDirPath();
+        if (assistant_dir.len == 0) {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        }
+
+        const sniffed_image = image_mod.Format.sniff(req.body);
+        const is_image = sniffed_image != null;
+
+        const raw_ct = req.getHeader("Content-Type") orelse "";
+        const sanitized_ct = sanitizeMimeHeader(raw_ct);
+
+        const raw_filename_hdr = req.getHeader("X-Filename");
+        var decoded_filename_opt: ?[]u8 = null;
+        defer if (decoded_filename_opt) |buf| self.allocator.free(buf);
+
+        if (raw_filename_hdr) |hdr_val| {
+            const trimmed_hdr = std.mem.trim(u8, hdr_val, " \t");
+            if (trimmed_hdr.len > 0) {
+                if (daemon_hub.containsUnsafeFilenameSequence(trimmed_hdr)) {
+                    self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_filename\"}", null);
+                    return;
+                }
+                const decoded = urlDecodeAlloc(self.allocator, trimmed_hdr) catch {
+                    self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_filename\"}", null);
+                    return;
+                };
+                if (daemon_hub.containsUnsafeFilenameSequence(decoded)) {
+                    self.allocator.free(decoded);
+                    self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_filename\"}", null);
+                    return;
+                }
+                decoded_filename_opt = decoded;
+            }
+        }
+
+        const effective_mime: []const u8 = if (sniffed_image) |fmt|
+            fmt.mimeType()
+        else if (sanitized_ct) |ct|
+            ct
+        else if (decoded_filename_opt) |name|
+            inferMimeFromFilename(name)
+        else
+            "application/octet-stream";
+
+        const fallback_ext = inferExtensionFromMime(effective_mime);
+        const sanitized_name = daemon_hub.sanitizeUploadFilename(
+            self.allocator,
+            decoded_filename_opt orelse "",
+            fallback_ext,
+        ) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(sanitized_name);
+
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(req.body, &digest, .{});
+        var rand_bytes: [4]u8 = undefined;
+        self.io.randomSecure(&rand_bytes) catch self.io.random(&rand_bytes);
+        var id_raw: [12]u8 = undefined;
+        @memcpy(id_raw[0..8], digest[0..8]);
+        @memcpy(id_raw[8..12], &rand_bytes);
+        const id_hex = std.fmt.bytesToHex(id_raw, .lower);
+        const id: []const u8 = id_hex[0..];
+
+        var parent_dir = std.Io.Dir.openDirAbsolute(self.io, assistant_dir, .{}) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"storage_error\"}", null);
+            return;
+        };
+        defer parent_dir.close(self.io);
+        var uploads_dir = parent_dir.createDirPathOpen(self.io, daemon_hub.uploads_dir_name, .{
+            .permissions = .fromMode(0o700),
+        }) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"storage_error\"}", null);
+            return;
+        };
+        uploads_dir.close(self.io);
+
+        const uploads_dir_path = std.fs.path.join(self.allocator, &.{ assistant_dir, daemon_hub.uploads_dir_name }) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(uploads_dir_path);
+
+        const disk_name = std.fmt.allocPrint(self.allocator, "{s}-{s}", .{ id, sanitized_name }) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(disk_name);
+
+        const full_path = std.fs.path.join(self.allocator, &.{ uploads_dir_path, disk_name }) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(full_path);
+
+        writeFileAbsoluteOwnerOnly(self.io, full_path, req.body) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"storage_error\"}", null);
+            return;
+        };
+
+        const url = std.fmt.allocPrint(self.allocator, "/api/uploads/{s}", .{id}) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(url);
+
+        const resp_json = stdio_rpc.encodeJson(self.allocator, .{
+            .id = id,
+            .name = sanitized_name,
+            .mime = effective_mime,
+            .size = @as(u64, req.body.len),
+            .path = full_path,
+            .url = url,
+            .is_image = is_image,
+        }) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(resp_json);
+        self.sendSimpleJson(conn, 200, "OK", resp_json, null);
+    }
+
+    fn handleGetUpload(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const raw_id = req.path["/api/uploads/".len..];
+        if (!daemon_hub.isValidUploadId(raw_id)) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_upload_id\"}", null);
+            return;
+        }
+
+        const assistant_dir = self.control.surfaceHub().assistantDirPath();
+        const resolved_opt = daemon_hub.resolveUploadById(self.allocator, self.io, assistant_dir, raw_id) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        const resolved = resolved_opt orelse {
+            self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+            return;
+        };
+        defer resolved.deinit(self.allocator);
+
+        const bytes = readFileAbsoluteAlloc(self.allocator, self.io, resolved.path, max_upload_body_bytes) catch |err| switch (err) {
+            error.FileNotFound => {
+                self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+                return;
+            },
+            else => {
+                self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                return;
+            },
+        };
+        defer self.allocator.free(bytes);
+
+        const sniffed = image_mod.Format.sniff(bytes);
+        const content_type: []const u8 = if (sniffed) |fmt|
+            fmt.mimeType()
+        else
+            safeDownloadMimeForFilename(resolved.name);
+        const disposition: []const u8 = if (sniffed != null) "inline" else "attachment";
+
+        var disp_buf: [256]u8 = undefined;
+        const extra = std.fmt.bufPrint(
+            &disp_buf,
+            "Content-Disposition: {s}; filename=\"{s}\"\r\n",
+            .{ disposition, resolved.name },
+        ) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+
+        const body = if (std.mem.eql(u8, req.method, "HEAD")) "" else bytes;
+        self.sendHttpResponse(conn, 200, "OK", content_type, body, bytes.len, extra, true);
     }
 
     fn sendControlJsonResponse(self: *WebServer, conn: *ClientConn, resp_line: []const u8) void {
@@ -1747,6 +1956,123 @@ const ParseOutcome = union(enum) {
     ready: HttpRequest,
 };
 
+fn httpReadLimit(buf: []const u8) usize {
+    const upload_prefix_sp = "POST /api/uploads ";
+    const upload_prefix_q = "POST /api/uploads?";
+    if (std.mem.startsWith(u8, buf, upload_prefix_sp) or std.mem.startsWith(u8, buf, upload_prefix_q)) {
+        return max_http_header_bytes + max_upload_body_bytes + 64;
+    }
+    if (buf.len < upload_prefix_sp.len and
+        (std.mem.startsWith(u8, upload_prefix_sp, buf) or std.mem.startsWith(u8, upload_prefix_q, buf)))
+    {
+        return max_http_header_bytes + max_upload_body_bytes + 64;
+    }
+    return max_http_header_bytes + max_http_body_bytes + 64;
+}
+
+fn sanitizeMimeHeader(raw: []const u8) ?[]const u8 {
+    const semi = std.mem.indexOfScalar(u8, raw, ';') orelse raw.len;
+    const trimmed = std.mem.trim(u8, raw[0..semi], " \t");
+    if (trimmed.len < 3 or trimmed.len > 128) return null;
+    const slash = std.mem.indexOfScalar(u8, trimmed, '/') orelse return null;
+    if (slash == 0 or slash + 1 >= trimmed.len) return null;
+    if (std.mem.indexOfScalar(u8, trimmed[slash + 1 ..], '/') != null) return null;
+    for (trimmed) |c| {
+        if (c == '/') continue;
+        if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '+' or c == '-' or c == '_')) return null;
+    }
+    return trimmed;
+}
+
+fn inferMimeFromFilename(name: []const u8) []const u8 {
+    const ext = std.fs.path.extension(name);
+    if (std.ascii.eqlIgnoreCase(ext, ".png")) return "image/png";
+    if (std.ascii.eqlIgnoreCase(ext, ".jpg") or std.ascii.eqlIgnoreCase(ext, ".jpeg")) return "image/jpeg";
+    if (std.ascii.eqlIgnoreCase(ext, ".webp")) return "image/webp";
+    if (std.ascii.eqlIgnoreCase(ext, ".gif")) return "image/gif";
+    if (std.ascii.eqlIgnoreCase(ext, ".svg")) return "image/svg+xml";
+    if (std.ascii.eqlIgnoreCase(ext, ".html") or std.ascii.eqlIgnoreCase(ext, ".htm")) return "text/html";
+    if (std.ascii.eqlIgnoreCase(ext, ".pdf")) return "application/pdf";
+    if (std.ascii.eqlIgnoreCase(ext, ".json")) return "application/json";
+    if (std.ascii.eqlIgnoreCase(ext, ".md")) return "text/markdown";
+    if (std.ascii.eqlIgnoreCase(ext, ".csv")) return "text/csv";
+    if (std.ascii.eqlIgnoreCase(ext, ".txt") or std.ascii.eqlIgnoreCase(ext, ".log")) return "text/plain";
+    return "application/octet-stream";
+}
+
+fn inferExtensionFromMime(mime: []const u8) []const u8 {
+    if (std.ascii.eqlIgnoreCase(mime, "image/png")) return ".png";
+    if (std.ascii.eqlIgnoreCase(mime, "image/jpeg")) return ".jpg";
+    if (std.ascii.eqlIgnoreCase(mime, "image/webp")) return ".webp";
+    if (std.ascii.eqlIgnoreCase(mime, "image/gif")) return ".gif";
+    if (std.ascii.eqlIgnoreCase(mime, "image/svg+xml")) return ".svg";
+    if (std.ascii.eqlIgnoreCase(mime, "text/html")) return ".html";
+    if (std.ascii.eqlIgnoreCase(mime, "application/pdf")) return ".pdf";
+    if (std.ascii.eqlIgnoreCase(mime, "application/json")) return ".json";
+    if (std.ascii.eqlIgnoreCase(mime, "text/markdown")) return ".md";
+    if (std.ascii.eqlIgnoreCase(mime, "text/csv")) return ".csv";
+    if (std.ascii.eqlIgnoreCase(mime, "text/plain")) return ".txt";
+    return ".bin";
+}
+
+fn safeDownloadMimeForFilename(name: []const u8) []const u8 {
+    const ext = std.fs.path.extension(name);
+    if (std.ascii.eqlIgnoreCase(ext, ".pdf")) return "application/pdf";
+    if (std.ascii.eqlIgnoreCase(ext, ".json")) return "application/json";
+    if (std.ascii.eqlIgnoreCase(ext, ".txt") or
+        std.ascii.eqlIgnoreCase(ext, ".log") or
+        std.ascii.eqlIgnoreCase(ext, ".md") or
+        std.ascii.eqlIgnoreCase(ext, ".csv"))
+    {
+        return "text/plain; charset=utf-8";
+    }
+    return "application/octet-stream";
+}
+
+fn parseHttpHeadersOnly(buf: []const u8) ?HttpRequest {
+    const header_end = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse return null;
+    if (header_end > max_http_header_bytes) return null;
+    const header_block = buf[0..header_end];
+    const first_crlf = std.mem.indexOf(u8, header_block, "\r\n") orelse header_block.len;
+    const req_line = header_block[0..first_crlf];
+
+    var line_it = std.mem.splitScalar(u8, req_line, ' ');
+    const method = line_it.next() orelse return null;
+    const target = line_it.next() orelse return null;
+    const version = line_it.next() orelse return null;
+    if (line_it.next() != null) return null;
+    if (method.len == 0 or target.len == 0 or target[0] != '/') return null;
+    if (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) return null;
+
+    const q_pos = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
+    const path = target[0..q_pos];
+
+    var req = HttpRequest{
+        .method = method,
+        .target = target,
+        .path = path,
+        .headers = undefined,
+        .header_count = 0,
+        .body = "",
+        .total_consumed = 0,
+    };
+
+    if (first_crlf < header_block.len) {
+        var hdr_it = std.mem.splitSequence(u8, header_block[first_crlf + 2 ..], "\r\n");
+        while (hdr_it.next()) |line| {
+            if (line.len == 0) continue;
+            if (req.header_count >= max_headers) return null;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return null;
+            const name = std.mem.trim(u8, line[0..colon], " \t");
+            const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (name.len == 0) return null;
+            req.headers[req.header_count] = .{ .name = name, .value = value };
+            req.header_count += 1;
+        }
+    }
+    return req;
+}
+
 fn parseHttpRequest(buf: []const u8) ParseOutcome {
     const header_end = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse return .incomplete;
     if (header_end > max_http_header_bytes) return .too_large;
@@ -1765,6 +2091,10 @@ fn parseHttpRequest(buf: []const u8) ParseOutcome {
 
     const q_pos = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
     const path = target[0..q_pos];
+    const body_limit: usize = if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/uploads"))
+        max_upload_body_bytes
+    else
+        max_http_body_bytes;
 
     var req = HttpRequest{
         .method = method,
@@ -1798,7 +2128,7 @@ fn parseHttpRequest(buf: []const u8) ParseOutcome {
                 if (has_content_length) return .bad_request;
                 has_content_length = true;
                 content_length = std.fmt.parseInt(usize, value, 10) catch return .bad_request;
-                if (content_length > max_http_body_bytes) return .too_large;
+                if (content_length > body_limit) return .too_large;
             }
         }
     }
@@ -2743,4 +3073,308 @@ test "web server mirrors SurfaceHub events over WS and enforces approval guards 
         defer canceled_tr.deinit(allocator);
         try std.testing.expectEqual(store_mod.JobState.failed, canceled_tr.state);
     }
+}
+
+test "web server uploads enforce auth, size cap, traversal rejection, 0600 storage, and safe inline vs attachment serving" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const ctrl = runner.control_socket.?;
+    const token = "upload-test-token-0123456789abcdef";
+    const srv = try WebServer.start(allocator, io, ctrl, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    const png_bytes = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89";
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/uploads HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: image/png\r\nX-Filename: pic.png\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, png_bytes.len, png_bytes },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/uploads HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/octet-stream\r\nX-Filename: huge.bin\r\nContent-Length: {d}\r\n\r\n",
+            .{ port, token, max_upload_body_bytes + 1 },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 413), resp.status);
+    }
+
+    for ([_][]const u8{ "../../etc/passwd", "%2e%2e%2fweb.token", "dir/file.txt", "a\\b.txt" }) |bad_name| {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/uploads HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: text/plain\r\nX-Filename: {s}\r\nContent-Length: 4\r\n\r\ntest",
+            .{ port, token, bad_name },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
+    }
+
+    var png_id: []u8 = undefined;
+    var png_path: []u8 = undefined;
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/uploads HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: image/png\r\nX-Filename: my%20shot.png\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, png_bytes.len, png_bytes },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        png_id = try allocator.dupe(u8, obj.get("id").?.string);
+        png_path = try allocator.dupe(u8, obj.get("path").?.string);
+        try std.testing.expectEqualStrings("my_shot.png", obj.get("name").?.string);
+        try std.testing.expectEqualStrings("image/png", obj.get("mime").?.string);
+        try std.testing.expectEqual(@as(i64, @intCast(png_bytes.len)), obj.get("size").?.integer);
+        try std.testing.expect(obj.get("is_image").?.bool);
+        const expected_url = try std.fmt.allocPrint(allocator, "/api/uploads/{s}", .{png_id});
+        defer allocator.free(expected_url);
+        try std.testing.expectEqualStrings(expected_url, obj.get("url").?.string);
+
+        const disk_file = try std.Io.Dir.openFileAbsolute(io, png_path, .{});
+        defer disk_file.close(io);
+        const stat = try disk_file.stat(io);
+        try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+        try std.testing.expectEqual(@as(u64, png_bytes.len), stat.size);
+    }
+    defer allocator.free(png_id);
+    defer allocator.free(png_path);
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/uploads/{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n",
+            .{ png_id, port },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/uploads/..%2Fweb.token HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/uploads/{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ png_id, port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("image/png", resp.headerValue("Content-Type").?);
+        try std.testing.expectEqualStrings("nosniff", resp.headerValue("X-Content-Type-Options").?);
+        try std.testing.expect(std.mem.startsWith(u8, resp.headerValue("Content-Disposition").?, "inline;"));
+        try std.testing.expectEqualSlices(u8, png_bytes, resp.body);
+    }
+
+    const unsafe_cases = [_]struct {
+        filename: []const u8,
+        ct: []const u8,
+        body: []const u8,
+    }{
+        .{ .filename = "xss.html", .ct = "text/html", .body = "<html><script>alert(1)</script></html>" },
+        .{ .filename = "xss.svg", .ct = "image/svg+xml", .body = "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"/>" },
+        .{ .filename = "fake.png", .ct = "image/png", .body = "<script>alert(1)</script>" },
+    };
+
+    for (unsafe_cases) |tc| {
+        const up_req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/uploads HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: {s}\r\nX-Filename: {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, tc.ct, tc.filename, tc.body.len, tc.body },
+        );
+        defer allocator.free(up_req);
+        const up_resp = try testHttpRequest(allocator, io, port, up_req);
+        defer up_resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), up_resp.status);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, up_resp.body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.get("is_image").?.bool);
+        const id = parsed.value.object.get("id").?.string;
+
+        const get_req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/uploads/{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ id, port, token },
+        );
+        defer allocator.free(get_req);
+        const get_resp = try testHttpRequest(allocator, io, port, get_req);
+        defer get_resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), get_resp.status);
+        try std.testing.expectEqualStrings("nosniff", get_resp.headerValue("X-Content-Type-Options").?);
+        try std.testing.expect(std.mem.startsWith(u8, get_resp.headerValue("Content-Disposition").?, "attachment;"));
+        try std.testing.expectEqualStrings("application/octet-stream", get_resp.headerValue("Content-Type").?);
+        try std.testing.expectEqualSlices(u8, tc.body, get_resp.body);
+    }
+}
+
+test "web server WS submit with attachments flows through SurfaceHub to DaemonEngine including empty-text submit" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const app_mod = @import("../tui/app.zig");
+    const chat_mod = @import("../agent/chat.zig");
+    const daemon_engine_mod = @import("daemon_engine.zig");
+    const provider_mod = @import("../providers/provider.zig");
+    const turn_worker_mod = @import("../agent/turn_worker.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Saw the uploaded PNG and notes file." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "fake/vision-e2e", &steps);
+    defer scripted.deinit();
+
+    var app = app_mod.App.init(allocator);
+    defer app.deinit();
+    var session = chat_mod.Session.init(allocator);
+    defer session.deinit();
+    var worker = turn_worker_mod.TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = scripted.chatProvider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const ctrl = runner.control_socket.?;
+    const token = "ws-attach-token-0123456789abcdef";
+    const srv = try WebServer.start(allocator, io, ctrl, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    const png_bytes = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89";
+    const note_bytes = "hello from attached file\n";
+
+    const png_meta_json = blk: {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/uploads HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: image/png\r\nX-Filename: ui.png\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, png_bytes.len, png_bytes },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        break :blk try allocator.dupe(u8, resp.body);
+    };
+    defer allocator.free(png_meta_json);
+
+    const note_meta_json = blk: {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/uploads HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: text/plain\r\nX-Filename: notes.txt\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, note_bytes.len, note_bytes },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        break :blk try allocator.dupe(u8, resp.body);
+    };
+    defer allocator.free(note_meta_json);
+
+    const bearer_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}\r\n", .{token});
+    defer allocator.free(bearer_hdr);
+    var ws_client = try TestWsClient.connect(allocator, io, port, bearer_hdr);
+    defer ws_client.close();
+    const initial_snap = try ws_client.readUntilEventType("snapshot", 4);
+    defer allocator.free(initial_snap);
+
+    const submit_payload = try std.fmt.allocPrint(
+        allocator,
+        "{{\"op\":\"submit\",\"text\":\"\",\"submission_id\":\"sub-att-e2e\",\"attachments\":[{s},{s}]}}",
+        .{ png_meta_json, note_meta_json },
+    );
+    defer allocator.free(submit_payload);
+    try ws_client.sendText(submit_payload);
+
+    const ack_ev = try ws_client.readUntilEventType("submit_ack", 8);
+    defer allocator.free(ack_ev);
+    try std.testing.expect(std.mem.indexOf(u8, ack_ev, "sub-att-e2e") != null);
+
+    var ws_reload = try TestWsClient.connect(allocator, io, port, bearer_hdr);
+    defer ws_reload.close();
+    const reload_snap = try ws_reload.readUntilEventType("snapshot", 4);
+    defer allocator.free(reload_snap);
+    try std.testing.expect(std.mem.indexOf(u8, reload_snap, "\"attachments\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reload_snap, "ui.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reload_snap, "notes.txt") != null);
+
+    var ticks: usize = 0;
+    while (ticks < 200) : (ticks += 1) {
+        try engine.step();
+        if (scripted.recordedCount() > 0 and !worker.isBusy()) break;
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(usize, 1), scripted.recordedCount());
+    const msgs = scripted.recordedMessages(0);
+    try std.testing.expect(msgs.len >= 1);
+    const user_msg = msgs[msgs.len - 1];
+    try std.testing.expectEqual(@as(usize, 1), user_msg.images.len);
+    try std.testing.expectEqual(image_mod.Format.png, user_msg.images[0].format);
+    try std.testing.expectEqualSlices(u8, png_bytes, user_msg.images[0].bytes);
+    try std.testing.expect(std.mem.indexOf(u8, user_msg.content, "ui.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, user_msg.content, "notes.txt") != null);
 }

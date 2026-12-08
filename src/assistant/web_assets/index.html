@@ -93,7 +93,7 @@
     <div class="rail-backdrop" id="railBackdrop" aria-hidden="true"></div>
 
     <!-- Main Workspace Column -->
-    <div class="main">
+    <div class="main" id="mainPane">
       <!-- Whisper-quiet 48px Top Header -->
       <header class="header">
         <div class="header-left">
@@ -182,7 +182,10 @@
             </span>
           </div>
 
-          <div class="composer-box">
+          <div class="composer-box" id="composerBox">
+            <input type="file" id="attachFileInput" class="hidden" multiple />
+            <div class="composer-drop-hint" id="composerDropHint" aria-hidden="true">Drop files to attach</div>
+            <div class="composer-attachments hidden" id="composerAttachments" aria-label="Pending attachments"></div>
             <textarea
               id="composerInput"
               class="composer-input"
@@ -192,6 +195,11 @@
             ></textarea>
             <div class="composer-footer">
               <div class="composer-meta">
+                <button type="button" class="icon-btn attach-btn" id="attachBtn" aria-label="Attach files" title="Attach files">
+                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M13.2 7.3L7.5 13a3.1 3.1 0 0 1-4.4-4.4l6.1-6.1a2 2 0 0 1 2.8 2.8l-5.9 5.9a.95.95 0 0 1-1.35-1.35l5.2-5.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </button>
                 <span class="model-pill" id="modelLabel">Simplex</span>
                 <span class="phase-pill hidden" id="phaseLabel"></span>
               </div>
@@ -259,6 +267,26 @@
           <span id="reviewDraftHint"></span>
           <button type="button" class="btn-primary review-send-now" id="sendReviewNowBtn">Send now</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Image Attachment Preview Modal -->
+  <div class="modal-backdrop image-lightbox-backdrop" id="imageLightboxBackdrop" role="dialog" aria-modal="true" aria-label="Image preview" aria-hidden="true">
+    <div class="image-lightbox-card">
+      <div class="image-lightbox-header">
+        <span class="image-lightbox-title" id="imageLightboxTitle">Image</span>
+        <div class="image-lightbox-actions">
+          <a class="quiet-btn image-lightbox-download" id="imageLightboxDownload" href="#" download>Download</a>
+          <button type="button" class="icon-btn" id="closeImageLightboxBtn" aria-label="Close preview">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="image-lightbox-stage">
+        <img class="image-lightbox-img" id="imageLightboxImg" alt="" />
       </div>
     </div>
   </div>

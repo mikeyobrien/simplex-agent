@@ -61,6 +61,20 @@
     }
   }
 
+  const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+  const MAX_ATTACHMENTS = 16;
+
+  function formatBytes(bytes) {
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KiB";
+    return (bytes / (1024 * 1024)).toFixed(1) + " MiB";
+  }
+
+  function isSafeUploadUrl(url) {
+    return typeof url === "string" && /^\/api\/uploads\/[A-Za-z0-9]+$/.test(url);
+  }
+
   function stateLabel(state) {
     switch (state) {
       case "needs_you": return "needs you";
@@ -541,6 +555,7 @@
       delegationDetails: new Map(),
       delegationLoading: new Set(),
       reviewNotes: [],
+      pendingAttachments: [],
       openDisclosures: new Set()
     };
   }
@@ -614,6 +629,7 @@
             id: pending.local_id,
             role: "user",
             text: pending.text,
+            attachments: pending.attachments && pending.attachments.length ? pending.attachments : undefined,
             ts_ms: pending.ts_ms,
             submission_id: sid,
             pending: true
@@ -777,9 +793,11 @@
     if (type === "submit_nack") {
       const sid = msg.submission_id || "";
       let failedText = "";
+      let failedAttachments = [];
       if (sid && store.pendingSubmissions.has(sid)) {
         const pending = store.pendingSubmissions.get(sid);
         failedText = pending.text;
+        failedAttachments = Array.isArray(pending.attachments) ? pending.attachments.slice() : [];
         store.pendingSubmissions.delete(sid);
         store.entries = store.entries.filter(function (e) {
           return e.id !== pending.local_id && !(e.pending && e.submission_id === sid);
@@ -788,6 +806,7 @@
       const record = {
         submission_id: sid || generateId("nack"),
         text: failedText,
+        attachments: failedAttachments,
         code: msg.code || "rejected",
         message: msg.message || "Message could not be sent."
       };
@@ -1108,6 +1127,11 @@
       deepenStripText: $("deepenStripText"),
       deepenCancelBtn: $("deepenCancelBtn"),
       deepenUndoBtn: $("deepenUndoBtn"),
+      mainPane: $("mainPane"),
+      composerBox: $("composerBox"),
+      attachBtn: $("attachBtn"),
+      attachFileInput: $("attachFileInput"),
+      composerAttachments: $("composerAttachments"),
       composerInput: $("composerInput"),
       modelLabel: $("modelLabel"),
       phaseLabel: $("phaseLabel"),
@@ -1127,6 +1151,11 @@
       returnToThreadBtn: $("returnToThreadBtn"),
       reviewDraftHint: $("reviewDraftHint"),
       sendReviewNowBtn: $("sendReviewNowBtn"),
+      imageLightboxBackdrop: $("imageLightboxBackdrop"),
+      imageLightboxTitle: $("imageLightboxTitle"),
+      imageLightboxImg: $("imageLightboxImg"),
+      imageLightboxDownload: $("imageLightboxDownload"),
+      closeImageLightboxBtn: $("closeImageLightboxBtn"),
       toast: $("toast")
     };
 
@@ -1693,14 +1722,88 @@
       );
     }
 
+    function buildFileIconSvg() {
+      return (
+        '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+          '<path d="M4.5 2h5.2L13 5.3V13a1 1 0 0 1-1 1H4.5a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>' +
+          '<path d="M9.5 2v3.5H13" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>' +
+        "</svg>"
+      );
+    }
+
+    function buildUserAttachmentsHtml(attachments, isPending) {
+      if (!Array.isArray(attachments) || attachments.length === 0) return "";
+      const parts = [];
+      for (const att of attachments) {
+        if (!att || typeof att !== "object") continue;
+        const name = att.name || "attachment";
+        const url = isSafeUploadUrl(att.url) ? att.url : "";
+        const sizeLabel = formatBytes(att.size);
+        if (att.is_image && url) {
+          parts.push(
+            '<button type="button" class="msg-att-img-btn" data-action="preview-attachment" data-url="' +
+              escapeHtml(url) + '" data-name="' + escapeHtml(name) + '" title="' + escapeHtml(name) + '">' +
+              '<img class="msg-att-thumb" src="' + escapeHtml(url) + '" alt="' + escapeHtml(name) + '" loading="lazy" />' +
+            "</button>"
+          );
+        } else if (url) {
+          parts.push(
+            '<a class="msg-att-file" href="' + escapeHtml(url) + '" download="' + escapeHtml(name) + '" title="' + escapeHtml(name) + '">' +
+              '<span class="msg-att-file-icon" aria-hidden="true">' + buildFileIconSvg() + "</span>" +
+              '<span class="msg-att-file-name">' + escapeHtml(name) + "</span>" +
+              (sizeLabel ? '<span class="msg-att-file-size">' + escapeHtml(sizeLabel) + "</span>" : "") +
+            "</a>"
+          );
+        } else {
+          parts.push(
+            '<span class="msg-att-file">' +
+              '<span class="msg-att-file-icon" aria-hidden="true">' + buildFileIconSvg() + "</span>" +
+              '<span class="msg-att-file-name">' + escapeHtml(name) + "</span>" +
+              (sizeLabel ? '<span class="msg-att-file-size">' + escapeHtml(sizeLabel) + "</span>" : "") +
+            "</span>"
+          );
+        }
+      }
+      if (parts.length === 0) return "";
+      return '<div class="msg-user-attachments' + (isPending ? " pending" : "") + '">' + parts.join("") + "</div>";
+    }
+
+    function openImageLightbox(url, name) {
+      if (!els.imageLightboxBackdrop || !isSafeUploadUrl(url)) return;
+      if (els.imageLightboxTitle) els.imageLightboxTitle.textContent = name || "Image";
+      if (els.imageLightboxImg) {
+        els.imageLightboxImg.src = url;
+        els.imageLightboxImg.alt = name || "Attachment preview";
+      }
+      if (els.imageLightboxDownload) {
+        els.imageLightboxDownload.href = url;
+        els.imageLightboxDownload.setAttribute("download", name || "image");
+      }
+      els.imageLightboxBackdrop.classList.add("open");
+      els.imageLightboxBackdrop.setAttribute("aria-hidden", "false");
+    }
+
+    function closeImageLightbox() {
+      if (!els.imageLightboxBackdrop) return;
+      els.imageLightboxBackdrop.classList.remove("open");
+      els.imageLightboxBackdrop.setAttribute("aria-hidden", "true");
+      if (els.imageLightboxImg) els.imageLightboxImg.removeAttribute("src");
+    }
+
     function buildEntryDom(entry) {
       const wrapper = doc.createElement("div");
       wrapper.setAttribute("data-entry-id", String(entry.id));
 
       if (entry.role === "user") {
         wrapper.className = "msg-user-wrap";
+        const attsHtml = buildUserAttachmentsHtml(entry.attachments, Boolean(entry.pending));
+        const text = entry.text || "";
+        const textHtml = text.length > 0
+          ? '<div class="msg-user' + (entry.pending ? " pending" : "") + '">' + escapeHtml(text) + "</div>"
+          : "";
         wrapper.innerHTML =
-          '<div class="msg-user' + (entry.pending ? " pending" : "") + '">' + escapeHtml(entry.text || "") + "</div>" +
+          attsHtml +
+          textHtml +
           (entry.pending ? '<div class="msg-user-meta">Sending…</div>' : "");
         return wrapper;
       }
@@ -2131,17 +2234,191 @@
       renderComposerControls();
     }
 
+    function revokePreviewUrl(item) {
+      if (item && item.previewUrl && win.URL && typeof win.URL.revokeObjectURL === "function") {
+        try { win.URL.revokeObjectURL(item.previewUrl); } catch (_) {}
+      }
+    }
+
+    function renderPendingAttachments() {
+      if (!els.composerAttachments) return;
+      const isAssistant = store.activeThread.type === "assistant";
+      if (!isAssistant || store.pendingAttachments.length === 0) {
+        els.composerAttachments.classList.add("hidden");
+        els.composerAttachments.innerHTML = "";
+        return;
+      }
+      els.composerAttachments.classList.remove("hidden");
+      const html = [];
+      for (const item of store.pendingAttachments) {
+        const displayName = (item.meta && item.meta.name) || item.name || "file";
+        const sizeVal = (item.meta && typeof item.meta.size === "number") ? item.meta.size : item.size;
+        const imgSrc = item.previewUrl || (item.meta && item.meta.is_image && isSafeUploadUrl(item.meta.url) ? item.meta.url : "");
+        const metaText = item.status === "uploading"
+          ? "Uploading…"
+          : (item.status === "error" ? (item.error || "Upload failed") : formatBytes(sizeVal));
+        const chipClass = "pending-att-chip" + (item.status === "uploading" ? " uploading" : "") + (item.status === "error" ? " error" : "");
+        const thumbHtml = imgSrc
+          ? '<img class="pending-att-thumb" src="' + escapeHtml(imgSrc) + '" alt="' + escapeHtml(displayName) + '" />'
+          : '<span class="pending-att-icon" aria-hidden="true">' + buildFileIconSvg() + "</span>";
+        html.push(
+          '<div class="' + chipClass + '" data-pending-att="' + escapeHtml(item.localId) + '">' +
+            thumbHtml +
+            '<span class="pending-att-info">' +
+              '<span class="pending-att-name" title="' + escapeHtml(displayName) + '">' + escapeHtml(displayName) + "</span>" +
+              '<span class="pending-att-meta">' + escapeHtml(metaText) + "</span>" +
+            "</span>" +
+            '<button type="button" class="pending-att-remove" data-action="remove-attachment" data-att-id="' +
+              escapeHtml(item.localId) + '" aria-label="Remove ' + escapeHtml(displayName) + '">×</button>' +
+          "</div>"
+        );
+      }
+      els.composerAttachments.innerHTML = html.join("");
+    }
+
+    function removePendingAttachment(localId) {
+      const idx = store.pendingAttachments.findIndex(function (a) { return a.localId === localId; });
+      if (idx < 0) return;
+      const removed = store.pendingAttachments.splice(idx, 1)[0];
+      revokePreviewUrl(removed);
+      renderPendingAttachments();
+      renderComposerControls();
+    }
+
+    function clearPendingAttachments() {
+      for (const item of store.pendingAttachments) {
+        revokePreviewUrl(item);
+      }
+      store.pendingAttachments = [];
+      renderPendingAttachments();
+      renderComposerControls();
+    }
+
+    function fallbackFilenameForMime(mime) {
+      if (mime === "image/png") return "pasted-image.png";
+      if (mime === "image/jpeg") return "pasted-image.jpg";
+      if (mime === "image/webp") return "pasted-image.webp";
+      if (mime === "image/gif") return "pasted-image.gif";
+      return "attachment.bin";
+    }
+
+    async function uploadSingleFile(file) {
+      const mime = file.type || "application/octet-stream";
+      const fileName = file.name && file.name.trim() ? file.name.trim() : fallbackFilenameForMime(mime);
+      const isLikelyImage = /^image\/(png|jpeg|webp|gif)$/i.test(mime);
+      const previewUrl = (isLikelyImage && win.URL && typeof win.URL.createObjectURL === "function")
+        ? win.URL.createObjectURL(file)
+        : "";
+      const item = {
+        localId: generateId("att"),
+        name: fileName,
+        mime: mime,
+        size: typeof file.size === "number" ? file.size : 0,
+        status: "uploading",
+        error: null,
+        previewUrl: previewUrl,
+        meta: null
+      };
+
+      if (item.size > MAX_UPLOAD_BYTES) {
+        item.status = "error";
+        item.error = "Exceeds 20 MiB limit";
+        store.pendingAttachments.push(item);
+        renderPendingAttachments();
+        renderComposerControls();
+        showToast(fileName + " exceeds 20 MiB limit.");
+        return;
+      }
+
+      store.pendingAttachments.push(item);
+      renderPendingAttachments();
+      renderComposerControls();
+
+      try {
+        const res = await win.fetch("/api/uploads", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": mime,
+            "X-Filename": encodeURIComponent(fileName)
+          },
+          body: file
+        });
+        if (res.status === 401) {
+          item.status = "error";
+          item.error = "Sign in required";
+          showAuthGate("Session expired. Sign in again.");
+        } else if (res.status === 413) {
+          item.status = "error";
+          item.error = "Too large (max 20 MiB)";
+        } else if (!res.ok) {
+          let errMsg = "Upload failed";
+          try {
+            const errJson = await res.json();
+            if (errJson && (errJson.message || errJson.error)) {
+              errMsg = errJson.message || errJson.error;
+            }
+          } catch (_) {}
+          item.status = "error";
+          item.error = errMsg;
+        } else {
+          const data = await res.json();
+          if (data && data.id && isSafeUploadUrl(data.url)) {
+            item.status = "ready";
+            item.meta = data;
+            item.name = data.name || fileName;
+            item.size = typeof data.size === "number" ? data.size : item.size;
+            if (!data.is_image && item.previewUrl) {
+              revokePreviewUrl(item);
+              item.previewUrl = "";
+            }
+          } else {
+            item.status = "error";
+            item.error = "Invalid upload response";
+          }
+        }
+      } catch (_) {
+        item.status = "error";
+        item.error = "Network error";
+      }
+
+      renderPendingAttachments();
+      renderComposerControls();
+    }
+
+    function handleFilesSelected(fileList) {
+      if (!fileList || fileList.length === 0) return;
+      if (store.activeThread.type !== "assistant") {
+        showToast("Attachments are only supported in the Assistant thread.");
+        return;
+      }
+      const files = Array.from(fileList);
+      for (const file of files) {
+        if (store.pendingAttachments.length >= MAX_ATTACHMENTS) {
+          showToast("Maximum " + MAX_ATTACHMENTS + " attachments per message.");
+          break;
+        }
+        uploadSingleFile(file);
+      }
+    }
+
     function renderComposerControls() {
       const isAssistant = store.activeThread.type === "assistant";
       const hasInput = Boolean(els.composerInput && els.composerInput.value.trim().length > 0);
       const hasNotes = getThreadReviewNotes().length > 0;
+      const readyAttachments = store.pendingAttachments.filter(function (a) { return a.status === "ready" && a.meta; });
+      const hasUploading = store.pendingAttachments.some(function (a) { return a.status === "uploading"; });
 
+      if (els.attachBtn) {
+        els.attachBtn.classList.toggle("hidden", !isAssistant);
+      }
       if (els.stopBtn) {
         els.stopBtn.classList.toggle("hidden", !(isAssistant && store.turn.busy));
       }
       if (els.sendBtn) {
-        els.sendBtn.disabled = !(hasInput || hasNotes);
+        els.sendBtn.disabled = hasUploading || !(hasInput || hasNotes || (isAssistant && readyAttachments.length > 0));
       }
+      renderPendingAttachments();
       renderDeepenControls();
     }
 
@@ -2540,9 +2817,9 @@
       const notes = getThreadReviewNotes();
       const notesBlock = formatReviewNotesBlock(notes);
       const combined = [rawText, notesBlock].filter(Boolean).join("\n\n");
-      if (!combined) return;
 
       if (store.activeThread.type === "delegation") {
+        if (!combined) return;
         const id = store.activeThread.id;
         const detail = store.delegationDetails.get(id);
         const summary = findWorkJob(id);
@@ -2575,19 +2852,34 @@
         return;
       }
 
+      if (store.pendingAttachments.some(function (a) { return a.status === "uploading"; })) {
+        showToast("Waiting for upload to finish…");
+        return;
+      }
+      const attachments = store.pendingAttachments
+        .filter(function (a) { return a.status === "ready" && a.meta; })
+        .map(function (a) { return a.meta; });
+      if (!combined && attachments.length === 0) return;
+
       const submissionId = generateId("sub");
       const localId = "local_" + submissionId;
       const now = Date.now();
 
-      if (!sendOp({
+      const submitOp = {
         op: "submit",
         text: combined,
         submission_id: submissionId,
         client_id: store.clientId
-      })) {
+      };
+      if (attachments.length > 0) {
+        submitOp.attachments = attachments;
+      }
+
+      if (!sendOp(submitOp)) {
         store.failedSubmissions.push({
           submission_id: submissionId,
           text: combined,
+          attachments: attachments,
           code: "disconnected",
           message: "Not connected to daemon."
         });
@@ -2599,6 +2891,7 @@
       store.pendingSubmissions.set(submissionId, {
         submission_id: submissionId,
         text: combined,
+        attachments: attachments,
         local_id: localId,
         ts_ms: now,
         acked: false,
@@ -2610,6 +2903,7 @@
         id: localId,
         role: "user",
         text: combined,
+        attachments: attachments.length > 0 ? attachments : undefined,
         ts_ms: now,
         submission_id: submissionId,
         pending: true
@@ -2624,6 +2918,7 @@
       store.draft.cursor = 0;
       store.draft.dirty = false;
       clearThreadReviewNotes();
+      clearPendingAttachments();
       renderAssistantStream(true);
       renderComposerControls();
     }
@@ -2982,6 +3277,11 @@
             return;
           }
 
+          if (action === "preview-attachment") {
+            openImageLightbox(actionEl.getAttribute("data-url") || "", actionEl.getAttribute("data-name") || "Image");
+            return;
+          }
+
           if (action === "retry-failed") {
             const fid = actionEl.getAttribute("data-failed-id");
             const idx = store.failedSubmissions.findIndex(function (f) { return f.submission_id === fid; });
@@ -2990,6 +3290,21 @@
               if (els.composerInput) {
                 els.composerInput.value = rec.text;
                 autoResizeComposer();
+              }
+              if (Array.isArray(rec.attachments) && rec.attachments.length > 0) {
+                for (const meta of rec.attachments) {
+                  store.pendingAttachments.push({
+                    localId: generateId("att"),
+                    name: meta.name || "file",
+                    mime: meta.mime || "application/octet-stream",
+                    size: meta.size || 0,
+                    status: "ready",
+                    error: null,
+                    previewUrl: "",
+                    meta: meta
+                  });
+                }
+                renderPendingAttachments();
               }
               submitComposerMessage();
             }
@@ -3007,6 +3322,20 @@
                 els.composerInput.focus();
                 scheduleDraftSync();
               }
+              if (Array.isArray(rec.attachments) && rec.attachments.length > 0) {
+                for (const meta of rec.attachments) {
+                  store.pendingAttachments.push({
+                    localId: generateId("att"),
+                    name: meta.name || "file",
+                    mime: meta.mime || "application/octet-stream",
+                    size: meta.size || 0,
+                    status: "ready",
+                    error: null,
+                    previewUrl: "",
+                    meta: meta
+                  });
+                }
+              }
               renderAssistantStream(false);
               renderComposerControls();
             }
@@ -3022,6 +3351,66 @@
         });
       }
 
+      if (els.attachBtn && els.attachFileInput) {
+        els.attachBtn.addEventListener("click", function () {
+          els.attachFileInput.click();
+        });
+        els.attachFileInput.addEventListener("change", function () {
+          if (els.attachFileInput.files && els.attachFileInput.files.length > 0) {
+            handleFilesSelected(els.attachFileInput.files);
+          }
+          els.attachFileInput.value = "";
+        });
+      }
+      if (els.composerAttachments) {
+        els.composerAttachments.addEventListener("click", function (e) {
+          const btn = e.target.closest('[data-action="remove-attachment"]');
+          if (!btn) return;
+          removePendingAttachment(btn.getAttribute("data-att-id"));
+        });
+      }
+      if (els.closeImageLightboxBtn) {
+        els.closeImageLightboxBtn.addEventListener("click", closeImageLightbox);
+      }
+      if (els.imageLightboxBackdrop) {
+        els.imageLightboxBackdrop.addEventListener("click", function (e) {
+          if (e.target === els.imageLightboxBackdrop) closeImageLightbox();
+        });
+      }
+      if (els.mainPane) {
+        let dragDepth = 0;
+        const hasDragFiles = function (e) {
+          if (!e.dataTransfer || !e.dataTransfer.types) return false;
+          return Array.from(e.dataTransfer.types).includes("Files");
+        };
+        els.mainPane.addEventListener("dragenter", function (e) {
+          if (store.activeThread.type !== "assistant" || !hasDragFiles(e)) return;
+          e.preventDefault();
+          dragDepth += 1;
+          if (els.composerBox) els.composerBox.classList.add("drag-over");
+        });
+        els.mainPane.addEventListener("dragover", function (e) {
+          if (store.activeThread.type !== "assistant" || !hasDragFiles(e)) return;
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+          if (els.composerBox) els.composerBox.classList.add("drag-over");
+        });
+        els.mainPane.addEventListener("dragleave", function (e) {
+          if (!hasDragFiles(e)) return;
+          dragDepth = Math.max(0, dragDepth - 1);
+          if (dragDepth === 0 && els.composerBox) {
+            els.composerBox.classList.remove("drag-over");
+          }
+        });
+        els.mainPane.addEventListener("drop", function (e) {
+          dragDepth = 0;
+          if (els.composerBox) els.composerBox.classList.remove("drag-over");
+          if (!e.dataTransfer || !e.dataTransfer.files || e.dataTransfer.files.length === 0) return;
+          e.preventDefault();
+          handleFilesSelected(e.dataTransfer.files);
+        });
+      }
+
       if (els.composerInput) {
         els.composerInput.addEventListener("input", function () {
           autoResizeComposer();
@@ -3032,6 +3421,27 @@
           if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
             e.preventDefault();
             submitComposerMessage();
+          }
+        });
+        els.composerInput.addEventListener("paste", function (e) {
+          if (store.activeThread.type !== "assistant" || !e.clipboardData) return;
+          const pastedFiles = [];
+          if (e.clipboardData.items && e.clipboardData.items.length > 0) {
+            for (const item of Array.from(e.clipboardData.items)) {
+              if (item.kind === "file") {
+                const file = item.getAsFile();
+                if (file) pastedFiles.push(file);
+              }
+            }
+          } else if (e.clipboardData.files && e.clipboardData.files.length > 0) {
+            for (const file of Array.from(e.clipboardData.files)) {
+              pastedFiles.push(file);
+            }
+          }
+          if (pastedFiles.length > 0) {
+            const plainText = e.clipboardData.getData("text/plain") || "";
+            if (!plainText) e.preventDefault();
+            handleFilesSelected(pastedFiles);
           }
         });
       }
@@ -3252,6 +3662,11 @@
           return;
         }
         if (e.key === "Escape") {
+          if (els.imageLightboxBackdrop && els.imageLightboxBackdrop.classList.contains("open")) {
+            e.preventDefault();
+            closeImageLightbox();
+            return;
+          }
           if (els.workBackdrop && els.workBackdrop.classList.contains("open")) {
             e.preventDefault();
             closeWorkModal();
@@ -3317,6 +3732,8 @@
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       escapeHtml: escapeHtml,
+      formatBytes: formatBytes,
+      isSafeUploadUrl: isSafeUploadUrl,
       extractAndClearHashToken: extractAndClearHashToken,
       renderMarkdown: renderMarkdown,
       renderInlineMarkdown: renderInlineMarkdown,

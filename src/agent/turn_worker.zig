@@ -1206,6 +1206,21 @@ pub const TurnWorker = struct {
         return self.startPrepared(io, session, app, provider, false, null);
     }
 
+    pub fn startWithPromptAndImages(
+        self: *TurnWorker,
+        io: std.Io,
+        session: *Session,
+        app: *App,
+        provider: ChatProvider,
+        display_text: []const u8,
+        model_text: []const u8,
+        attachments: []const image.Attachment,
+    ) !bool {
+        if (self.active != null) return false;
+        if (!try session.beginTurnWithPromptAndImages(app, display_text, model_text, attachments)) return false;
+        return self.startPrepared(io, session, app, provider, false, null);
+    }
+
     fn canStartScheduledWake(self: *TurnWorker, app: *App) bool {
         return !self.hasInFlightThreads() and
             app.pendingText().len == 0 and
