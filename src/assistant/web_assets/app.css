@@ -1103,8 +1103,33 @@ input:focus-visible,
 }
 
 .prose li {
-  margin: 5px 0;
+  margin: 4px 0;
   min-width: 0;
+}
+
+.prose li.md-li-loose {
+  margin: 10px 0;
+}
+
+.prose ul.md-task-list {
+  list-style: none;
+  padding-left: 2px;
+}
+
+.prose li.md-task-item {
+  position: relative;
+  padding-left: 22px;
+}
+
+.prose li.md-task-item > .md-task-checkbox {
+  position: absolute;
+  left: 0;
+  top: 0.25em;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+  pointer-events: none;
 }
 
 .prose li > ul,
@@ -1153,6 +1178,9 @@ input:focus-visible,
   border-radius: 4px;
   background: var(--bg-hover);
   color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Fenced code blocks with copy button and diff coloring */
@@ -1203,6 +1231,9 @@ input:focus-visible,
   padding: 0;
   background: none;
   font-size: inherit;
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 .code-diff-line {
@@ -1246,6 +1277,21 @@ input:focus-visible,
   padding: 7px 11px;
   text-align: left;
   border-bottom: 1px solid var(--border);
+}
+
+.md-table th.md-align-left,
+.md-table td.md-align-left {
+  text-align: left;
+}
+
+.md-table th.md-align-center,
+.md-table td.md-align-center {
+  text-align: center;
+}
+
+.md-table th.md-align-right,
+.md-table td.md-align-right {
+  text-align: right;
 }
 
 .md-table th {
@@ -1398,6 +1444,9 @@ input:focus-visible,
   background: var(--bg-subtle);
   border: 1px solid var(--border);
   color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .tool-reasoning-inline strong {

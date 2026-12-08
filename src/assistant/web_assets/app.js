@@ -406,65 +406,96 @@
     return { label: label, url: url, end: end };
   }
 
-  function findClosingEmphasis(text, start, marker) {
-    const mLen = marker.length;
-    if (start + mLen >= text.length) return -1;
-    if (/\s/.test(text[start + mLen])) return -1;
-    let i = start + mLen;
-    while (i < text.length) {
-      if (text[i] === "\\" && i + 1 < text.length) {
-        i += 2;
+  /* ---- Unicode Width & Whitespace Helpers ---- */
+  const GRAPHEME_SEGMENTER = (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function")
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+  function isBlankLine(line) {
+    return /^[ \t\r\n]*$/.test(String(line == null ? "" : line));
+  }
+
+  function isEastAsianWideCodePoint(cp) {
+    return (
+      (cp >= 0x1100 && cp <= 0x115f) ||
+      cp === 0x2329 || cp === 0x232a ||
+      (cp >= 0x2e80 && cp <= 0x303e) ||
+      (cp >= 0x3040 && cp <= 0x33ff) ||
+      (cp >= 0x3400 && cp <= 0x4dbf) ||
+      (cp >= 0x4e00 && cp <= 0xa4cf) ||
+      (cp >= 0xa960 && cp <= 0xa97f) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) ||
+      (cp >= 0xfe30 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x1f300 && cp <= 0x1faff) ||
+      (cp >= 0x20000 && cp <= 0x3fffd)
+    );
+  }
+
+  function graphemeClusterWidth(cluster) {
+    if (!cluster) return 0;
+    if (/^[\p{Mn}\p{Me}\p{Cf}\u0000-\u001f\u007f-\u009f]+$/u.test(cluster)) {
+      return 0;
+    }
+    const isEmojiWide = (
+      /\p{Emoji_Presentation}/u.test(cluster) ||
+      (/\p{Extended_Pictographic}/u.test(cluster) && cluster.indexOf("\ufe0f") >= 0) ||
+      cluster.indexOf("\u20e3") >= 0
+    ) && cluster.indexOf("\ufe0e") < 0;
+    if (isEmojiWide) return 2;
+
+    const cp = cluster.codePointAt(0);
+    if (cp != null && isEastAsianWideCodePoint(cp)) return 2;
+    return 1;
+  }
+
+  function measureVisibleWidth(str) {
+    const s = String(str == null ? "" : str);
+    if (!s) return 0;
+    // Fast path for printable ASCII
+    if (/^[\x20-\x7e]*$/.test(s)) return s.length;
+
+    let width = 0;
+    if (GRAPHEME_SEGMENTER) {
+      for (const seg of GRAPHEME_SEGMENTER.segment(s)) {
+        width += graphemeClusterWidth(seg.segment);
+      }
+      return width;
+    }
+
+    // Fallback without Intl.Segmenter: iterate code points, skipping combining/ZWJ sequences
+    const cps = Array.from(s);
+    for (let i = 0; i < cps.length; i++) {
+      const ch = cps[i];
+      if (ch === "\u200d") {
+        // ZWJ joins following emoji into the preceding grapheme cluster
+        if (i + 1 < cps.length) i++;
         continue;
       }
-      if (text[i] === BACKTICK) {
-        const closeEnd = findClosingBacktickRun(text, i);
-        if (closeEnd > i) {
-          i = closeEnd;
-          continue;
-        }
-      }
-      if (text[i] === "[") {
-        if (text.startsWith("[[delegation:", i)) {
-          const closeChip = text.indexOf("]]", i + 13);
-          if (closeChip >= 0) {
-            i = closeChip + 2;
-            continue;
-          }
-        }
-        const linkMatch = matchMarkdownLinkAt(text, i);
-        if (linkMatch) {
-          i = linkMatch.end;
-          continue;
-        }
-      }
-      if (text.startsWith(marker, i)) {
-        const prev = i > 0 ? text[i - 1] : "";
-        const next = i + mLen < text.length ? text[i + mLen] : "";
-        if (!/\s/.test(prev) && i > start + mLen) {
-          if (marker === "*") {
-            // Avoid matching ** as closing single * or mid-word *
-            if (text[i + 1] === "*") {
-              i += 2;
-              continue;
-            }
-            const beforeOpen = start > 0 ? text[start - 1] : "";
-            if (/\w/.test(beforeOpen) && /\w/.test(next)) {
-              i++;
-              continue;
-            }
-          }
-          return i;
-        }
-      }
-      i++;
+      width += graphemeClusterWidth(ch);
     }
-    return -1;
+    return width;
+  }
+
+  function isUnicodePunctuation(ch) {
+    return Boolean(ch) && /[\p{P}\p{S}]/u.test(ch);
+  }
+
+  function isUnicodeWhitespace(ch) {
+    return !ch || /\s/.test(ch);
+  }
+
+  function isAllCapsWord(word) {
+    return Boolean(word) && word.length >= 2 && /^[A-Z][A-Z'\u2019]+$/.test(word);
   }
 
   function pushTextNode(nodes, chunk, allowBareDelegationIds) {
     if (!chunk) return;
     if (!allowBareDelegationIds) {
-      if (nodes.length > 0 && nodes[nodes.length - 1].type === "text") {
+      if (nodes.length > 0 && nodes[nodes.length - 1].type === "text" && !nodes[nodes.length - 1].noBarePills) {
         nodes[nodes.length - 1].text += chunk;
       } else {
         nodes.push({ type: "text", text: chunk });
@@ -491,18 +522,128 @@
     }
   }
 
+  function finalizeInlineTokens(tokens, allowBare) {
+    // 1. Convert unmatched delimiter tokens back to text and merge adjacent plain text nodes
+    const merged = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.type === "delim") {
+        if (tok.count > 0) {
+          const lit = tok.ch.repeat(tok.count);
+          if (merged.length > 0 && merged[merged.length - 1].type === "text" && !merged[merged.length - 1].noBarePills) {
+            merged[merged.length - 1].text += lit;
+          } else {
+            merged.push({ type: "text", text: lit });
+          }
+        }
+      } else if (tok.type === "text") {
+        if (tok.noBarePills) {
+          merged.push({ type: "text", text: tok.text, noBarePills: true });
+        } else if (merged.length > 0 && merged[merged.length - 1].type === "text" && !merged[merged.length - 1].noBarePills) {
+          merged[merged.length - 1].text += tok.text;
+        } else {
+          merged.push({ type: "text", text: tok.text });
+        }
+      } else {
+        merged.push(tok);
+      }
+    }
+
+    // 2. Linkify bare dlg_N handles in ordinary text nodes after delimiter resolution
+    const out = [];
+    for (let i = 0; i < merged.length; i++) {
+      const node = merged[i];
+      if (node.type === "text") {
+        if (node.noBarePills || !allowBare) {
+          out.push({ type: "text", text: node.text });
+        } else {
+          pushTextNode(out, node.text, true);
+        }
+      } else {
+        out.push(node);
+      }
+    }
+    return out;
+  }
+
+  function resolveEmphasisDelimiters(tokens, allowBare) {
+    for (let closerIdx = 0; closerIdx < tokens.length; closerIdx++) {
+      while (closerIdx < tokens.length) {
+        const closer = tokens[closerIdx];
+        if (!closer || closer.type !== "delim" || !closer.canClose || closer.count <= 0) {
+          break;
+        }
+
+        // Search backwards for the nearest matching opener delimiter run
+        let openerIdx = -1;
+        for (let j = closerIdx - 1; j >= 0; j--) {
+          const cand = tokens[j];
+          if (!cand || cand.type !== "delim" || cand.ch !== closer.ch || !cand.canOpen || cand.count <= 0) {
+            continue;
+          }
+          if (closer.ch === "~") {
+            if (cand.count === 2 && closer.count === 2) {
+              openerIdx = j;
+              break;
+            }
+            continue;
+          }
+          // CommonMark Rule of 3 for intraword / dual-flanking delimiter runs
+          if (
+            (cand.canClose || closer.canOpen) &&
+            closer.origCount % 3 !== 0 &&
+            (cand.origCount + closer.origCount) % 3 === 0
+          ) {
+            continue;
+          }
+          openerIdx = j;
+          break;
+        }
+
+        if (openerIdx < 0) {
+          break;
+        }
+
+        const opener = tokens[openerIdx];
+        const useCount = (closer.ch === "~" || (opener.count >= 2 && closer.count >= 2)) ? 2 : 1;
+        const nodeType = closer.ch === "~" ? "del" : (useCount === 2 ? "strong" : "em");
+        const innerTokens = tokens.slice(openerIdx + 1, closerIdx);
+        const wrapped = {
+          type: nodeType,
+          children: finalizeInlineTokens(innerTokens, allowBare)
+        };
+
+        opener.count -= useCount;
+        closer.count -= useCount;
+
+        const removeOpener = opener.count === 0;
+        const removeCloser = closer.count === 0;
+        const spliceStart = removeOpener ? openerIdx : openerIdx + 1;
+        const spliceEnd = removeCloser ? closerIdx + 1 : closerIdx;
+        tokens.splice(spliceStart, spliceEnd - spliceStart, wrapped);
+
+        if (removeCloser) {
+          closerIdx = spliceStart;
+          break;
+        }
+        closerIdx = spliceStart + 1;
+      }
+    }
+    return finalizeInlineTokens(tokens, allowBare);
+  }
+
   function parseInlineNodes(raw, opts) {
-    const text = String(raw == null ? "" : raw);
+    const text = String(raw == null ? "" : raw).replace(/\r\n/g, "\n");
     const options = opts || {};
     const inLink = Boolean(options.inLink);
     const allowBare = !inLink && options.allowBareDelegationIds !== false;
-    const nodes = [];
+    const tokens = [];
     let buf = "";
     let i = 0;
 
     const flushBuf = function () {
       if (buf) {
-        pushTextNode(nodes, buf, allowBare);
+        tokens.push({ type: "text", text: buf });
         buf = "";
       }
     };
@@ -510,27 +651,54 @@
     while (i < text.length) {
       const ch = text[i];
 
-      // Backslash escape for Markdown punctuation
-      if (ch === "\\" && i + 1 < text.length && /[\\`*_{}\[\]()#+\-.!|~]/.test(text[i + 1])) {
-        buf += text[i + 1];
-        i += 2;
-        continue;
+      // Backslash escapes and hard line breaks (ONLY when followed by a physical newline)
+      if (ch === "\\" && i + 1 < text.length) {
+        const nextCh = text[i + 1];
+        if (nextCh === "\n") {
+          flushBuf();
+          tokens.push({ type: "hardbreak" });
+          i += 2;
+          while (i < text.length && (text[i] === " " || text[i] === "\t")) i++;
+          continue;
+        }
+        if (/[\\`*_{}\[\]()#+\-.!|~]/.test(nextCh)) {
+          buf += nextCh;
+          i += 2;
+          continue;
+        }
       }
 
-      // Run-length-aware inline code span
+      // Run-length-aware inline code span (backslashes & spaces inside are strictly literal)
       if (ch === BACKTICK) {
         let run = 0;
         while (i + run < text.length && text[i + run] === BACKTICK) run++;
         const closeEnd = findClosingBacktickRun(text, i);
         if (closeEnd > i) {
           flushBuf();
-          const rawInner = text.slice(i + run, closeEnd - run);
-          nodes.push({ type: "code", text: stripCodeSpanPadding(rawInner) });
+          const rawInner = text.slice(i + run, closeEnd - run).replace(/\n/g, " ");
+          tokens.push({ type: "code", text: stripCodeSpanPadding(rawInner) });
           i = closeEnd;
           continue;
         }
         buf += text.slice(i, i + run);
         i += run;
+        continue;
+      }
+
+      // Soft and hard line breaks on physical newlines outside code spans
+      if (ch === "\n") {
+        const twoSpaceHard = /( {2,})$/.test(buf);
+        if (twoSpaceHard) {
+          buf = buf.replace(/ +$/, "");
+          flushBuf();
+          tokens.push({ type: "hardbreak" });
+        } else {
+          buf = buf.replace(/[ \t]+$/, "");
+          flushBuf();
+          tokens.push({ type: "softbreak" });
+        }
+        i++;
+        while (i < text.length && (text[i] === " " || text[i] === "\t")) i++;
         continue;
       }
 
@@ -541,13 +709,13 @@
           const cleanId = text.slice(i + 13, closeChip).trim();
           if (VALID_DELEGATION_ID_RE.test(cleanId) && !inLink) {
             flushBuf();
-            nodes.push({ type: "pill", id: cleanId });
+            tokens.push({ type: "pill", id: cleanId });
             i = closeChip + 2;
             continue;
           }
           // Preserve invalid or nested-in-link chip syntax as literal text (never partial bare pill)
           flushBuf();
-          pushTextNode(nodes, text.slice(i, closeChip + 2), false);
+          tokens.push({ type: "text", text: text.slice(i, closeChip + 2), noBarePills: true });
           i = closeChip + 2;
           continue;
         }
@@ -562,11 +730,11 @@
           const childOpts = Object.assign({}, options, { inLink: true, allowBareDelegationIds: false });
           const children = parseInlineNodes(linkMatch.label, childOpts);
           if (safe) {
-            nodes.push({ type: "link", url: safe, children: children });
+            tokens.push({ type: "link", url: safe, children: children });
           } else {
             // Fallback: emit parsed label nodes (single-escaped at serialization, no double-escaping)
             for (let c = 0; c < children.length; c++) {
-              nodes.push(children[c]);
+              tokens.push(children[c]);
             }
           }
           i = linkMatch.end;
@@ -574,49 +742,47 @@
         }
       }
 
-      // Strong emphasis **...**
-      if (ch === "*" && text[i + 1] === "*") {
-        const closePos = findClosingEmphasis(text, i, "**");
-        if (closePos > i + 2) {
-          flushBuf();
-          nodes.push({
-            type: "strong",
-            children: parseInlineNodes(text.slice(i + 2, closePos), options)
-          });
-          i = closePos + 2;
-          continue;
-        }
-      }
+      // CommonMark flanking delimiter runs for *, _, and GFM ~~
+      if (ch === "*" || ch === "_" || ch === "~") {
+        let run = 0;
+        while (i + run < text.length && text[i + run] === ch) run++;
+        const before = i > 0 ? text[i - 1] : " ";
+        const after = i + run < text.length ? text[i + run] : " ";
+        const beforeIsSpace = isUnicodeWhitespace(before);
+        const afterIsSpace = isUnicodeWhitespace(after);
+        const beforeIsPunct = !beforeIsSpace && isUnicodePunctuation(before);
+        const afterIsPunct = !afterIsSpace && isUnicodePunctuation(after);
+        const leftFlanking = !afterIsSpace && (!afterIsPunct || beforeIsSpace || beforeIsPunct);
+        const rightFlanking = !beforeIsSpace && (!beforeIsPunct || afterIsSpace || afterIsPunct);
 
-      // Strikethrough ~~...~~
-      if (ch === "~" && text[i + 1] === "~") {
-        const closePos = findClosingEmphasis(text, i, "~~");
-        if (closePos > i + 2) {
-          flushBuf();
-          nodes.push({
-            type: "del",
-            children: parseInlineNodes(text.slice(i + 2, closePos), options)
-          });
-          i = closePos + 2;
-          continue;
+        let canOpen = false;
+        let canClose = false;
+        if (ch === "*") {
+          canOpen = leftFlanking;
+          canClose = rightFlanking;
+        } else if (ch === "_") {
+          canOpen = leftFlanking && (!rightFlanking || beforeIsPunct);
+          canClose = rightFlanking && (!leftFlanking || afterIsPunct);
+        } else if (ch === "~" && run === 2) {
+          canOpen = leftFlanking;
+          canClose = rightFlanking;
         }
-      }
 
-      // Emphasis *...*
-      if (ch === "*" && text[i + 1] !== "*") {
-        const prev = i > 0 ? text[i - 1] : "";
-        if (!/\w/.test(prev)) {
-          const closePos = findClosingEmphasis(text, i, "*");
-          if (closePos > i + 1) {
-            flushBuf();
-            nodes.push({
-              type: "em",
-              children: parseInlineNodes(text.slice(i + 1, closePos), options)
-            });
-            i = closePos + 1;
-            continue;
-          }
+        if (canOpen || canClose) {
+          flushBuf();
+          tokens.push({
+            type: "delim",
+            ch: ch,
+            count: run,
+            origCount: run,
+            canOpen: canOpen,
+            canClose: canClose
+          });
+        } else {
+          buf += text.slice(i, i + run);
         }
+        i += run;
+        continue;
       }
 
       buf += ch;
@@ -624,7 +790,26 @@
     }
 
     flushBuf();
-    return nodes;
+    return resolveEmphasisDelimiters(tokens, allowBare);
+  }
+
+  function joinParagraphLines(pLines) {
+    if (!pLines || pLines.length === 0) return "";
+    const lastIdx = pLines.length - 1;
+    const prepared = [];
+    for (let i = 0; i < pLines.length; i++) {
+      let ln = String(pLines[i] == null ? "" : pLines[i]);
+      // Strip leading ASCII spaces/tabs on line 0; subsequent lines are stripped outside code spans
+      if (i === 0) ln = ln.replace(/^[ \t]+/, "");
+      // Strip trailing ASCII spaces/tabs ONLY on the final line of the paragraph
+      if (i === lastIdx) ln = ln.replace(/[ \t]+$/, "");
+      prepared.push(ln);
+    }
+    return prepared.join("\n");
+  }
+
+  function parseParagraphInlineNodes(pLines, opts) {
+    return parseInlineNodes(joinParagraphLines(pLines), opts);
   }
 
   function resolvePillLabel(id, opts) {
@@ -643,6 +828,8 @@
       const n = nodes[i];
       if (n.type === "text" || n.type === "code") {
         out += n.text;
+      } else if (n.type === "softbreak" || n.type === "hardbreak") {
+        out += " ";
       } else if (n.type === "pill") {
         out += resolvePillLabel(n.id, opts);
       } else if (n.children) {
@@ -654,7 +841,7 @@
 
   // Combined raw-text scanner for identifier-safe CodeShape semantic tokens.
   // Order matters: URLs, file paths, versions, handles, and hex IDs match whole
-  // before numeric+unit tokens or prose words so path/version segments stay clean.
+  // before signed numbers / numeric ranges+units or prose words so path/version segments stay clean.
   const CS_SEMANTIC_SCAN_RE = new RegExp(
     [
       "(https?:\\/\\/[^\\s<>()]+|mailto:[^\\s<>()]+)",
@@ -662,7 +849,7 @@
       "(\\bv\\d+(?:\\.\\d+)+(?:-[A-Za-z0-9.-]+)?\\b|\\b\\d+\\.\\d+\\.\\d+(?:-[A-Za-z0-9.-]+)?\\b)",
       "((?:@[A-Za-z0-9_.-]+|#[A-Za-z0-9_-]+|\\bdlg_[A-Za-z0-9_-]+\\b))",
       "(\\b0x[0-9a-fA-F]+\\b|\\b(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*\\d)[0-9a-fA-F]{7,64}\\b)",
-      "((?<![A-Za-z0-9_./-])\\d+(?:[.,_]\\d+)*(?:%|ns|us|µs|ms|s|min|hr|h|px|em|rem|vh|vw|pt|KiB|MiB|GiB|TiB|KB|MB|GB|TB|kb|mb|gb|tb|B|Hz|kHz|MHz|GHz|fps|x)?(?![A-Za-z0-9_]))",
+      "((?<![A-Za-z0-9_./+-])(?:[+-]?\\d+(?:[.,_]\\d+)*(?:[\u2013-]\\d+(?:[.,_]\\d+)*)?)(?:%|ns|us|µs|μs|ms|min|hr|km|cm|mm|s|m|h|d|px|em|rem|vh|vw|pt|KiB|MiB|GiB|TiB|KB|MB|GB|TB|kb|mb|gb|tb|B|kHz|MHz|GHz|Hz|fps|x)?(?![A-Za-z0-9_]|-\\d))",
       "((?<![A-Za-z0-9_])[A-Za-z][A-Za-z'\u2019]*(?![A-Za-z0-9_]))"
     ].join("|"),
     "g"
@@ -686,17 +873,22 @@
       if (numTok) {
         out += '<span class="cs-tok-num">' + escapeHtml(numTok) + "</span>";
       } else if (wordTok) {
-        const norm = wordTok.replace(/\u2019/g, "'").toLowerCase();
-        if (CS_NEGATION_WORDS.has(norm)) {
-          out += '<span class="cs-tok-neg">' + escapeHtml(wordTok) + "</span>";
-        } else if (
-          CS_SUBORDINATING_WORDS.has(norm) ||
-          CS_COORDINATING_WORDS.has(norm) ||
-          CS_ADVERBIAL_WORDS.has(norm)
-        ) {
-          out += '<span class="cs-tok-kw">' + escapeHtml(wordTok) + "</span>";
-        } else {
+        // Avoid coloring ALL-CAPS acronym/operator tokens (e.g. OR AND NOT IF) as prose keywords/negation
+        if (isAllCapsWord(wordTok)) {
           out += escapeHtml(wordTok);
+        } else {
+          const norm = wordTok.replace(/\u2019/g, "'").toLowerCase();
+          if (CS_NEGATION_WORDS.has(norm)) {
+            out += '<span class="cs-tok-neg">' + escapeHtml(wordTok) + "</span>";
+          } else if (
+            CS_SUBORDINATING_WORDS.has(norm) ||
+            CS_COORDINATING_WORDS.has(norm) ||
+            CS_ADVERBIAL_WORDS.has(norm)
+          ) {
+            out += '<span class="cs-tok-kw">' + escapeHtml(wordTok) + "</span>";
+          } else {
+            out += escapeHtml(wordTok);
+          }
         }
       } else {
         // Protected identifier (URL, file path, version, handle, hex ID)
@@ -729,6 +921,10 @@
       const n = nodes[i];
       if (n.type === "text") {
         out += serializeTextWithSemanticTokens(n.text, semantic);
+      } else if (n.type === "softbreak") {
+        out += "\n";
+      } else if (n.type === "hardbreak") {
+        out += "<br />";
       } else if (n.type === "code") {
         out += "<code>" + escapeHtml(n.text) + "</code>";
       } else if (n.type === "pill") {
@@ -765,14 +961,23 @@
     };
   }
 
-  function flattenNodesToProseTokens(nodes, opts) {
-    const tokens = [];
+  function flattenNodesToProseRuns(nodes, opts) {
+    const runs = [];
+    let currentRun = [];
     let currentPieces = [];
 
     const flushToken = function () {
       if (currentPieces.length === 0) return;
-      tokens.push(makeProseToken(currentPieces, opts));
+      currentRun.push(makeProseToken(currentPieces, opts));
       currentPieces = [];
+    };
+
+    const flushRun = function () {
+      flushToken();
+      if (currentRun.length > 0) {
+        runs.push(currentRun);
+        currentRun = [];
+      }
     };
 
     const walk = function (list, marks) {
@@ -784,6 +989,10 @@
           walk(n.children, { strong: marks.strong, del: true, em: marks.em });
         } else if (n.type === "em") {
           walk(n.children, { strong: marks.strong, del: marks.del, em: true });
+        } else if (n.type === "softbreak") {
+          flushToken();
+        } else if (n.type === "hardbreak") {
+          flushRun();
         } else if (n.type === "code") {
           currentPieces.push({
             kind: "code",
@@ -807,12 +1016,12 @@
             marks: marks
           });
         } else if (n.type === "text") {
-          // Normalize whitespace ONLY inside raw text nodes; never inside code spans
-          const parts = n.text.split(/(\s+)/);
+          // Split ONLY on breakable ASCII whitespace so nonbreaking whitespace (\u00a0) is preserved
+          const parts = n.text.split(/([ \t\r\n\f\v]+)/);
           for (let p = 0; p < parts.length; p++) {
             const part = parts[p];
             if (!part) continue;
-            if (/^\s+$/.test(part)) {
+            if (/^[ \t\r\n\f\v]+$/.test(part)) {
               flushToken();
             } else {
               currentPieces.push({
@@ -828,8 +1037,8 @@
     };
 
     walk(nodes, { strong: false, del: false, em: false });
-    flushToken();
-    return tokens;
+    flushRun();
+    return runs;
   }
 
   function makeProseToken(pieces, opts) {
@@ -845,7 +1054,7 @@
     return {
       pieces: pieces,
       visibleText: visibleText,
-      visibleLen: visibleText.length,
+      visibleLen: measureVisibleWidth(visibleText),
       isPureText: isPureText,
       leadingText: first && first.kind === "text" ? first.text : "",
       trailingText: last && last.kind === "text" ? last.text : "",
@@ -1066,6 +1275,10 @@
 
   function csClauseDepthAfterConnector(word, depth, prefixCols, remainingCols) {
     if (remainingCols < CS_MIN_REMAINING_COLS) return null;
+    const rawCore = String(word || "")
+      .replace(/^[^a-zA-Z0-9'\u2019]+/, "")
+      .replace(/[^a-zA-Z0-9'\u2019]+$/, "");
+    if (isAllCapsWord(rawCore)) return null;
     const norm = csNormalizeWord(word);
     if (!norm) return null;
     let trigger = null;
@@ -1138,15 +1351,10 @@
     return segments;
   }
 
-  function shapeParagraphClauses(paragraph, layoutMode, opts) {
+  function shapeTokenRun(allTokens, layoutMode, opts) {
+    if (!allTokens || allTokens.length === 0) return [];
     const mode = normalizeLayoutMode(layoutMode);
-    const raw = String(paragraph == null ? "" : paragraph);
-    if (!raw.trim()) return [];
     const options = opts || {};
-    const nodes = parseInlineNodes(raw, options);
-    const allTokens = flattenNodesToProseTokens(nodes, options);
-    if (allTokens.length === 0) return [];
-
     const indent = usesCodeShapeIndent(mode);
     const sentences = splitCodeShapeSentenceTokens(allTokens);
     const lines = [];
@@ -1221,48 +1429,45 @@
     return lines;
   }
 
-  function groupParagraphRuns(pLines) {
-    const runs = [];
-    let current = [];
-    for (let idx = 0; idx < pLines.length; idx++) {
-      const rawLine = pLines[idx];
-      const hasBackslashBreak = /\\$/.test(rawLine);
-      const hasTwoSpaceBreak = / {2,}$/.test(rawLine);
-      const cleaned = hasBackslashBreak ? rawLine.slice(0, -1).replace(/[ \t]+$/, "") : rawLine.trim();
-      if (cleaned) current.push(cleaned);
-      if (hasBackslashBreak || hasTwoSpaceBreak) {
-        if (current.length > 0) {
-          runs.push(current.join(" "));
-          current = [];
-        }
+  function shapeInlineNodesToLines(nodes, layoutMode, opts) {
+    const runs = flattenNodesToProseRuns(nodes, opts);
+    const out = [];
+    for (let r = 0; r < runs.length; r++) {
+      const shaped = shapeTokenRun(runs[r], layoutMode, opts);
+      for (let k = 0; k < shaped.length; k++) {
+        out.push(shaped[k]);
       }
     }
-    if (current.length > 0) runs.push(current.join(" "));
-    return runs;
+    return out;
+  }
+
+  function shapeParagraphClauses(paragraph, layoutMode, opts) {
+    const raw = String(paragraph == null ? "" : paragraph);
+    if (isBlankLine(raw)) return [];
+    const options = opts || {};
+    const nodes = parseInlineNodes(raw, options);
+    return shapeInlineNodesToLines(nodes, layoutMode, options);
   }
 
   function renderShapedInlineSegmentsHtml(pLines, layoutMode, inlineOpts) {
     const mode = normalizeLayoutMode(layoutMode);
+    // Parse paragraph inlines ONCE across all reading modes so mode switches never alter Markdown parsing
+    const nodes = parseParagraphInlineNodes(pLines, inlineOpts);
     if (mode === "plain") {
-      return pLines.map(function (ln) {
-        return renderInlineMarkdown(ln, inlineOpts);
-      }).join("<br />");
+      return serializeInlineNodes(nodes, inlineOpts);
     }
 
-    const runs = groupParagraphRuns(pLines);
     const shapedInlineOpts = Object.assign({}, inlineOpts || {}, {
       semanticTokens: mode === "codeshape"
     });
+    const shaped = shapeInlineNodesToLines(nodes, mode, shapedInlineOpts);
     const lineHtmlParts = [];
-    for (let r = 0; r < runs.length; r++) {
-      const shaped = shapeParagraphClauses(runs[r], mode, shapedInlineOpts);
-      for (let k = 0; k < shaped.length; k++) {
-        const seg = shaped[k];
-        const cls = "cs-line cs-d" + seg.depth +
-          (seg.parenthetical ? " cs-parenthetical" : "") +
-          (seg.sentenceStart ? " cs-sent-start" : "");
-        lineHtmlParts.push('<span class="' + cls + '">' + serializeProseTokens(seg.tokens, shapedInlineOpts) + "</span>");
-      }
+    for (let k = 0; k < shaped.length; k++) {
+      const seg = shaped[k];
+      const cls = "cs-line cs-d" + seg.depth +
+        (seg.parenthetical ? " cs-parenthetical" : "") +
+        (seg.sentenceStart ? " cs-sent-start" : "");
+      lineHtmlParts.push('<span class="' + cls + '">' + serializeProseTokens(seg.tokens, shapedInlineOpts) + "</span>");
     }
     return lineHtmlParts.join("\n");
   }
@@ -1351,14 +1556,29 @@
     return cells;
   }
 
-  function isGfmTableSeparatorRow(line) {
-    if (!line || !line.includes("|") && !/^\s*:?-{3,}:?\s*$/.test(line)) return false;
+  function parseGfmTableAlignments(line) {
+    if (!line) return null;
+    const hasPipe = line.includes("|");
+    if (!hasPipe && !/^[ \t]*:?-{3,}:?[ \t]*$/.test(line)) return null;
     const cells = splitTableRowCells(line);
-    if (cells.length === 0) return false;
+    if (cells.length === 0) return null;
+    const cellRe = hasPipe ? /^:?-{1,}:?$/ : /^:?-{3,}:?$/;
+    const alignments = [];
     for (let i = 0; i < cells.length; i++) {
-      if (!/^:?-{3,}:?$/.test(cells[i])) return false;
+      const cell = cells[i];
+      if (!cellRe.test(cell)) return null;
+      const left = cell.startsWith(":");
+      const right = cell.endsWith(":");
+      if (left && right) alignments.push("center");
+      else if (right) alignments.push("right");
+      else if (left) alignments.push("left");
+      else alignments.push(null);
     }
-    return true;
+    return alignments;
+  }
+
+  function isGfmTableSeparatorRow(line) {
+    return parseGfmTableAlignments(line) !== null;
   }
 
   function hasUnescapedPipe(line) {
@@ -1379,7 +1599,7 @@
     let cols = 0;
     for (let i = 0; i < line.length; i++) {
       if (line[i] === " ") cols += 1;
-      else if (line[i] === "\t") cols += 2;
+      else if (line[i] === "\t") cols += 4 - (cols % 4);
       else break;
     }
     return cols;
@@ -1393,7 +1613,11 @@
         cols += 1;
         i++;
       } else if (line[i] === "\t") {
-        cols += 2;
+        const step = 4 - (cols % 4);
+        if (cols + step > maxCols) {
+          return " ".repeat((cols + step) - maxCols) + line.slice(i + 1);
+        }
+        cols += step;
         i++;
       } else {
         break;
@@ -1406,36 +1630,66 @@
     const ulMatch = /^([ \t]*)([-*+])([ \t]+)(.*)$/.exec(line);
     if (ulMatch) {
       const indent = leadingIndentCols(ulMatch[1]);
+      const gapCols = leadingIndentCols(ulMatch[3]);
+      // CommonMark: 5+ spaces after list marker means 1 space belongs to marker and remainder is indented code
+      if (gapCols >= 5 && ulMatch[4]) {
+        const afterOne = stripIndentCols(ulMatch[3], 1);
+        return {
+          type: "ul",
+          startNum: 1,
+          indent: indent,
+          contentIndent: indent + ulMatch[2].length + 1,
+          content: afterOne + ulMatch[4]
+        };
+      }
       return {
         type: "ul",
         startNum: 1,
         indent: indent,
-        contentIndent: indent + ulMatch[2].length + leadingIndentCols(ulMatch[3]),
+        contentIndent: indent + ulMatch[2].length + gapCols,
         content: ulMatch[4]
       };
     }
     const olMatch = /^([ \t]*)(\d+)\.([ \t]+)(.*)$/.exec(line);
     if (olMatch) {
       const indent = leadingIndentCols(olMatch[1]);
+      const gapCols = leadingIndentCols(olMatch[3]);
+      if (gapCols >= 5 && olMatch[4]) {
+        const afterOne = stripIndentCols(olMatch[3], 1);
+        return {
+          type: "ol",
+          startNum: Number(olMatch[2]),
+          indent: indent,
+          contentIndent: indent + olMatch[2].length + 1 + 1,
+          content: afterOne + olMatch[4]
+        };
+      }
       return {
         type: "ol",
         startNum: Number(olMatch[2]),
         indent: indent,
-        contentIndent: indent + olMatch[2].length + 1 + leadingIndentCols(olMatch[3]),
+        contentIndent: indent + olMatch[2].length + 1 + gapCols,
         content: olMatch[4]
       };
     }
     return null;
   }
 
+  function isHorizontalRuleLine(line) {
+    if (leadingIndentCols(line) >= 4) return false;
+    return /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(line);
+  }
+
   function isBlockInterrupt(lines, idx) {
     const line = lines[idx];
-    if (!line || !line.trim()) return true;
+    if (!line || isBlankLine(line)) return true;
+    // Indented code blocks (4+ spaces) cannot interrupt a paragraph in CommonMark
+    if (leadingIndentCols(line) >= 4) return false;
     const trimmed = line.replace(/^ {0,3}/, "");
     if (FENCE_LINE_RE.test(trimmed)) return true;
-    if (/^#{1,6}\s+/.test(trimmed)) return true;
+    if (/^#{1,6}[ \t]+/.test(trimmed)) return true;
     if (/^>/.test(trimmed)) return true;
-    if (/^(?:---+|\*\*\*+|___+)\s*$/.test(trimmed)) return true;
+    if (isHorizontalRuleLine(line)) return true;
     if (matchListItemStart(line)) return true;
     if (hasUnescapedPipe(line) && idx + 1 < lines.length && isGfmTableSeparatorRow(lines[idx + 1])) {
       return true;
@@ -1445,17 +1699,56 @@
 
   function parseMarkdownBlocks(lines, layoutMode, inlineOpts) {
     const blocks = [];
+    let sawBlankAfterBlock = false;
+    let hadBlankBetweenBlocks = false;
     let i = 0;
+
+    const pushBlock = function (blk) {
+      if (sawBlankAfterBlock && blocks.length > 0) {
+        hadBlankBetweenBlocks = true;
+        sawBlankAfterBlock = false;
+      }
+      blocks.push(blk);
+    };
 
     while (i < lines.length) {
       const line = lines[i];
-      const trimmedLead = line.replace(/^ {0,3}/, "");
 
       // Blank line
-      if (!line.trim()) {
+      if (isBlankLine(line)) {
+        if (blocks.length > 0) sawBlankAfterBlock = true;
         i++;
         continue;
       }
+
+      // Indented code block (4+ leading indent columns at a block boundary)
+      if (leadingIndentCols(line) >= 4) {
+        const codeLines = [];
+        while (i < lines.length) {
+          if (isBlankLine(lines[i])) {
+            let peek = i;
+            while (peek < lines.length && isBlankLine(lines[peek])) peek++;
+            if (peek < lines.length && leadingIndentCols(lines[peek]) >= 4) {
+              while (i < peek) {
+                codeLines.push(stripIndentCols(lines[i], 4));
+                i++;
+              }
+              continue;
+            }
+            break;
+          }
+          if (leadingIndentCols(lines[i]) >= 4) {
+            codeLines.push(stripIndentCols(lines[i], 4));
+            i++;
+            continue;
+          }
+          break;
+        }
+        pushBlock({ type: "code", html: renderCodeBlockHtml("", codeLines.join("\n")) });
+        continue;
+      }
+
+      const trimmedLead = line.replace(/^ {0,3}/, "");
 
       // Fenced code block
       const fenceMatch = trimmedLead.match(FENCE_OPEN_RE);
@@ -1463,7 +1756,7 @@
         const fenceChar = fenceMatch[1][0];
         const fenceLen = fenceMatch[1].length;
         const lang = fenceMatch[2].trim();
-        const closeRe = new RegExp("^ {0,3}" + fenceChar + "{" + fenceLen + ",}\\s*$");
+        const closeRe = new RegExp("^ {0,3}" + fenceChar + "{" + fenceLen + ",}[ \\t]*$");
         const codeLines = [];
         i++;
         while (i < lines.length) {
@@ -1474,24 +1767,24 @@
           codeLines.push(lines[i]);
           i++;
         }
-        blocks.push({ type: "code", html: renderCodeBlockHtml(lang, codeLines.join("\n")) });
+        pushBlock({ type: "code", html: renderCodeBlockHtml(lang, codeLines.join("\n")) });
         continue;
       }
 
-      // Horizontal rule
-      if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
-        blocks.push({ type: "hr", html: "<hr />" });
+      // Standalone horizontal rule (must be at block boundary; setext H2 Title\n--- is handled in paragraph)
+      if (isHorizontalRuleLine(line)) {
+        pushBlock({ type: "hr", html: "<hr />" });
         i++;
         continue;
       }
 
-      // Heading H1-H6 (unsplit, inline-formatted without semantic word colors)
-      const headingMatch = /^(#{1,6})\s+(.+?)(?:\s+#+\s*)?$/.exec(trimmedLead);
+      // ATX Heading H1-H6 (unsplit, inline-formatted without semantic word colors)
+      const headingMatch = /^(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/.exec(trimmedLead);
       if (headingMatch) {
         const level = headingMatch[1].length;
-        blocks.push({
+        pushBlock({
           type: "heading",
-          html: "<h" + level + ">" + renderInlineMarkdown(headingMatch[2].trim(), inlineOpts) + "</h" + level + ">"
+          html: "<h" + level + ">" + renderInlineMarkdown(headingMatch[2].replace(/[ \t]+$/, ""), inlineOpts) + "</h" + level + ">"
         });
         i++;
         continue;
@@ -1505,19 +1798,22 @@
           i++;
         }
         const innerBlocks = parseMarkdownBlocks(qLines, layoutMode, inlineOpts);
-        blocks.push({
+        pushBlock({
           type: "blockquote",
           html: "<blockquote>" + innerBlocks.map(function (b) { return b.html; }).join("") + "</blockquote>"
         });
         continue;
       }
 
-      // Escape & code-span-aware GFM pipe table
-      if (hasUnescapedPipe(line) && i + 1 < lines.length && isGfmTableSeparatorRow(lines[i + 1])) {
+      // Escape & code-span-aware GFM pipe table with column alignment
+      const tableAlignments = (hasUnescapedPipe(line) && i + 1 < lines.length)
+        ? parseGfmTableAlignments(lines[i + 1])
+        : null;
+      if (tableAlignments) {
         const headers = splitTableRowCells(line);
         i += 2;
         const rows = [];
-        while (i < lines.length && lines[i].trim() !== "" && hasUnescapedPipe(lines[i])) {
+        while (i < lines.length && !isBlankLine(lines[i]) && hasUnescapedPipe(lines[i])) {
           rows.push(splitTableRowCells(lines[i]));
           i++;
         }
@@ -1525,18 +1821,25 @@
         for (let r = 0; r < rows.length; r++) {
           if (rows[r].length > colCount) colCount = rows[r].length;
         }
+        const alignAttr = function (colIdx) {
+          const a = tableAlignments[colIdx];
+          if (a === "left" || a === "center" || a === "right") {
+            return ' class="md-align-' + a + '"';
+          }
+          return "";
+        };
         const theadCells = [];
         for (let c = 0; c < colCount; c++) {
-          theadCells.push("<th>" + renderInlineMarkdown(headers[c] || "", inlineOpts) + "</th>");
+          theadCells.push("<th" + alignAttr(c) + ">" + renderInlineMarkdown(headers[c] || "", inlineOpts) + "</th>");
         }
         const tbodyRows = rows.map(function (r) {
           const cells = [];
           for (let c = 0; c < colCount; c++) {
-            cells.push("<td>" + renderInlineMarkdown(r[c] || "", inlineOpts) + "</td>");
+            cells.push("<td" + alignAttr(c) + ">" + renderInlineMarkdown(r[c] || "", inlineOpts) + "</td>");
           }
           return "<tr>" + cells.join("") + "</tr>";
         });
-        blocks.push({
+        pushBlock({
           type: "table",
           html: '<div class="md-table-wrap"><table class="md-table"><thead><tr>' +
             theadCells.join("") + "</tr></thead><tbody>" + tbodyRows.join("") + "</tbody></table></div>"
@@ -1544,13 +1847,14 @@
         continue;
       }
 
-      // Nested / ordered / unordered lists with continuation paragraphs & CodeShape inside <li>
+      // Nested / ordered / unordered lists with tight vs loose spacing, task checkboxes, & indented code inside <li>
       const listStart = matchListItemStart(line);
       if (listStart) {
         const listType = listStart.type;
         const baseIndent = listStart.indent;
         const startNum = listStart.startNum;
-        const itemsHtml = [];
+        const rawItems = [];
+        let isLoose = false;
 
         while (i < lines.length) {
           const itemStart = matchListItemStart(lines[i]);
@@ -1563,10 +1867,10 @@
 
           while (i < lines.length) {
             const cur = lines[i];
-            if (!cur.trim()) {
+            if (isBlankLine(cur)) {
               // Look ahead past blank lines to see if indented continuation or next sibling follows
               let peek = i + 1;
-              while (peek < lines.length && !lines[peek].trim()) peek++;
+              while (peek < lines.length && isBlankLine(lines[peek])) peek++;
               if (peek >= lines.length) break;
               const nextIndent = leadingIndentCols(lines[peek]);
               const nextItem = matchListItemStart(lines[peek]);
@@ -1576,6 +1880,7 @@
                 continue;
               }
               if (nextItem && nextItem.type === listType && nextItem.indent === baseIndent) {
+                isLoose = true;
                 i = peek;
               }
               break;
@@ -1593,7 +1898,7 @@
             }
             // Lazy continuation line directly attached to the item paragraph (not a new block)
             if (itemLines[itemLines.length - 1] !== "" && !isBlockInterrupt(lines, i)) {
-              itemLines.push(cur.trim());
+              itemLines.push(cur.replace(/^[ \t]+/, ""));
               i++;
               continue;
             }
@@ -1601,49 +1906,115 @@
           }
 
           const childBlocks = parseMarkdownBlocks(itemLines, layoutMode, inlineOpts);
-          if (childBlocks.length === 1 && childBlocks[0].type === "paragraph") {
-            const mode = normalizeLayoutMode(layoutMode);
-            if (mode === "plain") {
-              itemsHtml.push("<li>" + renderShapedInlineSegmentsHtml(childBlocks[0].pLines, mode, inlineOpts) + "</li>");
-            } else {
-              itemsHtml.push(
-                '<li class="cs-li cs-mode-' + escapeHtml(mode) + '">' +
-                  renderShapedInlineSegmentsHtml(childBlocks[0].pLines, mode, inlineOpts) +
-                "</li>"
-              );
-            }
-          } else {
-            itemsHtml.push(
-              "<li>" + childBlocks.map(function (b) { return b.html; }).join("") + "</li>"
-            );
+          if (childBlocks.hadBlankBetweenBlocks) {
+            isLoose = true;
           }
+          rawItems.push({ childBlocks: childBlocks });
         }
 
-        const openTag = listType === "ol"
-          ? (startNum !== 1 ? '<ol start="' + escapeHtml(String(startNum)) + '">' : "<ol>")
-          : "<ul>";
-        blocks.push({
+        const mode = normalizeLayoutMode(layoutMode);
+        let hasTaskItems = false;
+        const itemsHtml = rawItems.map(function (item) {
+          const childBlocks = item.childBlocks;
+          let taskCheckboxHtml = "";
+          let isTaskItem = false;
+
+          if (
+            childBlocks.length > 0 &&
+            childBlocks[0].type === "paragraph" &&
+            childBlocks[0].pLines &&
+            childBlocks[0].pLines.length > 0
+          ) {
+            const firstLine = childBlocks[0].pLines[0];
+            const taskMatch = /^\[([ xX])\](?:[ \t]+|$)/.exec(firstLine);
+            if (taskMatch) {
+              isTaskItem = true;
+              hasTaskItems = true;
+              const checked = taskMatch[1].toLowerCase() === "x";
+              taskCheckboxHtml = '<input type="checkbox" class="md-task-checkbox" disabled' + (checked ? " checked" : "") + " />";
+              const updatedLines = childBlocks[0].pLines.slice();
+              updatedLines[0] = firstLine.slice(taskMatch[0].length);
+              childBlocks[0] = {
+                type: "paragraph",
+                pLines: updatedLines,
+                html: renderShapedParagraphHtml(updatedLines, mode, inlineOpts)
+              };
+            }
+          }
+
+          const liClasses = [];
+          if (!isLoose && mode !== "plain" && childBlocks.length > 0 && childBlocks[0].type === "paragraph") {
+            liClasses.push("cs-li", "cs-mode-" + escapeHtml(mode));
+          }
+          if (isLoose) {
+            liClasses.push("md-li-loose");
+          }
+          if (isTaskItem) {
+            liClasses.push("md-task-item");
+          }
+          const liOpen = liClasses.length > 0 ? '<li class="' + liClasses.join(" ") + '">' : "<li>";
+
+          if (!isLoose) {
+            const innerParts = childBlocks.map(function (b) {
+              if (b.type === "paragraph") {
+                return renderShapedInlineSegmentsHtml(b.pLines, mode, inlineOpts);
+              }
+              return b.html;
+            });
+            return liOpen + taskCheckboxHtml + innerParts.join("") + "</li>";
+          }
+
+          return liOpen + taskCheckboxHtml + childBlocks.map(function (b) { return b.html; }).join("") + "</li>";
+        });
+
+        let openTag;
+        if (listType === "ol") {
+          openTag = startNum !== 1 ? '<ol start="' + escapeHtml(String(startNum)) + '">' : "<ol>";
+        } else {
+          openTag = hasTaskItems ? '<ul class="md-task-list">' : "<ul>";
+        }
+        pushBlock({
           type: "list",
+          loose: isLoose,
           html: openTag + itemsHtml.join("") + "</" + listType + ">"
         });
         continue;
       }
 
-      // Paragraph
+      // Paragraph (or Setext H1/H2 when immediately followed by === / --- underline)
       const pLines = [];
-      while (i < lines.length && !isBlockInterrupt(lines, i)) {
+      let setextLevel = 0;
+      while (i < lines.length) {
+        if (pLines.length > 0 && leadingIndentCols(lines[i]) < 4) {
+          const setextMatch = /^ {0,3}(=+|-+)[ \t]*$/.exec(lines[i]);
+          if (setextMatch) {
+            setextLevel = setextMatch[1][0] === "=" ? 1 : 2;
+            i++;
+            break;
+          }
+        }
+        if (pLines.length > 0 && isBlockInterrupt(lines, i)) {
+          break;
+        }
         pLines.push(lines[i]);
         i++;
       }
-      if (pLines.length > 0) {
-        blocks.push({
+
+      if (setextLevel > 0) {
+        const headingNodes = parseParagraphInlineNodes(pLines, inlineOpts);
+        pushBlock({
+          type: "heading",
+          html: "<h" + setextLevel + ">" + serializeInlineNodes(headingNodes, inlineOpts) + "</h" + setextLevel + ">"
+        });
+      } else if (pLines.length > 0) {
+        pushBlock({
           type: "paragraph",
           pLines: pLines,
           html: renderShapedParagraphHtml(pLines, layoutMode, inlineOpts)
         });
       } else {
         // Safety advance on unexpected non-consumed line
-        blocks.push({
+        pushBlock({
           type: "paragraph",
           pLines: [lines[i]],
           html: renderShapedParagraphHtml([lines[i]], layoutMode, inlineOpts)
@@ -1652,20 +2023,179 @@
       }
     }
 
+    blocks.hadBlankBetweenBlocks = hadBlankBetweenBlocks;
     return blocks;
   }
 
-  function renderMarkdown(source, opts) {
+  function renderMarkdownBlocks(source, opts) {
     const text = String(source == null ? "" : source).replace(/\r\n/g, "\n");
-    if (!text.trim()) return "";
+    if (isBlankLine(text)) return [];
     const options = opts || {};
     const layoutMode = options.layoutMode ? normalizeLayoutMode(options.layoutMode) : "plain";
     const inlineOpts = {
       resolveDelegationLabel: options.resolveDelegationLabel,
       allowBareDelegationIds: options.allowBareDelegationIds
     };
-    const blocks = parseMarkdownBlocks(text.split("\n"), layoutMode, inlineOpts);
+    return parseMarkdownBlocks(text.split("\n"), layoutMode, inlineOpts);
+  }
+
+  function renderMarkdown(source, opts) {
+    const blocks = renderMarkdownBlocks(source, opts);
+    if (blocks.length === 0) return "";
     return blocks.map(function (b) { return b.html; }).join("");
+  }
+
+  function createBlockElementFromHtml(html, docObj) {
+    const tmp = docObj.createElement("div");
+    tmp.innerHTML = html;
+    if (tmp.children && tmp.children.length === 1) {
+      return tmp.firstElementChild || tmp.children[0];
+    }
+    tmp.className = "md-block";
+    return tmp;
+  }
+
+  function patchStreamingMarkdownContainer(container, source, opts, docObj) {
+    if (!container) return;
+    const targetDoc = docObj || container.ownerDocument;
+    if (!targetDoc) return;
+    const raw = String(source == null ? "" : source);
+    const options = opts || {};
+    const mode = options.layoutMode ? normalizeLayoutMode(options.layoutMode) : "plain";
+
+    // Compare cached source + layoutMode (never browser-normalized innerHTML)
+    if (
+      container._streamSource === raw &&
+      container._streamLayoutMode === mode &&
+      !raw.includes("dlg_")
+    ) {
+      return;
+    }
+
+    const nextBlocks = renderMarkdownBlocks(raw, options);
+    const prevBlocks = Array.isArray(container._streamBlocks) ? container._streamBlocks : [];
+
+    let prefixLen = 0;
+    const maxPrefix = Math.min(prevBlocks.length, nextBlocks.length);
+    while (
+      prefixLen < maxPrefix &&
+      prevBlocks[prefixLen].html === nextBlocks[prefixLen].html &&
+      prevBlocks[prefixLen].el &&
+      prevBlocks[prefixLen].el.parentNode === container
+    ) {
+      prefixLen++;
+    }
+
+    if (
+      prefixLen === prevBlocks.length &&
+      prefixLen === nextBlocks.length &&
+      container.children.length === prefixLen
+    ) {
+      container._streamSource = raw;
+      container._streamLayoutMode = mode;
+      return;
+    }
+
+    while (container.children.length > prefixLen) {
+      const lastChild = container.children[container.children.length - 1];
+      if (lastChild && typeof lastChild.remove === "function") {
+        lastChild.remove();
+      } else if (lastChild && typeof container.removeChild === "function") {
+        container.removeChild(lastChild);
+      } else {
+        break;
+      }
+    }
+
+    const updatedBlocks = prevBlocks.slice(0, prefixLen);
+    for (let k = prefixLen; k < nextBlocks.length; k++) {
+      const html = nextBlocks[k].html;
+      const el = createBlockElementFromHtml(html, targetDoc);
+      container.appendChild(el);
+      updatedBlocks.push({ html: html, el: el });
+    }
+
+    container._streamSource = raw;
+    container._streamLayoutMode = mode;
+    container._streamBlocks = updatedBlocks;
+  }
+
+  function formatToolReasoningBodyHtml(card, fallbackCmd, opts) {
+    const options = opts || {};
+    const rawReasoning = String((card && card.reasoning) || "").replace(/\r\n/g, "\n").trim();
+    const depth = Number(card && card.depth) || 0;
+    const toolReasoningMode = normalizeToolReasoningMode(options.toolReasoningMode);
+    const toolReasoningLines = Number(options.toolReasoningLines) || 0;
+    const inlineOpts = {
+      resolveDelegationLabel: options.resolveDelegationLabel,
+      semanticTokens: false
+    };
+
+    if (!rawReasoning) {
+      return {
+        hasReasoning: false,
+        html: '<span class="tool-command-fallback">' + escapeHtml(fallbackCmd) + "</span>"
+      };
+    }
+
+    const normalized = normalizeReasoningLead(rawReasoning);
+    const isCodemode = String((card && card.tool_name) || "") === "codemode";
+    const lineCap = (!isCodemode && toolReasoningLines > 0) ? toolReasoningLines : null;
+    const explicitLines = normalized.split(/\n+/).map(function (ln) {
+      return ln.replace(/^[ \t]+|[ \t]+$/g, "");
+    }).filter(Boolean);
+
+    if (depth === 0 && toolReasoningMode === "codeshape") {
+      // Preserve explicit line/block boundaries before shaping, then apply line cap to displayed rows
+      const displayedRows = [];
+      for (let i = 0; i < explicitLines.length; i++) {
+        const shaped = shapeParagraphClauses(explicitLines[i], "codeshape", inlineOpts);
+        for (let k = 0; k < shaped.length; k++) {
+          displayedRows.push(shaped[k]);
+        }
+      }
+      if (displayedRows.length > 0) {
+        const truncated = lineCap != null && displayedRows.length > lineCap;
+        const parts = displayedRows.map(function (seg, idx) {
+          const overflow = truncated && idx >= lineCap;
+          const isLastVisible = truncated && idx === lineCap - 1;
+          const cls = "cs-line cs-d" + seg.depth +
+            (seg.parenthetical ? " cs-parenthetical" : "") +
+            (overflow ? " tool-line-overflow" : "");
+          return (
+            '<span class="' + cls + '">' +
+              serializeProseTokens(seg.tokens, inlineOpts) +
+              (isLastVisible ? '<span class="tool-line-ellipsis" aria-hidden="true">…</span>' : "") +
+            "</span>"
+          );
+        });
+        return {
+          hasReasoning: true,
+          html: '<span class="tool-reasoning-inline tool-reasoning-codeshape">' + parts.join("\n") + "</span>"
+        };
+      }
+    }
+
+    // Compact mode (or nested tool card): preserve explicit lines and apply line cap against displayed rows
+    const truncated = lineCap != null && explicitLines.length > lineCap;
+    const inlineHtml = explicitLines.length > 1
+      ? explicitLines.map(function (ln, idx) {
+          const overflow = truncated && idx >= lineCap;
+          const isLastVisible = truncated && idx === lineCap - 1;
+          const cls = "tool-reasoning-line" + (overflow ? " tool-line-overflow" : "");
+          return (
+            '<span class="' + cls + '">' +
+              renderInlineMarkdown(ln, inlineOpts) +
+              (isLastVisible ? '<span class="tool-line-ellipsis" aria-hidden="true">…</span>' : "") +
+            "</span>"
+          );
+        }).join("\n")
+      : renderInlineMarkdown(explicitLines[0] || normalized, inlineOpts);
+
+    return {
+      hasReasoning: true,
+      html: '<span class="tool-reasoning-inline">' + inlineHtml + "</span>"
+    };
   }
 
   /* =====================================================================
@@ -3887,63 +4417,11 @@
     }
 
     function buildToolReasoningBodyHtml(card, fallbackCmd) {
-      const rawReasoning = String((card && card.reasoning) || "").trim();
-      const depth = Number(card && card.depth) || 0;
-      const inlineOpts = {
-        resolveDelegationLabel: resolveDelegationLabel,
-        semanticTokens: false
-      };
-
-      if (!rawReasoning) {
-        return {
-          hasReasoning: false,
-          html: '<span class="tool-command-fallback">' + escapeHtml(fallbackCmd) + "</span>"
-        };
-      }
-
-      const normalized = normalizeReasoningLead(rawReasoning);
-      const isCodemode = String((card && card.tool_name) || "") === "codemode";
-
-      if (depth === 0 && store.toolReasoningMode === "codeshape") {
-        // Use the same typed inline + CodeShape pipeline as body prose (colors disabled, truncation preserved)
-        const lines = shapeParagraphClauses(normalized, "codeshape", inlineOpts);
-        if (lines.length > 0) {
-          const lineCap = (!isCodemode && store.toolReasoningLines > 0) ? store.toolReasoningLines : null;
-          const truncated = lineCap != null && lines.length > lineCap;
-          const parts = lines.map(function (seg, idx) {
-            const overflow = truncated && idx >= lineCap;
-            const isLastVisible = truncated && idx === lineCap - 1;
-            const cls = "cs-line cs-d" + seg.depth +
-              (seg.parenthetical ? " cs-parenthetical" : "") +
-              (overflow ? " tool-line-overflow" : "");
-            return (
-              '<span class="' + cls + '">' +
-                serializeProseTokens(seg.tokens, inlineOpts) +
-                (isLastVisible ? '<span class="tool-line-ellipsis" aria-hidden="true">…</span>' : "") +
-              "</span>"
-            );
-          });
-          return {
-            hasReasoning: true,
-            html: '<span class="tool-reasoning-inline tool-reasoning-codeshape">' + parts.join("\n") + "</span>"
-          };
-        }
-      }
-
-      // Compact mode (or nested tool card): render normalized reasoning inline via typed Markdown pipeline.
-      const compactLines = normalized.split(/\n+/).map(function (ln) {
-        return ln.trim();
-      }).filter(Boolean);
-      const inlineHtml = compactLines.length > 1
-        ? compactLines.map(function (ln) {
-            return '<span class="tool-reasoning-line">' + renderInlineMarkdown(ln, inlineOpts) + "</span>";
-          }).join("\n")
-        : renderInlineMarkdown(compactLines[0] || normalized, inlineOpts);
-
-      return {
-        hasReasoning: true,
-        html: '<span class="tool-reasoning-inline">' + inlineHtml + "</span>"
-      };
+      return formatToolReasoningBodyHtml(card, fallbackCmd, {
+        toolReasoningMode: store.toolReasoningMode,
+        toolReasoningLines: store.toolReasoningLines,
+        resolveDelegationLabel: resolveDelegationLabel
+      });
     }
 
     function buildToolCardHtml(entry) {
@@ -4533,19 +5011,32 @@
             const prevEl = card.querySelector(".reasoning-preview");
             if (prevEl && prevEl.textContent !== shortPreview) prevEl.textContent = shortPreview;
             const bodyEl = card.querySelector(".reasoning-body");
-            const nextBodyHtml = renderProseMarkdown(rawR);
-            if (bodyEl && bodyEl.innerHTML !== nextBodyHtml) bodyEl.innerHTML = nextBodyHtml;
+            if (bodyEl) {
+              patchStreamingMarkdownContainer(bodyEl, rawR, {
+                layoutMode: getEffectiveLayoutMode(store),
+                resolveDelegationLabel: resolveDelegationLabel
+              }, doc);
+            }
           }
-        } else if (reasoningSlot.innerHTML) {
+        } else if (reasoningSlot.firstElementChild || reasoningSlot.innerHTML) {
           reasoningSlot.innerHTML = "";
         }
       }
 
       if (proseSlot) {
         if (hasText) {
-          const nextProse = '<div class="prose">' + renderProseMarkdown(store.turn.streaming_text) + "</div>";
-          if (proseSlot.innerHTML !== nextProse) proseSlot.innerHTML = nextProse;
-        } else if (proseSlot.innerHTML) {
+          let proseEl = proseSlot.firstElementChild;
+          if (!proseEl || !proseEl.classList.contains("prose")) {
+            proseSlot.innerHTML = "";
+            proseEl = doc.createElement("div");
+            proseEl.className = "prose";
+            proseSlot.appendChild(proseEl);
+          }
+          patchStreamingMarkdownContainer(proseEl, store.turn.streaming_text, {
+            layoutMode: getEffectiveLayoutMode(store),
+            resolveDelegationLabel: resolveDelegationLabel
+          }, doc);
+        } else if (proseSlot.firstElementChild || proseSlot.innerHTML) {
           proseSlot.innerHTML = "";
         }
       }
@@ -4553,10 +5044,13 @@
       if (busySlot) {
         if (showBusy) {
           const phaseTxt = store.turn.phase === "thinking" ? "Thinking…" : "Working…";
-          const nextBusy = '<div class="stream-indicator"><span class="dot pulse" aria-hidden="true"></span><span>' + escapeHtml(phaseTxt) + "</span></div>";
-          if (busySlot.innerHTML !== nextBusy) busySlot.innerHTML = nextBusy;
-        } else if (busySlot.innerHTML) {
+          if (busySlot._renderedPhase !== phaseTxt) {
+            busySlot.innerHTML = '<div class="stream-indicator"><span class="dot pulse" aria-hidden="true"></span><span>' + escapeHtml(phaseTxt) + "</span></div>";
+            busySlot._renderedPhase = phaseTxt;
+          }
+        } else if (busySlot._renderedPhase != null || busySlot.innerHTML) {
           busySlot.innerHTML = "";
+          busySlot._renderedPhase = null;
         }
       }
 
@@ -6739,6 +7233,11 @@
       splitTableRowCells: splitTableRowCells,
       renderMarkdown: renderMarkdown,
       renderInlineMarkdown: renderInlineMarkdown,
+      measureVisibleWidth: measureVisibleWidth,
+      parseGfmTableAlignments: parseGfmTableAlignments,
+      renderMarkdownBlocks: renderMarkdownBlocks,
+      patchStreamingMarkdownContainer: patchStreamingMarkdownContainer,
+      formatToolReasoningBodyHtml: formatToolReasoningBodyHtml,
       compareJobsNewestFirst: compareJobsNewestFirst,
       compareActiveJobs: compareActiveJobs,
       normalizeWork: normalizeWork,
