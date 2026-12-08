@@ -2,6 +2,7 @@ const kitty = @import("kitty.zig");
 const image = @import("../image.zig");
 const std = @import("std");
 const annotations_mod = @import("annotations.zig");
+const clipboard_mod = @import("clipboard.zig");
 const codeshape = @import("../codeshape/codeshape.zig");
 const composer_mod = @import("composer.zig");
 const DelegationQueued = @import("../assistant/queued.zig").Queued;
@@ -304,19 +305,37 @@ pub const MouseAction = enum {
 pub const OverlayKey = union(enum) {
     up,
     down,
+    left,
+    right,
+    tab,
     page_up,
     page_down,
+    half_page_up,
+    half_page_down,
     top,
     bottom,
     enter,
     escape,
     backspace,
+    delete_forward,
+    delete_word,
+    kill_line,
     char: u8,
 };
 
 pub const OverlayActionResult = struct {
     dirty: bool = false,
     mutated_store: bool = false,
+};
+
+pub const PendingYank = struct {
+    text: []u8,
+    label: []u8,
+
+    pub fn deinit(self: PendingYank, allocator: std.mem.Allocator) void {
+        allocator.free(self.text);
+        allocator.free(self.label);
+    }
 };
 
 pub const WorkActionBridge = struct {
@@ -444,6 +463,7 @@ pub const App = struct {
     work_overlay_geometry: ?struct { window: Window, revision: u64, color: bool } = null,
     work_now_ms: i64 = 0,
     overlay_revision: u64 = 0,
+    pending_yank: ?PendingYank = null,
 
     pub fn init(allocator: std.mem.Allocator) App {
         return .{ .allocator = allocator };
@@ -461,6 +481,7 @@ pub const App = struct {
         self.rendered_links.deinit(self.allocator);
         self.rendered_file_links.deinit(self.allocator);
         if (self.pending_open_file_uri) |uri| self.allocator.free(uri);
+        if (self.pending_yank) |yank| yank.deinit(self.allocator);
         if (self.rex_workspace_root) |ws| self.allocator.free(ws);
         self.overlay.deinit(self.allocator);
         if (self.rendered_overlay) |ro| ro.deinit(self.allocator);
@@ -4064,19 +4085,91 @@ pub const App = struct {
         };
     }
 
+    pub fn takePendingYank(self: *App) ?PendingYank {
+        const pending = self.pending_yank orelse return null;
+        self.pending_yank = null;
+        return pending;
+    }
+
+    fn queueYank(self: *App, text: []const u8, label: []const u8) error{OutOfMemory}!void {
+        const text_copy = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(text_copy);
+        const label_copy = try self.allocator.dupe(u8, label);
+        if (self.pending_yank) |old| old.deinit(self.allocator);
+        self.pending_yank = .{ .text = text_copy, .label = label_copy };
+    }
+
+    pub fn reportYankResult(self: *App, label: []const u8, delivery: clipboard_mod.Delivery) error{OutOfMemory}!bool {
+        const msg = switch (delivery) {
+            .copied_native => try std.fmt.allocPrint(self.allocator, "Copied {s}.", .{label}),
+            .sent_osc52 => try std.fmt.allocPrint(self.allocator, "Sent {s} to terminal (OSC 52; unconfirmed).", .{label}),
+            .failed => try std.fmt.allocPrint(self.allocator, "Could not copy {s}: clipboard unavailable.", .{label}),
+        };
+        defer self.allocator.free(msg);
+        switch (self.overlay) {
+            .work_list => |*wl| {
+                try wl.setStatusBanner(self.allocator, msg);
+                self.overlay_revision += 1;
+                return true;
+            },
+            .transcript_peek => |*peek| {
+                try peek.setStatusBanner(self.allocator, msg);
+                self.overlay_revision += 1;
+                return true;
+            },
+            .none => return false,
+        }
+    }
+
+    pub fn pasteOverlayDraftText(self: *App, window: Window, text: []const u8) error{OutOfMemory}!bool {
+        _ = window;
+        switch (self.overlay) {
+            .work_list => |*wl| {
+                if (wl.input_mode == .none) return false;
+                if (try delegation_ui.draftInsertTextSingleLine(self.allocator, &wl.input_buf, &wl.input_cursor, text)) {
+                    self.overlay_revision += 1;
+                    return true;
+                }
+                return false;
+            },
+            .transcript_peek => |*peek| {
+                if (peek.input_mode == .none) return false;
+                if (try delegation_ui.draftInsertTextSingleLine(self.allocator, &peek.input_buf, &peek.input_cursor, text)) {
+                    self.overlay_revision += 1;
+                    return true;
+                }
+                return false;
+            },
+            .none => return false,
+        }
+    }
+
     pub fn openWorkList(self: *App, window: Window) error{OutOfMemory}!void {
         _ = self.dismissSlashMenu();
         _ = self.closeWorkDrawer(window);
         if (self.overlay.isActive()) {
-            if (self.overlay == .work_list and !self.overlayAcceptsText()) {
+            if (self.overlayAcceptsText()) return;
+            if (self.overlay == .work_list) {
                 _ = self.closeOverlay(window);
                 return;
             }
             _ = try self.handleOverlayKey(window, .escape);
             return;
         }
+        if (self.delegation_store != null and !self.workProjectionCurrent()) {
+            try self.refreshWorkProjection();
+        }
+        var initial_tab: delegation_ui.WorkTab = .now;
+        if (self.work_projection) |projection| {
+            var active_count: usize = 0;
+            var recent_count: usize = 0;
+            for (projection.entries) |entry| {
+                if (entry.recent) recent_count += 1 else active_count += 1;
+            }
+            if (active_count == 0 and recent_count > 0) initial_tab = .recent;
+        }
         const anchor = self.captureChatReturnAnchorGeneral(window);
-        self.overlay = .{ .work_list = .{ .return_anchor = anchor } };
+        self.overlay = .{ .work_list = .{ .tab = initial_tab, .return_anchor = anchor } };
         self.overlay_revision += 1;
         try self.prepareOverlay(window);
     }
@@ -4122,10 +4215,18 @@ pub const App = struct {
     }
 
     pub fn closeOverlay(self: *App, window: Window) bool {
+        return self.closeOverlayMode(window, false);
+    }
+
+    pub fn closeAllOverlays(self: *App, window: Window) bool {
+        return self.closeOverlayMode(window, true);
+    }
+
+    fn closeOverlayMode(self: *App, window: Window, close_all: bool) bool {
         const return_anchor, const return_to_work_list = switch (self.overlay) {
             .none => return false,
             .work_list => |wl| .{ wl.return_anchor, false },
-            .transcript_peek => |tp| .{ tp.return_anchor, tp.return_anchor.from_work_list },
+            .transcript_peek => |tp| .{ tp.return_anchor, !close_all and tp.return_anchor.from_work_list },
         };
 
         self.overlay.deinit(self.allocator);
@@ -4142,6 +4243,10 @@ pub const App = struct {
                 self.prepareOverlay(window) catch {};
                 return true;
             }
+        }
+        if (self.work_return) |*state| {
+            state.deinit(self.allocator);
+            self.work_return = null;
         }
 
         self.restoreChatReturnAnchor(window, return_anchor);
@@ -4364,6 +4469,32 @@ pub const App = struct {
         switch (action) {
             .none => return false,
             .back => return self.closeOverlay(window),
+            .select_tab => |tab| {
+                switch (self.overlay) {
+                    .work_list => |*wl| {
+                        if (wl.input_mode != .none) return false;
+                        if (wl.tab == tab and wl.focus == .list) return false;
+                        wl.tab = tab;
+                        wl.focus = .list;
+                        wl.preview_scroll = 0;
+                        wl.clearStatusBanner(self.allocator);
+                        self.overlay_revision += 1;
+                        return true;
+                    },
+                    else => return false,
+                }
+            },
+            .focus_preview => {
+                switch (self.overlay) {
+                    .work_list => |*wl| {
+                        if (wl.input_mode != .none or wl.focus == .preview or ro.preview_viewport_lines == 0) return false;
+                        wl.focus = .preview;
+                        self.overlay_revision += 1;
+                        return true;
+                    },
+                    else => return false,
+                }
+            },
             .select_work_index => |idx| {
                 switch (self.overlay) {
                     .work_list => |*wl| {
@@ -4374,10 +4505,17 @@ pub const App = struct {
                         if (idx >= choices.len) return false;
                         const mark = wl.mark();
                         if (delegation_ui.selectedChoice(choices, mark.*) == idx) {
+                            if (wl.focus == .preview) {
+                                wl.focus = .list;
+                                self.overlay_revision += 1;
+                                return true;
+                            }
                             const res = self.handleOverlayKey(window, .enter) catch return false;
                             return res.dirty;
                         }
                         mark.select(self.allocator, choices[idx].id) catch return false;
+                        wl.focus = .list;
+                        wl.preview_scroll = 0;
                         self.overlay_revision += 1;
                         return true;
                     },
@@ -4433,18 +4571,56 @@ pub const App = struct {
     }
 
     pub fn handleOverlayScroll(self: *App, window: Window, delta: isize) bool {
-        if (!self.overlay.isActive()) return false;
+        return self.handleOverlayScrollAt(window, delta, null, null);
+    }
+
+    pub fn handleOverlayScrollAt(self: *App, window: Window, delta: isize, row: ?usize, col: ?usize) bool {
+        if (!self.overlay.isActive() or delta == 0) return false;
         self.prepareOverlay(window) catch return false;
         const ro = self.rendered_overlay orelse return false;
-        const max_scroll = ro.total_content_lines -| ro.viewport_content_lines;
 
         switch (self.overlay) {
             .none => return false,
-            .work_list => {
-                const result = self.handleOverlayKey(window, if (delta < 0) .page_up else .page_down) catch return false;
-                return result.dirty;
+            .work_list => |*wl| {
+                if (wl.input_mode != .none) return false;
+                const preview_visible = ro.preview_viewport_lines > 0;
+                const target_preview = preview_visible and (if (row != null and col != null)
+                    ro.isInPreview(row.?, col.?)
+                else
+                    (wl.focus == .preview or (ro.total_content_lines <= 1 and ro.preview_total_lines > ro.preview_viewport_lines)));
+
+                if (target_preview) {
+                    const max_scroll = ro.preview_total_lines -| ro.preview_viewport_lines;
+                    const next = if (delta < 0)
+                        wl.preview_scroll -| @as(usize, @intCast(-delta))
+                    else
+                        @min(wl.preview_scroll + @as(usize, @intCast(delta)), max_scroll);
+                    if (next == wl.preview_scroll) return false;
+                    wl.preview_scroll = next;
+                    self.overlay_revision += 1;
+                    return true;
+                }
+
+                const projection = self.work_projection orelse return false;
+                const choices = delegation_ui.buildWorkChoices(self.allocator, projection, wl.tab) catch return false;
+                defer self.allocator.free(choices);
+                if (choices.len == 0) return false;
+                const mark = wl.mark();
+                const index = delegation_ui.selectedChoice(choices, mark.*) orelse return false;
+                const abs_delta: usize = @intCast(if (delta < 0) -delta else delta);
+                const step: usize = if (abs_delta <= 3) 1 else abs_delta;
+                const next = if (delta < 0)
+                    index -| step
+                else
+                    @min(index + step, choices.len - 1);
+                if (next == index) return false;
+                mark.select(self.allocator, choices[next].id) catch return false;
+                wl.preview_scroll = 0;
+                self.overlay_revision += 1;
+                return true;
             },
             .transcript_peek => |*tp| {
+                const max_scroll = ro.total_content_lines -| ro.viewport_content_lines;
                 if (delta < 0) {
                     const step: usize = @intCast(-delta);
                     tp.scroll_top = tp.scroll_top -| step;
@@ -4458,14 +4634,6 @@ pub const App = struct {
                 return true;
             },
         }
-    }
-
-    fn removeWorkCharacter(buffer: *std.ArrayList(u8)) bool {
-        if (buffer.items.len == 0) return false;
-        var start = buffer.items.len - 1;
-        while (start > 0 and buffer.items[start] & 0xc0 == 0x80) start -= 1;
-        buffer.shrinkRetainingCapacity(start);
-        return true;
     }
 
     fn workDirty(self: *App, mutated: bool) OverlayActionResult {
@@ -4488,6 +4656,7 @@ pub const App = struct {
         try self.refreshWorkProjection();
         const choices = try delegation_ui.buildWorkChoices(tmp, self.work_projection.?, wl.tab);
         const mark = wl.mark();
+        wl.preview_scroll = 0;
         for (ordered.items) |id| for (choices) |choice| {
             if (std.mem.eql(u8, id, choice.id)) return mark.select(allocator, choice.id);
         };
@@ -4611,25 +4780,180 @@ pub const App = struct {
         return self.workDirty(true);
     }
 
+    fn buildWorkEntryYankText(allocator: std.mem.Allocator, entry: assistant_store_mod.WorkEntry) error{OutOfMemory}![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        const full_ctx = entry.fullContext();
+        const primary_src = if (full_ctx.len > 0) full_ctx else entry.title;
+        const clean_primary = try assistant_store_mod.sanitizePublicText(allocator, primary_src);
+        defer allocator.free(clean_primary);
+        try out.appendSlice(allocator, clean_primary);
+        if (entry.evidence.len > 0) {
+            const clean_ev = try assistant_store_mod.sanitizePublicText(allocator, entry.evidence);
+            defer allocator.free(clean_ev);
+            if (out.items.len > 0) try out.appendSlice(allocator, "\n\n");
+            try out.appendSlice(allocator, clean_ev);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn buildTranscriptYankText(allocator: std.mem.Allocator, tr: assistant_store_mod.TranscriptSnapshot, evidence_view: bool) error{OutOfMemory}![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        if (evidence_view) {
+            if (tr.result) |r| {
+                for (r.evidence) |reference| {
+                    if (out.items.len > 0) try out.append(allocator, '\n');
+                    switch (reference) {
+                        .git_commit => |commit| try out.print(allocator, "Commit: {s}", .{commit}),
+                        .patch => |patch| try out.print(allocator, "Patch: {s} · base {s}", .{ patch.digest, patch.baseCommit }),
+                        .artifact => |id| try out.print(allocator, "Artifact: {s}", .{id}),
+                    }
+                }
+            }
+            for (tr.events) |ev| {
+                if (ev.kind != .evidence and ev.kind != .child_delivered) continue;
+                if (out.items.len > 0) try out.append(allocator, '\n');
+                try out.appendSlice(allocator, ev.text);
+            }
+            return out.toOwnedSlice(allocator);
+        }
+
+        var last_outcome: ?[]const u8 = null;
+        for (tr.events) |ev| {
+            if (ev.kind == .outcome or ev.kind == .failed or ev.kind == .question) {
+                last_outcome = ev.text;
+            }
+        }
+        if (last_outcome) |text| {
+            return assistant_store_mod.sanitizePublicText(allocator, text);
+        }
+        if (tr.events.len > 0) {
+            for (tr.events) |ev| {
+                if (out.items.len > 0) try out.append(allocator, '\n');
+                const clean = try assistant_store_mod.sanitizePublicText(allocator, ev.text);
+                defer allocator.free(clean);
+                try out.appendSlice(allocator, clean);
+            }
+            return out.toOwnedSlice(allocator);
+        }
+        return assistant_store_mod.sanitizePublicText(allocator, if (tr.goal.len > 0) tr.goal else tr.title);
+    }
+
     fn handleWorkKey(self: *App, window: Window, store: *assistant_store_mod.Store, wl: *delegation_ui.WorkListState, key: OverlayKey) error{OutOfMemory}!OverlayActionResult {
         const allocator = self.allocator;
         if (wl.input_mode != .none) {
             switch (key) {
                 .escape => {
                     wl.cancelInput(allocator);
-                    try wl.setStatusBanner(allocator, "");
+                    wl.clearStatusBanner(allocator);
                     return self.workDirty(false);
                 },
-                .backspace => return if (removeWorkCharacter(&wl.input_buf)) self.workDirty(false) else .{},
-                .char => |byte| {
-                    if (byte < 32 or byte == 127 or wl.input_buf.items.len >= 8192) return .{};
-                    try wl.input_buf.append(allocator, byte);
-                    return self.workDirty(false);
-                },
+                .backspace => return if (delegation_ui.draftBackspace(&wl.input_buf, &wl.input_cursor)) self.workDirty(false) else .{},
+                .delete_forward => return if (delegation_ui.draftDeleteForward(&wl.input_buf, &wl.input_cursor)) self.workDirty(false) else .{},
+                .delete_word => return if (delegation_ui.draftDeleteWordBackward(&wl.input_buf, &wl.input_cursor)) self.workDirty(false) else .{},
+                .kill_line => return if (delegation_ui.draftKillToStart(&wl.input_buf, &wl.input_cursor)) self.workDirty(false) else .{},
+                .left => return if (delegation_ui.draftMoveLeft(&wl.input_buf, &wl.input_cursor)) self.workDirty(false) else .{},
+                .right => return if (delegation_ui.draftMoveRight(&wl.input_buf, &wl.input_cursor)) self.workDirty(false) else .{},
+                .top => return if (delegation_ui.draftMoveHome(&wl.input_cursor)) self.workDirty(false) else .{},
+                .bottom => return if (delegation_ui.draftMoveEnd(&wl.input_buf, &wl.input_cursor)) self.workDirty(false) else .{},
+                .char => |byte| return if (try delegation_ui.draftInsertByte(allocator, &wl.input_buf, &wl.input_cursor, byte)) self.workDirty(false) else .{},
                 .enter => {},
                 else => return .{},
             }
             if (wl.stale_input or std.mem.trim(u8, wl.input_buf.items, " \t\r\n").len == 0) return .{};
+        }
+        if (wl.input_mode == .none) {
+            const nav_key: OverlayKey = if (key == .char) switch (key.char) {
+                'j' => .down,
+                'k' => .up,
+                'h' => .left,
+                'l' => .right,
+                'g' => .top,
+                'G' => .bottom,
+                else => key,
+            } else key;
+            switch (nav_key) {
+                .escape => {
+                    if (wl.focus == .preview) {
+                        wl.focus = .list;
+                        return self.workDirty(false);
+                    }
+                    return .{ .dirty = self.closeOverlay(window) };
+                },
+                .left => {
+                    if (wl.focus == .list) return .{};
+                    wl.focus = .list;
+                    return self.workDirty(false);
+                },
+                .tab, .right => {
+                    if (nav_key == .tab and wl.focus == .preview) {
+                        wl.focus = .list;
+                        return self.workDirty(false);
+                    }
+                    if (wl.focus == .preview) return .{};
+                    self.prepareOverlay(window) catch {};
+                    const ro = self.rendered_overlay orelse return .{};
+                    if (ro.preview_viewport_lines == 0) return .{};
+                    const fresh_projection = self.work_projection orelse return .{};
+                    const nav_choices = try delegation_ui.buildWorkChoices(allocator, fresh_projection, wl.tab);
+                    defer allocator.free(nav_choices);
+                    if (delegation_ui.selectedChoice(nav_choices, wl.mark().*) == null) return .{};
+                    wl.focus = .preview;
+                    return self.workDirty(false);
+                },
+                .up, .down, .page_up, .page_down, .top, .bottom => {
+                    self.prepareOverlay(window) catch {};
+                    const ro_preview_total = if (self.rendered_overlay) |ro| ro.preview_total_lines else 0;
+                    const ro_preview_viewport = if (self.rendered_overlay) |ro| ro.preview_viewport_lines else 0;
+                    const ro_list_viewport = if (self.rendered_overlay) |ro| ro.viewport_content_lines else 0;
+                    const fresh_projection = self.work_projection orelse return .{};
+                    const nav_choices = try delegation_ui.buildWorkChoices(allocator, fresh_projection, wl.tab);
+                    defer allocator.free(nav_choices);
+                    const nav_mark = wl.mark();
+                    const nav_selected = delegation_ui.selectedChoice(nav_choices, nav_mark.*);
+                    const preview_visible = ro_preview_viewport > 0;
+                    if (!preview_visible and wl.focus == .preview) {
+                        wl.focus = .list;
+                    }
+                    const scroll_preview = preview_visible and (wl.focus == .preview or
+                        (nav_choices.len <= 1 and ro_preview_total > ro_preview_viewport));
+
+                    if (scroll_preview) {
+                        const max_scroll = ro_preview_total -| ro_preview_viewport;
+                        const page_step = @max(@as(usize, 1), ro_preview_viewport -| 2);
+                        const next = switch (nav_key) {
+                            .up => wl.preview_scroll -| 1,
+                            .down => @min(wl.preview_scroll + 1, max_scroll),
+                            .page_up => wl.preview_scroll -| page_step,
+                            .page_down => @min(wl.preview_scroll + page_step, max_scroll),
+                            .top => 0,
+                            .bottom => max_scroll,
+                            else => unreachable,
+                        };
+                        if (next == wl.preview_scroll) return .{};
+                        wl.preview_scroll = next;
+                        return self.workDirty(false);
+                    }
+
+                    const index = nav_selected orelse return .{};
+                    const list_page = if (ro_list_viewport > 1) ro_list_viewport - 1 else 5;
+                    const next = switch (nav_key) {
+                        .up => index -| 1,
+                        .down => @min(index + 1, nav_choices.len - 1),
+                        .page_up => index -| list_page,
+                        .page_down => @min(index + list_page, nav_choices.len - 1),
+                        .top => 0,
+                        .bottom => nav_choices.len - 1,
+                        else => unreachable,
+                    };
+                    if (index == next) return .{};
+                    try nav_mark.select(allocator, nav_choices[next].id);
+                    wl.preview_scroll = 0;
+                    return self.workDirty(false);
+                },
+                else => {},
+            }
         }
         if (self.work_projection == null) try self.refreshWorkProjection();
         const projection = self.work_projection orelse return .{};
@@ -4680,34 +5004,48 @@ pub const App = struct {
             return self.workDirty(true);
         }
         switch (key) {
-            .escape => return .{ .dirty = self.closeOverlay(window) },
-            .up, .down, .page_up, .page_down, .top, .bottom => {
-                const index = selected orelse return .{};
-                const next = switch (key) {
-                    .up => index -| 1,
-                    .down => @min(index + 1, choices.len - 1),
-                    .page_up => index -| 5,
-                    .page_down => @min(index + 5, choices.len - 1),
-                    .top => 0,
-                    .bottom => choices.len - 1,
-                    else => unreachable,
-                };
-                if (index == next) return .{};
-                try mark.select(allocator, choices[next].id);
-                return self.workDirty(false);
-            },
             .enter => {
                 const entry = choices[selected orelse return .{}];
                 _ = try self.openTranscriptPeek(window, entry.id, true, wl.return_anchor);
                 return .{ .dirty = true };
             },
             .char => |byte| switch (byte) {
-                'q' => return self.handleWorkKey(window, store, wl, .escape),
-                'j' => return self.handleWorkKey(window, store, wl, .down),
-                'k' => return self.handleWorkKey(window, store, wl, .up),
+                'q' => return .{ .dirty = self.closeOverlay(window) },
                 'p' => {
                     wl.tab = wl.tab.next();
+                    wl.focus = .list;
+                    wl.preview_scroll = 0;
+                    wl.clearStatusBanner(allocator);
                     return self.workDirty(false);
+                },
+                '[' => {
+                    if (wl.tab == .now) return .{};
+                    wl.tab = .now;
+                    wl.focus = .list;
+                    wl.preview_scroll = 0;
+                    wl.clearStatusBanner(allocator);
+                    return self.workDirty(false);
+                },
+                ']' => {
+                    if (wl.tab == .recent) return .{};
+                    wl.tab = .recent;
+                    wl.focus = .list;
+                    wl.preview_scroll = 0;
+                    wl.clearStatusBanner(allocator);
+                    return self.workDirty(false);
+                },
+                'y' => {
+                    const entry = choices[selected orelse return .{}];
+                    const yanked = try buildWorkEntryYankText(allocator, entry);
+                    defer allocator.free(yanked);
+                    if (yanked.len == 0) {
+                        try wl.setStatusBanner(allocator, "Nothing to copy.");
+                        return self.workDirty(false);
+                    }
+                    const label = try std.fmt.allocPrint(allocator, "output (#{d})", .{entry.numeric_id});
+                    defer allocator.free(label);
+                    try self.queueYank(yanked, label);
+                    return .{};
                 },
                 'u' => {
                     if (wl.tab == .recent) return .{};
@@ -4718,6 +5056,7 @@ pub const App = struct {
                         return self.workDirty(false);
                     };
                     try mark.select(allocator, receipt.id);
+                    wl.preview_scroll = 0;
                     self.clearWorkUndo();
                     try wl.setStatusBanner(allocator, "Restored. No worker restarted.");
                     return self.workDirty(true);
@@ -4786,12 +5125,19 @@ pub const App = struct {
 
     fn handleInspectorDraftKey(self: *App, window: Window, store: *assistant_store_mod.Store, peek: *delegation_ui.TranscriptPeekState, key: OverlayKey) error{OutOfMemory}!OverlayActionResult {
         switch (key) {
-            .escape => peek.cancelInput(),
-            .backspace => if (!removeWorkCharacter(&peek.input_buf)) return .{},
-            .char => |byte| {
-                if (byte < 32 or byte == 127 or peek.input_buf.items.len >= 8192) return .{};
-                try peek.input_buf.append(self.allocator, byte);
+            .escape => {
+                peek.cancelInput();
+                peek.clearStatusBanner(self.allocator);
             },
+            .backspace => if (!delegation_ui.draftBackspace(&peek.input_buf, &peek.input_cursor)) return .{},
+            .delete_forward => if (!delegation_ui.draftDeleteForward(&peek.input_buf, &peek.input_cursor)) return .{},
+            .delete_word => if (!delegation_ui.draftDeleteWordBackward(&peek.input_buf, &peek.input_cursor)) return .{},
+            .kill_line => if (!delegation_ui.draftKillToStart(&peek.input_buf, &peek.input_cursor)) return .{},
+            .left => if (!delegation_ui.draftMoveLeft(&peek.input_buf, &peek.input_cursor)) return .{},
+            .right => if (!delegation_ui.draftMoveRight(&peek.input_buf, &peek.input_cursor)) return .{},
+            .top => if (!delegation_ui.draftMoveHome(&peek.input_cursor)) return .{},
+            .bottom => if (!delegation_ui.draftMoveEnd(&peek.input_buf, &peek.input_cursor)) return .{},
+            .char => |byte| if (!try delegation_ui.draftInsertByte(self.allocator, &peek.input_buf, &peek.input_cursor, byte)) return .{},
             .enter => {
                 const text = std.mem.trim(u8, peek.input_buf.items, " \t\r\n");
                 if (text.len == 0 or peek.stale_input) return .{};
@@ -4898,8 +5244,18 @@ pub const App = struct {
             .escape => return .{ .dirty = self.closeOverlay(window) },
             .up => return .{ .dirty = self.handleOverlayScroll(window, -1) },
             .down => return .{ .dirty = self.handleOverlayScroll(window, 1) },
-            .page_up => return .{ .dirty = self.handleOverlayScroll(window, -6) },
-            .page_down => return .{ .dirty = self.handleOverlayScroll(window, 6) },
+            .page_up, .page_down => {
+                self.prepareOverlay(window) catch {};
+                const viewport = if (self.rendered_overlay) |ro| ro.viewport_content_lines else 8;
+                const step: isize = @intCast(@max(@as(usize, 1), viewport -| 2));
+                return .{ .dirty = self.handleOverlayScroll(window, if (key == .page_up) -step else step) };
+            },
+            .half_page_up, .half_page_down => {
+                self.prepareOverlay(window) catch {};
+                const viewport = if (self.rendered_overlay) |ro| ro.viewport_content_lines else 8;
+                const step: isize = @intCast(@max(@as(usize, 1), viewport / 2));
+                return .{ .dirty = self.handleOverlayScroll(window, if (key == .half_page_up) -step else step) };
+            },
             .top => {
                 peek.scroll_top = 0;
                 peek.follow_bottom = false;
@@ -4916,10 +5272,35 @@ pub const App = struct {
                         if (peek.work_entry) |entry| {
                             if (entry.workflow.handoff_packet != null) return self.applyInspectorAction(peek, .packet, entry.guard);
                         }
-                        return .{};
+                        peek.scroll_top = 0;
+                        peek.follow_bottom = false;
+                        return self.workDirty(false);
                     },
+                    'G' => {
+                        peek.follow_bottom = true;
+                        return self.workDirty(false);
+                    },
+                    ' ' => return self.handleInspectorKey(window, store, peek, .page_down),
                     'k' => return .{ .dirty = self.handleOverlayScroll(window, -1) },
                     'j' => return .{ .dirty = self.handleOverlayScroll(window, 1) },
+                    'y' => {
+                        const maybe_tr = try store.snapshotTranscript(peek.delegation_id);
+                        defer if (maybe_tr) |tr| tr.deinit(self.allocator);
+                        const tr = maybe_tr orelse return .{};
+                        const yanked = try buildTranscriptYankText(self.allocator, tr, peek.evidence_view);
+                        defer self.allocator.free(yanked);
+                        if (yanked.len == 0) {
+                            try peek.setStatusBanner(self.allocator, if (peek.evidence_view) "No recorded evidence to copy." else "Nothing to copy.");
+                            return self.workDirty(false);
+                        }
+                        const label = try std.fmt.allocPrint(self.allocator, "{s} (#{d})", .{
+                            if (peek.evidence_view) "evidence" else "output",
+                            tr.numeric_id,
+                        });
+                        defer self.allocator.free(label);
+                        try self.queueYank(yanked, label);
+                        return .{};
+                    },
                     'v' => {
                         if (peek.evidence_view) {
                             if (peek.transcript_scroll) |saved| {
@@ -4937,7 +5318,7 @@ pub const App = struct {
                     else => {},
                 }
                 if (peek.work_read_only) return .{};
-                if (byte >= '1' and byte <= '8') {
+                if (!peek.evidence_view and byte >= '1' and byte <= '8') {
                     const viewed = peek.work_entry orelse return .{};
                     const choice_index: usize = byte - '1';
                     if (viewed.actions.answer and choice_index < viewed.question_choices.len) {
@@ -6930,17 +7311,17 @@ test "narrow-screen work_row refreshes live counts and title across delegation l
     defer first.deinit(allocator);
     try std.testing.expect(app.refreshDelegations(10_000));
     try std.testing.expect(app.layoutFor(narrow).work_row != null);
-    try std.testing.expectEqualStrings(" Work · Audit cache · queued ›", app.work_row_text.?);
+    try std.testing.expectEqualStrings(" Work · Audit cache · queued · Ctrl+T ›", app.work_row_text.?);
 
     const claimed = (try store.claimNextQueued()).?;
     defer claimed.deinit(allocator);
     try std.testing.expect(app.refreshDelegations(10_000));
-    try std.testing.expectEqualStrings(" Work · Audit cache · running ›", app.work_row_text.?);
+    try std.testing.expectEqualStrings(" Work · Audit cache · running · Ctrl+T ›", app.work_row_text.?);
 
     const second = try store.createJob(.{ .title = "Check deploy", .goal = "Verify rollout" });
     defer second.deinit(allocator);
     try std.testing.expect(app.refreshDelegations(10_000));
-    try std.testing.expectEqualStrings(" Work · 1 running · 1 queued ›", app.work_row_text.?);
+    try std.testing.expectEqualStrings(" Work · 1 running · 1 queued · Ctrl+T ›", app.work_row_text.?);
 
     const timer = try store.createJob(.{
         .title = "Timer",
@@ -6949,13 +7330,13 @@ test "narrow-screen work_row refreshes live counts and title across delegation l
     });
     defer timer.deinit(allocator);
     try std.testing.expect(app.refreshDelegations(10_000));
-    try std.testing.expectEqualStrings(" Work · 1 running · 1 queued · 1 armed · ◷ #3 In 30s ›", app.work_row_text.?);
+    try std.testing.expectEqualStrings(" Work · 1 running · 1 queued · 1 armed · ◷ #3 In 30s · Ctrl+T ›", app.work_row_text.?);
 
     try std.testing.expectEqual(.applied, try store.applyStepOutcome(first.id, claimed.rev, .{
         .question = "Keep existing cache TTL?",
     }));
     try std.testing.expect(app.refreshDelegations(10_000));
-    try std.testing.expectEqualStrings(" Work · 1 need you · 1 queued · 1 armed · ◷ #3 In 30s ›", app.work_row_text.?);
+    try std.testing.expectEqualStrings(" Work · 1 need you · 1 queued · 1 armed · ◷ #3 In 30s · Ctrl+T ›", app.work_row_text.?);
 
     const c1 = try store.cancelJob(first.id);
     defer allocator.free(c1);
@@ -7239,4 +7620,285 @@ test "queued user entry renders warm amber band until processed and emits no ANS
         if (std.mem.indexOf(u8, row.text, "mono queued") != null) saw_mono = true;
     }
     try std.testing.expect(saw_mono);
+}
+
+test "Work Recent preview scrolls with Tab/j/k/PgDn/g/G, hover wheel, resets on item switch, and yanks clean output" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    var long_out: std.ArrayList(u8) = .empty;
+    defer long_out.deinit(allocator);
+    for (1..40) |n| {
+        try long_out.print(allocator, "Output row {d}: verification details for audit\n", .{n});
+    }
+
+    const first = try store.createJob(.{ .title = "First completed", .goal = "First" });
+    defer first.deinit(allocator);
+    const c1 = (try store.claimNextQueued()).?;
+    defer c1.deinit(allocator);
+    _ = try store.applyStepOutcome(c1.id, c1.rev, .{ .finish = "Short summary" });
+
+    const second = try store.createJob(.{ .title = "Second completed", .goal = "Second" });
+    defer second.deinit(allocator);
+    const c2 = (try store.claimNextQueued()).?;
+    defer c2.deinit(allocator);
+    _ = try store.applyStepOutcome(c2.id, c2.rev, .{ .finish = long_out.items });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.attachDelegationStore(&store);
+
+    const win: Window = .{ .rows = 18, .cols = 104 };
+    try app.openWorkList(win);
+    try std.testing.expectEqual(delegation_ui.WorkTab.recent, app.overlay.work_list.tab);
+    try std.testing.expectEqual(delegation_ui.WorkPaneFocus.list, app.overlay.work_list.focus);
+
+    try std.testing.expect((try app.handleOverlayKey(win, .tab)).dirty);
+    try std.testing.expectEqual(delegation_ui.WorkPaneFocus.preview, app.overlay.work_list.focus);
+    try std.testing.expect((try app.handleOverlayKey(win, .{ .char = 'j' })).dirty);
+    try std.testing.expectEqual(@as(usize, 1), app.overlay.work_list.preview_scroll);
+    try std.testing.expect((try app.handleOverlayKey(win, .page_down)).dirty);
+    try std.testing.expect(app.overlay.work_list.preview_scroll > 1);
+    try std.testing.expect((try app.handleOverlayKey(win, .{ .char = 'g' })).dirty);
+    try std.testing.expectEqual(@as(usize, 0), app.overlay.work_list.preview_scroll);
+
+    try std.testing.expect((try app.handleOverlayKey(win, .escape)).dirty);
+    try std.testing.expectEqual(delegation_ui.WorkPaneFocus.list, app.overlay.work_list.focus);
+    try std.testing.expect(app.hasOverlay());
+    try std.testing.expect(app.handleOverlayScrollAt(win, 3, 5, 70));
+    try std.testing.expectEqual(@as(usize, 3), app.overlay.work_list.preview_scroll);
+
+    try std.testing.expect(app.handleOverlayScrollAt(win, 3, 5, 10));
+    try std.testing.expectEqual(@as(usize, 0), app.overlay.work_list.preview_scroll);
+    try std.testing.expectEqualStrings(first.id, app.overlay.work_list.mark().selected.?);
+
+    _ = try app.handleOverlayKey(win, .{ .char = 'y' });
+    try std.testing.expect(app.overlay.work_list.status_banner == null);
+    const yanked = app.takePendingYank().?;
+    defer yanked.deinit(allocator);
+    try std.testing.expectEqualStrings("Short summary", yanked.text);
+    try std.testing.expect(try app.reportYankResult(yanked.label, .copied_native));
+    try std.testing.expect(std.mem.indexOf(u8, app.overlay.work_list.status_banner.?, "Copied output") != null);
+
+    try std.testing.expect((try app.handleOverlayKey(win, .{ .char = '[' })).dirty);
+    try std.testing.expectEqual(delegation_ui.WorkTab.now, app.overlay.work_list.tab);
+    try std.testing.expect(app.overlay.work_list.status_banner == null);
+    try std.testing.expect((try app.handleOverlayKey(win, .{ .char = ']' })).dirty);
+    try std.testing.expectEqual(delegation_ui.WorkTab.recent, app.overlay.work_list.tab);
+}
+
+test "TranscriptPeek pages by viewport height, blocks 1-8 in evidence_view, and supports draft cursor editing" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    var long_body: std.ArrayList(u8) = .empty;
+    defer long_body.deinit(allocator);
+    for (1..60) |n| {
+        try long_body.print(allocator, "Diagnostic line {d} with details\n", .{n});
+    }
+
+    const ref = try store.createJob(.{ .title = "Approve rollout", .goal = long_body.items });
+    defer ref.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(claimed.id, claimed.rev, .{
+        .question_with_choices = .{
+            .text = "Approve staging rollout?",
+            .choices = &.{ "Approve", "Hold" },
+        },
+    });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.attachDelegationStore(&store);
+
+    const tall: Window = .{ .rows = 28, .cols = 90 };
+    try std.testing.expect(try app.openTranscriptPeek(tall, ref.id, false, null));
+
+    _ = try app.handleOverlayKey(tall, .top);
+    try std.testing.expectEqual(@as(usize, 0), app.overlay.transcript_peek.scroll_top);
+    _ = try app.handleOverlayKey(tall, .page_down);
+    try std.testing.expect(app.overlay.transcript_peek.scroll_top > 10);
+
+    _ = try app.handleOverlayKey(tall, .{ .char = 'v' });
+    try std.testing.expect(app.overlay.transcript_peek.evidence_view);
+    const blocked = try app.handleOverlayKey(tall, .{ .char = '1' });
+    try std.testing.expect(!blocked.mutated_store);
+    const snap = (try store.snapshotTranscript(ref.id)).?;
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(assistant_store_mod.JobState.needs_you, snap.state);
+
+    _ = try app.handleOverlayKey(tall, .{ .char = 'v' });
+    _ = try app.handleOverlayKey(tall, .{ .char = 'a' });
+    try std.testing.expect(app.overlayAcceptsText());
+    try std.testing.expect(try app.pasteOverlayDraftText(tall, "hello\nworld\r\nagain"));
+    try std.testing.expectEqualStrings("hello world again", app.overlay.transcript_peek.input_buf.items);
+    _ = try app.handleOverlayKey(tall, .delete_word);
+    try std.testing.expectEqualStrings("hello world ", app.overlay.transcript_peek.input_buf.items);
+    _ = try app.handleOverlayKey(tall, .top);
+    _ = try app.handleOverlayKey(tall, .right);
+    _ = try app.handleOverlayKey(tall, .delete_forward);
+    try std.testing.expectEqualStrings("hllo world ", app.overlay.transcript_peek.input_buf.items);
+}
+
+test "Work list navigation after store version change refreshes projection without use-after-free" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const first = try store.createJob(.{ .title = "First active job", .goal = "Do first" });
+    defer first.deinit(allocator);
+    const second = try store.createJob(.{ .title = "Second active job", .goal = "Do second" });
+    defer second.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.attachDelegationStore(&store);
+
+    const win: Window = .{ .rows = 20, .cols = 100 };
+    try app.openWorkList(win);
+    const initial_version = app.work_projection.?.version;
+
+    const third = try store.createJob(.{ .title = "Third active job", .goal = "Do third" });
+    defer third.deinit(allocator);
+    try std.testing.expect(store.currentVersion() != initial_version);
+
+    const down_res = try app.handleOverlayKey(win, .down);
+    try std.testing.expect(down_res.dirty);
+    try std.testing.expectEqual(store.currentVersion(), app.work_projection.?.version);
+    try std.testing.expectEqualStrings(second.id, app.overlay.work_list.mark().selected.?);
+
+    const fourth = try store.createJob(.{ .title = "Fourth active job", .goal = "Do fourth" });
+    defer fourth.deinit(allocator);
+    const j_res = try app.handleOverlayKey(win, .{ .char = 'j' });
+    try std.testing.expect(j_res.dirty);
+    try std.testing.expectEqualStrings(third.id, app.overlay.work_list.mark().selected.?);
+
+    const bottom_res = try app.handleOverlayKey(win, .{ .char = 'G' });
+    try std.testing.expect(bottom_res.dirty);
+    try std.testing.expectEqualStrings(fourth.id, app.overlay.work_list.mark().selected.?);
+}
+
+test "Recent preview and yank expose full outcome past 2048 bytes while keeping compact context bounded" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const sentinel = "SENTINEL_FINAL_LINE_PAST_2048_BYTES";
+    var long_outcome: std.ArrayList(u8) = .empty;
+    defer long_outcome.deinit(allocator);
+    for (1..75) |line_no| {
+        try long_outcome.print(allocator, "Outcome detail line {d:0>3}: verifying full output scroll and yank past 2048 bytes.\n", .{line_no});
+    }
+    try long_outcome.appendSlice(allocator, sentinel);
+    try std.testing.expect(long_outcome.items.len > 2048);
+
+    const job = try store.createJob(.{ .title = "Long audit", .goal = "Produce long report" });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(claimed.id, claimed.rev, .{ .finish = long_outcome.items });
+    {
+        var proj = try store.workProjection();
+        defer proj.deinit();
+        const entry = proj.find(job.id).?;
+        try std.testing.expect(entry.recent);
+        try std.testing.expect(entry.context.len <= 2048);
+        try std.testing.expect(std.mem.indexOf(u8, entry.fullContext(), sentinel) != null);
+    }
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.attachDelegationStore(&store);
+
+    const win: Window = .{ .rows = 18, .cols = 104 };
+    try app.openWorkList(win);
+    try std.testing.expectEqual(delegation_ui.WorkTab.recent, app.overlay.work_list.tab);
+
+    try std.testing.expect((try app.handleOverlayKey(win, .tab)).dirty);
+    try std.testing.expectEqual(delegation_ui.WorkPaneFocus.preview, app.overlay.work_list.focus);
+    try std.testing.expect((try app.handleOverlayKey(win, .{ .char = 'G' })).dirty);
+    try app.prepareOverlay(win);
+
+    var saw_sentinel = false;
+    for (app.rendered_overlay.?.rows) |row| {
+        if (std.mem.indexOf(u8, row, sentinel) != null) {
+            saw_sentinel = true;
+            break;
+        }
+    }
+    try std.testing.expect(saw_sentinel);
+
+    _ = try app.handleOverlayKey(win, .{ .char = 'y' });
+    const yanked = app.takePendingYank().?;
+    defer yanked.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, yanked.text, sentinel) != null);
+    try std.testing.expectEqualStrings(long_outcome.items, yanked.text);
+}
+
+test "Active tab at 40x10 refuses preview focus trap and keeps decisions answerable" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const dec_job = try store.createJob(.{ .title = "Approve deploy", .goal = "Decide rollout" });
+    defer dec_job.deinit(allocator);
+    const other_job = try store.createJob(.{ .title = "Background lint", .goal = "Run linter" });
+    defer other_job.deinit(allocator);
+
+    const c1 = (try store.claimNextQueued()).?;
+    defer c1.deinit(allocator);
+    _ = try store.applyStepOutcome(c1.id, c1.rev, .{
+        .question_with_choices = .{
+            .text = "Deploy to staging?",
+            .choices = &.{ "Ship now", "Hold" },
+        },
+    });
+    const c2 = (try store.claimNextQueued()).?;
+    defer c2.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.attachDelegationStore(&store);
+
+    const tiny: Window = .{ .rows = 10, .cols = 40 };
+    try app.openWorkList(tiny);
+    try std.testing.expectEqual(delegation_ui.WorkTab.now, app.overlay.work_list.tab);
+    try std.testing.expectEqual(@as(usize, 0), app.rendered_overlay.?.preview_viewport_lines);
+
+    try std.testing.expect(!(try app.handleOverlayKey(tiny, .tab)).dirty);
+    try std.testing.expectEqual(delegation_ui.WorkPaneFocus.list, app.overlay.work_list.focus);
+    try std.testing.expect(!(try app.handleOverlayKey(tiny, .right)).dirty);
+    try std.testing.expectEqual(delegation_ui.WorkPaneFocus.list, app.overlay.work_list.focus);
+
+    try std.testing.expect((try app.handleOverlayKey(tiny, .{ .char = 'j' })).dirty);
+    try std.testing.expectEqualStrings(other_job.id, app.overlay.work_list.mark().selected.?);
+    try std.testing.expect((try app.handleOverlayKey(tiny, .{ .char = 'k' })).dirty);
+    try std.testing.expectEqualStrings(dec_job.id, app.overlay.work_list.mark().selected.?);
+
+    const wide: Window = .{ .rows = 20, .cols = 104 };
+    try std.testing.expect((try app.handleOverlayKey(wide, .tab)).dirty);
+    try std.testing.expectEqual(delegation_ui.WorkPaneFocus.preview, app.overlay.work_list.focus);
+    try std.testing.expect((try app.handleOverlayKey(tiny, .{ .char = 'j' })).dirty);
+    try std.testing.expectEqual(delegation_ui.WorkPaneFocus.list, app.overlay.work_list.focus);
+    try std.testing.expectEqualStrings(other_job.id, app.overlay.work_list.mark().selected.?);
+
+    try std.testing.expect((try app.handleOverlayKey(tiny, .{ .char = 'k' })).dirty);
+    const pick_res = try app.handleOverlayKey(tiny, .{ .char = '1' });
+    try std.testing.expect(pick_res.mutated_store);
+    const tr = (try store.snapshotTranscript(dec_job.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqualStrings("Ship now", tr.events[tr.events.len - 1].text);
 }
