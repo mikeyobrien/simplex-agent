@@ -89,7 +89,7 @@ pub const oscillation_abort_message =
     "Stopped after oscillating between the same two tool calls 4 full cycles with identical results.";
 pub const js_error_abort_message =
     "Stopped after 8 consecutive codemode JavaScript/validation errors without progress.";
-const invalid_call_nudge_text: []const u8 = std.fmt.comptimePrint(
+pub const invalid_call_nudge_text: []const u8 = std.fmt.comptimePrint(
     "[loop-guard] Your last tool calls were rejected before running, so none of them did anything. Resending the same kind of call will be rejected again: fix what the error above describes, and if the call carried a large file or script, write it in smaller pieces across several calls. {d} rejected or failing calls in a row stop the run.",
     .{LoopGuard.js_error_abort_threshold},
 );

@@ -66,6 +66,7 @@ Maintain a fixed ring buffer of the last `window = 8` `StepSig` entries plus a `
    - A call rejected before it runs (unknown tool, batched calls, or codemode arguments that fail `parseCodemodeArguments`) counts toward `consecutive_js_errors` as above and also toward `consecutive_invalid_calls`.
    - The rejection names the reason (`invalid_json`, `not_an_object`, `unknown_key`, `missing_code`, `code_not_string`, `blank_code`, `reasoning_not_string`), the argument size in bytes, and a hint for that reason. For invalid JSON, the hint says a large file or script was probably cut off and should be written in smaller pieces.
    - From the 2nd rejected call in a row, the result carries the `[loop-guard]` invalid-call nudge in place of the JavaScript hint.
+   - A background worker runs every call in a reply, so one reply can hold many rejected calls. A rejected call stops the job only when it is the first call of a reply, because only then has the model already been sent the earlier rejections. When the threshold is reached later in a reply, that call is rejected with the invalid-call nudge and the stop waits for the next reply. The foreground loop rejects a multi-call reply as a whole and counts it once.
    - When a background job stops on a rejected call, its failure record reads `Stopped after repeated invalid tool calls (N in a row). Last rejection: <reason>; its arguments were <bytes> bytes.`
 
 5. **Cut-off replies (`recordTruncatedReply`):**
