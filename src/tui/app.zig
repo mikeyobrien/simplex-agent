@@ -420,7 +420,10 @@ pub const App = struct {
     last_tool_tick_sec: ?u64 = null,
     pending_inputs: PendingInputs = .{},
     exit_armed: bool = false,
+    cwd_path: ?[]u8 = null,
+    home_dir: ?[]u8 = null,
     cwd_label: ?[]u8 = null,
+    assistant_dir: ?[]u8 = null,
     model_label: ?[]u8 = null,
     effort_label: ?[]u8 = null,
     meta_revision: u64 = 0,
@@ -496,7 +499,10 @@ pub const App = struct {
         self.clearWorkProjection();
         self.places_catalog.deinit(self.allocator);
         if (self.work_row_text) |wr| self.allocator.free(wr);
+        if (self.cwd_path) |path| self.allocator.free(path);
+        if (self.home_dir) |home| self.allocator.free(home);
         if (self.cwd_label) |label| self.allocator.free(label);
+        if (self.assistant_dir) |dir| self.allocator.free(dir);
         if (self.model_label) |label| self.allocator.free(label);
         if (self.effort_label) |label| self.allocator.free(label);
         self.clearImages();
@@ -700,8 +706,43 @@ pub const App = struct {
         }
     }
 
+    pub fn setAssistantDir(self: *App, path: ?[]const u8) error{OutOfMemory}!void {
+        const trimmed: ?[]const u8 = if (path) |p| blk: {
+            const t = std.mem.trimEnd(u8, p, "/");
+            break :blk if (t.len > 0) t else null;
+        } else null;
+        const same = (self.assistant_dir == null and trimmed == null) or
+            (self.assistant_dir != null and trimmed != null and std.mem.eql(u8, self.assistant_dir.?, trimmed.?));
+        if (same) return;
+
+        const next = if (trimmed) |t| try self.allocator.dupe(u8, t) else null;
+        if (self.assistant_dir) |old| self.allocator.free(old);
+        self.assistant_dir = next;
+        self.work_overlay_geometry = null;
+        self.overlay_revision += 1;
+        try self.refreshCwdLabel();
+    }
+
     pub fn setWorkingDirectory(self: *App, path: []const u8, home: ?[]const u8) error{OutOfMemory}!void {
-        const next = if (homeRelativeSuffix(path, home)) |suffix|
+        const next_path = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(next_path);
+        const next_home = if (home) |h| try self.allocator.dupe(u8, h) else null;
+        errdefer if (next_home) |h| self.allocator.free(h);
+
+        if (self.cwd_path) |old| self.allocator.free(old);
+        if (self.home_dir) |old| self.allocator.free(old);
+        self.cwd_path = next_path;
+        self.home_dir = next_home;
+        self.work_overlay_geometry = null;
+        self.overlay_revision += 1;
+        try self.refreshCwdLabel();
+    }
+
+    fn refreshCwdLabel(self: *App) error{OutOfMemory}!void {
+        const path = self.cwd_path orelse return;
+        const next = if (self.assistant_mode and delegation_ui.isAssistantStateDir(path, self.home_dir, self.assistant_dir))
+            try self.allocator.dupe(u8, "assistant")
+        else if (delegation_ui.homeRelativeSuffix(path, self.home_dir)) |suffix|
             try std.fmt.allocPrint(self.allocator, "~{s}", .{suffix})
         else
             try self.allocator.dupe(u8, path);
@@ -748,16 +789,10 @@ pub const App = struct {
     fn spacesContext(self: *const App) delegation_ui.SpacesContext {
         return .{
             .catalog = self.places_catalog,
+            .assistant_mode = self.assistant_mode,
+            .assistant_dir = self.assistant_dir,
+            .home_dir = self.home_dir,
         };
-    }
-
-    fn homeRelativeSuffix(path: []const u8, home: ?[]const u8) ?[]const u8 {
-        const raw_home = home orelse return null;
-        if (!std.fs.path.isAbsolute(raw_home)) return null;
-        const prefix = std.mem.trimEnd(u8, raw_home, "/");
-        if (std.mem.eql(u8, path, prefix) or (prefix.len == 0 and std.mem.eql(u8, path, "/"))) return "";
-        if (path.len > prefix.len and path[prefix.len] == '/' and std.mem.startsWith(u8, path, prefix)) return path[prefix.len..];
-        return null;
     }
 
     pub fn setModelLabel(self: *App, model: ?[]const u8) error{OutOfMemory}!void {
@@ -1230,7 +1265,6 @@ pub const App = struct {
                         }
                     }
                 }
-                if (self.activity != .idle) return self.pending_file_link_press != null;
                 const rendered_index = clicked_index orelse return self.clearSelection();
                 const target = &self.rendered_rows.items[rendered_index];
                 const entry_index = target.entry_index orelse return self.clearSelection();
@@ -3875,7 +3909,10 @@ pub const App = struct {
             _ = self.dismissSlashMenu();
             self.assistant_mode = enabled;
             self.drawer_open = false;
+            self.work_overlay_geometry = null;
+            self.overlay_revision += 1;
             self.meta_revision += 1;
+            self.refreshCwdLabel() catch {};
         }
     }
 
@@ -4235,6 +4272,7 @@ pub const App = struct {
                     window.rows,
                     window.cols,
                     self.color,
+                    self.spacesContext(),
                 );
             },
         }
@@ -5365,7 +5403,8 @@ pub const App = struct {
     }
 
     fn formatWorkTargetLabel(self: *const App, entry: assistant_store_mod.WorkEntry) error{OutOfMemory}![]u8 {
-        const root = try assistant_store_mod.sanitizePublicText(self.allocator, delegation_ui.repoLabel(entry.target_root, self.work_roots));
+        const scope = delegation_ui.targetScopeLabel(entry.target_root, self.work_roots, self.spacesContext());
+        const root = try assistant_store_mod.sanitizePublicText(self.allocator, if (scope.len > 0) scope else "Unknown project");
         defer self.allocator.free(root);
         return std.fmt.allocPrint(self.allocator, "#{d} · {s}", .{ entry.numeric_id, root });
     }
@@ -6845,9 +6884,8 @@ test "clicking the separator while busy jumps to bottom without starting a text 
     const window = Window{ .rows = 8, .cols = 60 };
     try app.prepareLayout(window.cols);
     try std.testing.expect(app.rowsBelowViewport(window) > 0);
-    try std.testing.expect(!app.handleMouse(window, .press, 2, 0));
-    try std.testing.expect(!app.hasSelection());
     try std.testing.expect(app.handleMouse(window, .press, window.rows - 3, 5));
+    try std.testing.expect(!app.hasSelection());
     try std.testing.expectEqual(@as(usize, 0), app.rowsBelowViewport(window));
 }
 
@@ -8240,4 +8278,129 @@ test "applying a new slash skill snapshot refreshes an open /skill: menu in plac
     try std.testing.expect(!app.hasVisibleSlashMenu(window));
     try std.testing.expect(!(try app.setSlashSkillsFromCatalog(catalog)));
     try std.testing.expect(!app.hasVisibleSlashMenu(window));
+}
+
+test "working directory badge displays assistant only in Assistant Mode for the assistant state dir" {
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.setColor(false);
+    try app.setWorkingDirectory("/home/ana/.simplex/assistant", "/home/ana");
+    try std.testing.expect(std.mem.endsWith(u8, app.separatorLine(48), " ~/.simplex/assistant ─"));
+    try app.setWorkingDirectory("/home/ana/projects/simple-agent", "/home/ana");
+    try std.testing.expect(std.mem.endsWith(u8, app.separatorLine(48), " ~/projects/simple-agent ─"));
+    app.setAssistantMode(true);
+    try app.setWorkingDirectory("/home/ana/.simplex/assistant", "/home/ana");
+    try std.testing.expect(std.mem.endsWith(u8, app.separatorLine(48), " assistant ─"));
+
+    try app.setWorkingDirectory("/home/ana/.simplex/assistant/", "/home/ana");
+    try std.testing.expect(std.mem.endsWith(u8, app.separatorLine(48), " assistant ─"));
+
+    try app.setAssistantDir("/tmp/custom-simplex-state");
+    try app.setWorkingDirectory("/tmp/custom-simplex-state", "/home/ana");
+    try std.testing.expect(std.mem.endsWith(u8, app.separatorLine(48), " assistant ─"));
+    try app.setWorkingDirectory("/home/ana/projects/simple-agent", "/home/ana");
+    try std.testing.expect(std.mem.endsWith(u8, app.separatorLine(48), " ~/projects/simple-agent ─"));
+
+    try app.setWorkingDirectory("/home/ana/.simplex/assistant/spaces/ops", "/home/ana");
+    try std.testing.expect(std.mem.endsWith(u8, app.separatorLine(60), " ~/.simplex/assistant/spaces/ops ─"));
+    try app.setWorkingDirectory("/home/ana/.simplex/assistant", "/home/ana");
+    try std.testing.expect(std.mem.endsWith(u8, app.separatorLine(48), " assistant ─"));
+    app.setAssistantMode(false);
+    try std.testing.expect(std.mem.endsWith(u8, app.separatorLine(48), " ~/.simplex/assistant ─"));
+}
+
+test "Work overlay, transcript inspector, and target labels render assistant for assistant dir jobs in Assistant Mode only" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const asst_job = try store.createJob(.{
+        .title = "Organize inbox",
+        .goal = "Tidy assistant notes",
+        .repo_root = "/home/ana/.simplex/assistant",
+    });
+    defer asst_job.deinit(allocator);
+
+    const project_job = try store.createJob(.{
+        .title = "Fix build",
+        .goal = "Repair zig build",
+        .repo_root = "/home/ana/projects/simple-agent",
+    });
+    defer project_job.deinit(allocator);
+
+    const custom_job = try store.createJob(.{
+        .title = "Custom dir task",
+        .goal = "Check custom state dir",
+        .repo_root = "/tmp/custom-simplex-state",
+    });
+    defer custom_job.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    try app.setAssistantDir("/tmp/custom-simplex-state");
+    try app.setWorkingDirectory("/home/ana/.simplex/assistant", "/home/ana");
+    app.attachDelegationStore(&store);
+
+    const window = Window{ .rows = 24, .cols = 112 };
+    try app.openWorkList(window);
+    const work_rows = app.rendered_overlay.?.rows;
+    var joined_work: std.ArrayList(u8) = .empty;
+    defer joined_work.deinit(allocator);
+    for (work_rows) |row| {
+        try joined_work.appendSlice(allocator, row);
+        try joined_work.append(allocator, '\n');
+    }
+    try std.testing.expect(std.mem.indexOf(u8, joined_work.items, "assistant · Organize inbox") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined_work.items, "simple-agent · Fix build") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined_work.items, "assistant · Custom dir task") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined_work.items, ".simplex/assistant") == null);
+    try std.testing.expect(std.mem.indexOf(u8, joined_work.items, "custom-simplex-state") == null);
+    const proj = app.work_projection.?;
+    const asst_label = try app.formatWorkTargetLabel(proj.find(asst_job.id).?);
+    defer allocator.free(asst_label);
+    try std.testing.expectEqualStrings("#1 · assistant", asst_label);
+
+    const project_label = try app.formatWorkTargetLabel(proj.find(project_job.id).?);
+    defer allocator.free(project_label);
+    try std.testing.expectEqualStrings("#2 · simple-agent", project_label);
+
+    const custom_label = try app.formatWorkTargetLabel(proj.find(custom_job.id).?);
+    defer allocator.free(custom_label);
+    try std.testing.expectEqualStrings("#3 · assistant", custom_label);
+    try std.testing.expect(try app.openTranscriptPeek(window, asst_job.id, true, null));
+    try std.testing.expect(std.mem.indexOf(u8, app.rendered_overlay.?.rows[2], "assistant · ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.rendered_overlay.?.rows[2], ".simplex") == null);
+
+    try std.testing.expect(try app.openTranscriptPeek(window, custom_job.id, true, null));
+    try std.testing.expect(std.mem.indexOf(u8, app.rendered_overlay.?.rows[2], "assistant · ") != null);
+
+    try std.testing.expect(try app.openTranscriptPeek(window, project_job.id, true, null));
+    try std.testing.expect(std.mem.indexOf(u8, app.rendered_overlay.?.rows[2], "simple-agent · ") != null);
+    const disambig_roots = [_][]const u8{ "/home/ana/.simplex/assistant", "/home/ana/projects/assistant", "/tmp/custom-simplex-state" };
+    try std.testing.expectEqualStrings(
+        ".simplex/assistant",
+        delegation_ui.targetScopeLabel("/home/ana/.simplex/assistant", &disambig_roots, .{
+            .assistant_mode = false,
+            .home_dir = "/home/ana",
+        }),
+    );
+    try std.testing.expectEqualStrings(
+        "custom-simplex-state",
+        delegation_ui.targetScopeLabel("/tmp/custom-simplex-state", &disambig_roots, .{
+            .assistant_mode = false,
+            .assistant_dir = "/tmp/custom-simplex-state",
+            .home_dir = "/home/ana",
+        }),
+    );
+    try std.testing.expectEqualStrings(
+        "assistant",
+        delegation_ui.targetScopeLabel("/home/ana/.simplex/assistant", &disambig_roots, .{
+            .assistant_mode = true,
+            .home_dir = "/home/ana",
+        }),
+    );
 }

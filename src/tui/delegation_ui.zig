@@ -1109,7 +1109,48 @@ pub fn buildProjectRoots(allocator: Allocator, projection: store_mod.WorkProject
 
 pub const SpacesContext = struct {
     catalog: places_mod.PlaceCatalog = .{},
+    assistant_mode: bool = false,
+    assistant_dir: ?[]const u8 = null,
+    home_dir: ?[]const u8 = null,
 };
+
+pub fn homeRelativeSuffix(path: []const u8, home: ?[]const u8) ?[]const u8 {
+    const raw_home = home orelse return null;
+    if (!std.fs.path.isAbsolute(raw_home)) return null;
+    const prefix = std.mem.trimEnd(u8, raw_home, "/");
+    if (std.mem.eql(u8, path, prefix) or (prefix.len == 0 and std.mem.eql(u8, path, "/"))) return "";
+    if (path.len > prefix.len and path[prefix.len] == '/' and std.mem.startsWith(u8, path, prefix)) return path[prefix.len..];
+    return null;
+}
+
+pub fn isAssistantStateDir(path: []const u8, home: ?[]const u8, assistant_dir: ?[]const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    if (trimmed.len == 0) return false;
+    if (assistant_dir) |dir| {
+        const trimmed_dir = std.mem.trimEnd(u8, dir, "/");
+        if (trimmed_dir.len > 0 and std.mem.eql(u8, trimmed, trimmed_dir)) return true;
+    }
+    if (std.mem.eql(u8, trimmed, "~/.simplex/assistant")) return true;
+    if (home) |raw_home| {
+        if (homeRelativeSuffix(trimmed, raw_home)) |suffix| {
+            if (std.mem.eql(u8, suffix, "/.simplex/assistant")) return true;
+        }
+    } else if (std.mem.endsWith(u8, trimmed, "/.simplex/assistant")) {
+        return true;
+    }
+    return false;
+}
+
+pub fn isAssistantDirTarget(path: []const u8, spaces: SpacesContext) bool {
+    return spaces.assistant_mode and isAssistantStateDir(path, spaces.home_dir, spaces.assistant_dir);
+}
+
+pub fn targetScopeLabel(target_root: []const u8, roots: []const []const u8, spaces: SpacesContext) []const u8 {
+    if (target_root.len == 0) return "";
+    if (isAssistantDirTarget(target_root, spaces)) return "assistant";
+    if (spaces.catalog.findByPath(target_root)) |place| return place.slug;
+    return repoLabel(target_root, roots);
+}
 
 pub fn repoLabel(root: []const u8, roots: []const []const u8) []const u8 {
     if (root.len == 0) return "Unknown project";
@@ -1289,11 +1330,9 @@ fn recentScopeTag(
     roots: []const []const u8,
     spaces: SpacesContext,
 ) Allocator.Error![]const u8 {
-    if (entry.target_root.len == 0) return "";
-    if (spaces.catalog.findByPath(entry.target_root)) |place| {
-        return singleLineClean(tmp, place.slug);
-    }
-    return singleLineClean(tmp, repoLabel(entry.target_root, roots));
+    const label = targetScopeLabel(entry.target_root, roots, spaces);
+    if (label.len == 0) return "";
+    return singleLineClean(tmp, label);
 }
 
 fn isLiteralTranscriptLine(raw_line: []const u8) bool {
@@ -2559,7 +2598,7 @@ pub fn renderWorkLenses(
                     indicator, side_rail.glyph(entry), entry.numeric_id, try store_mod.sanitizePublicText(tmp, detail), entry.title,
                 });
             }
-            const show_scope = roots.len > 1 or spaces.catalog.findByPath(entry.target_root) != null;
+            const show_scope = roots.len > 1 or spaces.catalog.findByPath(entry.target_root) != null or isAssistantDirTarget(entry.target_root, spaces);
             const scope = if (show_scope) try recentScopeTag(tmp, entry, roots, spaces) else "";
             break :blk try std.fmt.allocPrint(tmp, " {s} {s} #{d} {s}{s}{s}", .{
                 indicator,   workStatus(entry), entry.numeric_id, scope,
@@ -2770,7 +2809,7 @@ fn inputLine(allocator: Allocator, label: []const u8, text: []const u8, raw_curs
     };
 }
 
-fn inspectorProvenance(allocator: Allocator, tr: TranscriptSnapshot, cols: usize) Allocator.Error![]u8 {
+fn inspectorProvenance(allocator: Allocator, tr: TranscriptSnapshot, cols: usize, spaces: SpacesContext) Allocator.Error![]u8 {
     const kind = switch (tr.boundary.kind) {
         .worktree => "Worktree",
         .readonly => "Read-only (advisory)",
@@ -2785,8 +2824,15 @@ fn inspectorProvenance(allocator: Allocator, tr: TranscriptSnapshot, cols: usize
     defer allocator.free(boundary);
 
     const target = tr.target orelse return allocator.dupe(u8, boundary);
-    const basename = std.fs.path.basename(target.repo);
-    const repo = try store_mod.sanitizePublicText(allocator, if (basename.len == 0) target.repo else basename);
+    const label = if (isAssistantDirTarget(target.repo, spaces))
+        "assistant"
+    else if (spaces.catalog.findByPath(target.repo)) |place|
+        place.slug
+    else blk: {
+        const basename = std.fs.path.basename(target.repo);
+        break :blk if (basename.len == 0) target.repo else basename;
+    };
+    const repo = try store_mod.sanitizePublicText(allocator, label);
     defer allocator.free(repo);
     std.mem.replaceScalar(u8, repo, '\n', ' ');
 
@@ -3121,6 +3167,7 @@ pub fn renderTranscriptPeekOverlay(
     rows: usize,
     cols: usize,
     color: bool,
+    spaces: SpacesContext,
 ) Allocator.Error!RenderedOverlay {
     const safe_rows = @max(rows, 1);
     const safe_cols = @max(cols, 1);
@@ -3191,7 +3238,7 @@ pub fn renderTranscriptPeekOverlay(
     var body_start: usize = @min(2, safe_rows);
     if (maybe_tr) |tr| {
         if (body_start < safe_rows) {
-            const provenance = try inspectorProvenance(allocator, tr, safe_cols);
+            const provenance = try inspectorProvenance(allocator, tr, safe_cols, spaces);
             defer allocator.free(provenance);
             try writeWorkRow(allocator, out_rows, body_start, provenance, safe_cols, if (color) pal.muted else "");
             body_start += 1;
@@ -3617,7 +3664,7 @@ test "Transcript Peek formats Markdown with CodeShape" {
     defer tp.deinit(allocator);
     const tr = (try store.snapshotTranscript(r1.id)).?;
     defer tr.deinit(allocator);
-    const rendered = try renderTranscriptPeekOverlay(allocator, tr, &tp, 16, 60, true);
+    const rendered = try renderTranscriptPeekOverlay(allocator, tr, &tp, 16, 60, true, .{});
     defer rendered.deinit(allocator);
 
     var saw_done = false;
@@ -3663,7 +3710,7 @@ test "Work inspector pins the target and recorded boundary above a scrolling tra
             for ([_]bool{ false, true }) |color| {
                 var tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, job.id), .return_anchor = .{ .from_work_list = true } };
                 defer tp.deinit(allocator);
-                const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 10, cols, color);
+                const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 10, cols, color, .{});
                 defer overlay.deinit(allocator);
                 try std.testing.expect(tp.scroll_top > 0);
                 const provenance = try codeshape.stripAnsi(allocator, overlay.rows[2]);
@@ -3693,7 +3740,7 @@ test "Work inspector preserves the boundary when clipping a long Unicode repo na
     defer tr.deinit(allocator);
     var tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, job.id) };
     defer tp.deinit(allocator);
-    const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 10, 28, false);
+    const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 10, 28, false, .{});
     defer overlay.deinit(allocator);
     try std.testing.expectEqualStrings("長長… · Read-only (advisory)", overlay.rows[2]);
     try std.testing.expect(codeshape.displayWidth(overlay.rows[2]) <= 28);
@@ -3733,14 +3780,14 @@ test "Work inspector summarizes result evidence and details exported references 
     for ([_]usize{ 40, 120 }) |cols| {
         var tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, job.id) };
         defer tp.deinit(allocator);
-        const transcript = try renderTranscriptPeekOverlay(allocator, tr, &tp, 22, cols, false);
+        const transcript = try renderTranscriptPeekOverlay(allocator, tr, &tp, 22, cols, false, .{});
         defer transcript.deinit(allocator);
         try std.testing.expectEqualStrings("Evidence · rev 0 · gen 1 · 3 refs", transcript.rows[3]);
 
         tp.evidence_view = true;
         tp.scroll_top = 0;
         tp.follow_bottom = false;
-        const evidence = try renderTranscriptPeekOverlay(allocator, tr, &tp, 22, cols, false);
+        const evidence = try renderTranscriptPeekOverlay(allocator, tr, &tp, 22, cols, false, .{});
         defer evidence.deinit(allocator);
         try std.testing.expectEqualStrings("api · Remote / team-dev", evidence.rows[2]);
         try std.testing.expectEqualStrings("Recorded evidence · no landing inferred", evidence.rows[4]);
@@ -4008,7 +4055,7 @@ test "Transcript Peek CodeShapes prose outcomes and goals while preserving liter
         };
         defer tp.deinit(allocator);
 
-        const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 34, 84, color);
+        const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 34, 84, color, .{});
         defer overlay.deinit(allocator);
 
         var saw_goal_clause = false;
@@ -4229,7 +4276,7 @@ test "Work list and inspector render numbered quick-pick choices with WorkGuard 
         .work_entry = entry,
     };
     defer tp.deinit(allocator);
-    const peek_overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 20, 80, false);
+    const peek_overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 20, 80, false, .{});
     defer peek_overlay.deinit(allocator);
 
     const peek_joined = try std.mem.join(allocator, "\n", peek_overlay.rows);
@@ -4249,7 +4296,7 @@ test "Work list and inspector render numbered quick-pick choices with WorkGuard 
     try std.testing.expectEqual(@as(usize, 3), peek_pick_hits);
 
     tp.work_read_only = true;
-    const ro_overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 20, 80, false);
+    const ro_overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 20, 80, false, .{});
     defer ro_overlay.deinit(allocator);
     for (ro_overlay.hits) |hit| {
         try std.testing.expect(hit.action != .pick_choice);
@@ -4380,7 +4427,7 @@ test "TranscriptPeek opens finished tasks at top, running tasks at bottom, and w
 
     var done_tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, done_ref.id) };
     defer done_tp.deinit(allocator);
-    const done_overlay = try renderTranscriptPeekOverlay(allocator, done_tr, &done_tp, 14, 80, false);
+    const done_overlay = try renderTranscriptPeekOverlay(allocator, done_tr, &done_tp, 14, 80, false, .{});
     defer done_overlay.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), done_tp.scroll_top);
     try std.testing.expect(!done_tp.follow_bottom);
@@ -4399,7 +4446,7 @@ test "TranscriptPeek opens finished tasks at top, running tasks at bottom, and w
     defer run_tr.deinit(allocator);
     var run_tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, run_ref.id) };
     defer run_tp.deinit(allocator);
-    const run_overlay = try renderTranscriptPeekOverlay(allocator, run_tr, &run_tp, 14, 80, false);
+    const run_overlay = try renderTranscriptPeekOverlay(allocator, run_tr, &run_tp, 14, 80, false, .{});
     defer run_overlay.deinit(allocator);
     try std.testing.expect(run_tp.follow_bottom);
     try std.testing.expect(run_tp.scroll_top > 0);
@@ -4424,7 +4471,7 @@ test "TranscriptPeek opens finished tasks at top, running tasks at bottom, and w
     defer wake_tp.deinit(allocator);
     try wake_tp.setStatusBanner(allocator, "Not run: lineage limit reached.");
     for ([_]usize{ 52, 40 }) |cols| {
-        const wake_overlay = try renderTranscriptPeekOverlay(allocator, wake_tr, &wake_tp, 14, cols, false);
+        const wake_overlay = try renderTranscriptPeekOverlay(allocator, wake_tr, &wake_tp, 14, cols, false, .{});
         defer wake_overlay.deinit(allocator);
 
         var saw_banner = false;
