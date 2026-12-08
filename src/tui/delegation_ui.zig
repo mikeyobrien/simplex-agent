@@ -3,6 +3,8 @@ const side_rail = @import("side_rail.zig");
 const codeshape = @import("../codeshape/codeshape.zig");
 const store_mod = @import("../assistant/store.zig");
 const places_mod = @import("../assistant/places.zig");
+const cdp_mod = @import("../review/cdp.zig");
+const kitty = @import("kitty.zig");
 
 const Allocator = std.mem.Allocator;
 const JobState = store_mod.JobState;
@@ -241,6 +243,7 @@ pub const WorkListState = struct {
     target_id: ?[]u8 = null,
     target_label: ?[]u8 = null,
     status_banner: ?[]u8 = null,
+    cdp_review: ?*const CdpReviewState = null,
     return_anchor: ChatReturnAnchor = .{},
 
     pub fn mark(self: *WorkListState) *WorkMark {
@@ -3289,6 +3292,17 @@ pub fn renderWorkLenses(
         }
     }
 
+    if (wl.cdp_review) |cdp_state| {
+        if (cdp_state.isActive()) {
+            const cdp_line = try cdp_state.formatStatusLine(tmp);
+            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{
+                .{ .text = "● ", .style = pal.string ++ pal.bold },
+                .{ .text = cdp_line, .style = pal.entity ++ pal.bold },
+            }, detail_cols, color));
+            try detail_build.choice_owners.append(tmp, null);
+        }
+    }
+
     const detail_total = detail_build.rows.items.len;
     if (detail_viewport == 0 and wl.focus == .preview) wl.focus = .list;
     const max_detail_scroll = detail_total -| detail_viewport;
@@ -4662,4 +4676,182 @@ test "work lenses display recurring wakes with Recurring status, cycle glyph, an
     try std.testing.expect(saw_recurring);
     try std.testing.expect(saw_cycle);
     try std.testing.expect(saw_every);
+}
+
+pub const CdpReviewState = struct {
+    session: ?cdp_mod.ReviewSession = null,
+    annotations: std.ArrayList(cdp_mod.ElementAnnotation) = .empty,
+    last_kitty_size: ?kitty.Size = null,
+    last_snapshot_blob: ?[]u8 = null,
+
+    pub fn open(
+        allocator: Allocator,
+        io: std.Io,
+        opts: cdp_mod.SessionOptions,
+        screencast_opts: cdp_mod.ScreencastOptions,
+    ) !CdpReviewState {
+        var session = try cdp_mod.ReviewSession.open(allocator, io, opts);
+        errdefer session.deinit();
+        try session.startScreencast(screencast_opts);
+        return .{
+            .session = session,
+        };
+    }
+
+    pub fn isActive(self: *const CdpReviewState) bool {
+        return self.session != null;
+    }
+
+    pub fn close(self: *CdpReviewState, allocator: Allocator) void {
+        if (self.session) |*session| {
+            session.deinit();
+            self.session = null;
+        }
+        for (self.annotations.items) |ann| ann.deinit(allocator);
+        self.annotations.deinit(allocator);
+        self.annotations = .empty;
+        if (self.last_snapshot_blob) |blob| allocator.free(blob);
+        self.last_snapshot_blob = null;
+        self.last_kitty_size = null;
+    }
+
+    pub fn pumpAndRenderKitty(
+        self: *CdpReviewState,
+        allocator: Allocator,
+        out: *std.ArrayList(u8),
+        available_cols: usize,
+        available_rows: usize,
+        timeout_ms: i32,
+    ) !bool {
+        const session = if (self.session) |*s| s else return false;
+        _ = try session.pollEvents(timeout_ms);
+        const rendered = try session.renderScreencastToKitty(out, allocator, available_cols, available_rows);
+        if (session.last_rendered_size) |sz| self.last_kitty_size = sz;
+        return rendered;
+    }
+
+    pub fn annotatePreviewClick(
+        self: *CdpReviewState,
+        allocator: Allocator,
+        rel_col: usize,
+        rel_row: usize,
+        note: []const u8,
+    ) !cdp_mod.ElementCapture {
+        const session = if (self.session) |*s| s else return error.CdpDisabled;
+        const capture = try session.inspectAtTerminalCell(rel_col, rel_row);
+        errdefer capture.deinit(allocator);
+        const note_copy = try allocator.dupe(u8, note);
+        errdefer allocator.free(note_copy);
+        const returned = try capture.clone(allocator);
+        errdefer returned.deinit(allocator);
+        try self.annotations.append(allocator, .{
+            .capture = capture,
+            .note = note_copy,
+        });
+        return returned;
+    }
+
+    pub fn captureVlmSnapshot(
+        self: *CdpReviewState,
+        allocator: Allocator,
+        workspace: std.Io.Dir,
+    ) !cdp_mod.ScreenshotSnapshot {
+        const session = if (self.session) |*s| s else return error.CdpDisabled;
+        const snap = try session.captureScreenshotToBlob(workspace, .{});
+        errdefer snap.deinit(allocator);
+        const blob_copy = try allocator.dupe(u8, snap.blob_path);
+        if (self.last_snapshot_blob) |old| allocator.free(old);
+        self.last_snapshot_blob = blob_copy;
+        return snap;
+    }
+
+    pub fn buildFeedback(self: *const CdpReviewState, allocator: Allocator, summary: []const u8) Allocator.Error![]u8 {
+        const diagnostics: []const cdp_mod.ConsoleEntry = if (self.session) |*s| s.consoleEntries() else &.{};
+        return cdp_mod.formatReviewFeedback(
+            allocator,
+            summary,
+            self.annotations.items,
+            self.last_snapshot_blob,
+            diagnostics,
+        );
+    }
+
+    pub fn formatStatusLine(self: *const CdpReviewState, allocator: Allocator) Allocator.Error![]u8 {
+        const session = if (self.session) |*s| s else return allocator.dupe(u8, "CDP inactive");
+        const diag_count = session.consoleEntries().len;
+        const pin_count = self.annotations.items.len;
+        if (session.latestScreencastFrame()) |frame| {
+            const w: u32 = if (frame.metadata.device_width > 0) @intFromFloat(frame.metadata.device_width) else frame.width;
+            const h: u32 = if (frame.metadata.device_height > 0) @intFromFloat(frame.metadata.device_height) else frame.height;
+            return std.fmt.allocPrint(allocator, "CDP live · {d}x{d} · {d} pins · {d} console", .{ w, h, pin_count, diag_count });
+        }
+        return std.fmt.allocPrint(allocator, "CDP live · awaiting frame · {d} pins · {d} console", .{ pin_count, diag_count });
+    }
+};
+
+test "CdpReviewState stays disabled when review.cdp is false and streams Kitty + click capture + status cue when enabled" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expectError(error.CdpDisabled, CdpReviewState.open(allocator, io, .{
+        .enabled = false,
+        .chrome_path = "/nonexistent/browser-must-not-spawn",
+    }, .{}));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var mock = try cdp_mod.MockCdpServer.start(allocator, io);
+    defer mock.stop();
+
+    const endpoint = try mock.httpEndpoint(allocator);
+    defer allocator.free(endpoint);
+
+    var state = try CdpReviewState.open(allocator, io, .{
+        .enabled = true,
+        .endpoint = endpoint,
+        .kitty_image_id = 5150,
+    }, .{ .format = .png, .max_width = 800, .max_height = 600 });
+    defer state.close(allocator);
+
+    var kitty_out: std.ArrayList(u8) = .empty;
+    defer kitty_out.deinit(allocator);
+    try std.testing.expect(try state.pumpAndRenderKitty(allocator, &kitty_out, 60, 20, 500));
+    try std.testing.expect(std.mem.indexOf(u8, kitty_out.items, "i=5150,") != null);
+
+    const capture = try state.annotatePreviewClick(allocator, 10, 5, "Fix button contrast");
+    defer capture.deinit(allocator);
+    try std.testing.expectEqualStrings("button#checkout-cta", capture.selector);
+    try std.testing.expect(!mock.saw_js_injection.load(.acquire));
+
+    const snap = try state.captureVlmSnapshot(allocator, tmp.dir);
+    defer snap.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, &cdp_mod.test_png_1x1, snap.png_bytes);
+
+    const feedback = try state.buildFeedback(allocator, "Checkout review");
+    defer allocator.free(feedback);
+    try std.testing.expect(std.mem.indexOf(u8, feedback, "button#checkout-cta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, feedback, "Fix button contrast") != null);
+    try std.testing.expect(std.mem.indexOf(u8, feedback, snap.blob_path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, feedback, "Uncaught layout overflow") != null);
+
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+    var proj = try store.workProjection();
+    defer proj.deinit();
+    var wl = WorkListState{ .tab = .now, .cdp_review = &state };
+    defer wl.deinit(allocator);
+    const overlay = try renderWorkLenses(allocator, proj, &wl, &.{}, 24, 110, false, false, .{}, .codeshape);
+    defer overlay.deinit(allocator);
+
+    var saw_cdp_cue = false;
+    for (overlay.rows) |row| {
+        const plain = try codeshape.stripAnsi(allocator, row);
+        defer allocator.free(plain);
+        if (std.mem.indexOf(u8, plain, "CDP live") != null and std.mem.indexOf(u8, plain, "1 pins") != null) {
+            saw_cdp_cue = true;
+            break;
+        }
+    }
+    try std.testing.expect(saw_cdp_cue);
 }
