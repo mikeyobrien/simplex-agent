@@ -15,7 +15,10 @@ const BlockKind = enum {
 
 pub fn completedPrefixLen(text: []const u8) usize {
     var fence: ?Fence = null;
+    var fence_in_list = false;
     var active_block: BlockKind = .none;
+    var list_min_indent: usize = 0;
+    var pending_list_blank_end: ?usize = null;
     var committed_end: usize = 0;
     var cursor: usize = 0;
 
@@ -30,56 +33,92 @@ pub fn completedPrefixLen(text: []const u8) usize {
         if (fence) |open_fence| {
             if (isClosingFence(trimmed, open_fence)) {
                 fence = null;
-                active_block = .none;
-                committed_end = line_end;
+                if (fence_in_list) {
+                    fence_in_list = false;
+                    active_block = .list;
+                } else {
+                    active_block = .none;
+                    committed_end = line_end;
+                }
             }
             continue;
         }
 
         if (trimmed.len == 0) {
-            if (active_block != .none) {
+            if (active_block == .list) {
+                pending_list_blank_end = line_end;
+            } else if (active_block != .none) {
                 committed_end = line_end;
                 active_block = .none;
             }
             continue;
         }
 
+        const line_indent = leadingIndentCols(raw_line);
+        const list_continuation = active_block == .list and line_indent >= list_min_indent;
+
+        if (pending_list_blank_end) |blank_end| {
+            if (list_continuation) {
+                pending_list_blank_end = null;
+            } else {
+                committed_end = blank_end;
+                pending_list_blank_end = null;
+                active_block = .none;
+                list_min_indent = 0;
+            }
+        }
+
         if (parseFenceHeader(trimmed)) |open_fence| {
+            if (list_continuation) {
+                fence = open_fence;
+                fence_in_list = true;
+                continue;
+            }
             if (active_block != .none) {
                 committed_end = line_start;
                 active_block = .none;
+                list_min_indent = 0;
             }
             fence = open_fence;
+            fence_in_list = false;
             continue;
         }
 
         if (isHeadingLine(trimmed) or isHorizontalRule(trimmed)) {
+            if (list_continuation) continue;
             committed_end = line_end;
             active_block = .none;
+            list_min_indent = 0;
             continue;
         }
 
         if (isTableLine(trimmed)) {
+            if (list_continuation) continue;
             if (active_block != .none and active_block != .table) {
                 committed_end = line_start;
             }
             active_block = .table;
+            list_min_indent = 0;
             continue;
         }
 
         if (isBlockquoteLine(raw_line)) {
+            if (list_continuation) continue;
             if (active_block != .none and active_block != .blockquote) {
                 committed_end = line_start;
             }
             active_block = .blockquote;
+            list_min_indent = 0;
             continue;
         }
 
-        if (isListItemLine(raw_line)) {
+        if (listItemContentIndent(raw_line)) |content_indent| {
+            if (list_continuation) continue;
             if (active_block != .none) {
                 committed_end = line_start;
             }
             active_block = .list;
+            list_min_indent = content_indent;
             continue;
         }
 
@@ -153,20 +192,50 @@ fn isBlockquoteLine(line: []const u8) bool {
     return indent < line.len and line[indent] == '>';
 }
 
-fn isListItemLine(line: []const u8) bool {
-    var indent: usize = 0;
-    while (indent < line.len and line[indent] == ' ') : (indent += 1) {}
-    const rest = line[indent..];
-    if (rest.len < 2) return false;
+fn leadingIndentCols(line: []const u8) usize {
+    var cols: usize = 0;
+    for (line) |ch| {
+        if (ch == ' ') {
+            cols += 1;
+        } else if (ch == '\t') {
+            cols += 4 - (cols % 4);
+        } else {
+            break;
+        }
+    }
+    return cols;
+}
 
+fn listItemContentIndent(line: []const u8) ?usize {
+    var idx: usize = 0;
+    var indent: usize = 0;
+    while (idx < line.len) : (idx += 1) {
+        if (line[idx] == ' ') {
+            indent += 1;
+        } else if (line[idx] == '\t') {
+            indent += 4 - (indent % 4);
+        } else {
+            break;
+        }
+    }
+    const rest = line[idx..];
+    if (rest.len < 2) return null;
+
+    var marker_len: usize = 0;
     if ((rest[0] == '-' or rest[0] == '*' or rest[0] == '+') and rest[1] == ' ') {
-        return true;
+        marker_len = 1;
+    } else {
+        var digits: usize = 0;
+        while (digits < rest.len and std.ascii.isDigit(rest[digits])) : (digits += 1) {}
+        if (digits == 0 or digits + 1 >= rest.len) return null;
+        if ((rest[digits] != '.' and rest[digits] != ')') or rest[digits + 1] != ' ') return null;
+        marker_len = digits + 1;
     }
 
-    var digits: usize = 0;
-    while (digits < rest.len and std.ascii.isDigit(rest[digits])) : (digits += 1) {}
-    if (digits == 0 or digits + 1 >= rest.len) return false;
-    return (rest[digits] == '.' or rest[digits] == ')') and rest[digits + 1] == ' ';
+    var spaces_after: usize = 0;
+    while (marker_len + spaces_after < rest.len and rest[marker_len + spaces_after] == ' ') : (spaces_after += 1) {}
+    if (spaces_after == 0) return null;
+    return indent + marker_len + (if (spaces_after <= 4) spaces_after else 1);
 }
 
 test "holds incomplete paragraphs and emits only once a blank line completes the block" {
@@ -232,7 +301,8 @@ test "streamed block prefix extraction stays monotonic and lossless across arbit
         "| --- | :---: | ---: |\n" ++
         "| **alpha** | `10` | café |\n" ++
         "| beta | 日本語 | 42 |\n" ++
-        "- first item with **emphasis**\n" ++
+        "- first item with **emphasis**\n\n" ++
+        "  indented continuation paragraph\n" ++
         "- second item\n\n" ++
         "> quoted line with — dash\n\n" ++
         "Final trailing sentence.";
@@ -264,4 +334,37 @@ test "streamed block prefix extraction stays monotonic and lossless across arbit
         try std.testing.expectEqualStrings(sample, acc.items);
         try std.testing.expect(committed <= sample.len);
     }
+}
+
+test "defers finalizing list block boundaries across blank lines until the next nonblank line disambiguates" {
+    try std.testing.expectEqual(@as(usize, 0), completedPrefixLen("- first\n\n"));
+    try std.testing.expectEqual(@as(usize, 0), completedPrefixLen("- first\n\n  second\n"));
+    try std.testing.expectEqual(@as(usize, 0), completedPrefixLen("- first\n\n  second\n\n"));
+
+    const loose_then_para = "- first\n\n  second\n\nNext paragraph\n";
+    try std.testing.expectEqualStrings(
+        "- first\n\n  second\n\n",
+        loose_then_para[0..completedPrefixLen(loose_then_para)],
+    );
+
+    const list_then_para = "- first\n\nNext paragraph\n";
+    try std.testing.expectEqualStrings(
+        "- first\n\n",
+        list_then_para[0..completedPrefixLen(list_then_para)],
+    );
+
+    const list_then_sibling = "- first\n\n- second\n";
+    try std.testing.expectEqualStrings(
+        "- first\n\n",
+        list_then_sibling[0..completedPrefixLen(list_then_sibling)],
+    );
+
+    try std.testing.expectEqual(@as(usize, 0), completedPrefixLen("1. first\n\n"));
+    try std.testing.expectEqual(@as(usize, 0), completedPrefixLen("1. first\n\n   second\n"));
+
+    const ordered_insufficient = "1. first\n\n  not enough\n";
+    try std.testing.expectEqualStrings(
+        "1. first\n\n",
+        ordered_insufficient[0..completedPrefixLen(ordered_insufficient)],
+    );
 }
