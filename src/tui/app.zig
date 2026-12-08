@@ -7802,12 +7802,14 @@ test "Work Recent preview scrolls with Tab/j/k/PgDn/g/G, hover wheel, resets on 
         try long_out.print(allocator, "Output row {d}: verification details for audit\n", .{n});
     }
 
+    store.now_ms_override = 10_000;
     const first = try store.createJob(.{ .title = "First completed", .goal = "First" });
     defer first.deinit(allocator);
     const c1 = (try store.claimNextQueued()).?;
     defer c1.deinit(allocator);
     _ = try store.applyStepOutcome(c1.id, c1.rev, .{ .finish = "Short summary" });
 
+    store.now_ms_override = 20_000;
     const second = try store.createJob(.{ .title = "Second completed", .goal = "Second" });
     defer second.deinit(allocator);
     const c2 = (try store.claimNextQueued()).?;
