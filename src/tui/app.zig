@@ -359,6 +359,10 @@ const StreamBlockCache = struct {
     layout_mode: LayoutMode = .codeshape,
     stable_text: []u8 = &.{},
     stable_rows: std.ArrayList([]u8) = .empty,
+    rendered_in_place: bool = false,
+    rendered_row_start: usize = 0,
+    rendered_stable_count: usize = 0,
+    rendered_rex_next_occ: usize = 0,
     active: bool = false,
 
     fn reset(self: *StreamBlockCache, allocator: std.mem.Allocator) void {
@@ -366,6 +370,10 @@ const StreamBlockCache = struct {
         self.stable_text = &.{};
         for (self.stable_rows.items) |row| allocator.free(row);
         self.stable_rows.clearRetainingCapacity();
+        self.rendered_in_place = false;
+        self.rendered_row_start = 0;
+        self.rendered_stable_count = 0;
+        self.rendered_rex_next_occ = 0;
         self.active = false;
     }
 
@@ -436,6 +444,7 @@ pub const App = struct {
     slash_menu_dismissed_revision: ?u64 = null,
     prompt_history: PromptHistory = .{},
     stream_cache: StreamBlockCache = .{},
+    pending_viewport_anchor: ?ViewportAnchor = null,
     activity: Activity = .idle,
     deepen: DeepenState = .{},
     scratch: [max_line]u8 = undefined,
@@ -1102,7 +1111,10 @@ pub const App = struct {
     pub fn handleMouseAt(self: *App, window: Window, action: MouseAction, row: usize, col: usize, now_ms: i64) bool {
         self.last_window = window;
         const stale_controls = action == .press and (self.drawer_open or self.overlay == .transcript_peek) and !self.workProjectionCurrent();
-        self.prepareLayout(window.cols) catch {};
+        const is_rail_drag = !self.overlay.isActive() and self.rail.resizing and action == .drag;
+        if (!is_rail_drag) {
+            self.prepareLayout(window.cols) catch {};
+        }
         if (stale_controls) return true;
 
         if (self.overlay.isActive()) {
@@ -1127,14 +1139,14 @@ pub const App = struct {
                     if (clamped == dock.cols) return false;
                     self.rail.resize_dragged = true;
                     self.rail.last_divider_click = null;
-                    return self.setWorkRailPreferredWidth(window, clamped);
+                    return self.setWorkRailPreferredWidth(window, clamped, true);
                 },
                 .release => {
                     const clamped = side_rail.clampWidth(col, window.cols);
                     if (clamped != dock.cols) {
                         self.rail.resize_dragged = true;
                         self.rail.last_divider_click = null;
-                        _ = self.setWorkRailPreferredWidth(window, clamped);
+                        _ = self.setWorkRailPreferredWidth(window, clamped, false);
                     }
                     self.rail.resizing = false;
                     if (!self.rail.resize_dragged) {
@@ -1164,7 +1176,7 @@ pub const App = struct {
                     const row_delta = @max(row, prev.row) - @min(row, prev.row);
                     if (now_ms >= prev.at_ms and elapsed <= side_rail.double_click_ms and row_delta <= 1) {
                         self.rail.last_divider_click = null;
-                        const reset_changed = self.setWorkRailPreferredWidth(window, null);
+                        const reset_changed = self.setWorkRailPreferredWidth(window, null, false);
                         return reset_changed or cleared_sel;
                     }
                 }
@@ -1463,6 +1475,7 @@ pub const App = struct {
         const prose_measure: ?usize = if (self.assistant_mode and width >= side_rail.compact_min) side_rail.prose_measure else null;
         const measure_changed = self.rendered_prose_measure != prose_measure;
         if (self.rendered_width == safe_width and !measure_changed and self.rendered_version == self.version and !self.needs_full_layout) {
+            self.flushPendingViewportAnchor(width);
             return;
         }
 
@@ -1496,24 +1509,110 @@ pub const App = struct {
                 }
             }
 
-            const prev_is_tool = self.rendered_rows.items.len > 0 and blk: {
-                const last_entry_idx = self.rendered_rows.items[self.rendered_rows.items.len - 1].entry_index orelse break :blk false;
-                break :blk self.entries.items[last_entry_idx].isTool();
-            };
-            const tight_tools = prev_is_tool and entry.isTool();
-            const needs_gap = self.rendered_rows.items.len > 0 and !tight_tools;
-            if (needs_gap) {
-                try self.rendered_rows.append(self.allocator, .{
-                    .text = try self.allocator.dupe(u8, ""),
-                    .plain = try self.allocator.dupe(u8, ""),
-                    .entry_index = null,
-                });
+            entry_notes.clearRetainingCapacity();
+            for (self.annotations.items) |*annotation| {
+                if (annotation.entry_index == entry_index) {
+                    try entry_notes.append(self.allocator, annotation.*);
+                }
             }
 
-            if (self.auto_anchor_entry) |anchor_entry| {
-                if (entry_index == anchor_entry) {
-                    self.auto_anchor_row = self.rendered_rows.items.len;
+            const process_rex_files = self.rex_file_links_active and
+                self.rex_io != null and
+                self.rex_workspace_root != null and
+                (entry.kind == .assistant_prose or entry.kind == .user_prose);
+
+            const is_plain_streaming_prose = entry.kind == .assistant_prose and
+                entry_notes.items.len == 0 and
+                std.mem.indexOf(u8, entry.text, "[[delegation:") == null;
+
+            const resume_in_place = is_plain_streaming_prose and
+                self.stream_cache.active and
+                self.stream_cache.rendered_in_place and
+                self.stream_cache.entry_index == entry_index and
+                self.stream_cache.width == safe_width and
+                self.stream_cache.prose_measure == prose_measure and
+                self.stream_cache.color == self.color and
+                self.stream_cache.layout_mode == self.layout_mode and
+                self.stream_cache.rendered_stable_count == self.stream_cache.stable_rows.items.len and
+                self.stream_cache.rendered_row_start + self.stream_cache.rendered_stable_count == self.rendered_rows.items.len and
+                self.stream_cache.stable_text.len <= entry.text.len and
+                std.mem.eql(u8, entry.text[0..self.stream_cache.stable_text.len], self.stream_cache.stable_text);
+
+            if (!resume_in_place and self.stream_cache.rendered_in_place and self.stream_cache.entry_index == entry_index) {
+                self.truncateRenderedFromEntry(entry_index);
+            }
+
+            if (!resume_in_place) {
+                const prev_is_tool = self.rendered_rows.items.len > 0 and blk: {
+                    const last_entry_idx = self.rendered_rows.items[self.rendered_rows.items.len - 1].entry_index orelse break :blk false;
+                    break :blk self.entries.items[last_entry_idx].isTool();
+                };
+                const tight_tools = prev_is_tool and entry.isTool();
+                const needs_gap = self.rendered_rows.items.len > 0 and !tight_tools;
+                if (needs_gap) {
+                    try self.rendered_rows.append(self.allocator, .{
+                        .text = try self.allocator.dupe(u8, ""),
+                        .plain = try self.allocator.dupe(u8, ""),
+                        .entry_index = null,
+                    });
                 }
+
+                if (self.auto_anchor_entry) |anchor_entry| {
+                    if (entry_index == anchor_entry) {
+                        self.auto_anchor_row = self.rendered_rows.items.len;
+                    }
+                }
+            }
+
+            if (is_plain_streaming_prose) {
+                const entry_row_start = if (resume_in_place) self.stream_cache.rendered_row_start else self.rendered_rows.items.len;
+                const prev_stable_count = if (resume_in_place) self.stream_cache.rendered_stable_count else 0;
+                const parts = try self.updateStreamCache(entry_index, entry.text, safe_width);
+                defer codeshape.freeRows(self.allocator, parts.tail_rows);
+
+                const stable_rows = parts.stable_rows;
+                const start_stable = if (resume_in_place and prev_stable_count <= stable_rows.len) prev_stable_count else 0;
+                const new_stable_rows = stable_rows[start_stable..];
+                const need_tail_sep = stable_rows.len > 0 and parts.tail_rows.len > 0;
+                const add_count = new_stable_rows.len + (if (need_tail_sep) @as(usize, 1) else 0) + parts.tail_rows.len;
+                const saved_rows_len = self.rendered_rows.items.len;
+                errdefer {
+                    if (stable_rows.len != prev_stable_count) {
+                        self.truncateRenderedFromEntry(entry_index);
+                    } else {
+                        self.truncateRenderedRowsFrom(saved_rows_len);
+                    }
+                }
+
+                try self.rendered_rows.ensureUnusedCapacity(self.allocator, add_count);
+                var rex_state: RexFileRowState = .{
+                    .next_occurrence = if (resume_in_place) self.stream_cache.rendered_rex_next_occ else 0,
+                };
+                defer rex_state.deinit(self.allocator);
+
+                for (new_stable_rows) |styled_row| {
+                    try self.appendRenderedProseRow(styled_row, entry_index, process_rex_files, &rex_state);
+                }
+                const stable_rex_next_occ = rex_state.next_occurrence;
+                if (need_tail_sep) {
+                    try self.appendRenderedProseRow("", entry_index, false, &rex_state);
+                }
+                for (parts.tail_rows) |styled_row| {
+                    try self.appendRenderedProseRow(styled_row, entry_index, process_rex_files, &rex_state);
+                }
+
+                if (self.stream_cache.active and self.stream_cache.entry_index == entry_index and stable_rows.len > 0) {
+                    self.stream_cache.rendered_in_place = true;
+                    self.stream_cache.rendered_row_start = entry_row_start;
+                    self.stream_cache.rendered_stable_count = stable_rows.len;
+                    self.stream_cache.rendered_rex_next_occ = stable_rex_next_occ;
+                }
+                if (self.auto_anchor_entry) |anchor_entry| {
+                    if (entry_index == anchor_entry) {
+                        self.auto_anchor_end = self.rendered_rows.items.len;
+                    }
+                }
+                continue;
             }
 
             var maybe_prep: ?delegation_ui.PreprocessedProse = null;
@@ -1532,13 +1631,6 @@ pub const App = struct {
             } else try self.formatEntry(entry_index, &self.entries.items[entry_index], safe_width);
             defer codeshape.freeRows(self.allocator, base_rows);
 
-            entry_notes.clearRetainingCapacity();
-            for (self.annotations.items) |*annotation| {
-                if (annotation.entry_index == entry_index) {
-                    try entry_notes.append(self.allocator, annotation.*);
-                }
-            }
-
             const composed = try annotations_mod.composeEntryWithAnnotations(
                 self.allocator,
                 base_rows,
@@ -1555,10 +1647,6 @@ pub const App = struct {
             }
 
             try self.rendered_rows.ensureUnusedCapacity(self.allocator, composed.len);
-            const process_rex_files = self.rex_file_links_active and
-                self.rex_io != null and
-                self.rex_workspace_root != null and
-                (entry.kind == .assistant_prose or entry.kind == .user_prose);
             var rex_state: RexFileRowState = .{};
             defer rex_state.deinit(self.allocator);
 
@@ -1665,6 +1753,28 @@ pub const App = struct {
         self.rendered_width = safe_width;
         self.rendered_version = self.version;
         self.needs_full_layout = false;
+        self.flushPendingViewportAnchor(width);
+    }
+
+    fn appendRenderedProseRow(
+        self: *App,
+        styled_row: []const u8,
+        entry_index: usize,
+        process_rex_files: bool,
+        rex_state: *RexFileRowState,
+    ) error{OutOfMemory}!void {
+        const plain = try codeshape.stripAnsi(self.allocator, styled_row);
+        errdefer self.allocator.free(plain);
+        const row_idx = self.rendered_rows.items.len;
+        const text = if (process_rex_files)
+            try self.processRexFileLinksRow(styled_row, entry_index, row_idx, rex_state)
+        else
+            try self.allocator.dupe(u8, styled_row);
+        self.rendered_rows.appendAssumeCapacity(.{
+            .text = text,
+            .plain = plain,
+            .entry_index = entry_index,
+        });
     }
 
     const RexFileRowState = struct {
@@ -1884,17 +1994,23 @@ pub const App = struct {
         return rows;
     }
 
-    fn formatStreamingProse(self: *App, entry_index: usize, text: []const u8, width: usize) error{OutOfMemory}![][]u8 {
+    const StreamProseParts = struct {
+        stable_rows: []const []u8,
+        tail_rows: [][]u8,
+    };
+
+    fn updateStreamCache(self: *App, entry_index: usize, text: []const u8, width: usize) error{OutOfMemory}!StreamProseParts {
         const stable_end = codeshape.stableMarkdownPrefixLen(text);
         if (stable_end == 0) {
             if (self.stream_cache.active and self.stream_cache.entry_index == entry_index) {
                 self.stream_cache.reset(self.allocator);
             }
-            return codeshape.formatProseStyled(self.allocator, text, width, .{
+            const tail_rows = try codeshape.formatProseStyled(self.allocator, text, width, .{
                 .color = self.color,
                 .layout = self.layout_mode,
                 .prose_measure = self.rendered_prose_measure,
             });
+            return .{ .stable_rows = &.{}, .tail_rows = tail_rows };
         }
 
         const cache_matches = self.stream_cache.active and
@@ -1926,20 +2042,26 @@ pub const App = struct {
             });
             errdefer codeshape.freeRows(self.allocator, delta_rows);
 
+            const need_sep = delta_rows.len > 0 and self.stream_cache.stable_rows.items.len > 0;
+            const sep_row: ?[]u8 = if (need_sep) try self.allocator.dupe(u8, "") else null;
+            errdefer if (sep_row) |row| self.allocator.free(row);
+
             if (delta_rows.len > 0) {
-                if (self.stream_cache.stable_rows.items.len > 0) {
-                    try self.stream_cache.stable_rows.append(self.allocator, try self.allocator.dupe(u8, ""));
-                }
-                try self.stream_cache.stable_rows.ensureUnusedCapacity(self.allocator, delta_rows.len);
-                for (delta_rows) |row| {
-                    self.stream_cache.stable_rows.appendAssumeCapacity(row);
-                }
-                self.allocator.free(delta_rows);
-            } else {
-                self.allocator.free(delta_rows);
+                try self.stream_cache.stable_rows.ensureUnusedCapacity(
+                    self.allocator,
+                    delta_rows.len + @as(usize, if (need_sep) 1 else 0),
+                );
             }
 
             const new_prefix = try self.allocator.dupe(u8, text[0..stable_end]);
+            if (sep_row) |row| {
+                self.stream_cache.stable_rows.appendAssumeCapacity(row);
+            }
+            for (delta_rows) |row| {
+                self.stream_cache.stable_rows.appendAssumeCapacity(row);
+            }
+            self.allocator.free(delta_rows);
+
             if (self.stream_cache.stable_text.len > 0) self.allocator.free(self.stream_cache.stable_text);
             self.stream_cache.stable_text = new_prefix;
         }
@@ -1953,10 +2075,19 @@ pub const App = struct {
             })
         else
             try self.allocator.alloc([]u8, 0);
-        defer codeshape.freeRows(self.allocator, tail_rows);
 
-        const need_sep = self.stream_cache.stable_rows.items.len > 0 and tail_rows.len > 0;
-        const total = self.stream_cache.stable_rows.items.len + (if (need_sep) @as(usize, 1) else 0) + tail_rows.len;
+        return .{
+            .stable_rows = self.stream_cache.stable_rows.items,
+            .tail_rows = tail_rows,
+        };
+    }
+
+    fn formatStreamingProse(self: *App, entry_index: usize, text: []const u8, width: usize) error{OutOfMemory}![][]u8 {
+        const parts = try self.updateStreamCache(entry_index, text, width);
+        defer codeshape.freeRows(self.allocator, parts.tail_rows);
+
+        const need_sep = parts.stable_rows.len > 0 and parts.tail_rows.len > 0;
+        const total = parts.stable_rows.len + (if (need_sep) @as(usize, 1) else 0) + parts.tail_rows.len;
         var out = try self.allocator.alloc([]u8, total);
         var written: usize = 0;
         errdefer {
@@ -1964,7 +2095,7 @@ pub const App = struct {
             self.allocator.free(out);
         }
 
-        for (self.stream_cache.stable_rows.items) |row| {
+        for (parts.stable_rows) |row| {
             out[written] = try self.allocator.dupe(u8, row);
             written += 1;
         }
@@ -1972,7 +2103,7 @@ pub const App = struct {
             out[written] = try self.allocator.dupe(u8, "");
             written += 1;
         }
-        for (tail_rows) |row| {
+        for (parts.tail_rows) |row| {
             out[written] = try self.allocator.dupe(u8, row);
             written += 1;
         }
@@ -2131,7 +2262,19 @@ pub const App = struct {
 
     fn restoreViewportAnchor(self: *App, window: Window, anchor: ViewportAnchor) void {
         self.last_window = window;
+        self.pending_viewport_anchor = null;
         self.prepareLayout(window.cols) catch {};
+        self.applyViewportAnchor(window, anchor);
+    }
+
+    fn flushPendingViewportAnchor(self: *App, width: usize) void {
+        const anchor = self.pending_viewport_anchor orelse return;
+        self.pending_viewport_anchor = null;
+        const win = self.last_window orelse return;
+        self.applyViewportAnchor(.{ .rows = win.rows, .cols = width }, anchor);
+    }
+
+    fn applyViewportAnchor(self: *App, window: Window, anchor: ViewportAnchor) void {
         const layout = self.layoutFor(window);
         const total = self.rendered_rows.items.len;
         const max_scroll = total -| layout.history_rows;
@@ -2314,6 +2457,15 @@ pub const App = struct {
         if (window.rows == 0 or row >= window.rows) return "";
         self.prepareLayout(window.cols) catch {};
         return self.rowTextInFrame(self.frameGeometry(window), row);
+    }
+
+    pub fn hasImage(self: *const App, entry_revision: u64, image_index: usize) bool {
+        for (self.entries.items) |entry| {
+            if (entry.image_revision == entry_revision and image_index < entry.images.len) {
+                return true;
+            }
+        }
+        return false;
     }
 
     pub fn inlineImageAt(self: *const App, geom: FrameGeometry, row: usize) ?InlineImage {
@@ -3362,6 +3514,7 @@ pub const App = struct {
         self.auto_anchor_end = null;
         self.scroll.pinAuto();
         self.stream_cache.reset(self.allocator);
+        self.pending_viewport_anchor = null;
         self.needs_full_layout = true;
         self.version += 1;
     }
@@ -3739,13 +3892,67 @@ pub const App = struct {
         self.entries.items[index].text = owned;
         if (self.entries.items[index].kind == .assistant_reasoning and !self.show_reasoning) return;
         self.version += 1;
+        if (self.tryTruncateStreamingTail(index, owned)) return;
         self.invalidateEntryLayout(index);
+    }
+
+    fn tryTruncateStreamingTail(self: *App, index: usize, text: []const u8) bool {
+        if (self.needs_full_layout) return false;
+        if (!self.stream_cache.active or !self.stream_cache.rendered_in_place) return false;
+        if (self.stream_cache.entry_index != index) return false;
+        if (index + 1 != self.entries.items.len) return false;
+        if (index > self.rendered_entry_count) return false;
+        if (self.entries.items[index].kind != .assistant_prose) return false;
+        if (std.mem.indexOf(u8, text, "[[delegation:") != null) return false;
+        for (self.annotations.items) |annotation| {
+            if (annotation.entry_index == index) return false;
+        }
+        const stable_len = self.stream_cache.stable_text.len;
+        if (stable_len == 0 or stable_len > text.len) return false;
+        if (!std.mem.eql(u8, text[0..stable_len], self.stream_cache.stable_text)) return false;
+        if (codeshape.stableMarkdownPrefixLen(text) < stable_len) return false;
+
+        const first_unstable_row = self.stream_cache.rendered_row_start + self.stream_cache.rendered_stable_count;
+        if (first_unstable_row > self.rendered_rows.items.len) return false;
+
+        self.truncateRenderedRowsFrom(first_unstable_row);
+        if (self.auto_anchor_entry) |anchor_entry| {
+            if (anchor_entry == index) {
+                self.auto_anchor_end = null;
+            }
+        }
+        self.rendered_entry_count = @min(self.rendered_entry_count, index);
+        return true;
     }
 
     fn invalidateEntryLayout(self: *App, index: usize) void {
         if (self.needs_full_layout) return;
-        if (index >= self.rendered_entry_count) return;
+        const has_in_place = self.stream_cache.active and
+            self.stream_cache.rendered_in_place and
+            self.stream_cache.entry_index >= index;
+        if (index >= self.rendered_entry_count and !has_in_place) return;
         self.truncateRenderedFromEntry(index);
+    }
+
+    fn truncateRenderedRowsFrom(self: *App, row_start: usize) void {
+        while (self.rendered_rows.items.len > row_start) {
+            const popped = self.rendered_rows.pop().?;
+            self.allocator.free(popped.text);
+            self.allocator.free(popped.plain);
+        }
+        while (self.rendered_links.items.len > 0) {
+            const last_link = self.rendered_links.items[self.rendered_links.items.len - 1];
+            if (last_link.rendered_row < row_start) break;
+            const popped_link = self.rendered_links.pop().?;
+            popped_link.deinit(self.allocator);
+        }
+        while (self.rendered_file_links.items.len > 0) {
+            const last_link = self.rendered_file_links.items[self.rendered_file_links.items.len - 1];
+            if (last_link.rendered_row < row_start) break;
+            const popped_link = self.rendered_file_links.pop().?;
+            popped_link.deinit(self.allocator);
+        }
+        self.invalidatePendingFilePress();
     }
 
     fn truncateRenderedFromEntry(self: *App, entry_index: usize) void {
@@ -3757,6 +3964,13 @@ pub const App = struct {
             const popped = self.rendered_rows.pop().?;
             self.allocator.free(popped.text);
             self.allocator.free(popped.plain);
+        }
+        if (self.stream_cache.active and self.stream_cache.entry_index >= entry_index) {
+            if (self.stream_cache.entry_index > entry_index) {
+                self.stream_cache.reset(self.allocator);
+            } else {
+                self.stream_cache.rendered_in_place = false;
+            }
         }
         if (self.auto_anchor_entry) |anchor_entry| {
             if (anchor_entry >= entry_index) {
@@ -3786,6 +4000,7 @@ pub const App = struct {
             self.allocator.free(row.plain);
         }
         self.rendered_rows.clearRetainingCapacity();
+        self.stream_cache.rendered_in_place = false;
         for (self.rendered_links.items) |link| link.deinit(self.allocator);
         self.rendered_links.clearRetainingCapacity();
         for (self.rendered_file_links.items) |link| link.deinit(self.allocator);
@@ -3979,17 +4194,22 @@ pub const App = struct {
         };
     }
 
-    fn setWorkRailPreferredWidth(self: *App, window: Window, preferred: ?usize) bool {
+    fn setWorkRailPreferredWidth(self: *App, window: Window, preferred: ?usize, defer_reflow: bool) bool {
         const before_cols = self.workDock(window.cols).cols;
         if (self.rail.preferred_width == preferred) return false;
-        const anchor = self.captureViewportAnchor(window);
+        const anchor = self.pending_viewport_anchor orelse self.captureViewportAnchor(window);
         self.rail.preferred_width = preferred;
         const after_cols = self.workDock(window.cols).cols;
         if (after_cols != before_cols) {
             self.needs_full_layout = true;
         }
         self.work_cue_revision += 1;
-        self.restoreViewportAnchor(window, anchor);
+        if (defer_reflow) {
+            self.last_window = window;
+            self.pending_viewport_anchor = anchor;
+        } else {
+            self.restoreViewportAnchor(window, anchor);
+        }
         return after_cols != before_cols;
     }
 
@@ -7509,6 +7729,7 @@ test "dragging the Work rail divider resizes rail and chat width, enforces bound
     try std.testing.expect(app.handleMouseAt(wide, .drag, 4, 58, 1020));
     try std.testing.expectEqual(@as(?usize, 58), app.rail.preferred_width);
     try std.testing.expectEqual(@as(usize, 58), app.workDock(wide.cols).cols);
+    try app.prepareLayout(wide.cols);
     try std.testing.expectEqual(@as(usize, 73), app.rendered_width);
     for (app.rendered_rows.items) |row| {
         try std.testing.expect(displayWidth(row.plain) <= 73);
@@ -7516,12 +7737,14 @@ test "dragging the Work rail divider resizes rail and chat width, enforces bound
 
     try std.testing.expect(app.handleMouseAt(wide, .drag, 4, 120, 1040));
     try std.testing.expectEqual(@as(usize, 66), app.workDock(wide.cols).cols);
+    try app.prepareLayout(wide.cols);
     try std.testing.expectEqual(@as(usize, 65), app.rendered_width);
     try std.testing.expect(!app.handleMouseAt(wide, .drag, 4, 125, 1050));
 
     try std.testing.expect(app.handleMouseAt(wide, .drag, 4, 4, 1060));
     try std.testing.expectEqual(side_rail.min_width, app.workDock(wide.cols).cols);
     try std.testing.expectEqual(side_rail.Mode.compact, app.workDock(wide.cols).mode);
+    try app.prepareLayout(wide.cols);
     try std.testing.expectEqual(@as(usize, 132 - side_rail.min_width - 1), app.rendered_width);
 
     try std.testing.expect(app.handleMouseAt(wide, .drag, 4, 58, 1080));
@@ -8403,4 +8626,128 @@ test "Work overlay, transcript inspector, and target labels render assistant for
             .home_dir = "/home/ana",
         }),
     );
+}
+
+test "streaming markdown cache does not double-free or corrupt state when new_prefix allocation fails" {
+    const first_doc = "First paragraph.\n\nTail";
+    const grown_doc = "First paragraph.\n\nSecond paragraph.\n\nMore tail";
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var app = App.init(failing.allocator());
+    defer app.deinit();
+
+    const idx = try app.upsertStreamingAssistant(null, first_doc);
+    try app.prepareLayout(40);
+    try std.testing.expect(app.stream_cache.active);
+    const initial_stable_len = app.stream_cache.stable_text.len;
+    const initial_stable_rows = app.stream_cache.stable_rows.items.len;
+    try std.testing.expect(initial_stable_len > 0);
+    try std.testing.expect(initial_stable_rows > 0);
+
+    const new_stable_end = codeshape.stableMarkdownPrefixLen(grown_doc);
+    try std.testing.expect(new_stable_end > initial_stable_len);
+    const delta_text = grown_doc[initial_stable_len..new_stable_end];
+
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const probe_rows = try codeshape.formatProseStyled(counter.allocator(), delta_text, 40, .{
+        .color = app.color,
+        .layout = app.layout_mode,
+        .prose_measure = app.rendered_prose_measure,
+    });
+    const delta_allocs = counter.alloc_index;
+    codeshape.freeRows(counter.allocator(), probe_rows);
+
+    try app.stream_cache.stable_rows.ensureUnusedCapacity(failing.allocator(), 8);
+    _ = try app.upsertStreamingAssistant(idx, grown_doc);
+
+    const expected_fail_index = failing.alloc_index + delta_allocs;
+    failing.fail_index = expected_fail_index;
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try std.testing.expectError(error.OutOfMemory, app.updateStreamCache(idx, grown_doc, 40));
+    try std.testing.expectEqual(expected_fail_index, failing.alloc_index);
+    try std.testing.expectEqual(initial_stable_len, app.stream_cache.stable_text.len);
+    try std.testing.expectEqual(initial_stable_rows, app.stream_cache.stable_rows.items.len);
+
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try app.prepareLayout(40);
+    try std.testing.expectEqual(new_stable_end, app.stream_cache.stable_text.len);
+    try std.testing.expect(app.stream_cache.stable_rows.items.len > initial_stable_rows);
+}
+
+test "streaming prose keeps already-rendered stable rows in place across token deltas" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    const base = "First stable paragraph.\n\nSecond stable paragraph.\n\n";
+    const idx = try app.upsertStreamingAssistant(null, base ++ "tail");
+    try app.prepareLayout(40);
+
+    try std.testing.expect(app.stream_cache.rendered_in_place);
+    const stable_count = app.stream_cache.rendered_stable_count;
+    try std.testing.expect(stable_count >= 3);
+
+    var saved_ptrs = try allocator.alloc([*]const u8, stable_count);
+    defer allocator.free(saved_ptrs);
+    for (0..stable_count) |i| {
+        saved_ptrs[i] = app.rendered_rows.items[i].text.ptr;
+    }
+
+    _ = try app.upsertStreamingAssistant(idx, base ++ "tail growing");
+    try app.prepareLayout(40);
+    for (0..stable_count) |i| {
+        try std.testing.expectEqual(saved_ptrs[i], app.rendered_rows.items[i].text.ptr);
+    }
+
+    _ = try app.upsertStreamingAssistant(idx, base ++ "Third stable paragraph.\n\nNew tail");
+    try app.prepareLayout(40);
+    try std.testing.expect(app.stream_cache.rendered_stable_count > stable_count);
+    for (0..stable_count) |i| {
+        try std.testing.expectEqual(saved_ptrs[i], app.rendered_rows.items[i].text.ptr);
+    }
+}
+
+test "rail divider drag coalesces intermediate reflows until layout prepares at the final width" {
+    const allocator = std.testing.allocator;
+    var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    const job = try store.createJob(.{ .goal = "Keep rail visible" });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+    for (0..30) |i| {
+        const msg = try std.fmt.allocPrint(allocator, "Entry {d}: paragraph text that wraps when the divider drags.", .{i});
+        defer allocator.free(msg);
+        try app.appendEntry(.assistant_prose, msg);
+    }
+
+    const wide: Window = .{ .rows = 16, .cols = 132 };
+    try app.prepareLayout(wide.cols);
+    _ = app.scrollBy(wide, -10);
+    const before_rendered_width = app.rendered_width;
+    const before_anchor = app.capturePreparedViewportAnchor(wide);
+    try std.testing.expect(before_anchor.entry_index != null);
+
+    try std.testing.expect(app.handleMouseAt(wide, .press, 4, 33, 1000));
+    try std.testing.expect(app.handleMouseAt(wide, .drag, 4, 42, 1010));
+    try std.testing.expect(app.handleMouseAt(wide, .drag, 4, 50, 1020));
+    try std.testing.expect(app.handleMouseAt(wide, .drag, 4, 60, 1030));
+
+    try std.testing.expect(app.needs_full_layout);
+    try std.testing.expectEqual(before_rendered_width, app.rendered_width);
+    try std.testing.expect(app.pending_viewport_anchor != null);
+    try std.testing.expectEqual(before_anchor.entry_index, app.pending_viewport_anchor.?.entry_index);
+
+    try app.prepareLayout(wide.cols);
+    try std.testing.expect(!app.needs_full_layout);
+    try std.testing.expectEqual(@as(usize, 132 - 60 - 1), app.rendered_width);
+    try std.testing.expect(app.pending_viewport_anchor == null);
+    const after_anchor = app.capturePreparedViewportAnchor(wide);
+    try std.testing.expectEqual(before_anchor.entry_index, after_anchor.entry_index);
 }

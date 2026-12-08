@@ -214,6 +214,18 @@ pub fn graphemeExtenderTailLen(text: []const u8, start: usize) usize {
     return end - start;
 }
 
+fn isKeycapBase(b: u8) bool {
+    return b == '#' or b == '*' or (b >= '0' and b <= '9');
+}
+
+fn hasKeycapEnclosingMark(ext_bytes: []const u8) bool {
+    const keycap_mark = "\u{20E3}";
+    const vs16 = "\u{FE0F}";
+    if (std.mem.startsWith(u8, ext_bytes, keycap_mark)) return true;
+    return std.mem.startsWith(u8, ext_bytes, vs16) and
+        std.mem.startsWith(u8, ext_bytes[vs16.len..], keycap_mark);
+}
+
 pub fn nextGrapheme(text: []const u8, start: usize) Grapheme {
     const b = text[start];
     if (b < 0x80) {
@@ -221,7 +233,11 @@ pub fn nextGrapheme(text: []const u8, start: usize) Grapheme {
         const next = start + 1;
         if (next < text.len and text[next] >= 0x80) {
             const ext = graphemeExtenderTailLen(text, next);
-            return .{ .len = 1 + ext, .width = base_width };
+            const width: usize = if (isKeycapBase(b) and hasKeycapEnclosingMark(text[next .. next + ext]))
+                2
+            else
+                base_width;
+            return .{ .len = 1 + ext, .width = width };
         }
         return .{ .len = 1, .width = base_width };
     }
@@ -301,7 +317,7 @@ fn scanDisplay(text: []const u8, comptime track_hyperlinks: bool) RowScan {
                 continue;
             }
         }
-        if (byte < 0x80) {
+        if (byte < 0x80 and (index + 1 >= text.len or text[index + 1] < 0x80)) {
             if (byte != 0) result.cols += 1;
             index += 1;
         } else {
@@ -377,15 +393,14 @@ pub fn renderedProseWidth(text: []const u8) usize {
                 continue;
             }
         }
-        if (byte < 0x80 and byte != 0x1b) {
+        if (byte < 0x80 and byte != 0x1b and (index + 1 >= text.len or text[index + 1] < 0x80)) {
             if (byte != 0) cols += 1;
             index += 1;
             continue;
         }
-        const step = utf8SequenceLen(byte);
-        const next = @min(index + step, text.len);
-        cols += displayWidth(text[index..next]);
-        index = next;
+        const grapheme = nextGrapheme(text, index);
+        cols += grapheme.width;
+        index += grapheme.len;
     }
     return cols;
 }
@@ -1561,4 +1576,32 @@ test "measures and wraps whole grapheme clusters for ZWJ emoji, skin tones, flag
     const family_wrap = "a" ++ family ++ "b";
     try std.testing.expectEqualStrings("a", family_wrap[0..nextColumnEnd(family_wrap, 2)]);
     try std.testing.expectEqualStrings("a" ++ family, family_wrap[0..nextColumnEnd(family_wrap, 3)]);
+}
+
+test "measures keycap emoji sequences as 2 cells without widening plain ASCII or non-keycap combining marks" {
+    const keycap_one = "1\u{FE0F}\u{20E3}";
+    const g1 = nextGrapheme(keycap_one, 0);
+    try std.testing.expectEqual(keycap_one.len, g1.len);
+    try std.testing.expectEqual(@as(usize, 2), g1.width);
+    try std.testing.expectEqual(@as(usize, 2), displayWidth(keycap_one));
+    try std.testing.expectEqual(@as(usize, 2), scanDisplayRow(keycap_one).cols);
+    try std.testing.expectEqual(@as(usize, 2), renderedProseWidth(keycap_one));
+
+    const bare_keycap = "#\u{20E3}";
+    const g2 = nextGrapheme(bare_keycap, 0);
+    try std.testing.expectEqual(bare_keycap.len, g2.len);
+    try std.testing.expectEqual(@as(usize, 2), g2.width);
+    try std.testing.expectEqual(@as(usize, 2), displayWidth(bare_keycap));
+
+    const star_keycap = "*\u{FE0F}\u{20E3}";
+    try std.testing.expectEqual(@as(usize, 2), displayWidth(star_keycap));
+
+    const mixed = "ab" ++ keycap_one ++ "cd";
+    try std.testing.expectEqual(@as(usize, 6), displayWidth(mixed));
+    try std.testing.expectEqualStrings("ab", mixed[0..nextColumnEnd(mixed, 3)]);
+    try std.testing.expectEqualStrings("ab" ++ keycap_one, mixed[0..nextColumnEnd(mixed, 4)]);
+
+    const non_keycap = "a\u{20E3}";
+    try std.testing.expectEqual(@as(usize, 1), displayWidth(non_keycap));
+    try std.testing.expectEqual(@as(usize, 1), nextGrapheme(non_keycap, 0).width);
 }

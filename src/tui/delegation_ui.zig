@@ -612,6 +612,13 @@ pub const FinalizedLinkRow = struct {
     plain: []u8,
 };
 
+fn isLinkMarkerAt(text: []const u8, index: usize) bool {
+    return index + 2 < text.len and
+        text[index] == 0xEE and
+        text[index + 1] == 0x80 and
+        text[index + 2] >= 0x80 and text[index + 2] <= 0x83;
+}
+
 pub fn finalizeLinkRow(
     allocator: Allocator,
     styled_in: []const u8,
@@ -672,12 +679,17 @@ pub fn finalizeLinkRow(
             pi += unavail_end_bytes.len;
             continue;
         }
-        const seq = codeshape.utf8SequenceLen(plain_in[pi]);
-        const end = @min(pi + seq, plain_in.len);
-        const w = codeshape.displayWidth(plain_in[pi..end]);
-        try out_plain.appendSlice(allocator, plain_in[pi..end]);
-        col += w;
-        pi = end;
+        var seg_end = pi + 1;
+        while (seg_end < plain_in.len and !isLinkMarkerAt(plain_in, seg_end)) {
+            seg_end += 1;
+        }
+        while (pi < seg_end) {
+            const g = codeshape.nextGrapheme(plain_in[0..seg_end], pi);
+            const end = pi + g.len;
+            try out_plain.appendSlice(allocator, plain_in[pi..end]);
+            col += g.width;
+            pi = end;
+        }
     }
 
     if (span_occ_for_plain) |occ_idx| {
@@ -2779,6 +2791,7 @@ const InputLineLayout = struct {
 fn inputLine(allocator: Allocator, label: []const u8, text: []const u8, raw_cursor: usize, cols: usize) Allocator.Error!InputLineLayout {
     const safe_cols = @max(cols, 1);
     const prefix = try padOrClipRow(allocator, label, safe_cols -| @min(safe_cols / 3, 14) -| 1);
+    defer allocator.free(prefix);
     const prefix_width = codeshape.displayWidth(prefix);
     const available = @max(@as(usize, 1), safe_cols -| prefix_width -| 1);
     const cursor = @min(raw_cursor, text.len);
@@ -2786,20 +2799,18 @@ fn inputLine(allocator: Allocator, label: []const u8, text: []const u8, raw_curs
     var start: usize = 0;
     var cursor_width = codeshape.displayWidth(text[0..cursor]);
     while (start < cursor and cursor_width > available) {
-        const end = @min(cursor, start + codeshape.utf8SequenceLen(text[start]));
-        cursor_width -|= codeshape.displayWidth(text[start..end]);
-        start = end;
+        const g = codeshape.nextGrapheme(text[0..cursor], start);
+        cursor_width -|= g.width;
+        start += g.len;
     }
 
     var slice_end = start;
     var visible_width: usize = 0;
     while (slice_end < text.len) {
-        const step = codeshape.utf8SequenceLen(text[slice_end]);
-        const next_end = @min(text.len, slice_end + step);
-        const w = codeshape.displayWidth(text[slice_end..next_end]);
-        if (visible_width + w > available) break;
-        visible_width += w;
-        slice_end = next_end;
+        const g = codeshape.nextGrapheme(text, slice_end);
+        if (visible_width + g.width > available) break;
+        visible_width += g.width;
+        slice_end += g.len;
     }
 
     const line = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, text[start..slice_end] });
@@ -4514,4 +4525,69 @@ test "TranscriptPeek opens finished tasks at top, running tasks at bottom, and w
                 std.mem.indexOf(u8, wake_overlay.rows[hit_row], compact_label) != null);
         }
     }
+}
+
+test "delegation link hit region aligns with rendered cells after a ZWJ emoji" {
+    const allocator = std.testing.allocator;
+    const emoji = "\u{1F469}\u{200D}\u{1F4BB}";
+    const label = "Check build";
+    const row_with_markers = emoji ++ link_start_bytes ++ label ++ link_end_bytes ++ "!";
+
+    const occurrences = [_]RefOccurrence{.{
+        .occurrence_index = 0,
+        .delegation_id = @constCast("dlg_42"),
+    }};
+    var active_occ: ?usize = null;
+    var next_occ: usize = 0;
+    var active_unavail = false;
+    var links: std.ArrayList(RenderedLinkSpan) = .empty;
+    defer {
+        for (links.items) |span| span.deinit(allocator);
+        links.deinit(allocator);
+    }
+
+    const finalized = try finalizeLinkRow(
+        allocator,
+        row_with_markers,
+        row_with_markers,
+        0,
+        3,
+        &occurrences,
+        &active_occ,
+        &next_occ,
+        &active_unavail,
+        null,
+        false,
+        &links,
+    );
+    defer allocator.free(finalized.text);
+    defer allocator.free(finalized.plain);
+
+    try std.testing.expectEqualStrings(emoji ++ label ++ "!", finalized.plain);
+    try std.testing.expectEqual(@as(usize, 1), links.items.len);
+    const span = links.items[0];
+    const first_cell: usize = 2;
+    const last_cell: usize = first_cell + label.len - 1;
+    try std.testing.expectEqual(first_cell, span.start_col);
+    try std.testing.expectEqual(last_cell + 1, span.end_col);
+    try std.testing.expect(!span.contains(3, first_cell - 1));
+    try std.testing.expect(span.contains(3, first_cell));
+    try std.testing.expect(span.contains(3, last_cell));
+    try std.testing.expect(!span.contains(3, last_cell + 1));
+}
+
+test "inputLine windows and aligns cursor on whole ZWJ emoji graphemes" {
+    const allocator = std.testing.allocator;
+    const emoji = "\u{1F469}\u{200D}\u{1F4BB}";
+    const draft = emoji ++ "abcde";
+
+    const scrolled = try inputLine(allocator, "A: ", draft, draft.len, 9);
+    defer allocator.free(scrolled.text);
+    try std.testing.expectEqualStrings("A: abcde", scrolled.text);
+    try std.testing.expectEqual(@as(usize, 3 + 5 + 1), scrolled.cursor_col);
+
+    const clipped = try inputLine(allocator, "A: ", draft, emoji.len, 9);
+    defer allocator.free(clipped.text);
+    try std.testing.expectEqualStrings("A: " ++ emoji ++ "abc", clipped.text);
+    try std.testing.expectEqual(@as(usize, 3 + 2 + 1), clipped.cursor_col);
 }

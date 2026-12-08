@@ -47,6 +47,14 @@ pub fn appendPng(out: *std.ArrayList(u8), allocator: std.mem.Allocator, id: u32,
     }
 }
 
+pub fn appendPlace(out: *std.ArrayList(u8), allocator: std.mem.Allocator, id: u32, size: Size) error{OutOfMemory}!void {
+    try out.print(allocator, "\x1b_Ga=p,q=2,i={d},c={d},r={d},C=1\x1b\\", .{ id, size.cols, size.rows });
+}
+
+pub fn appendDeletePlacement(out: *std.ArrayList(u8), allocator: std.mem.Allocator, id: u32) error{OutOfMemory}!void {
+    try out.print(allocator, "\x1b_Ga=d,d=i,i={d},q=2\x1b\\", .{id});
+}
+
 pub fn appendDelete(out: *std.ArrayList(u8), allocator: std.mem.Allocator, id: u32) error{OutOfMemory}!void {
     try out.print(allocator, "\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{id});
 }
@@ -64,4 +72,17 @@ test "Kitty uploads base64 in independently bounded APC chunks" {
     try std.testing.expectEqual(@as(usize, 4096), first.len - first_header.len);
     try std.testing.expectEqualStrings("\x1b_Gm=0;YWFh", chunks.next().?);
     try std.testing.expectEqualStrings("", chunks.next().?);
+}
+
+test "Kitty places existing images and deletes placements without freeing uploaded data" {
+    const allocator = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try appendDeletePlacement(&out, allocator, 42);
+    try appendPlace(&out, allocator, 42, .{ .cols = 10, .rows = 4 });
+    try appendDelete(&out, allocator, 42);
+    try std.testing.expectEqualStrings(
+        "\x1b_Ga=d,d=i,i=42,q=2\x1b\\\x1b_Ga=p,q=2,i=42,c=10,r=4,C=1\x1b\\\x1b_Ga=d,d=I,i=42,q=2\x1b\\",
+        out.items,
+    );
 }
