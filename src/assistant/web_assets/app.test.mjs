@@ -1187,3 +1187,1132 @@ test("Transcript pagination, surface presence, metadata_update, remote resolutio
   assert.equal(pwa.matchSlashCommands("hello /model", 12), null);
   assert.equal(pwa.matchSlashCommands("/model\nline2", 6), null);
 });
+
+
+/* =========================================================================
+ * 7. ASTRA QA P1 REGRESSION SUITE (10 P1 FIXES + HANDOFF COPY POLISH)
+ * ========================================================================= */
+function createAppTestHarness(opts = {}) {
+  const fetchHandler = opts.fetch || (async () => ({ ok: true, status: 200, async json() { return {}; } }));
+  const sentOps = [];
+  let wsConnected = opts.wsConnected !== false;
+
+  const decodeEntities = (s) =>
+    String(s || "")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&");
+
+  const VOID_TAGS = new Set(["input", "br", "hr", "img", "meta", "link"]);
+
+  function createClassList(el) {
+    const getSet = () => new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+    const save = (set) => { el.className = Array.from(set).join(" "); };
+    return {
+      add(...cls) { const s = getSet(); for (const c of cls) if (c) s.add(c); save(s); },
+      remove(...cls) { const s = getSet(); for (const c of cls) s.delete(c); save(s); },
+      contains(c) { return getSet().has(c); },
+      toggle(c, force) {
+        const s = getSet();
+        const next = typeof force === "boolean" ? force : !s.has(c);
+        if (next) s.add(c); else s.delete(c);
+        save(s);
+        return next;
+      }
+    };
+  }
+
+  function matchSingleSelector(el, sel) {
+    let s = sel.trim();
+    if (!s || !el || el.nodeType !== 1) return false;
+    const tagMatch = /^([a-z][a-z0-9-]*)/i.exec(s);
+    if (tagMatch) {
+      if (el.tagName.toLowerCase() !== tagMatch[1].toLowerCase()) return false;
+      s = s.slice(tagMatch[0].length);
+    }
+    const idMatch = /#([a-zA-Z0-9_-]+)/g;
+    let m;
+    while ((m = idMatch.exec(s))) {
+      if (el.id !== m[1]) return false;
+    }
+    s = s.replace(/#[a-zA-Z0-9_-]+/g, "");
+    const attrRe = /\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g;
+    while ((m = attrRe.exec(s))) {
+      const attrName = m[1];
+      const expected = m[2] != null ? m[2] : (m[3] != null ? m[3] : m[4]);
+      const actual = el.getAttribute(attrName);
+      if (expected == null) {
+        if (actual == null) return false;
+      } else {
+        const unescaped = expected.replace(/\\(.)/g, "$1");
+        if (actual !== unescaped) return false;
+      }
+    }
+    s = s.replace(attrRe, "");
+    const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+    while ((m = clsRe.exec(s))) {
+      if (!el.classList.contains(m[1])) return false;
+    }
+    return true;
+  }
+
+  function matchesSelector(el, selector) {
+    return String(selector || "").split(",").some((part) => {
+      const tokens = (part.trim().match(/(?:[^\s\[]|\[[^\]]*\])+/g) || []).filter(Boolean);
+      if (tokens.length === 0) return false;
+      if (!matchSingleSelector(el, tokens[tokens.length - 1])) return false;
+      let cur = el.parentNode;
+      for (let i = tokens.length - 2; i >= 0; i--) {
+        while (cur && !matchSingleSelector(cur, tokens[i])) cur = cur.parentNode;
+        if (!cur) return false;
+        cur = cur.parentNode;
+      }
+      return true;
+    });
+  }
+
+  const byId = new Map();
+  let activeElement = null;
+
+  function parseHtmlInto(parent, html) {
+    parent.children = [];
+    parent._nodes = [];
+    parent._text = "";
+    const raw = String(html || "");
+    const stack = [parent];
+    const tokenRe = /<\/?([a-z][a-z0-9-]*)([^>]*)>|([^<]+)/gi;
+    let m;
+    while ((m = tokenRe.exec(raw))) {
+      const cur = stack[stack.length - 1];
+      if (m[3] != null) {
+        const txt = decodeEntities(m[3]);
+        cur._text = (cur._text || "") + txt;
+        cur._nodes.push(txt);
+        continue;
+      }
+      const isClose = m[0].startsWith("</");
+      const tag = m[1].toLowerCase();
+      if (isClose) {
+        for (let i = stack.length - 1; i >= 1; i--) {
+          if (stack[i].tagName.toLowerCase() === tag) {
+            stack.length = i;
+            break;
+          }
+        }
+        continue;
+      }
+      const attrStr = m[2] || "";
+      const selfClosing = attrStr.trim().endsWith("/") || VOID_TAGS.has(tag);
+      const child = makeEl(tag);
+      const attrRe = /([a-zA-Z0-9_:-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\s"'>/]+)))?/g;
+      let am;
+      while ((am = attrRe.exec(attrStr))) {
+        const k = am[1];
+        if (k === "/") continue;
+        const v = am[2] != null ? decodeEntities(am[2]) : (am[3] != null ? decodeEntities(am[3]) : (am[4] != null ? decodeEntities(am[4]) : ""));
+        child.setAttribute(k, v);
+      }
+      cur.appendChild(child);
+      if (!selfClosing) stack.push(child);
+    }
+  }
+
+  function makeEl(tag, id) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      nodeType: 1,
+      tagName: String(tag || "div").toUpperCase(),
+      parentNode: null,
+      children: [],
+      _nodes: [],
+      style: {},
+      disabled: false,
+      _value: "",
+      _text: "",
+      _rawInnerHtml: "",
+      scrollHeight: 400,
+      scrollTop: 0,
+      clientHeight: 400,
+      get id() { return attrs.get("id") || ""; },
+      set id(v) {
+        const old = attrs.get("id");
+        if (old && byId.get(old) === el) byId.delete(old);
+        if (v) { attrs.set("id", String(v)); byId.set(String(v), el); }
+        else attrs.delete("id");
+      },
+      get className() { return attrs.get("class") || ""; },
+      set className(v) { attrs.set("class", String(v || "")); },
+      get value() { return this._value; },
+      set value(v) { this._value = String(v == null ? "" : v); },
+      get name() { return attrs.get("name") || ""; },
+      set name(v) { attrs.set("name", String(v || "")); },
+      get type() { return attrs.get("type") || ""; },
+      set type(v) { attrs.set("type", String(v || "")); },
+      get placeholder() { return attrs.get("placeholder") || ""; },
+      set placeholder(v) { attrs.set("placeholder", String(v || "")); },
+      get autocomplete() { return attrs.get("autocomplete") || ""; },
+      set autocomplete(v) { attrs.set("autocomplete", String(v || "")); },
+      get firstElementChild() { return this.children[0] || null; },
+      get nextElementSibling() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.children.indexOf(this);
+        return idx >= 0 ? (this.parentNode.children[idx + 1] || null) : null;
+      },
+      get textContent() {
+        if (this._nodes && this._nodes.length > 0) {
+          return this._nodes.map((n) => (typeof n === "string" ? n : n.textContent)).join("");
+        }
+        if (this.children.length === 0) return this._text || "";
+        return (this._text || "") + this.children.map((c) => c.textContent).join("");
+      },
+      set textContent(v) {
+        this.children = [];
+        this._text = String(v == null ? "" : v);
+        this._nodes = this._text ? [this._text] : [];
+        this._rawInnerHtml = this._text;
+      },
+      get innerHTML() { return this._rawInnerHtml; },
+      set innerHTML(val) {
+        this._rawInnerHtml = String(val == null ? "" : val);
+        parseHtmlInto(this, this._rawInnerHtml);
+      },
+      getAttribute(k) {
+        if (k === "value" && this.tagName === "INPUT") return this._value;
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      setAttribute(k, v) {
+        const str = String(v == null ? "" : v);
+        if (k === "id") { this.id = str; return; }
+        if (k === "class") { attrs.set("class", str); return; }
+        if (k === "value" && this.tagName === "INPUT") { this._value = str; }
+        if (k === "disabled") { this.disabled = true; }
+        attrs.set(k, str);
+      },
+      removeAttribute(k) {
+        if (k === "id") { this.id = ""; return; }
+        if (k === "disabled") this.disabled = false;
+        attrs.delete(k);
+      },
+      appendChild(child) {
+        if (child.parentNode && child.parentNode.children) {
+          const idx = child.parentNode.children.indexOf(child);
+          if (idx >= 0) child.parentNode.children.splice(idx, 1);
+          const nIdx = child.parentNode._nodes.indexOf(child);
+          if (nIdx >= 0) child.parentNode._nodes.splice(nIdx, 1);
+        }
+        child.parentNode = this;
+        this.children.push(child);
+        this._nodes.push(child);
+        return child;
+      },
+      insertBefore(child, ref) {
+        if (child.parentNode && child.parentNode.children) {
+          const oldIdx = child.parentNode.children.indexOf(child);
+          if (oldIdx >= 0) child.parentNode.children.splice(oldIdx, 1);
+          const oldN = child.parentNode._nodes.indexOf(child);
+          if (oldN >= 0) child.parentNode._nodes.splice(oldN, 1);
+        }
+        child.parentNode = this;
+        if (!ref) {
+          this.children.push(child);
+          this._nodes.push(child);
+        } else {
+          const idx = this.children.indexOf(ref);
+          if (idx >= 0) this.children.splice(idx, 0, child);
+          else this.children.push(child);
+          const nIdx = this._nodes.indexOf(ref);
+          if (nIdx >= 0) this._nodes.splice(nIdx, 0, child);
+          else this._nodes.push(child);
+        }
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) {
+          this.children.splice(idx, 1);
+          child.parentNode = null;
+        }
+        const nIdx = this._nodes.indexOf(child);
+        if (nIdx >= 0) this._nodes.splice(nIdx, 1);
+        return child;
+      },
+      remove() {
+        if (this.parentNode) this.parentNode.removeChild(this);
+        if (activeElement === this) activeElement = null;
+      },
+      replaceWith(next) {
+        if (!this.parentNode) return;
+        this.parentNode.insertBefore(next, this);
+        this.remove();
+      },
+      contains(node) {
+        let cur = node;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      matches(sel) { return matchesSelector(this, sel); },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (matchesSelector(cur, sel)) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const c of node.children) {
+            if (matchesSelector(c, sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatchEvent(ev) {
+        const event = Object.assign({
+          target: this,
+          currentTarget: this,
+          defaultPrevented: false,
+          _stopped: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() { this._stopped = true; }
+        }, ev);
+        let cur = this;
+        while (cur && !event._stopped) {
+          event.currentTarget = cur;
+          const list = cur._listeners.get(event.type) || [];
+          for (const fn of list) fn.call(cur, event);
+          cur = cur.parentNode;
+        }
+        return event;
+      },
+      focus() { activeElement = this; },
+      scrollTo(optsOrX, y) {
+        if (optsOrX && typeof optsOrX === "object" && typeof optsOrX.top === "number") {
+          this.scrollTop = optsOrX.top;
+        } else if (typeof y === "number") {
+          this.scrollTop = y;
+        }
+      },
+      _listeners: listeners
+    };
+    el.classList = createClassList(el);
+    if (id) el.id = id;
+    return el;
+  }
+
+  const root = makeEl("div", "app");
+  const ids = [
+    ["div", "mainPane"],
+    ["div", "stream"],
+    ["div", "streamInner"],
+    ["div", "composerDock"],
+    ["textarea", "composerInput"],
+    ["button", "sendBtn"],
+    ["div", "failedQueueDock"],
+    ["div", "workDashboard"],
+    ["button", "wdTabNow"],
+    ["button", "wdTabRecent"],
+    ["span", "wdTabNowCount"],
+    ["span", "wdTabRecentCount"],
+    ["input", "wdSearchInput"],
+    ["div", "wdSpaceBar"],
+    ["div", "wdSplit"],
+    ["div", "wdListPane"],
+    ["div", "wdDetailPane"],
+    ["div", "reviewBackdrop"],
+    ["div", "reviewTabs"],
+    ["div", "reviewStage"],
+    ["div", "reviewFooter"],
+    ["span", "reviewAttachedCount"],
+    ["span", "reviewDraftHint"],
+    ["button", "reviewApproveBtn"],
+    ["div", "toast"],
+    ["span", "headerTitle"],
+    ["span", "headerMeta"],
+    ["button", "jumpLatestBtn"]
+  ];
+  for (const [tag, id] of ids) {
+    const el = makeEl(tag, id);
+    if (id === "streamInner") byId.get("stream").appendChild(el);
+    else if (id === "wdListPane" || id === "wdDetailPane") byId.get("wdSplit").appendChild(el);
+    else if (id === "wdSplit" || id === "wdSpaceBar") byId.get("workDashboard").appendChild(el);
+    else if (id === "reviewTabs" || id === "reviewStage" || id === "reviewFooter") byId.get("reviewBackdrop").appendChild(el);
+    else if (id === "reviewApproveBtn" || id === "reviewAttachedCount" || id === "reviewDraftHint") byId.get("reviewFooter").appendChild(el);
+    else root.appendChild(el);
+  }
+
+  const doc = {
+    body: root,
+    documentElement: makeEl("html"),
+    get activeElement() { return activeElement; },
+    getElementById(id) { return byId.get(id) || null; },
+    createElement(tag) { return makeEl(tag); },
+    querySelector(sel) { return root.querySelector(sel); },
+    querySelectorAll(sel) { return root.querySelectorAll(sel); },
+    addEventListener() {}
+  };
+
+  const storage = new Map();
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: { protocol: "https:", host: "example.test", pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    localStorage: {
+      getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+      setItem(k, v) { storage.set(k, String(v)); },
+      removeItem(k) { storage.delete(k); }
+    },
+    fetch: fetchHandler,
+    setTimeout(fn) { return 1; },
+    clearTimeout() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+    addEventListener() {}
+  };
+
+  const app = pwa.createApp(win, doc);
+  app._setSocketForTest({
+    get readyState() { return wsConnected ? 1 : 3; },
+    send(raw) { sentOps.push(JSON.parse(raw)); }
+  });
+  app.bindEvents();
+
+  return {
+    app,
+    doc,
+    win,
+    sentOps,
+    setWsConnected(v) { wsConnected = v; }
+  };
+}
+
+test("P1 #1: #failedQueueDock Retry sends failed text+attachments with reuseSubmissionId, preserves composer draft, and restores on disconnect", () => {
+  const { app, doc, sentOps, setWsConnected } = createAppTestHarness();
+  const composer = doc.getElementById("composerInput");
+  composer.value = "Current unsent draft in composer";
+  pwa.setLocalDraft(app.store, composer.value, composer.value.length);
+
+  const att = [{ id: "att_1", name: "trace.log", mime: "text/plain", size: 42 }];
+  app.store.failedSubmissions.push({
+    submission_id: "sub_failed_42",
+    text: "Original failed message",
+    attachments: att,
+    code: "disconnected",
+    status: "delivery_unknown",
+    message: "Delivery unknown"
+  });
+  app.renderFailedQueueDock();
+
+  // First click while offline -> failed record must be preserved (not dropped) and composer untouched
+  setWsConnected(false);
+  const dock = doc.getElementById("failedQueueDock");
+  let retryBtn = dock.querySelector('[data-action="retry-failed"]');
+  assert.ok(retryBtn, "dock retry button should render");
+  retryBtn.dispatchEvent({ type: "click" });
+
+  assert.equal(sentOps.length, 0);
+  assert.equal(app.store.failedSubmissions.length, 1, "failed record must remain when retry send fails");
+  assert.equal(app.store.failedSubmissions[0].submission_id, "sub_failed_42");
+  assert.equal(app.store.failedSubmissions[0].text, "Original failed message");
+  assert.equal(composer.value, "Current unsent draft in composer");
+  assert.equal(app.store.draft.text, "Current unsent draft in composer");
+
+  // Reconnect and click Retry in dock -> must send original failed text + attachments + reuseSubmissionId
+  setWsConnected(true);
+  retryBtn = dock.querySelector('[data-action="retry-failed"]');
+  retryBtn.dispatchEvent({ type: "click" });
+
+  assert.equal(sentOps.length, 1);
+  assert.equal(sentOps[0].op, "submit");
+  assert.equal(sentOps[0].submission_id, "sub_failed_42");
+  assert.equal(sentOps[0].text, "Original failed message");
+  assert.deepEqual(sentOps[0].attachments, att);
+  assert.equal(app.store.failedSubmissions.length, 0, "failed record clears once sent");
+  assert.equal(composer.value, "Current unsent draft in composer", "composer input must stay untouched");
+  assert.equal(app.store.draft.text, "Current unsent draft in composer", "store draft must stay untouched");
+});
+
+test("P1 #2: Dashboard detail 503 does not loop GETs, leaves summary visible with Retry button, and only retries on click or rev bump", async () => {
+  const fetchUrls = [];
+  let statusToReturn = 503;
+  const { app, doc } = createAppTestHarness({
+    fetch: async (url) => {
+      fetchUrls.push(url);
+      if (statusToReturn === 503) {
+        return { ok: false, status: 503, async json() { return { error: "unavailable" }; } };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            delegation: {
+              id: "dlg_503",
+              title: "Warm cache",
+              state: "running",
+              rev: 1,
+              goal: "Full goal loaded after retry",
+              events: [{ event_index: 0, kind: "progress", text: "Recovered" }]
+            }
+          };
+        }
+      };
+    }
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: {
+      jobs: [
+        { id: "dlg_503", title: "Warm cache", state: "running", rev: 1, progress: "Summary still visible" },
+        { id: "dlg_other", title: "Other job", state: "running", rev: 1 }
+      ]
+    }
+  });
+
+  app.openWorkDashboard({ selectedId: "dlg_503" });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(fetchUrls.length, 1, "503 must not trigger infinite GET loop");
+  const detailPane = doc.getElementById("wdDetailPane");
+  assert.ok(detailPane.textContent.includes("Warm cache"), "summary title must stay visible on 503");
+  assert.ok(detailPane.textContent.includes("Summary still visible"), "summary update must stay visible on 503");
+  const retryBtn = detailPane.querySelector('[data-action="wd-retry-detail"]');
+  assert.ok(retryBtn, "explicit Retry button must render after 503");
+
+  // Unrelated work update at same rev must NOT refetch dlg_503
+  app.handleIncomingEvent({
+    type: "work_update",
+    seq: 2,
+    jobs: [
+      { id: "dlg_503", title: "Warm cache", state: "running", rev: 1, progress: "Summary still visible" },
+      { id: "dlg_other", title: "Other job", state: "running", rev: 2, progress: "Moved ahead" }
+    ]
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchUrls.length, 1, "unrelated work update must not re-trigger 503 fetch");
+
+  // Explicit Retry button fetches once and succeeds
+  statusToReturn = 200;
+  retryBtn.dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchUrls.length, 2, "explicit Retry should perform one new GET");
+  assert.equal(detailPane.querySelector('[data-action="wd-retry-detail"]'), null, "error banner clears after successful retry");
+  assert.ok(detailPane.textContent.includes("Full goal loaded after retry"));
+});
+
+test("P1 #3: Unrelated work update keeps dashboard reply input node & focus intact and persists drafts per delegation ID", async () => {
+  let postOk = false;
+  const { app, doc } = createAppTestHarness({
+    fetch: async (url, init) => {
+      if (init && init.method === "POST") {
+        return { ok: postOk, status: postOk ? 200 : 500, async json() { return { ok: postOk }; } };
+      }
+      const id = url.split("/").pop();
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { delegation: { id, title: "Job " + id, state: "running", rev: 1, events: [] } };
+        }
+      };
+    }
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: {
+      jobs: [
+        { id: "dlg_1", title: "Job dlg_1", state: "running", rev: 1 },
+        { id: "dlg_2", title: "Job dlg_2", state: "running", rev: 1 }
+      ]
+    }
+  });
+
+  app.openWorkDashboard({ selectedId: "dlg_1" });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const detailPane = doc.getElementById("wdDetailPane");
+  const inputBefore = detailPane.querySelector(".wd-inline-input");
+  assert.ok(inputBefore, "inline reply input should exist");
+  inputBefore.focus();
+  inputBefore.value = "Keep optimizing batch size";
+  inputBefore.dispatchEvent({ type: "input" });
+
+  // Unrelated work update for dlg_2 arrives
+  app.handleIncomingEvent({
+    type: "work_update",
+    seq: 2,
+    jobs: [
+      { id: "dlg_1", title: "Job dlg_1", state: "running", rev: 1 },
+      { id: "dlg_2", title: "Job dlg_2", state: "running", rev: 2, progress: "Step 2" }
+    ]
+  });
+
+  const inputAfter = detailPane.querySelector(".wd-inline-input");
+  assert.strictEqual(inputAfter, inputBefore, "reply input DOM node must stay identical across unrelated work updates");
+  assert.strictEqual(doc.activeElement, inputBefore, "focus must remain on reply input");
+  assert.equal(inputAfter.value, "Keep optimizing batch size");
+
+  // Switch to dlg_2 and back to dlg_1 -> per-delegation draft restored
+  const row2 = doc.getElementById("wdListPane").querySelector('[data-action="wd-select"][data-delegation-id="dlg_2"]');
+  row2.dispatchEvent({ type: "click" });
+  const row1 = doc.getElementById("wdListPane").querySelector('[data-action="wd-select"][data-delegation-id="dlg_1"]');
+  row1.dispatchEvent({ type: "click" });
+  const restoredInput = detailPane.querySelector(".wd-inline-input");
+  assert.equal(restoredInput.value, "Keep optimizing batch size", "draft must persist keyed by delegation ID");
+
+  // Failed submit must NOT clear the draft
+  const form = detailPane.querySelector('form[data-action="wd-inline-submit"]');
+  form.dispatchEvent({ type: "submit" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(restoredInput.value, "Keep optimizing batch size", "failed submit must keep draft");
+  assert.equal(app.store.wdReplyDrafts.get("dlg_1"), "Keep optimizing batch size");
+
+  // Confirmed submit clears draft and input
+  postOk = true;
+  form.dispatchEvent({ type: "submit" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(restoredInput.value, "", "confirmed submit clears input");
+  assert.equal(app.store.wdReplyDrafts.has("dlg_1"), false, "confirmed submit clears stored draft");
+});
+
+test("P1 #4: Dashboard Approve and quick choices send visible dashboard decision note instead of hidden approval input", async () => {
+  const posts = [];
+  const { app, doc } = createAppTestHarness({
+    fetch: async (url, init) => {
+      if (init && init.method === "POST") {
+        posts.push({ url, body: JSON.parse(init.body) });
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
+      const id = url.split("/").pop();
+      const isChoice = id === "dlg_choice";
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            delegation: {
+              id,
+              title: id,
+              state: "needs_you",
+              rev: 3,
+              guard: { rev: 3, decision_seq: 9, state: "needs_you" },
+              question: {
+                prompt: "Approve?",
+                choices: isChoice ? ["Ship now", "Hold"] : []
+              }
+            }
+          };
+        }
+      };
+    }
+  });
+
+  // Put a decoy hidden [data-approval-note] inside #streamInner
+  const decoy = doc.createElement("textarea");
+  decoy.setAttribute("data-approval-note", "dlg_approve");
+  decoy.value = "HIDDEN STALE NOTE";
+  doc.getElementById("streamInner").appendChild(decoy);
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: {
+      jobs: [
+        { id: "dlg_approve", title: "Approve job", state: "needs_you", rev: 3 },
+        { id: "dlg_choice", title: "Choice job", state: "needs_you", rev: 3, question_choices: ["Ship now", "Hold"] }
+      ]
+    }
+  });
+
+  // 1) Dashboard Approve button
+  app.openWorkDashboard({ selectedId: "dlg_approve" });
+  await new Promise((r) => setTimeout(r, 10));
+  const detailPane = doc.getElementById("wdDetailPane");
+  const approveInput = detailPane.querySelector(".wd-inline-input");
+  approveInput.value = "Looks good after staging check";
+  approveInput.dispatchEvent({ type: "input" });
+  detailPane.querySelector('[data-action="wd-approve"]').dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, "/api/approve");
+  assert.equal(posts[0].body.note, "Looks good after staging check");
+  assert.equal(posts[0].body.answer, "approve: Looks good after staging check");
+  assert.equal(posts[0].body.rev, 3);
+  assert.equal(posts[0].body.decision_seq, 9);
+
+  // 2) Dashboard quick choice button
+  doc.getElementById("wdListPane").querySelector('[data-action="wd-select"][data-delegation-id="dlg_choice"]').dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 10));
+  const choiceInput = detailPane.querySelector(".wd-inline-input");
+  choiceInput.value = "Deploy to canary first";
+  choiceInput.dispatchEvent({ type: "input" });
+  detailPane.querySelector('[data-action="wd-choice"][data-decision="Ship now"]').dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].url, "/api/approve");
+  assert.equal(posts[1].body.decision, "Ship now");
+  assert.equal(posts[1].body.note, "Deploy to canary first");
+  assert.equal(posts[1].body.answer, "Ship now: Deploy to canary first");
+});
+
+test("P1 #5: Remotely resolved decision immediately suppresses dashboard decision buttons, refetches detail, and guards stale actions", async () => {
+  const requests = [];
+  let resolveSecondGet = null;
+  let getCount = 0;
+
+  const { app, doc } = createAppTestHarness({
+    fetch: async (url, init) => {
+      requests.push({ method: (init && init.method) || "GET", url });
+      if (init && init.method === "POST") {
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
+      getCount += 1;
+      if (getCount === 1) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              delegation: {
+                id: "dlg_remote",
+                title: "Remote approval",
+                state: "needs_you",
+                rev: 1,
+                guard: { rev: 1, decision_seq: 2, state: "needs_you" },
+                question: { prompt: "Proceed?", choices: ["Yes", "No"] }
+              }
+            };
+          }
+        };
+      }
+      return await new Promise((resolve) => {
+        resolveSecondGet = () =>
+          resolve({
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                delegation: {
+                  id: "dlg_remote",
+                  title: "Remote approval",
+                  state: "running",
+                  rev: 2,
+                  guard: { rev: 2, state: "running" },
+                  progress: "Continuing remotely"
+                }
+              };
+            }
+          });
+      });
+    }
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: {
+      jobs: [{ id: "dlg_remote", title: "Remote approval", state: "needs_you", rev: 1 }]
+    }
+  });
+  app.openWorkDashboard({ selectedId: "dlg_remote" });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const detailPane = doc.getElementById("wdDetailPane");
+  const staleChoiceBtn = detailPane.querySelector('[data-action="wd-choice"]');
+  assert.ok(staleChoiceBtn, "quick choices should render while needs_you");
+
+  // Remote surface resolves dlg_remote -> rev bumps 1 -> 2, state -> running
+  app.handleIncomingEvent({
+    type: "work_update",
+    seq: 2,
+    jobs: [{ id: "dlg_remote", title: "Remote approval", state: "running", rev: 2, progress: "Continuing remotely" }],
+    resolution: { delegation_id: "dlg_remote", action: "approved", surface_kind: "tui", client_id: "tui_other" }
+  });
+
+  // BEFORE the refetch even completes, obsolete buttons must be gone immediately
+  assert.equal(detailPane.querySelector('[data-action="wd-approve"]'), null, "Approve button must be suppressed immediately");
+  assert.equal(detailPane.querySelector('[data-action="wd-choice"]'), null, "Quick choices must be suppressed immediately");
+  assert.equal(detailPane.querySelector('form[data-action="wd-inline-submit"]').getAttribute("data-mode"), "steer");
+  assert.equal(getCount, 2, "dashboard must refetch detail when selected delegation updates");
+
+  // Clicking a detached/stale decision button from rev 1 must be guarded and NOT POST /api/approve
+  const postCountBefore = requests.filter((r) => r.method === "POST").length;
+  detailPane.appendChild(staleChoiceBtn);
+  staleChoiceBtn.dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(requests.filter((r) => r.method === "POST").length, postCountBefore, "stale rev decision must be blocked");
+
+  if (resolveSecondGet) resolveSecondGet();
+  await new Promise((r) => setTimeout(r, 10));
+});
+
+test("P1 #6: Dashboard Mark Done posts to /api/done with { id, client_id, rev } matching the thread handler", async () => {
+  const posts = [];
+  const { app, doc } = createAppTestHarness({
+    fetch: async (url, init) => {
+      if (init && init.method === "POST") {
+        posts.push({ url, body: JSON.parse(init.body) });
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            delegation: {
+              id: "dlg_ready",
+              title: "Ready item",
+              state: "ready",
+              rev: 7,
+              guard: { rev: 7, state: "ready" }
+            }
+          };
+        }
+      };
+    }
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: {
+      jobs: [{ id: "dlg_ready", title: "Ready item", state: "ready", rev: 7 }]
+    }
+  });
+  app.openWorkDashboard({ tab: "recent", selectedId: "dlg_ready" });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const doneBtn = doc.getElementById("wdDetailPane").querySelector('[data-action="wd-done"]');
+  assert.ok(doneBtn, "Mark Done button should render for ready delegation");
+  assert.equal(doneBtn.getAttribute("data-rev"), "7");
+  doneBtn.dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, "/api/done", "dashboard Mark Done must use /api/done instead of 404 /api/delegations/:id/done");
+  assert.equal(posts[0].body.id, "dlg_ready");
+  assert.equal(posts[0].body.client_id, app.store.clientId);
+  assert.equal(posts[0].body.rev, 7);
+});
+
+test("P1 #7: Cold one-tap Review shows explicit loading state while detail is in flight, then rebuilds Code Diff & Transcript and refreshes approval guard", async () => {
+  let resolveDetail = null;
+  const { app, doc } = createAppTestHarness({
+    fetch: async () =>
+      await new Promise((resolve) => {
+        resolveDetail = () =>
+          resolve({
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                delegation: {
+                  id: "dlg_cold",
+                  title: "Cold review",
+                  state: "needs_you",
+                  rev: 4,
+                  guard: { rev: 4, decision_seq: 11, state: "needs_you" },
+                  diff: "--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-old\n+new",
+                  outcome: "Updated handler",
+                  events: [{ event_index: 0, kind: "progress", text: "Completed patch" }]
+                }
+              };
+            }
+          });
+      })
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: {
+      jobs: [{ id: "dlg_cold", title: "Cold review", state: "needs_you", rev: 4, blocker: "Please review" }]
+    }
+  });
+
+  // Trigger cold one-tap Review straight from Work Dashboard (detail not cached yet)
+  app.openDelegationThread("dlg_cold");
+  app.openReviewSheet();
+
+  const stage = doc.getElementById("reviewStage");
+  const approveBtn = doc.getElementById("reviewApproveBtn");
+  assert.equal(app._getReviewStateForTest().loading, true, "review sheet must open in loading state while detail is in flight");
+  assert.ok(stage.querySelector(".review-loading"), "explicit loading state must render in review stage");
+  assert.equal(approveBtn.disabled, true, "Approve button must be guarded while detail is loading");
+
+  // Detail arrives -> review sheet rebuilds tabs/stage with Code Diff & Transcript and refreshes approval guard
+  resolveDetail();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const reviewState = app._getReviewStateForTest();
+  assert.equal(reviewState.loading, false);
+  const tabTitles = reviewState.tabs.map((t) => t.title);
+  assert.ok(tabTitles.includes("Code Diff"), "Code Diff tab must appear once detail arrives");
+  assert.ok(tabTitles.includes("Transcript"), "Transcript tab must appear once detail arrives");
+  assert.equal(reviewState.activeTabId, "tab_diff", "active tab should advance to Code Diff rather than staying stuck on Summary");
+  assert.ok(stage.querySelector(".diff-table"), "diff view must render in review stage");
+  assert.equal(approveBtn.disabled, false);
+  assert.equal(approveBtn.getAttribute("data-rev"), "4");
+  assert.equal(approveBtn.getAttribute("data-decision-seq"), "11");
+});
+
+test("P1 #8: Live tool completion via entry_update folds 3rd consecutive card into .tool-step-group while non-membership updates patch in place", () => {
+  const { app, doc } = createAppTestHarness();
+  const mkTool = (id, state, output, elapsed_ms) => ({
+    id,
+    role: "tool",
+    text: output,
+    tool_card: { tool_name: "bash", command: "step " + id, state, output, elapsed_ms }
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [
+      { id: 1, role: "user", text: "Run checks" },
+      mkTool(2, "success", "ok 2", 300),
+      mkTool(3, "success", "ok 3", 400),
+      mkTool(4, "running", "working...", 0)
+    ],
+    work: { jobs: [] }
+  });
+
+  const streamInner = doc.getElementById("streamInner");
+  const userElBefore = streamInner.querySelector('[data-entry-id="1"]');
+  const tool4Before = streamInner.querySelector('[data-entry-id="4"]');
+  assert.equal(streamInner.querySelector(".tool-step-group"), null, "must not fold while 3rd card is still running");
+
+  // Non-membership update (running -> running) must keep exact single-card DOM node
+  app.handleIncomingEvent({
+    type: "entry_update",
+    seq: 2,
+    entry: mkTool(4, "running", "still working...", 100)
+  });
+  assert.strictEqual(
+    streamInner.querySelector('[data-entry-id="4"]'),
+    tool4Before,
+    "updates that do not change group membership must patch the single card in place"
+  );
+  assert.equal(streamInner.querySelector(".tool-step-group"), null);
+
+  // Membership-changing update (3rd card transitions running -> success) must fold into .tool-step-group
+  app.handleIncomingEvent({
+    type: "entry_update",
+    seq: 3,
+    entry: mkTool(4, "success", "done 4", 500)
+  });
+  const group = streamInner.querySelector(".tool-step-group");
+  assert.ok(group, "3rd consecutive tool completion must fold run into .tool-step-group");
+  assert.equal(group.getAttribute("data-tool-group-key"), "tg:2");
+  assert.equal(group.querySelectorAll("[data-entry-id]").length, 3);
+  assert.strictEqual(streamInner.querySelector('[data-entry-id="1"]'), userElBefore, "unrelated user node must stay intact");
+});
+
+test("P1 #9: Late transcript page after entries_clear or session replacement is discarded without restoring cleared messages", async () => {
+  let resolvePage = null;
+  const { app } = createAppTestHarness({
+    fetch: async () =>
+      await new Promise((resolve) => {
+        resolvePage = () =>
+          resolve({
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                entries: [
+                  { id: 48, role: "user", text: "Ghost old message" },
+                  { id: 49, role: "assistant", text: "Ghost old reply" }
+                ],
+                has_more: true,
+                oldest_cursor: "48"
+              };
+            }
+          });
+      })
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    has_more: true,
+    oldest_cursor: "50",
+    entries: [{ id: 50, role: "user", text: "Latest before clear" }],
+    work: { jobs: [] }
+  });
+  const genBeforeClear = app.store.transcriptGeneration;
+
+  // Start loading earlier transcript page (remains in flight)
+  const loadPromise = app.loadEarlierTranscript();
+  assert.equal(app.store.transcriptLoadingEarlier, true);
+
+  // Session clears before older page arrives
+  app.handleIncomingEvent({ type: "entries_clear", seq: 2 });
+  assert.equal(app.store.entries.length, 0);
+  assert.equal(app.store.transcriptHasMore, false);
+  assert.equal(app.store.transcriptOldestCursor, null);
+  assert.equal(app.store.transcriptLoadingEarlier, false);
+  assert.ok(app.store.transcriptGeneration > genBeforeClear, "entries_clear must bump transcriptGeneration");
+
+  // Now the late page resolves -> must be discarded completely
+  resolvePage();
+  await loadPromise;
+
+  assert.equal(app.store.entries.length, 0, "stale older page must not restore cleared entries");
+  assert.equal(app.store.transcriptHasMore, false, "stale older page must not restore has_more");
+  assert.equal(app.store.transcriptOldestCursor, null, "stale older page must not restore oldest_cursor");
+});
+
+test("P1 #10: Live delegation refresh merges by event_index and preserves previously loaded older pages and cursor boundary", async () => {
+  let phase = "initial";
+  const { app } = createAppTestHarness({
+    fetch: async (url) => {
+      if (url.includes("before=50")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              delegation: {
+                id: "dlg_pages",
+                title: "Paged job",
+                state: "running",
+                rev: 1,
+                has_more: false,
+                oldest_cursor: 0,
+                events: [
+                  { event_index: 0, kind: "progress", text: "Old event 0" },
+                  { event_index: 1, kind: "progress", text: "Old event 1" }
+                ]
+              }
+            };
+          }
+        };
+      }
+      if (phase === "initial") {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              delegation: {
+                id: "dlg_pages",
+                title: "Paged job",
+                state: "running",
+                rev: 1,
+                has_more: true,
+                oldest_cursor: 50,
+                events: [
+                  { event_index: 50, kind: "progress", text: "Event 50" },
+                  { event_index: 51, kind: "progress", text: "Event 51" }
+                ]
+              }
+            };
+          }
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            delegation: {
+              id: "dlg_pages",
+              title: "Paged job",
+              state: "running",
+              rev: 2,
+              has_more: true,
+              oldest_cursor: 51,
+              events: [
+                { event_index: 51, kind: "progress", text: "Event 51" },
+                { event_index: 52, kind: "progress", text: "Live new event 52" }
+              ]
+            }
+          };
+        }
+      };
+    }
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { jobs: [{ id: "dlg_pages", title: "Paged job", state: "running", rev: 1 }] }
+  });
+  app.openDelegationThread("dlg_pages");
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Load older page (events 0, 1; has_more: false; oldest_cursor: 0)
+  await app.loadEarlierDelegationEvents("dlg_pages");
+  let cached = app.store.delegationDetails.get("dlg_pages");
+  assert.deepEqual(cached.events.map((e) => e.event_index), [0, 1, 50, 51]);
+  assert.equal(cached.has_more, false);
+  assert.equal(cached.oldest_cursor, 0);
+
+  // Trigger live refresh via work_update -> newest page (events 51, 52; has_more: true; oldest_cursor: 51)
+  phase = "refresh";
+  app.handleIncomingEvent({
+    type: "work_update",
+    seq: 2,
+    jobs: [{ id: "dlg_pages", title: "Paged job", state: "running", rev: 2, progress: "Live new event 52" }]
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  cached = app.store.delegationDetails.get("dlg_pages");
+  assert.equal(cached.rev, 2);
+  assert.deepEqual(
+    cached.events.map((e) => e.event_index),
+    [0, 1, 50, 51, 52],
+    "live refresh must preserve older loaded events and merge by event_index"
+  );
+  assert.equal(cached.has_more, false, "live refresh must preserve exhausted has_more boundary");
+  assert.equal(cached.oldest_cursor, 0, "live refresh must preserve oldest loaded cursor");
+});
+
+test("Copy polish: Handoff · and legacy Handoff sent · match legacy replay while live user messages stay role user", () => {
+  // Live user messages stay role "user" for both prefixes
+  assert.equal(pwa.normalizeEntryRole("user", "Handoff · my note", [], {}), "user");
+  assert.equal(pwa.normalizeEntryRole("user", "Handoff sent · my note", [], {}), "user");
+  assert.equal(pwa.normalizeEntryRole("user", "⋔ Handoff · dlg_7 · user pasted", [], { submission_id: "sub_9" }), "user");
+
+  // Legacy replay records normalize BOTH "Handoff ·" and legacy "Handoff sent ·" to handoff_sent
+  assert.equal(
+    pwa.normalizeEntryRole("user", "⋔ Handoff · dlg_7 · Build fix", [], { legacy: true }),
+    "handoff_sent"
+  );
+  assert.equal(
+    pwa.normalizeEntryRole("user", "⋔ Handoff sent · dlg_7 · Legacy replay", [], { legacy: true }),
+    "handoff_sent"
+  );
+  assert.equal(
+    pwa.normalizeEntryRole("user", "↳ Handoff · dlg_8 · Child handoff", [], { legacy_replay: true }),
+    "handoff_sent"
+  );
+});

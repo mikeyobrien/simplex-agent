@@ -2624,8 +2624,33 @@
     };
   }
 
-  function prependTranscriptPage(store, page) {
-    if (!store || !page || typeof page !== "object") return { added: 0 };
+  function prependTranscriptPage(store, page, opts) {
+    if (!store || !page || typeof page !== "object") return { added: 0, discarded: false };
+    const options = opts && typeof opts === "object" ? opts : null;
+    if (options) {
+      if (
+        typeof options.expectedGeneration === "number" &&
+        (store.transcriptGeneration || 0) !== options.expectedGeneration
+      ) {
+        return {
+          added: 0,
+          discarded: true,
+          hasMore: store.transcriptHasMore,
+          oldestCursor: store.transcriptOldestCursor
+        };
+      }
+      if (
+        options.expectedCursor != null &&
+        store.transcriptOldestCursor !== options.expectedCursor
+      ) {
+        return {
+          added: 0,
+          discarded: true,
+          hasMore: store.transcriptHasMore,
+          oldestCursor: store.transcriptOldestCursor
+        };
+      }
+    }
     const incoming = Array.isArray(page.entries) ? page.entries : [];
     const toPrepend = [];
     for (const raw of incoming) {
@@ -2651,6 +2676,7 @@
     }
     return {
       added: toPrepend.length,
+      discarded: false,
       hasMore: store.transcriptHasMore,
       oldestCursor: store.transcriptOldestCursor
     };
@@ -2780,6 +2806,198 @@
     return out;
   }
 
+  function extractDelegationRev(item) {
+    if (!item || typeof item !== "object") return null;
+    const raw = item.guard && item.guard.rev != null ? item.guard.rev : item.rev;
+    if (raw == null || raw === "") return null;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : null;
+  }
+
+  function mergeWorkSummaryAndDetail(summary, detail) {
+    if (!summary && !detail) return null;
+    if (!detail) return Object.assign({}, summary);
+    if (!summary) return Object.assign({}, detail);
+
+    const summaryRev = extractDelegationRev(summary);
+    const detailRev = extractDelegationRev(detail);
+    const summaryState = summary.state || summary.own_state || "";
+    const detailState = detail.state || detail.own_state || "";
+    const summaryIsNewer = Boolean(
+      (summaryRev != null && detailRev != null && summaryRev > detailRev) ||
+      ((summaryRev == null || detailRev == null || summaryRev >= detailRev) && summaryState && summaryState !== detailState)
+    );
+
+    if (!summaryIsNewer) {
+      return Object.assign({}, summary, detail);
+    }
+
+    const merged = Object.assign({}, detail, summary);
+    if (summaryState) {
+      merged.state = summaryState;
+      merged.own_state = summary.own_state || summaryState;
+    }
+    const nextRev = summaryRev != null ? summaryRev : detailRev;
+    if (nextRev != null) merged.rev = nextRev;
+
+    const nextGuard = Object.assign({}, detail.guard && typeof detail.guard === "object" ? detail.guard : {});
+    if (nextRev != null) nextGuard.rev = nextRev;
+    if (merged.state) nextGuard.state = merged.state;
+    if (summary.decision_seq != null) {
+      nextGuard.decision_seq = summary.decision_seq;
+      merged.decision_seq = summary.decision_seq;
+    } else if (summaryRev != null && detailRev != null && summaryRev > detailRev) {
+      nextGuard.decision_seq = null;
+      merged.decision_seq = null;
+    }
+    merged.guard = nextGuard;
+
+    if (merged.state !== "needs_you") {
+      merged.question = null;
+      merged.question_choices = [];
+      merged.blocker = summary.blocker || "";
+      merged.blocker_text = summary.blocker_text || summary.blocker || "";
+      if (merged.guard) merged.guard.decision_seq = null;
+      merged.decision_seq = null;
+    } else if (summaryRev != null && detailRev != null && summaryRev > detailRev) {
+      if (Array.isArray(summary.question_choices)) {
+        merged.question_choices = summary.question_choices.slice();
+      } else if (summary.question && Array.isArray(summary.question.choices)) {
+        merged.question_choices = summary.question.choices.slice();
+      } else {
+        merged.question_choices = [];
+      }
+      if (summary.question && typeof summary.question === "object") {
+        merged.question = summary.question;
+      } else {
+        merged.question = null;
+      }
+      if (summary.blocker_text || summary.blocker) {
+        merged.blocker = summary.blocker || summary.blocker_text;
+        merged.blocker_text = summary.blocker_text || summary.blocker;
+      }
+    }
+
+    return merged;
+  }
+
+  function toNumericCursor(val) {
+    if (val == null || val === "") return null;
+    const num = Number(val);
+    return Number.isFinite(num) ? num : null;
+  }
+
+  function mergeDelegationEvents(existingEvents, incomingEvents, isOlderPage) {
+    const prev = Array.isArray(existingEvents) ? existingEvents.filter(Boolean) : [];
+    const next = Array.isArray(incomingEvents) ? incomingEvents.filter(Boolean) : [];
+    if (prev.length === 0) return next.slice();
+    if (next.length === 0) return prev.slice();
+
+    const hasNumericIndex = function (arr) {
+      return arr.some(function (ev) { return ev && typeof ev.event_index === "number" && Number.isFinite(ev.event_index); });
+    };
+
+    if (hasNumericIndex(prev) || hasNumericIndex(next)) {
+      const byIndex = new Map();
+      const unindexed = [];
+      const addList = function (list) {
+        for (let i = 0; i < list.length; i++) {
+          const ev = list[i];
+          if (ev && typeof ev.event_index === "number" && Number.isFinite(ev.event_index)) {
+            byIndex.set(ev.event_index, ev);
+          } else if (ev) {
+            unindexed.push(ev);
+          }
+        }
+      };
+      if (isOlderPage) {
+        addList(next);
+        addList(prev);
+      } else {
+        addList(prev);
+        addList(next);
+      }
+      const sorted = Array.from(byIndex.entries())
+        .sort(function (a, b) { return a[0] - b[0]; })
+        .map(function (entry) { return entry[1]; });
+      return unindexed.length > 0 ? sorted.concat(unindexed) : sorted;
+    }
+
+    return isOlderPage ? next.concat(prev) : next.slice();
+  }
+
+  function mergeDelegationDetail(existing, incoming, opts) {
+    const isOlderPage = Boolean(opts && opts.isOlderPage);
+    if (!incoming || typeof incoming !== "object") return existing || null;
+    const normalizedIncoming = normalizeDelegationDetail(incoming);
+    if (!existing || typeof existing !== "object") {
+      const firstEvents = Array.isArray(normalizedIncoming.events) ? normalizedIncoming.events : [];
+      const out = Object.assign({}, normalizedIncoming);
+      if (out.oldest_cursor == null && firstEvents.length > 0 && typeof firstEvents[0].event_index === "number") {
+        out.oldest_cursor = firstEvents[0].event_index;
+      }
+      return out;
+    }
+
+    const existingRev = extractDelegationRev(existing);
+    const incomingRev = extractDelegationRev(normalizedIncoming);
+    const keepExistingMeta = isOlderPage && existingRev != null && incomingRev != null && existingRev > incomingRev;
+    const base = keepExistingMeta
+      ? Object.assign({}, normalizedIncoming, existing)
+      : Object.assign({}, existing, normalizedIncoming);
+
+    const existingEvents = Array.isArray(existing.events) ? existing.events : [];
+    const incomingEvents = Array.isArray(normalizedIncoming.events) ? normalizedIncoming.events : [];
+    const mergedEvents = mergeDelegationEvents(existingEvents, incomingEvents, isOlderPage);
+    base.events = mergedEvents;
+
+    const existingCursorNum = toNumericCursor(existing.oldest_cursor);
+    const incomingCursorNum = toNumericCursor(normalizedIncoming.oldest_cursor);
+    const existingFirstIdx = existingEvents.length > 0 && typeof existingEvents[0].event_index === "number"
+      ? existingEvents[0].event_index
+      : null;
+    const incomingFirstIdx = incomingEvents.length > 0 && typeof incomingEvents[0].event_index === "number"
+      ? incomingEvents[0].event_index
+      : null;
+    const existingFloor = existingCursorNum != null && existingFirstIdx != null
+      ? Math.min(existingCursorNum, existingFirstIdx)
+      : (existingCursorNum != null ? existingCursorNum : existingFirstIdx);
+    const incomingFloor = incomingCursorNum != null && incomingFirstIdx != null
+      ? Math.min(incomingCursorNum, incomingFirstIdx)
+      : (incomingCursorNum != null ? incomingCursorNum : incomingFirstIdx);
+
+    if (isOlderPage) {
+      if (incomingCursorNum != null && (existingFloor == null || incomingCursorNum <= existingFloor)) {
+        base.oldest_cursor = normalizedIncoming.oldest_cursor;
+        base.has_more = Boolean(normalizedIncoming.has_more);
+      } else if (incomingCursorNum == null && !normalizedIncoming.has_more) {
+        base.has_more = false;
+        base.oldest_cursor = mergedEvents.length > 0 && typeof mergedEvents[0].event_index === "number"
+          ? mergedEvents[0].event_index
+          : (existing.oldest_cursor != null ? existing.oldest_cursor : null);
+      } else {
+        base.oldest_cursor = existing.oldest_cursor != null ? existing.oldest_cursor : null;
+        base.has_more = Boolean(existing.has_more);
+      }
+    } else {
+      if (existingFloor != null && (incomingFloor == null || existingFloor < incomingFloor)) {
+        base.oldest_cursor = existing.oldest_cursor != null ? existing.oldest_cursor : existingFloor;
+        base.has_more = Boolean(existing.has_more);
+      } else if (existingFloor != null && incomingFloor != null && existingFloor === incomingFloor) {
+        base.oldest_cursor = existing.oldest_cursor != null ? existing.oldest_cursor : existingFloor;
+        base.has_more = Boolean(existing.has_more && normalizedIncoming.has_more);
+      } else {
+        base.oldest_cursor = normalizedIncoming.oldest_cursor != null ? normalizedIncoming.oldest_cursor : incomingFloor;
+        base.has_more = Boolean(normalizedIncoming.has_more);
+      }
+      if (existing._loadingEarlier) {
+        base._loadingEarlier = true;
+      }
+    }
+
+    return base;
+  }
+
   /* =====================================================================
    * STATE STORE & PURE RECONCILIATION ENGINE
    * ===================================================================== */
@@ -2810,6 +3028,7 @@
       transcriptHasMore: false,
       transcriptOldestCursor: null,
       transcriptLoadingEarlier: false,
+      transcriptGeneration: 0,
       unreadDividerEntryId: null,
       unreadDividerTsMs: 0,
       unreadNewCount: 0,
@@ -2850,6 +3069,8 @@
       activeThread: { type: "assistant", id: "assistant" },
       delegationDetails: new Map(),
       delegationLoading: new Set(),
+      delegationErrors: new Map(),
+      wdReplyDrafts: new Map(),
       approvalNotes: new Map(),
       reviewNotes: [],
       pendingAttachments: [],
@@ -2951,7 +3172,7 @@
   function isSystemHandoffPayloadText(rawText) {
     const trimmed = String(rawText || "").trim();
     if (!trimmed) return false;
-    if (/^(?:[⋔↳]\s*)?Handoff sent\s*·/i.test(trimmed)) return true;
+    if (/^(?:[⋔↳]\s*)?Handoff(?: sent)?\s*·/i.test(trimmed)) return true;
     if (/^\[SCHEDULED WAKE\b/i.test(trimmed)) return true;
     if (/^Untrusted scheduled wake data\b/i.test(trimmed)) return true;
     if (/^<scheduler-data>/i.test(trimmed)) return true;
@@ -3140,6 +3361,8 @@
       const seenSubmissionIds = new Set();
       store.entries = [];
       store.entryById.clear();
+      store.transcriptLoadingEarlier = false;
+      store.transcriptGeneration = (store.transcriptGeneration || 0) + 1;
 
       for (const raw of serverEntries) {
         if (!raw || typeof raw !== "object") continue;
@@ -3301,10 +3524,12 @@
       const raw = msg.entry && typeof msg.entry === "object" ? msg.entry : msg;
       if (raw.id == null) return { changed: [] };
       const existing = store.entryById.get(raw.id);
+      const wasFoldable = isFoldableCompletedToolEntry(existing);
       const merged = Object.assign({}, existing || {}, raw);
       const updated = Object.assign({}, merged, {
         role: normalizeEntryRole(merged.role, merged.text, merged.attachments, merged)
       });
+      const nowFoldable = isFoldableCompletedToolEntry(updated);
       if (existing) {
         const idx = store.entries.indexOf(existing);
         if (idx >= 0) store.entries[idx] = updated;
@@ -3313,12 +3538,16 @@
       }
       store.entryById.set(raw.id, updated);
       changed.push("entry_update");
-      return { changed: changed, entry: updated };
+      return { changed: changed, entry: updated, foldableChanged: wasFoldable !== nowFoldable };
     }
 
     if (type === "entries_clear") {
       store.entries = [];
       store.entryById.clear();
+      store.transcriptHasMore = false;
+      store.transcriptOldestCursor = null;
+      store.transcriptLoadingEarlier = false;
+      store.transcriptGeneration = (store.transcriptGeneration || 0) + 1;
       store.turn.streaming_text = "";
       store.turn.streaming_reasoning = "";
       changed.push("entries", "entries_clear", "stream");
@@ -3890,6 +4119,10 @@
     let activeReviewTabId = "";
     let activeNoteId = "";
     let editingAnchor = null;
+    let reviewSheetDelegationId = "";
+    let reviewSheetPreferredTabId = "";
+    let reviewSheetLoading = false;
+    let reviewSheetUserSelectedTab = false;
     let workModalSelectedIdx = 0;
     let recentRailExpanded = false;
     let mobileComposerFocused = false;
@@ -4484,10 +4717,16 @@
       // Clear all private in-memory drafts, notes, previews, and transcript state
       store.entries = [];
       store.entryById.clear();
+      store.transcriptHasMore = false;
+      store.transcriptOldestCursor = null;
+      store.transcriptLoadingEarlier = false;
+      store.transcriptGeneration = (store.transcriptGeneration || 0) + 1;
       store.pendingSubmissions.clear();
       store.failedSubmissions = [];
       store.delegationDetails.clear();
       store.delegationLoading.clear();
+      store.delegationErrors.clear();
+      store.wdReplyDrafts.clear();
       store.approvalNotes.clear();
       store.reviewNotes = [];
       store.openDisclosures.clear();
@@ -4691,13 +4930,28 @@
         renderRail();
         renderNeedsYouStrip();
         if (store.activeThread.type === "work") {
+          const prevSelectedId = wdSelectedId;
           renderWorkDashboard();
+          if (wdSelectedId) {
+            if (wdSelectedId !== prevSelectedId) {
+              maybeFetchWorkDashboardDetail(wdSelectedId);
+            } else {
+              const selectedUpdated = Boolean(
+                res.updatedDelegationIds && res.updatedDelegationIds.includes(wdSelectedId)
+              );
+              if (selectedUpdated || changed.includes("snapshot")) {
+                maybeFetchWorkDashboardDetail(wdSelectedId, { onWorkUpdate: true });
+              }
+            }
+          }
         } else if (store.activeThread.type === "assistant") {
           renderSurfacedNeedsYou();
         } else if (
           res.updatedDelegationIds &&
           res.updatedDelegationIds.includes(store.activeThread.id)
         ) {
+          renderHeader();
+          renderDelegationStream();
           loadDelegationDetail(store.activeThread.id, true);
         }
         if (els.reviewBackdrop && els.reviewBackdrop.classList.contains("open")) {
@@ -4740,7 +4994,7 @@
         }
       } else if (changed.includes("entry_update") && res.entry) {
         if (store.activeThread.type === "assistant") {
-          patchEntryDom(res.entry);
+          patchEntryDom(res.entry, { foldableChanged: Boolean(res.foldableChanged) });
         }
       }
       if (changed.includes("stream") && store.activeThread.type === "assistant") {
@@ -4767,13 +5021,49 @@
       }
     }
 
+    function maybeFetchWorkDashboardDetail(id, opts) {
+      if (!id || store.activeThread.type !== "work") return;
+      const options = opts && typeof opts === "object" ? opts : {};
+      const force = Boolean(options.force);
+      const onWorkUpdate = Boolean(options.onWorkUpdate);
+      const summary = findWorkJob(id);
+      const summaryRev = extractDelegationRev(summary);
+      const summaryState = summary ? (summary.state || summary.own_state || "") : "";
+      const detail = store.delegationDetails.get(id);
+      const detailRev = extractDelegationRev(detail);
+      const detailState = detail ? (detail.state || detail.own_state || "") : "";
+      const err = store.delegationErrors.get(id);
+
+      if (!force) {
+        if (store.delegationLoading.has(id)) return;
+        if (err) {
+          const sameRev = err.rev === summaryRev;
+          const sameState = !summaryState || err.state === summaryState;
+          if (sameRev && sameState) return;
+        }
+        if (detail) {
+          const revUpToDate = summaryRev == null || (detailRev != null && detailRev >= summaryRev);
+          const stateUpToDate = !summaryState || detailState === summaryState;
+          if (revUpToDate && stateUpToDate && !onWorkUpdate) return;
+        }
+      }
+
+      loadDelegationDetail(id, true);
+    }
+
     async function loadDelegationDetail(id, quiet) {
       if (!id) return;
+      const summaryAtStart = findWorkJob(id);
+      const startRev = extractDelegationRev(summaryAtStart);
+      const startState = summaryAtStart ? (summaryAtStart.state || summaryAtStart.own_state || "") : "";
       const gen = (delegationFetchGen.get(id) || 0) + 1;
       delegationFetchGen.set(id, gen);
       store.delegationLoading.add(id);
+      store.delegationErrors.delete(id);
       if (!quiet && store.activeThread.type === "delegation" && store.activeThread.id === id) {
         renderDelegationStream();
+      } else if (store.activeThread.type === "work" && wdSelectedId === id) {
+        renderWorkDashboard();
       }
 
       try {
@@ -4788,19 +5078,31 @@
           const rawDetail = data && data.delegation ? data.delegation : data;
           const normalized = normalizeDelegationDetail(rawDetail);
           const existing = store.delegationDetails.get(id);
-          const existingRev = existing && existing.guard && existing.guard.rev != null
-            ? existing.guard.rev
-            : (existing && existing.rev != null ? existing.rev : null);
-          const nextRev = normalized && normalized.guard && normalized.guard.rev != null
-            ? normalized.guard.rev
-            : (normalized && normalized.rev != null ? normalized.rev : null);
+          const existingRev = extractDelegationRev(existing);
+          const nextRev = extractDelegationRev(normalized);
           if (existingRev != null && nextRev != null && nextRev < existingRev) {
             return;
           }
-          store.delegationDetails.set(id, normalized);
+          const merged = mergeDelegationDetail(existing, normalized, { isOlderPage: false });
+          store.delegationDetails.set(id, merged);
+          store.delegationErrors.delete(id);
+        } else {
+          store.delegationErrors.set(id, {
+            rev: startRev,
+            state: startState,
+            status: resp.status,
+            message: "Could not load full details (HTTP " + resp.status + ")."
+          });
         }
       } catch (_) {
-        // Fallback to work summary already in store
+        if (delegationFetchGen.get(id) === gen) {
+          store.delegationErrors.set(id, {
+            rev: startRev,
+            state: startState,
+            status: 0,
+            message: "Could not load full details."
+          });
+        }
       } finally {
         if (delegationFetchGen.get(id) === gen) {
           store.delegationLoading.delete(id);
@@ -4811,6 +5113,7 @@
           } else if (store.activeThread.type === "work" && wdSelectedId === id) {
             renderWorkDashboard();
           }
+          refreshOpenReviewSheetForDelegation(id);
         }
       }
     }
@@ -5270,6 +5573,9 @@
       wdMobileDetailOpen = Boolean(options.openMobileDetail);
       store.activeThread = { type: "work", id: "work" };
       renderAll();
+      if (wdSelectedId) {
+        maybeFetchWorkDashboardDetail(wdSelectedId);
+      }
       if (win.innerWidth < MOBILE_BREAKPOINT) toggleRail(true);
     }
 
@@ -5367,35 +5673,40 @@
         }
       }
 
-      // Render right live preview & inline actions pane
+      // Render right live preview & inline actions pane without tearing down the active reply input
       if (els.wdDetailPane) {
         if (!wdSelectedId) {
-          els.wdDetailPane.innerHTML = '<div class="wd-empty">Select a delegation to preview progress, review artifacts, or take action.</div>';
+          if (els.wdDetailPane._wdRenderedId !== "") {
+            els.wdDetailPane._wdRenderedId = "";
+            els.wdDetailPane.innerHTML = '<div class="wd-empty">Select a delegation to preview progress, review artifacts, or take action.</div>';
+          }
           return;
         }
         const summary = findWorkJob(wdSelectedId);
         const detail = store.delegationDetails.get(wdSelectedId);
-        if (!detail && !store.delegationLoading.has(wdSelectedId)) {
-          loadDelegationDetail(wdSelectedId, true);
-        }
-        const item = Object.assign({}, summary || {}, detail || { id: wdSelectedId });
+        const item = mergeWorkSummaryAndDetail(summary, detail) || { id: wdSelectedId };
         const handle = item.handle || (item.numeric_id ? "#" + item.numeric_id : item.id);
         const effState = jobDisplayState(item);
         const rawState = item.state || item.own_state || "";
         const slug = resolveJobSpaceSlug(item);
-        const rev = (item.guard && item.guard.rev != null) ? item.guard.rev : (item.rev != null ? item.rev : "");
+        const revNum = extractDelegationRev(item);
+        const rev = revNum != null ? String(revNum) : "";
         const seq = (item.guard && item.guard.decision_seq != null) ? item.guard.decision_seq : (item.decision_seq != null ? item.decision_seq : "");
-        const choices = Array.isArray(item.question_choices) ? item.question_choices : [];
+        const choices = rawState === "needs_you" && Array.isArray(item.question_choices) ? item.question_choices : [];
         const isActive = rawState === "running" || rawState === "queued" || rawState === "waiting" || rawState === "needs_you" || rawState === "paused" || rawState === "scheduled";
+        const detailErr = store.delegationErrors.get(wdSelectedId);
+        const showDetailError = Boolean(detailErr && (!detail || detailErr.rev === extractDelegationRev(summary)));
 
         let actionBtns = "";
         if (rawState === "needs_you" && choices.length === 0) {
           actionBtns +=
             '<button type="button" class="wd-action-btn is-primary" data-action="wd-approve" data-delegation-id="' + escapeHtml(item.id) +
-            '" data-rev="' + escapeHtml(String(rev)) + '" data-decision-seq="' + escapeHtml(String(seq)) + '">Approve</button>';
+            '" data-rev="' + escapeHtml(rev) + '" data-decision-seq="' + escapeHtml(String(seq)) + '">Approve</button>';
         }
         if (rawState === "ready") {
-          actionBtns += '<button type="button" class="wd-action-btn is-primary" data-action="wd-done" data-delegation-id="' + escapeHtml(item.id) + '">Mark Done</button>';
+          actionBtns +=
+            '<button type="button" class="wd-action-btn is-primary" data-action="wd-done" data-delegation-id="' + escapeHtml(item.id) +
+            (rev !== "" ? '" data-rev="' + escapeHtml(rev) : "") + '">Mark Done</button>';
         }
         if (isActive) {
           actionBtns += '<button type="button" class="wd-action-btn is-danger" data-action="wd-cancel" data-delegation-id="' + escapeHtml(item.id) + '">Cancel</button>';
@@ -5413,20 +5724,17 @@
                 choices.map(function (c, idx) {
                   return '<button type="button" class="wd-action-btn' + (idx === 0 ? " is-primary" : "") +
                     '" data-action="wd-choice" data-delegation-id="' + escapeHtml(item.id) +
-                    '" data-decision="' + escapeHtml(c) + '" data-rev="' + escapeHtml(String(rev)) +
+                    '" data-decision="' + escapeHtml(c) + '" data-rev="' + escapeHtml(rev) +
                     '" data-decision-seq="' + escapeHtml(String(seq)) + '">' + escapeHtml(c) + "</button>";
                 }).join("") +
               "</div>" +
             "</div>";
         }
 
-        const inlineFormHtml = isActive ? (
-          '<div class="wd-detail-section">' +
-            '<div class="wd-detail-label">' + (rawState === "needs_you" ? "Reply / Decision Notes" : "Steer Delegation") + "</div>" +
-            '<form class="wd-inline-reply" data-action="wd-inline-submit" data-delegation-id="' + escapeHtml(item.id) + '" data-mode="' + (rawState === "needs_you" ? "answer" : "steer") + '">' +
-              '<input type="text" class="wd-inline-input" name="note" placeholder="' + (rawState === "needs_you" ? "Write answer or notes…" : "Send steering instruction…") + '" autocomplete="off" />' +
-              '<button type="submit" class="wd-action-btn is-primary">' + (rawState === "needs_you" ? "Send" : "Steer") + "</button>" +
-            "</form>" +
+        const errorBannerHtml = showDetailError ? (
+          '<div class="wd-detail-error" role="status">' +
+            "<span>" + escapeHtml(detailErr.message || "Could not load full details.") + " Showing summary.</span>" +
+            '<button type="button" class="quiet-inline-btn" data-action="wd-retry-detail" data-delegation-id="' + escapeHtml(item.id) + '">Retry</button>' +
           "</div>"
         ) : "";
 
@@ -5445,26 +5753,140 @@
           "</div>"
         ) : "";
 
-        els.wdDetailPane.innerHTML =
-          '<button type="button" class="back-btn wd-detail-back" data-action="wd-mobile-back">← Back to Work</button>' +
+        const topHtml =
           '<div class="wd-detail-header">' +
-            '<div>' +
+            "<div>" +
               '<h2 class="wd-detail-title">' + escapeHtml(item.title || item.id) + "</h2>" +
               '<div class="wd-detail-meta">' +
                 '<span class="wd-pill state-' + escapeHtml(effState) + '">' + escapeHtml(stateLabel(effState, item)) + "</span>" +
                 '<span class="wd-space-tag">' + escapeHtml(slug) + "</span>" +
-                '<span>' + escapeHtml(handle) + "</span>" +
-                (item.branch_name || item.branch ? '<span>' + escapeHtml(item.branch_name || item.branch) + "</span>" : "") +
+                "<span>" + escapeHtml(handle) + "</span>" +
+                (item.branch_name || item.branch ? "<span>" + escapeHtml(item.branch_name || item.branch) + "</span>" : "") +
               "</div>" +
             "</div>" +
             '<div class="wd-detail-actions">' + actionBtns + "</div>" +
           "</div>" +
+          errorBannerHtml +
           (blocker ? '<div class="wd-detail-section"><div class="wd-detail-label">Needs Your Input</div><div class="prose">' + renderProseMarkdown(blocker) + "</div></div>" : "") +
-          choicesHtml +
-          inlineFormHtml +
+          choicesHtml;
+
+        const bottomHtml =
           (item.goal ? '<div class="wd-detail-section"><div class="wd-detail-label">Goal</div><div class="prose">' + renderProseMarkdown(item.goal) + "</div></div>" : "") +
           (outcome ? '<div class="wd-detail-section"><div class="wd-detail-label">Latest Update</div><div class="prose">' + renderProseMarkdown(outcome) + "</div></div>" : "") +
           eventsHtml;
+
+        let shell = els.wdDetailPane.querySelector ? els.wdDetailPane.querySelector(".wd-detail-shell") : null;
+        const currentShellId = shell ? shell.getAttribute("data-wd-detail-id") : "";
+
+        if (!shell || currentShellId !== item.id) {
+          // Persist any unsaved text from the previous delegation's input before switching shells
+          if (shell && currentShellId) {
+            const prevInput = shell.querySelector(".wd-inline-input");
+            if (prevInput) {
+              if (prevInput.value) store.wdReplyDrafts.set(currentShellId, prevInput.value);
+              else store.wdReplyDrafts.delete(currentShellId);
+            }
+          }
+          els.wdDetailPane.innerHTML = "";
+          shell = doc.createElement("div");
+          shell.className = "wd-detail-shell";
+          shell.setAttribute("data-wd-detail-id", item.id);
+
+          const backBtn = doc.createElement("button");
+          backBtn.type = "button";
+          backBtn.className = "back-btn wd-detail-back";
+          backBtn.setAttribute("data-action", "wd-mobile-back");
+          backBtn.textContent = "← Back to Work";
+
+          const topSlot = doc.createElement("div");
+          topSlot.className = "wd-detail-top";
+
+          const replySlot = doc.createElement("div");
+          replySlot.className = "wd-detail-reply-slot";
+
+          const bottomSlot = doc.createElement("div");
+          bottomSlot.className = "wd-detail-bottom";
+
+          shell.appendChild(backBtn);
+          shell.appendChild(topSlot);
+          shell.appendChild(replySlot);
+          shell.appendChild(bottomSlot);
+          els.wdDetailPane.appendChild(shell);
+          els.wdDetailPane._wdRenderedId = item.id;
+        }
+
+        const topSlot = shell.querySelector(".wd-detail-top");
+        if (topSlot && topSlot._lastHtml !== topHtml) {
+          topSlot.innerHTML = topHtml;
+          topSlot._lastHtml = topHtml;
+        }
+
+        const replySlot = shell.querySelector(".wd-detail-reply-slot");
+        if (replySlot) {
+          if (isActive) {
+            const formMode = rawState === "needs_you" ? "answer" : "steer";
+            const labelText = rawState === "needs_you" ? "Reply / Decision Notes" : "Steer Delegation";
+            const placeholderText = rawState === "needs_you" ? "Write answer or notes…" : "Send steering instruction…";
+            const submitText = rawState === "needs_you" ? "Send" : "Steer";
+
+            let form = replySlot.querySelector('form[data-action="wd-inline-submit"]');
+            if (!form || form.getAttribute("data-delegation-id") !== item.id) {
+              replySlot.innerHTML = "";
+              const section = doc.createElement("div");
+              section.className = "wd-detail-section";
+
+              const labelEl = doc.createElement("div");
+              labelEl.className = "wd-detail-label";
+              labelEl.textContent = labelText;
+
+              form = doc.createElement("form");
+              form.className = "wd-inline-reply";
+              form.setAttribute("data-action", "wd-inline-submit");
+              form.setAttribute("data-delegation-id", item.id);
+              form.setAttribute("data-mode", formMode);
+              form.setAttribute("data-rev", rev);
+              form.setAttribute("data-decision-seq", String(seq));
+
+              const input = doc.createElement("input");
+              input.type = "text";
+              input.className = "wd-inline-input";
+              input.name = "note";
+              input.placeholder = placeholderText;
+              input.autocomplete = "off";
+              input.value = store.wdReplyDrafts.get(item.id) || "";
+
+              const submitBtn = doc.createElement("button");
+              submitBtn.type = "submit";
+              submitBtn.className = "wd-action-btn is-primary";
+              submitBtn.textContent = submitText;
+
+              form.appendChild(input);
+              form.appendChild(submitBtn);
+              section.appendChild(labelEl);
+              section.appendChild(form);
+              replySlot.appendChild(section);
+            } else {
+              // Keep existing <form> and <input> nodes intact so focus & typed text survive updates!
+              const labelEl = replySlot.querySelector(".wd-detail-label");
+              if (labelEl && labelEl.textContent !== labelText) labelEl.textContent = labelText;
+              if (form.getAttribute("data-mode") !== formMode) form.setAttribute("data-mode", formMode);
+              if (form.getAttribute("data-rev") !== rev) form.setAttribute("data-rev", rev);
+              if (form.getAttribute("data-decision-seq") !== String(seq)) form.setAttribute("data-decision-seq", String(seq));
+              const input = form.querySelector(".wd-inline-input");
+              if (input && input.placeholder !== placeholderText) input.placeholder = placeholderText;
+              const submitBtn = form.querySelector('button[type="submit"]');
+              if (submitBtn && submitBtn.textContent !== submitText) submitBtn.textContent = submitText;
+            }
+          } else if (replySlot.firstElementChild || replySlot.innerHTML) {
+            replySlot.innerHTML = "";
+          }
+        }
+
+        const bottomSlot = shell.querySelector(".wd-detail-bottom");
+        if (bottomSlot && bottomSlot._lastHtml !== bottomHtml) {
+          bottomSlot.innerHTML = bottomHtml;
+          bottomSlot._lastHtml = bottomHtml;
+        }
       }
     }
 
@@ -6015,18 +6437,134 @@
       }
     }
 
-    function patchEntryDom(entry) {
+    function refreshToolGroupHeaderInPlace(groupEl) {
+      if (!groupEl) return;
+      const gkey = groupEl.getAttribute("data-tool-group-key");
+      if (!gkey) return;
+      const segments = buildStreamSegments(store.entries);
+      const seg = segments.find(function (s) { return s.kind === "tool_group" && s.groupKey === gkey; });
+      if (!seg) return;
+      const expanded = store.expandedToolGroups.has(seg.groupKey);
+      const durText = seg.totalDurationMs > 0 ? (" · " + formatDuration(seg.totalDurationMs)) : "";
+      const metaText = durText ? (durText.slice(3) + " · 0 errors") : "0 errors";
+      const titleEl = groupEl.querySelector(".tool-step-group-title");
+      const metaEl = groupEl.querySelector(".tool-step-group-meta");
+      if (titleEl) titleEl.textContent = seg.count + " completed steps";
+      if (metaEl) metaEl.textContent = metaText;
+      groupEl._renderSig = seg.groupKey + "|" + seg.count + "|" + seg.totalDurationMs + "|" + (expanded ? "1" : "0") + "|" + store.layoutMode;
+    }
+
+    function reconcileToolRunForEntry(entry, existingEl) {
+      if (!els.streamInner || !entry) return false;
+      const idx = store.entries.findIndex(function (e) { return e === entry || (e && e.id === entry.id); });
+      if (idx < 0) return false;
+
+      const parentGroup = existingEl && existingEl.closest ? existingEl.closest(".tool-step-group") : null;
+      const nowFoldable = isFoldableCompletedToolEntry(entry);
+
+      let start = idx;
+      let end = idx;
+
+      // If entry was rendered inside an existing group, expand [start..end] to cover that group's members too
+      if (parentGroup && parentGroup.querySelectorAll) {
+        const groupCards = parentGroup.querySelectorAll("[data-entry-id]");
+        for (let i = 0; i < groupCards.length; i++) {
+          const cid = groupCards[i].getAttribute("data-entry-id");
+          const cIdx = store.entries.findIndex(function (e) { return e && String(e.id) === cid; });
+          if (cIdx >= 0) {
+            if (cIdx < start) start = cIdx;
+            if (cIdx > end) end = cIdx;
+          }
+        }
+      }
+
+      while (start > 0 && isFoldableCompletedToolEntry(store.entries[start - 1])) {
+        start -= 1;
+      }
+      while (end + 1 < store.entries.length && isFoldableCompletedToolEntry(store.entries[end + 1])) {
+        end += 1;
+      }
+
+      const affectedEntries = store.entries.slice(start, end + 1);
+      const newSegments = buildStreamSegments(affectedEntries);
+      const producesGroup = newSegments.some(function (seg) { return seg.kind === "tool_group"; });
+
+      // If membership did not change (not in a group before and still below fold threshold), keep fast single-card patch
+      if (!parentGroup && (!nowFoldable || !producesGroup)) {
+        return false;
+      }
+
+      const topNodes = [];
+      const seenTop = new Set();
+      for (let i = 0; i < affectedEntries.length; i++) {
+        const ae = affectedEntries[i];
+        if (!ae || ae.id == null) continue;
+        const node = els.streamInner.querySelector('[data-entry-id="' + escapeSelector(String(ae.id)) + '"]');
+        if (!node) continue;
+        let top = node;
+        if (node.closest) {
+          const g = node.closest(".tool-step-group");
+          if (g && g.parentNode === els.streamInner) top = g;
+        }
+        if (top.parentNode === els.streamInner && !seenTop.has(top)) {
+          seenTop.add(top);
+          topNodes.push(top);
+        }
+      }
+
+      if (topNodes.length === 0) return false;
+
+      // Sort topNodes by actual DOM order inside els.streamInner
+      const streamChildren = Array.from(els.streamInner.children || []);
+      topNodes.sort(function (a, b) { return streamChildren.indexOf(a) - streamChildren.indexOf(b); });
+
+      const anchor = topNodes[0];
+      for (let s = 0; s < newSegments.length; s++) {
+        const seg = newSegments[s];
+        let built;
+        if (seg.kind === "tool_group") {
+          const expanded = store.expandedToolGroups.has(seg.groupKey);
+          built = buildToolStepGroupDom(seg);
+          built._renderSig = seg.groupKey + "|" + seg.count + "|" + seg.totalDurationMs + "|" + (expanded ? "1" : "0") + "|" + store.layoutMode;
+        } else {
+          built = buildEntryDom(seg.entry);
+          built._renderSig = entryRenderSignature(seg.entry);
+        }
+        els.streamInner.insertBefore(built, anchor);
+      }
+
+      for (let i = 0; i < topNodes.length; i++) {
+        topNodes[i].remove();
+      }
+      return true;
+    }
+
+    function patchEntryDom(entry, opts) {
       if (!els.streamInner) return;
+      const options = opts && typeof opts === "object" ? opts : {};
       const existing = els.streamInner.querySelector('[data-entry-id="' + escapeSelector(String(entry.id)) + '"]');
+      if (options.foldableChanged) {
+        if (reconcileToolRunForEntry(entry, existing)) {
+          return;
+        }
+      }
       if (existing) {
         if (entry.role === "tool" && existing.classList.contains("entry-tool")) {
           patchToolCardInPlace(existing, entry);
+          existing._renderSig = entryRenderSignature(entry);
+          if (existing.closest) {
+            const parentGroup = existing.closest(".tool-step-group");
+            if (parentGroup) refreshToolGroupHeaderInPlace(parentGroup);
+          }
           return;
         }
-        existing.replaceWith(buildEntryDom(entry));
+        const replacement = buildEntryDom(entry);
+        replacement._renderSig = entryRenderSignature(entry);
+        existing.replaceWith(replacement);
         return;
       }
       const next = buildEntryDom(entry);
+      next._renderSig = entryRenderSignature(entry);
       const liveHost = doc.getElementById("liveStreamHost");
       const needsHost = doc.getElementById("surfacedNeedsYouHost");
       const anchor = liveHost || needsHost;
@@ -6194,16 +6732,24 @@
 
     async function loadEarlierTranscript() {
       if (store.transcriptLoadingEarlier || !store.transcriptHasMore || !store.transcriptOldestCursor) return;
+      const reqGen = store.transcriptGeneration || 0;
+      const reqCursor = store.transcriptOldestCursor;
       store.transcriptLoadingEarlier = true;
       renderAssistantStream(false);
       try {
-        const url = "/api/transcript?before=" + encodeURIComponent(store.transcriptOldestCursor) + "&limit=50";
+        const url = "/api/transcript?before=" + encodeURIComponent(reqCursor) + "&limit=50";
         const resp = await apiFetch(url, { method: "GET" });
+        if ((store.transcriptGeneration || 0) !== reqGen || store.transcriptOldestCursor !== reqCursor) return;
         if (!resp.ok) return;
         const page = await resp.json();
+        if ((store.transcriptGeneration || 0) !== reqGen || store.transcriptOldestCursor !== reqCursor) return;
         const prevHeight = els.stream ? els.stream.scrollHeight : 0;
         const prevTop = els.stream ? els.stream.scrollTop : 0;
-        const res = prependTranscriptPage(store, page);
+        const res = prependTranscriptPage(store, page, {
+          expectedGeneration: reqGen,
+          expectedCursor: reqCursor
+        });
+        if (res.discarded) return;
         store.transcriptLoadingEarlier = false;
         if (store.activeThread.type === "assistant") {
           renderAssistantStream(false);
@@ -6213,9 +6759,11 @@
           }
         }
       } catch (_) {
-        showToast("Could not load earlier messages.");
+        if ((store.transcriptGeneration || 0) === reqGen) {
+          showToast("Could not load earlier messages.");
+        }
       } finally {
-        if (store.transcriptLoadingEarlier) {
+        if ((store.transcriptGeneration || 0) === reqGen && store.transcriptLoadingEarlier) {
           store.transcriptLoadingEarlier = false;
           if (store.activeThread.type === "assistant") renderAssistantStream(false);
         }
@@ -6225,34 +6773,38 @@
     async function loadEarlierDelegationEvents(id) {
       const detail = store.delegationDetails.get(id);
       if (!detail || !detail.has_more || detail.oldest_cursor == null || detail._loadingEarlier) return;
+      const reqCursor = detail.oldest_cursor;
       detail._loadingEarlier = true;
       renderDelegationStream();
       try {
-        const url = "/api/delegations/" + encodeURIComponent(id) + "?before=" + encodeURIComponent(String(detail.oldest_cursor)) + "&limit=50";
+        const url = "/api/delegations/" + encodeURIComponent(id) + "?before=" + encodeURIComponent(String(reqCursor)) + "&limit=50";
         const resp = await apiFetch(url, { method: "GET" });
         if (!resp.ok) return;
         const data = await resp.json();
         const raw = data && data.delegation ? data.delegation : data;
         const page = normalizeDelegationDetail(raw);
+        const latest = store.delegationDetails.get(id);
+        if (!latest) return;
+        const prevCount = Array.isArray(latest.events) ? latest.events.length : 0;
         const prevHeight = els.stream ? els.stream.scrollHeight : 0;
         const prevTop = els.stream ? els.stream.scrollTop : 0;
-        const olderEvents = Array.isArray(page.events) ? page.events : [];
-        const existing = Array.isArray(detail.events) ? detail.events : [];
-        detail.events = olderEvents.concat(existing);
-        detail.has_more = Boolean(page.has_more);
-        detail.oldest_cursor = page.oldest_cursor != null ? page.oldest_cursor : null;
-        detail._loadingEarlier = false;
+        const merged = mergeDelegationDetail(latest, page, { isOlderPage: true });
+        merged._loadingEarlier = false;
+        store.delegationDetails.set(id, merged);
+        const addedCount = (Array.isArray(merged.events) ? merged.events.length : 0) - prevCount;
         if (store.activeThread.type === "delegation" && store.activeThread.id === id) {
           renderDelegationStream();
-          if (els.stream && olderEvents.length > 0) {
+          if (els.stream && addedCount > 0) {
             els.stream.scrollTop = prevTop + (els.stream.scrollHeight - prevHeight);
           }
         }
+        refreshOpenReviewSheetForDelegation(id);
       } catch (_) {
         showToast("Could not load earlier delegation events.");
       } finally {
-        if (detail._loadingEarlier) {
-          detail._loadingEarlier = false;
+        const cur = store.delegationDetails.get(id);
+        if (cur && cur._loadingEarlier) {
+          cur._loadingEarlier = false;
           if (store.activeThread.type === "delegation" && store.activeThread.id === id) renderDelegationStream();
         }
       }
@@ -6462,7 +7014,7 @@
       const id = store.activeThread.id;
       const summary = findWorkJob(id);
       const detail = store.delegationDetails.get(id);
-      const data = Object.assign({}, summary || {}, detail || { id: id });
+      const data = mergeWorkSummaryAndDetail(summary, detail) || { id: id };
       const loading = store.delegationLoading.has(id) && !detail;
       const handle = data.handle || (data.numeric_id ? "#" + data.numeric_id : data.id);
       const state = data.state || data.own_state || "";
@@ -7331,20 +7883,76 @@
       }
       if (els.reviewApproveBtn) {
         let canApprove = false;
+        let revStr = "";
+        let seqStr = "";
         if (store.activeThread.type === "delegation") {
           const id = store.activeThread.id;
-          const job = store.delegationDetails.get(id) || findWorkJob(id);
+          const job = mergeWorkSummaryAndDetail(findWorkJob(id), store.delegationDetails.get(id));
           canApprove = Boolean(job && (job.state === "needs_you" || job.own_state === "needs_you"));
+          const revNum = extractDelegationRev(job);
+          revStr = revNum != null ? String(revNum) : "";
+          const seqVal = job && job.guard && job.guard.decision_seq != null ? job.guard.decision_seq : (job && job.decision_seq != null ? job.decision_seq : "");
+          seqStr = seqVal != null ? String(seqVal) : "";
         }
         els.reviewApproveBtn.classList.toggle("hidden", !canApprove);
+        els.reviewApproveBtn.disabled = Boolean(reviewSheetLoading);
+        els.reviewApproveBtn.setAttribute("data-rev", revStr);
+        els.reviewApproveBtn.setAttribute("data-decision-seq", seqStr);
       }
     }
 
+    function refreshOpenReviewSheetForDelegation(id) {
+      if (!id) return;
+      if (!els.reviewBackdrop || !els.reviewBackdrop.classList.contains("open")) return;
+      if (reviewSheetDelegationId !== id) return;
+      if (store.activeThread.type !== "delegation" || store.activeThread.id !== id) return;
+
+      const detail = store.delegationDetails.get(id);
+      const summary = findWorkJob(id);
+      const isStillLoading = !detail && store.delegationLoading.has(id);
+      reviewSheetLoading = isStillLoading;
+
+      if (isStillLoading) {
+        reviewTabs = [];
+        activeReviewTabId = "";
+      } else {
+        const merged = mergeWorkSummaryAndDetail(summary, detail);
+        reviewTabs = buildReviewTabsForDelegation(merged || detail, summary);
+        if (reviewSheetPreferredTabId && reviewTabs.some(function (t) { return t.id === reviewSheetPreferredTabId; })) {
+          activeReviewTabId = reviewSheetPreferredTabId;
+        } else if (reviewSheetUserSelectedTab && reviewTabs.some(function (t) { return t.id === activeReviewTabId; })) {
+          // Preserve user-selected tab across background refreshes
+        } else {
+          activeReviewTabId = reviewTabs[0] ? reviewTabs[0].id : "";
+        }
+      }
+
+      renderReviewTabs();
+      renderReviewStage();
+      syncReviewFooter();
+    }
+
     function openReviewSheet(preferredTabId, focusNoteId) {
+      reviewSheetPreferredTabId = preferredTabId || "";
+      reviewSheetUserSelectedTab = Boolean(preferredTabId);
+
       if (store.activeThread.type === "delegation") {
         const id = store.activeThread.id;
-        reviewTabs = buildReviewTabsForDelegation(store.delegationDetails.get(id), findWorkJob(id));
+        reviewSheetDelegationId = id;
+        const detail = store.delegationDetails.get(id);
+        const summary = findWorkJob(id);
+        if (!detail && store.delegationLoading.has(id)) {
+          reviewSheetLoading = true;
+          reviewTabs = [];
+          activeReviewTabId = "";
+        } else {
+          reviewSheetLoading = false;
+          const merged = mergeWorkSummaryAndDetail(summary, detail);
+          reviewTabs = buildReviewTabsForDelegation(merged || detail, summary);
+        }
       } else {
+        reviewSheetDelegationId = "";
+        reviewSheetLoading = false;
         const latestAssistant = store.entries.slice().reverse().find(function (e) { return e.role === "assistant"; });
         reviewTabs = [{
           id: "tab_latest",
@@ -7355,10 +7963,12 @@
         }];
       }
 
-      if (preferredTabId && reviewTabs.some(function (t) { return t.id === preferredTabId; })) {
-        activeReviewTabId = preferredTabId;
-      } else if (!reviewTabs.some(function (t) { return t.id === activeReviewTabId; })) {
-        activeReviewTabId = reviewTabs[0] ? reviewTabs[0].id : "";
+      if (!reviewSheetLoading) {
+        if (preferredTabId && reviewTabs.some(function (t) { return t.id === preferredTabId; })) {
+          activeReviewTabId = preferredTabId;
+        } else {
+          activeReviewTabId = reviewTabs[0] ? reviewTabs[0].id : "";
+        }
       }
 
       activeNoteId = focusNoteId || "";
@@ -7375,6 +7985,10 @@
 
     function closeReviewSheet() {
       editingAnchor = null;
+      reviewSheetDelegationId = "";
+      reviewSheetPreferredTabId = "";
+      reviewSheetLoading = false;
+      reviewSheetUserSelectedTab = false;
       if (els.reviewBackdrop) {
         els.reviewBackdrop.classList.remove("open");
         els.reviewBackdrop.setAttribute("aria-hidden", "true");
@@ -7387,6 +8001,10 @@
 
     function renderReviewTabs() {
       if (!els.reviewTabs) return;
+      if (reviewSheetLoading) {
+        els.reviewTabs.innerHTML = '<span class="review-tabs-loading" role="status">Loading artifacts…</span>';
+        return;
+      }
       const tid = currentThreadId();
       els.reviewTabs.innerHTML = reviewTabs.map(function (tab) {
         const count = store.reviewNotes.filter(function (n) {
@@ -7448,6 +8066,14 @@
 
     function renderReviewStage() {
       if (!els.reviewStage) return;
+      if (reviewSheetLoading) {
+        els.reviewStage.innerHTML =
+          '<div class="review-loading" role="status">' +
+            '<span class="dot pulse" aria-hidden="true"></span>' +
+            "<span>Loading code diff, artifacts, and transcript…</span>" +
+          "</div>";
+        return;
+      }
       const tab = reviewTabs.find(function (t) { return t.id === activeReviewTabId; }) || reviewTabs[0];
       if (!tab) {
         els.reviewStage.innerHTML = "";
@@ -7696,16 +8322,30 @@
       }
 
       if (!sendOp(submitOp)) {
-        store.failedSubmissions.push({
+        const existingIdx = store.failedSubmissions.findIndex(function (f) { return f.submission_id === submissionId; });
+        const failedRec = {
           submission_id: submissionId,
           text: combined,
           attachments: attachments,
           code: "disconnected",
+          status: existingIdx >= 0 && store.failedSubmissions[existingIdx].status
+            ? store.failedSubmissions[existingIdx].status
+            : "failed",
           message: "Not connected to daemon."
-        });
+        };
+        if (existingIdx >= 0) {
+          store.failedSubmissions[existingIdx] = failedRec;
+        } else {
+          store.failedSubmissions.push(failedRec);
+        }
+        renderFailedQueueDock();
         renderAssistantStream(true);
         showToast("Not connected to daemon.");
-        return;
+        return false;
+      }
+
+      if (store.failedSubmissions.length > 0) {
+        store.failedSubmissions = store.failedSubmissions.filter(function (f) { return f.submission_id !== submissionId; });
       }
 
       store.pendingSubmissions.set(submissionId, {
@@ -7744,14 +8384,98 @@
         clearThreadReviewNotes();
         clearPendingAttachments();
       }
+      renderFailedQueueDock();
       renderAssistantStream(true);
       renderComposerControls();
+      return true;
     }
 
-    async function sendApprovalDecision(delegationId, decision, rev, decisionSeq, triggerBtn) {
-      const noteEl = doc.querySelector('[data-approval-note="' + escapeSelector(delegationId) + '"]');
-      const storedDraft = store.approvalNotes.get(delegationId);
-      const inlineNote = noteEl ? noteEl.value.trim() : (storedDraft ? storedDraft.text.trim() : "");
+    function retryFailedSubmission(submissionId) {
+      if (!submissionId) return false;
+      const rec = store.failedSubmissions.find(function (f) { return f.submission_id === submissionId; });
+      if (!rec) return false;
+      return submitComposerMessage({
+        reuseSubmissionId: rec.submission_id,
+        overrideText: rec.text,
+        overrideAttachments: rec.attachments
+      });
+    }
+
+    function getWorkDashboardNoteContext(delegationId) {
+      let input = null;
+      if (els.wdDetailPane && els.wdDetailPane.querySelector) {
+        const form = els.wdDetailPane.querySelector(
+          'form[data-action="wd-inline-submit"][data-delegation-id="' + escapeSelector(delegationId) + '"]'
+        );
+        if (form && form.querySelector) {
+          input = form.querySelector('input[name="note"]');
+        }
+      }
+      const rawNote = input ? input.value : (store.wdReplyDrafts.get(delegationId) || "");
+      return {
+        explicitNote: String(rawNote || ""),
+        noteInputEl: input,
+        clearWdDraft: true
+      };
+    }
+
+    function guardWorkDashboardDecision(delegationId, expectedRev) {
+      if (!delegationId) return { stale: true, rev: null, seq: null };
+      const current = mergeWorkSummaryAndDetail(findWorkJob(delegationId), store.delegationDetails.get(delegationId));
+      const curState = current ? (current.state || current.own_state || "") : "";
+      const curRev = extractDelegationRev(current);
+      const curSeq = current && current.guard && current.guard.decision_seq != null
+        ? current.guard.decision_seq
+        : (current && current.decision_seq != null ? current.decision_seq : null);
+      const expRevNum = (expectedRev != null && expectedRev !== "" && Number.isFinite(Number(expectedRev)))
+        ? Number(expectedRev)
+        : null;
+      const isStale = curState !== "needs_you" || (expRevNum != null && curRev != null && curRev !== expRevNum);
+      if (isStale) {
+        showToast("Delegation changed elsewhere — refreshed");
+        renderWorkDashboard();
+        loadDelegationDetail(delegationId, true);
+        return { stale: true, rev: curRev, seq: curSeq };
+      }
+      return { stale: false, rev: curRev != null ? curRev : expRevNum, seq: curSeq };
+    }
+
+    async function markDelegationDone(delegationId, rev, triggerBtn) {
+      if (!delegationId) return { ok: false };
+      const payload = { id: delegationId, client_id: store.clientId };
+      if (rev != null && rev !== "" && !Number.isNaN(Number(rev))) {
+        payload.rev = Number(rev);
+      } else {
+        const cur = mergeWorkSummaryAndDetail(findWorkJob(delegationId), store.delegationDetails.get(delegationId));
+        const curRev = extractDelegationRev(cur);
+        if (curRev != null) payload.rev = curRev;
+      }
+      if (triggerBtn) triggerBtn.disabled = true;
+      try {
+        const result = await postDelegationMutation("/api/done", payload, delegationId);
+        if (result.ok) {
+          showToast("Marked done");
+          loadDelegationDetail(delegationId, true);
+        }
+        return result;
+      } catch (_) {
+        showToast("Disconnected — could not mark done.");
+        return { ok: false };
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+      }
+    }
+
+    async function sendApprovalDecision(delegationId, decision, rev, decisionSeq, triggerBtn, opts) {
+      const options = opts && typeof opts === "object" ? opts : null;
+      const hasExplicitNote = Boolean(options && typeof options.explicitNote === "string");
+      const noteEl = hasExplicitNote
+        ? (options.noteInputEl || null)
+        : doc.querySelector('[data-approval-note="' + escapeSelector(delegationId) + '"]');
+      const storedDraft = hasExplicitNote ? null : store.approvalNotes.get(delegationId);
+      const inlineNote = hasExplicitNote
+        ? options.explicitNote.trim()
+        : (noteEl ? noteEl.value.trim() : (storedDraft ? storedDraft.text.trim() : ""));
       const attachedNotes = store.reviewNotes.filter(function (n) { return n.threadId === delegationId; });
       const notesBlock = formatReviewNotesBlock(attachedNotes);
       const fullNote = [inlineNote, notesBlock].filter(Boolean).join("\n\n");
@@ -7770,9 +8494,12 @@
       if (triggerBtn) triggerBtn.disabled = true;
       try {
         const result = await postDelegationMutation("/api/approve", payload, delegationId);
-        if (!result.ok) return;
+        if (!result.ok) return result;
 
         clearApprovalNoteDraft(store, delegationId);
+        if (options && options.clearWdDraft) {
+          store.wdReplyDrafts.delete(delegationId);
+        }
         if (noteEl) noteEl.value = "";
         const staleEl = doc.querySelector('[data-approval-id="' + escapeSelector(delegationId) + '"] .b3-note-stale');
         if (staleEl) staleEl.classList.add("hidden");
@@ -7781,11 +8508,16 @@
           renderReviewNotesTray();
         }
         showToast("Decision submitted (" + decision + ")");
-        if (store.activeThread.type === "delegation" && store.activeThread.id === delegationId) {
+        if (
+          (store.activeThread.type === "delegation" && store.activeThread.id === delegationId) ||
+          (store.activeThread.type === "work" && wdSelectedId === delegationId)
+        ) {
           loadDelegationDetail(delegationId, true);
         }
+        return result;
       } catch (_) {
         showToast("Disconnected — could not submit decision.");
+        return { ok: false };
       } finally {
         if (triggerBtn) triggerBtn.disabled = false;
       }
@@ -8080,13 +8812,7 @@
           const act = btn.getAttribute("data-action");
           const sid = btn.getAttribute("data-submission-id");
           if (act === "retry-failed") {
-            const rec = store.failedSubmissions.find(function (f) { return f.submission_id === sid; });
-            if (rec) {
-              store.failedSubmissions = store.failedSubmissions.filter(function (f) { return f.submission_id !== sid; });
-              renderFailedQueueDock();
-              renderAssistantStream(false);
-              submitComposerMessage({ text: rec.text, attachments: rec.attachments, retrySubmissionId: rec.submission_id });
-            }
+            retryFailedSubmission(sid);
           } else if (act === "dismiss-failed") {
             store.failedSubmissions = store.failedSubmissions.filter(function (f) { return f.submission_id !== sid; });
             renderFailedQueueDock();
@@ -8122,57 +8848,95 @@
       }
       if (els.wdTabNow) {
         els.wdTabNow.addEventListener("click", function () {
+          const prevId = wdSelectedId;
           wdTab = "now";
           wdMobileDetailOpen = false;
           renderWorkDashboard();
+          if (wdSelectedId && wdSelectedId !== prevId) maybeFetchWorkDashboardDetail(wdSelectedId);
         });
       }
       if (els.wdTabRecent) {
         els.wdTabRecent.addEventListener("click", function () {
+          const prevId = wdSelectedId;
           wdTab = "recent";
           wdMobileDetailOpen = false;
           renderWorkDashboard();
+          if (wdSelectedId && wdSelectedId !== prevId) maybeFetchWorkDashboardDetail(wdSelectedId);
         });
       }
       if (els.wdSearchInput) {
         els.wdSearchInput.addEventListener("input", function () {
+          const prevId = wdSelectedId;
           renderWorkDashboard();
+          if (wdSelectedId && wdSelectedId !== prevId) maybeFetchWorkDashboardDetail(wdSelectedId);
         });
       }
       if (els.workDashboard) {
+        els.workDashboard.addEventListener("input", function (e) {
+          const input = e.target && e.target.closest ? e.target.closest(".wd-inline-input") : null;
+          if (!input) return;
+          const form = input.closest('form[data-action="wd-inline-submit"]');
+          const did = form ? form.getAttribute("data-delegation-id") : "";
+          if (!did) return;
+          if (input.value) {
+            store.wdReplyDrafts.set(did, input.value);
+          } else {
+            store.wdReplyDrafts.delete(did);
+          }
+        });
         els.workDashboard.addEventListener("click", function (e) {
           const btn = e.target.closest("[data-action]");
           if (!btn) return;
           const act = btn.getAttribute("data-action");
           if (act === "wd-space") {
+            const prevId = wdSelectedId;
             wdSpaceSlug = btn.getAttribute("data-space-slug") || "";
             renderWorkDashboard();
+            if (wdSelectedId && wdSelectedId !== prevId) maybeFetchWorkDashboardDetail(wdSelectedId);
           } else if (act === "wd-select") {
-            wdSelectedId = btn.getAttribute("data-delegation-id") || "";
+            const nextId = btn.getAttribute("data-delegation-id") || "";
+            const changed = nextId !== wdSelectedId;
+            wdSelectedId = nextId;
             if (win.innerWidth < MOBILE_BREAKPOINT) wdMobileDetailOpen = true;
             renderWorkDashboard();
+            if (wdSelectedId && (changed || !store.delegationDetails.has(wdSelectedId))) {
+              maybeFetchWorkDashboardDetail(wdSelectedId);
+            }
+          } else if (act === "wd-retry-detail") {
+            const did = btn.getAttribute("data-delegation-id") || wdSelectedId;
+            if (did) maybeFetchWorkDashboardDetail(did, { force: true });
           } else if (act === "wd-mobile-back") {
             wdMobileDetailOpen = false;
             renderWorkDashboard();
           } else if (act === "wd-approve") {
+            const did = btn.getAttribute("data-delegation-id");
+            const guard = guardWorkDashboardDecision(did, btn.getAttribute("data-rev"));
+            if (guard.stale) return;
+            const noteCtx = getWorkDashboardNoteContext(did);
             sendApprovalDecision(
-              btn.getAttribute("data-delegation-id"),
+              did,
               "approve",
-              btn.getAttribute("data-rev"),
-              btn.getAttribute("data-decision-seq"),
-              btn
+              guard.rev != null ? guard.rev : btn.getAttribute("data-rev"),
+              guard.seq != null ? guard.seq : btn.getAttribute("data-decision-seq"),
+              btn,
+              noteCtx
             );
           } else if (act === "wd-choice") {
+            const did = btn.getAttribute("data-delegation-id");
+            const guard = guardWorkDashboardDecision(did, btn.getAttribute("data-rev"));
+            if (guard.stale) return;
+            const noteCtx = getWorkDashboardNoteContext(did);
             sendApprovalDecision(
-              btn.getAttribute("data-delegation-id"),
+              did,
               btn.getAttribute("data-decision") || "approve",
-              btn.getAttribute("data-rev"),
-              btn.getAttribute("data-decision-seq"),
-              btn
+              guard.rev != null ? guard.rev : btn.getAttribute("data-rev"),
+              guard.seq != null ? guard.seq : btn.getAttribute("data-decision-seq"),
+              btn,
+              noteCtx
             );
           } else if (act === "wd-done") {
             const did = btn.getAttribute("data-delegation-id");
-            postDelegationMutation("/api/delegations/" + encodeURIComponent(did) + "/done", { client_id: store.clientId }, did);
+            markDelegationDone(did, btn.getAttribute("data-rev"), btn);
           } else if (act === "wd-cancel") {
             const did = btn.getAttribute("data-delegation-id");
             postDelegationMutation("/api/delegations/" + encodeURIComponent(did) + "/cancel", { client_id: store.clientId }, did);
@@ -8194,29 +8958,41 @@
           const val = input ? input.value.trim() : "";
           if (!val) return;
           if (mode === "answer") {
-            const job = store.delegationDetails.get(did) || findWorkJob(did);
-            const rev = job && job.guard && job.guard.rev != null ? job.guard.rev : (job ? job.rev : null);
-            const seq = job && job.guard && job.guard.decision_seq != null ? job.guard.decision_seq : (job ? job.decision_seq : null);
+            const guard = guardWorkDashboardDecision(did, form.getAttribute("data-rev"));
+            if (guard.stale) return;
             const payload = { id: did, answer: val, note: val, client_id: store.clientId };
-            if (rev != null) payload.rev = rev;
-            if (seq != null) payload.decision_seq = seq;
+            if (guard.rev != null) payload.rev = guard.rev;
+            if (guard.seq != null) payload.decision_seq = guard.seq;
             const res = await postDelegationMutation("/api/approve", payload, did);
-            if (res.ok && input) input.value = "";
+            if (res.ok) {
+              store.wdReplyDrafts.delete(did);
+              clearApprovalNoteDraft(store, did);
+              if (input) input.value = "";
+              loadDelegationDetail(did, true);
+            }
           } else {
-            const res = await postDelegationMutation("/api/steer", { id: did, instruction: val, client_id: store.clientId }, did);
-            if (res.ok && input) input.value = "";
+            const job = mergeWorkSummaryAndDetail(findWorkJob(did), store.delegationDetails.get(did));
+            const rev = extractDelegationRev(job);
+            const payload = { id: did, instruction: val, client_id: store.clientId };
+            if (rev != null) payload.rev = rev;
+            const res = await postDelegationMutation("/api/steer", payload, did);
+            if (res.ok) {
+              store.wdReplyDrafts.delete(did);
+              if (input) input.value = "";
+              loadDelegationDetail(did, true);
+            }
           }
         });
       }
       if (els.reviewApproveBtn) {
         els.reviewApproveBtn.addEventListener("click", async function () {
-          if (store.activeThread.type !== "delegation") return;
+          if (store.activeThread.type !== "delegation" || reviewSheetLoading) return;
           const did = store.activeThread.id;
-          const job = store.delegationDetails.get(did) || findWorkJob(did);
-          const rev = job && job.guard && job.guard.rev != null ? job.guard.rev : (job ? job.rev : null);
+          const job = mergeWorkSummaryAndDetail(findWorkJob(did), store.delegationDetails.get(did));
+          const rev = extractDelegationRev(job);
           const seq = job && job.guard && job.guard.decision_seq != null ? job.guard.decision_seq : (job ? job.decision_seq : null);
-          await sendApprovalDecision(did, "approve", rev, seq, els.reviewApproveBtn);
-          closeReviewSheet();
+          const res = await sendApprovalDecision(did, "approve", rev, seq, els.reviewApproveBtn);
+          if (res && res.ok) closeReviewSheet();
         });
       }
 
@@ -8467,19 +9243,7 @@
           if (action === "delegation-done") {
             const did = actionEl.getAttribute("data-delegation-id");
             const rev = actionEl.getAttribute("data-rev");
-            const payload = { id: did, client_id: store.clientId };
-            if (rev != null && rev !== "" && !Number.isNaN(Number(rev))) payload.rev = Number(rev);
-            actionEl.disabled = true;
-            postDelegationMutation("/api/done", payload, did).then(function (result) {
-              if (result.ok) {
-                showToast("Marked done");
-                loadDelegationDetail(did, true);
-              }
-            }).catch(function () {
-              showToast("Disconnected — could not mark done.");
-            }).finally(function () {
-              actionEl.disabled = false;
-            });
+            markDelegationDone(did, rev, actionEl);
             return;
           }
 
@@ -8525,15 +9289,7 @@
 
           if (action === "retry-failed") {
             const fid = actionEl.getAttribute("data-failed-id");
-            const idx = store.failedSubmissions.findIndex(function (f) { return f.submission_id === fid; });
-            if (idx >= 0) {
-              const rec = store.failedSubmissions.splice(idx, 1)[0];
-              submitComposerMessage({
-                reuseSubmissionId: rec.submission_id,
-                overrideText: rec.text,
-                overrideAttachments: rec.attachments
-              });
-            }
+            retryFailedSubmission(fid);
             return;
           }
 
@@ -8877,6 +9633,7 @@
           const btn = e.target.closest('[data-action="select-review-tab"]');
           if (!btn) return;
           activeReviewTabId = btn.getAttribute("data-tab-id");
+          reviewSheetUserSelectedTab = true;
           editingAnchor = null;
           renderReviewTabs();
           renderReviewStage();
@@ -9062,11 +9819,31 @@
     return {
       store: store,
       boot: boot,
+      bindEvents: bindEvents,
       handleIncomingEvent: handleIncomingEvent,
       selectAssistantThread: selectAssistantThread,
+      openWorkDashboard: openWorkDashboard,
+      renderWorkDashboard: renderWorkDashboard,
+      renderAssistantStream: renderAssistantStream,
+      renderFailedQueueDock: renderFailedQueueDock,
+      patchEntryDom: patchEntryDom,
       openDelegationThread: openDelegationThread,
+      loadDelegationDetail: loadDelegationDetail,
+      loadEarlierTranscript: loadEarlierTranscript,
+      loadEarlierDelegationEvents: loadEarlierDelegationEvents,
+      submitComposerMessage: submitComposerMessage,
+      retryFailedSubmission: retryFailedSubmission,
       openReviewSheet: openReviewSheet,
-      closeReviewSheet: closeReviewSheet
+      closeReviewSheet: closeReviewSheet,
+      _setSocketForTest: function (sock) { ws = sock; },
+      _getReviewStateForTest: function () {
+        return {
+          loading: reviewSheetLoading,
+          delegationId: reviewSheetDelegationId,
+          activeTabId: activeReviewTabId,
+          tabs: reviewTabs.slice()
+        };
+      }
     };
   }
 
@@ -9116,6 +9893,9 @@
       normalizeEntryRole: normalizeEntryRole,
       formatSystemEventText: formatSystemEventText,
       normalizeDelegationDetail: normalizeDelegationDetail,
+      mergeWorkSummaryAndDetail: mergeWorkSummaryAndDetail,
+      mergeDelegationEvents: mergeDelegationEvents,
+      mergeDelegationDetail: mergeDelegationDetail,
       createStore: createStore,
       setLocalDraft: setLocalDraft,
       markDraftSent: markDraftSent,

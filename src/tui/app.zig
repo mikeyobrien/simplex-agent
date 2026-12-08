@@ -4590,7 +4590,7 @@ pub const App = struct {
     }
 
     pub fn appendHandoffSent(self: *App, id: []const u8, title: []const u8) error{OutOfMemory}!void {
-        const text = try std.fmt.allocPrint(self.allocator, assistant_prompt_prefix ++ "Handoff sent · {s} · {s}", .{ id, title });
+        const text = try std.fmt.allocPrint(self.allocator, assistant_prompt_prefix ++ "Handoff · {s} · {s}", .{ id, title });
         errdefer self.allocator.free(text);
         const entry_index = self.entries.items.len;
         try self.entries.append(self.allocator, .{ .kind = .handoff_sent, .text = text });
@@ -8365,7 +8365,7 @@ test "sent handoff renders a green transcript band with the Assistant glyph and 
     try app.appendHandoffSent("dlg_12", "Verify cache warmup");
 
     const window = Window{ .rows = 8, .cols = 60 };
-    const label = "⋔ Handoff sent · dlg_12 · Verify cache warmup";
+    const label = "⋔ Handoff · dlg_12 · Verify cache warmup";
     try app.prepareLayout(window.cols);
     const row = app.rowText(window, app.frameGeometry(window).layout.first_message_row);
     try std.testing.expect(std.mem.startsWith(u8, row, "\x1b[48;2;24;44;30m" ++ label));
