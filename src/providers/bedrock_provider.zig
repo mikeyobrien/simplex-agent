@@ -402,6 +402,7 @@ pub const BedrockProvider = struct {
         if (event_sink) |sink| {
             var acc = ConverseStreamAccumulator.init(allocator);
             defer acc.deinit();
+            acc.error_detail = request.error_detail;
             try drainEventStream(allocator, reader, &acc, sink, request.reasoning_sink);
             var response = try acc.finish(self.config.model);
             response.duration_ms = provider_mod.elapsedMsSince(io, started_at);
@@ -1511,6 +1512,7 @@ pub const ConverseStreamAccumulator = struct {
     tools: std.ArrayList(PendingToolUse) = .empty,
     usage: Usage = .{},
     stop_reason: ?provider_mod.StopReason = null,
+    error_detail: ?*provider_mod.ErrorDetail = null,
 
     pub fn init(allocator: std.mem.Allocator) ConverseStreamAccumulator {
         return .{ .allocator = allocator };
@@ -1544,6 +1546,7 @@ pub const ConverseStreamAccumulator = struct {
 
         if (hdrs.message_type) |mtype| {
             if (std.mem.eql(u8, mtype, "exception") or std.mem.eql(u8, mtype, "error")) {
+                if (self.error_detail) |detail| recordStreamException(self.allocator, detail, hdrs.exception_type, payload);
                 return mapBedrockException(hdrs.exception_type);
             }
         }
@@ -1676,6 +1679,29 @@ pub const ConverseStreamAccumulator = struct {
         };
     }
 };
+
+fn recordStreamException(
+    allocator: std.mem.Allocator,
+    detail: *provider_mod.ErrorDetail,
+    exception_type: ?[]const u8,
+    payload: []const u8,
+) void {
+    const name = exception_type orelse "stream error";
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch {
+        detail.set(name);
+        return;
+    };
+    defer parsed.deinit();
+    if (parsed.value == .object) {
+        if (parsed.value.object.get("message")) |message| {
+            if (message == .string and message.string.len > 0) {
+                detail.setFmt("{s}: {s}", .{ name, message.string });
+                return;
+            }
+        }
+    }
+    detail.set(name);
+}
 
 fn mapBedrockException(exception_type: ?[]const u8) ChatProvider.Error {
     const name = exception_type orelse return error.Unavailable;
@@ -1924,7 +1950,10 @@ test "ConverseStreamAccumulator decodes binary EventStream reasoning, text, chun
 
     const err_frame = try buildTestEventFrame(allocator, "exception", ":exception-type", "throttlingException", "{\"message\":\"slow down\"}");
     defer allocator.free(err_frame);
+    var detail: provider_mod.ErrorDetail = .{};
+    acc.error_detail = &detail;
     try std.testing.expectError(error.RateLimited, acc.feedFrame(err_frame, text_sink, reason_sink));
+    try std.testing.expectEqualStrings("throttlingException: slow down", detail.slice());
 }
 
 test "ConverseStream that spends max_tokens before any content returns no text, no tool call and stop reason max_tokens" {
@@ -2358,6 +2387,7 @@ const ScriptedConverseServer = struct {
     const Reply = struct {
         status: std.http.Status,
         body: []const u8,
+        content_type: []const u8 = "application/json",
     };
 
     server: std.Io.net.Server,
@@ -2393,7 +2423,7 @@ const ScriptedConverseServer = struct {
             self.hits += 1;
             req.respond(reply.body, .{
                 .status = reply.status,
-                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                .extra_headers = &.{.{ .name = "content-type", .value = reply.content_type }},
             }) catch return;
         }
     }
@@ -2560,6 +2590,56 @@ test "Converse input-too-long rejection in auto mode returns the overflow error 
     try std.testing.expectEqualStrings("HTTP 400: Input is too long for requested model.", detail.slice());
     try std.testing.expect(provider_mod.isContextOverflowError(detail.slice()));
     try std.testing.expect(!provider.routesToMantle(io, "us.anthropic.claude-sonnet-4-5-20250929-v1:0"));
+}
+
+test "ConverseStream validation exception refusing maxTokens is retried at the limit Bedrock states" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const refusal_frame = try buildTestEventFrame(
+        allocator,
+        "exception",
+        ":exception-type",
+        "validationException",
+        "{\"message\":\"The maximum tokens you requested exceeds the model limit of 64000. Try again with a maximum tokens value that is lower than 64000.\"}",
+    );
+    defer allocator.free(refusal_frame);
+    const replies = [_]ScriptedConverseServer.Reply{
+        .{ .status = .ok, .body = refusal_frame, .content_type = "application/vnd.amazon.eventstream" },
+        converse_ok_reply,
+    };
+    var srv = try ScriptedConverseServer.listen(io, &replies);
+    defer srv.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, ScriptedConverseServer.serve, .{&srv});
+    const runtime_endpoint = try srv.endpoint(allocator);
+    defer allocator.free(runtime_endpoint);
+
+    var provider = BedrockProvider.init(allocator, .{
+        .region = "us-east-1",
+        .model = "us.anthropic.claude-fable-5-2",
+        .api_mode = .auto,
+        .runtime_endpoint = runtime_endpoint,
+        .mantle_endpoint = closed_mantle_endpoint,
+        .auth = .{ .bearer_token = "tok", .allow_cli_credentials = false },
+    });
+    defer provider.deinit();
+
+    const NullSink = struct {
+        fn onDelta(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+    };
+    var dummy: u8 = 0;
+    const sink = StreamSink{ .ctx = &dummy, .onDelta = NullSink.onDelta };
+    const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
+    const resp = try provider.complete(allocator, io, .{ .messages = &msgs, .stream_sink = sink });
+    defer resp.deinit(allocator);
+    thread.join();
+
+    try std.testing.expectEqualStrings("ok", resp.text);
+    try std.testing.expectEqual(@as(usize, 2), srv.hits);
+    try std.testing.expectEqual(@as(?u32, 128_000), srv.max_tokens_seen[0]);
+    try std.testing.expectEqual(@as(?u32, 64_000), srv.max_tokens_seen[1]);
+    try std.testing.expect(!provider.routesToMantle(io, "us.anthropic.claude-fable-5-2"));
 }
 
 test "converseModelLimits matches region prefixes, ARNs, and versioned ids exactly and ignores unknown models" {
