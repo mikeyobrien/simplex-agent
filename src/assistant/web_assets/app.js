@@ -508,6 +508,7 @@
       model: "",
       effort: "",
       connection: "disconnected",
+      daemonRestarting: false,
       reconnectAttempt: 0,
       lastPongAt: 0,
       turn: {
@@ -581,8 +582,33 @@
 
     const type = msg.type;
 
+    if (type === "daemon_restarting") {
+      store.daemonRestarting = true;
+      if (store.draft.text && store.draft.text.length > 0) {
+        store.draft.dirty = true;
+      }
+      changed.push("daemon_restarting");
+      return { changed: changed, reason: msg.reason || "upgrade" };
+    }
+
     if (type === "snapshot") {
-      store.daemon = msg.daemon || null;
+      const prevDaemon = store.daemon;
+      const nextDaemon = msg.daemon || null;
+      const daemonChanged = Boolean(
+        options.isReconnect &&
+        prevDaemon &&
+        nextDaemon &&
+        ((prevDaemon.epoch && nextDaemon.epoch && prevDaemon.epoch !== nextDaemon.epoch) ||
+          (prevDaemon.pid && nextDaemon.pid && prevDaemon.pid !== nextDaemon.pid))
+      );
+      store.daemon = nextDaemon;
+      store.daemonRestarting = false;
+      if (typeof msg.seq === "number") {
+        store.seq = msg.seq;
+      }
+      if (daemonChanged) {
+        store.draft.rev = 0;
+      }
       if (typeof msg.model === "string") store.model = msg.model;
       if (typeof msg.effort === "string") store.effort = msg.effort;
 
@@ -632,8 +658,9 @@
         applyDeepenEvent(store, msg.deepen);
       }
 
+      const draftNeedsFlush = Boolean(options.isReconnect && store.draft.dirty && store.draft.text.length > 0);
       changed.push("snapshot", "entries", "turn", "work", "deepen", "meta");
-      return { changed: changed };
+      return { changed: changed, daemonChanged: daemonChanged, draftNeedsFlush: draftNeedsFlush };
     }
 
     if (type === "entry_append") {
@@ -1355,11 +1382,13 @@
       }
     }
 
-    function scheduleReconnect() {
+    function scheduleReconnect(fast) {
       if (signedOut || reconnectTimer) return;
       setConnectionStatus("reconnecting");
-      const exp = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(1.8, store.reconnectAttempt));
-      const jitter = 0.75 + Math.random() * 0.5;
+      const exp = fast
+        ? 150
+        : Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(1.8, store.reconnectAttempt));
+      const jitter = fast ? 1 : (0.75 + Math.random() * 0.5);
       const delay = Math.round(exp * jitter);
       store.reconnectAttempt = Math.min(store.reconnectAttempt + 1, 12);
       reconnectTimer = win.setTimeout(function () {
@@ -1428,13 +1457,30 @@
           checkAuthAndBoot();
           return;
         }
-        scheduleReconnect();
+        const isServiceRestart = Boolean((ev && ev.code === 1012) || store.daemonRestarting);
+        if (isServiceRestart) {
+          store.reconnectAttempt = 0;
+        }
+        scheduleReconnect(isServiceRestart);
       };
     }
 
     function handleIncomingEvent(msg) {
       const res = applyServerEvent(store, msg, { isReconnect: currentSocketIsReconnect });
       const changed = res.changed || [];
+
+      if (changed.includes("daemon_restarting")) {
+        setConnectionStatus("reconnecting");
+      }
+      if (res.draftNeedsFlush) {
+        sendOp({
+          op: "draft_update",
+          text: store.draft.text,
+          cursor: store.draft.cursor,
+          base_rev: store.draft.rev
+        });
+        store.draft.dirty = false;
+      }
 
       if (changed.includes("meta")) renderComposerMeta();
       if (changed.includes("turn")) {

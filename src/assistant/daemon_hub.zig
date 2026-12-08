@@ -45,6 +45,27 @@ pub const HubStatusSnapshot = struct {
     }
 };
 
+pub const UpgradeRequest = struct {
+    binary_path: []const u8,
+    wait_idle_ms: u64 = 30_000,
+    force: bool = false,
+};
+
+pub const UpgradeStatus = enum {
+    upgrading,
+    draining,
+    already_upgrading,
+    unsupported,
+    failed,
+};
+
+pub const UpgradeDecision = struct {
+    status: UpgradeStatus,
+    idle: bool = false,
+    foreground_busy: bool = false,
+    active_jobs: usize = 0,
+};
+
 pub const Callbacks = struct {
     ctx: ?*anyopaque = null,
     on_submit: ?*const fn (ctx: *anyopaque, prompt: []const u8, client_id: []const u8) bool = null,
@@ -52,6 +73,8 @@ pub const Callbacks = struct {
     on_deepen_start: ?*const fn (ctx: *anyopaque, draft: []const u8, draft_rev: u64, client_id: []const u8) bool = null,
     on_deepen_cancel: ?*const fn (ctx: *anyopaque, client_id: []const u8) bool = null,
     on_shutdown: ?*const fn (ctx: *anyopaque) void = null,
+    on_upgrade: ?*const fn (ctx: *anyopaque, req: UpgradeRequest) UpgradeDecision = null,
+    is_upgrading: ?*const fn (ctx: *anyopaque) bool = null,
 };
 
 pub const InlineHandler = struct {
@@ -458,6 +481,21 @@ const TrackedFd = struct {
     pfd_index: usize,
 };
 
+var last_hub_epoch: std.atomic.Value(u64) = .init(0);
+
+fn nextMonotonicEpoch(now_ms: i64) u64 {
+    const candidate: u64 = if (now_ms > 0) @intCast(now_ms) else 1;
+    var prev = last_hub_epoch.load(.acquire);
+    while (true) {
+        const next: u64 = if (candidate > prev) candidate else prev + 1;
+        if (last_hub_epoch.cmpxchgWeak(prev, next, .acq_rel, .acquire)) |actual| {
+            prev = actual;
+            continue;
+        }
+        return next;
+    }
+}
+
 pub const SurfaceHub = struct {
     allocator: Allocator,
     io: Io,
@@ -510,7 +548,7 @@ pub const SurfaceHub = struct {
         errdefer allocator.free(deepen_origin);
 
         const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
-        const epoch: u64 = if (now_ms > 0) @intCast(now_ms) else 1;
+        const epoch = nextMonotonicEpoch(now_ms);
 
         self.* = .{
             .allocator = allocator,
@@ -2089,6 +2127,45 @@ pub const SurfaceHub = struct {
         self.wake.notify();
     }
 
+    pub fn publishDaemonRestarting(self: *SurfaceHub, reason: []const u8) Allocator.Error!void {
+        self.mutex.lockUncancelable(self.io);
+        {
+            defer self.mutex.unlock(self.io);
+            const next_seq = self.seq + 1;
+            const event_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                .type = "daemon_restarting",
+                .seq = next_seq,
+                .reason = reason,
+                .old_pid = self.daemon_pid,
+                .old_epoch = self.daemon_epoch,
+            });
+            defer self.allocator.free(event_line);
+            self.seq = next_seq;
+            self.broadcastLocked(event_line);
+        }
+        self.wake.notify();
+    }
+
+    pub fn flushSubscribers(self: *SurfaceHub, timeout_ms: i64) void {
+        self.wake.notify();
+        const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + @max(timeout_ms, 0);
+        while (true) {
+            var pending = false;
+            self.mutex.lockUncancelable(self.io);
+            for (self.subscribers.items) |*sub| {
+                if (!sub.evicted and sub.hasPendingWrite()) {
+                    pending = true;
+                    break;
+                }
+            }
+            self.mutex.unlock(self.io);
+            if (!pending) return;
+            if (std.Io.Clock.awake.now(self.io).toMilliseconds() >= deadline) return;
+            self.wake.notify();
+            self.io.sleep(.fromMilliseconds(5), .awake) catch return;
+        }
+    }
+
     pub fn requestShutdown(self: *SurfaceHub) void {
         self.mutex.lockUncancelable(self.io);
         const cb = self.callbacks;
@@ -2099,6 +2176,32 @@ pub const SurfaceHub = struct {
                 on_shutdown(ctx);
             }
         }
+    }
+
+    pub fn requestUpgrade(self: *SurfaceHub, req: UpgradeRequest) UpgradeDecision {
+        self.mutex.lockUncancelable(self.io);
+        const cb = self.callbacks;
+        self.mutex.unlock(self.io);
+
+        if (cb.on_upgrade) |on_upgrade| {
+            if (cb.ctx) |ctx| {
+                return on_upgrade(ctx, req);
+            }
+        }
+        return .{ .status = .unsupported };
+    }
+
+    pub fn isUpgrading(self: *SurfaceHub) bool {
+        self.mutex.lockUncancelable(self.io);
+        const cb = self.callbacks;
+        self.mutex.unlock(self.io);
+
+        if (cb.is_upgrading) |is_upgrading_fn| {
+            if (cb.ctx) |ctx| {
+                return is_upgrading_fn(ctx);
+            }
+        }
+        return false;
     }
 
     fn trimEntriesLocked(self: *SurfaceHub) void {

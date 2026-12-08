@@ -332,6 +332,7 @@ pub const WebServer = struct {
     token_hash: [32]u8,
     wake: WakePipe,
     stopping: std.atomic.Value(bool) = .init(false),
+    stop_ws_close_code: std.atomic.Value(u16) = .init(1001),
     thread: ?std.Thread = null,
     conns: std.ArrayList(*ClientConn) = .empty,
     rate_limits: std.ArrayList(IpRateLimit) = .empty,
@@ -399,6 +400,11 @@ pub const WebServer = struct {
 
     pub fn webUrl(self: *const WebServer) []const u8 {
         return self.bound_url;
+    }
+
+    pub fn stopWithCloseCode(self: *WebServer, close_code: u16) void {
+        self.stop_ws_close_code.store(close_code, .release);
+        self.stop();
     }
 
     pub fn stop(self: *WebServer) void {
@@ -545,6 +551,49 @@ pub const WebServer = struct {
 
             self.housekeepConnections(self.nowMs());
             self.reapClosedConnections();
+        }
+        self.gracefulCloseWebSockets(&pfds);
+    }
+
+    fn gracefulCloseWebSockets(self: *WebServer, pfds: *std.ArrayList(std.posix.pollfd)) void {
+        const close_code = self.stop_ws_close_code.load(.acquire);
+        const now = self.nowMs();
+        var any_ws = false;
+        for (self.conns.items) |conn| {
+            if (conn.closed) continue;
+            if (conn.phase == .ws_open) {
+                any_ws = true;
+                if (conn.hub_fd >= 0) {
+                    self.handleHubReadable(conn, now);
+                }
+                if (!conn.closed and conn.phase == .ws_open) {
+                    self.initiateWsClose(conn, close_code, now);
+                }
+            }
+        }
+        if (!any_ws) return;
+
+        const deadline = now + 50;
+        while (true) {
+            pfds.clearRetainingCapacity();
+            for (self.conns.items) |conn| {
+                if (conn.closed or !conn.hasPendingWrite()) continue;
+                pfds.append(self.allocator, .{
+                    .fd = conn.fd,
+                    .events = std.posix.POLL.OUT,
+                    .revents = 0,
+                }) catch break;
+            }
+            if (pfds.items.len == 0) return;
+            const remaining = deadline - self.nowMs();
+            if (remaining <= 0) return;
+            const ready = std.posix.poll(pfds.items, @intCast(@min(remaining, 10))) catch return;
+            if (ready <= 0) continue;
+            for (self.conns.items) |conn| {
+                if (!conn.closed and conn.hasPendingWrite()) {
+                    self.flushClientWrite(conn);
+                }
+            }
         }
     }
 
@@ -2742,5 +2791,111 @@ test "web server mirrors SurfaceHub events over WS and enforces approval guards 
         const canceled_tr = (try runner.store.snapshotTranscript(cancel_job.id)).?;
         defer canceled_tr.deinit(allocator);
         try std.testing.expectEqual(store_mod.JobState.failed, canceled_tr.state);
+    }
+}
+
+test "web server delivers daemon_restarting and WS 1012 close frame on upgrade and rebinds cleanly for snapshot resync" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const token = "upgrade-ws-token-0123456789abcdef";
+    const bearer_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}\r\n", .{token});
+    defer allocator.free(bearer_hdr);
+
+    var bound_port: u16 = 0;
+    var old_epoch: i64 = 0;
+
+    {
+        var runner1 = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+        defer runner1.deinit();
+        try runner1.startControlSocket();
+        defer runner1.stopControlSocket();
+
+        const job = try runner1.store.createJob(.{
+            .title = "Keep work across upgrade",
+            .goal = "Persist across restart",
+            .next_action = "Check status",
+            .isolation = .readonly,
+        });
+        defer job.deinit(allocator);
+
+        const ctrl1 = runner1.controlServer().?;
+        const hub1 = ctrl1.surfaceHub();
+        _ = try hub1.appendEntry("user", "Before upgrade");
+        old_epoch = @intCast(hub1.daemonInfo().epoch);
+
+        const web1 = try WebServer.start(allocator, io, ctrl1, .{
+            .bind = "127.0.0.1",
+            .port = 0,
+            .token = token,
+        });
+        bound_port = web1.boundPort();
+
+        var ws1 = try TestWsClient.connect(allocator, io, bound_port, bearer_hdr);
+        defer ws1.close();
+
+        const snap1 = try ws1.readUntilEventType("snapshot", 4);
+        defer allocator.free(snap1);
+        try std.testing.expect(std.mem.indexOf(u8, snap1, "Before upgrade") != null);
+        try std.testing.expect(std.mem.indexOf(u8, snap1, "Keep work across upgrade") != null);
+
+        try hub1.publishDaemonRestarting("upgrade");
+        hub1.flushSubscribers(100);
+        web1.stopWithCloseCode(1012);
+
+        var saw_restarting = false;
+        var close_code: u16 = 0;
+        var reads: usize = 0;
+        while (reads < 8) : (reads += 1) {
+            const frame = ws1.readFrame(2_000) catch break;
+            defer allocator.free(frame.payload);
+            if (frame.opcode == 0x1 and std.mem.indexOf(u8, frame.payload, "\"daemon_restarting\"") != null) {
+                saw_restarting = true;
+            } else if (frame.opcode == 0x8 and frame.payload.len >= 2) {
+                close_code = std.mem.readInt(u16, frame.payload[0..2], .big);
+                break;
+            }
+        }
+        try std.testing.expect(saw_restarting);
+        try std.testing.expectEqual(@as(u16, 1012), close_code);
+
+        runner1.store.closeCleanly();
+        runner1.store.releaseSchedulerLock();
+    }
+
+    {
+        var runner2 = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+        defer runner2.deinit();
+        try runner2.startControlSocket();
+        defer runner2.stopControlSocket();
+
+        const ctrl2 = runner2.controlServer().?;
+        const hub2 = ctrl2.surfaceHub();
+        _ = try hub2.appendEntry("user", "Before upgrade");
+        const new_epoch: i64 = @intCast(hub2.daemonInfo().epoch);
+        try std.testing.expect(new_epoch != old_epoch);
+
+        const web2 = try WebServer.start(allocator, io, ctrl2, .{
+            .bind = "127.0.0.1",
+            .port = bound_port,
+            .token = token,
+        });
+        defer web2.stop();
+
+        var ws2 = try TestWsClient.connect(allocator, io, bound_port, bearer_hdr);
+        defer ws2.close();
+
+        const snap2 = try ws2.readUntilEventType("snapshot", 4);
+        defer allocator.free(snap2);
+        try std.testing.expect(std.mem.indexOf(u8, snap2, "Before upgrade") != null);
+        try std.testing.expect(std.mem.indexOf(u8, snap2, "Keep work across upgrade") != null);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, snap2, .{});
+        defer parsed.deinit();
+        const snap_epoch = parsed.value.object.get("daemon").?.object.get("epoch").?.integer;
+        try std.testing.expectEqual(new_epoch, snap_epoch);
     }
 }

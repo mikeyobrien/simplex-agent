@@ -4,6 +4,7 @@ const chat_mod = @import("../agent/chat.zig");
 const control_socket_mod = @import("control_socket.zig");
 const daemon_engine_mod = @import("daemon_engine.zig");
 const daemon_hub_mod = @import("daemon_hub.zig");
+const event_log_mod = @import("../journal/event_log.zig");
 const provider_mod = @import("../providers/provider.zig");
 const runner_mod = @import("runner.zig");
 const store_mod = @import("store.zig");
@@ -22,6 +23,7 @@ pub const default_max_poll_budget_ms: i64 = 8;
 pub const default_reconnect_initial_backoff_ms: i64 = 50;
 pub const default_reconnect_max_backoff_ms: i64 = 1_000;
 pub const default_max_reconnect_attempts: u32 = 12;
+pub const default_upgrade_reconnect_attempts: u32 = 30;
 pub const default_reconnect_handshake_timeout_ms: i64 = 2_000;
 
 pub const ConnectionState = enum {
@@ -35,6 +37,8 @@ pub const PollResult = struct {
     disconnected: bool = false,
     work_updated: bool = false,
     has_more: bool = false,
+    reconnected: bool = false,
+    daemon_upgraded: bool = false,
 };
 
 const PendingSubmission = struct {
@@ -91,6 +95,8 @@ pub const AttachClient = struct {
     reconnect_initial_backoff_ms: i64 = default_reconnect_initial_backoff_ms,
     reconnect_max_backoff_ms: i64 = default_reconnect_max_backoff_ms,
     max_reconnect_attempts: u32 = default_max_reconnect_attempts,
+    upgrade_reconnect_attempts: u32 = default_upgrade_reconnect_attempts,
+    daemon_restarting: bool = false,
     reconnect_handshake_timeout_ms: i64 = default_reconnect_handshake_timeout_ms,
     max_events_per_poll: usize = default_max_events_per_poll,
     max_poll_budget_ms: i64 = default_max_poll_budget_ms,
@@ -566,6 +572,7 @@ pub const AttachClient = struct {
         self.awaiting_reconnect_snapshot = false;
 
         if (self.max_reconnect_attempts == 0) {
+            self.daemon_restarting = false;
             self.connection_state = .disconnected;
             if (app_opt) |app| {
                 _ = app.setReconnecting(false);
@@ -590,8 +597,14 @@ pub const AttachClient = struct {
             return;
         }
 
+        const effective_max_attempts: u32 = if (self.daemon_restarting)
+            @max(self.max_reconnect_attempts, self.upgrade_reconnect_attempts)
+        else
+            self.max_reconnect_attempts;
+
         self.reconnect_attempts += 1;
-        if (self.reconnect_attempts >= self.max_reconnect_attempts) {
+        if (self.reconnect_attempts >= effective_max_attempts) {
+            self.daemon_restarting = false;
             self.connection_state = .disconnected;
             if (app_opt) |app| {
                 _ = app.setReconnecting(false);
@@ -743,7 +756,18 @@ pub const AttachClient = struct {
             const step = try self.applyEventLine(app, line);
             result.dirty = result.dirty or step.dirty;
             result.work_updated = result.work_updated or step.work_updated;
+            result.reconnected = result.reconnected or step.reconnected;
+            result.daemon_upgraded = result.daemon_upgraded or step.daemon_upgraded;
             if (self.connection_state != .connected and !self.awaiting_reconnect_snapshot) break;
+        }
+
+        if (self.connection_state == .connected and self.sub.hasPendingWrite()) {
+            self.sub.flushNonBlocking() catch {
+                self.beginReconnect(app, self.nowMs());
+                result.dirty = true;
+                result.disconnected = (self.connection_state == .disconnected);
+                return result;
+            };
         }
 
         result.has_more = self.sub.hasBufferedEvent() or processed >= limit;
@@ -764,13 +788,19 @@ pub const AttachClient = struct {
 
         if (std.mem.eql(u8, event_type, "snapshot")) {
             const was_reconnect = self.awaiting_reconnect_snapshot;
+            const prev_epoch = self.daemon_epoch;
+            const prev_pid = self.daemon_pid;
             self.awaiting_reconnect_snapshot = false;
+            self.daemon_restarting = false;
             self.connection_state = .connected;
             self.connected = true;
             self.reconnect_attempts = 0;
             _ = app.setReconnecting(false);
             _ = app.setDisconnected(false);
             try self.applySnapshot(app, obj, was_reconnect);
+            const upgraded = was_reconnect and
+                ((prev_epoch != 0 and self.daemon_epoch != prev_epoch) or
+                    (prev_pid != 0 and self.daemon_pid != prev_pid));
             if (was_reconnect) {
                 try self.resendUnconfirmedSubmissions(app);
                 if (self.draft_dirty) {
@@ -779,6 +809,16 @@ pub const AttachClient = struct {
             }
             result.dirty = true;
             result.work_updated = true;
+            result.reconnected = was_reconnect;
+            result.daemon_upgraded = upgraded;
+        } else if (std.mem.eql(u8, event_type, "daemon_restarting")) {
+            self.daemon_restarting = true;
+            if (app.composer.text().len > 0) {
+                self.draft_dirty = true;
+                self.draft_dirty_since_ms = self.nowMs();
+            }
+            _ = app.setReconnecting(true);
+            result.dirty = true;
         } else if (std.mem.eql(u8, event_type, "entry_append")) {
             if (obj.get("entry")) |ev| {
                 if (ev == .object) {
@@ -981,6 +1021,7 @@ pub const AttachClient = struct {
 
     fn applySnapshot(self: *AttachClient, app: *App, obj: std.json.ObjectMap, is_reconnect: bool) !void {
         const prev_epoch = self.daemon_epoch;
+        const prev_pid = self.daemon_pid;
         if (obj.get("daemon")) |dv| {
             if (dv == .object) {
                 if (getInt(dv.object, "pid")) |pid| self.daemon_pid = pid;
@@ -990,12 +1031,19 @@ pub const AttachClient = struct {
             }
         }
 
+        const daemon_changed = is_reconnect and
+            ((prev_epoch != 0 and self.daemon_epoch != prev_epoch) or
+                (prev_pid != 0 and self.daemon_pid != prev_pid));
+        if (daemon_changed) {
+            self.draft_rev = 0;
+        }
+
         const snap_entries: []const std.json.Value = if (obj.get("entries")) |ev|
             (if (ev == .array) ev.array.items else &.{})
         else
             &.{};
 
-        var can_merge = is_reconnect and prev_epoch != 0 and self.daemon_epoch == prev_epoch;
+        var can_merge = is_reconnect and !daemon_changed and prev_epoch != 0 and self.daemon_epoch == prev_epoch;
         if (can_merge and snap_entries.len == 0 and self.hub_entry_map.count() > 0) {
             can_merge = false;
         }
@@ -2897,4 +2945,494 @@ test "attach client stepReconnect polls non-blocking connecting socket and times
     try std.testing.expectEqual(ConnectionState.disconnected, client.connection_state);
     try std.testing.expect(app.isDisconnected());
     try std.testing.expect(client.wakeFd() == null);
+}
+
+test "daemon upgrade on idle hands off cleanly and attached TUI surfaces auto-reconnect preserving Work rail, transcript history, and active composer draft" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fake_bin = try tmp.dir.createFile(io, "simplex-agent-next", .{ .permissions = .fromMode(0o755) });
+    fake_bin.close(io);
+    const fake_bin_path = try tmp.dir.realPathFileAlloc(io, "simplex-agent-next", allocator);
+    defer allocator.free(fake_bin_path);
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const sock_path = try control_socket_mod.socketPathForDir(allocator, dir_buf[0..dir_len]);
+    defer allocator.free(sock_path);
+
+    const RunnerFn = struct {
+        fn run(eng: *daemon_engine_mod.DaemonEngine) void {
+            eng.run() catch {};
+        }
+    };
+
+    const countEntriesContaining = struct {
+        fn count(app: *const App, role_match: app_mod.EntryKind, needle: []const u8) usize {
+            var n: usize = 0;
+            for (app.entries.items) |entry| {
+                if (entry.kind == role_match and std.mem.indexOf(u8, entry.text, needle) != null) n += 1;
+            }
+            return n;
+        }
+    }.count;
+
+    var observer1 = try store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer observer1.deinit();
+    var observer2 = try store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer observer2.deinit();
+
+    var tui1 = App.init(allocator);
+    defer tui1.deinit();
+    tui1.setAssistantMode(true);
+    tui1.attachDelegationStore(&observer1);
+
+    var tui2 = App.init(allocator);
+    defer tui2.deinit();
+    tui2.setAssistantMode(true);
+    tui2.attachDelegationStore(&observer2);
+
+    var client1: AttachClient = undefined;
+    var client2: AttachClient = undefined;
+    var clients_initialized = false;
+    defer if (clients_initialized) {
+        client1.deinit();
+        client2.deinit();
+    };
+
+    var old_epoch: u64 = 0;
+
+    {
+        var runner1 = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+        defer runner1.deinit();
+
+        const work_job = try runner1.store.createJob(.{
+            .title = "Upgrade survival job",
+            .goal = "Remain visible in Work rail after daemon upgrade",
+            .next_action = "Wait for review",
+            .isolation = .readonly,
+        });
+        defer work_job.deinit(allocator);
+
+        var daemon_app1 = App.init(allocator);
+        defer daemon_app1.deinit();
+        daemon_app1.setAssistantMode(true);
+        daemon_app1.attachDelegationStore(&runner1.store);
+        try daemon_app1.setModelLabel("fake/v1");
+        daemon_app1.setEffortLabel("medium");
+
+        var session1 = chat_mod.Session.init(allocator);
+        defer session1.deinit();
+
+        var journal1 = try event_log_mod.SessionWriter.openLazyAt(allocator, io, tmp.dir, tmp.dir, .{
+            .provider = "fake",
+            .model = "fake/v1",
+            .effort = "medium",
+        });
+        var journal1_closed = false;
+        defer if (!journal1_closed) journal1.close();
+        try session1.attachJournal(&daemon_app1, &journal1);
+
+        try runner1.startControlSocketDeferred();
+        defer runner1.stopControlSocket();
+
+        var worker1 = turn_worker_mod.TurnWorker.init(allocator);
+        defer worker1.deinit();
+
+        var prov1 = ScriptedStreamProvider{
+            .allocator = allocator,
+            .io = io,
+            .chunks_by_call = &.{&.{ "Turn persisted ", "safely." }},
+        };
+        var engine1 = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+            .runner = &runner1,
+            .session = &session1,
+            .worker = &worker1,
+            .app = &daemon_app1,
+            .provider = prov1.chatProvider(),
+        });
+        defer engine1.deinit();
+        try engine1.attachToRunner();
+        try runner1.bindControlSocket();
+
+        const thread1 = try std.Thread.spawn(.{}, RunnerFn.run, .{&engine1});
+        var thread1_joined = false;
+        defer if (!thread1_joined) {
+            engine1.requestStop();
+            thread1.join();
+        };
+
+        client1 = try AttachClient.connectAndApply(allocator, io, sock_path, "surface-1", &tui1, &observer1);
+        client2 = try AttachClient.connectAndApply(allocator, io, sock_path, "surface-2", &tui2, &observer2);
+        clients_initialized = true;
+        client1.reconnect_initial_backoff_ms = 20;
+        client1.reconnect_max_backoff_ms = 50;
+        client2.reconnect_initial_backoff_ms = 20;
+        client2.reconnect_max_backoff_ms = 50;
+        old_epoch = client1.daemon_epoch;
+        try std.testing.expect(old_epoch > 0);
+
+        try client1.sendSubmit(&tui1, "Remember this turn");
+        const TurnCtx = struct {
+            c1: *AttachClient,
+            c2: *AttachClient,
+            a1: *App,
+            a2: *App,
+            fn check(c: *@This()) !bool {
+                _ = try c.c1.pollEvents(c.a1);
+                _ = try c.c2.pollEvents(c.a2);
+                const has1 = for (c.a1.entries.items) |e| {
+                    if (e.kind == .assistant_prose and std.mem.indexOf(u8, e.text, "Turn persisted safely.") != null) break true;
+                } else false;
+                const has2 = for (c.a2.entries.items) |e| {
+                    if (e.kind == .assistant_prose and std.mem.indexOf(u8, e.text, "Turn persisted safely.") != null) break true;
+                } else false;
+                return has1 and has2 and !c.a1.isBusy() and !c.a2.isBusy();
+            }
+        };
+        var tctx = TurnCtx{ .c1 = &client1, .c2 = &client2, .a1 = &tui1, .a2 = &tui2 };
+        try waitUntil(io, 5_000, &tctx, TurnCtx.check);
+
+        const IdleCtx = struct {
+            eng: *daemon_engine_mod.DaemonEngine,
+            fn check(c: *@This()) !bool {
+                return !c.eng.foreground_busy.load(.acquire) and c.eng.pendingSubmitCount() == 0;
+            }
+        };
+        var ictx = IdleCtx{ .eng = &engine1 };
+        try waitUntil(io, 2_000, &ictx, IdleCtx.check);
+
+        tui1.setComposerDraftAndCursor("keep my active draft intact", 15);
+        try client1.flushDraftNow(&tui1);
+
+        const up_resp = try control_socket_mod.sendRequest(allocator, io, sock_path, .{
+            .op = "upgrade",
+            .bin = fake_bin_path,
+            .wait_idle_ms = 5_000,
+        });
+        defer allocator.free(up_resp);
+        const up_parsed = try std.json.parseFromSlice(std.json.Value, allocator, up_resp, .{});
+        defer up_parsed.deinit();
+        try std.testing.expect(up_parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("upgrade", up_parsed.value.object.get("op").?.string);
+
+        thread1.join();
+        thread1_joined = true;
+
+        const handoff_bin = engine1.takeUpgradeBinary() orelse return error.ExpectedUpgradeBinary;
+        defer allocator.free(handoff_bin);
+        try std.testing.expectEqualStrings(fake_bin_path, handoff_bin);
+
+        if (runner1.surfaceHub()) |hub1| {
+            try hub1.publishDaemonRestarting("upgrade");
+            hub1.flushSubscribers(100);
+        }
+        runner1.stopControlSocket();
+        runner1.store.closeCleanly();
+        journal1.close();
+        journal1_closed = true;
+        runner1.store.releaseSchedulerLock();
+    }
+
+    const ReconnectingCtx = struct {
+        c1: *AttachClient,
+        c2: *AttachClient,
+        a1: *App,
+        a2: *App,
+        fn check(c: *@This()) !bool {
+            _ = try c.c1.pollEvents(c.a1);
+            _ = try c.c2.pollEvents(c.a2);
+            return c.c1.isReconnecting() and c.c2.isReconnecting();
+        }
+    };
+    var rctx = ReconnectingCtx{ .c1 = &client1, .c2 = &client2, .a1 = &tui1, .a2 = &tui2 };
+    try waitUntil(io, 2_000, &rctx, ReconnectingCtx.check);
+    try std.testing.expect(!tui1.isDisconnected());
+    try std.testing.expect(!tui2.isDisconnected());
+    try std.testing.expectEqualStrings("keep my active draft intact", tui1.composer.text());
+    try std.testing.expectEqual(@as(usize, 15), tui1.composer.cursor);
+
+    {
+        var runner2 = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+        defer runner2.deinit();
+
+        var daemon_app2 = App.init(allocator);
+        defer daemon_app2.deinit();
+        daemon_app2.setAssistantMode(true);
+        daemon_app2.attachDelegationStore(&runner2.store);
+        try daemon_app2.setModelLabel("fake/v2");
+        daemon_app2.setEffortLabel("medium");
+
+        var session2 = chat_mod.Session.init(allocator);
+        defer session2.deinit();
+
+        const fork = (try event_log_mod.loadLatestSessionFork(allocator, io, tmp.dir)) orelse return error.MissingForkAfterUpgrade;
+        defer fork.deinit(allocator);
+
+        var journal2 = try event_log_mod.SessionWriter.openLazyAt(allocator, io, tmp.dir, tmp.dir, .{
+            .provider = "fake",
+            .model = "fake/v2",
+            .effort = "medium",
+            .forked_from = fork.parent_session_id,
+        });
+        defer journal2.close();
+        try session2.attachFork(&daemon_app2, fork);
+        try session2.attachJournal(&daemon_app2, &journal2);
+
+        try runner2.startControlSocketDeferred();
+        defer runner2.stopControlSocket();
+
+        var worker2 = turn_worker_mod.TurnWorker.init(allocator);
+        defer worker2.deinit();
+
+        var prov2 = ScriptedStreamProvider{
+            .allocator = allocator,
+            .io = io,
+            .chunks_by_call = &.{&.{"Post-upgrade reply."}},
+        };
+        var engine2 = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+            .runner = &runner2,
+            .session = &session2,
+            .worker = &worker2,
+            .app = &daemon_app2,
+            .provider = prov2.chatProvider(),
+        });
+        defer engine2.deinit();
+        try engine2.attachToRunner();
+        try runner2.bindControlSocket();
+
+        const thread2 = try std.Thread.spawn(.{}, RunnerFn.run, .{&engine2});
+        defer {
+            engine2.requestStop();
+            thread2.join();
+        }
+
+        const ResyncCtx = struct {
+            c1: *AttachClient,
+            c2: *AttachClient,
+            a1: *App,
+            a2: *App,
+            saw_upgraded1: bool = false,
+            saw_upgraded2: bool = false,
+            fn check(c: *@This()) !bool {
+                const p1 = try c.c1.pollEvents(c.a1);
+                const p2 = try c.c2.pollEvents(c.a2);
+                if (p1.daemon_upgraded) c.saw_upgraded1 = true;
+                if (p2.daemon_upgraded) c.saw_upgraded2 = true;
+                return c.c1.connection_state == .connected and
+                    c.c2.connection_state == .connected and
+                    std.mem.eql(u8, c.a2.composer.text(), "keep my active draft intact");
+            }
+        };
+        var sctx = ResyncCtx{ .c1 = &client1, .c2 = &client2, .a1 = &tui1, .a2 = &tui2 };
+        try waitUntil(io, 5_000, &sctx, ResyncCtx.check);
+
+        try std.testing.expect(sctx.saw_upgraded1);
+        try std.testing.expect(sctx.saw_upgraded2);
+        try std.testing.expect(client1.daemon_epoch != old_epoch);
+        try std.testing.expectEqual(client1.daemon_epoch, client2.daemon_epoch);
+        try std.testing.expect(!tui1.isReconnecting());
+        try std.testing.expect(!tui1.isDisconnected());
+        try std.testing.expect(!tui2.isReconnecting());
+        try std.testing.expect(!tui2.isDisconnected());
+
+        try std.testing.expectEqual(@as(usize, 1), countEntriesContaining(&tui1, .user_prose, "Remember this turn"));
+        try std.testing.expectEqual(@as(usize, 1), countEntriesContaining(&tui1, .assistant_prose, "Turn persisted safely."));
+        try std.testing.expectEqual(@as(usize, 1), countEntriesContaining(&tui2, .user_prose, "Remember this turn"));
+        try std.testing.expectEqual(@as(usize, 1), countEntriesContaining(&tui2, .assistant_prose, "Turn persisted safely."));
+
+        try std.testing.expectEqualStrings("keep my active draft intact", tui1.composer.text());
+        try std.testing.expectEqual(@as(usize, 15), tui1.composer.cursor);
+        try std.testing.expectEqualStrings("keep my active draft intact", tui2.composer.text());
+
+        var proj1 = try observer1.workProjection();
+        defer proj1.deinit();
+        var found_job = false;
+        for (proj1.entries) |job| {
+            if (std.mem.eql(u8, job.title, "Upgrade survival job")) {
+                found_job = true;
+                break;
+            }
+        }
+        try std.testing.expect(found_job);
+
+        try client1.sendSubmit(&tui1, "Post-upgrade check");
+        const PostTurnCtx = struct {
+            c1: *AttachClient,
+            c2: *AttachClient,
+            a1: *App,
+            a2: *App,
+            fn check(c: *@This()) !bool {
+                _ = try c.c1.pollEvents(c.a1);
+                _ = try c.c2.pollEvents(c.a2);
+                const has1 = for (c.a1.entries.items) |e| {
+                    if (e.kind == .assistant_prose and std.mem.indexOf(u8, e.text, "Post-upgrade reply.") != null) break true;
+                } else false;
+                const has2 = for (c.a2.entries.items) |e| {
+                    if (e.kind == .assistant_prose and std.mem.indexOf(u8, e.text, "Post-upgrade reply.") != null) break true;
+                } else false;
+                return has1 and has2;
+            }
+        };
+        var pctx = PostTurnCtx{ .c1 = &client1, .c2 = &client2, .a1 = &tui1, .a2 = &tui2 };
+        try waitUntil(io, 5_000, &pctx, PostTurnCtx.check);
+    }
+}
+
+test "daemon upgrade waits for busy foreground turn to drain on idle and cancels cleanly on timeout without force" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fake_bin = try tmp.dir.createFile(io, "simplex-agent-next", .{ .permissions = .fromMode(0o755) });
+    fake_bin.close(io);
+    const fake_bin_path = try tmp.dir.realPathFileAlloc(io, "simplex-agent-next", allocator);
+    defer allocator.free(fake_bin_path);
+
+    const GatedProvider = struct {
+        io: Io,
+        started: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+
+        const vtable = provider_mod.ChatProvider.VTable{
+            .complete = complete,
+        };
+
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: Allocator,
+            _: Io,
+            request: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.started.store(true, .release);
+            while (!self.release.load(.acquire)) {
+                self.io.sleep(.fromMilliseconds(10), .awake) catch break;
+            }
+            if (request.stream_sink) |sink| _ = sink.emit("Finished active turn.");
+            return .{
+                .text = try alloc.dupe(u8, "Finished active turn."),
+                .model = try alloc.dupe(u8, "fake/gated"),
+            };
+        }
+    };
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    var daemon_app = App.init(allocator);
+    defer daemon_app.deinit();
+    daemon_app.setAssistantMode(true);
+    daemon_app.attachDelegationStore(&runner.store);
+
+    var session = chat_mod.Session.init(allocator);
+    defer session.deinit();
+
+    var worker = turn_worker_mod.TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var gated = GatedProvider{ .io = io };
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &daemon_app,
+        .provider = gated.chatProvider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const RunnerFn = struct {
+        fn run(eng: *daemon_engine_mod.DaemonEngine) void {
+            eng.run() catch {};
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, RunnerFn.run, .{&engine});
+    var joined = false;
+    defer if (!joined) {
+        gated.release.store(true, .release);
+        engine.requestStop();
+        thread.join();
+    };
+
+    const sock_path = runner.controlSocketPath().?;
+
+    const submit_resp = try control_socket_mod.sendRequest(allocator, io, sock_path, .{
+        .op = "submit",
+        .text = "Long running work",
+        .client_id = "test-client",
+    });
+    defer allocator.free(submit_resp);
+
+    const StartedCtx = struct {
+        p: *GatedProvider,
+        eng: *daemon_engine_mod.DaemonEngine,
+        fn check(c: *@This()) !bool {
+            return c.p.started.load(.acquire) and c.eng.foreground_busy.load(.acquire);
+        }
+    };
+    var stctx = StartedCtx{ .p = &gated, .eng = &engine };
+    try waitUntil(io, 3_000, &stctx, StartedCtx.check);
+
+    {
+        const resp = try control_socket_mod.sendRequest(allocator, io, sock_path, .{
+            .op = "upgrade",
+            .bin = fake_bin_path,
+            .wait_idle_ms = 120,
+            .force = false,
+        });
+        defer allocator.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("draining", parsed.value.object.get("status").?.string);
+        try std.testing.expect(!parsed.value.object.get("idle").?.bool);
+        try std.testing.expect(parsed.value.object.get("foreground_busy").?.bool);
+    }
+
+    const CancelledCtx = struct {
+        eng: *daemon_engine_mod.DaemonEngine,
+        r: *runner_mod.AssistantRunner,
+        fn check(c: *@This()) !bool {
+            return !c.eng.upgrade_active_flag.load(.acquire) and !c.r.isDraining();
+        }
+    };
+    var cctx = CancelledCtx{ .eng = &engine, .r = &runner };
+    try waitUntil(io, 2_000, &cctx, CancelledCtx.check);
+    try std.testing.expect(!engine.shouldStop());
+    try std.testing.expect(engine.takeUpgradeBinary() == null);
+
+    {
+        const resp = try control_socket_mod.sendRequest(allocator, io, sock_path, .{
+            .op = "upgrade",
+            .bin = fake_bin_path,
+            .wait_idle_ms = 5_000,
+            .force = false,
+        });
+        defer allocator.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("draining", parsed.value.object.get("status").?.string);
+    }
+    try std.testing.expect(runner.isDraining());
+    try std.testing.expect(!engine.shouldStop());
+
+    gated.release.store(true, .release);
+    thread.join();
+    joined = true;
+
+    const handoff_bin = engine.takeUpgradeBinary() orelse return error.ExpectedUpgradeBinaryAfterDrain;
+    defer allocator.free(handoff_bin);
+    try std.testing.expectEqualStrings(fake_bin_path, handoff_bin);
 }

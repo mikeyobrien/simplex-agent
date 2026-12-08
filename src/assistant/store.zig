@@ -1245,6 +1245,18 @@ pub const Store = struct {
         self.persistShutdownMarkerLocked(now_ms) catch {};
     }
 
+    pub fn releaseSchedulerLock(self: *Store) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        if (self.lock_file) |lf| {
+            if (self.is_scheduler_owner) lf.unlock(self.io);
+            lf.close(self.io);
+            self.lock_file = null;
+        }
+        self.is_scheduler_owner = false;
+    }
+
     pub fn deinit(self: *Store) void {
         if (self.file) |f| f.close(self.io);
         self.file = null;

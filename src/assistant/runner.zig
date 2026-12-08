@@ -477,6 +477,7 @@ pub const AssistantRunner = struct {
     control_socket_mutex: Io.Mutex = .init,
     control_socket: ?*control_socket_mod.Server = null,
     shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    draining: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workers_started: bool = false,
     threads: std.ArrayList(std.Thread) = .empty,
     running_threads: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
@@ -837,7 +838,7 @@ pub const AssistantRunner = struct {
                 self.signalWake();
                 self.notifyControlSocketWorkUpdate();
             }
-            const tick = self.tickWakes() catch null;
+            const tick = if (!self.draining.load(.acquire)) (self.tickWakes() catch null) else null;
             const timeout_ms = if (tick) |result| blk: {
                 const due = result.next_due_ms orelse break :blk 1000;
                 break :blk @min(1000, @max(0, due -| self.store.nowMs()));
@@ -863,6 +864,23 @@ pub const AssistantRunner = struct {
         if (self.control_socket) |server| server.notifyWorkUpdate();
     }
 
+    pub fn setDraining(self: *AssistantRunner, draining: bool) void {
+        self.draining.store(draining, .release);
+        if (!draining) {
+            self.scheduler_pipe.notify();
+        }
+    }
+
+    pub fn isDraining(self: *const AssistantRunner) bool {
+        return self.draining.load(.acquire);
+    }
+
+    pub fn activeJobCount(self: *AssistantRunner) usize {
+        self.active_jobs_mutex.lockUncancelable(self.io);
+        defer self.active_jobs_mutex.unlock(self.io);
+        return self.active_jobs.items.len;
+    }
+
     pub fn startControlSocket(self: *AssistantRunner) !void {
         self.control_socket_mutex.lockUncancelable(self.io);
         defer self.control_socket_mutex.unlock(self.io);
@@ -870,6 +888,23 @@ pub const AssistantRunner = struct {
         if (!self.store.is_scheduler_owner) return;
         const dir = self.opts.assistant_dir orelse return;
         self.control_socket = try control_socket_mod.Server.start(self.allocator, self.io, self, dir);
+    }
+
+    pub fn startControlSocketDeferred(self: *AssistantRunner) !void {
+        self.control_socket_mutex.lockUncancelable(self.io);
+        defer self.control_socket_mutex.unlock(self.io);
+        if (self.control_socket != null) return;
+        if (!self.store.is_scheduler_owner) return;
+        const dir = self.opts.assistant_dir orelse return;
+        self.control_socket = try control_socket_mod.Server.initDeferred(self.allocator, self.io, self, dir);
+    }
+
+    pub fn bindControlSocket(self: *AssistantRunner) !void {
+        self.control_socket_mutex.lockUncancelable(self.io);
+        defer self.control_socket_mutex.unlock(self.io);
+        if (self.control_socket) |server| {
+            try server.startListening();
+        }
     }
 
     pub fn startControlSocketAtPath(self: *AssistantRunner, abs_path: []const u8) !void {
@@ -912,9 +947,18 @@ pub const AssistantRunner = struct {
     }
 
     pub fn startWorkers(self: *AssistantRunner) !void {
+        return self.startWorkersInternal(false);
+    }
+
+    pub fn startWorkersWithDeferredControl(self: *AssistantRunner) !void {
+        return self.startWorkersInternal(true);
+    }
+
+    fn startWorkersInternal(self: *AssistantRunner, defer_control_bind: bool) !void {
         if (self.workers_started) return;
         if (!self.store.is_scheduler_owner) return;
         self.shutdown.store(false, .release);
+        self.draining.store(false, .release);
         const count = try self.budgets.poolSize();
         try self.threads.ensureTotalCapacity(self.allocator, count);
         errdefer {
@@ -931,7 +975,11 @@ pub const AssistantRunner = struct {
         }
         self.store.setSchedulerNotifyFd(self.scheduler_pipe.write_fd);
         self.scheduler_thread = try std.Thread.spawn(.{}, schedulerLoop, .{self});
-        try self.startControlSocket();
+        if (defer_control_bind) {
+            try self.startControlSocketDeferred();
+        } else {
+            try self.startControlSocket();
+        }
         self.workers_started = true;
     }
 
@@ -981,6 +1029,10 @@ pub const AssistantRunner = struct {
         defer _ = self.running_threads.fetchSub(1, .release);
         var idle_ticks: usize = 0;
         while (!self.shutdown.load(.acquire)) {
+            if (self.draining.load(.acquire)) {
+                self.io.sleep(.fromMilliseconds(40), .awake) catch {};
+                continue;
+            }
             const did_work = self.stepQueued(false) catch false;
             if (!did_work) {
                 idle_ticks += 1;
