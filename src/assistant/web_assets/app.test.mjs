@@ -940,3 +940,250 @@ test("P2: semantic tokens handle -1, 10–15m, and skip ALL-CAPS OR AND NOT IF; 
   const cjkLines = pwa.shapeParagraphClauses(cjkSentence, "codeshape");
   assert.ok(cjkLines.length >= 2, `wide CJK undercounted width and failed to split: ${JSON.stringify(cjkLines.map(l => l.text))}`);
 });
+
+
+/* =========================================================================
+ * 5. MULTI-SURFACE UX SUITE (D1 / D2 / D3 / D4 / PAGINATION / TRUST)
+ * ========================================================================= */
+test("D1 & Area 06: no mobile bottom bar, sticky Needs-You strip, tappable reconnect banner, single connection cue, and WCAG AA dark --text-muted", () => {
+  const html = fs.readFileSync(path.join(ASSETS_DIR, "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(ASSETS_DIR, "app.css"), "utf8");
+
+  // D1: explicitly NO bottom navigation bar on mobile; drawer + sticky Needs-You strip below header
+  assert.ok(!html.includes("bottom-nav") && !html.includes("bottom-tab-bar"), "D1 forbids a mobile bottom navigation bar");
+  assert.ok(html.includes('id="needsYouStrip"'), "sticky Needs-You strip must exist");
+  assert.ok(html.includes('id="reconnectBanner"'), "tappable reconnect banner must exist");
+  assert.ok(html.includes('id="draftConflictBar"') && html.includes('id="draftKeepLocalBtn"') && html.includes('id="draftUseRemoteBtn"'));
+  assert.ok(html.includes('id="workDashboard"') && html.includes('id="wdTabNow"') && html.includes('id="wdTabRecent"'));
+  assert.ok(html.includes('id="modelPickerPopover"') && html.includes('id="slashMenu"'));
+  assert.ok(html.includes('id="reviewApproveBtn"'), "mobile thumb-zone Approve button must exist in review footer");
+  assert.ok(css.includes(".status-dot-wrap.is-connected"), "redundant header status dot must hide when connected");
+
+  // Dark theme --text-muted WCAG AA check (#7e8694 on #0e1013 >= 4.5:1)
+  const darkBlockMatch = css.match(/\[data-theme="dark"\]\s*\{([\s\S]*?)\}/);
+  assert.ok(darkBlockMatch, "dark theme block missing");
+  const block = darkBlockMatch[1];
+  const bg = block.match(/--bg:\s*(#[0-9a-fA-F]{6})/)[1];
+  const muted = block.match(/--text-muted:\s*(#[0-9a-fA-F]{6})/)[1];
+  assert.equal(muted.toLowerCase(), "#7e8694");
+  const hexToLum = (hex) => {
+    const c = hex.slice(1);
+    const rgb = [0, 2, 4].map((o) => {
+      const v = parseInt(c.slice(o, o + 2), 16) / 255;
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  };
+  const ratio = (a, b) => {
+    const la = hexToLum(a), lb = hexToLum(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  };
+  assert.ok(ratio(muted, bg) >= 4.5, `dark --text-muted (${muted}) contrast below 4.5:1`);
+});
+
+test("D2: adaptive Spaces grouping flattens at 1 Space, promotes to Space folders at >=2 Spaces, pins Needs-You globally, and distinguishes cancelled vs failed", () => {
+  const singleSpaceWork = pwa.normalizeWork({
+    spaces: [{ slug: "simple-agent", path: "/repo/simple-agent", label: "simple-agent" }],
+    jobs: [
+      { id: "dlg_1", title: "Needs approval", state: "needs_you", space_slug: "simple-agent", rev: 1 },
+      { id: "dlg_2", title: "Running job", state: "running", space_slug: "simple-agent", rev: 1 }
+    ]
+  });
+  const oneRes = pwa.groupWorkBySpaces(singleSpaceWork, { mode: "auto", spaces: singleSpaceWork.spaces });
+  assert.equal(oneRes.effectiveMode, "status");
+  assert.equal(oneRes.canToggleSpaces, false);
+  assert.equal(oneRes.needs_you.length, 1);
+
+  const multiSpaceWork = pwa.normalizeWork({
+    spaces: [
+      { slug: "simple-agent", path: "/repo/simple-agent", label: "simple-agent" },
+      { slug: "homelab", path: "/repo/homelab", label: "homelab" }
+    ],
+    jobs: [
+      { id: "dlg_10", title: "Urgent question", state: "needs_you", space_slug: "homelab", rev: 2 },
+      { id: "dlg_11", title: "Build UI", state: "running", space_slug: "simple-agent", rev: 1 },
+      { id: "dlg_12", title: "Aborted task", state: "failed", is_cancelled: true, outcome_kind: "cancelled", space_slug: "homelab", rev: 3 },
+      { id: "dlg_13", title: "Broken test", state: "failed", is_cancelled: false, outcome_kind: "failed", space_slug: "simple-agent", rev: 1 }
+    ]
+  });
+  const multiRes = pwa.groupWorkBySpaces(multiSpaceWork, { mode: "auto", spaces: multiSpaceWork.spaces });
+  assert.equal(multiRes.effectiveMode, "spaces");
+  assert.equal(multiRes.canToggleSpaces, true);
+  assert.equal(multiRes.needs_you.length, 1, "needs_you must remain pinned outside Space folders");
+  assert.equal(multiRes.folders.length, 2);
+  // Needs-you job must NOT be duplicated inside folder jobs
+  const folderIds = multiRes.folders.flatMap((f) => f.jobs.map((j) => j.id));
+  assert.ok(!folderIds.includes("dlg_10"));
+
+  // Explicit toggle back to status works
+  const toggled = pwa.groupWorkBySpaces(multiSpaceWork, { mode: "status", spaces: multiSpaceWork.spaces });
+  assert.equal(toggled.effectiveMode, "status");
+
+  // Cancelled vs failed distinction
+  const cancelledJob = multiSpaceWork.jobs.find((j) => j.id === "dlg_12");
+  const failedJob = multiSpaceWork.jobs.find((j) => j.id === "dlg_13");
+  assert.equal(pwa.isJobCancelled(cancelledJob), true);
+  assert.equal(pwa.jobDisplayState(cancelledJob), "cancelled");
+  assert.equal(pwa.stateLabel(cancelledJob.state, cancelledJob), "cancelled");
+  assert.equal(pwa.isJobCancelled(failedJob), false);
+  assert.equal(pwa.jobDisplayState(failedJob), "failed");
+  assert.equal(pwa.stateLabel(failedJob.state, failedJob), "failed");
+});
+
+test("D3: Work Dashboard filters Now | Recent lanes with space:/area: tokens and separates Cancelled from Failed", () => {
+  const work = pwa.normalizeWork({
+    jobs: [
+      { id: "dlg_1", title: "Deploy proxy", state: "needs_you", space_slug: "homelab" },
+      { id: "dlg_2", title: "Fix parser", state: "running", space_slug: "simple-agent" },
+      { id: "dlg_3", title: "Nightly check", state: "scheduled", space_slug: "homelab" },
+      { id: "dlg_4", title: "Ready PR", state: "ready", space_slug: "simple-agent" },
+      { id: "dlg_5", title: "Stopped run", state: "failed", is_cancelled: true, outcome_kind: "cancelled", space_slug: "homelab" },
+      { id: "dlg_6", title: "Crash bug", state: "failed", is_cancelled: false, outcome_kind: "failed", space_slug: "simple-agent" }
+    ]
+  });
+
+  const nowHomelab = pwa.filterWorkDashboardJobs(work, { tab: "now", query: "space:homelab" });
+  assert.deepEqual(nowHomelab.lanes.map((l) => l.id), ["needs_you", "waiting"]);
+  assert.deepEqual(nowHomelab.jobs.map((j) => j.id), ["dlg_1", "dlg_3"]);
+
+  const areaQuery = pwa.filterWorkDashboardJobs(work, { tab: "now", query: "area:simple-agent parser" });
+  assert.deepEqual(areaQuery.jobs.map((j) => j.id), ["dlg_2"]);
+
+  const recentAll = pwa.filterWorkDashboardJobs(work, { tab: "recent", query: "" });
+  assert.deepEqual(recentAll.lanes.map((l) => l.id), ["ready", "failed", "cancelled"]);
+  assert.deepEqual(recentAll.lanes.find((l) => l.id === "cancelled").jobs.map((j) => j.id), ["dlg_5"]);
+  assert.deepEqual(recentAll.lanes.find((l) => l.id === "failed").jobs.map((j) => j.id), ["dlg_6"]);
+});
+
+test("D4: Web/Mobile auto-folds >=3 consecutive completed tool cards while keeping live and failed cards expanded", () => {
+  const mkTool = (id, state, elapsed_ms) => ({
+    id,
+    role: "tool",
+    text: "step " + id,
+    tool_card: { tool_name: "bash", command: "echo " + id, state, elapsed_ms }
+  });
+
+  const entries = [
+    { id: 1, role: "user", text: "Run checks" },
+    mkTool(2, "success", 400),
+    mkTool(3, "success", 600),
+    mkTool(4, "success", 500),
+    mkTool(5, "error", 200),
+    mkTool(6, "success", 100),
+    mkTool(7, "success", 100),
+    mkTool(8, "running", 0),
+    { id: 9, role: "assistant", text: "Done." }
+  ];
+
+  const segs = pwa.buildStreamSegments(entries);
+  assert.equal(segs[0].kind, "entry");
+  assert.equal(segs[1].kind, "tool_group");
+  assert.equal(segs[1].count, 3);
+  assert.equal(segs[1].totalDurationMs, 1500);
+  assert.equal(segs[1].errorCount, 0);
+  // Error card stays individual and expanded
+  assert.equal(segs[2].kind, "entry");
+  assert.equal(segs[2].entry.id, 5);
+  // Run of only 2 completed tools stays individual
+  assert.equal(segs[3].kind, "entry");
+  assert.equal(segs[3].entry.id, 6);
+  assert.equal(segs[4].kind, "entry");
+  assert.equal(segs[4].entry.id, 7);
+  // Running card stays individual
+  assert.equal(segs[5].kind, "entry");
+  assert.equal(segs[5].entry.id, 8);
+  assert.equal(segs[6].kind, "entry");
+  assert.equal(segs[6].entry.id, 9);
+});
+
+test("Transcript pagination, surface presence, metadata_update, remote resolution, draft conflict origin, and slash commands", () => {
+  const store = pwa.createStore("web-phone-1");
+  const snapRes = pwa.applyServerEvent(store, {
+    type: "snapshot",
+    seq: 10,
+    model: "openai/gpt-4o",
+    effort: "medium",
+    has_more: true,
+    oldest_cursor: "51",
+    entries: [
+      { id: 51, role: "user", text: "Recent question" },
+      { id: 52, role: "assistant", text: "Recent answer" }
+    ],
+    spaces: [{ slug: "simple-agent", path: "/repo/simple-agent", label: "simple-agent" }],
+    surfaces: [
+      { client_id: "tui-1", kind: "tui", label: "Mac TUI" },
+      { client_id: "web-phone-1", kind: "web_mobile", label: "Mobile Web" }
+    ],
+    surface_count: 2,
+    work: { jobs: [{ id: "dlg_7", title: "Review PR", state: "needs_you", rev: 1 }] },
+    draft: { text: "", cursor: 0, rev: 1, origin_client_id: "tui-1", origin_label: "Mac TUI" }
+  });
+  assert.ok(snapRes.changed.includes("presence"));
+  assert.equal(store.transcriptHasMore, true);
+  assert.equal(store.transcriptOldestCursor, "51");
+  assert.equal(pwa.formatSurfacePresence(store.surfaces, store.clientId), "2 surfaces · Mac TUI + Phone");
+
+  // Prepend earlier transcript page (deduplicating overlap on id 51)
+  const pageRes = pwa.prependTranscriptPage(store, {
+    entries: [
+      { id: 49, role: "user", text: "Earlier user" },
+      { id: 50, role: "assistant", text: "Earlier assistant" },
+      { id: 51, role: "user", text: "Recent question" }
+    ],
+    has_more: false,
+    oldest_cursor: null
+  });
+  assert.equal(pageRes.added, 2);
+  assert.deepEqual(store.entries.map((e) => e.id), [49, 50, 51, 52]);
+  assert.equal(store.transcriptHasMore, false);
+
+  // Remote surface resolution emits resolution payload for optimistic ghost clear
+  const workRes = pwa.applyServerEvent(store, {
+    type: "work_update",
+    seq: 11,
+    jobs: [{ id: "dlg_7", title: "Review PR", state: "running", rev: 2 }],
+    resolution: {
+      delegation_id: "dlg_7",
+      action: "approved",
+      surface_kind: "tui",
+      surface_label: "Mac TUI",
+      client_id: "tui-1"
+    }
+  });
+  assert.ok(workRes.resolution);
+  assert.equal(workRes.resolution.is_remote, true);
+  assert.equal(workRes.resolution.surface_label, "Mac TUI");
+
+  // Live metadata_update syncs model/effort
+  const metaRes = pwa.applyServerEvent(store, {
+    type: "metadata_update",
+    seq: 12,
+    model: "openai/gpt-5",
+    effort: "high"
+  });
+  assert.ok(metaRes.changed.includes("meta"));
+  assert.equal(store.model, "openai/gpt-5");
+  assert.equal(store.effort, "high");
+
+  // Draft conflict preserves origin_label for inline Keep Local / Use Remote bar
+  pwa.setLocalDraft(store, "my phone draft", 14);
+  const conflictRes = pwa.applyServerEvent(store, {
+    type: "draft_update",
+    seq: 13,
+    text: "mac tui edit",
+    cursor: 12,
+    rev: 2,
+    origin_client_id: "tui-1",
+    origin_label: "Mac TUI"
+  });
+  assert.ok(conflictRes.draftConflict);
+  assert.equal(store.draft.conflict, true);
+  assert.equal(store.draft.conflict_info.origin_label, "Mac TUI");
+  assert.equal(store.draft.conflict_info.server_text, "mac tui edit");
+
+  // Slash command matching
+  const m1 = pwa.matchSlashCommands("/mod", 4);
+  assert.ok(m1 && m1.items.some((c) => c.name === "/model"));
+  assert.equal(pwa.matchSlashCommands("hello /model", 12), null);
+  assert.equal(pwa.matchSlashCommands("/model\nline2", 6), null);
+});

@@ -74,8 +74,20 @@
     return typeof url === "string" && /^\/api\/uploads\/[A-Za-z0-9]+$/.test(url);
   }
 
-  function stateLabel(state) {
-    switch (state) {
+  function isJobCancelled(job) {
+    if (!job || typeof job !== "object") return false;
+    return Boolean(job.is_cancelled || job.cancelled || job.outcome_kind === "cancelled");
+  }
+
+  function jobDisplayState(job) {
+    if (!job || typeof job !== "object") return "";
+    if (isJobCancelled(job)) return "cancelled";
+    return job.state || job.own_state || "";
+  }
+
+  function stateLabel(state, job) {
+    const eff = job && isJobCancelled(job) ? "cancelled" : state;
+    switch (eff) {
       case "needs_you": return "needs you";
       case "contact_lost": return "contact lost";
       case "running": return "running";
@@ -84,9 +96,10 @@
       case "scheduled": return "scheduled";
       case "paused": return "paused";
       case "ready": return "ready";
+      case "cancelled": return "cancelled";
       case "failed": return "failed";
       case "handled": return "handled";
-      default: return state || "";
+      default: return eff || "";
     }
   }
 
@@ -2270,6 +2283,379 @@
     return compareJobsNewestFirst(a, b);
   }
 
+  function normalizeSpaces(rawSpaces) {
+    if (!Array.isArray(rawSpaces)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const sp of rawSpaces) {
+      if (!sp || typeof sp !== "object") continue;
+      const slug = typeof sp.slug === "string" ? sp.slug.trim() : "";
+      if (!slug || seen.has(slug)) continue;
+      seen.add(slug);
+      out.push({
+        slug: slug,
+        path: typeof sp.path === "string" ? sp.path : "",
+        label: (typeof sp.label === "string" && sp.label.trim()) ? sp.label.trim() : slug
+      });
+    }
+    return out;
+  }
+
+  function resolveJobSpaceSlug(job) {
+    if (!job || typeof job !== "object") return "assistant";
+    if (typeof job.space_slug === "string" && job.space_slug.trim()) {
+      return job.space_slug.trim();
+    }
+    if (typeof job.space === "string" && job.space.trim()) {
+      return job.space.trim();
+    }
+    if (typeof job.place === "string" && job.place.trim()) {
+      return job.place.trim();
+    }
+    return "assistant";
+  }
+
+  function groupWorkBySpaces(work, opts) {
+    const options = opts || {};
+    const modePref = options.mode === "spaces" || options.mode === "status" ? options.mode : "auto";
+    const w = work || normalizeWork(null);
+    const catalog = normalizeSpaces(options.spaces || w.spaces || []);
+    const labelBySlug = new Map();
+    for (const sp of catalog) labelBySlug.set(sp.slug, sp.label);
+
+    const nonNeedsJobs = []
+      .concat(w.active || [])
+      .concat(w.waiting || [])
+      .concat(w.recent || []);
+
+    const bySlug = new Map();
+    for (const job of nonNeedsJobs) {
+      const slug = resolveJobSpaceSlug(job);
+      if (!bySlug.has(slug)) bySlug.set(slug, []);
+      bySlug.get(slug).push(job);
+    }
+
+    const distinctSlugs = new Set();
+    for (const sp of catalog) distinctSlugs.add(sp.slug);
+    for (const slug of bySlug.keys()) distinctSlugs.add(slug);
+    for (const job of (w.needs_you || [])) distinctSlugs.add(resolveJobSpaceSlug(job));
+
+    const spaceCount = distinctSlugs.size;
+    const effectiveMode = modePref === "auto"
+      ? (spaceCount >= 2 ? "spaces" : "status")
+      : modePref;
+
+    const folders = [];
+    for (const [slug, jobs] of bySlug.entries()) {
+      const activeCount = jobs.filter(function (j) {
+        const st = j.state || j.own_state || "";
+        return st === "running" || st === "queued" || st === "paused" || st === "contact_lost" || st === "waiting" || st === "scheduled";
+      }).length;
+      const sorted = jobs.slice().sort(function (a, b) {
+        const aAct = (a.state === "running" || a.state === "queued" || a.state === "waiting" || a.state === "scheduled") ? 0 : 1;
+        const bAct = (b.state === "running" || b.state === "queued" || b.state === "waiting" || b.state === "scheduled") ? 0 : 1;
+        if (aAct !== bAct) return aAct - bAct;
+        return compareJobsNewestFirst(a, b);
+      });
+      folders.push({
+        slug: slug,
+        label: labelBySlug.get(slug) || (slug === "assistant" ? "Assistant" : slug),
+        activeCount: activeCount,
+        totalCount: sorted.length,
+        jobs: sorted
+      });
+    }
+
+    folders.sort(function (a, b) {
+      if (a.activeCount > 0 !== b.activeCount > 0) return a.activeCount > 0 ? -1 : 1;
+      if (a.slug === "assistant" && b.slug !== "assistant") return 1;
+      if (b.slug === "assistant" && a.slug !== "assistant") return -1;
+      return a.label.localeCompare(b.label);
+    });
+
+    return {
+      needs_you: w.needs_you || [],
+      folders: folders,
+      spaceCount: spaceCount,
+      canToggleSpaces: spaceCount >= 2,
+      effectiveMode: effectiveMode
+    };
+  }
+
+  function parseWorkDashboardQuery(rawQuery) {
+    const tokens = String(rawQuery || "").trim().split(/\s+/).filter(Boolean);
+    const spaceTokens = [];
+    const textTerms = [];
+    for (const tok of tokens) {
+      const m = tok.match(/^(?:space|area):(.+)$/i);
+      if (m && m[1]) {
+        spaceTokens.push(m[1].trim().toLowerCase());
+      } else {
+        textTerms.push(tok.toLowerCase());
+      }
+    }
+    return {
+      spaceTokens: spaceTokens,
+      textTerms: textTerms
+    };
+  }
+
+  function filterWorkDashboardJobs(work, opts) {
+    const options = opts || {};
+    const tab = options.tab === "recent" ? "recent" : "now";
+    const selectedSpace = typeof options.spaceSlug === "string" ? options.spaceSlug.trim().toLowerCase() : "";
+    const parsed = parseWorkDashboardQuery(options.query || "");
+    const w = work || normalizeWork(null);
+
+    const matches = function (job) {
+      const slug = resolveJobSpaceSlug(job).toLowerCase();
+      if (selectedSpace && slug !== selectedSpace) return false;
+      if (parsed.spaceTokens.length > 0) {
+        const hitSpace = parsed.spaceTokens.some(function (st) {
+          return slug === st || slug.includes(st);
+        });
+        if (!hitSpace) return false;
+      }
+      if (parsed.textTerms.length > 0) {
+        const hay = [
+          job.title || "",
+          job.id || "",
+          job.handle || "",
+          slug,
+          job.progress || "",
+          job.blocker || "",
+          job.blocker_text || "",
+          job.outcome || "",
+          stateLabel(job.state, job)
+        ].join(" ").toLowerCase();
+        for (const term of parsed.textTerms) {
+          if (!hay.includes(term)) return false;
+        }
+      }
+      return true;
+    };
+
+    const lanes = [];
+    if (tab === "now") {
+      const needs = (w.needs_you || []).filter(matches);
+      const running = (w.active || []).filter(matches);
+      const scheduled = (w.waiting || []).filter(matches);
+      if (needs.length) lanes.push({ id: "needs_you", label: "Needs you", isNeeds: true, jobs: needs });
+      if (running.length) lanes.push({ id: "active", label: "Running & Active", isNeeds: false, jobs: running });
+      if (scheduled.length) lanes.push({ id: "waiting", label: "Scheduled & Waiting", isNeeds: false, jobs: scheduled });
+    } else {
+      const recent = (w.recent || []).filter(matches);
+      const ready = [];
+      const failed = [];
+      const cancelled = [];
+      const handled = [];
+      for (const j of recent) {
+        if (isJobCancelled(j)) cancelled.push(j);
+        else if (j.state === "failed") failed.push(j);
+        else if (j.state === "ready") ready.push(j);
+        else handled.push(j);
+      }
+      if (ready.length) lanes.push({ id: "ready", label: "Ready", isNeeds: false, jobs: ready });
+      if (failed.length) lanes.push({ id: "failed", label: "Failed", isNeeds: false, jobs: failed });
+      if (cancelled.length) lanes.push({ id: "cancelled", label: "Cancelled", isNeeds: false, jobs: cancelled });
+      if (handled.length) lanes.push({ id: "handled", label: "Handled", isNeeds: false, jobs: handled });
+    }
+
+    const flatJobs = [];
+    for (const lane of lanes) {
+      for (const j of lane.jobs) flatJobs.push(j);
+    }
+    return { tab: tab, lanes: lanes, jobs: flatJobs };
+  }
+
+  function isFoldableCompletedToolEntry(entry) {
+    if (!entry || entry.role !== "tool") return false;
+    const card = entry.tool_card && typeof entry.tool_card === "object" ? entry.tool_card : null;
+    if (!card) return false;
+    const st = normalizeToolState(card.state);
+    return st === "success";
+  }
+
+  const TOOL_STEP_FOLD_THRESHOLD = 3;
+
+  function buildStreamSegments(entries, opts) {
+    const list = Array.isArray(entries) ? entries : [];
+    const threshold = (opts && typeof opts.threshold === "number" && opts.threshold >= 2)
+      ? opts.threshold
+      : TOOL_STEP_FOLD_THRESHOLD;
+    const segments = [];
+    let i = 0;
+    while (i < list.length) {
+      if (isFoldableCompletedToolEntry(list[i])) {
+        let j = i;
+        while (j < list.length && isFoldableCompletedToolEntry(list[j])) {
+          j++;
+        }
+        const runLen = j - i;
+        if (runLen >= threshold) {
+          const runEntries = list.slice(i, j);
+          let totalMs = 0;
+          for (let k = 0; k < runEntries.length; k++) {
+            const c = runEntries[k].tool_card;
+            if (c && typeof c.elapsed_ms === "number" && c.elapsed_ms > 0) {
+              totalMs += c.elapsed_ms;
+            }
+          }
+          const firstId = runEntries[0].id != null ? String(runEntries[0].id) : ("idx_" + i);
+          segments.push({
+            kind: "tool_group",
+            groupKey: "tg:" + firstId,
+            entries: runEntries,
+            count: runLen,
+            totalDurationMs: totalMs,
+            errorCount: 0
+          });
+          i = j;
+          continue;
+        }
+      }
+      segments.push({
+        kind: "entry",
+        entry: list[i],
+        index: i
+      });
+      i++;
+    }
+    return segments;
+  }
+
+  function surfaceDisplayName(surface) {
+    if (!surface || typeof surface !== "object") return "Surface";
+    const lbl = typeof surface.label === "string" ? surface.label.trim() : "";
+    const kind = typeof surface.kind === "string" ? surface.kind.trim().toLowerCase() : "";
+    if (lbl) {
+      if (lbl === "Mobile Web") return "Phone";
+      return lbl;
+    }
+    if (kind === "tui") return "Mac TUI";
+    if (kind === "web_mobile") return "Phone";
+    if (kind === "web_desktop") return "Desktop Web";
+    return kind || "Surface";
+  }
+
+  function formatSurfacePresence(surfaces, selfClientId) {
+    const list = Array.isArray(surfaces) ? surfaces.filter(Boolean) : [];
+    if (list.length === 0) return "";
+    const labels = [];
+    const seenCounts = new Map();
+    for (const s of list) {
+      const name = surfaceDisplayName(s);
+      seenCounts.set(name, (seenCounts.get(name) || 0) + 1);
+    }
+    for (const [name, count] of seenCounts.entries()) {
+      labels.push(count > 1 ? (name + " ×" + count) : name);
+    }
+    const countLabel = list.length === 1 ? "1 surface" : (list.length + " surfaces");
+    return countLabel + " · " + labels.join(" + ");
+  }
+
+  const SLASH_COMMANDS = [
+    { name: "/help", args: "", description: "Show available commands" },
+    { name: "/new", args: "", description: "Start a new model context in place" },
+    { name: "/clear", args: "", description: "Clear transcript and reset context" },
+    { name: "/model", args: "[provider/model]", description: "Show or switch the active model" },
+    { name: "/models", args: "[filter]", description: "List models across configured providers" },
+    { name: "/effort", args: "[level]", description: "Switch reasoning effort (none..max)" },
+    { name: "/layout", args: "[mode]", description: "Switch layout (plain, calm, codeshape)" },
+    { name: "/thinking", args: "[on|off]", description: "Toggle model thinking display" },
+    { name: "/show-tools", args: "[true|false]", description: "Toggle nested codemode tool cards" },
+    { name: "/tool-cards", args: "[mode]", description: "Switch tool cards (compact, codeshape)" },
+    { name: "/delegate", args: "<goal>", description: "Start a background delegation" },
+    { name: "/work", args: "", description: "Open the grouped Work Dashboard" },
+    { name: "/spaces", args: "", description: "List registered Assistant spaces" },
+    { name: "/space", args: "new|add|rm|list", description: "Manage Assistant spaces" },
+    { name: "/recap", args: "[space|global]", description: "Summarize where you left off" },
+    { name: "/wake", args: "<duration> <goal>", description: "Schedule or manage wakes" },
+    { name: "/handoff", args: "<goal>", description: "Schedule a fresh-context handoff" },
+    { name: "/open", args: "<#N|id>", description: "Inspect a delegation or wake" },
+    { name: "/steer", args: "<#N|id> <note>", description: "Steer a delegation or wake" },
+    { name: "/answer", args: "<#N|id> <reply>", description: "Answer a pending decision" },
+    { name: "/done", args: "<#N|id>", description: "Mark a finished delegation handled" },
+    { name: "/cancel", args: "<#N|id>", description: "Cancel a delegation or wake" },
+    { name: "/deepen", args: "<draft>", description: "Deepen a draft prompt in a read-only turn" },
+    { name: "/recall", args: "[query]", description: "Search past session events" },
+    { name: "/stats", args: "[session|project|global]", description: "Show historical usage stats" },
+    { name: "/mcp", args: "[status|tools|refresh]", description: "Inspect lazy MCP servers" },
+    { name: "/skills", args: "[query]", description: "List discovered SKILL.md skills" },
+    { name: "/skill", args: "<name> [prompt]", description: "Invoke a SKILL.md skill" },
+    { name: "/learn", args: "[prompt]", description: "Create or update a SKILL.md skill" },
+    { name: "/status", args: "", description: "Show provider, model, and session counts" }
+  ];
+
+  function matchSlashCommands(text, cursor) {
+    const raw = String(text || "");
+    const pos = typeof cursor === "number" ? cursor : raw.length;
+    if (raw.includes("\n")) return null;
+    const trimmedStart = raw.replace(/^[ \t]+/, "");
+    if (!trimmedStart.startsWith("/")) return null;
+    const start = raw.length - trimmedStart.length;
+    const wsIdx = trimmedStart.search(/[ \t]/);
+    const end = wsIdx === -1 ? raw.length : start + wsIdx;
+    if (pos <= start || pos > end) return null;
+    const tokenBody = raw.slice(start + 1, end);
+    if (tokenBody.includes("/")) return null;
+    const query = raw.slice(start + 1, pos).toLowerCase();
+
+    const scored = [];
+    for (const cmd of SLASH_COMMANDS) {
+      const bare = cmd.name.slice(1).toLowerCase();
+      let rank = -1;
+      if (!query) rank = 0;
+      else if (bare === query) rank = 0;
+      else if (bare.startsWith(query)) rank = 1;
+      else if (bare.includes(query)) rank = 2;
+      else if (cmd.description.toLowerCase().includes(query)) rank = 3;
+      if (rank >= 0) scored.push({ cmd: cmd, rank: rank });
+    }
+    scored.sort(function (a, b) {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      return a.cmd.name.localeCompare(b.cmd.name);
+    });
+    return {
+      start: start,
+      end: end,
+      query: query,
+      items: scored.slice(0, 8).map(function (s) { return s.cmd; })
+    };
+  }
+
+  function prependTranscriptPage(store, page) {
+    if (!store || !page || typeof page !== "object") return { added: 0 };
+    const incoming = Array.isArray(page.entries) ? page.entries : [];
+    const toPrepend = [];
+    for (const raw of incoming) {
+      if (!raw || typeof raw !== "object") continue;
+      if (raw.id != null && store.entryById.has(raw.id)) continue;
+      const entry = Object.assign({}, raw, {
+        role: normalizeEntryRole(raw.role, raw.text, raw.attachments, raw)
+      });
+      toPrepend.push(entry);
+      if (entry.id != null) store.entryById.set(entry.id, entry);
+    }
+    if (toPrepend.length > 0) {
+      store.entries = toPrepend.concat(store.entries);
+    }
+    const hasMore = Boolean(page.has_more != null ? page.has_more : page.has_earlier);
+    store.transcriptHasMore = hasMore;
+    if (typeof page.oldest_cursor === "string" && page.oldest_cursor) {
+      store.transcriptOldestCursor = page.oldest_cursor;
+    } else if (page.oldest_entry_id != null) {
+      store.transcriptOldestCursor = String(page.oldest_entry_id);
+    } else if (!hasMore) {
+      store.transcriptOldestCursor = null;
+    }
+    return {
+      added: toPrepend.length,
+      hasMore: store.transcriptHasMore,
+      oldestCursor: store.transcriptOldestCursor
+    };
+  }
+
   function normalizeWork(raw) {
     const empty = {
       counts: {
@@ -2284,6 +2670,7 @@
         contact_lost: 0,
         failed: 0
       },
+      spaces: [],
       jobs: [],
       needs_you: [],
       active: [],
@@ -2353,8 +2740,10 @@
       counts.outstanding = needs_you.length + active.length + waiting.length + counts.ready + counts.failed;
     }
 
+    const rawSpaces = (raw && (raw.spaces || raw.places)) || (src && (src.spaces || src.places)) || [];
     return {
       counts: counts,
+      spaces: normalizeSpaces(rawSpaces),
       jobs: jobs,
       needs_you: needs_you,
       active: active,
@@ -2418,8 +2807,23 @@
       },
       entries: [],
       entryById: new Map(),
+      transcriptHasMore: false,
+      transcriptOldestCursor: null,
+      transcriptLoadingEarlier: false,
+      unreadDividerEntryId: null,
+      unreadDividerTsMs: 0,
+      unreadNewCount: 0,
       pendingSubmissions: new Map(),
       failedSubmissions: [],
+      spaces: [],
+      surfaces: [],
+      surfaceCount: 0,
+      ghostResolutions: new Map(),
+      railGroupMode: "auto",
+      collapsedSpaces: new Set(),
+      expandedToolGroups: new Set(),
+      availableModels: [],
+      availableEfforts: ["none", "minimal", "low", "medium", "high", "max"],
       work: normalizeWork(null),
       draft: {
         text: "",
@@ -2428,9 +2832,11 @@
         server_text: "",
         server_rev: 0,
         origin_client_id: "",
+        origin_label: "",
         dirty: false,
         inflight: null,
-        conflict: false
+        conflict: false,
+        conflict_info: null
       },
       deepen: {
         available: false,
@@ -2788,7 +3194,27 @@
         }
       }
 
-      store.work = normalizeWork(msg.work);
+      const snapSpaces = normalizeSpaces(msg.spaces || msg.places || (msg.work && (msg.work.spaces || msg.work.places)));
+      if (snapSpaces.length > 0 || Array.isArray(msg.spaces) || Array.isArray(msg.places)) {
+        store.spaces = snapSpaces;
+      }
+      store.work = normalizeWork(Object.assign({}, msg.work || {}, { spaces: store.spaces }));
+
+      const hasMore = Boolean(msg.has_more != null ? msg.has_more : msg.has_earlier);
+      store.transcriptHasMore = hasMore;
+      if (typeof msg.oldest_cursor === "string" && msg.oldest_cursor) {
+        store.transcriptOldestCursor = msg.oldest_cursor;
+      } else if (msg.oldest_entry_id != null) {
+        store.transcriptOldestCursor = String(msg.oldest_entry_id);
+      } else {
+        store.transcriptOldestCursor = null;
+      }
+
+      if (Array.isArray(msg.surfaces)) {
+        store.surfaces = msg.surfaces.slice();
+        store.surfaceCount = typeof msg.surface_count === "number" ? msg.surface_count : store.surfaces.length;
+        changed.push("presence");
+      }
 
       let draftNeedsFlush = false;
       let draftConflict = null;
@@ -3049,7 +3475,10 @@
 
     if (type === "work_update") {
       const prevJobs = new Map(store.work.jobs.map(function (j) { return [j.id, j]; }));
-      store.work = normalizeWork(msg);
+      if (Array.isArray(msg.spaces) || Array.isArray(msg.places)) {
+        store.spaces = normalizeSpaces(msg.spaces || msg.places);
+      }
+      store.work = normalizeWork(Object.assign({}, msg, { spaces: store.spaces }));
       const updatedDelegationIds = [];
       for (const job of store.work.jobs) {
         const old = prevJobs.get(job.id);
@@ -3057,8 +3486,42 @@
           updatedDelegationIds.push(job.id);
         }
       }
+      let crossSurfaceResolution = null;
+      if (msg.resolution && typeof msg.resolution === "object" && msg.resolution.delegation_id) {
+        const resObj = msg.resolution;
+        const prev = prevJobs.get(resObj.delegation_id);
+        const resLabel = surfaceDisplayName({ kind: resObj.surface_kind, label: resObj.surface_label });
+        crossSurfaceResolution = {
+          delegation_id: resObj.delegation_id,
+          action: resObj.action || "resolved",
+          surface_kind: resObj.surface_kind || "",
+          surface_label: resLabel,
+          client_id: resObj.client_id || "",
+          is_remote: !resObj.client_id || resObj.client_id !== store.clientId,
+          title: (prev && prev.title) || resObj.delegation_id,
+          handle: (prev && prev.handle) || ""
+        };
+      }
       changed.push("work");
-      return { changed: changed, updatedDelegationIds: updatedDelegationIds };
+      return {
+        changed: changed,
+        updatedDelegationIds: updatedDelegationIds,
+        resolution: crossSurfaceResolution
+      };
+    }
+
+    if (type === "presence_update") {
+      store.surfaces = Array.isArray(msg.surfaces) ? msg.surfaces.slice() : [];
+      store.surfaceCount = typeof msg.surface_count === "number" ? msg.surface_count : store.surfaces.length;
+      changed.push("presence");
+      return { changed: changed };
+    }
+
+    if (type === "metadata_update") {
+      if (typeof msg.model === "string") store.model = msg.model;
+      if (typeof msg.effort === "string") store.effort = msg.effort;
+      changed.push("meta");
+      return { changed: changed };
     }
 
     if (type === "deepen_state") {
@@ -3101,10 +3564,15 @@
     if (rev > store.draft.server_rev) store.draft.server_rev = rev;
     store.draft.server_text = text;
 
+    const originLabel = (typeof obj.origin_label === "string" && obj.origin_label.trim())
+      ? obj.origin_label.trim()
+      : (store.draft.origin_label || origin || "another surface");
+
     if (obj.accepted) {
       store.draft.rev = rev;
       store.draft.origin_client_id = origin || store.clientId;
       store.draft.conflict = false;
+      store.draft.conflict_info = null;
       // Clear dirty ONLY if local editor still matches what server acknowledged
       store.draft.dirty = store.draft.text !== text;
       return { applied: false, conflict: null };
@@ -3119,19 +3587,23 @@
       store.draft.origin_client_id = origin;
       store.draft.dirty = false;
       store.draft.conflict = false;
+      store.draft.conflict_info = null;
       return { applied: changed, conflict: null };
     }
 
     // Keep local draft and original base_rev untouched; surface conflict instead of rebasing stale text
     store.draft.conflict = true;
+    const ackConflict = {
+      base_rev: store.draft.rev,
+      server_rev: rev,
+      server_text: text,
+      local_text: store.draft.text,
+      origin_label: originLabel
+    };
+    store.draft.conflict_info = ackConflict;
     return {
       applied: false,
-      conflict: {
-        base_rev: store.draft.rev,
-        server_rev: rev,
-        server_text: text,
-        local_text: store.draft.text
-      }
+      conflict: ackConflict
     };
   }
 
@@ -3141,11 +3613,15 @@
     const cursor = Math.min(rawCursor, text.length);
     const rev = typeof obj.rev === "number" && obj.rev >= 0 ? obj.rev : 0;
     const origin = typeof obj.origin_client_id === "string" ? obj.origin_client_id : "";
+    const originLabel = typeof obj.origin_label === "string" && obj.origin_label.trim()
+      ? obj.origin_label.trim()
+      : (origin || "another surface");
 
     if (rev > store.draft.server_rev || isSnapshot) {
       store.draft.server_rev = rev;
     }
     store.draft.server_text = text;
+    if (originLabel) store.draft.origin_label = originLabel;
 
     // Our own live echo acknowledges our draft_update!
     if (!isSnapshot && origin && origin === store.clientId) {
@@ -3183,15 +3659,18 @@
         // Server moved to a newer revision from another client while we were offline:
         // NEVER silently rebase stale text onto rev; preserve original base_rev and flag conflict.
         store.draft.conflict = true;
+        const snapConflict = {
+          base_rev: store.draft.rev,
+          server_rev: rev,
+          server_text: text,
+          local_text: store.draft.text,
+          origin_label: originLabel
+        };
+        store.draft.conflict_info = snapConflict;
         return {
           applied: false,
           needsFlush: false,
-          conflict: {
-            base_rev: store.draft.rev,
-            server_rev: rev,
-            server_text: text,
-            local_text: store.draft.text
-          }
+          conflict: snapConflict
         };
       }
 
@@ -3199,15 +3678,18 @@
       // keep original base_rev so server concurrency guard detects conflict cleanly.
       const isConflict = rev > store.draft.rev;
       store.draft.conflict = isConflict;
+      const liveConflict = isConflict ? {
+        base_rev: store.draft.rev,
+        server_rev: rev,
+        server_text: text,
+        local_text: store.draft.text,
+        origin_label: originLabel
+      } : null;
+      if (liveConflict) store.draft.conflict_info = liveConflict;
       return {
         applied: false,
         needsFlush: false,
-        conflict: isConflict ? {
-          base_rev: store.draft.rev,
-          server_rev: rev,
-          server_text: text,
-          local_text: store.draft.text
-        } : null
+        conflict: liveConflict
       };
     }
 
@@ -3222,6 +3704,7 @@
     store.draft.inflight = null;
     store.draft.dirty = false;
     store.draft.conflict = false;
+    store.draft.conflict_info = null;
     return { applied: changed, needsFlush: false, conflict: null };
   }
 
@@ -3380,6 +3863,18 @@
     const store = createStore();
     let ws = null;
     let reconnectTimer = null;
+    let reconnectCountdownTimer = null;
+    let reconnectNextAt = 0;
+    let wdTab = "now";
+    let wdSpaceSlug = "";
+    let wdSelectedId = "";
+    let wdMobileDetailOpen = false;
+    let needsStripIndex = 0;
+    let slashSelectedIdx = 0;
+    let slashMatch = null;
+    let modelPickerOpen = false;
+    let modelsLoaded = false;
+    const ghostTimers = new Map();
     let authProbeTimer = null;
     let authProbeAttempt = 0;
     let authProbeInFlight = false;
@@ -3426,9 +3921,15 @@
       railBackdrop: $("railBackdrop"),
       navAssistant: $("navAssistant"),
       navAssistantDot: $("navAssistantDot"),
+      navWork: $("navWork"),
+      navWorkBadge: $("navWorkBadge"),
       railNeedsYouSection: $("railNeedsYouSection"),
       railNeedsYouCount: $("railNeedsYouCount"),
       railNeedsYouList: $("railNeedsYouList"),
+      railGroupBar: $("railGroupBar"),
+      railGroupCaption: $("railGroupCaption"),
+      railGroupToggleBtn: $("railGroupToggleBtn"),
+      railSpacesList: $("railSpacesList"),
       railActiveSection: $("railActiveSection"),
       railActiveCount: $("railActiveCount"),
       railActiveList: $("railActiveList"),
@@ -3440,6 +3941,7 @@
       railRecentList: $("railRecentList"),
       railStatusDot: $("railStatusDot"),
       railStatusLabel: $("railStatusLabel"),
+      railPresencePill: $("railPresencePill"),
       railAuthBadge: $("railAuthBadge"),
       railSignOutBtn: $("railSignOutBtn"),
       railToggleBtn: $("railToggleBtn"),
@@ -3447,10 +3949,42 @@
       backToAssistantBtn: $("backToAssistantBtn"),
       headerTitle: $("headerTitle"),
       headerStatePill: $("headerStatePill"),
+      headerPresenceChip: $("headerPresenceChip"),
       headerStatusWrap: $("headerStatusWrap"),
       headerStatusDot: $("headerStatusDot"),
       headerReviewBtn: $("headerReviewBtn"),
       workModalBtn: $("workModalBtn"),
+      quickJumpItem: $("quickJumpItem"),
+      reconnectBanner: $("reconnectBanner"),
+      reconnectBannerDot: $("reconnectBannerDot"),
+      reconnectBannerText: $("reconnectBannerText"),
+      reconnectBannerCta: $("reconnectBannerCta"),
+      needsYouStrip: $("needsYouStrip"),
+      needsYouStripMain: $("needsYouStripMain"),
+      needsYouStripActions: $("needsYouStripActions"),
+      workDashboard: $("workDashboard"),
+      wdTabNow: $("wdTabNow"),
+      wdTabRecent: $("wdTabRecent"),
+      wdTabNowCount: $("wdTabNowCount"),
+      wdTabRecentCount: $("wdTabRecentCount"),
+      wdSearchInput: $("wdSearchInput"),
+      wdSpaceBar: $("wdSpaceBar"),
+      wdSplit: $("wdSplit"),
+      wdListPane: $("wdListPane"),
+      wdDetailPane: $("wdDetailPane"),
+      composerDock: $("composerDock"),
+      failedQueueDock: $("failedQueueDock"),
+      draftConflictBar: $("draftConflictBar"),
+      draftConflictLabel: $("draftConflictLabel"),
+      draftKeepLocalBtn: $("draftKeepLocalBtn"),
+      draftUseRemoteBtn: $("draftUseRemoteBtn"),
+      draftConflictPreview: $("draftConflictPreview"),
+      slashMenu: $("slashMenu"),
+      modelPickerPopover: $("modelPickerPopover"),
+      effortChips: $("effortChips"),
+      modelPickerList: $("modelPickerList"),
+      modelPickerStatus: $("modelPickerStatus"),
+      reviewApproveBtn: $("reviewApproveBtn"),
       moreMenuBtn: $("moreMenuBtn"),
       moreMenu: $("moreMenu"),
       themeToggleItem: $("themeToggleItem"),
@@ -3595,8 +4129,56 @@
       renderLayoutMenu();
     }
 
+    function clearReconnectCountdown() {
+      if (reconnectCountdownTimer) {
+        win.clearInterval(reconnectCountdownTimer);
+        reconnectCountdownTimer = null;
+      }
+      reconnectNextAt = 0;
+    }
+
+    function updateReconnectBannerText() {
+      if (!els.reconnectBanner || !els.reconnectBannerText) return;
+      if (store.connection === "connected") {
+        els.reconnectBanner.classList.add("hidden");
+        return;
+      }
+      els.reconnectBanner.classList.remove("hidden");
+      els.reconnectBanner.classList.toggle("is-disconnected", store.connection === "disconnected");
+      if (els.reconnectBannerDot) {
+        els.reconnectBannerDot.className = "status-dot " + store.connection;
+      }
+      if (store.daemonRestarting) {
+        els.reconnectBannerText.textContent = "Daemon restarting — reconnecting automatically…";
+      } else if (store.connection === "reconnecting" && reconnectNextAt > Date.now()) {
+        const secs = Math.max(1, Math.ceil((reconnectNextAt - Date.now()) / 1000));
+        els.reconnectBannerText.textContent = "Reconnecting in " + secs + "s…";
+      } else if (store.connection === "reconnecting") {
+        els.reconnectBannerText.textContent = "Reconnecting to daemon…";
+      } else {
+        els.reconnectBannerText.textContent = "Connection lost — offline";
+      }
+      if (els.reconnectBannerCta) {
+        els.reconnectBannerCta.textContent = "Tap to reconnect";
+      }
+    }
+
+    function renderPresence() {
+      const summary = formatSurfacePresence(store.surfaces, store.clientId);
+      if (els.railPresencePill) {
+        els.railPresencePill.textContent = summary;
+        els.railPresencePill.classList.toggle("hidden", !summary || store.connection !== "connected");
+      }
+      if (els.headerPresenceChip) {
+        const showHeader = Boolean(summary && store.connection === "connected" && (store.surfaceCount >= 2 || (els.app && els.app.classList.contains("rail-collapsed"))));
+        els.headerPresenceChip.textContent = summary;
+        els.headerPresenceChip.classList.toggle("hidden", !showHeader);
+      }
+    }
+
     function setConnectionStatus(status) {
       store.connection = status;
+      if (status === "connected") clearReconnectCountdown();
       const label = status === "connected"
         ? "Connected"
         : (status === "reconnecting" ? "Reconnecting…" : "Disconnected");
@@ -3604,6 +4186,7 @@
       if (els.headerStatusWrap) {
         els.headerStatusWrap.setAttribute("data-tooltip", label);
         els.headerStatusWrap.setAttribute("aria-label", label);
+        els.headerStatusWrap.classList.toggle("is-connected", status === "connected");
       }
       if (els.headerStatusDot) {
         els.headerStatusDot.className = "status-dot " + status;
@@ -3622,6 +4205,8 @@
           ? (store.turn.busy ? "dot pulse" : "dot live")
           : (status === "reconnecting" ? "dot amber" : "dot");
       }
+      updateReconnectBannerText();
+      renderPresence();
     }
 
     function showAuthGate(errorMsg, opts) {
@@ -3933,7 +4518,10 @@
 
     function wsUrl() {
       const proto = win.location.protocol === "https:" ? "wss:" : "ws:";
-      return proto + "//" + win.location.host + "/ws";
+      const isMobile = win.innerWidth < MOBILE_BREAKPOINT || /iPhone|iPad|iPod|Android|Mobile/i.test((win.navigator && win.navigator.userAgent) || "");
+      const kind = isMobile ? "web_mobile" : "web_desktop";
+      const label = isMobile ? "Phone" : "Desktop Web";
+      return proto + "//" + win.location.host + "/ws?surface_kind=" + encodeURIComponent(kind) + "&surface_label=" + encodeURIComponent(label);
     }
 
     function sendOp(payload) {
@@ -3975,8 +4563,13 @@
       const jitter = fast ? 1 : (0.75 + Math.random() * 0.5);
       const delay = Math.round(exp * jitter);
       store.reconnectAttempt = Math.min(store.reconnectAttempt + 1, 12);
+      clearReconnectCountdown();
+      reconnectNextAt = Date.now() + delay;
+      updateReconnectBannerText();
+      reconnectCountdownTimer = win.setInterval(updateReconnectBannerText, 500);
       reconnectTimer = win.setTimeout(function () {
         reconnectTimer = null;
+        clearReconnectCountdown();
         connectWebSocket();
       }, delay);
     }
@@ -4071,11 +4664,17 @@
           client_id: store.clientId
         });
       }
-      if (changed.includes("draft_conflict") && res.draftConflict) {
-        showToast("Draft updated on another client — local edits preserved");
+      if (changed.includes("draft_conflict") || changed.includes("draft") || changed.includes("snapshot")) {
+        renderDraftConflictBar();
       }
 
-      if (changed.includes("meta")) renderComposerMeta();
+      if (changed.includes("presence") || changed.includes("snapshot")) {
+        renderPresence();
+      }
+      if (changed.includes("meta")) {
+        renderComposerMeta();
+        if (modelPickerOpen) renderModelPicker();
+      }
       if (changed.includes("layout_meta")) renderLayoutMenu();
       if (changed.includes("turn")) {
         renderComposerControls();
@@ -4086,8 +4685,14 @@
         syncComposerFromStore();
       }
       if (changed.includes("work")) {
+        if (res.resolution && res.resolution.is_remote) {
+          recordGhostResolution(res.resolution);
+        }
         renderRail();
-        if (store.activeThread.type === "assistant") {
+        renderNeedsYouStrip();
+        if (store.activeThread.type === "work") {
+          renderWorkDashboard();
+        } else if (store.activeThread.type === "assistant") {
           renderSurfacedNeedsYou();
         } else if (
           res.updatedDelegationIds &&
@@ -4095,12 +4700,35 @@
         ) {
           loadDelegationDetail(store.activeThread.id, true);
         }
+        if (els.reviewBackdrop && els.reviewBackdrop.classList.contains("open")) {
+          syncReviewFooter();
+        }
       }
       if (changed.includes("entries_clear")) {
+        store.unreadDividerEntryId = null;
+        store.unreadNewCount = 0;
+        updateJumpLatestPill();
         if (store.activeThread.type === "assistant") {
           renderAssistantStream(false, { forceRebuild: true });
         }
       } else if (changed.includes("entries") || changed.includes("snapshot")) {
+        if (changed.includes("entries") && !changed.includes("snapshot") && res.entry) {
+          const entryRole = res.entry.role;
+          if (
+            store.activeThread.type === "assistant" &&
+            !isNearBottom() &&
+            (entryRole === "assistant" || entryRole === "user") &&
+            res.entry.id != null
+          ) {
+            if (store.unreadDividerEntryId == null) {
+              store.unreadDividerEntryId = res.entry.id;
+              store.unreadDividerTsMs = res.entry.ts_ms || Date.now();
+            }
+            store.unreadNewCount += 1;
+            updateJumpLatestPill();
+          }
+        }
+        renderFailedQueueDock();
         if (store.activeThread.type === "assistant") {
           renderAssistantStream(true);
         }
@@ -4180,6 +4808,8 @@
             renderHeader();
             renderDelegationStream();
             renderComposerMeta();
+          } else if (store.activeThread.type === "work" && wdSelectedId === id) {
+            renderWorkDashboard();
           }
         }
       }
@@ -4192,12 +4822,14 @@
       }) || null;
     }
 
-    function dotClassForState(state) {
+    function dotClassForState(state, job) {
+      if (job && isJobCancelled(job)) return "dot cancelled";
       switch (state) {
         case "needs_you": return "dot amber";
         case "running": return "dot pulse";
         case "queued": return "dot live";
         case "ready": return "dot live";
+        case "cancelled": return "dot cancelled";
         case "failed":
         case "contact_lost": return "dot danger";
         case "waiting":
@@ -4244,7 +4876,8 @@
         const needsCls = job.state === "needs_you" ? " needs-you" : "";
         const handle = job.handle || (job.numeric_id ? "#" + job.numeric_id : "");
         const title = job.title || job.id;
-        const dotCls = dotClassForState(job.state);
+        const cancelled = isJobCancelled(job);
+        const dotCls = dotClassForState(job.state, job);
 
         let btn = existingByKey.get(key);
         if (!btn) {
@@ -4258,10 +4891,13 @@
           dotEl.setAttribute("aria-hidden", "true");
           const titleEl = doc.createElement("span");
           titleEl.className = "rail-row-title";
+          const tagEl = doc.createElement("span");
+          tagEl.className = "rail-state-tag hidden";
           const handleEl = doc.createElement("span");
           handleEl.className = "rail-row-handle";
           btn.appendChild(dotEl);
           btn.appendChild(titleEl);
+          btn.appendChild(tagEl);
           btn.appendChild(handleEl);
         }
 
@@ -4272,9 +4908,22 @@
         }
         const dotEl = btn.children[0];
         const titleEl = btn.children[1];
-        const handleEl = btn.children[2];
+        const tagEl = btn.children[2];
+        const handleEl = btn.children[3];
         if (dotEl && dotEl.className !== dotCls) dotEl.className = dotCls;
         if (titleEl && titleEl.textContent !== title) titleEl.textContent = title;
+        if (tagEl) {
+          if (cancelled) {
+            tagEl.textContent = "cancelled";
+            tagEl.className = "rail-state-tag state-cancelled";
+          } else if (job.state === "failed") {
+            tagEl.textContent = "failed";
+            tagEl.className = "rail-state-tag state-failed";
+          } else {
+            tagEl.textContent = "";
+            tagEl.className = "rail-state-tag hidden";
+          }
+        }
         if (handleEl) {
           if (handle) {
             if (handleEl.textContent !== handle) handleEl.textContent = handle;
@@ -4306,10 +4955,108 @@
       reconcileRailChildren(container, desiredNodes);
     }
 
+    function initRailGroupPreference() {
+      try {
+        const saved = win.localStorage ? win.localStorage.getItem("simplex_rail_group_mode") : null;
+        if (saved === "spaces" || saved === "status" || saved === "auto") {
+          store.railGroupMode = saved;
+        }
+      } catch (_) {}
+    }
+
+    function toggleRailGroupMode() {
+      const grouped = groupWorkBySpaces(store.work, { mode: store.railGroupMode, spaces: store.spaces });
+      const next = grouped.effectiveMode === "spaces" ? "status" : "spaces";
+      store.railGroupMode = next;
+      try {
+        if (win.localStorage) win.localStorage.setItem("simplex_rail_group_mode", next);
+      } catch (_) {}
+      renderRail();
+    }
+
+    function renderRailSpaces(folders) {
+      if (!els.railSpacesList) return;
+      const existingBySlug = new Map();
+      for (let i = 0; i < els.railSpacesList.children.length; i++) {
+        const el = els.railSpacesList.children[i];
+        const slug = el.getAttribute("data-space-slug");
+        if (slug) existingBySlug.set(slug, el);
+      }
+
+      const desired = [];
+      for (const folder of folders) {
+        let wrap = existingBySlug.get(folder.slug);
+        if (!wrap) {
+          wrap = doc.createElement("div");
+          wrap.className = "rail-space-folder";
+          wrap.setAttribute("data-space-slug", folder.slug);
+
+          const hdr = doc.createElement("button");
+          hdr.type = "button";
+          hdr.className = "rail-space-header";
+          hdr.setAttribute("data-action", "toggle-space-folder");
+          hdr.setAttribute("data-space-slug", folder.slug);
+
+          const chev = doc.createElement("span");
+          chev.className = "rail-space-chevron";
+          chev.setAttribute("aria-hidden", "true");
+          chev.textContent = "▸";
+
+          const name = doc.createElement("span");
+          name.className = "rail-space-name";
+
+          const count = doc.createElement("span");
+          count.className = "rail-count";
+
+          hdr.appendChild(chev);
+          hdr.appendChild(name);
+          hdr.appendChild(count);
+
+          const body = doc.createElement("div");
+          body.className = "rail-space-children";
+
+          wrap.appendChild(hdr);
+          wrap.appendChild(body);
+        }
+
+        const collapsed = store.collapsedSpaces.has(folder.slug);
+        wrap.classList.toggle("collapsed", collapsed);
+        const hdr = wrap.children[0];
+        const body = wrap.children[1];
+        if (hdr) {
+          hdr.setAttribute("aria-expanded", collapsed ? "false" : "true");
+          if (hdr.children[1] && hdr.children[1].textContent !== folder.label) {
+            hdr.children[1].textContent = folder.label;
+          }
+          if (hdr.children[2]) {
+            const countText = String(folder.totalCount);
+            if (hdr.children[2].textContent !== countText) hdr.children[2].textContent = countText;
+          }
+        }
+        if (body) {
+          renderRailList(body, folder.jobs, null);
+        }
+        desired.push(wrap);
+      }
+
+      reconcileRailChildren(els.railSpacesList, desired);
+    }
+
     function renderRail() {
       const w = store.work;
       if (els.navAssistant) {
         els.navAssistant.classList.toggle("active", store.activeThread.type === "assistant");
+      }
+      if (els.navWork) {
+        els.navWork.classList.toggle("active", store.activeThread.type === "work");
+      }
+      if (els.navWorkBadge) {
+        const needsCount = w.needs_you.length;
+        const nowCount = needsCount + w.active.length + w.waiting.length;
+        const badgeCount = needsCount > 0 ? needsCount : nowCount;
+        els.navWorkBadge.textContent = String(badgeCount);
+        els.navWorkBadge.classList.toggle("hidden", badgeCount === 0);
+        els.navWorkBadge.classList.toggle("is-needs", needsCount > 0);
       }
 
       const toggleSection = function (sectionEl, countEl, listEl, items) {
@@ -4320,26 +5067,55 @@
         renderRailList(listEl, items, null);
       };
 
+      // Needs you is ALWAYS globally pinned above Spaces/Status
       toggleSection(els.railNeedsYouSection, els.railNeedsYouCount, els.railNeedsYouList, w.needs_you);
-      toggleSection(els.railActiveSection, els.railActiveCount, els.railActiveList, w.active);
-      toggleSection(els.railWaitingSection, els.railWaitingCount, els.railWaitingList, w.waiting);
 
-      if (els.railRecentSection) {
-        const recentItems = w.recent;
-        const hasRecent = recentItems.length > 0;
-        els.railRecentSection.classList.toggle("hidden", !hasRecent);
-        if (els.railRecentCount) els.railRecentCount.textContent = String(recentItems.length);
-        const overflow = recentItems.length > RECENT_RAIL_LIMIT;
-        const visibleRecent = (overflow && !recentRailExpanded)
-          ? recentItems.slice(0, RECENT_RAIL_LIMIT)
-          : recentItems;
-        const moreSpec = overflow ? {
-          key: "toggle-recent-all",
-          action: "toggle-recent-all",
-          expanded: recentRailExpanded,
-          label: recentRailExpanded ? "Show less" : ("Show all (" + recentItems.length + ")")
-        } : null;
-        renderRailList(els.railRecentList, visibleRecent, moreSpec);
+      const grouped = groupWorkBySpaces(w, { mode: store.railGroupMode, spaces: store.spaces });
+      const useSpaces = grouped.effectiveMode === "spaces" && grouped.folders.length > 0;
+
+      if (els.railGroupBar) {
+        const showToggle = grouped.canToggleSpaces && (w.active.length + w.waiting.length + w.recent.length > 0);
+        els.railGroupBar.classList.toggle("hidden", !showToggle);
+        if (els.railGroupCaption) {
+          els.railGroupCaption.textContent = useSpaces ? "Spaces" : "Status";
+        }
+        if (els.railGroupToggleBtn) {
+          els.railGroupToggleBtn.textContent = useSpaces ? "By status" : "By spaces";
+        }
+      }
+
+      if (els.railSpacesList) {
+        els.railSpacesList.classList.toggle("hidden", !useSpaces);
+        if (useSpaces) {
+          renderRailSpaces(grouped.folders);
+        }
+      }
+
+      if (useSpaces) {
+        if (els.railActiveSection) els.railActiveSection.classList.add("hidden");
+        if (els.railWaitingSection) els.railWaitingSection.classList.add("hidden");
+        if (els.railRecentSection) els.railRecentSection.classList.add("hidden");
+      } else {
+        toggleSection(els.railActiveSection, els.railActiveCount, els.railActiveList, w.active);
+        toggleSection(els.railWaitingSection, els.railWaitingCount, els.railWaitingList, w.waiting);
+
+        if (els.railRecentSection) {
+          const recentItems = w.recent;
+          const hasRecent = recentItems.length > 0;
+          els.railRecentSection.classList.toggle("hidden", !hasRecent);
+          if (els.railRecentCount) els.railRecentCount.textContent = String(recentItems.length);
+          const overflow = recentItems.length > RECENT_RAIL_LIMIT;
+          const visibleRecent = (overflow && !recentRailExpanded)
+            ? recentItems.slice(0, RECENT_RAIL_LIMIT)
+            : recentItems;
+          const moreSpec = overflow ? {
+            key: "toggle-recent-all",
+            action: "toggle-recent-all",
+            expanded: recentRailExpanded,
+            label: recentRailExpanded ? "Show less" : ("Show all (" + recentItems.length + ")")
+          } : null;
+          renderRailList(els.railRecentList, visibleRecent, moreSpec);
+        }
       }
 
       if (els.mobileNeedsDot) {
@@ -4349,8 +5125,24 @@
 
     function renderHeader() {
       const isDelegation = store.activeThread.type === "delegation";
-      if (els.backToAssistantBtn) els.backToAssistantBtn.classList.toggle("hidden", !isDelegation);
+      const isWork = store.activeThread.type === "work";
+      if (els.backToAssistantBtn) els.backToAssistantBtn.classList.toggle("hidden", !isDelegation && !isWork);
       if (els.headerReviewBtn) els.headerReviewBtn.classList.toggle("hidden", !isDelegation);
+
+      if (isWork) {
+        if (els.headerTitle) els.headerTitle.textContent = "Work";
+        if (els.headerStatePill) {
+          const total = store.work.needs_you.length + store.work.active.length + store.work.waiting.length;
+          if (total > 0) {
+            els.headerStatePill.textContent = total + " active";
+            els.headerStatePill.className = "header-state-pill";
+          } else {
+            els.headerStatePill.classList.add("hidden");
+            els.headerStatePill.textContent = "";
+          }
+        }
+        return;
+      }
 
       if (!isDelegation) {
         if (els.headerTitle) els.headerTitle.textContent = "Assistant";
@@ -4370,13 +5162,309 @@
 
       if (els.headerTitle) els.headerTitle.textContent = titleText;
       if (els.headerStatePill) {
-        const st = item.state || item.own_state || "";
+        const st = jobDisplayState(item);
         if (st) {
-          els.headerStatePill.textContent = stateLabel(st);
+          els.headerStatePill.textContent = stateLabel(st, item);
           els.headerStatePill.className = "header-state-pill state-" + st;
         } else {
           els.headerStatePill.classList.add("hidden");
         }
+      }
+    }
+
+    function formatResolutionVerb(action) {
+      switch (String(action || "").toLowerCase()) {
+        case "approved": return "Approved";
+        case "cancelled": return "Cancelled";
+        case "done":
+        case "handled": return "Marked done";
+        case "steered": return "Steered";
+        default: return "Resolved";
+      }
+    }
+
+    function recordGhostResolution(res) {
+      if (!res || !res.delegation_id) return;
+      const id = res.delegation_id;
+      if (ghostTimers.has(id)) {
+        win.clearTimeout(ghostTimers.get(id));
+      }
+      store.ghostResolutions.set(id, {
+        delegation_id: id,
+        action: res.action || "resolved",
+        surface_label: res.surface_label || "another surface",
+        title: res.title || id,
+        handle: res.handle || "",
+        expiresAt: Date.now() + 1600
+      });
+      const t = win.setTimeout(function () {
+        ghostTimers.delete(id);
+        store.ghostResolutions.delete(id);
+        renderNeedsYouStrip();
+        if (store.activeThread.type === "assistant") {
+          renderSurfacedNeedsYou();
+        }
+      }, 1600);
+      ghostTimers.set(id, t);
+    }
+
+    function renderNeedsYouStrip() {
+      if (!els.needsYouStrip || !els.needsYouStripMain || !els.needsYouStripActions) return;
+      const items = store.work.needs_you || [];
+      const ghosts = Array.from(store.ghostResolutions.values());
+
+      if (items.length === 0 && ghosts.length === 0) {
+        els.needsYouStrip.classList.add("hidden");
+        els.needsYouStrip.classList.remove("is-ghost");
+        els.needsYouStripMain.innerHTML = "";
+        els.needsYouStripActions.innerHTML = "";
+        return;
+      }
+
+      els.needsYouStrip.classList.remove("hidden");
+
+      if (items.length === 0 && ghosts.length > 0) {
+        const g = ghosts[ghosts.length - 1];
+        els.needsYouStrip.classList.add("is-ghost");
+        const verb = formatResolutionVerb(g.action);
+        els.needsYouStripMain.innerHTML =
+          '<span class="needs-strip-pill">✓ ' + escapeHtml(verb) + " on " + escapeHtml(g.surface_label) + "</span>" +
+          '<span class="needs-strip-summary">' + escapeHtml((g.handle ? g.handle + " · " : "") + g.title) + "</span>";
+        els.needsYouStripActions.innerHTML = "";
+        return;
+      }
+
+      els.needsYouStrip.classList.remove("is-ghost");
+      if (needsStripIndex >= items.length) needsStripIndex = 0;
+      const active = items[needsStripIndex];
+      const handle = active.handle || (active.numeric_id ? "#" + active.numeric_id : "");
+      const summary = (handle ? handle + " · " : "") + (active.blocker_text || active.blocker || active.title || active.id);
+      const hasChoices = Array.isArray(active.question_choices) && active.question_choices.length > 0;
+      const rev = active.rev != null ? active.rev : "";
+      const seq = active.decision_seq != null ? active.decision_seq : "";
+
+      els.needsYouStripMain.innerHTML =
+        '<span class="needs-strip-pill">▲ ' + items.length + (items.length === 1 ? " needs you" : " need you") + "</span>" +
+        '<span class="needs-strip-summary">' + escapeHtml(summary) + "</span>";
+
+      let actionsHtml = "";
+      if (items.length > 1) {
+        actionsHtml += '<button type="button" class="needs-strip-btn" data-action="strip-next" title="Next pending item">Next</button>';
+      }
+      if (!hasChoices) {
+        actionsHtml +=
+          '<button type="button" class="needs-strip-btn is-approve" data-action="strip-approve" data-delegation-id="' +
+          escapeHtml(active.id) + '" data-rev="' + escapeHtml(String(rev)) + '" data-decision-seq="' + escapeHtml(String(seq)) + '">Approve</button>';
+      }
+      actionsHtml +=
+        '<button type="button" class="needs-strip-btn" data-action="strip-open" data-delegation-id="' +
+        escapeHtml(active.id) + '">' + (hasChoices ? "Answer" : "Open") + "</button>";
+      els.needsYouStripActions.innerHTML = actionsHtml;
+    }
+
+    function openWorkDashboard(opts) {
+      const options = opts || {};
+      if (options.tab === "now" || options.tab === "recent") wdTab = options.tab;
+      if (typeof options.spaceSlug === "string") wdSpaceSlug = options.spaceSlug;
+      if (options.selectedId) wdSelectedId = options.selectedId;
+      wdMobileDetailOpen = Boolean(options.openMobileDetail);
+      store.activeThread = { type: "work", id: "work" };
+      renderAll();
+      if (win.innerWidth < MOBILE_BREAKPOINT) toggleRail(true);
+    }
+
+    function renderWorkDashboard() {
+      if (!els.workDashboard) return;
+      const isWork = store.activeThread.type === "work";
+      els.workDashboard.classList.toggle("hidden", !isWork);
+      if (els.stream) els.stream.classList.toggle("hidden", isWork);
+      if (els.composerDock) els.composerDock.classList.toggle("hidden", isWork);
+      if (!isWork) return;
+
+      const w = store.work;
+      const nowTotal = w.needs_you.length + w.active.length + w.waiting.length;
+      const recentTotal = w.recent.length;
+      if (els.wdTabNow) {
+        els.wdTabNow.classList.toggle("active", wdTab === "now");
+        els.wdTabNow.setAttribute("aria-selected", wdTab === "now" ? "true" : "false");
+      }
+      if (els.wdTabRecent) {
+        els.wdTabRecent.classList.toggle("active", wdTab === "recent");
+        els.wdTabRecent.setAttribute("aria-selected", wdTab === "recent" ? "true" : "false");
+      }
+      if (els.wdTabNowCount) els.wdTabNowCount.textContent = String(nowTotal);
+      if (els.wdTabRecentCount) els.wdTabRecentCount.textContent = String(recentTotal);
+
+      // Space filter chips
+      if (els.wdSpaceBar) {
+        const spaceSlugs = new Map();
+        for (const sp of (store.spaces || [])) spaceSlugs.set(sp.slug, sp.label);
+        for (const j of (w.jobs || [])) {
+          const slug = resolveJobSpaceSlug(j);
+          if (!spaceSlugs.has(slug)) spaceSlugs.set(slug, slug === "assistant" ? "Assistant" : slug);
+        }
+        const entries = Array.from(spaceSlugs.entries());
+        const showSpaces = entries.length >= 2 || Boolean(wdSpaceSlug);
+        els.wdSpaceBar.classList.toggle("hidden", !showSpaces);
+        if (showSpaces) {
+          let barHtml = '<button type="button" class="wd-space-chip' + (!wdSpaceSlug ? " active" : "") + '" data-action="wd-space" data-space-slug="">All spaces</button>';
+          for (const [slug, label] of entries) {
+            barHtml += '<button type="button" class="wd-space-chip' + (wdSpaceSlug === slug ? " active" : "") +
+              '" data-action="wd-space" data-space-slug="' + escapeHtml(slug) + '">' + escapeHtml(label) + "</button>";
+          }
+          els.wdSpaceBar.innerHTML = barHtml;
+        }
+      }
+
+      const query = els.wdSearchInput ? els.wdSearchInput.value : "";
+      const filtered = filterWorkDashboardJobs(w, { tab: wdTab, spaceSlug: wdSpaceSlug, query: query });
+
+      if (filtered.jobs.length > 0) {
+        const stillExists = filtered.jobs.some(function (j) { return j.id === wdSelectedId; });
+        if (!stillExists) wdSelectedId = filtered.jobs[0].id;
+      } else {
+        wdSelectedId = "";
+      }
+
+      if (els.wdSplit) {
+        els.wdSplit.classList.toggle("mobile-detail-open", Boolean(wdMobileDetailOpen && wdSelectedId));
+      }
+
+      // Render left list pane (grouped status lanes)
+      if (els.wdListPane) {
+        if (filtered.lanes.length === 0) {
+          els.wdListPane.innerHTML = '<div class="wd-empty">No matching work items in ' + escapeHtml(wdTab === "now" ? "Now" : "Recent") + ".</div>";
+        } else {
+          let listHtml = "";
+          for (const lane of filtered.lanes) {
+            listHtml +=
+              '<div class="wd-lane">' +
+                '<div class="wd-lane-head' + (lane.isNeeds ? " is-needs" : "") + '">' +
+                  "<span>" + escapeHtml(lane.label) + "</span>" +
+                  '<span class="wd-lane-count">' + lane.jobs.length + "</span>" +
+                "</div>";
+            for (const job of lane.jobs) {
+              const selected = job.id === wdSelectedId;
+              const handle = job.handle || (job.numeric_id ? "#" + job.numeric_id : "");
+              const slug = resolveJobSpaceSlug(job);
+              const snippet = job.blocker_text || job.blocker || job.progress || job.outcome || job.goal || "";
+              listHtml +=
+                '<button type="button" class="wd-row' + (selected ? " selected" : "") + '" data-action="wd-select" data-delegation-id="' + escapeHtml(job.id) + '">' +
+                  '<div class="wd-row-top">' +
+                    '<span class="' + dotClassForState(job.state, job) + '" aria-hidden="true"></span>' +
+                    '<span class="wd-row-title">' + escapeHtml(job.title || job.id) + "</span>" +
+                    (handle ? '<span class="wd-row-handle">' + escapeHtml(handle) + "</span>" : "") +
+                  "</div>" +
+                  '<div class="wd-row-sub">' +
+                    '<span class="wd-space-tag">' + escapeHtml(slug) + "</span>" +
+                    '<span class="wd-row-snippet">' + escapeHtml(String(snippet).slice(0, 120)) + "</span>" +
+                  "</div>" +
+                "</button>";
+            }
+            listHtml += "</div>";
+          }
+          els.wdListPane.innerHTML = listHtml;
+        }
+      }
+
+      // Render right live preview & inline actions pane
+      if (els.wdDetailPane) {
+        if (!wdSelectedId) {
+          els.wdDetailPane.innerHTML = '<div class="wd-empty">Select a delegation to preview progress, review artifacts, or take action.</div>';
+          return;
+        }
+        const summary = findWorkJob(wdSelectedId);
+        const detail = store.delegationDetails.get(wdSelectedId);
+        if (!detail && !store.delegationLoading.has(wdSelectedId)) {
+          loadDelegationDetail(wdSelectedId, true);
+        }
+        const item = Object.assign({}, summary || {}, detail || { id: wdSelectedId });
+        const handle = item.handle || (item.numeric_id ? "#" + item.numeric_id : item.id);
+        const effState = jobDisplayState(item);
+        const rawState = item.state || item.own_state || "";
+        const slug = resolveJobSpaceSlug(item);
+        const rev = (item.guard && item.guard.rev != null) ? item.guard.rev : (item.rev != null ? item.rev : "");
+        const seq = (item.guard && item.guard.decision_seq != null) ? item.guard.decision_seq : (item.decision_seq != null ? item.decision_seq : "");
+        const choices = Array.isArray(item.question_choices) ? item.question_choices : [];
+        const isActive = rawState === "running" || rawState === "queued" || rawState === "waiting" || rawState === "needs_you" || rawState === "paused" || rawState === "scheduled";
+
+        let actionBtns = "";
+        if (rawState === "needs_you" && choices.length === 0) {
+          actionBtns +=
+            '<button type="button" class="wd-action-btn is-primary" data-action="wd-approve" data-delegation-id="' + escapeHtml(item.id) +
+            '" data-rev="' + escapeHtml(String(rev)) + '" data-decision-seq="' + escapeHtml(String(seq)) + '">Approve</button>';
+        }
+        if (rawState === "ready") {
+          actionBtns += '<button type="button" class="wd-action-btn is-primary" data-action="wd-done" data-delegation-id="' + escapeHtml(item.id) + '">Mark Done</button>';
+        }
+        if (isActive) {
+          actionBtns += '<button type="button" class="wd-action-btn is-danger" data-action="wd-cancel" data-delegation-id="' + escapeHtml(item.id) + '">Cancel</button>';
+        }
+        actionBtns +=
+          '<button type="button" class="wd-action-btn" data-action="wd-review" data-delegation-id="' + escapeHtml(item.id) + '">Review</button>' +
+          '<button type="button" class="wd-action-btn" data-action="open-delegation" data-delegation-id="' + escapeHtml(item.id) + '">Open Thread</button>';
+
+        let choicesHtml = "";
+        if (rawState === "needs_you" && choices.length > 0) {
+          choicesHtml =
+            '<div class="wd-detail-section">' +
+              '<div class="wd-detail-label">Quick choices</div>' +
+              '<div class="wd-detail-actions">' +
+                choices.map(function (c, idx) {
+                  return '<button type="button" class="wd-action-btn' + (idx === 0 ? " is-primary" : "") +
+                    '" data-action="wd-choice" data-delegation-id="' + escapeHtml(item.id) +
+                    '" data-decision="' + escapeHtml(c) + '" data-rev="' + escapeHtml(String(rev)) +
+                    '" data-decision-seq="' + escapeHtml(String(seq)) + '">' + escapeHtml(c) + "</button>";
+                }).join("") +
+              "</div>" +
+            "</div>";
+        }
+
+        const inlineFormHtml = isActive ? (
+          '<div class="wd-detail-section">' +
+            '<div class="wd-detail-label">' + (rawState === "needs_you" ? "Reply / Decision Notes" : "Steer Delegation") + "</div>" +
+            '<form class="wd-inline-reply" data-action="wd-inline-submit" data-delegation-id="' + escapeHtml(item.id) + '" data-mode="' + (rawState === "needs_you" ? "answer" : "steer") + '">' +
+              '<input type="text" class="wd-inline-input" name="note" placeholder="' + (rawState === "needs_you" ? "Write answer or notes…" : "Send steering instruction…") + '" autocomplete="off" />' +
+              '<button type="submit" class="wd-action-btn is-primary">' + (rawState === "needs_you" ? "Send" : "Steer") + "</button>" +
+            "</form>" +
+          "</div>"
+        ) : "";
+
+        const blocker = item.blocker_text || item.blocker || "";
+        const outcome = item.outcome || item.summary || item.progress || "";
+        const events = Array.isArray(item.events) ? item.events.slice(-6) : [];
+        const eventsHtml = events.length > 0 ? (
+          '<div class="wd-detail-section">' +
+            '<div class="wd-detail-label">Recent Activity</div>' +
+            events.map(function (ev) {
+              const kind = eventKindLabel(ev.kind);
+              const txt = String(ev.text || "").trim();
+              if (!txt) return "";
+              return '<div class="system-pill"><strong>' + escapeHtml(kind) + ":</strong> " + escapeHtml(txt.slice(0, 220)) + "</div>";
+            }).filter(Boolean).join("") +
+          "</div>"
+        ) : "";
+
+        els.wdDetailPane.innerHTML =
+          '<button type="button" class="back-btn wd-detail-back" data-action="wd-mobile-back">← Back to Work</button>' +
+          '<div class="wd-detail-header">' +
+            '<div>' +
+              '<h2 class="wd-detail-title">' + escapeHtml(item.title || item.id) + "</h2>" +
+              '<div class="wd-detail-meta">' +
+                '<span class="wd-pill state-' + escapeHtml(effState) + '">' + escapeHtml(stateLabel(effState, item)) + "</span>" +
+                '<span class="wd-space-tag">' + escapeHtml(slug) + "</span>" +
+                '<span>' + escapeHtml(handle) + "</span>" +
+                (item.branch_name || item.branch ? '<span>' + escapeHtml(item.branch_name || item.branch) + "</span>" : "") +
+              "</div>" +
+            "</div>" +
+            '<div class="wd-detail-actions">' + actionBtns + "</div>" +
+          "</div>" +
+          (blocker ? '<div class="wd-detail-section"><div class="wd-detail-label">Needs Your Input</div><div class="prose">' + renderProseMarkdown(blocker) + "</div></div>" : "") +
+          choicesHtml +
+          inlineFormHtml +
+          (item.goal ? '<div class="wd-detail-section"><div class="wd-detail-label">Goal</div><div class="prose">' + renderProseMarkdown(item.goal) + "</div></div>" : "") +
+          (outcome ? '<div class="wd-detail-section"><div class="wd-detail-label">Latest Update</div><div class="prose">' + renderProseMarkdown(outcome) + "</div></div>" : "") +
+          eventsHtml;
       }
     }
 
@@ -4392,10 +5480,12 @@
     function scrollToBottom(smooth) {
       if (!els.stream || typeof els.stream.scrollTo !== "function") return;
       streamPinnedToBottom = true;
+      store.unreadNewCount = 0;
       els.stream.scrollTo({
         top: els.stream.scrollHeight,
         behavior: smooth ? "smooth" : "auto"
       });
+      updateJumpLatestPill();
     }
 
     function resolveDelegationLabel(cleanId) {
@@ -4838,7 +5928,8 @@
     function renderSurfacedNeedsYou() {
       if (!els.streamInner || store.activeThread.type !== "assistant") return;
       let host = doc.getElementById("surfacedNeedsYouHost");
-      if (store.work.needs_you.length === 0) {
+      const ghosts = Array.from(store.ghostResolutions.values());
+      if (store.work.needs_you.length === 0 && ghosts.length === 0) {
         if (host) host.remove();
         return;
       }
@@ -4853,6 +5944,19 @@
         return { job: job, choices: job.question_choices };
       });
       patchApprovalHost(host, items);
+
+      // Reconcile optimistic cross-surface ghost pills cleanly below active cards
+      const existingGhosts = host.querySelectorAll(".ghost-resolution-pill");
+      existingGhosts.forEach(function (el) { el.remove(); });
+      for (const g of ghosts) {
+        const pill = doc.createElement("div");
+        pill.className = "ghost-resolution-pill";
+        const verb = formatResolutionVerb(g.action);
+        pill.innerHTML =
+          '<span class="ghost-resolution-check" aria-hidden="true">✓</span>' +
+          "<span>" + escapeHtml(verb) + " on " + escapeHtml(g.surface_label) + " · " + escapeHtml((g.handle ? g.handle + " " : "") + g.title) + "</span>";
+        host.appendChild(pill);
+      }
     }
 
     function patchToolCardInPlace(wrapper, entry) {
@@ -5068,6 +6172,123 @@
       ].join("\u0000");
     }
 
+    function updateJumpLatestPill() {
+      if (!els.jumpLatestBtn) return;
+      const nearBottom = isNearBottom();
+      const count = store.unreadNewCount || 0;
+      if (nearBottom) {
+        store.unreadNewCount = 0;
+        els.jumpLatestBtn.classList.remove("visible", "has-unread");
+        els.jumpLatestBtn.textContent = "↓ Latest";
+        return;
+      }
+      els.jumpLatestBtn.classList.add("visible");
+      if (count > 0) {
+        els.jumpLatestBtn.classList.add("has-unread");
+        els.jumpLatestBtn.textContent = "↓ " + count + " new";
+      } else {
+        els.jumpLatestBtn.classList.remove("has-unread");
+        els.jumpLatestBtn.textContent = "↓ Latest";
+      }
+    }
+
+    async function loadEarlierTranscript() {
+      if (store.transcriptLoadingEarlier || !store.transcriptHasMore || !store.transcriptOldestCursor) return;
+      store.transcriptLoadingEarlier = true;
+      renderAssistantStream(false);
+      try {
+        const url = "/api/transcript?before=" + encodeURIComponent(store.transcriptOldestCursor) + "&limit=50";
+        const resp = await apiFetch(url, { method: "GET" });
+        if (!resp.ok) return;
+        const page = await resp.json();
+        const prevHeight = els.stream ? els.stream.scrollHeight : 0;
+        const prevTop = els.stream ? els.stream.scrollTop : 0;
+        const res = prependTranscriptPage(store, page);
+        store.transcriptLoadingEarlier = false;
+        if (store.activeThread.type === "assistant") {
+          renderAssistantStream(false);
+          if (els.stream && res.added > 0) {
+            const delta = els.stream.scrollHeight - prevHeight;
+            els.stream.scrollTop = prevTop + delta;
+          }
+        }
+      } catch (_) {
+        showToast("Could not load earlier messages.");
+      } finally {
+        if (store.transcriptLoadingEarlier) {
+          store.transcriptLoadingEarlier = false;
+          if (store.activeThread.type === "assistant") renderAssistantStream(false);
+        }
+      }
+    }
+
+    async function loadEarlierDelegationEvents(id) {
+      const detail = store.delegationDetails.get(id);
+      if (!detail || !detail.has_more || detail.oldest_cursor == null || detail._loadingEarlier) return;
+      detail._loadingEarlier = true;
+      renderDelegationStream();
+      try {
+        const url = "/api/delegations/" + encodeURIComponent(id) + "?before=" + encodeURIComponent(String(detail.oldest_cursor)) + "&limit=50";
+        const resp = await apiFetch(url, { method: "GET" });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const raw = data && data.delegation ? data.delegation : data;
+        const page = normalizeDelegationDetail(raw);
+        const prevHeight = els.stream ? els.stream.scrollHeight : 0;
+        const prevTop = els.stream ? els.stream.scrollTop : 0;
+        const olderEvents = Array.isArray(page.events) ? page.events : [];
+        const existing = Array.isArray(detail.events) ? detail.events : [];
+        detail.events = olderEvents.concat(existing);
+        detail.has_more = Boolean(page.has_more);
+        detail.oldest_cursor = page.oldest_cursor != null ? page.oldest_cursor : null;
+        detail._loadingEarlier = false;
+        if (store.activeThread.type === "delegation" && store.activeThread.id === id) {
+          renderDelegationStream();
+          if (els.stream && olderEvents.length > 0) {
+            els.stream.scrollTop = prevTop + (els.stream.scrollHeight - prevHeight);
+          }
+        }
+      } catch (_) {
+        showToast("Could not load earlier delegation events.");
+      } finally {
+        if (detail._loadingEarlier) {
+          detail._loadingEarlier = false;
+          if (store.activeThread.type === "delegation" && store.activeThread.id === id) renderDelegationStream();
+        }
+      }
+    }
+
+    function buildToolStepGroupDom(seg) {
+      const expanded = store.expandedToolGroups.has(seg.groupKey);
+      const wrap = doc.createElement("div");
+      wrap.className = "tool-step-group" + (expanded ? " expanded" : "");
+      wrap.setAttribute("data-tool-group-key", seg.groupKey);
+
+      const durText = seg.totalDurationMs > 0 ? (" · " + formatDuration(seg.totalDurationMs)) : "";
+      const metaText = durText ? (durText.slice(3) + " · 0 errors") : "0 errors";
+      const toggle = doc.createElement("button");
+      toggle.type = "button";
+      toggle.className = "tool-step-group-toggle";
+      toggle.setAttribute("data-action", "toggle-tool-group");
+      toggle.setAttribute("data-tool-group-key", seg.groupKey);
+      toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+      toggle.innerHTML =
+        '<span class="tool-step-group-chevron" aria-hidden="true">▸</span>' +
+        '<span class="tool-step-group-title">' + escapeHtml(seg.count + " completed steps") + "</span>" +
+        '<span class="tool-step-group-meta">' + escapeHtml(metaText) + "</span>";
+
+      const body = doc.createElement("div");
+      body.className = "tool-step-group-body";
+      for (let i = 0; i < seg.entries.length; i++) {
+        const childEl = buildEntryDom(seg.entries[i]);
+        body.appendChild(childEl);
+      }
+
+      wrap.appendChild(toggle);
+      wrap.appendChild(body);
+      return wrap;
+    }
+
     function renderAssistantStream(autoScroll, opts) {
       if (!els.streamInner) return;
       const options = opts || {};
@@ -5079,7 +6300,8 @@
         store.entries.length === 0 &&
         store.failedSubmissions.length === 0 &&
         !store.turn.busy &&
-        store.work.needs_you.length === 0
+        store.work.needs_you.length === 0 &&
+        !store.transcriptHasMore
       );
 
       if (isEmpty) {
@@ -5110,21 +6332,75 @@
         if (emptyEl) emptyEl.remove();
       }
 
-      // Index existing entry & failed-submission DOM nodes by key so completed blocks aren't rebuilt
+      // Index existing entry, tool-group & failed-submission DOM nodes by key so completed blocks aren't rebuilt
       const existingEntries = new Map();
+      const existingGroups = new Map();
       const existingFailed = new Map();
+      let existingLoadBar = null;
+      let existingUnreadDivider = null;
       for (let i = 0; i < els.streamInner.children.length; i++) {
         const el = els.streamInner.children[i];
         const eid = el.getAttribute("data-entry-id");
         if (eid != null) existingEntries.set(eid, el);
+        const gkey = el.getAttribute("data-tool-group-key");
+        if (gkey != null) existingGroups.set(gkey, el);
         const fid = el.getAttribute("data-failed-id");
         if (fid != null) existingFailed.set(fid, el);
+        if (el.id === "loadEarlierBar") existingLoadBar = el;
+        if (el.id === "unreadDivider") existingUnreadDivider = el;
       }
 
       const desiredNodes = [];
-      for (let i = 0; i < store.entries.length; i++) {
-        const entry = store.entries[i];
-        const eid = entry.id != null ? String(entry.id) : ("idx_" + i);
+
+      // Transcript pagination header ("Load earlier messages")
+      if (store.transcriptHasMore) {
+        let bar = existingLoadBar;
+        if (!bar) {
+          bar = doc.createElement("div");
+          bar.id = "loadEarlierBar";
+          bar.className = "load-earlier-bar";
+          bar.innerHTML = '<button type="button" class="load-earlier-btn" data-action="load-earlier-transcript">Load earlier messages</button>';
+        }
+        const btn = bar.querySelector("button");
+        if (btn) {
+          btn.disabled = Boolean(store.transcriptLoadingEarlier);
+          btn.textContent = store.transcriptLoadingEarlier ? "Loading earlier messages…" : "Load earlier messages";
+        }
+        desiredNodes.push(bar);
+      }
+
+      const segments = buildStreamSegments(store.entries);
+      for (let s = 0; s < segments.length; s++) {
+        const seg = segments[s];
+        if (seg.kind === "tool_group") {
+          const expanded = store.expandedToolGroups.has(seg.groupKey);
+          const groupSig = seg.groupKey + "|" + seg.count + "|" + seg.totalDurationMs + "|" + (expanded ? "1" : "0") + "|" + store.layoutMode;
+          let gEl = existingGroups.get(seg.groupKey);
+          if (!gEl || gEl._renderSig !== groupSig) {
+            const builtGroup = buildToolStepGroupDom(seg);
+            builtGroup._renderSig = groupSig;
+            if (gEl) gEl.replaceWith(builtGroup);
+            gEl = builtGroup;
+          }
+          desiredNodes.push(gEl);
+          continue;
+        }
+
+        const entry = seg.entry;
+        if (store.unreadDividerEntryId != null && entry.id === store.unreadDividerEntryId) {
+          let div = existingUnreadDivider;
+          const timeLabel = formatTimestamp(store.unreadDividerTsMs || entry.ts_ms);
+          const divText = timeLabel ? ("New since " + timeLabel) : "New messages";
+          if (!div) {
+            div = doc.createElement("div");
+            div.id = "unreadDivider";
+            div.className = "unread-divider";
+          }
+          if (div.textContent !== divText) div.textContent = divText;
+          desiredNodes.push(div);
+        }
+
+        const eid = entry.id != null ? String(entry.id) : ("idx_" + seg.index);
         const sig = entryRenderSignature(entry);
         let el = existingEntries.get(eid);
         if (el) {
@@ -5281,8 +6557,15 @@
       ) : "";
 
       const events = Array.isArray(data.events) ? data.events : [];
+      const loadEarlierDelegHtml = data.has_more ? (
+        '<div class="load-earlier-bar"><button type="button" class="load-earlier-btn" data-action="load-earlier-delegation" data-delegation-id="' +
+        escapeHtml(id) + '"' + (data._loadingEarlier ? " disabled" : "") + ">" +
+        (data._loadingEarlier ? "Loading earlier events…" : "Load earlier events") +
+        "</button></div>"
+      ) : "";
       const timelineHtml = events.length > 0 ? (
         '<div class="delegation-section-heading">Worker Transcript</div>' +
+        loadEarlierDelegHtml +
         '<div class="delegation-timeline">' +
           events.map(function (ev) {
             const kind = ev.kind || "status";
@@ -5497,12 +6780,250 @@
       renderComposerControls();
     }
 
+    function renderDraftConflictBar() {
+      if (!els.draftConflictBar) return;
+      const show = Boolean(store.activeThread.type === "assistant" && store.draft.conflict);
+      els.draftConflictBar.classList.toggle("hidden", !show);
+      if (!show) return;
+      const info = store.draft.conflict_info || {
+        origin_label: store.draft.origin_label || "another surface",
+        server_text: store.draft.server_text || ""
+      };
+      const origin = info.origin_label || "another surface";
+      if (els.draftConflictLabel) {
+        els.draftConflictLabel.textContent = "Draft edited on " + origin + " — choose which version to keep";
+      }
+      if (els.draftConflictPreview) {
+        const preview = String(info.server_text || "").trim();
+        els.draftConflictPreview.textContent = preview ? (origin + ": " + preview) : (origin + " cleared the draft.");
+        els.draftConflictPreview.classList.remove("hidden");
+      }
+    }
+
+    function resolveDraftKeepLocal() {
+      store.draft.rev = store.draft.server_rev;
+      store.draft.conflict = false;
+      store.draft.conflict_info = null;
+      store.draft.dirty = true;
+      renderDraftConflictBar();
+      const text = els.composerInput ? els.composerInput.value : store.draft.text;
+      const cursor = els.composerInput ? (els.composerInput.selectionStart || text.length) : text.length;
+      setLocalDraft(store, text, cursor);
+      markDraftSent(store, text, cursor);
+      sendOp({
+        op: "draft_update",
+        text: text,
+        cursor: cursor,
+        base_rev: store.draft.rev,
+        client_id: store.clientId
+      });
+      showToast("Kept local draft");
+    }
+
+    function resolveDraftUseRemote() {
+      const remoteText = store.draft.server_text || "";
+      store.draft.text = remoteText;
+      store.draft.cursor = remoteText.length;
+      store.draft.rev = store.draft.server_rev;
+      store.draft.dirty = false;
+      store.draft.conflict = false;
+      store.draft.conflict_info = null;
+      syncComposerFromStore();
+      renderDraftConflictBar();
+      showToast("Loaded remote draft");
+    }
+
+    function renderFailedQueueDock() {
+      if (!els.failedQueueDock) return;
+      const items = store.activeThread.type === "assistant" ? store.failedSubmissions : [];
+      els.failedQueueDock.classList.toggle("hidden", items.length === 0);
+      if (items.length === 0) {
+        els.failedQueueDock.innerHTML = "";
+        return;
+      }
+      els.failedQueueDock.innerHTML = items.map(function (rec) {
+        const isUnknown = rec.status === "delivery_unknown";
+        const snippet = String(rec.text || "").trim() || "(attachment)";
+        return (
+          '<div class="failed-queue-row' + (isUnknown ? " is-unknown" : "") + '">' +
+            '<span class="failed-queue-text">' +
+              escapeHtml((isUnknown ? "Delivery unknown: " : "Failed to send: ") + snippet) +
+            "</span>" +
+            '<span class="failed-queue-actions">' +
+              '<button type="button" class="quiet-inline-btn" data-action="retry-failed" data-submission-id="' + escapeHtml(rec.submission_id) + '">Retry</button>' +
+              '<button type="button" class="quiet-inline-btn" data-action="dismiss-failed" data-submission-id="' + escapeHtml(rec.submission_id) + '">Dismiss</button>' +
+            "</span>" +
+          "</div>"
+        );
+      }).join("");
+    }
+
+    function hideSlashMenu() {
+      slashMatch = null;
+      if (els.slashMenu) {
+        els.slashMenu.classList.add("hidden");
+        els.slashMenu.innerHTML = "";
+      }
+    }
+
+    function renderSlashMenu() {
+      if (!els.slashMenu || !els.composerInput || store.activeThread.type !== "assistant") {
+        hideSlashMenu();
+        return;
+      }
+      const match = matchSlashCommands(els.composerInput.value, els.composerInput.selectionStart);
+      if (!match || match.items.length === 0) {
+        hideSlashMenu();
+        return;
+      }
+      slashMatch = match;
+      if (slashSelectedIdx >= match.items.length) slashSelectedIdx = 0;
+      els.slashMenu.classList.remove("hidden");
+      els.slashMenu.innerHTML = match.items.map(function (cmd, idx) {
+        return (
+          '<button type="button" class="slash-item' + (idx === slashSelectedIdx ? " selected" : "") +
+          '" role="option" aria-selected="' + (idx === slashSelectedIdx ? "true" : "false") +
+          '" data-action="pick-slash" data-slash-cmd="' + escapeHtml(cmd.name) + '" data-slash-args="' + escapeHtml(cmd.args || "") + '">' +
+            '<span class="slash-item-cmd">' + escapeHtml(cmd.name + (cmd.args ? " " + cmd.args : "")) + "</span>" +
+            '<span class="slash-item-desc">' + escapeHtml(cmd.description) + "</span>" +
+          "</button>"
+        );
+      }).join("");
+    }
+
+    function applySlashSelection(cmdName, cmdArgs) {
+      if (!els.composerInput || !slashMatch) return;
+      const val = els.composerInput.value;
+      const suffix = cmdArgs ? " " : "";
+      const next = val.slice(0, slashMatch.start) + cmdName + suffix + val.slice(slashMatch.end);
+      els.composerInput.value = next;
+      const caret = slashMatch.start + cmdName.length + suffix.length;
+      if (typeof els.composerInput.setSelectionRange === "function") {
+        els.composerInput.setSelectionRange(caret, caret);
+      }
+      hideSlashMenu();
+      autoResizeComposer();
+      renderComposerControls();
+      scheduleDraftSync();
+      els.composerInput.focus();
+    }
+
+    function closeModelPicker() {
+      modelPickerOpen = false;
+      if (els.modelPickerPopover) els.modelPickerPopover.classList.add("hidden");
+      if (els.modelLabel) els.modelLabel.setAttribute("aria-expanded", "false");
+    }
+
+    function renderModelPicker(statusMsg) {
+      if (!els.modelPickerPopover) return;
+      if (els.effortChips) {
+        const efforts = store.availableEfforts && store.availableEfforts.length
+          ? store.availableEfforts
+          : ["none", "minimal", "low", "medium", "high", "max"];
+        const curEffort = String(store.effort || "").toLowerCase();
+        els.effortChips.innerHTML = efforts.map(function (ef) {
+          const active = curEffort === ef.toLowerCase();
+          return '<button type="button" class="effort-chip' + (active ? " active" : "") +
+            '" data-action="pick-effort" data-effort="' + escapeHtml(ef) + '">' + escapeHtml(ef) + "</button>";
+        }).join("");
+      }
+      if (els.modelPickerList) {
+        const models = store.availableModels && store.availableModels.length
+          ? store.availableModels
+          : (store.model ? [store.model] : []);
+        if (models.length === 0) {
+          els.modelPickerList.innerHTML = '<div class="model-picker-status">Loading models…</div>';
+        } else {
+          els.modelPickerList.innerHTML = models.map(function (m) {
+            const active = m === store.model;
+            return (
+              '<button type="button" class="model-picker-item' + (active ? " active" : "") +
+              '" data-action="pick-model" data-model="' + escapeHtml(m) + '">' +
+                "<span>" + escapeHtml(m) + "</span>" +
+                (active ? '<span aria-hidden="true">✓</span>' : "") +
+              "</button>"
+            );
+          }).join("");
+        }
+      }
+      if (els.modelPickerStatus) {
+        const msg = statusMsg || (store.turn.busy ? "Wait for current turn to finish before switching." : "");
+        els.modelPickerStatus.textContent = msg;
+        els.modelPickerStatus.classList.toggle("hidden", !msg);
+      }
+    }
+
+    async function loadAvailableModels() {
+      try {
+        const resp = await apiFetch("/api/models", { method: "GET" });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (Array.isArray(data.models)) store.availableModels = data.models;
+        if (Array.isArray(data.efforts) && data.efforts.length) store.availableEfforts = data.efforts;
+        if (data.current) {
+          if (typeof data.current.model === "string" && data.current.model) store.model = data.current.model;
+          if (typeof data.current.effort === "string") store.effort = data.current.effort;
+        }
+        modelsLoaded = true;
+        renderComposerMeta();
+        if (modelPickerOpen) renderModelPicker();
+      } catch (_) {}
+    }
+
+    function openModelPicker() {
+      if (store.activeThread.type !== "assistant" || !els.modelPickerPopover) return;
+      modelPickerOpen = !modelPickerOpen;
+      els.modelPickerPopover.classList.toggle("hidden", !modelPickerOpen);
+      if (els.modelLabel) els.modelLabel.setAttribute("aria-expanded", modelPickerOpen ? "true" : "false");
+      if (modelPickerOpen) {
+        renderModelPicker();
+        if (!modelsLoaded) loadAvailableModels();
+      }
+    }
+
+    async function applyModelSelection(nextModel, nextEffort) {
+      if (store.turn.busy) {
+        renderModelPicker("Cannot switch model/effort while a turn is running.");
+        return;
+      }
+      const payload = { client_id: store.clientId };
+      if (nextModel) payload.model = nextModel;
+      if (nextEffort) payload.effort = nextEffort;
+
+      try {
+        const resp = await apiFetch("/api/model", {
+          method: "POST",
+          body: JSON.stringify(payload)
+        });
+        const data = await resp.json().catch(function () { return {}; });
+        if (!resp.ok || data.ok === false) {
+          renderModelPicker(data.message || "Could not update model/effort.");
+          return;
+        }
+        if (typeof data.model === "string") store.model = data.model;
+        if (typeof data.effort === "string") store.effort = data.effort;
+        renderComposerMeta();
+        renderModelPicker();
+        showToast("Updated: " + [store.model, store.effort].filter(Boolean).join(" · "));
+        if (nextModel) closeModelPicker();
+      } catch (_) {
+        if (sendOp(Object.assign({ op: "set_model" }, payload))) {
+          showToast("Model update sent");
+          closeModelPicker();
+        } else {
+          renderModelPicker("Disconnected — could not update model.");
+        }
+      }
+    }
+
     function renderComposerMeta() {
       if (!els.modelLabel) return;
       if (store.activeThread.type === "delegation") {
         const job = store.delegationDetails.get(store.activeThread.id) || findWorkJob(store.activeThread.id);
         const handle = (job && (job.handle || (job.numeric_id ? "#" + job.numeric_id : job.id))) || store.activeThread.id;
         els.modelLabel.textContent = "Steering " + handle;
+        els.modelLabel.disabled = true;
+        closeModelPicker();
         if (els.composerInput) {
           els.composerInput.placeholder = job && job.state === "needs_you"
             ? ("Reply or steer " + handle + "…")
@@ -5510,9 +7031,10 @@
         }
       } else {
         const parts = [store.model || "Simplex", store.effort].filter(Boolean);
-        els.modelLabel.textContent = parts.join(" · ");
+        els.modelLabel.textContent = parts.join(" · ") + " ▾";
+        els.modelLabel.disabled = false;
         if (els.composerInput) {
-          els.composerInput.placeholder = "Message Simplex…";
+          els.composerInput.placeholder = "Message Simplex… (type / for commands)";
         }
       }
       renderComposerControls();
@@ -5806,6 +7328,15 @@
       if (els.reviewDraftHint) {
         const draftLen = els.composerInput ? els.composerInput.value.trim().length : 0;
         els.reviewDraftHint.textContent = draftLen > 0 ? "+ composer draft" : "";
+      }
+      if (els.reviewApproveBtn) {
+        let canApprove = false;
+        if (store.activeThread.type === "delegation") {
+          const id = store.activeThread.id;
+          const job = store.delegationDetails.get(id) || findWorkJob(id);
+          canApprove = Boolean(job && (job.state === "needs_you" || job.own_state === "needs_you"));
+        }
+        els.reviewApproveBtn.classList.toggle("hidden", !canApprove);
       }
     }
 
@@ -6272,8 +7803,12 @@
       const match = findWorkJob(rawId);
       const id = match ? match.id : rawId;
       store.activeThread = { type: "delegation", id: id };
+      renderWorkDashboard();
       renderHeader();
       renderRail();
+      renderNeedsYouStrip();
+      renderDraftConflictBar();
+      renderFailedQueueDock();
       renderDelegationStream();
       renderReviewNotesTray();
       renderComposerMeta();
@@ -6319,6 +7854,7 @@
 
       els.app.classList.toggle("rail-collapsed", nextCollapsed);
       syncRailInertState();
+      renderPresence();
 
       const isOpenOnMobile = isMobile && !nextCollapsed;
       if (isOpenOnMobile) {
@@ -6344,18 +7880,21 @@
     }
 
     function getSwitcherItems(query) {
-      const q = String(query || "").trim().toLowerCase();
+      const parsed = parseWorkDashboardQuery(query);
       const items = [
-        { kind: "assistant", id: "assistant", title: "Assistant", meta: "Main chat", group: "Threads" }
+        { kind: "assistant", id: "assistant", title: "Assistant", meta: "Main chat", group: "Threads", space: "" },
+        { kind: "work", id: "work", title: "Work Dashboard", meta: "Now | Recent · Spaces", group: "Threads", space: "" }
       ];
       const pushGroup = function (list, groupName) {
         list.forEach(function (j) {
+          const slug = resolveJobSpaceSlug(j);
           items.push({
             kind: "delegation",
             id: j.id,
             title: j.title || j.id,
-            meta: (j.handle || j.id) + " · " + stateLabel(j.state),
-            state: j.state,
+            meta: (j.handle || j.id) + " · " + slug + " · " + stateLabel(j.state, j),
+            state: jobDisplayState(j),
+            space: slug.toLowerCase(),
             group: groupName
           });
         });
@@ -6365,9 +7904,20 @@
       pushGroup(store.work.waiting, "Waiting");
       pushGroup(store.work.recent, "Recent");
 
-      if (!q) return items;
+      if (parsed.spaceTokens.length === 0 && parsed.textTerms.length === 0) return items;
       return items.filter(function (it) {
-        return (it.title + " " + it.id + " " + it.meta).toLowerCase().includes(q);
+        if (parsed.spaceTokens.length > 0) {
+          if (!it.space) return false;
+          const hitSpace = parsed.spaceTokens.some(function (st) {
+            return it.space === st || it.space.includes(st);
+          });
+          if (!hitSpace) return false;
+        }
+        const hay = (it.title + " " + it.id + " " + it.meta).toLowerCase();
+        for (const term of parsed.textTerms) {
+          if (!hay.includes(term)) return false;
+        }
+        return true;
       });
     }
 
@@ -6385,7 +7935,9 @@
         }
         const dotHtml = it.kind === "assistant"
           ? '<span class="brand-glyph" aria-hidden="true">⋔</span>'
-          : '<span class="' + dotClassForState(it.state) + '" aria-hidden="true"></span>';
+          : (it.kind === "work"
+            ? '<span class="rail-work-glyph" aria-hidden="true">⊞</span>'
+            : '<span class="' + dotClassForState(it.state) + '" aria-hidden="true"></span>');
         html +=
           '<button type="button" class="work-item' + (idx === workModalSelectedIdx ? " selected" : "") +
           '" data-action="switcher-pick" data-kind="' + it.kind + '" data-id="' + escapeHtml(it.id) + '">' +
@@ -6421,18 +7973,24 @@
     function closeMenus() {
       if (els.moreMenu) els.moreMenu.classList.remove("open");
       if (els.moreMenuBtn) els.moreMenuBtn.setAttribute("aria-expanded", "false");
+      closeModelPicker();
     }
 
     function renderAll(opts) {
       renderHeader();
       renderRail();
+      renderPresence();
+      renderNeedsYouStrip();
+      renderWorkDashboard();
+      renderDraftConflictBar();
+      renderFailedQueueDock();
       renderLayoutMenu();
       renderComposerMeta();
       renderReviewNotesTray();
       renderConnectionTurnIndicator();
       if (store.activeThread.type === "assistant") {
         renderAssistantStream(false, opts);
-      } else {
+      } else if (store.activeThread.type === "delegation") {
         renderDelegationStream();
       }
     }
@@ -6454,6 +8012,12 @@
       if (els.navAssistant) {
         els.navAssistant.addEventListener("click", selectAssistantThread);
       }
+      if (els.navWork) {
+        els.navWork.addEventListener("click", function () { openWorkDashboard(); });
+      }
+      if (els.railGroupToggleBtn) {
+        els.railGroupToggleBtn.addEventListener("click", toggleRailGroupMode);
+      }
       if (els.backToAssistantBtn) {
         els.backToAssistantBtn.addEventListener("click", selectAssistantThread);
       }
@@ -6461,7 +8025,199 @@
         els.headerReviewBtn.addEventListener("click", function () { openReviewSheet(); });
       }
       if (els.workModalBtn) {
-        els.workModalBtn.addEventListener("click", openWorkModal);
+        els.workModalBtn.addEventListener("click", function () { openWorkDashboard(); });
+      }
+      if (els.quickJumpItem) {
+        els.quickJumpItem.addEventListener("click", function () {
+          closeMenus();
+          openWorkModal();
+        });
+      }
+      if (els.reconnectBanner) {
+        els.reconnectBanner.addEventListener("click", function () {
+          clearReconnectCountdown();
+          authProbeAttempt = 0;
+          store.reconnectAttempt = 0;
+          probeAuthAndReconnect();
+        });
+      }
+      if (els.needsYouStrip) {
+        els.needsYouStrip.addEventListener("click", function (e) {
+          const btn = e.target.closest("[data-action]");
+          if (!btn) return;
+          const act = btn.getAttribute("data-action");
+          if (act === "strip-next") {
+            const len = store.work.needs_you.length;
+            if (len > 0) needsStripIndex = (needsStripIndex + 1) % len;
+            renderNeedsYouStrip();
+            return;
+          }
+          if (act === "strip-approve") {
+            sendApprovalDecision(
+              btn.getAttribute("data-delegation-id"),
+              "approve",
+              btn.getAttribute("data-rev"),
+              btn.getAttribute("data-decision-seq"),
+              btn
+            );
+            return;
+          }
+          if (act === "strip-open") {
+            openDelegationThread(btn.getAttribute("data-delegation-id"));
+          }
+        });
+      }
+      if (els.draftKeepLocalBtn) {
+        els.draftKeepLocalBtn.addEventListener("click", resolveDraftKeepLocal);
+      }
+      if (els.draftUseRemoteBtn) {
+        els.draftUseRemoteBtn.addEventListener("click", resolveDraftUseRemote);
+      }
+      if (els.failedQueueDock) {
+        els.failedQueueDock.addEventListener("click", function (e) {
+          const btn = e.target.closest("[data-action]");
+          if (!btn) return;
+          const act = btn.getAttribute("data-action");
+          const sid = btn.getAttribute("data-submission-id");
+          if (act === "retry-failed") {
+            const rec = store.failedSubmissions.find(function (f) { return f.submission_id === sid; });
+            if (rec) {
+              store.failedSubmissions = store.failedSubmissions.filter(function (f) { return f.submission_id !== sid; });
+              renderFailedQueueDock();
+              renderAssistantStream(false);
+              submitComposerMessage({ text: rec.text, attachments: rec.attachments, retrySubmissionId: rec.submission_id });
+            }
+          } else if (act === "dismiss-failed") {
+            store.failedSubmissions = store.failedSubmissions.filter(function (f) { return f.submission_id !== sid; });
+            renderFailedQueueDock();
+            renderAssistantStream(false);
+          }
+        });
+      }
+      if (els.modelLabel) {
+        els.modelLabel.addEventListener("click", function (e) {
+          e.stopPropagation();
+          openModelPicker();
+        });
+      }
+      if (els.modelPickerPopover) {
+        els.modelPickerPopover.addEventListener("click", function (e) {
+          e.stopPropagation();
+          const btn = e.target.closest("[data-action]");
+          if (!btn) return;
+          const act = btn.getAttribute("data-action");
+          if (act === "pick-effort") {
+            applyModelSelection(null, btn.getAttribute("data-effort"));
+          } else if (act === "pick-model") {
+            applyModelSelection(btn.getAttribute("data-model"), null);
+          }
+        });
+      }
+      if (els.slashMenu) {
+        els.slashMenu.addEventListener("click", function (e) {
+          const btn = e.target.closest('[data-action="pick-slash"]');
+          if (!btn) return;
+          applySlashSelection(btn.getAttribute("data-slash-cmd"), btn.getAttribute("data-slash-args"));
+        });
+      }
+      if (els.wdTabNow) {
+        els.wdTabNow.addEventListener("click", function () {
+          wdTab = "now";
+          wdMobileDetailOpen = false;
+          renderWorkDashboard();
+        });
+      }
+      if (els.wdTabRecent) {
+        els.wdTabRecent.addEventListener("click", function () {
+          wdTab = "recent";
+          wdMobileDetailOpen = false;
+          renderWorkDashboard();
+        });
+      }
+      if (els.wdSearchInput) {
+        els.wdSearchInput.addEventListener("input", function () {
+          renderWorkDashboard();
+        });
+      }
+      if (els.workDashboard) {
+        els.workDashboard.addEventListener("click", function (e) {
+          const btn = e.target.closest("[data-action]");
+          if (!btn) return;
+          const act = btn.getAttribute("data-action");
+          if (act === "wd-space") {
+            wdSpaceSlug = btn.getAttribute("data-space-slug") || "";
+            renderWorkDashboard();
+          } else if (act === "wd-select") {
+            wdSelectedId = btn.getAttribute("data-delegation-id") || "";
+            if (win.innerWidth < MOBILE_BREAKPOINT) wdMobileDetailOpen = true;
+            renderWorkDashboard();
+          } else if (act === "wd-mobile-back") {
+            wdMobileDetailOpen = false;
+            renderWorkDashboard();
+          } else if (act === "wd-approve") {
+            sendApprovalDecision(
+              btn.getAttribute("data-delegation-id"),
+              "approve",
+              btn.getAttribute("data-rev"),
+              btn.getAttribute("data-decision-seq"),
+              btn
+            );
+          } else if (act === "wd-choice") {
+            sendApprovalDecision(
+              btn.getAttribute("data-delegation-id"),
+              btn.getAttribute("data-decision") || "approve",
+              btn.getAttribute("data-rev"),
+              btn.getAttribute("data-decision-seq"),
+              btn
+            );
+          } else if (act === "wd-done") {
+            const did = btn.getAttribute("data-delegation-id");
+            postDelegationMutation("/api/delegations/" + encodeURIComponent(did) + "/done", { client_id: store.clientId }, did);
+          } else if (act === "wd-cancel") {
+            const did = btn.getAttribute("data-delegation-id");
+            postDelegationMutation("/api/delegations/" + encodeURIComponent(did) + "/cancel", { client_id: store.clientId }, did);
+          } else if (act === "wd-review") {
+            const did = btn.getAttribute("data-delegation-id");
+            openDelegationThread(did);
+            openReviewSheet();
+          } else if (act === "open-delegation") {
+            openDelegationThread(btn.getAttribute("data-delegation-id"));
+          }
+        });
+        els.workDashboard.addEventListener("submit", async function (e) {
+          const form = e.target.closest('form[data-action="wd-inline-submit"]');
+          if (!form) return;
+          e.preventDefault();
+          const did = form.getAttribute("data-delegation-id");
+          const mode = form.getAttribute("data-mode");
+          const input = form.querySelector('input[name="note"]');
+          const val = input ? input.value.trim() : "";
+          if (!val) return;
+          if (mode === "answer") {
+            const job = store.delegationDetails.get(did) || findWorkJob(did);
+            const rev = job && job.guard && job.guard.rev != null ? job.guard.rev : (job ? job.rev : null);
+            const seq = job && job.guard && job.guard.decision_seq != null ? job.guard.decision_seq : (job ? job.decision_seq : null);
+            const payload = { id: did, answer: val, note: val, client_id: store.clientId };
+            if (rev != null) payload.rev = rev;
+            if (seq != null) payload.decision_seq = seq;
+            const res = await postDelegationMutation("/api/approve", payload, did);
+            if (res.ok && input) input.value = "";
+          } else {
+            const res = await postDelegationMutation("/api/steer", { id: did, instruction: val, client_id: store.clientId }, did);
+            if (res.ok && input) input.value = "";
+          }
+        });
+      }
+      if (els.reviewApproveBtn) {
+        els.reviewApproveBtn.addEventListener("click", async function () {
+          if (store.activeThread.type !== "delegation") return;
+          const did = store.activeThread.id;
+          const job = store.delegationDetails.get(did) || findWorkJob(did);
+          const rev = job && job.guard && job.guard.rev != null ? job.guard.rev : (job ? job.rev : null);
+          const seq = job && job.guard && job.guard.decision_seq != null ? job.guard.decision_seq : (job ? job.decision_seq : null);
+          await sendApprovalDecision(did, "approve", rev, seq, els.reviewApproveBtn);
+          closeReviewSheet();
+        });
       }
 
       if (els.moreMenuBtn && els.moreMenu) {
@@ -6475,6 +8231,11 @@
         if (els.moreMenu && els.moreMenu.classList.contains("open")) {
           if (!els.moreMenu.contains(e.target) && e.target !== els.moreMenuBtn) {
             closeMenus();
+          }
+        }
+        if (modelPickerOpen && els.modelPickerPopover) {
+          if (!els.modelPickerPopover.contains(e.target) && e.target !== els.modelLabel) {
+            closeModelPicker();
           }
         }
       });
@@ -6530,6 +8291,16 @@
 
       if (els.rail) {
         els.rail.addEventListener("click", function (e) {
+          const spaceBtn = e.target.closest('[data-action="toggle-space-folder"]');
+          if (spaceBtn) {
+            const slug = spaceBtn.getAttribute("data-space-slug");
+            if (slug) {
+              if (store.collapsedSpaces.has(slug)) store.collapsedSpaces.delete(slug);
+              else store.collapsedSpaces.add(slug);
+              renderRail();
+            }
+            return;
+          }
           const toggleRecentBtn = e.target.closest('[data-action="toggle-recent-all"]');
           if (toggleRecentBtn) {
             recentRailExpanded = !recentRailExpanded;
@@ -6547,8 +8318,14 @@
         els.stream.addEventListener("scroll", function () {
           const nearBottom = isNearBottom();
           streamPinnedToBottom = nearBottom;
-          if (els.jumpLatestBtn) {
-            els.jumpLatestBtn.classList.toggle("visible", !nearBottom);
+          updateJumpLatestPill();
+          if (
+            store.activeThread.type === "assistant" &&
+            els.stream.scrollTop <= 48 &&
+            store.transcriptHasMore &&
+            !store.transcriptLoadingEarlier
+          ) {
+            loadEarlierTranscript();
           }
         });
         els.stream.addEventListener("click", function (e) {
@@ -6591,6 +8368,23 @@
           if (!actionEl) return;
           const action = actionEl.getAttribute("data-action");
 
+          if (action === "toggle-tool-group") {
+            const gkey = actionEl.getAttribute("data-tool-group-key");
+            if (gkey) {
+              if (store.expandedToolGroups.has(gkey)) store.expandedToolGroups.delete(gkey);
+              else store.expandedToolGroups.add(gkey);
+              renderAssistantStream(false);
+            }
+            return;
+          }
+          if (action === "load-earlier-transcript") {
+            loadEarlierTranscript();
+            return;
+          }
+          if (action === "load-earlier-delegation") {
+            loadEarlierDelegationEvents(actionEl.getAttribute("data-delegation-id"));
+            return;
+          }
           if (action === "toggle-disclosure") {
             if (e.target && e.target.closest && e.target.closest("a")) {
               return;
@@ -6868,11 +8662,56 @@
         els.composerInput.addEventListener("input", function () {
           autoResizeComposer();
           renderComposerControls();
+          renderSlashMenu();
           scheduleDraftSync();
         });
         els.composerInput.addEventListener("keydown", function (e) {
+          if (slashMatch && slashMatch.items.length > 0) {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              slashSelectedIdx = (slashSelectedIdx + 1) % slashMatch.items.length;
+              renderSlashMenu();
+              return;
+            }
+            if (e.key === "ArrowUp") {
+              e.preventDefault();
+              slashSelectedIdx = (slashSelectedIdx - 1 + slashMatch.items.length) % slashMatch.items.length;
+              renderSlashMenu();
+              return;
+            }
+            if (e.key === "Tab") {
+              e.preventDefault();
+              const chosen = slashMatch.items[slashSelectedIdx] || slashMatch.items[0];
+              if (chosen) applySlashSelection(chosen.name, chosen.args);
+              return;
+            }
+            if (e.key === "Escape") {
+              e.preventDefault();
+              hideSlashMenu();
+              return;
+            }
+            if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+              const curText = els.composerInput.value.trim();
+              const chosen = slashMatch.items[slashSelectedIdx] || slashMatch.items[0];
+              if (chosen && curText !== chosen.name) {
+                e.preventDefault();
+                applySlashSelection(chosen.name, chosen.args);
+                return;
+              }
+            }
+          }
           if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+            const trimmed = els.composerInput.value.trim();
+            if (trimmed === "/work") {
+              e.preventDefault();
+              els.composerInput.value = "";
+              hideSlashMenu();
+              autoResizeComposer();
+              openWorkDashboard();
+              return;
+            }
             e.preventDefault();
+            hideSlashMenu();
             submitComposerMessage();
           }
         });
@@ -6985,6 +8824,7 @@
             closeWorkModal();
             if (pick) {
               if (pick.kind === "assistant") selectAssistantThread();
+              else if (pick.kind === "work") openWorkDashboard();
               else openDelegationThread(pick.id);
             }
           }
@@ -6998,6 +8838,7 @@
           const id = btn.getAttribute("data-id");
           closeWorkModal();
           if (kind === "assistant") selectAssistantThread();
+          else if (kind === "work") openWorkDashboard();
           else openDelegationThread(id);
         });
       }
@@ -7044,7 +8885,24 @@
       if (els.reviewStage) {
         els.reviewStage.addEventListener("click", function (e) {
           const actionEl = e.target.closest("[data-action]");
-          if (!actionEl) return;
+          if (!actionEl) {
+            // Touch-native tap-line / tap-block annotation (no hover + required)
+            if (e.target.closest("a, button, input, textarea, .inline-note-editor, .inline-note-card")) return;
+            const rowOrBlock = e.target.closest(".diff-row, .doc-block-wrap");
+            if (rowOrBlock) {
+              const trigger = rowOrBlock.querySelector('[data-action="start-note"]');
+              if (trigger) {
+                editingAnchor = {
+                  tabId: trigger.getAttribute("data-tab-id"),
+                  anchorKey: trigger.getAttribute("data-anchor-key"),
+                  anchorLabel: trigger.getAttribute("data-anchor-label"),
+                  quote: trigger.getAttribute("data-quote") || ""
+                };
+                renderReviewStage();
+              }
+            }
+            return;
+          }
           const action = actionEl.getAttribute("data-action");
 
           if (action === "start-note") {
@@ -7160,6 +9018,7 @@
     function boot() {
       initTheme();
       initLayoutPreference();
+      initRailGroupPreference();
       if (win.innerWidth < MOBILE_BREAKPOINT) {
         toggleRail(true, { skipFocus: true });
       } else {
@@ -7238,6 +9097,19 @@
       renderMarkdownBlocks: renderMarkdownBlocks,
       patchStreamingMarkdownContainer: patchStreamingMarkdownContainer,
       formatToolReasoningBodyHtml: formatToolReasoningBodyHtml,
+      isJobCancelled: isJobCancelled,
+      jobDisplayState: jobDisplayState,
+      stateLabel: stateLabel,
+      normalizeSpaces: normalizeSpaces,
+      resolveJobSpaceSlug: resolveJobSpaceSlug,
+      groupWorkBySpaces: groupWorkBySpaces,
+      parseWorkDashboardQuery: parseWorkDashboardQuery,
+      filterWorkDashboardJobs: filterWorkDashboardJobs,
+      isFoldableCompletedToolEntry: isFoldableCompletedToolEntry,
+      buildStreamSegments: buildStreamSegments,
+      formatSurfacePresence: formatSurfacePresence,
+      matchSlashCommands: matchSlashCommands,
+      prependTranscriptPage: prependTranscriptPage,
       compareJobsNewestFirst: compareJobsNewestFirst,
       compareActiveJobs: compareActiveJobs,
       normalizeWork: normalizeWork,
