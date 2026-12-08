@@ -18,6 +18,32 @@ pub const max_reason_bytes: usize = 512;
 pub const max_output_bytes: usize = 64 * 1024;
 pub const max_pending_notifications: usize = 64;
 
+pub const BeforeTurnInput = struct {
+    prompt: []const u8,
+    cwd: []const u8 = "",
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    message_count: usize = 0,
+    session_id: []const u8 = "",
+    request_offset: ?event_log.Offset = null,
+    journal: ?*event_log.SessionWriter = null,
+    blob_workspace: ?Io.Dir = null,
+};
+
+pub const BeforeTurnEndInput = struct {
+    prompt: []const u8 = "",
+    response_text: []const u8,
+    cwd: []const u8 = "",
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    model_calls: usize = 0,
+    continuation_count: u32 = 0,
+    session_id: []const u8 = "",
+    request_offset: ?event_log.Offset = null,
+    journal: ?*event_log.SessionWriter = null,
+    blob_workspace: ?Io.Dir = null,
+};
+
 pub const BeforeBashInput = struct {
     command: []const u8,
     argv: ?[]const []const u8 = null,
@@ -62,6 +88,7 @@ pub const GateDecision = struct {
     additional_context_blob: ?[]u8 = null,
     additional_context_truncated: bool = false,
     hook_name: ?[]u8 = null,
+    cap_reached: bool = false,
 
     pub fn deinit(self: GateDecision, allocator: Allocator) void {
         if (self.reason) |r| allocator.free(r);
@@ -231,6 +258,10 @@ pub const Runner = struct {
         self.journal = null;
     }
 
+    pub fn hasEnabledBeforeTurn(self: *const Runner) bool {
+        return hasEnabledSpecs(self.config.before_turn);
+    }
+
     pub fn hasEnabledBeforeBash(self: *const Runner) bool {
         return hasEnabledSpecs(self.config.before_bash);
     }
@@ -241,6 +272,14 @@ pub const Runner = struct {
 
     pub fn hasEnabledBeforeMcp(self: *const Runner) bool {
         return hasEnabledSpecs(self.config.before_mcp);
+    }
+
+    pub fn hasEnabledBeforeTurnEnd(self: *const Runner) bool {
+        return hasEnabledSpecs(self.config.before_turn_end);
+    }
+
+    pub fn maxTurnEndRetries(self: *const Runner) u32 {
+        return self.config.effectiveBeforeTurnEndMaxRetries();
     }
 
     pub fn waitForIdle(self: *Runner, timeout_ms: u64) bool {
@@ -261,6 +300,115 @@ pub const Runner = struct {
             }) catch {};
         }
         return true;
+    }
+
+    pub fn checkBeforeTurn(
+        self: *Runner,
+        allocator: Allocator,
+        input: BeforeTurnInput,
+        cancelled: *const std.atomic.Value(bool),
+    ) error{ OutOfMemory, Cancelled }!GateDecision {
+        const effective_cwd: ?[]const u8 = if (input.cwd.len > 0) input.cwd else self.default_cwd;
+        const match_ctx: MatchContext = .{
+            .cwd = effective_cwd orelse "",
+        };
+        if (!hasMatchingSpecs(self.config.before_turn, match_ctx)) {
+            return .{ .allowed = true };
+        }
+        if (cancelled.load(.acquire)) return error.Cancelled;
+
+        var sid_buf: [128]u8 = undefined;
+        const sid = self.resolveSessionId(input.session_id, &sid_buf);
+        var payload_input = input;
+        payload_input.cwd = effective_cwd orelse "";
+        const payload = try encodeBeforeTurnPayload(allocator, self.io, payload_input, sid);
+        defer allocator.free(payload);
+
+        const blob_ws: ?Io.Dir = if (input.blob_workspace) |ws|
+            ws
+        else if (input.journal) |j|
+            j.workspace
+        else
+            null;
+
+        return self.runGateSpecs(
+            allocator,
+            .before_turn,
+            self.config.before_turn,
+            match_ctx,
+            payload,
+            effective_cwd,
+            null,
+            input.request_offset,
+            input.journal,
+            blob_ws,
+            cancelled,
+        );
+    }
+
+    pub fn checkBeforeTurnEnd(
+        self: *Runner,
+        allocator: Allocator,
+        input: BeforeTurnEndInput,
+        cancelled: *const std.atomic.Value(bool),
+    ) error{ OutOfMemory, Cancelled }!GateDecision {
+        const effective_cwd: ?[]const u8 = if (input.cwd.len > 0) input.cwd else self.default_cwd;
+        const match_ctx: MatchContext = .{
+            .cwd = effective_cwd orelse "",
+        };
+        if (!hasMatchingSpecs(self.config.before_turn_end, match_ctx)) {
+            return .{ .allowed = true };
+        }
+        if (cancelled.load(.acquire)) return error.Cancelled;
+
+        const max_continuations = self.config.effectiveBeforeTurnEndMaxRetries();
+        var sid_buf: [128]u8 = undefined;
+        const sid = self.resolveSessionId(input.session_id, &sid_buf);
+        var payload_input = input;
+        payload_input.cwd = effective_cwd orelse "";
+        const payload = try encodeBeforeTurnEndPayload(allocator, self.io, payload_input, max_continuations, sid);
+        defer allocator.free(payload);
+
+        const blob_ws: ?Io.Dir = if (input.blob_workspace) |ws|
+            ws
+        else if (input.journal) |j|
+            j.workspace
+        else
+            null;
+
+        const decision = try self.runGateSpecs(
+            allocator,
+            .before_turn_end,
+            self.config.before_turn_end,
+            match_ctx,
+            payload,
+            effective_cwd,
+            null,
+            input.request_offset,
+            input.journal,
+            blob_ws,
+            cancelled,
+        );
+        if (!decision.allowed and input.continuation_count >= max_continuations) {
+            errdefer decision.deinit(allocator);
+            const cap_reason = try std.fmt.allocPrint(
+                allocator,
+                "before_turn_end continuation cap reached ({d}/{d}); allowing turn to finish",
+                .{ input.continuation_count, max_continuations },
+            );
+            defer allocator.free(cap_reason);
+            self.recordHookEvent(input.journal, .{
+                .request = input.request_offset,
+                .trigger = .before_turn_end,
+                .outcome = .capped,
+                .name = decision.hook_name,
+                .argv0 = "before_turn_end",
+                .reason = cap_reason,
+            });
+            decision.deinit(allocator);
+            return .{ .allowed = true, .cap_reached = true };
+        }
+        return decision;
     }
 
     pub fn checkBeforeBash(
@@ -298,6 +446,7 @@ pub const Runner = struct {
             payload,
             effective_cwd,
             input.execution_offset,
+            null,
             input.journal,
             blob_ws,
             cancelled,
@@ -339,6 +488,7 @@ pub const Runner = struct {
             payload,
             effective_cwd,
             input.execution_offset,
+            null,
             input.journal,
             blob_ws,
             cancelled,
@@ -380,6 +530,7 @@ pub const Runner = struct {
             payload,
             effective_cwd,
             input.execution_offset,
+            null,
             input.journal,
             blob_ws,
             cancelled,
@@ -395,6 +546,7 @@ pub const Runner = struct {
         payload: []const u8,
         effective_cwd: ?[]const u8,
         execution_offset: ?event_log.Offset,
+        request_offset: ?event_log.Offset,
         journal: ?*event_log.SessionWriter,
         blob_workspace: ?Io.Dir,
         cancelled: *const std.atomic.Value(bool),
@@ -425,6 +577,7 @@ pub const Runner = struct {
                     errdefer allocator.free(reason);
                     self.recordHookEvent(journal, .{
                         .execution = execution_offset,
+                        .request = request_offset,
                         .trigger = trigger,
                         .outcome = .failed,
                         .name = spec.name,
@@ -448,6 +601,7 @@ pub const Runner = struct {
 
             self.recordHookEvent(journal, .{
                 .execution = execution_offset,
+                .request = request_offset,
                 .trigger = trigger,
                 .outcome = step.outcome,
                 .name = spec.name,
@@ -668,6 +822,35 @@ pub const Runner = struct {
             if (!spec.enabled or !spec.valid()) continue;
             if (!matchesSpec(spec, match_ctx)) continue;
 
+            if (spec.isWebhook()) {
+                const target = formatSafeWebhookTarget(self.allocator, spec.method, spec.url.?) catch null;
+                defer if (target) |t| self.allocator.free(t);
+                const webhook_res = sendWebhookRequest(
+                    self.allocator,
+                    self.io,
+                    spec,
+                    item.payload_json,
+                    self.environ_map,
+                    &self.cancel_async,
+                ) catch |err| {
+                    if (err == error.Cancelled) return;
+                    continue;
+                };
+                defer webhook_res.deinit(self.allocator);
+                self.recordHookEvent(null, .{
+                    .request = item.request_offset,
+                    .trigger = item.trigger,
+                    .outcome = webhook_res.outcome,
+                    .name = spec.name,
+                    .argv0 = target orelse spec.method.name(),
+                    .http_status = webhook_res.http_status,
+                    .reason = webhook_res.reason,
+                    .job_id = item.job_id,
+                    .elapsed_ms = webhook_res.elapsed_ms,
+                });
+                continue;
+            }
+
             const timeout_ms: u64 = spec.effectiveTimeoutMs();
             const started = Io.Clock.awake.now(self.io);
             const maybe_res = bash_mod.runArgv(self.allocator, self.io, spec.argv, &self.cancel_async, .{
@@ -768,9 +951,11 @@ pub const Runner = struct {
 
 pub fn specsForTriggerInConfig(cfg: config_mod.HooksConfig, trigger: event_log.HookTrigger) []const config_mod.HookSpec {
     return switch (trigger) {
+        .before_turn => cfg.before_turn,
         .before_bash => cfg.before_bash,
         .before_write => cfg.before_write,
         .before_mcp => cfg.before_mcp,
+        .before_turn_end => cfg.before_turn_end,
         .turn_done => cfg.turn_done,
         .delegation_ready => cfg.delegation_ready,
         .delegation_failed => if (cfg.has_delegation_failed)
@@ -1348,6 +1533,341 @@ fn tailUtf8(text: []const u8, max_bytes: usize) []const u8 {
     return text[start..];
 }
 
+fn encodeBeforeTurnPayload(allocator: Allocator, io: Io, input: BeforeTurnInput, session_id: []const u8) error{OutOfMemory}![]u8 {
+    const clean_prompt = try sanitizeMultiline(allocator, input.prompt, max_command_bytes + 1);
+    defer allocator.free(clean_prompt);
+    const prompt_truncated = clean_prompt.len > max_command_bytes;
+    const bounded_prompt = if (prompt_truncated)
+        instructions.truncateUtf8(clean_prompt, max_command_bytes)
+    else
+        clean_prompt;
+
+    const clean_cwd = try sanitizeSingleLine(allocator, input.cwd, 1024);
+    defer allocator.free(clean_cwd);
+    const clean_provider = try sanitizeSingleLine(allocator, input.provider, 128);
+    defer allocator.free(clean_provider);
+    const clean_model = try sanitizeSingleLine(allocator, input.model, 256);
+    defer allocator.free(clean_model);
+    const clean_sid = try sanitizeSingleLine(allocator, session_id, 128);
+    defer allocator.free(clean_sid);
+
+    const Payload = struct {
+        version: u32,
+        event: []const u8,
+        timestamp_ms: i64,
+        session_id: ?[]const u8 = null,
+        cwd: ?[]const u8 = null,
+        provider: ?[]const u8 = null,
+        model: ?[]const u8 = null,
+        message_count: usize,
+        prompt: []const u8,
+        prompt_truncated: bool = false,
+    };
+
+    return std.json.Stringify.valueAlloc(allocator, Payload{
+        .version = payload_version,
+        .event = "before_turn",
+        .timestamp_ms = nowMs(io),
+        .session_id = if (clean_sid.len > 0) clean_sid else null,
+        .cwd = if (clean_cwd.len > 0) clean_cwd else null,
+        .provider = if (clean_provider.len > 0) clean_provider else null,
+        .model = if (clean_model.len > 0) clean_model else null,
+        .message_count = input.message_count,
+        .prompt = bounded_prompt,
+        .prompt_truncated = prompt_truncated,
+    }, .{ .emit_null_optional_fields = false });
+}
+
+fn encodeBeforeTurnEndPayload(
+    allocator: Allocator,
+    io: Io,
+    input: BeforeTurnEndInput,
+    max_continuations: u32,
+    session_id: []const u8,
+) error{OutOfMemory}![]u8 {
+    const clean_prompt = try sanitizeMultiline(allocator, input.prompt, max_text_bytes);
+    defer allocator.free(clean_prompt);
+    const clean_response = try sanitizeMultiline(allocator, input.response_text, max_write_preview_bytes + 1);
+    defer allocator.free(clean_response);
+    const response_truncated = clean_response.len > max_write_preview_bytes;
+    const bounded_response = if (response_truncated)
+        instructions.truncateUtf8(clean_response, max_write_preview_bytes)
+    else
+        clean_response;
+
+    const clean_cwd = try sanitizeSingleLine(allocator, input.cwd, 1024);
+    defer allocator.free(clean_cwd);
+    const clean_provider = try sanitizeSingleLine(allocator, input.provider, 128);
+    defer allocator.free(clean_provider);
+    const clean_model = try sanitizeSingleLine(allocator, input.model, 256);
+    defer allocator.free(clean_model);
+    const clean_sid = try sanitizeSingleLine(allocator, session_id, 128);
+    defer allocator.free(clean_sid);
+
+    const Payload = struct {
+        version: u32,
+        event: []const u8,
+        timestamp_ms: i64,
+        session_id: ?[]const u8 = null,
+        cwd: ?[]const u8 = null,
+        provider: ?[]const u8 = null,
+        model: ?[]const u8 = null,
+        model_calls: usize,
+        continuation_count: u32,
+        max_continuations: u32,
+        prompt: []const u8,
+        response: []const u8,
+        response_truncated: bool = false,
+    };
+
+    return std.json.Stringify.valueAlloc(allocator, Payload{
+        .version = payload_version,
+        .event = "before_turn_end",
+        .timestamp_ms = nowMs(io),
+        .session_id = if (clean_sid.len > 0) clean_sid else null,
+        .cwd = if (clean_cwd.len > 0) clean_cwd else null,
+        .provider = if (clean_provider.len > 0) clean_provider else null,
+        .model = if (clean_model.len > 0) clean_model else null,
+        .model_calls = input.model_calls,
+        .continuation_count = input.continuation_count,
+        .max_continuations = max_continuations,
+        .prompt = clean_prompt,
+        .response = bounded_response,
+        .response_truncated = response_truncated,
+    }, .{ .emit_null_optional_fields = false });
+}
+
+pub fn formatSafeWebhookUrl(allocator: Allocator, raw_url: []const u8) error{OutOfMemory}![]u8 {
+    if (std.mem.indexOfScalar(u8, raw_url, '?')) |q_idx| {
+        return std.fmt.allocPrint(allocator, "{s}?...", .{raw_url[0..q_idx]});
+    }
+    return allocator.dupe(u8, raw_url);
+}
+
+pub fn formatSafeWebhookTarget(allocator: Allocator, method: config_mod.HookHttpMethod, raw_url: []const u8) error{OutOfMemory}![]u8 {
+    const safe_url = try formatSafeWebhookUrl(allocator, raw_url);
+    defer allocator.free(safe_url);
+    return std.fmt.allocPrint(allocator, "{s} {s}", .{ method.name(), safe_url });
+}
+
+pub fn formatMaskedHeaderValue(allocator: Allocator, raw_template: []const u8) error{OutOfMemory}![]u8 {
+    var env_vars: std.ArrayList([]const u8) = .empty;
+    defer env_vars.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < raw_template.len) {
+        if (i + 2 < raw_template.len and raw_template[i] == '$' and raw_template[i + 1] == '{') {
+            if (std.mem.indexOfScalarPos(u8, raw_template, i + 2, '}')) |close| {
+                const var_name = raw_template[i + 2 .. close];
+                if (var_name.len > 0) {
+                    var seen = false;
+                    for (env_vars.items) |existing| {
+                        if (std.mem.eql(u8, existing, var_name)) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) try env_vars.append(allocator, var_name);
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if (env_vars.items.len == 0) {
+        return allocator.dupe(u8, "(redacted)");
+    }
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    w.writeAll("(redacted; env: ") catch return error.OutOfMemory;
+    for (env_vars.items, 0..) |name, idx| {
+        if (idx > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.writeAll("$" ++ "{") catch return error.OutOfMemory;
+        w.writeAll(name) catch return error.OutOfMemory;
+        w.writeByte('}') catch return error.OutOfMemory;
+    }
+    w.writeByte(')') catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+const WebhookResult = struct {
+    outcome: event_log.HookOutcome,
+    http_status: ?u16 = null,
+    timed_out: bool = false,
+    elapsed_ms: u64 = 0,
+    reason: ?[]u8 = null,
+
+    fn deinit(self: WebhookResult, allocator: Allocator) void {
+        if (self.reason) |r| allocator.free(r);
+    }
+};
+
+fn sendWebhookRequest(
+    allocator: Allocator,
+    io: Io,
+    spec: config_mod.HookSpec,
+    payload_json: []const u8,
+    environ_map: ?*const std.process.Environ.Map,
+    cancelled: *const std.atomic.Value(bool),
+) error{ OutOfMemory, Cancelled }!WebhookResult {
+    if (cancelled.load(.acquire)) return error.Cancelled;
+
+    const raw_url = spec.url orelse {
+        return .{
+            .outcome = .failed,
+            .reason = try allocator.dupe(u8, "webhook missing URL"),
+        };
+    };
+    const uri = std.Uri.parse(raw_url) catch {
+        return .{
+            .outcome = .failed,
+            .reason = try allocator.dupe(u8, "webhook has invalid URL"),
+        };
+    };
+
+    var ephemeral = std.heap.ArenaAllocator.init(allocator);
+    defer ephemeral.deinit();
+    const arena = ephemeral.allocator();
+
+    var content_type: []const u8 = "application/json";
+    var extra_headers: std.ArrayList(std.http.Header) = .empty;
+    for (spec.headers) |entry| {
+        const expanded = try config_mod.expandEnvTemplate(arena, entry.value, environ_map);
+        if (!config_mod.isValidHookHeaderValue(expanded)) {
+            return .{
+                .outcome = .failed,
+                .reason = try std.fmt.allocPrint(allocator, "webhook header '{s}' invalid after env expansion", .{entry.name}),
+            };
+        }
+        if (std.ascii.eqlIgnoreCase(entry.name, "content-type")) {
+            if (expanded.len > 0) content_type = expanded;
+            continue;
+        }
+        try extra_headers.append(arena, .{ .name = entry.name, .value = expanded });
+    }
+
+    const body = try arena.dupe(u8, payload_json);
+    const timeout_ms: u64 = spec.effectiveTimeoutMs();
+    const started = Io.Clock.awake.now(io);
+
+    const SelectResult = union(enum) {
+        response: anyerror!u16,
+        watchdog: error{ Cancelled, Timeout },
+    };
+    var results: [2]SelectResult = undefined;
+    var select = Io.Select(SelectResult).init(io, &results);
+    defer while (select.cancel()) |_| {};
+
+    select.concurrent(.watchdog, watchWebhook, .{ io, @as(i64, @intCast(timeout_ms)), cancelled }) catch {
+        const elapsed_ms = elapsedMsSince(io, started);
+        return .{
+            .outcome = .failed,
+            .elapsed_ms = elapsed_ms,
+            .reason = try allocator.dupe(u8, "webhook scheduler unavailable"),
+        };
+    };
+    select.concurrent(.response, executeWebhookHttp, .{
+        allocator,
+        io,
+        spec.method.toStdMethod(),
+        uri,
+        body,
+        content_type,
+        extra_headers.items,
+    }) catch {
+        const elapsed_ms = elapsedMsSince(io, started);
+        return .{
+            .outcome = .failed,
+            .elapsed_ms = elapsed_ms,
+            .reason = try allocator.dupe(u8, "webhook scheduler unavailable"),
+        };
+    };
+
+    const awaited = select.await() catch return error.Cancelled;
+    const elapsed_ms = elapsedMsSince(io, started);
+
+    switch (awaited) {
+        .watchdog => |err| switch (err) {
+            error.Cancelled => return error.Cancelled,
+            error.Timeout => return .{
+                .outcome = .timed_out,
+                .timed_out = true,
+                .elapsed_ms = elapsed_ms,
+                .reason = try std.fmt.allocPrint(allocator, "webhook timed out after {d}ms", .{timeout_ms}),
+            },
+        },
+        .response => |resp| {
+            if (resp) |status_code| {
+                if (status_code >= 200 and status_code < 300) {
+                    return .{
+                        .outcome = .notified,
+                        .http_status = status_code,
+                        .elapsed_ms = elapsed_ms,
+                    };
+                }
+                return .{
+                    .outcome = .failed,
+                    .http_status = status_code,
+                    .elapsed_ms = elapsed_ms,
+                    .reason = try std.fmt.allocPrint(allocator, "webhook returned HTTP {d}", .{status_code}),
+                };
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (cancelled.load(.acquire)) return error.Cancelled;
+                return .{
+                    .outcome = .failed,
+                    .elapsed_ms = elapsed_ms,
+                    .reason = try std.fmt.allocPrint(allocator, "webhook request failed ({s})", .{@errorName(err)}),
+                };
+            }
+        },
+    }
+}
+
+fn watchWebhook(io: Io, timeout_ms: i64, cancelled: *const std.atomic.Value(bool)) error{ Cancelled, Timeout } {
+    const started = Io.Clock.awake.now(io).toMilliseconds();
+    const limit = @max(timeout_ms, 1);
+    while (!cancelled.load(.acquire)) {
+        const elapsed = Io.Clock.awake.now(io).toMilliseconds() - started;
+        const remaining = limit - elapsed;
+        if (remaining <= 0) return error.Timeout;
+        io.sleep(.fromMilliseconds(@min(remaining, 25)), .awake) catch return error.Cancelled;
+    }
+    return error.Cancelled;
+}
+
+fn executeWebhookHttp(
+    allocator: Allocator,
+    io: Io,
+    method: std.http.Method,
+    uri: std.Uri,
+    body: []u8,
+    content_type: []const u8,
+    extra_headers: []const std.http.Header,
+) anyerror!u16 {
+    var client: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer client.deinit();
+
+    var request = try client.request(method, uri, .{
+        .redirect_behavior = .unhandled,
+        .keep_alive = false,
+        .headers = .{
+            .content_type = .{ .override = content_type },
+            .accept_encoding = .{ .override = "identity" },
+        },
+        .extra_headers = extra_headers,
+    });
+    defer request.deinit();
+    if (request.connection) |conn| conn.closing = true;
+    try request.sendBodyComplete(body);
+    const response = try request.receiveHead(&.{});
+    return @backingInt(response.head.status);
+}
+
 fn encodeBeforeBashPayload(allocator: Allocator, io: Io, input: BeforeBashInput) error{OutOfMemory}![]u8 {
     const utf8_cmd = try event_log.sanitizeUtf8Alloc(allocator, input.command);
     defer allocator.free(utf8_cmd);
@@ -1656,9 +2176,11 @@ fn encodeNeedsYouPayload(allocator: Allocator, io: Io, input: NeedsYouInput, ses
 }
 
 pub const all_triggers = [_]event_log.HookTrigger{
+    .before_turn,
     .before_bash,
     .before_write,
     .before_mcp,
+    .before_turn_end,
     .turn_done,
     .delegation_ready,
     .delegation_failed,
@@ -1756,34 +2278,93 @@ pub fn formatHooksListText(
 
         if (inherited) {
             w.print("  {s} (inherited from delegation_ready):\n", .{@tagName(trigger)}) catch return error.OutOfMemory;
+        } else if (trigger == .before_turn_end) {
+            w.print("  {s} ({d}, max_retries={d}):\n", .{ @tagName(trigger), specs.len, cfg.effectiveBeforeTurnEndMaxRetries() }) catch return error.OutOfMemory;
         } else {
             w.print("  {s} ({d}):\n", .{ @tagName(trigger), specs.len }) catch return error.OutOfMemory;
         }
         for (specs, 0..) |spec, idx| {
             const label = spec.name orelse "(unnamed)";
             const state = if (spec.enabled) "enabled" else "disabled";
-            w.print("    [{d}] {s} ({s}, timeout={d}ms, fail_mode={s})\n", .{
-                idx,
-                label,
-                state,
-                spec.effectiveTimeoutMs(),
-                spec.fail_mode.name(),
-            }) catch return error.OutOfMemory;
-            if (!spec.match.isEmpty()) {
-                w.writeAll("        match: ") catch return error.OutOfMemory;
-                writeMatchSummary(w, spec.match) catch return error.OutOfMemory;
+            if (spec.isWebhook()) {
+                w.print("    [{d}] {s} ({s}, webhook, timeout={d}ms)\n", .{
+                    idx,
+                    label,
+                    state,
+                    spec.effectiveTimeoutMs(),
+                }) catch return error.OutOfMemory;
+                if (!spec.match.isEmpty()) {
+                    w.writeAll("        match: ") catch return error.OutOfMemory;
+                    writeMatchSummary(w, spec.match) catch return error.OutOfMemory;
+                    w.writeByte('\n') catch return error.OutOfMemory;
+                }
+                const target = try formatSafeWebhookTarget(allocator, spec.method, spec.url.?);
+                defer allocator.free(target);
+                w.print("        target: {s}\n", .{target}) catch return error.OutOfMemory;
+                if (spec.headers.len > 0) {
+                    w.writeAll("        headers: ") catch return error.OutOfMemory;
+                    for (spec.headers, 0..) |header, hidx| {
+                        if (hidx > 0) w.writeAll(", ") catch return error.OutOfMemory;
+                        const masked = try formatMaskedHeaderValue(allocator, header.value);
+                        defer allocator.free(masked);
+                        w.print("{s}={s}", .{ header.name, masked }) catch return error.OutOfMemory;
+                    }
+                    w.writeByte('\n') catch return error.OutOfMemory;
+                }
+            } else {
+                w.print("    [{d}] {s} ({s}, timeout={d}ms, fail_mode={s})\n", .{
+                    idx,
+                    label,
+                    state,
+                    spec.effectiveTimeoutMs(),
+                    spec.fail_mode.name(),
+                }) catch return error.OutOfMemory;
+                if (!spec.match.isEmpty()) {
+                    w.writeAll("        match: ") catch return error.OutOfMemory;
+                    writeMatchSummary(w, spec.match) catch return error.OutOfMemory;
+                    w.writeByte('\n') catch return error.OutOfMemory;
+                }
+                w.writeAll("        argv: ") catch return error.OutOfMemory;
+                for (spec.argv, 0..) |arg, aidx| {
+                    if (aidx > 0) w.writeByte(' ') catch return error.OutOfMemory;
+                    w.writeAll(arg) catch return error.OutOfMemory;
+                }
                 w.writeByte('\n') catch return error.OutOfMemory;
             }
-            w.writeAll("        argv: ") catch return error.OutOfMemory;
-            for (spec.argv, 0..) |arg, aidx| {
-                if (aidx > 0) w.writeByte(' ') catch return error.OutOfMemory;
-                w.writeAll(arg) catch return error.OutOfMemory;
-            }
-            w.writeByte('\n') catch return error.OutOfMemory;
         }
     }
 
     return out.toOwnedSlice();
+}
+
+fn cloneRedactedSpecSlice(arena: Allocator, specs: []const config_mod.HookSpec) error{OutOfMemory}![]const config_mod.HookSpec {
+    if (specs.len == 0) return &.{};
+    const copied = try arena.alloc(config_mod.HookSpec, specs.len);
+    for (specs, 0..) |spec, idx| {
+        var redacted_headers: []const config_mod.HeaderEntry = &.{};
+        if (spec.headers.len > 0) {
+            const headers = try arena.alloc(config_mod.HeaderEntry, spec.headers.len);
+            for (spec.headers, 0..) |h, hidx| {
+                headers[hidx] = .{
+                    .name = try arena.dupe(u8, h.name),
+                    .value = try formatMaskedHeaderValue(arena, h.value),
+                };
+            }
+            redacted_headers = headers;
+        }
+        copied[idx] = .{
+            .name = spec.name,
+            .argv = spec.argv,
+            .url = if (spec.url) |u| try formatSafeWebhookUrl(arena, u) else null,
+            .method = spec.method,
+            .headers = redacted_headers,
+            .match = spec.match,
+            .timeout_ms = spec.timeout_ms,
+            .enabled = spec.enabled,
+            .fail_mode = spec.fail_mode,
+        };
+    }
+    return copied;
 }
 
 pub fn formatHooksListJson(
@@ -1792,13 +2373,31 @@ pub fn formatHooksListJson(
     ignored_workspace_hooks: bool,
     ignored_paths: []const []const u8,
 ) error{OutOfMemory}![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const redacted_cfg: config_mod.HooksConfig = .{
+        .before_turn = cfg.before_turn,
+        .before_bash = cfg.before_bash,
+        .before_write = cfg.before_write,
+        .before_mcp = cfg.before_mcp,
+        .before_turn_end = cfg.before_turn_end,
+        .before_turn_end_max_retries = cfg.effectiveBeforeTurnEndMaxRetries(),
+        .turn_done = try cloneRedactedSpecSlice(arena, cfg.turn_done),
+        .delegation_ready = try cloneRedactedSpecSlice(arena, cfg.delegation_ready),
+        .delegation_failed = try cloneRedactedSpecSlice(arena, cfg.delegation_failed),
+        .has_delegation_failed = cfg.has_delegation_failed,
+        .needs_you = try cloneRedactedSpecSlice(arena, cfg.needs_you),
+    };
+
     const Payload = struct {
         hooks: config_mod.HooksConfig,
         ignored_workspace_hooks: bool,
         ignored_workspace_hooks_paths: []const []const u8,
     };
     return std.json.Stringify.valueAlloc(allocator, Payload{
-        .hooks = cfg,
+        .hooks = redacted_cfg,
         .ignored_workspace_hooks = ignored_workspace_hooks,
         .ignored_workspace_hooks_paths = ignored_paths,
     }, .{ .whitespace = .indent_2 });
@@ -1818,6 +2417,9 @@ pub const HookTestInput = struct {
     job_id: []const u8 = "dlg_test",
     title: []const u8 = "Synthetic delegation",
     prompt: []const u8 = "Approve synthetic action?",
+    user_prompt: []const u8 = "Summarize workspace status",
+    response_text: []const u8 = "Synthetic assistant response.",
+    continuation_count: u32 = 0,
     choices: []const []const u8 = &.{ "Approve", "Reject" },
 };
 
@@ -1833,6 +2435,7 @@ pub const HookTestEntry = struct {
     argv0: []u8,
     status: HookTestStatus,
     exit_code: ?i32 = null,
+    http_status: ?u16 = null,
     timed_out: bool = false,
     elapsed_ms: u64 = 0,
     outcome: ?event_log.HookOutcome = null,
@@ -1883,7 +2486,22 @@ pub fn runHooksTest(
         break :blk resolved_buf orelse input.path;
     } else "";
 
+    const max_continuations = cfg.effectiveBeforeTurnEndMaxRetries();
     const payload = switch (input.trigger) {
+        .before_turn => try encodeBeforeTurnPayload(allocator, io, .{
+            .prompt = input.user_prompt,
+            .cwd = input.cwd,
+            .message_count = 1,
+            .session_id = "test_session",
+        }, "test_session"),
+        .before_turn_end => try encodeBeforeTurnEndPayload(allocator, io, .{
+            .prompt = input.user_prompt,
+            .response_text = input.response_text,
+            .cwd = input.cwd,
+            .model_calls = 1,
+            .continuation_count = input.continuation_count,
+            .session_id = "test_session",
+        }, max_continuations, "test_session"),
         .before_bash => try encodeBeforeBashPayload(allocator, io, .{
             .command = input.command,
             .cwd = input.cwd,
@@ -1938,6 +2556,7 @@ pub fn runHooksTest(
     errdefer allocator.free(payload);
 
     const match_ctx: MatchContext = switch (input.trigger) {
+        .before_turn, .before_turn_end => .{ .cwd = input.cwd },
         .before_bash => .{ .cwd = input.cwd, .command = input.command },
         .before_write => .{ .cwd = input.cwd, .path = input.path, .resolved_path = resolved_path },
         .before_mcp => .{ .cwd = input.cwd, .mcp_server = input.server, .mcp_tool = input.tool },
@@ -1960,7 +2579,10 @@ pub fn runHooksTest(
     for (specs, 0..) |spec, idx| {
         const name_copy = if (spec.name) |n| try allocator.dupe(u8, n) else null;
         errdefer if (name_copy) |n| allocator.free(n);
-        const argv0_copy = try allocator.dupe(u8, if (spec.argv.len > 0) spec.argv[0] else "");
+        const argv0_copy = if (spec.isWebhook())
+            try formatSafeWebhookTarget(allocator, spec.method, spec.url.?)
+        else
+            try allocator.dupe(u8, if (spec.argv.len > 0) spec.argv[0] else "");
         errdefer allocator.free(argv0_copy);
 
         if (!spec.enabled or !spec.valid()) {
@@ -1978,6 +2600,32 @@ pub fn runHooksTest(
                 .name = name_copy,
                 .argv0 = argv0_copy,
                 .status = .skipped_no_match,
+            });
+            continue;
+        }
+
+        if (spec.isWebhook()) {
+            const webhook_res = sendWebhookRequest(
+                allocator,
+                io,
+                spec,
+                payload,
+                environ_map,
+                &cancelled,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Cancelled => unreachable,
+            };
+            try entries.append(allocator, .{
+                .index = idx,
+                .name = name_copy,
+                .argv0 = argv0_copy,
+                .status = .matched,
+                .http_status = webhook_res.http_status,
+                .timed_out = webhook_res.timed_out,
+                .elapsed_ms = webhook_res.elapsed_ms,
+                .outcome = webhook_res.outcome,
+                .reason = webhook_res.reason,
             });
             continue;
         }
@@ -2024,21 +2672,44 @@ pub fn runHooksTest(
 
         if (input.trigger.isGate()) {
             const step = try evaluateGateProcessOutput(allocator, input.trigger, spec, maybe_res, timeout_ms);
-            if (!step.allowed) overall_allowed = false;
-            try entries.append(allocator, .{
-                .index = idx,
-                .name = name_copy,
-                .argv0 = argv0_copy,
-                .status = .matched,
-                .exit_code = maybe_res.exit_code,
-                .timed_out = maybe_res.timed_out,
-                .elapsed_ms = elapsed_ms,
-                .outcome = step.outcome,
-                .allowed = step.allowed,
-                .reason = step.reason,
-                .additional_context = step.additional_context,
-                .stderr = stderr_opt,
-            });
+            if (input.trigger == .before_turn_end and !step.allowed and input.continuation_count >= max_continuations) {
+                if (step.reason) |r| allocator.free(r);
+                const cap_reason = try std.fmt.allocPrint(
+                    allocator,
+                    "before_turn_end continuation cap reached ({d}/{d}); allowing turn to finish",
+                    .{ input.continuation_count, max_continuations },
+                );
+                try entries.append(allocator, .{
+                    .index = idx,
+                    .name = name_copy,
+                    .argv0 = argv0_copy,
+                    .status = .matched,
+                    .exit_code = maybe_res.exit_code,
+                    .timed_out = maybe_res.timed_out,
+                    .elapsed_ms = elapsed_ms,
+                    .outcome = .capped,
+                    .allowed = true,
+                    .reason = cap_reason,
+                    .additional_context = step.additional_context,
+                    .stderr = stderr_opt,
+                });
+            } else {
+                if (!step.allowed) overall_allowed = false;
+                try entries.append(allocator, .{
+                    .index = idx,
+                    .name = name_copy,
+                    .argv0 = argv0_copy,
+                    .status = .matched,
+                    .exit_code = maybe_res.exit_code,
+                    .timed_out = maybe_res.timed_out,
+                    .elapsed_ms = elapsed_ms,
+                    .outcome = step.outcome,
+                    .allowed = step.allowed,
+                    .reason = step.reason,
+                    .additional_context = step.additional_context,
+                    .stderr = stderr_opt,
+                });
+            }
         } else {
             const outcome: event_log.HookOutcome = if (maybe_res.timed_out)
                 .timed_out
@@ -2093,6 +2764,8 @@ pub fn formatHooksTestText(allocator: Allocator, report: HookTestReport) error{O
                 }
                 if (entry.exit_code) |code| {
                     w.print(" (exit={d}, {d}ms)", .{ code, entry.elapsed_ms }) catch return error.OutOfMemory;
+                } else if (entry.http_status) |status_code| {
+                    w.print(" (http={d}, {d}ms)", .{ status_code, entry.elapsed_ms }) catch return error.OutOfMemory;
                 } else {
                     w.print(" ({d}ms)", .{entry.elapsed_ms}) catch return error.OutOfMemory;
                 }
@@ -2122,6 +2795,7 @@ pub fn formatHooksTestJson(allocator: Allocator, report: HookTestReport) error{O
         argv0: []const u8,
         status: []const u8,
         exit_code: ?i32 = null,
+        http_status: ?u16 = null,
         timed_out: bool = false,
         elapsed_ms: u64 = 0,
         outcome: ?[]const u8 = null,
@@ -2139,6 +2813,7 @@ pub fn formatHooksTestJson(allocator: Allocator, report: HookTestReport) error{O
             .argv0 = e.argv0,
             .status = @tagName(e.status),
             .exit_code = e.exit_code,
+            .http_status = e.http_status,
             .timed_out = e.timed_out,
             .elapsed_ms = e.elapsed_ms,
             .outcome = if (e.outcome) |o| @tagName(o) else null,
@@ -2169,6 +2844,7 @@ pub const HookLogEntry = struct {
     name: ?[]u8 = null,
     argv0: []u8,
     exit_code: ?i32 = null,
+    http_status: ?u16 = null,
     reason: ?[]u8 = null,
     job_id: ?[]u8 = null,
     elapsed_ms: u64,
@@ -2232,6 +2908,7 @@ pub fn collectHooksLog(
                 .name = name_copy,
                 .argv0 = argv0_copy,
                 .exit_code = ev.exit_code,
+                .http_status = ev.http_status,
                 .reason = reason_copy,
                 .job_id = job_copy,
                 .elapsed_ms = ev.elapsed_ms,
@@ -2299,6 +2976,9 @@ pub fn formatHooksLogText(allocator: Allocator, entries: []const HookLogEntry) e
         if (entry.exit_code) |code| {
             w.print("  exit={d}", .{code}) catch return error.OutOfMemory;
         }
+        if (entry.http_status) |status_code| {
+            w.print("  http={d}", .{status_code}) catch return error.OutOfMemory;
+        }
         w.print("  session={s}", .{entry.session_id}) catch return error.OutOfMemory;
         if (entry.reason) |r| {
             w.print("  reason={s}", .{r}) catch return error.OutOfMemory;
@@ -2317,6 +2997,7 @@ pub fn formatHooksLogJson(allocator: Allocator, entries: []const HookLogEntry) e
         name: ?[]const u8 = null,
         argv0: []const u8,
         exit_code: ?i32 = null,
+        http_status: ?u16 = null,
         reason: ?[]const u8 = null,
         job_id: ?[]const u8 = null,
         elapsed_ms: u64,
@@ -2332,6 +3013,7 @@ pub fn formatHooksLogJson(allocator: Allocator, entries: []const HookLogEntry) e
             .name = e.name,
             .argv0 = e.argv0,
             .exit_code = e.exit_code,
+            .http_status = e.http_status,
             .reason = e.reason,
             .job_id = e.job_id,
             .elapsed_ms = e.elapsed_ms,
@@ -2573,7 +3255,7 @@ test "before_bash hook denies blocked commands, allows safe commands, executes l
             .allowed => saw_allowed += 1,
             .failed => saw_failed += 1,
             .timed_out => saw_timed_out += 1,
-            .notified => {},
+            .notified, .capped => {},
         }
     }
     try std.testing.expectEqual(@as(usize, 1), saw_denied);
@@ -3156,4 +3838,532 @@ test "gate protocol v1.1 supports empty exit-0 allow, exit-2 stderr/stdout denia
         try std.testing.expect(std.mem.startsWith(u8, blob_data, "HEAD-"));
         try std.testing.expect(std.mem.endsWith(u8, blob_data, "-TAIL"));
     }
+}
+
+test "before_turn hook injects additional_context with >4KiB blob spill, honors cwd_prefix matcher, and can block turns" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const capture_path = try std.fs.path.join(allocator, &.{ root_path, "before_turn_payload.json" });
+    defer allocator.free(capture_path);
+
+    const enrich_script = try writeExecutableScript(
+        allocator,
+        io,
+        tmp.dir,
+        "enrich_turn.sh",
+        \\#!/bin/sh
+        \\cat > "$1"
+        \\printf '{"additional_context":"Active branch: main"}\n'
+        \\
+        ,
+    );
+    defer allocator.free(enrich_script);
+
+    const big_script = try writeExecutableScript(
+        allocator,
+        io,
+        tmp.dir,
+        "big_turn_ctx.sh",
+        \\#!/bin/sh
+        \\cat >/dev/null
+        \\python3 -c 'import json; print(json.dumps({"additional_context": "START-" + ("z" * 6000) + "-END"}))'
+        \\
+        ,
+    );
+    defer allocator.free(big_script);
+
+    const block_script = try writeExecutableScript(
+        allocator,
+        io,
+        tmp.dir,
+        "block_turn.sh",
+        \\#!/bin/sh
+        \\cat >/dev/null
+        \\printf '{"decision":"deny","reason":"maintenance window active"}\n'
+        \\
+        ,
+    );
+    defer allocator.free(block_script);
+
+    var journal = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "test-model" });
+    defer journal.close();
+    const req_off = try journal.append(.{ .user_request = .{ .text = "deploy release" } });
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    {
+        const enrich_argv = [_][]const u8{ enrich_script, capture_path };
+        var runner = try Runner.init(allocator, io, .{
+            .before_turn = &.{.{
+                .name = "prod-enrich",
+                .argv = &enrich_argv,
+                .match = .{ .cwd_prefix = "/nonexistent/other/workspace" },
+                .timeout_ms = 5000,
+            }},
+        }, .{ .default_cwd = root_path, .journal = &journal });
+        defer runner.deinit();
+
+        const res = try runner.checkBeforeTurn(allocator, .{
+            .prompt = "deploy release",
+            .cwd = root_path,
+            .provider = "stub",
+            .model = "test-model",
+            .message_count = 1,
+            .request_offset = req_off,
+            .journal = &journal,
+        }, &cancelled);
+        defer res.deinit(allocator);
+        try std.testing.expect(res.allowed);
+        try std.testing.expect(res.additional_context == null);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "before_turn_payload.json", .{}));
+    }
+    {
+        const enrich_argv = [_][]const u8{ enrich_script, capture_path };
+        var runner = try Runner.init(allocator, io, .{
+            .before_turn = &.{.{
+                .name = "repo-enrich",
+                .argv = &enrich_argv,
+                .match = .{ .cwd_prefix = root_path },
+                .timeout_ms = 5000,
+            }},
+        }, .{ .default_cwd = root_path, .journal = &journal });
+        defer runner.deinit();
+
+        const res = try runner.checkBeforeTurn(allocator, .{
+            .prompt = "deploy release",
+            .cwd = root_path,
+            .provider = "stub",
+            .model = "test-model",
+            .message_count = 3,
+            .request_offset = req_off,
+            .journal = &journal,
+        }, &cancelled);
+        defer res.deinit(allocator);
+        try std.testing.expect(res.allowed);
+        try std.testing.expectEqualStrings("Active branch: main", res.additional_context.?);
+        try std.testing.expect(!res.additional_context_truncated);
+
+        const raw_payload = try tmp.dir.readFileAlloc(io, "before_turn_payload.json", allocator, .limited(64 * 1024));
+        defer allocator.free(raw_payload);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_payload, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("before_turn", parsed.value.object.get("event").?.string);
+        try std.testing.expectEqualStrings("deploy release", parsed.value.object.get("prompt").?.string);
+        try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("message_count").?.integer);
+    }
+    {
+        const big_argv = [_][]const u8{big_script};
+        var runner = try Runner.init(allocator, io, .{
+            .before_turn = &.{.{ .name = "big-ctx", .argv = &big_argv, .timeout_ms = 5000 }},
+        }, .{ .default_cwd = root_path, .journal = &journal });
+        defer runner.deinit();
+
+        const res = try runner.checkBeforeTurn(allocator, .{
+            .prompt = "need lots of context",
+            .cwd = root_path,
+            .request_offset = req_off,
+            .journal = &journal,
+        }, &cancelled);
+        defer res.deinit(allocator);
+        try std.testing.expect(res.allowed);
+        try std.testing.expect(res.additional_context_truncated);
+        try std.testing.expect(res.additional_context.?.len <= max_additional_context_bytes);
+        try std.testing.expect(std.mem.startsWith(u8, res.additional_context.?, "START-"));
+        try std.testing.expect(std.mem.endsWith(u8, res.additional_context.?, "-END"));
+        try std.testing.expect(res.additional_context_blob != null);
+        const blob_data = try event_log.readBlob(allocator, io, tmp.dir, res.additional_context_blob.?, null);
+        defer allocator.free(blob_data);
+        try std.testing.expectEqual(@as(usize, 6010), blob_data.len);
+    }
+    {
+        const block_argv = [_][]const u8{block_script};
+        var runner = try Runner.init(allocator, io, .{
+            .before_turn = &.{.{ .name = "freeze-gate", .argv = &block_argv, .timeout_ms = 5000 }},
+        }, .{ .default_cwd = root_path, .journal = &journal });
+        defer runner.deinit();
+
+        const res = try runner.checkBeforeTurn(allocator, .{
+            .prompt = "deploy now",
+            .cwd = root_path,
+            .request_offset = req_off,
+            .journal = &journal,
+        }, &cancelled);
+        defer res.deinit(allocator);
+        try std.testing.expect(!res.allowed);
+        try std.testing.expectEqualStrings("maintenance window active", res.reason.?);
+    }
+}
+
+test "before_turn_end hook enforces continuation retry cap and records capped outcome cleanly in journal" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const payload_path = try std.fs.path.join(allocator, &.{ root_path, "turn_end_payload.json" });
+    defer allocator.free(payload_path);
+
+    const deny_script = try writeExecutableScript(
+        allocator,
+        io,
+        tmp.dir,
+        "always_deny_end.sh",
+        \\#!/bin/sh
+        \\cat > "$1"
+        \\printf '{"decision":"deny","reason":"unit tests still failing","additional_context":"Run zig build test"}\n'
+        \\
+        ,
+    );
+    defer allocator.free(deny_script);
+
+    var journal = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "test-model" });
+    defer journal.close();
+    const req_off = try journal.append(.{ .user_request = .{ .text = "fix tests" } });
+
+    const deny_argv = [_][]const u8{ deny_script, payload_path };
+    var runner = try Runner.init(allocator, io, .{
+        .before_turn_end = &.{.{ .name = "test-gate", .argv = &deny_argv, .timeout_ms = 5000 }},
+        .before_turn_end_max_retries = 2,
+    }, .{ .default_cwd = root_path, .journal = &journal });
+    defer runner.deinit();
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    {
+        const d0 = try runner.checkBeforeTurnEnd(allocator, .{
+            .prompt = "fix tests",
+            .response_text = "draft 1",
+            .model_calls = 1,
+            .continuation_count = 0,
+            .request_offset = req_off,
+            .journal = &journal,
+        }, &cancelled);
+        defer d0.deinit(allocator);
+        try std.testing.expect(!d0.allowed);
+        try std.testing.expect(!d0.cap_reached);
+        try std.testing.expectEqualStrings("unit tests still failing", d0.reason.?);
+        try std.testing.expectEqualStrings("Run zig build test", d0.additional_context.?);
+    }
+    {
+        const d1 = try runner.checkBeforeTurnEnd(allocator, .{
+            .prompt = "fix tests",
+            .response_text = "draft 2",
+            .model_calls = 2,
+            .continuation_count = 1,
+            .request_offset = req_off,
+            .journal = &journal,
+        }, &cancelled);
+        defer d1.deinit(allocator);
+        try std.testing.expect(!d1.allowed);
+        try std.testing.expect(!d1.cap_reached);
+    }
+    {
+        const d2 = try runner.checkBeforeTurnEnd(allocator, .{
+            .prompt = "fix tests",
+            .response_text = "draft 3",
+            .model_calls = 3,
+            .continuation_count = 2,
+            .request_offset = req_off,
+            .journal = &journal,
+        }, &cancelled);
+        defer d2.deinit(allocator);
+        try std.testing.expect(d2.allowed);
+        try std.testing.expect(d2.cap_reached);
+
+        const raw_payload = try tmp.dir.readFileAlloc(io, "turn_end_payload.json", allocator, .limited(64 * 1024));
+        defer allocator.free(raw_payload);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_payload, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("before_turn_end", parsed.value.object.get("event").?.string);
+        try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("continuation_count").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("max_continuations").?.integer);
+        try std.testing.expectEqualStrings("draft 3", parsed.value.object.get("response").?.string);
+    }
+
+    const log_entries = try collectHooksLog(allocator, io, tmp.dir, null, 20);
+    defer freeHookLogEntries(allocator, log_entries);
+    var saw_denied: usize = 0;
+    var saw_capped: usize = 0;
+    for (log_entries) |entry| {
+        if (entry.trigger != .before_turn_end) continue;
+        if (entry.outcome == .denied) saw_denied += 1;
+        if (entry.outcome == .capped) saw_capped += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), saw_denied);
+    try std.testing.expectEqual(@as(usize, 1), saw_capped);
+}
+
+test "declarative HTTP/webhook notifications deliver structured JSON off-thread with env header expansion and zero secret leakage" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const CapturedReq = struct {
+        method: std.http.Method,
+        target: []u8,
+        authorization: ?[]u8 = null,
+        custom_header: ?[]u8 = null,
+        content_type: ?[]u8 = null,
+        body: []u8,
+
+        fn deinit(self: @This(), alloc: Allocator) void {
+            alloc.free(self.target);
+            if (self.authorization) |v| alloc.free(v);
+            if (self.custom_header) |v| alloc.free(v);
+            if (self.content_type) |v| alloc.free(v);
+            alloc.free(self.body);
+        }
+    };
+
+    const ServerState = struct {
+        allocator: Allocator,
+        io: Io,
+        listener: *Io.net.Server,
+        expected_requests: usize,
+        mutex: Io.Mutex = .init,
+        captured: std.ArrayList(CapturedReq) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.captured.items) |req| req.deinit(self.allocator);
+            self.captured.deinit(self.allocator);
+        }
+
+        fn serve(self: *@This()) anyerror!void {
+            var count: usize = 0;
+            while (count < self.expected_requests) : (count += 1) {
+                const stream = try self.listener.accept(self.io);
+                defer stream.close(self.io);
+
+                var read_buf: [4096]u8 = undefined;
+                var write_buf: [4096]u8 = undefined;
+                var input = stream.reader(self.io, &read_buf);
+                var output = stream.writer(self.io, &write_buf);
+                var server = std.http.Server.init(&input.interface, &output.interface);
+
+                var request = try server.receiveHead();
+                const target = try self.allocator.dupe(u8, request.head.target);
+                errdefer self.allocator.free(target);
+                const content_type = if (request.head.content_type) |ct| try self.allocator.dupe(u8, ct) else null;
+                errdefer if (content_type) |ct| self.allocator.free(ct);
+
+                var authorization: ?[]u8 = null;
+                errdefer if (authorization) |a| self.allocator.free(a);
+                var custom_header: ?[]u8 = null;
+                errdefer if (custom_header) |c| self.allocator.free(c);
+
+                var it = request.iterateHeaders();
+                while (it.next()) |hdr| {
+                    if (std.ascii.eqlIgnoreCase(hdr.name, "authorization")) {
+                        authorization = try self.allocator.dupe(u8, hdr.value);
+                    } else if (std.ascii.eqlIgnoreCase(hdr.name, "x-static-secret")) {
+                        custom_header = try self.allocator.dupe(u8, hdr.value);
+                    }
+                }
+
+                var body_buf: [4096]u8 = undefined;
+                const body_reader = request.readerExpectNone(&body_buf);
+                const body = try body_reader.allocRemaining(self.allocator, .limited(64 * 1024));
+                errdefer self.allocator.free(body);
+
+                self.mutex.lockUncancelable(self.io);
+                try self.captured.append(self.allocator, .{
+                    .method = request.head.method,
+                    .target = target,
+                    .authorization = authorization,
+                    .custom_header = custom_header,
+                    .content_type = content_type,
+                    .body = body,
+                });
+                self.mutex.unlock(self.io);
+
+                if (std.mem.startsWith(u8, target, "/slow")) {
+                    self.io.sleep(.fromMilliseconds(400), .awake) catch {};
+                    request.respond("late", .{ .status = .ok, .keep_alive = false }) catch {};
+                } else if (std.mem.startsWith(u8, target, "/fail")) {
+                    try request.respond("server error", .{ .status = .internal_server_error, .keep_alive = false });
+                } else {
+                    try request.respond("ok", .{ .status = .ok, .keep_alive = false });
+                }
+            }
+        }
+    };
+
+    var listener = try (try Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{});
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    var state: ServerState = .{
+        .allocator = allocator,
+        .io = io,
+        .listener = &listener,
+        .expected_requests = 5,
+    };
+    defer state.deinit();
+
+    var server_task = try io.concurrent(ServerState.serve, .{&state});
+    defer server_task.cancel(io) catch {};
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var journal = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "test-model" });
+    defer journal.close();
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("WEBHOOK_SECRET", "super-secret-token-xyz-999");
+
+    const ok_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/notify?token=query-secret-777", .{port});
+    defer allocator.free(ok_url);
+    const fail_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/fail", .{port});
+    defer allocator.free(fail_url);
+    const ready_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/delegation", .{port});
+    defer allocator.free(ready_url);
+    const slow_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/slow", .{port});
+    defer allocator.free(slow_url);
+
+    const headers = [_]config_mod.HeaderEntry{
+        .{ .name = "Authorization", .value = "Bearer " ++ "$" ++ "{WEBHOOK_SECRET}" },
+        .{ .name = "X-Static-Secret", .value = "literal-secret-abc-123" },
+    };
+
+    const hooks_cfg: config_mod.HooksConfig = .{
+        .turn_done = &.{
+            .{
+                .name = "primary-webhook",
+                .url = ok_url,
+                .method = .POST,
+                .headers = &headers,
+                .timeout_ms = 5000,
+            },
+            .{
+                .name = "failing-webhook",
+                .url = fail_url,
+                .method = .POST,
+                .timeout_ms = 5000,
+            },
+        },
+        .delegation_ready = &.{.{
+            .name = "ready-webhook",
+            .url = ready_url,
+            .method = .PUT,
+            .headers = &headers,
+            .timeout_ms = 5000,
+        }},
+        .needs_you = &.{.{
+            .name = "slow-webhook",
+            .url = slow_url,
+            .method = .POST,
+            .timeout_ms = 120,
+        }},
+    };
+
+    var runner = try Runner.init(allocator, io, hooks_cfg, .{
+        .environ_map = &env,
+        .journal = &journal,
+    });
+    defer runner.deinit();
+    runner.notifyTurnDone(.{
+        .status = .completed,
+        .summary = "All checks passed",
+        .elapsed_ms = 42,
+        .model_calls = 1,
+        .provider = "stub",
+        .model = "test-model",
+    });
+    runner.notifyDelegationReady(.{
+        .job_id = "dlg_42",
+        .title = "Build release",
+        .summary = "Build green",
+        .recipient = "Main thread",
+    });
+    runner.notifyNeedsYou(.{
+        .job_id = "dlg_43",
+        .title = "Approve deploy",
+        .prompt = "Ship to prod?",
+        .choices = &.{ "Approve", "Cancel" },
+    });
+
+    try std.testing.expect(runner.waitForIdle(5000));
+    const test_cfg: config_mod.HooksConfig = .{
+        .turn_done = hooks_cfg.turn_done[0..1],
+    };
+    const test_report = try runHooksTest(allocator, io, test_cfg, .{
+        .trigger = .turn_done,
+        .summary = "CLI webhook test",
+    }, &env);
+    defer test_report.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), test_report.entries.len);
+    try std.testing.expectEqual(event_log.HookOutcome.notified, test_report.entries[0].outcome.?);
+    try std.testing.expectEqual(@as(u16, 200), test_report.entries[0].http_status.?);
+
+    try server_task.await(io);
+    try std.testing.expectEqual(@as(usize, 5), state.captured.items.len);
+    const first = state.captured.items[0];
+    try std.testing.expectEqual(std.http.Method.POST, first.method);
+    try std.testing.expectEqualStrings("application/json", first.content_type.?);
+    try std.testing.expectEqualStrings("Bearer super-secret-token-xyz-999", first.authorization.?);
+    try std.testing.expectEqualStrings("literal-secret-abc-123", first.custom_header.?);
+    const first_json = try std.json.parseFromSlice(std.json.Value, allocator, first.body, .{});
+    defer first_json.deinit();
+    try std.testing.expectEqualStrings("turn_done", first_json.value.object.get("event").?.string);
+    try std.testing.expectEqualStrings("All checks passed", first_json.value.object.get("summary").?.string);
+
+    const ready_req = state.captured.items[2];
+    try std.testing.expectEqual(std.http.Method.PUT, ready_req.method);
+    try std.testing.expectEqualStrings("Bearer super-secret-token-xyz-999", ready_req.authorization.?);
+    const ready_json = try std.json.parseFromSlice(std.json.Value, allocator, ready_req.body, .{});
+    defer ready_json.deinit();
+    try std.testing.expectEqualStrings("delegation_ready", ready_json.value.object.get("event").?.string);
+    try std.testing.expectEqualStrings("dlg_42", ready_json.value.object.get("job_id").?.string);
+    const log_entries = try collectHooksLog(allocator, io, tmp.dir, null, 20);
+    defer freeHookLogEntries(allocator, log_entries);
+    var saw_notified: usize = 0;
+    var saw_http_500: usize = 0;
+    var saw_timed_out: usize = 0;
+    for (log_entries) |entry| {
+        if (entry.outcome == .notified and entry.http_status == 200) saw_notified += 1;
+        if (entry.outcome == .failed and entry.http_status == 500) saw_http_500 += 1;
+        if (entry.outcome == .timed_out) saw_timed_out += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), saw_notified);
+    try std.testing.expectEqual(@as(usize, 1), saw_http_500);
+    try std.testing.expectEqual(@as(usize, 1), saw_timed_out);
+    const list_text = try formatHooksListText(allocator, hooks_cfg, false, &.{});
+    defer allocator.free(list_text);
+    const list_json = try formatHooksListJson(allocator, hooks_cfg, false, &.{});
+    defer allocator.free(list_json);
+    const test_text = try formatHooksTestText(allocator, test_report);
+    defer allocator.free(test_text);
+    const test_json = try formatHooksTestJson(allocator, test_report);
+    defer allocator.free(test_json);
+    const log_text = try formatHooksLogText(allocator, log_entries);
+    defer allocator.free(log_text);
+    const log_json = try formatHooksLogJson(allocator, log_entries);
+    defer allocator.free(log_json);
+
+    const secrets = [_][]const u8{
+        "super-secret-token-xyz-999",
+        "literal-secret-abc-123",
+        "query-secret-777",
+    };
+    const outputs = [_][]const u8{ list_text, list_json, test_text, test_json, log_text, log_json };
+    for (outputs) |out| {
+        for (secrets) |secret| {
+            try std.testing.expect(std.mem.indexOf(u8, out, secret) == null);
+        }
+    }
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "(redacted; env: " ++ "$" ++ "{WEBHOOK_SECRET})") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "X-Static-Secret=(redacted)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "/notify?...") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_json, "(redacted; env: " ++ "$" ++ "{WEBHOOK_SECRET})") != null);
+    try std.testing.expect(std.mem.indexOf(u8, test_text, "http=200") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "http=200") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "http=500") != null);
 }

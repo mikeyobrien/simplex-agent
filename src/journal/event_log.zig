@@ -141,9 +141,11 @@ pub const McpResult = struct {
 };
 
 pub const HookTrigger = enum {
+    before_turn,
     before_bash,
     before_write,
     before_mcp,
+    before_turn_end,
     turn_done,
     delegation_ready,
     delegation_failed,
@@ -151,9 +153,11 @@ pub const HookTrigger = enum {
 
     pub fn parse(text: []const u8) ?HookTrigger {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(trimmed, "before_turn")) return .before_turn;
         if (std.ascii.eqlIgnoreCase(trimmed, "before_bash")) return .before_bash;
         if (std.ascii.eqlIgnoreCase(trimmed, "before_write")) return .before_write;
         if (std.ascii.eqlIgnoreCase(trimmed, "before_mcp")) return .before_mcp;
+        if (std.ascii.eqlIgnoreCase(trimmed, "before_turn_end")) return .before_turn_end;
         if (std.ascii.eqlIgnoreCase(trimmed, "turn_done")) return .turn_done;
         if (std.ascii.eqlIgnoreCase(trimmed, "delegation_ready")) return .delegation_ready;
         if (std.ascii.eqlIgnoreCase(trimmed, "delegation_failed")) return .delegation_failed;
@@ -163,9 +167,13 @@ pub const HookTrigger = enum {
 
     pub fn isGate(self: HookTrigger) bool {
         return switch (self) {
-            .before_bash, .before_write, .before_mcp => true,
+            .before_turn, .before_bash, .before_write, .before_mcp, .before_turn_end => true,
             .turn_done, .delegation_ready, .delegation_failed, .needs_you => false,
         };
+    }
+
+    pub fn isNotification(self: HookTrigger) bool {
+        return !self.isGate();
     }
 };
 
@@ -173,6 +181,7 @@ pub const HookOutcome = enum {
     allowed,
     denied,
     notified,
+    capped,
     timed_out,
     failed,
 };
@@ -185,6 +194,7 @@ pub const HookEvent = struct {
     name: ?[]const u8 = null,
     argv0: []const u8 = "",
     exit_code: ?i32 = null,
+    http_status: ?u16 = null,
     reason: ?[]const u8 = null,
     job_id: ?[]const u8 = null,
     elapsed_ms: u64 = 0,
