@@ -57,10 +57,8 @@ pub fn clampWidth(width: usize, cols: usize) usize {
 }
 
 pub fn dock(cols: usize, assistant: bool, visibility: Override, projection: ?store.WorkProjection, preferred_width: ?usize) Dock {
-    if (!assistant or cols < compact_min) return .{};
-    const armed = if (projection) |work| work.armed_count != 0 else false;
-    if (visibility == .collapsed and !armed) return .{};
-    const busy = if (projection) |work| work.need_you != 0 or work.ambient != 0 else false;
+    if (!assistant or cols < compact_min or visibility == .collapsed) return .{};
+    const busy = if (projection) |work| work.need_you != 0 or work.ambient != 0 or work.armed_count != 0 else false;
     if (!busy and visibility != .pinned) return .{};
     const width = if (preferred_width) |preferred|
         clampWidth(preferred, cols)
@@ -933,4 +931,45 @@ test "multi-space active jobs group under repoLabel folders and show #id · age 
         const rendered = try renderRow(tmp, cjk_row, w, null, false, 130_000);
         try std.testing.expect(codeshape.displayWidth(rendered) <= w - 1);
     }
+}
+
+test "dock auto-shows armed jobs but explicit collapse always hides the rail" {
+    const allocator = std.testing.allocator;
+    var work_store = store.Store.initInMemory(allocator, std.testing.io);
+    defer work_store.deinit();
+    work_store.now_ms_override = 10_000;
+
+    const timer = try work_store.createJob(.{
+        .goal = "Armed check",
+        .title = "Armed check",
+        .workflow = .{ .wake = .{ .trigger = .{ .run_after_ms = 40_000 } } },
+    });
+    defer timer.deinit(allocator);
+
+    var projection = try work_store.workProjection();
+    defer projection.deinit();
+    try std.testing.expectEqual(@as(usize, 1), projection.armed_count);
+
+    const auto_dock = dock(132, true, .auto, projection, null);
+    try std.testing.expectEqual(Mode.wide, auto_dock.mode);
+    try std.testing.expect(auto_dock.cols > 0);
+
+    const collapsed_dock = dock(132, true, .collapsed, projection, null);
+    try std.testing.expectEqual(Mode.hidden, collapsed_dock.mode);
+    try std.testing.expectEqual(@as(usize, 0), collapsed_dock.cols);
+
+    const pinned_dock = dock(132, true, .pinned, projection, null);
+    try std.testing.expectEqual(Mode.wide, pinned_dock.mode);
+    try std.testing.expectEqual(auto_dock.cols, pinned_dock.cols);
+
+    const armed_only: store.WorkProjection = .{
+        .arena = std.heap.ArenaAllocator.init(allocator),
+        .version = 1,
+        .entries = &.{},
+        .need_you = 0,
+        .ambient = 0,
+        .armed_count = 1,
+    };
+    try std.testing.expectEqual(Mode.wide, dock(132, true, .auto, armed_only, null).mode);
+    try std.testing.expectEqual(Mode.hidden, dock(132, true, .collapsed, armed_only, null).mode);
 }

@@ -4011,7 +4011,12 @@ pub const App = struct {
         if (!self.assistant_mode) return false;
         const anchor = self.captureViewportAnchor(window);
         const dock = self.workDock(window.cols);
+        const before_cols = dock.cols;
         self.rail.visibility = if (dock.mode != .hidden or self.rail.visibility == .pinned) .collapsed else .pinned;
+        const after_cols = self.workDock(window.cols).cols;
+        if (after_cols != before_cols) {
+            self.needs_full_layout = true;
+        }
         self.rail.resizing = false;
         self.rail.resize_dragged = false;
         self.rail.last_divider_click = null;
@@ -8403,4 +8408,63 @@ test "Work overlay, transcript inspector, and target labels render assistant for
             .home_dir = "/home/ana",
         }),
     );
+}
+
+test "Ctrl+B and Hide rail footer collapse and restore the rail even when an armed scheduled delegation exists" {
+    const allocator = std.testing.allocator;
+    var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    store.now_ms_override = 10_000;
+
+    const timer = try store.createJob(.{
+        .goal = "Scheduled check",
+        .title = "Scheduled check",
+        .workflow = .{ .wake = .{ .trigger = .{ .run_after_ms = 40_000 } } },
+    });
+    defer timer.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+    try app.appendEntry(.assistant_prose, "Check that collapsing the rail reflows chat back to full width.");
+
+    const window: Window = .{ .rows = 24, .cols = 132 };
+    try app.prepareLayout(window.cols);
+    const initial_dock = app.workDock(window.cols);
+    try std.testing.expectEqual(side_rail.Mode.wide, initial_dock.mode);
+    try std.testing.expectEqual(@as(usize, 1), app.work_projection.?.armed_count);
+    try std.testing.expectEqual(window.cols - initial_dock.chatOffset(), app.rendered_width);
+
+    const view = side_rail.View.init(initial_dock.mode, window.rows, app.work_projection, app.railHeaderContext());
+    for (0..window.rows) |row| {
+        const item = view.rowAt(app.rail, row);
+        if (item == .job and item.job.entry.numeric_id == timer.numeric_id) {
+            try std.testing.expect(app.handleMouse(window, .press, row, 2));
+            break;
+        }
+    }
+    try std.testing.expect(app.drawer_open);
+
+    try std.testing.expect(app.toggleWorkRail(window));
+    try std.testing.expectEqual(side_rail.Override.collapsed, app.rail.visibility);
+    try std.testing.expectEqual(side_rail.Mode.hidden, app.workDock(window.cols).mode);
+    try std.testing.expectEqual(@as(usize, 0), app.workDock(window.cols).cols);
+    try std.testing.expectEqual(window.cols, app.rendered_width);
+    try std.testing.expect(!app.drawer_open);
+    try std.testing.expect(app.rail.selected == null);
+
+    try std.testing.expect(app.toggleWorkRail(window));
+    const restored_dock = app.workDock(window.cols);
+    try std.testing.expectEqual(side_rail.Override.pinned, app.rail.visibility);
+    try std.testing.expectEqual(side_rail.Mode.wide, restored_dock.mode);
+    try std.testing.expectEqual(initial_dock.cols, restored_dock.cols);
+    try std.testing.expectEqual(window.cols - restored_dock.chatOffset(), app.rendered_width);
+
+    const footer_row = window.rows - 1;
+    try std.testing.expect(app.handleMouse(window, .press, footer_row, restored_dock.cols - 4));
+    try std.testing.expectEqual(side_rail.Override.collapsed, app.rail.visibility);
+    try std.testing.expectEqual(side_rail.Mode.hidden, app.workDock(window.cols).mode);
+    try std.testing.expectEqual(window.cols, app.rendered_width);
 }
