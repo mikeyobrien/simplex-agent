@@ -617,12 +617,11 @@ const Runtime = struct {
         if (self.app.hasOverlay() and try self.handleOverlayEvent(event, &outcome)) {
             return outcome;
         }
-        if (event == .toggle_work_rail) {
-            outcome.dirty = self.app.toggleWorkRail(self.window) or outcome.dirty;
+        if (self.app.hasActiveThread() and try dispatchThreadEvent(self, event, &outcome)) {
             return outcome;
         }
-        if (event == .escape and self.app.closeWorkDrawer(self.window)) {
-            outcome.dirty = true;
+        if (event == .toggle_work_rail) {
+            outcome.dirty = self.app.toggleWorkRail(self.window) or outcome.dirty;
             return outcome;
         }
         if (event == .escape and self.app.hasVisibleSlashMenu(self.window)) {
@@ -736,6 +735,7 @@ const Runtime = struct {
         const before = if (self.assistant_runner) |runner| runner.store.currentVersion() else 0;
         if (!self.app.handleMouseAt(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col, self.nowMs())) return;
         outcome.dirty = true;
+        flushPendingYank(self, outcome);
         self.dispatchPendingFileOpen(outcome) catch {};
         switch (self.app.takePendingDeepenClick()) {
             .none => {},
@@ -1318,7 +1318,7 @@ const Runtime = struct {
 
     fn openTranscriptErased(ctx: *anyopaque, id_or_handle: []const u8) error{OutOfMemory}!bool {
         const self: *Runtime = @ptrCast(@alignCast(ctx));
-        return self.app.openTranscriptPeek(self.window, id_or_handle, false, null);
+        return self.app.openDelegationThread(self.window, id_or_handle, null);
     }
 
     fn buildCommandContext(self: *Runtime) commands_mod.Context {
@@ -2948,17 +2948,10 @@ fn dispatchOverlayEvent(runtime: anytype, event: terminal_mod.Event, outcome: *L
         .kill_line => {
             if (runtime.app.overlayAcceptsText()) {
                 try runtime.applyOverlayKey(.kill_line, outcome);
-            } else if (runtime.app.overlay == .transcript_peek) {
-                try runtime.applyOverlayKey(.half_page_up, outcome);
             }
             return true;
         },
-        .deepen_prompt => {
-            if (!runtime.app.overlayAcceptsText() and runtime.app.overlay == .transcript_peek) {
-                try runtime.applyOverlayKey(.half_page_down, outcome);
-            }
-            return true;
-        },
+        .deepen_prompt => return true,
         .cursor_left => {
             try runtime.applyOverlayKey(.left, outcome);
             return true;
@@ -3021,6 +3014,131 @@ fn dispatchOverlayEvent(runtime: anytype, event: terminal_mod.Event, outcome: *L
             return true;
         },
         .toggle_work_rail => return true,
+        else => return true,
+    }
+}
+
+fn applyThreadKey(runtime: anytype, key: app_mod.OverlayKey, outcome: *LoopOutcome) !void {
+    const res = try runtime.app.handleThreadKey(runtime.window, key);
+    flushPendingYank(runtime, outcome);
+    if (res.dirty) outcome.dirty = true;
+    if (res.mutated_store) {
+        if (@hasField(@TypeOf(runtime.*), "assistant_runner")) {
+            if (runtime.assistant_runner) |runner| runner.signalWake();
+        }
+        if (@hasField(@TypeOf(runtime.*), "observer_store")) {
+            _ = runtime.observer_store.refreshObserver() catch false;
+            if (runtime.app.refreshDelegations(runtime.nowMs())) outcome.dirty = true;
+        }
+    }
+}
+
+fn dispatchThreadEvent(runtime: anytype, event: terminal_mod.Event, outcome: *LoopOutcome) !bool {
+    if (runtime.app.expireWorkUndo(runtime.nowMs())) outcome.dirty = true;
+    switch (event) {
+        .paste_start => {
+            runtime.overlay_paste = true;
+            return true;
+        },
+        .paste_end => {
+            runtime.overlay_paste = false;
+            return true;
+        },
+        .wake, .tick, .resized, .mouse, .wheel, .scroll, .toggle_work_rail, .toggle_tools => return false,
+        .open_work_list => return runtime.app.activeThreadAcceptsText(),
+        .ctrl_c => {
+            if (runtime.app.activeThreadAcceptsText()) {
+                try applyThreadKey(runtime, .escape, outcome);
+            } else if (runtime.app.closeDelegationThread(runtime.window)) {
+                outcome.dirty = true;
+            }
+            return true;
+        },
+        .delete_word, .delete_word_backward => {
+            if (runtime.app.activeThreadAcceptsText()) {
+                try applyThreadKey(runtime, .delete_word, outcome);
+            }
+            return true;
+        },
+        .delete_forward => {
+            if (runtime.app.activeThreadAcceptsText()) {
+                try applyThreadKey(runtime, .delete_forward, outcome);
+            }
+            return true;
+        },
+        .kill_line => {
+            if (runtime.app.activeThreadAcceptsText()) {
+                try applyThreadKey(runtime, .kill_line, outcome);
+            } else {
+                try applyThreadKey(runtime, .half_page_up, outcome);
+            }
+            return true;
+        },
+        .deepen_prompt => {
+            if (!runtime.app.activeThreadAcceptsText()) {
+                try applyThreadKey(runtime, .half_page_down, outcome);
+            }
+            return true;
+        },
+        .cursor_left => {
+            try applyThreadKey(runtime, .left, outcome);
+            return true;
+        },
+        .cursor_right => {
+            try applyThreadKey(runtime, .right, outcome);
+            return true;
+        },
+        .cursor_home => {
+            try applyThreadKey(runtime, .top, outcome);
+            return true;
+        },
+        .cursor_end => {
+            try applyThreadKey(runtime, .bottom, outcome);
+            return true;
+        },
+        .tab => {
+            if (runtime.overlay_paste and runtime.app.activeThreadAcceptsText()) {
+                if (try runtime.app.pasteThreadDraftText(runtime.window, "\t")) outcome.dirty = true;
+            }
+            return true;
+        },
+        .paste_clipboard => {
+            if (runtime.app.activeThreadAcceptsText()) {
+                if (clipboard_mod.readText(runtime.allocator, runtime.io, 8192)) |pasted| {
+                    defer runtime.allocator.free(pasted);
+                    if (try runtime.app.pasteThreadDraftText(runtime.window, pasted)) outcome.dirty = true;
+                }
+            }
+            return true;
+        },
+        .escape, .submit, .backspace, .cursor_up, .cursor_down => {
+            if (event == .submit and runtime.overlay_paste and runtime.app.activeThreadAcceptsText()) {
+                if (try runtime.app.pasteThreadDraftText(runtime.window, "\n")) outcome.dirty = true;
+                return true;
+            }
+            const key: app_mod.OverlayKey = switch (event) {
+                .escape => .escape,
+                .submit => .enter,
+                .backspace => .backspace,
+                .cursor_up => .up,
+                .cursor_down => .down,
+                else => unreachable,
+            };
+            try applyThreadKey(runtime, key, outcome);
+            return true;
+        },
+        .char, .repeated_work_key => {
+            if ((runtime.overlay_paste or event == .repeated_work_key) and !runtime.app.activeThreadAcceptsText()) return true;
+            if (eventByte(event)) |byte| {
+                if (runtime.overlay_paste and runtime.app.activeThreadAcceptsText()) {
+                    const slice = [1]u8{byte};
+                    if (try runtime.app.pasteThreadDraftText(runtime.window, &slice)) outcome.dirty = true;
+                } else {
+                    try applyThreadKey(runtime, .{ .char = byte }, outcome);
+                }
+            }
+            return true;
+        },
         else => return true,
     }
 }
@@ -3201,7 +3319,7 @@ const AttachedRuntime = struct {
                 .open => |target| {
                     self.app.clearPending();
                     const trimmed_target = std.mem.trim(u8, target, " \t\r\n");
-                    if (trimmed_target.len == 0 or !try self.app.openTranscriptPeek(self.window, trimmed_target, false, null)) {
+                    if (trimmed_target.len == 0 or !try self.app.openDelegationThread(self.window, trimmed_target, null)) {
                         try self.app.appendNotice("Delegation not found. Usage: /open <#N|delegation-id>");
                     }
                     outcome.dirty = true;
@@ -3387,12 +3505,11 @@ const AttachedRuntime = struct {
         if (self.app.hasOverlay() and try self.handleOverlayEvent(event, &outcome)) {
             return outcome;
         }
-        if (event == .toggle_work_rail) {
-            outcome.dirty = self.app.toggleWorkRail(self.window) or outcome.dirty;
+        if (self.app.hasActiveThread() and try dispatchThreadEvent(self, event, &outcome)) {
             return outcome;
         }
-        if (event == .escape and self.app.closeWorkDrawer(self.window)) {
-            outcome.dirty = true;
+        if (event == .toggle_work_rail) {
+            outcome.dirty = self.app.toggleWorkRail(self.window) or outcome.dirty;
             return outcome;
         }
         if (event == .escape and self.app.hasVisibleSlashMenu(self.window)) {
@@ -3438,6 +3555,10 @@ const AttachedRuntime = struct {
             .mouse => |mouse| {
                 if (self.app.handleMouseAt(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col, self.nowMs())) {
                     outcome.dirty = true;
+                    flushPendingYank(self, &outcome);
+                    if (self.observer_store.refreshObserver() catch false) {
+                        _ = self.app.refreshDelegations(self.nowMs());
+                    }
                     switch (self.app.takePendingDeepenClick()) {
                         .none => {},
                         .start => try self.startDeepenFromComposer(&outcome),
@@ -3519,7 +3640,9 @@ const AttachedRuntime = struct {
                 outcome.dirty = true;
             },
             .resized => |new_window| {
+                const old_window = self.window;
                 self.window = new_window;
+                self.app.resize(old_window, new_window);
                 self.screen.invalidate();
                 outcome.dirty = true;
             },
@@ -5485,15 +5608,12 @@ test "Ready wake sends one native handoff and shows it before the reply without 
     _ = try runtime.handleEvent(.paste_end);
     const open_tp = try runtime.handleEvent(.submit);
     try std.testing.expect(open_tp.dirty);
-    try std.testing.expect(app.overlay == .transcript_peek);
-
-    const back_wl = try runtime.handleEvent(.escape);
-    try std.testing.expect(back_wl.dirty);
-    try std.testing.expect(app.overlay == .work_list);
+    try std.testing.expect(!app.hasOverlay());
+    try std.testing.expect(app.hasActiveThread());
 
     const back_chat = try runtime.handleEvent(.escape);
     try std.testing.expect(back_chat.dirty);
-    try std.testing.expect(!app.hasOverlay());
+    try std.testing.expect(!app.hasActiveThread());
     try std.testing.expectEqualStrings("what happened?", app.pendingText());
 
     const before_report = (try runner.store.snapshotTranscript(ref.id)).?;
@@ -6203,29 +6323,41 @@ test "Assistant rail clicks preserve the composer, select Work, and open guarded
     try std.testing.expect((try runtime.handleEvent(.{ .wheel = .{ .direction = .up_wheel, .row = 5, .col = 3 } })).dirty);
     _ = try screen.renderFrame(&app, wide);
 
-    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 3, .col = 3 } })).dirty);
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 5, .col = 3 } })).dirty);
     const opened = try screen.renderFrame(&app, wide);
     try std.testing.expect(!app.hasOverlay());
-    try std.testing.expect(std.mem.find(u8, opened, "Work #1 · Needs an answer") != null);
+    try std.testing.expect(app.hasActiveThread());
+    try std.testing.expectEqualStrings(job.id, app.activeThreadId().?);
+    try std.testing.expect(std.mem.find(u8, opened, "← Main chat") != null);
     try std.testing.expect(std.mem.find(u8, opened, "Which platform?") != null);
-    try std.testing.expect(std.mem.find(u8, opened, "[Answer]") != null);
-    try std.testing.expect(std.mem.find(u8, opened, "[Steer]") != null);
-    try std.testing.expect(std.mem.find(u8, opened, "[Peek transcript]") != null);
-    try std.testing.expect((try runtime.handleEvent(.escape)).dirty);
+    try std.testing.expect(std.mem.find(u8, opened, "[a] Answer") != null);
+    try std.testing.expect(std.mem.find(u8, opened, "draft stays put") == null);
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 2, .col = 3 } })).dirty);
     _ = try screen.renderFrame(&app, wide);
-    try std.testing.expect(app.frameGeometry(wide).layout.drawer_start == null);
+    try std.testing.expect(!app.hasActiveThread());
     try std.testing.expectEqualStrings("draft stays put", app.pendingText());
     try std.testing.expectEqual(draft_cursor, app.composer.cursor);
 
-    _ = try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 3, .col = 3 } });
+    _ = try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 5, .col = 3 } });
     _ = try screen.renderFrame(&app, wide);
-    const action_row = app.frameGeometry(wide).layout.drawer_start.? + 2;
-    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = action_row, .col = 45 } })).dirty);
-    try std.testing.expect(app.overlayAcceptsText());
-    try std.testing.expectEqual(.answer, app.overlay.transcript_peek.input_mode);
-    try std.testing.expectEqualStrings(job.id, app.overlay.transcript_peek.delegation_id);
+    var answer_hit: ?app_mod.ThreadActionHit = null;
+    for (app.active_thread.?.header_hits.items) |hit| {
+        if (hit.action == .answer) {
+            answer_hit = hit;
+            break;
+        }
+    }
+    try std.testing.expect(answer_hit != null);
+    const chat_off = app.workDock(wide.cols).chatOffset();
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = answer_hit.?.row, .col = chat_off + answer_hit.?.start_col } })).dirty);
+    try std.testing.expect(app.activeThreadAcceptsText());
+    try std.testing.expectEqual(.answer, app.active_thread.?.input_mode);
+    try std.testing.expectEqualStrings(job.id, app.activeThreadId().?);
     _ = try runtime.handleEvent(.escape);
+    try std.testing.expect(!app.activeThreadAcceptsText());
+    try std.testing.expect(app.hasActiveThread());
     _ = try runtime.handleEvent(.escape);
+    try std.testing.expect(!app.hasActiveThread());
     try std.testing.expectEqualStrings("draft stays put", app.pendingText());
     _ = try screen.renderFrame(&app, wide);
 
@@ -6233,17 +6365,19 @@ test "Assistant rail clicks preserve the composer, select Work, and open guarded
     const link = app.rendered_links.items[0];
     const link_row = geom.layout.first_message_row + link.rendered_row - geom.first_visible_row;
     try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = link_row, .col = 34 + link.start_col } })).dirty);
-    try std.testing.expectEqualStrings(job.id, app.overlay.transcript_peek.delegation_id);
+    try std.testing.expectEqualStrings(job.id, app.activeThreadId().?);
     _ = try runtime.handleEvent(.escape);
+    try std.testing.expect(!app.hasActiveThread());
 
     const compact: app_mod.Window = .{ .cols = 104, .rows = 18 };
     _ = try runtime.handleEvent(.{ .resized = compact });
     _ = try screen.renderFrame(&app, compact);
-    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 3, .col = 2 } })).dirty);
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 5, .col = 2 } })).dirty);
     _ = try screen.renderFrame(&app, compact);
-    try std.testing.expectEqual(.now, app.overlay.work_list.tab);
-    try std.testing.expectEqualStrings("dlg_2", app.overlay.work_list.mark().selected.?);
+    try std.testing.expect(!app.hasOverlay());
+    try std.testing.expectEqualStrings("dlg_2", app.activeThreadId().?);
     _ = try runtime.handleEvent(.escape);
+    try std.testing.expect(!app.hasActiveThread());
     const narrow: app_mod.Window = .{ .cols = 84, .rows = 18 };
     _ = try runtime.handleEvent(.{ .resized = narrow });
     _ = try screen.renderFrame(&app, narrow);
@@ -7632,7 +7766,7 @@ test "Alt+Backspace deletes previous word in both normal and Assistant modes wit
 
     const outcome = try runtime.handleEvent(.delete_word_backward);
     try std.testing.expect(outcome.dirty);
-    try std.testing.expect(!app.drawer_open);
+    try std.testing.expect(!app.hasActiveThread());
     try std.testing.expectEqualStrings("hello ", app.pendingText());
 }
 
@@ -8483,7 +8617,7 @@ test "AttachedRuntime.processBatch suppresses consecutive raw destructive d in b
     try std.testing.expectEqualStrings("dd", app.overlay.work_list.input_buf.items);
 }
 
-test "nested Work to TranscriptPeek Ctrl+C closes entire overlay when idle, and Ctrl+D/Ctrl+U page half-screen" {
+test "Work to swapped delegation thread Ctrl+C closes draft then returns to chat, and Ctrl+D/Ctrl+U page half-screen" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -8510,8 +8644,8 @@ test "nested Work to TranscriptPeek Ctrl+C closes entire overlay when idle, and 
     const win: app_mod.Window = .{ .rows = 22, .cols = 100 };
     try app.openWorkList(win);
     _ = try app.handleOverlayKey(win, .enter);
-    try std.testing.expect(app.overlay == .transcript_peek);
-    try std.testing.expect(app.overlay.transcript_peek.return_anchor.from_work_list);
+    try std.testing.expect(!app.hasOverlay());
+    try std.testing.expect(app.hasActiveThread());
 
     const Harness = struct {
         allocator: std.mem.Allocator,
@@ -8525,38 +8659,31 @@ test "nested Work to TranscriptPeek Ctrl+C closes entire overlay when idle, and 
             return 1000;
         }
         fn refreshPlacesFromDisk(_: *@This()) !void {}
-        fn applyOverlayKey(self: *@This(), key: app_mod.OverlayKey, outcome: *LoopOutcome) !void {
-            const res = try self.app.handleOverlayKey(self.window, key);
-            flushPendingYank(self, outcome);
-            if (res.dirty) outcome.dirty = true;
-        }
-        fn handleOverlayMouse(_: *@This(), _: terminal_mod.MouseEvent, _: *LoopOutcome) void {}
     };
     var rt = Harness{ .allocator = allocator, .io = io, .app = &app, .window = win };
     var out: LoopOutcome = .{};
 
-    _ = try app.handleOverlayKey(win, .top);
-    try std.testing.expectEqual(@as(usize, 0), app.overlay.transcript_peek.scroll_top);
-    try std.testing.expect(try dispatchOverlayEvent(&rt, .deepen_prompt, &out));
-    const after_ctrl_d = app.overlay.transcript_peek.scroll_top;
+    _ = try app.handleThreadKey(win, .top);
+    try std.testing.expectEqual(@as(usize, 0), app.active_thread.?.scroll.manual.top);
+    try std.testing.expect(try dispatchThreadEvent(&rt, .deepen_prompt, &out));
+    const after_ctrl_d = app.active_thread.?.scroll.manual.top;
     try std.testing.expect(after_ctrl_d >= 4);
-    try std.testing.expect(try dispatchOverlayEvent(&rt, .kill_line, &out));
-    try std.testing.expectEqual(@as(usize, 0), app.overlay.transcript_peek.scroll_top);
+    try std.testing.expect(try dispatchThreadEvent(&rt, .kill_line, &out));
+    try std.testing.expectEqual(@as(usize, 0), app.active_thread.?.scroll.manual.top);
 
-    try std.testing.expect(try dispatchOverlayEvent(&rt, .{ .char = 'a' }, &out));
-    try std.testing.expect(app.overlayAcceptsText());
-    for ("draft") |b| try std.testing.expect(try dispatchOverlayEvent(&rt, .{ .char = b }, &out));
-    try std.testing.expectEqualStrings("draft", app.overlay.transcript_peek.input_buf.items);
-    try std.testing.expect(try dispatchOverlayEvent(&rt, .kill_line, &out));
-    try std.testing.expectEqualStrings("", app.overlay.transcript_peek.input_buf.items);
+    try std.testing.expect(try dispatchThreadEvent(&rt, .{ .char = 'a' }, &out));
+    try std.testing.expect(app.activeThreadAcceptsText());
+    for ("draft") |b| try std.testing.expect(try dispatchThreadEvent(&rt, .{ .char = b }, &out));
+    try std.testing.expectEqualStrings("draft", app.active_thread.?.input_buf.items);
+    try std.testing.expect(try dispatchThreadEvent(&rt, .kill_line, &out));
+    try std.testing.expectEqualStrings("", app.active_thread.?.input_buf.items);
 
-    try std.testing.expect(try dispatchOverlayEvent(&rt, .ctrl_c, &out));
-    try std.testing.expect(!app.overlayAcceptsText());
-    try std.testing.expect(app.overlay == .transcript_peek);
+    try std.testing.expect(try dispatchThreadEvent(&rt, .ctrl_c, &out));
+    try std.testing.expect(!app.activeThreadAcceptsText());
+    try std.testing.expect(app.hasActiveThread());
 
-    try std.testing.expect(try dispatchOverlayEvent(&rt, .ctrl_c, &out));
-    try std.testing.expect(!app.hasOverlay());
-    try std.testing.expect(app.work_return == null);
+    try std.testing.expect(try dispatchThreadEvent(&rt, .ctrl_c, &out));
+    try std.testing.expect(!app.hasActiveThread());
 }
 
 const YankTestProbe = struct {
@@ -10190,4 +10317,173 @@ test "AttachedRuntime pins inline annotations while busy or idle and submits for
     try std.testing.expectEqual(@as(usize, 3), fake.calls.load(.acquire));
     try std.testing.expect(fake.saw_review_prompt.load(.acquire));
     try std.testing.expect(!fake.saw_unexpected_message.load(.acquire));
+}
+
+test "AttachedRuntime Main-Pane Thread Swap parity: live updates, Ctrl+B toggle, resize, and steer/run_now via work_action_bridge" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = tmp_buf[0..try tmp.dir.realPath(io, &tmp_buf)];
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+
+    const DummyProvider = struct {
+        fn complete(_: *anyopaque, alloc: std.mem.Allocator, _: std.Io, _: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            return .{ .model = try alloc.dupe(u8, "dummy"), .text = try alloc.dupe(u8, "ok") };
+        }
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+    var fake = DummyProvider{};
+
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const running_job = try runner.store.createJob(.{
+        .title = "Daemon background job",
+        .goal = "Verify attached swap",
+    });
+    defer running_job.deinit(allocator);
+    const claimed = (try runner.store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+
+    const wake_job = try runner.store.createJob(.{
+        .title = "Scheduled followup",
+        .goal = "Run after timer",
+        .workflow = .{ .wake = .{ .trigger = .{ .run_after_ms = std.Io.Clock.real.now(io).toMilliseconds() + 600_000 } } },
+    });
+    defer wake_job.deinit(allocator);
+
+    var daemon_app = App.init(allocator);
+    defer daemon_app.deinit();
+    daemon_app.setAssistantMode(true);
+    try daemon_app.setModelLabel("dummy");
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.model_name = "dummy";
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &daemon_app,
+        .provider = fake.chatProvider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const sock_path = runner.controlSocketPath().?;
+    const daemon_thread = try std.Thread.spawn(.{}, struct {
+        fn run(eng: *daemon_engine_mod.DaemonEngine) void {
+            eng.run() catch {};
+        }
+    }.run, .{&engine});
+    defer {
+        engine.requestStop();
+        daemon_thread.join();
+    }
+
+    var obs = try assistant_store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer obs.deinit();
+    obs.allow_remote_actions = true;
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.setAttachedDaemonMode(true);
+    app.attachDelegationStore(&obs);
+
+    var client = try attach_client_mod.AttachClient.connectAndApply(allocator, io, sock_path, "pane-swap", &app, &obs);
+    defer client.deinit();
+    app.setWorkActionBridge(client.workActionBridge());
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    const wide = app_mod.Window{ .rows = 24, .cols = 124 };
+    var runtime = AttachedRuntime{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env,
+        .app = &app,
+        .screen = &screen,
+        .window = wide,
+        .client = &client,
+        .observer_store = &obs,
+        .assistant_dir_path = tmp_path,
+        .launch_cwd = tmp_path,
+    };
+
+    _ = app.addPendingSlice("attached draft stays safe");
+    _ = try screen.renderFrame(&app, wide);
+
+    const side_rail = @import("tui/side_rail.zig");
+    const view = side_rail.View.init(.wide, wide.rows, app.work_projection, app.railHeaderContext());
+    var job_row: ?usize = null;
+    for (0..wide.rows) |r| {
+        switch (view.rowAt(app.rail, r)) {
+            .job => |j| if (!j.detail and j.entry.numeric_id == running_job.numeric_id) {
+                job_row = r;
+                break;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(job_row != null);
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = job_row.?, .col = 3 } })).dirty);
+    try std.testing.expect(app.hasActiveThread());
+    try std.testing.expectEqualStrings(running_job.id, app.activeThreadId().?);
+    _ = try screen.renderFrame(&app, wide);
+
+    _ = try runner.store.appendEvent(running_job.id, .progress, "λ Live attached stream event");
+    const tick_out = try runtime.handleEvent(.tick);
+    try std.testing.expect(tick_out.dirty);
+    const live_frame = try screen.renderFrame(&app, wide);
+    try std.testing.expect(std.mem.indexOf(u8, live_frame, "Live attached stream event") != null);
+
+    try std.testing.expect((try runtime.handleEvent(.toggle_work_rail)).dirty);
+    try std.testing.expect(app.hasActiveThread());
+    try std.testing.expectEqual(@as(?u64, running_job.numeric_id), app.rail.selected);
+    try std.testing.expectEqual(side_rail.Override.collapsed, app.rail.visibility);
+    _ = try screen.renderFrame(&app, wide);
+
+    try std.testing.expect((try runtime.handleEvent(.{ .resized = .{ .rows = 20, .cols = 100 } })).dirty);
+    try std.testing.expect(app.hasActiveThread());
+    _ = try screen.renderFrame(&app, runtime.window);
+
+    try std.testing.expect((try runtime.handleEvent(.{ .char = 's' })).dirty);
+    try std.testing.expect(app.activeThreadAcceptsText());
+    for ("Check bridge steer") |b| _ = try runtime.handleEvent(.{ .char = b });
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try std.testing.expect(!app.activeThreadAcceptsText());
+    const steered_tr = (try runner.store.snapshotTranscript(running_job.id)).?;
+    defer steered_tr.deinit(allocator);
+    try std.testing.expectEqualStrings("Check bridge steer", steered_tr.last_steer_text);
+
+    try std.testing.expect(try app.openDelegationThread(runtime.window, wake_job.id, null));
+    try std.testing.expect((try runtime.handleEvent(.{ .char = 'r' })).dirty);
+    const fired_tr = (try runner.store.snapshotTranscript(wake_job.id)).?;
+    defer fired_tr.deinit(allocator);
+    try std.testing.expectEqual(assistant_store_mod.JobState.queued, fired_tr.state);
+    try std.testing.expectEqual(@as(usize, 0), app.workDock(wide.cols).cols);
+    try std.testing.expect((try runtime.handleEvent(.toggle_work_rail)).dirty);
+    try std.testing.expect(app.workDock(wide.cols).cols > 0);
+    try std.testing.expectEqual(@as(?u64, wake_job.numeric_id), app.rail.selected);
+
+    try std.testing.expect((try runtime.handleEvent(.escape)).dirty);
+    try std.testing.expect(!app.hasActiveThread());
+    try std.testing.expectEqualStrings("attached draft stays safe", app.pendingText());
 }
