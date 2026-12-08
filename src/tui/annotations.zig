@@ -34,13 +34,146 @@ pub const Annotation = struct {
     entry_index: usize,
     quote: []u8,
     note: []u8,
+    occurrence: usize = 0,
+    context: ?[]u8 = null,
     submitted: bool = false,
 
     pub fn deinit(self: Annotation, allocator: std.mem.Allocator) void {
         allocator.free(self.quote);
         allocator.free(self.note);
+        if (self.context) |ctx| allocator.free(ctx);
     }
 };
+
+pub const FlatPos = struct {
+    row: usize,
+    start_col: usize,
+    end_col: usize,
+};
+
+pub const EntryFlatMap = struct {
+    text: []u8,
+    pos: []?FlatPos,
+
+    pub fn deinit(self: EntryFlatMap, allocator: std.mem.Allocator) void {
+        allocator.free(self.text);
+        allocator.free(self.pos);
+    }
+
+    pub fn countMatches(self: EntryFlatMap, needle: []const u8) usize {
+        if (needle.len == 0) return 0;
+        var count: usize = 0;
+        var search: usize = 0;
+        while (findMatchPos(self.text, search, needle)) |found| {
+            count += 1;
+            search = found + 1;
+        }
+        return count;
+    }
+
+    pub fn countMatchesBefore(self: EntryFlatMap, needle: []const u8, limit_pos: usize) usize {
+        if (needle.len == 0) return 0;
+        var count: usize = 0;
+        var search: usize = 0;
+        while (findMatchPos(self.text, search, needle)) |found| {
+            if (found >= limit_pos) break;
+            count += 1;
+            search = found + 1;
+        }
+        return count;
+    }
+
+    pub fn findNthMatch(self: EntryFlatMap, needle: []const u8, occurrence: usize) ?usize {
+        if (needle.len == 0) return null;
+        var seen: usize = 0;
+        var search: usize = 0;
+        while (findMatchPos(self.text, search, needle)) |found| {
+            if (seen == occurrence) return found;
+            seen += 1;
+            search = found + 1;
+        }
+        return null;
+    }
+
+    pub fn contextSlice(self: EntryFlatMap, start: usize, end: usize) []const u8 {
+        var para_start: usize = start;
+        while (para_start > 0 and self.text[para_start - 1] != '\n') : (para_start -= 1) {}
+        var para_end: usize = end;
+        while (para_end < self.text.len and self.text[para_end] != '\n') : (para_end += 1) {}
+        const para = std.mem.trim(u8, self.text[para_start..para_end], " \t\n");
+        if (para.len <= 160) return para;
+
+        const target_pad: usize = 48;
+        var win_start = if (start > para_start + target_pad) start - target_pad else para_start;
+        if (win_start > para_start) {
+            while (win_start < start and self.text[win_start] != ' ') : (win_start += 1) {}
+            if (win_start < start and self.text[win_start] == ' ') win_start += 1;
+        }
+        var win_end = @min(para_end, end + target_pad);
+        if (win_end < para_end) {
+            while (win_end > end and self.text[win_end - 1] != ' ') : (win_end -= 1) {}
+            while (win_end > end and self.text[win_end - 1] == ' ') : (win_end -= 1) {}
+        }
+        return std.mem.trim(u8, self.text[win_start..win_end], " \t\n");
+    }
+};
+
+fn findMatchPos(haystack: []const u8, start: usize, needle: []const u8) ?usize {
+    if (needle.len == 0 or start + needle.len > haystack.len) return null;
+    var i = start;
+    const limit = haystack.len - needle.len;
+    while (i <= limit) : (i += 1) {
+        var j: usize = 0;
+        while (j < needle.len) : (j += 1) {
+            const hb = haystack[i + j];
+            const nb = needle[j];
+            if (hb == nb) continue;
+            if (nb == ' ' and hb == '\n') continue;
+            break;
+        }
+        if (j == needle.len) return i;
+    }
+    return null;
+}
+
+pub fn appendRowToFlatMap(
+    allocator: std.mem.Allocator,
+    text_out: *std.ArrayList(u8),
+    pos_out: *std.ArrayList(?FlatPos),
+    row_index: usize,
+    plain: []const u8,
+) error{OutOfMemory}!void {
+    const cleaned = cleanExcerptLine(plain);
+    if (cleaned.len == 0) {
+        if (text_out.items.len > 0 and text_out.items[text_out.items.len - 1] != '\n') {
+            try text_out.append(allocator, '\n');
+            try pos_out.append(allocator, null);
+        }
+        return;
+    }
+
+    if (text_out.items.len > 0 and text_out.items[text_out.items.len - 1] != '\n') {
+        try text_out.append(allocator, ' ');
+        try pos_out.append(allocator, null);
+    }
+
+    const clean_offset = @intFromPtr(cleaned.ptr) - @intFromPtr(plain.ptr);
+    var col = codeshape.displayWidth(plain[0..clean_offset]);
+    var i: usize = 0;
+    while (i < cleaned.len) {
+        const g = codeshape.nextGrapheme(cleaned, i);
+        const end = i + g.len;
+        const pos = FlatPos{
+            .row = row_index,
+            .start_col = col,
+            .end_col = if (g.width > 0) col + g.width - 1 else col,
+        };
+        try text_out.appendSlice(allocator, cleaned[i..end]);
+        try pos_out.appendNTimes(allocator, pos, g.len);
+        col += g.width;
+        i = end;
+    }
+}
 
 pub const ColumnRange = struct {
     start_col: usize,
@@ -112,9 +245,9 @@ pub fn extractVisibleColumns(
     var index: usize = 0;
     var col: usize = 0;
     while (index < plain_row.len and col < end_col) {
-        const step = codeshape.utf8SequenceLen(plain_row[index]);
-        const next = @min(index + step, plain_row.len);
-        const width = codeshape.displayWidth(plain_row[index..next]);
+        const grapheme = codeshape.nextGrapheme(plain_row, index);
+        const next = index + grapheme.len;
+        const width = grapheme.width;
         if (col + width > start_col and col < end_col) {
             try out.appendSlice(allocator, plain_row[index..next]);
         }
@@ -166,15 +299,15 @@ pub fn applyBackgroundRange(
             continue;
         }
 
-        if (!active and col >= range.start_col and col < range.end_col) {
+        const grapheme = codeshape.nextGrapheme(styled_row, index);
+        const next = index + grapheme.len;
+        const glyph = styled_row[index..next];
+        const width = grapheme.width;
+
+        if (!active and col + width > range.start_col and col < range.end_col) {
             try out.appendSlice(allocator, bg_code);
             active = true;
         }
-
-        const step = codeshape.utf8SequenceLen(styled_row[index]);
-        const next = @min(index + step, styled_row.len);
-        const glyph = styled_row[index..next];
-        const width = codeshape.displayWidth(glyph);
 
         try out.appendSlice(allocator, glyph);
         col += width;
@@ -325,21 +458,74 @@ pub fn composeEntryWithAnnotations(
 
     if (entry_annotations.len == 0) return rows.toOwnedSlice(allocator);
 
+    var flat_text: std.ArrayList(u8) = .empty;
+    defer flat_text.deinit(allocator);
+    var flat_pos: std.ArrayList(?FlatPos) = .empty;
+    defer flat_pos.deinit(allocator);
+    for (rows.items, 0..) |row, row_index| {
+        try appendRowToFlatMap(allocator, &flat_text, &flat_pos, row_index, row.plain);
+    }
+    const flat_map = EntryFlatMap{
+        .text = flat_text.items,
+        .pos = flat_pos.items,
+    };
+
     const anchor_rows = try allocator.alloc(usize, entry_annotations.len);
     defer allocator.free(anchor_rows);
 
     for (entry_annotations, 0..) |annotation, ann_index| {
         var found_row: usize = 0;
-        for (rows.items, 0..) |*row, row_index| {
-            if (findQuoteRange(row.plain, annotation.quote)) |range| {
-                found_row = row_index;
-                if (color) {
-                    const bg = if (annotation.submitted) submitted_annotation_bg else pending_annotation_bg;
-                    const updated = try applyBackgroundRange(allocator, row.text, range, bg);
-                    allocator.free(row.text);
-                    row.text = updated;
+        const bg = if (annotation.submitted) submitted_annotation_bg else pending_annotation_bg;
+        if (flat_map.findNthMatch(annotation.quote, annotation.occurrence) orelse flat_map.findNthMatch(annotation.quote, 0)) |match_start| {
+            const match_end = match_start + annotation.quote.len;
+            var current_row: ?usize = null;
+            var row_start_col: usize = 0;
+            var row_end_col: usize = 0;
+            var first_row_set = false;
+            var idx = match_start;
+            while (idx < match_end) : (idx += 1) {
+                const p = flat_map.pos[idx] orelse continue;
+                if (!first_row_set) {
+                    found_row = p.row;
+                    first_row_set = true;
                 }
-                break;
+                if (current_row) |r| {
+                    if (r == p.row) {
+                        row_end_col = @max(row_end_col, p.end_col + 1);
+                    } else {
+                        if (color) {
+                            const updated = try applyBackgroundRange(allocator, rows.items[r].text, .{ .start_col = row_start_col, .end_col = row_end_col }, bg);
+                            allocator.free(rows.items[r].text);
+                            rows.items[r].text = updated;
+                        }
+                        current_row = p.row;
+                        row_start_col = p.start_col;
+                        row_end_col = p.end_col + 1;
+                    }
+                } else {
+                    current_row = p.row;
+                    row_start_col = p.start_col;
+                    row_end_col = p.end_col + 1;
+                }
+            }
+            if (current_row) |r| {
+                if (color) {
+                    const updated = try applyBackgroundRange(allocator, rows.items[r].text, .{ .start_col = row_start_col, .end_col = row_end_col }, bg);
+                    allocator.free(rows.items[r].text);
+                    rows.items[r].text = updated;
+                }
+            }
+        } else {
+            for (rows.items, 0..) |*row, row_index| {
+                if (findQuoteRange(row.plain, annotation.quote)) |range| {
+                    found_row = row_index;
+                    if (color) {
+                        const updated = try applyBackgroundRange(allocator, row.text, range, bg);
+                        allocator.free(row.text);
+                        row.text = updated;
+                    }
+                    break;
+                }
             }
         }
         anchor_rows[ann_index] = found_row;
@@ -402,7 +588,13 @@ pub fn formatReviewPrompt(
         if (count > 0) try out.appendSlice(allocator, "\n\n");
         try out.appendSlice(allocator, "Regarding \"");
         try out.appendSlice(allocator, annotation.quote);
-        try out.appendSlice(allocator, "\":\n");
+        if (annotation.context) |ctx| {
+            try out.appendSlice(allocator, "\" (in \"");
+            try out.appendSlice(allocator, ctx);
+            try out.appendSlice(allocator, "\"):\n");
+        } else {
+            try out.appendSlice(allocator, "\":\n");
+        }
         try out.appendSlice(allocator, annotation.note);
         count += 1;
     }
@@ -508,4 +700,54 @@ test "formats batched pending annotations and optional summary into a single rev
         \\please revise both
     ;
     try std.testing.expectEqualStrings(expected, prompt);
+}
+
+test "extractVisibleColumns and applyBackgroundRange preserve ZWJ emoji width and combining marks" {
+    const allocator = std.testing.allocator;
+    const row = "Beta branch: 👨‍👩‍👧 retry cafe\u{0301} before replay.";
+
+    const extracted = try extractVisibleColumns(allocator, row, 16, 26);
+    defer allocator.free(extracted);
+    try std.testing.expectEqualStrings("retry cafe\u{0301}", extracted);
+
+    const highlighted = try applyBackgroundRange(allocator, row, .{ .start_col = 16, .end_col = 26 }, active_selection_bg);
+    defer allocator.free(highlighted);
+    try std.testing.expectEqualStrings(
+        "Beta branch: 👨‍👩‍👧 " ++ active_selection_bg ++ "retry cafe\u{0301}" ++ default_bg ++ " before replay.",
+        highlighted,
+    );
+}
+
+test "composeEntryWithAnnotations highlights and anchors the selected occurrence when a phrase repeats" {
+    const allocator = std.testing.allocator;
+    const styled_rows = [_][]const u8{
+        "Alpha branch: 👨‍👩‍👧 retry cafe\u{0301} before flush.",
+        "",
+        "Beta branch: 👨‍👩‍👧 retry cafe\u{0301} before replay.",
+    };
+    const notes = [_]Annotation{
+        .{
+            .id = 1,
+            .entry_index = 0,
+            .quote = @constCast("retry cafe\u{0301}"),
+            .note = @constCast("use exponential backoff"),
+            .occurrence = 1,
+            .context = @constCast("Beta branch: 👨‍👩‍👧 retry cafe\u{0301} before replay."),
+        },
+    };
+
+    const composed = try composeEntryWithAnnotations(allocator, &styled_rows, &notes, 110, true);
+    defer {
+        for (composed) |row| {
+            allocator.free(row.text);
+            allocator.free(row.plain);
+        }
+        allocator.free(composed);
+    }
+
+    try std.testing.expect(std.mem.indexOf(u8, composed[0].text, pending_annotation_bg) == null);
+    try std.testing.expect(std.mem.indexOf(u8, composed[0].text, "use exponential backoff") == null);
+    try std.testing.expect(std.mem.indexOf(u8, composed[2].text, pending_annotation_bg ++ "retry cafe\u{0301}" ++ default_bg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, composed[2].text, "¹") != null);
+    try std.testing.expect(std.mem.indexOf(u8, composed[2].text, "use exponential backoff") != null);
 }

@@ -918,28 +918,78 @@ test "scanDisplayRow computes display width and unclosed OSC 8 state in one pass
     try std.testing.expect(!s3.unclosed_osc8);
 }
 
-test "CachedRow grows to powers of two and retains buffers across shrink-and-regrow resizes" {
+test "Screen performs zero steady-state repaint allocations and renders exact frames across shrink and regrow" {
     const allocator = std.testing.allocator;
-    var row = CachedRow{};
-    defer row.deinit(allocator);
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
 
-    try row.store(allocator, "short");
-    try std.testing.expectEqual(@as(usize, 64), row.bytes.capacity);
+    for (0..26) |i| {
+        const msg = try std.fmt.allocPrint(allocator, "entry-{d:0>2}: steady repaint line", .{i});
+        defer allocator.free(msg);
+        try app.appendEntry(.literal, msg);
+    }
+    app.setBusy(true);
 
-    var buf: [90]u8 = undefined;
-    @memset(&buf, 'a');
-    try row.store(allocator, &buf);
-    try std.testing.expectEqual(@as(usize, 128), row.bytes.capacity);
-
-    var screen = Screen.init(allocator);
+    var counting = std.testing.FailingAllocator.init(allocator, .{});
+    var screen = Screen.init(counting.allocator());
     defer screen.deinit();
-    try screen.syncRowCapacity(30);
-    try screen.cached_rows.items[25].store(allocator, "kept");
-    const cap_before = screen.cached_rows.items[25].bytes.capacity;
 
-    try screen.syncRowCapacity(10);
-    try std.testing.expect(!screen.cached_rows.items[25].valid);
-    try std.testing.expectEqual(cap_before, screen.cached_rows.items[25].bytes.capacity);
+    const large = Window{ .rows = 24, .cols = 60 };
+    const small = Window{ .rows = 10, .cols = 60 };
+
+    _ = app.addPendingSlice("draft");
+    _ = try screen.renderFrame(&app, large);
+    _ = app.scrollBy(large, -4);
+    _ = try screen.renderFrame(&app, large);
+    _ = app.scrollBy(large, 4);
+    _ = try screen.renderFrame(&app, large);
+
+    const allocs_after_warmup = counting.alloc_index;
+
+    app.advanceSpinner();
+    _ = try screen.renderFrame(&app, large);
+    app.addPendingByte('!');
+    _ = try screen.renderFrame(&app, large);
+    app.backspace();
+    _ = try screen.renderFrame(&app, large);
+    _ = app.scrollBy(large, -2);
+    _ = try screen.renderFrame(&app, large);
+    _ = app.scrollBy(large, 2);
+    _ = try screen.renderFrame(&app, large);
+    try std.testing.expectEqual(allocs_after_warmup, counting.alloc_index);
+
+    screen.invalidate();
+    const small_frame = try allocator.dupe(u8, try screen.renderFrame(&app, small));
+    defer allocator.free(small_frame);
+
+    const allocs_after_shrink = counting.alloc_index;
+
+    screen.invalidate();
+    const regrown_frame = try allocator.dupe(u8, try screen.renderFrame(&app, large));
+    defer allocator.free(regrown_frame);
+
+    try std.testing.expectEqual(allocs_after_shrink, counting.alloc_index);
+
+    screen.invalidate();
+    _ = try screen.renderFrame(&app, small);
+    screen.invalidate();
+    const second_regrown = try allocator.dupe(u8, try screen.renderFrame(&app, large));
+    defer allocator.free(second_regrown);
+    try std.testing.expectEqual(allocs_after_shrink, counting.alloc_index);
+    try std.testing.expectEqualStrings(regrown_frame, second_regrown);
+
+    var ref_small = Screen.init(allocator);
+    defer ref_small.deinit();
+    const expected_small = try ref_small.renderFrame(&app, small);
+    try std.testing.expectEqualStrings(expected_small, small_frame);
+
+    var ref_large = Screen.init(allocator);
+    defer ref_large.deinit();
+    const expected_large = try ref_large.renderFrame(&app, large);
+    try std.testing.expectEqualStrings(expected_large, regrown_frame);
+    try std.testing.expect(std.mem.indexOf(u8, regrown_frame, "entry-25: steady repaint line") != null);
+    try std.testing.expect(std.mem.indexOf(u8, regrown_frame, "> draft") != null);
 }
 
 test "appendClippedAnsi clips on whole grapheme boundaries without splitting ZWJ emoji, skin tones, flags, or combining marks" {

@@ -399,12 +399,25 @@ pub const App = struct {
     };
     const compact_header = "Simplex";
 
+    const SelectionAnchor = struct {
+        entry_index: usize,
+        quote: []u8,
+        occurrence: usize,
+        context: ?[]u8 = null,
+
+        fn deinit(self: SelectionAnchor, allocator: std.mem.Allocator) void {
+            allocator.free(self.quote);
+            if (self.context) |ctx| allocator.free(ctx);
+        }
+    };
+
     allocator: std.mem.Allocator,
     separator: [separator_buffer_capacity]u8 = undefined,
     entries: std.ArrayList(Entry) = .empty,
     annotations: std.ArrayList(Annotation) = .empty,
     next_annotation_id: usize = 1,
     selection: ?DragSelection = null,
+    selection_anchor: ?SelectionAnchor = null,
     rendered_rows: std.ArrayList(RenderedRow) = .empty,
     rendered_width: usize = 0,
     rendered_prose_measure: ?usize = null,
@@ -494,6 +507,7 @@ pub const App = struct {
             annotation.deinit(self.allocator);
         }
         self.annotations.deinit(self.allocator);
+        self.clearSelectionAnchor();
         self.clearRenderedRows();
         self.rendered_rows.deinit(self.allocator);
         self.rendered_links.deinit(self.allocator);
@@ -660,7 +674,7 @@ pub const App = struct {
         if (self.show_tools != show) {
             const anchor = self.captureLastViewportAnchor();
             self.show_tools = show;
-            self.selection = null;
+            self.resetSelection();
             self.last_tool_tick_sec = null;
             self.needs_full_layout = true;
             self.version += 1;
@@ -1070,9 +1084,21 @@ pub const App = struct {
         return !sel.isCollapsed();
     }
 
-    pub fn clearSelection(self: *App) bool {
-        if (self.selection == null) return false;
+    fn clearSelectionAnchor(self: *App) void {
+        if (self.selection_anchor) |anchor| {
+            anchor.deinit(self.allocator);
+            self.selection_anchor = null;
+        }
+    }
+
+    fn resetSelection(self: *App) void {
         self.selection = null;
+        self.clearSelectionAnchor();
+    }
+
+    pub fn clearSelection(self: *App) bool {
+        if (self.selection == null and self.selection_anchor == null) return false;
+        self.resetSelection();
         return true;
     }
 
@@ -1285,6 +1311,7 @@ pub const App = struct {
                 const clamped_col = @min(chat_col, plain_cols - 1);
 
                 _ = self.dismissSlashMenu();
+                self.clearSelectionAnchor();
                 self.selection = .{
                     .entry_index = entry_index,
                     .anchor_row = rendered_index,
@@ -1334,17 +1361,20 @@ pub const App = struct {
                         selection_changed = true;
 
                         if (sel.isCollapsed()) {
-                            self.selection = null;
+                            self.resetSelection();
                         } else {
                             collapsed_or_none = false;
                             const excerpt = self.extractSelectedExcerpt(self.allocator) catch null;
                             if (excerpt) |text| {
                                 defer self.allocator.free(text);
                                 if (text.len == 0) {
-                                    self.selection = null;
+                                    self.resetSelection();
+                                } else {
+                                    self.clearSelectionAnchor();
+                                    self.selection_anchor = self.captureSelectionAnchor(sel, text) catch null;
                                 }
                             } else {
-                                self.selection = null;
+                                self.resetSelection();
                             }
                         }
                     }
@@ -1384,11 +1414,60 @@ pub const App = struct {
         const note_text = std.mem.trim(u8, expanded_note, " \t\r\n");
         if (note_text.len == 0) return false;
 
-        const quote = (try self.extractSelectedExcerpt(self.allocator)) orelse return false;
+        const layout_fresh = self.rendered_version == self.version and !self.needs_full_layout;
+        const quote = if (!layout_fresh and self.selection_anchor != null)
+            try self.allocator.dupe(u8, self.selection_anchor.?.quote)
+        else
+            (try self.extractSelectedExcerpt(self.allocator)) orelse return false;
         errdefer self.allocator.free(quote);
         if (quote.len == 0) {
             self.allocator.free(quote);
             return false;
+        }
+
+        var occurrence: usize = 0;
+        var owned_context: ?[]u8 = null;
+        errdefer if (owned_context) |ctx| self.allocator.free(ctx);
+
+        if (layout_fresh) {
+            const map = try self.buildEntryFlatMap(self.allocator, sel.entry_index);
+            defer map.deinit(self.allocator);
+            const total_matches = map.countMatches(quote);
+            if (self.selection_anchor) |anchor| {
+                occurrence = anchor.occurrence;
+                if (total_matches > 1 or occurrence > 0) {
+                    if (map.findNthMatch(quote, occurrence)) |match_start| {
+                        const ctx_slice = map.contextSlice(match_start, match_start + quote.len);
+                        if (ctx_slice.len > quote.len) {
+                            owned_context = try self.allocator.dupe(u8, ctx_slice);
+                        }
+                    } else if (anchor.context) |ctx| {
+                        owned_context = try self.allocator.dupe(u8, ctx);
+                    }
+                }
+            } else if (self.selectionFlatBounds(map, sel)) |span| {
+                occurrence = map.countMatchesBefore(quote, span.start);
+                if (total_matches > 1 or occurrence > 0) {
+                    const ctx_slice = map.contextSlice(span.start, span.end);
+                    if (ctx_slice.len > quote.len) {
+                        owned_context = try self.allocator.dupe(u8, ctx_slice);
+                    }
+                }
+            }
+        } else if (self.selection_anchor) |anchor| {
+            occurrence = anchor.occurrence;
+            const entry_text = if (anchor.entry_index < self.entries.items.len) self.entries.items[anchor.entry_index].text else "";
+            var raw_count: usize = 0;
+            var pos: usize = 0;
+            while (std.mem.indexOfPos(u8, entry_text, pos, quote)) |found| {
+                raw_count += 1;
+                pos = found + 1;
+            }
+            if (raw_count > 1 or occurrence > 0) {
+                if (anchor.context) |ctx| {
+                    owned_context = try self.allocator.dupe(u8, ctx);
+                }
+            }
         }
 
         const owned_note = try self.allocator.dupe(u8, note_text);
@@ -1399,10 +1478,12 @@ pub const App = struct {
             .entry_index = sel.entry_index,
             .quote = quote,
             .note = owned_note,
+            .occurrence = occurrence,
+            .context = owned_context,
             .submitted = false,
         });
         self.next_annotation_id += 1;
-        self.selection = null;
+        self.resetSelection();
         self.clearPending();
         const anchor = self.captureLastViewportAnchor();
         self.needs_full_layout = true;
@@ -1422,11 +1503,135 @@ pub const App = struct {
         for (self.annotations.items) |*annotation| {
             if (!annotation.submitted) annotation.submitted = true;
         }
-        self.selection = null;
+        self.resetSelection();
         self.clearPending();
         self.needs_full_layout = true;
         self.version += 1;
         return prompt;
+    }
+
+    fn buildEntryFlatMap(
+        self: *const App,
+        allocator: std.mem.Allocator,
+        entry_index: usize,
+    ) error{OutOfMemory}!annotations_mod.EntryFlatMap {
+        var text: std.ArrayList(u8) = .empty;
+        errdefer text.deinit(allocator);
+        var pos: std.ArrayList(?annotations_mod.FlatPos) = .empty;
+        errdefer pos.deinit(allocator);
+
+        for (self.rendered_rows.items, 0..) |*row, row_index| {
+            if (row.entry_index != entry_index) continue;
+            try annotations_mod.appendRowToFlatMap(allocator, &text, &pos, row_index, row.plain);
+        }
+
+        return .{
+            .text = try text.toOwnedSlice(allocator),
+            .pos = try pos.toOwnedSlice(allocator),
+        };
+    }
+
+    fn selectionFlatBounds(
+        self: *const App,
+        map: annotations_mod.EntryFlatMap,
+        sel: DragSelection,
+    ) ?struct { start: usize, end: usize } {
+        var sel_start: ?usize = null;
+        var sel_end: usize = 0;
+
+        for (map.pos, 0..) |maybe_pos, idx| {
+            const p = maybe_pos orelse continue;
+            if (p.row >= self.rendered_rows.items.len) continue;
+            const plain_cols = displayWidth(self.rendered_rows.items[p.row].plain);
+            const range = sel.rangeForRow(p.row, plain_cols) orelse continue;
+            if (p.end_col >= range.start_col and p.start_col < range.end_col) {
+                if (sel_start == null) sel_start = idx;
+                sel_end = idx + 1;
+            }
+        }
+
+        var start = sel_start orelse return null;
+        var end = sel_end;
+        while (start < end and (map.text[start] == ' ' or map.text[start] == '\t' or map.text[start] == '\n')) : (start += 1) {}
+        while (end > start and (map.text[end - 1] == ' ' or map.text[end - 1] == '\t' or map.text[end - 1] == '\n')) : (end -= 1) {}
+        if (start >= end) return null;
+        return .{ .start = start, .end = end };
+    }
+
+    fn captureSelectionAnchor(
+        self: *const App,
+        sel: DragSelection,
+        quote: []const u8,
+    ) error{OutOfMemory}!?SelectionAnchor {
+        if (sel.isCollapsed() or quote.len == 0) return null;
+        const map = try self.buildEntryFlatMap(self.allocator, sel.entry_index);
+        defer map.deinit(self.allocator);
+
+        const span = self.selectionFlatBounds(map, sel) orelse return null;
+        const occurrence = map.countMatchesBefore(quote, span.start);
+        const ctx_slice = map.contextSlice(span.start, span.end);
+
+        const owned_quote = try self.allocator.dupe(u8, quote);
+        errdefer self.allocator.free(owned_quote);
+
+        const owned_ctx: ?[]u8 = if (ctx_slice.len > quote.len)
+            try self.allocator.dupe(u8, ctx_slice)
+        else
+            null;
+
+        return .{
+            .entry_index = sel.entry_index,
+            .quote = owned_quote,
+            .occurrence = occurrence,
+            .context = owned_ctx,
+        };
+    }
+
+    fn reanchorSelection(self: *App) error{OutOfMemory}!void {
+        const sel = self.selection orelse return;
+        if (sel.dragging) return;
+        const anchor = self.selection_anchor orelse return;
+        if (anchor.entry_index >= self.entries.items.len) {
+            self.resetSelection();
+            return;
+        }
+
+        const map = try self.buildEntryFlatMap(self.allocator, anchor.entry_index);
+        defer map.deinit(self.allocator);
+
+        const match_start = map.findNthMatch(anchor.quote, anchor.occurrence) orelse {
+            self.resetSelection();
+            return;
+        };
+        const match_end = match_start + anchor.quote.len;
+
+        var first_pos: ?annotations_mod.FlatPos = null;
+        var last_pos: ?annotations_mod.FlatPos = null;
+        var idx = match_start;
+        while (idx < match_end) : (idx += 1) {
+            if (map.pos[idx]) |p| {
+                if (first_pos == null) first_pos = p;
+                last_pos = p;
+            }
+        }
+
+        const start_p = first_pos orelse {
+            self.resetSelection();
+            return;
+        };
+        const end_p = last_pos orelse {
+            self.resetSelection();
+            return;
+        };
+
+        self.selection = .{
+            .entry_index = anchor.entry_index,
+            .anchor_row = start_p.row,
+            .anchor_col = start_p.start_col,
+            .focus_row = end_p.row,
+            .focus_col = end_p.end_col,
+            .dragging = false,
+        };
     }
 
     fn extractSelectedExcerpt(self: *const App, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
@@ -1486,7 +1691,11 @@ pub const App = struct {
         self.invalidatePendingFilePress();
         if (full_rebuild) {
             if (self.rendered_width != safe_width or measure_changed) {
-                self.selection = null;
+                if (self.selection) |sel| {
+                    if (sel.dragging or self.selection_anchor == null) {
+                        self.resetSelection();
+                    }
+                }
             }
             self.clearRenderedRows();
             self.rendered_entry_count = 0;
@@ -1749,6 +1958,7 @@ pub const App = struct {
             }
             if (!still_present) self.focused_file_link = null;
         }
+        try self.reanchorSelection();
         self.rendered_entry_count = self.entries.items.len;
         self.rendered_width = safe_width;
         self.rendered_version = self.version;
@@ -3505,7 +3715,7 @@ pub const App = struct {
         }
         self.annotations.clearRetainingCapacity();
         self.next_annotation_id = 1;
-        self.selection = null;
+        self.resetSelection();
         self.last_tool_tick_sec = null;
         self.clearRenderedRows();
         self.rendered_entry_count = 0;
