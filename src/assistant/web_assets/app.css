@@ -3040,7 +3040,8 @@ input:focus-visible,
     top: 0;
     left: 0;
     bottom: 0;
-    width: min(82vw, 280px);
+    width: min(86vw, 360px);
+    max-width: calc(100vw - 44px);
     min-width: 0;
     margin-left: 0 !important;
     transform: translateX(-100%);
