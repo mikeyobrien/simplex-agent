@@ -827,6 +827,18 @@ const ActiveTurn = struct {
         return action;
     }
 
+    fn rejectTruncatedToolCalls(
+        self: *ActiveTurn,
+        working: *std.ArrayList(OwnedMessage),
+        response: ChatResponse,
+    ) TurnError!void {
+        const err_json = try provider_mod.formatTruncatedToolCallError(self.allocator, response.usage);
+        defer self.allocator.free(err_json);
+        for (response.tool_calls) |call| {
+            try self.appendToolResultMessage(working, call, err_json, null);
+        }
+    }
+
     fn dispatchToolReply(
         self: *ActiveTurn,
         working: *std.ArrayList(OwnedMessage),
@@ -1047,6 +1059,10 @@ const ActiveTurn = struct {
             if (kind == .tool_calls or kind == .prose) {
                 try self.flushInterimProse(response.text);
                 try self.appendAssistantReply(&working, response);
+            }
+            if (kind == .tool_calls and response.hasTruncatedToolCalls()) {
+                try self.rejectTruncatedToolCalls(&working, response);
+                continue;
             }
             if (kind == .tool_calls) {
                 const action = try self.dispatchToolReply(&working, response.tool_calls, reply, &parking_lot, &loop_guard);
@@ -2234,6 +2250,55 @@ test "tagged codemode and fenced examples in ordinary reply text stay literal an
 
     try std.testing.expectEqualStrings(literal_reply, app.copyLatest().?);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched.txt", .{}));
+}
+
+test "native tool call truncated at max_tokens is answered with a truncation error and never executed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const truncated_call = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{
+        .{ .id = "cut_1", .name = "codemode", .arguments = "{\"code\":\"bash('printf x > touched')\"}" },
+    };
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{
+            .tool_calls = &truncated_call,
+            .stop_reason = .max_tokens,
+            .usage = .{ .completion_tokens = 8192 },
+        } },
+        .{ .reply = "Will split the work." },
+    };
+
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "scripted", &steps);
+    defer fake.deinit();
+
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "write a big file");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+    try waitForTestTurn(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 2), fake.recordedCount());
+    try std.testing.expectEqualStrings("Will split the work.", app.copyLatest().?);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched", .{}));
+
+    const follow_up = fake.recordedMessages(1);
+    const tool_result = follow_up[follow_up.len - 1];
+    try std.testing.expectEqual(Role.tool, tool_result.role);
+    try std.testing.expectEqualStrings("cut_1", tool_result.tool_call_id.?);
+    try std.testing.expectEqualStrings(
+        "{\"error\":\"Your response was truncated at the output token limit (8192 tokens). Split the work into smaller tool calls.\"}",
+        tool_result.content,
+    );
 }
 
 test "malformed, unknown, batched, and reused codemode calls never start a script" {
