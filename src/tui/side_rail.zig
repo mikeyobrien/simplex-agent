@@ -30,8 +30,7 @@ pub const Mode = enum { hidden, compact, wide };
 pub const Group = enum { needs_you, active, recent };
 pub const FooterAction = enum { open_work, hide_rail };
 
-pub const HeaderContext = struct {
-    space_label: []const u8 = "Work",
+pub const Context = struct {
     work_roots: []const []const u8 = &.{},
     selected: ?u64 = null,
 };
@@ -95,7 +94,6 @@ pub const State = struct {
 pub const Row = union(enum) {
     empty,
     all_clear,
-    header: struct { title: []const u8, active_count: usize, space_count: usize = 1 },
     assistant,
     rule,
     section: struct { group: Group, count: usize },
@@ -127,9 +125,9 @@ pub const View = struct {
     entries: []const WorkEntry,
     needs: usize,
     active_end: usize,
-    header: HeaderContext,
+    context: Context,
 
-    pub fn init(mode: Mode, rows: usize, projection: ?store.WorkProjection, header: HeaderContext) View {
+    pub fn init(mode: Mode, rows: usize, projection: ?store.WorkProjection, context: Context) View {
         const entries = if (projection) |work| work.entries else &.{};
         const needs = if (projection) |work| work.need_you else 0;
         const active_end = needs + if (projection) |work| work.ambient else 0;
@@ -139,16 +137,12 @@ pub const View = struct {
             .entries = entries,
             .needs = needs,
             .active_end = active_end,
-            .header = header,
+            .context = context,
         };
     }
 
     fn bodyStart(self: View) usize {
-        if (self.rows >= 6) return 4;
-        if (self.rows >= 5) return 3;
-        if (self.rows >= 4) return 2;
-        if (self.rows >= 3) return 1;
-        return self.rows;
+        return if (self.rows >= 4) 2 else 1;
     }
 
     fn footerRow(self: View) usize {
@@ -191,11 +185,11 @@ pub const View = struct {
         if (active.len > 0) {
             if (emitted_section and scan.emit(.empty)) return scan;
             if (scan.emit(.{ .section = .{ .group = .active, .count = active.len } })) return scan;
-            if (self.header.work_roots.len > 1) {
-                for (self.header.work_roots) |root| {
+            if (self.context.work_roots.len > 1) {
+                for (self.context.work_roots) |root| {
                     const count = countRoot(active, root);
                     if (count == 0) continue;
-                    const label = delegation_ui.repoLabel(root, self.header.work_roots);
+                    const label = delegation_ui.repoLabel(root, self.context.work_roots);
                     if (scan.emit(.{ .folder = .{ .label = label, .count = count } })) return scan;
                     for (active) |entry| {
                         if (!std.mem.eql(u8, entry.target_root, root)) continue;
@@ -203,7 +197,7 @@ pub const View = struct {
                     }
                 }
                 for (active) |entry| {
-                    if (containsRoot(self.header.work_roots, entry.target_root)) continue;
+                    if (containsRoot(self.context.work_roots, entry.target_root)) continue;
                     if (emitActiveJob(&scan, entry, selected, false)) return scan;
                 }
             } else {
@@ -230,24 +224,12 @@ pub const View = struct {
 
     pub fn rowAt(self: View, state: State, row: usize) Row {
         if (row >= self.rows or self.mode == .hidden) return .empty;
-        if (row == 0) return .{ .header = .{
-            .title = self.header.space_label,
-            .active_count = self.active_end,
-            .space_count = @max(@as(usize, 1), self.header.work_roots.len),
-        } };
+        if (row == 0) return .assistant;
         if (row == self.footerRow()) return .footer;
-        if (self.rows >= 6) {
-            if (row == 1 or row == 3) return .rule;
-            if (row == 2) return .assistant;
-        } else if (self.rows == 5) {
-            if (row == 1) return .assistant;
-            if (row == 2) return .rule;
-        } else if (self.rows >= 4 and row == 1) {
-            return .rule;
-        }
+        if (self.rows >= 4 and row == 1) return .rule;
         const body_start = self.bodyStart();
         if (row < body_start) return .empty;
-        const selected = state.selected orelse self.header.selected;
+        const selected = state.selected orelse self.context.selected;
         const max_top = self.scanBody(selected, null).index -| self.bodyRows();
         const top = @min(state.scroll_top, max_top);
         return self.scanBody(selected, top + (row - body_start)).found;
@@ -255,7 +237,7 @@ pub const View = struct {
 
     pub fn scroll(self: View, state: *State, row: usize, delta: isize) bool {
         if (row >= self.rows or self.mode == .hidden) return false;
-        const selected = state.selected orelse self.header.selected;
+        const selected = state.selected orelse self.context.selected;
         const max_top = self.scanBody(selected, null).index -| self.bodyRows();
         return shift(&state.scroll_top, max_top, delta);
     }
@@ -524,26 +506,6 @@ pub fn renderRow(allocator: Allocator, row: Row, cols: usize, selected: ?u64, co
             }
             return out.items;
         },
-        .header => |header| {
-            const label = if (header.space_count > 1 and cols >= wide_width_min)
-                try std.fmt.allocPrint(allocator, "Work · {d} spaces", .{header.space_count})
-            else
-                try singleLine(allocator, header.title);
-            const count = if (header.active_count > 0)
-                try std.fmt.allocPrint(allocator, "{d}", .{header.active_count})
-            else
-                "";
-            return renderTwoCol(
-                allocator,
-                inner_cols,
-                " ",
-                "",
-                label,
-                if (color) pal.bold else "",
-                count,
-                if (color) dim else "",
-            );
-        },
         .section => |section| {
             const label = switch (section.group) {
                 .needs_you => "NEEDS YOU",
@@ -791,7 +753,7 @@ test "active rows stay calm 1-line, suppress raw shell noise, and expand only fo
     defer arena.deinit();
     const tmp = arena.allocator();
 
-    const view = View.init(.wide, 24, projection, .{ .space_label = "simple-agent" });
+    const view = View.init(.wide, 24, projection, .{});
     const state: State = .{};
     var saw_barrier_glyph = false;
     var saw_needs_you_detail = false;
@@ -811,7 +773,7 @@ test "active rows stay calm 1-line, suppress raw shell noise, and expand only fo
     try std.testing.expect(saw_needs_you_detail);
 
     const sel_state: State = .{ .selected = active.numeric_id };
-    const sel_view = View.init(.wide, 24, projection, .{ .space_label = "simple-agent", .selected = active.numeric_id });
+    const sel_view = View.init(.wide, 24, projection, .{ .selected = active.numeric_id });
     var saw_selected_bar = false;
     var saw_clean_selected_detail = false;
     for (0..24) |r| {
@@ -852,23 +814,34 @@ test "flowing layout places RECENT directly after ACTIVE without dead void and s
     var projection = try work_store.workProjection();
     defer projection.deinit();
 
-    const view = View.init(.wide, 24, projection, .{ .space_label = "assistant" });
+    const view = View.init(.wide, 24, projection, .{});
     const state: State = .{};
-    try std.testing.expect(view.rowAt(state, 0) == .header);
-    try std.testing.expectEqualStrings("assistant", view.rowAt(state, 0).header.title);
+    try std.testing.expect(view.rowAt(state, 0) == .assistant);
     try std.testing.expect(view.rowAt(state, 1) == .rule);
-    try std.testing.expect(view.rowAt(state, 2) == .assistant);
-    try std.testing.expect(view.rowAt(state, 3) == .rule);
-    try std.testing.expectEqual(Group.active, view.rowAt(state, 4).section.group);
-    try std.testing.expect(view.rowAt(state, 7) == .empty);
-    try std.testing.expectEqual(Group.recent, view.rowAt(state, 8).section.group);
-    try std.testing.expectEqual(@as(usize, 5), view.rowAt(state, 8).section.count);
+    try std.testing.expectEqual(Group.active, view.rowAt(state, 2).section.group);
+    try std.testing.expect(view.rowAt(state, 5) == .empty);
+    try std.testing.expectEqual(Group.recent, view.rowAt(state, 6).section.group);
+    try std.testing.expectEqual(@as(usize, 5), view.rowAt(state, 6).section.count);
     try std.testing.expect(view.rowAt(state, 23) == .footer);
+
+    const tight_view = View.init(.wide, 3, projection, .{});
+    try std.testing.expect(tight_view.rowAt(state, 0) == .assistant);
+    try std.testing.expectEqual(Group.active, tight_view.rowAt(state, 1).section.group);
+    try std.testing.expect(tight_view.rowAt(state, 2) == .footer);
+
+    const min_rule_view = View.init(.wide, 4, projection, .{});
+    try std.testing.expect(min_rule_view.rowAt(state, 0) == .assistant);
+    try std.testing.expect(min_rule_view.rowAt(state, 1) == .rule);
+    try std.testing.expectEqual(Group.active, min_rule_view.rowAt(state, 2).section.group);
+    try std.testing.expect(min_rule_view.rowAt(state, 3) == .footer);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const tmp = arena.allocator();
-    const compact_view = View.init(.compact, 8, projection, .{ .space_label = "assistant" });
+    const compact_view = View.init(.compact, 8, projection, .{});
+    try std.testing.expect(compact_view.rowAt(state, 0) == .assistant);
+    try std.testing.expect(compact_view.rowAt(state, 1) == .rule);
+    try std.testing.expect(compact_view.rowAt(state, 2) == .job);
     var scroll_state: State = .{};
     for (0..8) |r| {
         const line = try renderRow(tmp, compact_view.rowAt(scroll_state, r), 21, null, false, 100_000);
@@ -911,30 +884,30 @@ test "multi-space active jobs group under repoLabel folders and show #id · age 
     const roots = try delegation_ui.buildProjectRoots(allocator, projection);
     defer allocator.free(roots);
 
-    const view = View.init(.wide, 20, projection, .{ .space_label = "assistant", .work_roots = roots });
+    const view = View.init(.wide, 20, projection, .{ .work_roots = roots });
     const state: State = .{};
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const tmp = arena.allocator();
 
-    const header_line = try renderRow(tmp, view.rowAt(state, 0), 42, null, false, 130_000);
-    try std.testing.expect(std.mem.indexOf(u8, header_line, "Work · 2 spaces") != null);
-    try std.testing.expect(codeshape.displayWidth(header_line) <= 41);
-
-    const main_line = try renderRow(tmp, view.rowAt(state, 2), 42, null, false, 130_000);
+    try std.testing.expect(view.rowAt(state, 0) == .assistant);
+    try std.testing.expect(view.rowAt(state, 1) == .rule);
+    const main_line = try renderRow(tmp, view.rowAt(state, 0), 42, null, false, 130_000);
     try std.testing.expect(std.mem.startsWith(u8, main_line, "▎⋔ Assistant"));
     try std.testing.expect(std.mem.indexOf(u8, main_line, "main") != null);
-    const back_line = try renderRow(tmp, view.rowAt(state, 2), 42, 1, false, 130_000);
+    try std.testing.expect(codeshape.displayWidth(main_line) <= 41);
+    const back_line = try renderRow(tmp, view.rowAt(state, 0), 42, 1, false, 130_000);
     try std.testing.expect(std.mem.startsWith(u8, back_line, " ⋔ Assistant"));
     try std.testing.expect(std.mem.indexOf(u8, back_line, "← main") != null);
+    try std.testing.expect(codeshape.displayWidth(back_line) <= 41);
 
-    try std.testing.expectEqualStrings("simple-agent", view.rowAt(state, 5).folder.label);
-    try std.testing.expect(view.rowAt(state, 6).job.indented);
-    try std.testing.expectEqualStrings("spark-2-infra", view.rowAt(state, 7).folder.label);
+    try std.testing.expectEqualStrings("simple-agent", view.rowAt(state, 3).folder.label);
+    try std.testing.expect(view.rowAt(state, 4).job.indented);
+    try std.testing.expectEqualStrings("spark-2-infra", view.rowAt(state, 5).folder.label);
 
-    const folder_line = try renderRow(tmp, view.rowAt(state, 5), 42, null, false, 130_000);
+    const folder_line = try renderRow(tmp, view.rowAt(state, 3), 42, null, false, 130_000);
     try std.testing.expect(std.mem.indexOf(u8, folder_line, "▾ simple-agent") != null);
-    const job_line = try renderRow(tmp, view.rowAt(state, 6), 42, null, false, 130_000);
+    const job_line = try renderRow(tmp, view.rowAt(state, 4), 42, null, false, 130_000);
     try std.testing.expect(std.mem.indexOf(u8, job_line, "#1 · 2m") != null);
     try std.testing.expect(codeshape.displayWidth(job_line) <= 41);
 

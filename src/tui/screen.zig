@@ -200,7 +200,7 @@ pub const Screen = struct {
                 metrics.recordRowVisited();
                 var arena = std.heap.ArenaAllocator.init(self.allocator);
                 defer arena.deinit();
-                const rail = side_rail.View.init(geom.dock.mode, window.rows, app.work_projection, app.railHeaderContext());
+                const rail = side_rail.View.init(geom.dock.mode, window.rows, app.work_projection, app.railContext());
                 const text = if (app.hasOverlay()) app.rowTextInFrame(geom, sep_row) else app.separatorLineInFrame(geom);
                 const composed = try compositeRow(arena.allocator(), app, geom, rail, sep_row, text);
                 const cached = &self.cached_rows.items[sep_row];
@@ -235,7 +235,7 @@ pub const Screen = struct {
 
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const rail = side_rail.View.init(geom.dock.mode, window.rows, app.work_projection, app.railHeaderContext());
+        const rail = side_rail.View.init(geom.dock.mode, window.rows, app.work_projection, app.railContext());
         for (0..window.rows) |row_index| {
             _ = arena.reset(.retain_capacity);
             metrics.recordRowVisited();
@@ -470,7 +470,7 @@ pub fn leaveAltScreenAndPrintViewport(io: std.Io, app: *App, window: Window) !vo
 
     try app.prepareLayout(window.cols);
     const geom = app.frameGeometry(window);
-    const rail = side_rail.View.init(geom.dock.mode, window.rows, app.work_projection, app.railHeaderContext());
+    const rail = side_rail.View.init(geom.dock.mode, window.rows, app.work_projection, app.railContext());
     var arena = std.heap.ArenaAllocator.init(app.allocator);
     defer arena.deinit();
     for (0..window.rows) |row| {
@@ -1112,6 +1112,14 @@ test "Assistant Work composes three breakpoints without leaking text past either
         try std.testing.expectEqual(rail_cols == 33, std.mem.find(u8, frame, "Which test should run?") != null);
         try std.testing.expect(std.mem.find(u8, frame, "Checking startup events") == null);
         try std.testing.expectEqual(rail_cols == 33, std.mem.find(u8, frame, "RECENT") != null);
+        if (rail_cols != 0) {
+            const top_plain = try codeshape.stripAnsi(allocator, screen.cached_rows.items[0].bytes.items);
+            defer allocator.free(top_plain);
+            try std.testing.expect(std.mem.startsWith(u8, top_plain, "▎⋔ Assistant"));
+            const rule_plain = try codeshape.stripAnsi(allocator, screen.cached_rows.items[1].bytes.items);
+            defer allocator.free(rule_plain);
+            try std.testing.expect(std.mem.startsWith(u8, rule_plain, " ─"));
+        }
         for (screen.cached_rows.items[0..window.rows]) |row| {
             const plain = try codeshape.stripAnsi(allocator, row.bytes.items);
             defer allocator.free(plain);
@@ -1134,6 +1142,10 @@ test "Assistant Work composes three breakpoints without leaking text past either
     try std.testing.expect(app.refreshDelegations(1000));
     const updated = try screen.renderFrame(&app, .{ .cols = 132, .rows = 24 });
     try std.testing.expect(std.mem.find(u8, updated, "Startup trace verified") != null);
+    const back_top = try codeshape.stripAnsi(allocator, screen.cached_rows.items[0].bytes.items);
+    defer allocator.free(back_top);
+    try std.testing.expect(std.mem.startsWith(u8, back_top, " ⋔ Assistant"));
+    try std.testing.expect(std.mem.find(u8, back_top, "← main") != null);
 
     const cancelled_active = try store.cancelJob(job.id);
     defer allocator.free(cancelled_active);
