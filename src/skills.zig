@@ -132,7 +132,8 @@ pub const OwnedDiscoverOptions = struct {
         for (options.extra_dirs) |dir| {
             const trimmed = std.mem.trim(u8, dir, " \t\r\n");
             if (trimmed.len > 0) {
-                try extra_list.append(allocator, try allocator.dupe(u8, trimmed));
+                try extra_list.ensureUnusedCapacity(allocator, 1);
+                extra_list.appendAssumeCapacity(try allocator.dupe(u8, trimmed));
             }
         }
         return .{
@@ -1340,4 +1341,31 @@ test "fingerprint stays stable when unchanged and detects added, edited, and rem
     try tmp.dir.deleteFile(io, "repo/.agents/skills/beta/SKILL.md");
     const fp_removed = try fingerprint(allocator, io, opts);
     try std.testing.expect(fp_removed != fp_edited);
+}
+
+test "OwnedDiscoverOptions.clone handles allocation failure at every step without leaking" {
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator) error{OutOfMemory}!void {
+            const extra_dirs = [_][]const u8{
+                " /extra/one ",
+                "   ",
+                "/extra/two",
+                "/extra/three",
+                "/extra/four",
+                "/extra/five",
+                "/extra/six",
+                "/extra/seven",
+                "/extra/eight",
+                "/extra/nine",
+            };
+            const owned = try OwnedDiscoverOptions.clone(allocator, .{
+                .cwd = "/workspace/project",
+                .home_dir = "/Users/tester",
+                .simplex_home_dir = "/Users/tester/.simplex",
+                .extra_dirs = &extra_dirs,
+            });
+            owned.deinit(allocator);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

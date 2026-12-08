@@ -408,9 +408,8 @@ pub const App = struct {
     pending_images: std.ArrayList(image.Attachment) = .empty,
     inline_images: bool = false,
     slash_commands: slash_menu.Menu = .{},
-    slash_skills: []OwnedSlashSkill = &.{},
-    slash_skill_entries: []slash_menu.SkillEntry = &.{},
-    skill_discovery: ?SkillDiscoveryState = null,
+    slash_skills: SlashSkillSnapshot = .{},
+    slash_menu_dismissed_revision: ?u64 = null,
     prompt_history: PromptHistory = .{},
     stream_cache: StreamBlockCache = .{},
     activity: Activity = .idle,
@@ -481,7 +480,6 @@ pub const App = struct {
         self.pending_images.deinit(self.allocator);
         self.deepen.deinit(self.allocator);
         self.clearSlashSkills();
-        if (self.skill_discovery) |*disc| disc.deinit(self.allocator);
         self.composer.deinit(self.allocator);
         self.prompt_history.deinit(self.allocator);
         self.stream_cache.deinit(self.allocator);
@@ -2914,7 +2912,6 @@ pub const App = struct {
         if (self.color) line.append(default_fg);
     }
 
-    const slash_skill_refresh_debounce_ms: i64 = 500;
     const max_slash_skill_description_bytes: usize = 160;
 
     const OwnedSlashSkill = struct {
@@ -2927,131 +2924,104 @@ pub const App = struct {
         }
     };
 
-    const SkillDiscoveryState = struct {
-        io: std.Io,
-        options: skills_mod.OwnedDiscoverOptions,
-        last_fingerprint: ?u64 = null,
-        last_check_ms: ?i64 = null,
+    pub const SlashSkillSnapshot = struct {
+        owned: []OwnedSlashSkill = &.{},
+        entries: []slash_menu.SkillEntry = &.{},
 
-        fn deinit(self: *SkillDiscoveryState, allocator: std.mem.Allocator) void {
-            self.options.deinit(allocator);
+        pub fn fromCatalog(allocator: std.mem.Allocator, catalog: skills_mod.Catalog) error{OutOfMemory}!SlashSkillSnapshot {
+            var invocable_count: usize = 0;
+            for (catalog.items) |skill| {
+                if (skill.user_invocable) invocable_count += 1;
+            }
+            if (invocable_count == 0) return .{};
+
+            const owned = try allocator.alloc(OwnedSlashSkill, invocable_count);
+            var built: usize = 0;
+            errdefer {
+                for (owned[0..built]) |skill| skill.deinit(allocator);
+                allocator.free(owned);
+            }
+
+            const entries = try allocator.alloc(slash_menu.SkillEntry, invocable_count);
+            errdefer allocator.free(entries);
+
+            for (catalog.items) |skill| {
+                if (!skill.user_invocable) continue;
+                const command_name = try std.fmt.allocPrint(allocator, "skill:{s}", .{skill.name});
+                errdefer allocator.free(command_name);
+                const clipped_desc = instructions_mod.truncateUtf8(skill.description, max_slash_skill_description_bytes);
+                const description = try allocator.dupe(u8, clipped_desc);
+                owned[built] = .{
+                    .command_name = command_name,
+                    .description = description,
+                };
+                entries[built] = .{
+                    .command_name = command_name,
+                    .skill_name = command_name["skill:".len..],
+                    .description = description,
+                };
+                built += 1;
+            }
+
+            return .{
+                .owned = owned,
+                .entries = entries,
+            };
+        }
+
+        pub fn deinit(self: SlashSkillSnapshot, allocator: std.mem.Allocator) void {
+            for (self.owned) |skill| skill.deinit(allocator);
+            if (self.owned.len > 0) allocator.free(self.owned);
+            if (self.entries.len > 0) allocator.free(self.entries);
         }
     };
 
     fn clearSlashSkills(self: *App) void {
         self.slash_commands.len = 0;
-        for (self.slash_skills) |skill| skill.deinit(self.allocator);
-        if (self.slash_skills.len > 0) self.allocator.free(self.slash_skills);
-        if (self.slash_skill_entries.len > 0) self.allocator.free(self.slash_skill_entries);
-        self.slash_skills = &.{};
-        self.slash_skill_entries = &.{};
+        self.slash_skills.deinit(self.allocator);
+        self.slash_skills = .{};
     }
 
-    pub fn setSkillDiscovery(self: *App, io: std.Io, options: skills_mod.DiscoverOptions) error{OutOfMemory}!void {
-        const owned = try skills_mod.OwnedDiscoverOptions.clone(self.allocator, options);
+    pub fn applySlashSkillSnapshot(self: *App, snapshot: SlashSkillSnapshot) bool {
+        const was_open = self.hasCurrentSlashMenu();
         self.clearSlashSkills();
-        if (self.skill_discovery) |*old| old.deinit(self.allocator);
-        self.skill_discovery = .{
-            .io = io,
-            .options = owned,
-        };
-        if (slash_menu.isSlashQuery(self.pendingText(), self.composer.cursor)) {
+        self.slash_skills = snapshot;
+
+        const dismissed = self.slash_menu_dismissed_revision != null and
+            self.slash_menu_dismissed_revision.? == self.composer.revision;
+        const active_slash_query = self.slash_commands.draft_revision == self.composer.revision and
+            !dismissed and
+            slash_menu.isSlashQuery(self.pendingText(), self.composer.cursor);
+        if (active_slash_query) {
             self.refreshSlashMenu();
         }
+        const is_open = self.hasCurrentSlashMenu();
+        if (was_open or is_open) {
+            self.meta_revision += 1;
+            return true;
+        }
+        return false;
     }
 
-    pub fn setSkillDiscoveryForPath(
-        self: *App,
-        io: std.Io,
-        cwd: []const u8,
-        environ_map: *const std.process.Environ.Map,
-    ) error{OutOfMemory}!void {
-        const owned = try skills_mod.OwnedDiscoverOptions.fromPath(self.allocator, cwd, environ_map);
-        self.clearSlashSkills();
-        if (self.skill_discovery) |*old| old.deinit(self.allocator);
-        self.skill_discovery = .{
-            .io = io,
-            .options = owned,
-        };
-        if (slash_menu.isSlashQuery(self.pendingText(), self.composer.cursor)) {
-            self.refreshSlashMenu();
-        }
+    pub fn setSlashSkillsFromCatalog(self: *App, catalog: skills_mod.Catalog) error{OutOfMemory}!bool {
+        const snapshot = try SlashSkillSnapshot.fromCatalog(self.allocator, catalog);
+        return self.applySlashSkillSnapshot(snapshot);
     }
 
-    pub fn setSlashSkillsFromCatalog(self: *App, catalog: skills_mod.Catalog) error{OutOfMemory}!void {
-        var invocable_count: usize = 0;
-        for (catalog.items) |skill| {
-            if (skill.user_invocable) invocable_count += 1;
-        }
-        if (invocable_count == 0) {
-            self.clearSlashSkills();
-            return;
-        }
-
-        const owned = try self.allocator.alloc(OwnedSlashSkill, invocable_count);
-        var built: usize = 0;
-        errdefer {
-            for (owned[0..built]) |skill| skill.deinit(self.allocator);
-            self.allocator.free(owned);
-        }
-
-        const entries = try self.allocator.alloc(slash_menu.SkillEntry, invocable_count);
-        errdefer self.allocator.free(entries);
-
-        for (catalog.items) |skill| {
-            if (!skill.user_invocable) continue;
-            const command_name = try std.fmt.allocPrint(self.allocator, "skill:{s}", .{skill.name});
-            errdefer self.allocator.free(command_name);
-            const clipped_desc = instructions_mod.truncateUtf8(skill.description, max_slash_skill_description_bytes);
-            const description = try self.allocator.dupe(u8, clipped_desc);
-            owned[built] = .{
-                .command_name = command_name,
-                .description = description,
-            };
-            entries[built] = .{
-                .command_name = command_name,
-                .skill_name = command_name["skill:".len..],
-                .description = description,
-            };
-            built += 1;
-        }
-
-        self.clearSlashSkills();
-        self.slash_skills = owned;
-        self.slash_skill_entries = entries;
-    }
-
-    fn refreshSlashSkillsIfNeeded(self: *App, force_check: bool) void {
-        const disc = &(self.skill_discovery orelse return);
-        const now_ms = std.Io.Clock.awake.now(disc.io).toMilliseconds();
-        if (!force_check) {
-            if (disc.last_check_ms) |last_ms| {
-                if (now_ms - last_ms < slash_skill_refresh_debounce_ms) return;
-            }
-        }
-        disc.last_check_ms = now_ms;
-
-        const opts = disc.options.asOptions();
-        const fp = skills_mod.fingerprint(self.allocator, disc.io, opts) catch return;
-        if (disc.last_fingerprint) |prev| {
-            if (prev == fp) return;
-        }
-
-        const catalog = skills_mod.discover(self.allocator, disc.io, opts) catch return;
-        defer catalog.deinit(self.allocator);
-        self.setSlashSkillsFromCatalog(catalog) catch return;
-        disc.last_fingerprint = fp;
+    pub fn isSlashQueryActive(self: *const App) bool {
+        return !self.composer.paste_active and !self.hasOverlay() and !self.hasSelection() and
+            slash_menu.isSlashQuery(self.pendingText(), self.composer.cursor);
     }
 
     fn refreshSlashMenu(self: *App) void {
         if (self.composer.paste_active or self.hasOverlay() or self.hasSelection()) return;
-        const text = self.pendingText();
-        const cursor = self.composer.cursor;
-        const was_open = self.slash_commands.len != 0;
-        if (slash_menu.isSlashQuery(text, cursor)) {
-            self.refreshSlashSkillsIfNeeded(!was_open);
-        }
-        self.slash_commands.refresh(text, cursor, self.composer.revision, self.assistant_mode, self.slash_skill_entries);
+        self.slash_commands.refresh(
+            self.pendingText(),
+            self.composer.cursor,
+            self.composer.revision,
+            self.assistant_mode,
+            self.slash_skills.entries,
+        );
     }
 
     fn hasCurrentSlashMenu(self: *const App) bool {
@@ -3062,6 +3032,7 @@ pub const App = struct {
     pub fn dismissSlashMenu(self: *App) bool {
         const was_active = self.hasCurrentSlashMenu();
         self.slash_commands.len = 0;
+        self.slash_menu_dismissed_revision = self.composer.revision;
         if (was_active) self.meta_revision += 1;
         return was_active;
     }
@@ -7420,10 +7391,13 @@ test "slash autocomplete lists user-invocable /skill:<name> entries, omits hidde
     const home_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "home" });
     defer allocator.free(home_dir);
 
+    const catalog = try skills_mod.discover(allocator, io, .{ .cwd = repo_dir, .home_dir = home_dir });
+    defer catalog.deinit(allocator);
+
     var app = App.init(allocator);
     defer app.deinit();
     app.color = false;
-    try app.setSkillDiscovery(io, .{ .cwd = repo_dir, .home_dir = home_dir });
+    try std.testing.expect(!(try app.setSlashSkillsFromCatalog(catalog)));
     const window: Window = .{ .rows = 14, .cols = 72 };
 
     for ("/skill:") |byte| app.addPendingByte(byte);
@@ -7445,32 +7419,13 @@ test "slash autocomplete lists user-invocable /skill:<name> entries, omits hidde
     try std.testing.expect(!app.hasVisibleSlashMenu(window));
 }
 
-test "slash autocomplete live-reloads a newly added SKILL.md mid-session without recreating App" {
+test "applying a new slash skill snapshot refreshes an open /skill: menu in place and respects explicit dismissal" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     try tmp.dir.createDirPath(io, "repo/.git");
-    try tmp.dir.createDirPath(io, "home");
-
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root_len = try tmp.dir.realPath(io, &root_buf);
-    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
-    defer allocator.free(repo_dir);
-    const home_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "home" });
-    defer allocator.free(home_dir);
-
-    var app = App.init(allocator);
-    defer app.deinit();
-    app.color = false;
-    try app.setSkillDiscovery(io, .{ .cwd = repo_dir, .home_dir = home_dir });
-    const window: Window = .{ .rows = 14, .cols = 72 };
-
-    for ("/skill:") |byte| app.addPendingByte(byte);
-    try std.testing.expect(!app.hasVisibleSlashMenu(window));
-    app.clearPending();
-
     try tmp.dir.createDirPath(io, "repo/.agents/skills/live-lint");
     try tmp.dir.writeFile(io, .{
         .sub_path = "repo/.agents/skills/live-lint/SKILL.md",
@@ -7481,9 +7436,29 @@ test "slash autocomplete live-reloads a newly added SKILL.md mid-session without
             "Run zig build lint-check.\n",
     });
 
-    for ("/live") |byte| app.addPendingByte(byte);
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
+    defer allocator.free(repo_dir);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.color = false;
+    const window: Window = .{ .rows = 14, .cols = 72 };
+
+    for ("/skill:") |byte| app.addPendingByte(byte);
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
+
+    const catalog = try skills_mod.discover(allocator, io, .{ .cwd = repo_dir });
+    defer catalog.deinit(allocator);
+    const meta_before = app.meta_revision;
+    try std.testing.expect(try app.setSlashSkillsFromCatalog(catalog));
+    try std.testing.expect(app.meta_revision > meta_before);
     try std.testing.expect(app.hasVisibleSlashMenu(window));
     try std.testing.expectEqualStrings("skill:live-lint", app.slash_commands.matches[0].name);
-    try std.testing.expect(app.completeSlashCommand(window));
-    try std.testing.expectEqualStrings("/skill:live-lint ", app.pendingText());
+
+    try std.testing.expect(app.dismissSlashMenu());
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
+    try std.testing.expect(!(try app.setSlashSkillsFromCatalog(catalog)));
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
 }
