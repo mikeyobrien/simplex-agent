@@ -39,7 +39,7 @@ const codemode_description =
 const assistant_codemode_description =
     "Run an async JavaScript function body in a fresh QuickJS sandbox (top-level `await`, `Promise.all`, `Promise.allSettled`). " ++
     "Primary Assistant API (keep the foreground chat unblocked — delegate edits, builds, tests, git ops, external fetches, and multi-step work): " ++
-    "`delegate.{start({ title?, goal, place?, cwd?, recipient?, nextAction?, isolation?, model?, thinking? }), list(), open(id), steer(id, instruction), done(id), cancel(id), status(), models({ provider? }?), wake({ goal, inMs?, at?, after?, when? }), wakeNow(id), snooze(id, inMs), handoff({ goal, refs?, stopCondition?, stateFile? })}`. " ++
+    "`delegate.{start({ title?, goal, place?, cwd?, recipient?, nextAction?, isolation?, model?, thinking?, gates?: [{ name, cmd, timeoutMs?, onFail?, required? }], maxGateRetries?, packet?: { refs?, stopCondition?, stateFile? }, attention?: 'ambient' | 'interrupting' }), list(), open(id), steer(id, instruction), done(id), cancel(id), status(), models({ provider? }?), wake({ goal, inMs?, at?, after?, when? }), wakeNow(id), snooze(id, inMs), handoff({ goal, refs?, stopCondition?, stateFile? })}`. " ++
     "Quick inline helpers (<15s read-only lookups or explicit `USER.md` edits only): " ++
     "`await bash(command | argv[], {stdin?, timeoutMs?, idleTimeoutMs?}?)` -> `{exitCode, timedOut, stdout, stderr, stdoutBlob, stderrBlob}` (pass `argv[]` to avoid shell escaping); " ++
     "`await recall(query, limit = 5, {lineage_root_id}?)`; " ++
@@ -642,4 +642,24 @@ test "default tools expose codemode and park while worker tools exclude park and
     try std.testing.expect(std.mem.indexOf(u8, default_system_prompt, "AGENTS.md") == null);
     try std.testing.expect(std.mem.indexOf(u8, default_system_prompt, "bash(command") == null);
     try std.testing.expect(std.mem.indexOf(u8, default_tools[0].description, "bash(command") != null);
+}
+
+test "assistant codemode tool schema advertises gates, maxGateRetries, packet, and attention on delegate.start" {
+    try std.testing.expectEqual(@as(usize, 2), assistant_tools.len);
+    try std.testing.expectEqualStrings("codemode", assistant_tools[0].name);
+    const desc = assistant_tools[0].description;
+
+    const start_pos = std.mem.indexOf(u8, desc, "delegate.{start(") orelse return error.TestExpectedEqual;
+    const list_pos = std.mem.indexOfPos(u8, desc, start_pos, "list()") orelse return error.TestExpectedEqual;
+    const start_schema = desc[start_pos..list_pos];
+
+    try std.testing.expect(std.mem.indexOf(u8, start_schema, "gates?: [{ name, cmd, timeoutMs?, onFail?, required? }]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, start_schema, "maxGateRetries?") != null);
+    const packet_pos = std.mem.indexOf(u8, start_schema, "packet?: {") orelse return error.TestExpectedEqual;
+    const packet_end = std.mem.indexOfPos(u8, start_schema, packet_pos, "}") orelse return error.TestExpectedEqual;
+    const packet_schema = start_schema[packet_pos .. packet_end + 1];
+    try std.testing.expect(std.mem.indexOf(u8, packet_schema, "refs?") != null);
+    try std.testing.expect(std.mem.indexOf(u8, packet_schema, "stopCondition?") != null);
+    try std.testing.expect(std.mem.indexOf(u8, packet_schema, "stateFile?") != null);
+    try std.testing.expect(std.mem.indexOf(u8, start_schema, "attention?: 'ambient' | 'interrupting'") != null);
 }

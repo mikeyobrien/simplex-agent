@@ -862,7 +862,7 @@ const worker_tool_description =
 const assistant_codemode_tool_description =
     "Run an async JavaScript function body in Simplex Assistant's QuickJS sandbox (top-level await, Promise.all, Promise.allSettled). " ++
     "Primary Assistant API (keep the foreground chat unblocked — delegate code edits, builds, tests, git ops, external fetches, and multi-step work immediately): " ++
-    "delegate.{start({title?, goal, place?, cwd?, recipient?, nextAction?, isolation?, model?, thinking?}), list(), open(id), steer(id, instruction), done(id), cancel(id), status(), models({provider?}?), wake({goal, inMs?, at?, after?, when?}), wakeNow(id), snooze(id, inMs), handoff({goal, refs?, stopCondition?, stateFile?})}. " ++
+    "delegate.{start({title?, goal, place?, cwd?, recipient?, nextAction?, isolation?, model?, thinking?, gates?: [{name, cmd, timeoutMs?, onFail?, required?}], maxGateRetries?, packet?: {refs?, stopCondition?, stateFile?}, attention?: 'ambient' | 'interrupting'}), list(), open(id), steer(id, instruction), done(id), cancel(id), status(), models({provider?}?), wake({goal, inMs?, at?, after?, when?}), wakeNow(id), snooze(id, inMs), handoff({goal, refs?, stopCondition?, stateFile?})}. " ++
     "Quick inline helpers (<15s read-only lookups or explicit USER.md edits only): " ++
     "await bash(command, opts?), await recall(query, limit = 5), await mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}, readFile(path), and writeFile(path, content). " ++
     "Return a value to pass back as the tool result.";
@@ -1361,6 +1361,12 @@ test "mcp tools/list advertises delegate-first codemode description when foregro
     const assistant_reply = (try handleRequestLineWithContext(allocator, io, .{ .workspace = tmp.dir, .delegation = bridge }, req)).?;
     defer allocator.free(assistant_reply);
     const dlg_pos = std.mem.indexOf(u8, assistant_reply, "delegate.{start") orelse return error.TestExpectedEqual;
+    const list_pos = std.mem.indexOfPos(u8, assistant_reply, dlg_pos, "list()") orelse return error.TestExpectedEqual;
+    const start_schema = assistant_reply[dlg_pos..list_pos];
+    try std.testing.expect(std.mem.indexOf(u8, start_schema, "gates?:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, start_schema, "maxGateRetries?") != null);
+    try std.testing.expect(std.mem.indexOf(u8, start_schema, "packet?: {refs?, stopCondition?, stateFile?}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, start_schema, "attention?: 'ambient' | 'interrupting'") != null);
     const bash_pos = std.mem.indexOf(u8, assistant_reply, "bash(") orelse return error.TestExpectedEqual;
     try std.testing.expect(dlg_pos < bash_pos);
 
