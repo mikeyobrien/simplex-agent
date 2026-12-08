@@ -643,9 +643,9 @@ pub const DaemonEngine = struct {
                     for (entry.question_choices, 0..) |choice, idx| {
                         try buf.print(self.allocator, "\n  {d}. {s}", .{ idx + 1, choice });
                     }
-                    try buf.print(self.allocator, "\nPress Ctrl+W to quick-pick or reply: /answer #{d} <your decision>", .{entry.numeric_id});
+                    try buf.print(self.allocator, "\nPress Ctrl+T to quick-pick or reply: /answer #{d} <your decision>", .{entry.numeric_id});
                     break :blk try buf.toOwnedSlice(self.allocator);
-                } else try std.fmt.allocPrint(self.allocator, "Work #{d} · {s} · {s}\n{s}\nPress Ctrl+W to inspect.", .{
+                } else try std.fmt.allocPrint(self.allocator, "Work #{d} · {s} · {s}\n{s}\nPress Ctrl+T to inspect.", .{
                     entry.numeric_id,
                     entry.title,
                     if (entry.obligation == .review) "ready for review" else if (entry.obligation != null or entry.guard.state == .needs_you) entry.guard.state.shortLabel() else "wake fired",
