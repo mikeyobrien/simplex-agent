@@ -543,7 +543,7 @@ fn parseToggleArg(arg: []const u8) ?ReasoningArg {
     return if (enabled) .on else .off;
 }
 
-const known_keys_hint = "layout, thinking, show_tools, tool_cards, tool_card_lines, effort, model, base_url, region, api_key, assistant.workspace, max_workers";
+const known_keys_hint = "layout, thinking, show_tools, tool_cards, tool_card_lines, effort, model, base_url, region, api_key, assistant.workspace, max_workers, review.cdp";
 
 fn parseConfigAction(arg: []const u8) ConfigAction {
     var tokens = std.mem.tokenizeAny(u8, arg, " \t");
@@ -2515,7 +2515,7 @@ fn applyLiveConfigKey(ctx: Context, key: []const u8, maybe_value: ?[]const u8) e
                 }
             }
         },
-        .base_url, .region, .api_key, .assistant_workspace, .max_workers => {},
+        .base_url, .region, .api_key, .assistant_workspace, .max_workers, .review_cdp => {},
     }
 }
 

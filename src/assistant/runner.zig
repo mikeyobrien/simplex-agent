@@ -17,7 +17,9 @@ const workflow_options = @import("workflow_options.zig");
 const RemoteBoundary = @import("remote_boundary.zig");
 const ToolContext = @import("tool_context.zig");
 const hooks_mod = @import("../hooks.zig");
+const image = @import("../image.zig");
 const journal = @import("../journal/event_log.zig");
+const cdp_mod = @import("../review/cdp.zig");
 const mcp_manager = @import("../mcp/manager.zig");
 const provider_mod = @import("../providers/provider.zig");
 const store_mod = @import("store.zig");
@@ -110,6 +112,7 @@ pub const RunnerOptions = struct {
     stale_contact_ms: i64 = default_stale_contact_ms,
     provider_idle_timeout_ms: i64 = default_provider_idle_timeout_ms,
     provider_request_timeout_ms: ?i64 = null,
+    review_cdp: config_mod.ReviewConfig = .{},
 };
 
 const Selection = struct {
@@ -585,6 +588,75 @@ pub const AssistantRunner = struct {
 
     pub fn hostWorkerLimit(self: *const AssistantRunner) usize {
         return self.budgets.limit(.host);
+    }
+
+    pub fn reviewCdpConfig(self: *const AssistantRunner) config_mod.ReviewConfig {
+        return self.opts.review_cdp;
+    }
+
+    pub fn openCdpReviewSession(
+        self: *const AssistantRunner,
+        url: ?[]const u8,
+        override_endpoint: ?[]const u8,
+    ) !cdp_mod.ReviewSession {
+        if (!self.opts.review_cdp.cdp) return error.CdpDisabled;
+        return cdp_mod.ReviewSession.open(self.allocator, self.io, .{
+            .enabled = true,
+            .endpoint = override_endpoint orelse self.opts.review_cdp.endpoint,
+            .url = url,
+            .chrome_path = self.opts.review_cdp.chrome_path,
+            .environ_map = self.opts.environ_map,
+        });
+    }
+
+    pub const CdpReviewReceipt = struct {
+        steer: store_mod.SteerReceipt,
+        snapshot_blob_path: ?[]u8 = null,
+        feedback: []u8,
+
+        pub fn deinit(self: CdpReviewReceipt, allocator: Allocator) void {
+            self.steer.deinit(allocator);
+            if (self.snapshot_blob_path) |p| allocator.free(p);
+            allocator.free(self.feedback);
+        }
+    };
+
+    pub fn submitCdpReviewFeedback(
+        self: *AssistantRunner,
+        id_or_handle: []const u8,
+        expected_rev: ?u64,
+        expected_decision_seq: ?usize,
+        summary: []const u8,
+        annotations: []const cdp_mod.ElementAnnotation,
+        diagnostics: []const cdp_mod.ConsoleEntry,
+        snapshot_png: ?[]const u8,
+    ) !CdpReviewReceipt {
+        if (!self.opts.review_cdp.cdp) return error.CdpDisabled;
+
+        var blob_path: ?[]u8 = null;
+        errdefer if (blob_path) |p| self.allocator.free(p);
+
+        if (snapshot_png) |png_bytes| {
+            if (image.Format.sniff(png_bytes) != .png) return error.InvalidPng;
+            const blob_dir = self.opts.workspace orelse self.opts.assistant_dir orelse return error.InvalidResponse;
+            blob_path = try journal.writeBlob(self.allocator, self.io, blob_dir, png_bytes);
+        }
+
+        const feedback = try cdp_mod.formatReviewFeedback(
+            self.allocator,
+            summary,
+            annotations,
+            blob_path,
+            diagnostics,
+        );
+        errdefer self.allocator.free(feedback);
+
+        const steer = try self.approveJobWithGuard(id_or_handle, feedback, expected_rev, expected_decision_seq);
+        return .{
+            .steer = steer,
+            .snapshot_blob_path = blob_path,
+            .feedback = feedback,
+        };
     }
 
     fn unregisterActiveJob(self: *AssistantRunner, cancel_flag: *std.atomic.Value(bool)) void {
@@ -1847,7 +1919,12 @@ pub const AssistantRunner = struct {
         }
         {
             const initial_user = try worker_context.formatWorkerContext(self.allocator, snap, prepared);
-            const initial_msg = try OwnedMessage.create(self.allocator, .user, initial_user, &.{}, null, null);
+            const loaded_images = try self.loadReviewSnapshotAttachments(initial_user);
+            defer image.free(self.allocator, loaded_images);
+            const initial_msg = if (loaded_images.len > 0) blk: {
+                defer self.allocator.free(initial_user);
+                break :blk try OwnedMessage.createUser(self.allocator, initial_user, loaded_images);
+            } else try OwnedMessage.create(self.allocator, .user, initial_user, &.{}, null, null);
             errdefer initial_msg.deinit(self.allocator);
             try messages.append(self.allocator, initial_msg);
         }
@@ -2306,6 +2383,43 @@ pub const AssistantRunner = struct {
             return;
         }
         try self.finishWithEvidence(snap, ctx, trimmed, &.{}, cancelled);
+    }
+
+    fn loadReviewSnapshotAttachments(self: *const AssistantRunner, text: []const u8) Allocator.Error![]image.Attachment {
+        const blob_dir = self.opts.workspace orelse self.opts.assistant_dir orelse return &.{};
+        const paths = try cdp_mod.extractSnapshotBlobPaths(self.allocator, text);
+        defer {
+            for (paths) |p| self.allocator.free(p);
+            self.allocator.free(paths);
+        }
+        if (paths.len == 0) return &.{};
+
+        var attachments: std.ArrayList(image.Attachment) = .empty;
+        errdefer {
+            for (attachments.items) |att| self.allocator.free(att.bytes);
+            attachments.deinit(self.allocator);
+        }
+
+        for (paths) |blob_path| {
+            if (attachments.items.len >= image.max_attachments) break;
+            const bytes = journal.readBlob(self.allocator, self.io, blob_dir, blob_path, image.max_bytes) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            const fmt = image.Format.sniff(bytes) orelse {
+                self.allocator.free(bytes);
+                continue;
+            };
+            if (fmt != .png) {
+                self.allocator.free(bytes);
+                continue;
+            }
+            try attachments.append(self.allocator, .{
+                .format = .png,
+                .bytes = bytes,
+            });
+        }
+        return attachments.toOwnedSlice(self.allocator);
     }
 
     pub fn evaluateCompletionGates(self: *AssistantRunner, arena: Allocator, snap: WorkSnapshot, ctx: *const ToolContext, cancelled: *const std.atomic.Value(bool)) !bool {
@@ -5862,4 +5976,113 @@ test "evidenceOnly barrier reviewer starts fresh, receives evidence refs without
     try std.testing.expect(std.mem.indexOf(u8, reviewer_tr.outcome, "recall blocked") != null);
     try std.testing.expect(std.mem.indexOf(u8, reviewer_tr.outcome, "disabled") != null);
     try std.testing.expect(std.mem.indexOf(u8, reviewer_tr.outcome, "SECRET_JOURNAL_RECALL_NEEDLE_77") == null);
+}
+
+test "AssistantRunner review.cdp defaults to false with zero browser spawn and attaches VLM screenshot + diagnostics when enabled" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var disabled_runner = AssistantRunner.initInMemory(allocator, io, .{
+        .workspace = tmp.dir,
+    });
+    defer disabled_runner.deinit();
+    try std.testing.expect(!disabled_runner.reviewCdpConfig().cdp);
+    try std.testing.expectError(error.CdpDisabled, disabled_runner.openCdpReviewSession("http://127.0.0.1:3000", null));
+
+    var mock = try cdp_mod.MockCdpServer.start(allocator, io);
+    defer mock.stop();
+    const endpoint = try mock.httpEndpoint(allocator);
+    defer allocator.free(endpoint);
+
+    const ask_args = try std.json.Stringify.valueAlloc(allocator, .{
+        .code = "delegate.question('Please review the checkout UI');",
+    }, .{});
+    defer allocator.free(ask_args);
+    const ask_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "call_review_ask",
+        .name = "codemode",
+        .arguments = ask_args,
+    }};
+
+    const done_args = try std.json.Stringify.valueAlloc(allocator, .{
+        .code = "delegate.finish('Applied CDP review feedback');",
+    }, .{});
+    defer allocator.free(done_args);
+    const done_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "call_review_done",
+        .name = "codemode",
+        .arguments = done_args,
+    }};
+
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "vlm-test", &.{
+        .{ .tool_calls = .{ .tool_calls = &ask_calls } },
+        .{ .tool_calls = .{ .tool_calls = &done_calls } },
+    });
+    defer scripted.deinit();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+        .workspace = tmp.dir,
+        .review_cdp = .{
+            .cdp = true,
+            .endpoint = endpoint,
+        },
+    });
+    defer runner.deinit();
+
+    const ref = try runner.createForegroundJob(.{
+        .title = "Review checkout page",
+        .goal = "Inspect and fix checkout layout",
+    });
+    defer ref.deinit(allocator);
+
+    try std.testing.expect(try runner.stepOnce());
+    const paused = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer paused.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.needs_you, paused.state);
+
+    var session = try runner.openCdpReviewSession("http://127.0.0.1:3000/checkout", null);
+    defer session.deinit();
+
+    try session.startScreencast(.{ .format = .png, .max_width = 800, .max_height = 600 });
+    _ = try session.pollEvents(500);
+    const capture = try session.inspectAtPoint(200, 260);
+    defer capture.deinit(allocator);
+    try std.testing.expect(!mock.saw_js_injection.load(.acquire));
+
+    const png_bytes = try session.captureScreenshot(.{});
+    defer allocator.free(png_bytes);
+
+    const anns = [_]cdp_mod.ElementAnnotation{.{
+        .capture = try capture.clone(allocator),
+        .note = try allocator.dupe(u8, "Increase button padding"),
+    }};
+    defer anns[0].deinit(allocator);
+
+    const receipt = try runner.submitCdpReviewFeedback(
+        ref.id,
+        paused.rev,
+        null,
+        "Please fix button padding and console error",
+        &anns,
+        session.consoleEntries(),
+        png_bytes,
+    );
+    defer receipt.deinit(allocator);
+    try std.testing.expect(receipt.snapshot_blob_path != null);
+    try std.testing.expect(journal.isValidBlobPath(receipt.snapshot_blob_path.?));
+
+    try std.testing.expect(try runner.stepOnce());
+    try std.testing.expectEqual(@as(usize, 2), scripted.recorded_requests.items.len);
+
+    const resumed_user_msg = scripted.recordedMessages(1)[1];
+    try std.testing.expect(std.mem.indexOf(u8, resumed_user_msg.content, "button#checkout-cta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resumed_user_msg.content, "Uncaught layout overflow 404") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resumed_user_msg.content, receipt.snapshot_blob_path.?) != null);
+    try std.testing.expectEqual(@as(usize, 1), resumed_user_msg.images.len);
+    try std.testing.expectEqual(image.Format.png, resumed_user_msg.images[0].format);
+    try std.testing.expectEqualSlices(u8, &cdp_mod.test_png_1x1, resumed_user_msg.images[0].bytes);
 }

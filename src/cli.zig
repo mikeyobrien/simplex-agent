@@ -1451,6 +1451,7 @@ fn runConfigShow(
     } else {
         try out.appendSlice(allocator, "max_workers = auto / profile\n");
     }
+    try out.print(allocator, "review.cdp = {s}\n", .{if (cfg.review().cdp) "true" else "false"});
     if (cfg.provider_profiles.len > 0) {
         try out.appendSlice(allocator, "\nProviders:\n");
         for (cfg.provider_profiles) |profile| {

@@ -30,7 +30,7 @@ pub const rate_limit_max_entries: usize = 64;
 pub const rate_limit_threshold: u32 = 5;
 pub const max_delegation_events: usize = 200;
 
-const ws_magic_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+pub const ws_magic_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 const security_headers =
     "X-Content-Type-Options: nosniff\r\n" ++
@@ -2272,7 +2272,7 @@ fn headerContainsToken(header_val: []const u8, token: []const u8) bool {
     return false;
 }
 
-fn computeWsAcceptKey(client_key: []const u8, out: *[28]u8) void {
+pub fn computeWsAcceptKey(client_key: []const u8, out: *[28]u8) void {
     var hasher = std.crypto.hash.Sha1.init(.{});
     hasher.update(client_key);
     hasher.update(ws_magic_guid);

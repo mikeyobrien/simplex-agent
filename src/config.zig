@@ -30,10 +30,12 @@ pub const Key = enum {
     api_key,
     assistant_workspace,
     max_workers,
+    review_cdp,
 
     pub fn parse(key_name: []const u8) ?Key {
         if (std.meta.stringToEnum(Key, key_name)) |k| return k;
         if (std.mem.eql(u8, key_name, "assistant.workspace")) return .assistant_workspace;
+        if (std.mem.eql(u8, key_name, "review.cdp")) return .review_cdp;
         if (std.mem.eql(u8, key_name, "tool_reasoning")) return .tool_cards;
         if (std.mem.eql(u8, key_name, "tool_reasoning_lines")) return .tool_card_lines;
         if (std.mem.eql(u8, key_name, "reasoning")) return .thinking;
@@ -41,7 +43,11 @@ pub const Key = enum {
     }
 
     pub fn name(self: Key) []const u8 {
-        return if (self == .assistant_workspace) "assistant.workspace" else @tagName(self);
+        return switch (self) {
+            .assistant_workspace => "assistant.workspace",
+            .review_cdp => "review.cdp",
+            else => @tagName(self),
+        };
     }
 };
 
@@ -1253,6 +1259,11 @@ pub const RawConfig = struct {
             line_style: ?[]const u8 = null,
         } = null,
     } = null,
+    review: ?struct {
+        cdp: ?bool = null,
+        chrome_path: ?[]const u8 = null,
+        endpoint: ?[]const u8 = null,
+    } = null,
 };
 
 pub const AssistantWebConfig = struct {
@@ -1260,6 +1271,12 @@ pub const AssistantWebConfig = struct {
     bind: []const u8 = "127.0.0.1",
     port: u16 = 8420,
     token: ?[]const u8 = null,
+};
+
+pub const ReviewConfig = struct {
+    cdp: bool = false,
+    chrome_path: ?[]const u8 = null,
+    endpoint: ?[]const u8 = null,
 };
 
 pub const LoadedConfig = struct {
@@ -1294,6 +1311,9 @@ pub const LoadedConfig = struct {
     rex_editor_argv: []const []const u8 = &.{},
     rex_editor_line_style: ?[]u8 = null,
     rex_storage: ?std.heap.ArenaAllocator = null,
+    review_cdp: ?bool = null,
+    review_chrome_path: ?[]u8 = null,
+    review_cdp_endpoint: ?[]u8 = null,
     paths: [][]u8 = &.{},
 
     pub fn findProviderProfile(self: *const LoadedConfig, alias: []const u8) ?ProviderProfile {
@@ -1316,6 +1336,14 @@ pub const LoadedConfig = struct {
         };
     }
 
+    pub fn review(self: *const LoadedConfig) ReviewConfig {
+        return .{
+            .cdp = self.review_cdp orelse false,
+            .chrome_path = self.review_chrome_path,
+            .endpoint = self.review_cdp_endpoint,
+        };
+    }
+
     pub fn deinit(self: LoadedConfig, allocator: std.mem.Allocator) void {
         if (self.model) |v| allocator.free(v);
         if (self.base_url) |v| allocator.free(v);
@@ -1325,6 +1353,8 @@ pub const LoadedConfig = struct {
         if (self.assistant_web_bind) |v| allocator.free(v);
         if (self.assistant_web_token) |v| allocator.free(v);
         if (self.rex_editor_line_style) |v| allocator.free(v);
+        if (self.review_chrome_path) |v| allocator.free(v);
+        if (self.review_cdp_endpoint) |v| allocator.free(v);
         if (self.provider_storage) |storage| {
             var owned = storage;
             owned.deinit();
@@ -1469,6 +1499,7 @@ pub fn load(
             layer.assistant = null;
             layer.max_workers = null;
             layer.rex = null;
+            layer.review = null;
             layer.providers = null;
             layer.remotes = null;
             layer.hooks = null;
@@ -1551,7 +1582,7 @@ pub fn validateKeyValueWithProfiles(
         .layout => LayoutMode.parse(value) != null,
         .tool_cards => ToolReasoningMode.parse(value) != null,
         .tool_card_lines => parseToolCardLines(value) != null,
-        .thinking, .show_tools => parseBoolSetting(value) != null,
+        .thinking, .show_tools, .review_cdp => parseBoolSetting(value) != null,
         .effort => parseEffortSetting(value) != .invalid,
         .assistant_workspace => std.fs.path.isAbsolute(value),
         .max_workers => parseMaxWorkers(value) != null,
@@ -1568,7 +1599,7 @@ pub fn isAssistantKey(key: []const u8) bool {
 
 pub fn isGlobalOnlyKey(key: []const u8) bool {
     const parsed = Key.parse(key) orelse return false;
-    return parsed == .assistant_workspace or parsed == .max_workers or parsed == .base_url or parsed == .api_key;
+    return parsed == .assistant_workspace or parsed == .max_workers or parsed == .base_url or parsed == .api_key or parsed == .review_cdp;
 }
 
 pub fn isKnownKey(key: []const u8) bool {
@@ -1648,6 +1679,7 @@ pub fn setKeyInFileWithProfiles(
         .api_key => try replaceOwned(allocator, &current.api_key, maybe_value),
         .assistant_workspace => try replaceOwned(allocator, &current.assistant_workspace, maybe_value),
         .max_workers => current.max_workers = if (maybe_value) |v| parseMaxWorkers(v) else null,
+        .review_cdp => current.review_cdp = if (maybe_value) |v| parseBoolSetting(v) else null,
     }
 
     try writeConfigFile(allocator, io, path, current);
@@ -1697,6 +1729,11 @@ fn writeConfigFile(
                 .argv = if (cfg.rex_editor_argv.len != 0) cfg.rex_editor_argv else null,
                 .line_style = cfg.rex_editor_line_style,
             } else null,
+        } else null,
+        .review = if (cfg.review_cdp != null or cfg.review_chrome_path != null or cfg.review_cdp_endpoint != null) .{
+            .cdp = cfg.review_cdp,
+            .chrome_path = cfg.review_chrome_path,
+            .endpoint = cfg.review_cdp_endpoint,
         } else null,
     };
 
@@ -1786,6 +1823,21 @@ fn mergeLayer(
             }
             if (editor.line_style) |style| {
                 if (style.len > 0) try replaceOwned(allocator, &dst.rex_editor_line_style, style);
+            }
+        }
+    }
+    if (src.review) |rev| {
+        if (rev.cdp) |enabled| dst.review_cdp = enabled;
+        if (rev.chrome_path) |path| {
+            const trimmed = std.mem.trim(u8, path, " \t\r\n");
+            if (trimmed.len > 0 and !hasControlChars(trimmed)) {
+                try replaceOwned(allocator, &dst.review_chrome_path, trimmed);
+            }
+        }
+        if (rev.endpoint) |endpoint| {
+            const trimmed = std.mem.trim(u8, endpoint, " \t\r\n");
+            if (trimmed.len > 0 and !hasControlChars(trimmed)) {
+                try replaceOwned(allocator, &dst.review_cdp_endpoint, trimmed);
             }
         }
     }
@@ -2807,4 +2859,68 @@ test "v1.1 hooks config parses name, match predicates, before_write, before_mcp,
     try std.testing.expectEqual(@as(usize, 1), loaded.hooks.turn_done.len);
     try std.testing.expectEqual(@as(usize, 1), loaded.hooks.turn_done[0].match.status.len);
     try std.testing.expectEqualStrings("failed", loaded.hooks.turn_done[0].match.status[0]);
+}
+
+test "review.cdp defaults to false, supports global opt-in, and ignores workspace override" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base_path);
+    const global_dir = try std.fs.path.join(allocator, &.{ base_path, "global" });
+    defer allocator.free(global_dir);
+    const project_dir = try std.fs.path.join(allocator, &.{ base_path, "project" });
+    defer allocator.free(project_dir);
+
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "project/.simplex");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/.simplex/config.json",
+        .data =
+        \\{
+        \\  "review": {
+        \\    "cdp": true,
+        \\    "chrome_path": "/tmp/fake-chrome",
+        \\    "endpoint": "ws://127.0.0.1:9222/devtools/page/1"
+        \\  }
+        \\}
+        \\
+        ,
+    });
+
+    const default_loaded = try load(allocator, io, .{
+        .cwd = project_dir,
+        .global_dir = global_dir,
+    });
+    defer default_loaded.deinit(allocator);
+    try std.testing.expect(!default_loaded.review().cdp);
+    try std.testing.expectEqual(@as(?[]const u8, null), default_loaded.review().chrome_path);
+    try std.testing.expectEqual(@as(?[]const u8, null), default_loaded.review().endpoint);
+
+    try std.testing.expect(isGlobalOnlyKey("review.cdp"));
+    try std.testing.expectEqual(Key.review_cdp, Key.parse("review.cdp").?);
+    try std.testing.expectEqualStrings("review.cdp", Key.review_cdp.name());
+
+    const global_cfg_path = try std.fs.path.join(allocator, &.{ global_dir, "config.json" });
+    defer allocator.free(global_cfg_path);
+    try setKeyInFile(allocator, io, global_cfg_path, "review.cdp", "true");
+
+    const opted_in = try load(allocator, io, .{
+        .cwd = project_dir,
+        .global_dir = global_dir,
+    });
+    defer opted_in.deinit(allocator);
+    try std.testing.expect(opted_in.review().cdp);
+
+    try setKeyInFile(allocator, io, global_cfg_path, "review.cdp", "false");
+    const opted_out = try load(allocator, io, .{
+        .cwd = project_dir,
+        .global_dir = global_dir,
+    });
+    defer opted_out.deinit(allocator);
+    try std.testing.expect(!opted_out.review().cdp);
 }

@@ -48,6 +48,7 @@ const web_server_mod = @import("assistant/web_server.zig");
 const assistant_store_mod = @import("assistant/store.zig");
 const places_mod = @import("assistant/places.zig");
 const provider_mod = @import("providers/provider.zig");
+const review_cdp_mod = @import("review/cdp.zig");
 const screen_mod = @import("tui/screen.zig");
 const scroll_mod = @import("tui/scroll.zig");
 const skills_mod = @import("skills.zig");
@@ -3107,6 +3108,7 @@ fn runAssistantDaemonCommand(
         .container_profiles = loaded_config.container_profiles,
         .remote_profiles = loaded_config.remote_profiles,
         .remotes = loaded_config.remotes,
+        .review_cdp = loaded_config.review(),
     })) orelse {
         try printStderr(
             io,
@@ -4997,6 +4999,7 @@ pub fn main(init: std.process.Init) !u8 {
             .container_profiles = loaded_config.container_profiles,
             .remote_profiles = loaded_config.remote_profiles,
             .remotes = loaded_config.remotes,
+            .review_cdp = loaded_config.review(),
         })
     else
         null;
@@ -6912,6 +6915,7 @@ test {
     std.testing.refAllDecls(attach_client_mod);
     std.testing.refAllDecls(assistant_store_mod);
     std.testing.refAllDecls(provider_mod);
+    std.testing.refAllDecls(review_cdp_mod);
     std.testing.refAllDecls(screen_mod);
     std.testing.refAllDecls(scroll_mod);
     std.testing.refAllDecls(skills_mod);
