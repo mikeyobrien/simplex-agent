@@ -15,6 +15,10 @@ pub const max_subscribers: usize = 64;
 pub const max_subscriber_queue_messages: usize = 2048;
 pub const max_subscriber_queue_bytes: usize = 2 * 1024 * 1024;
 pub const max_inbound_line_bytes: usize = 256 * 1024;
+pub const uploads_dir_name = "uploads";
+pub const max_upload_bytes: usize = 20 * 1024 * 1024;
+pub const max_submit_attachments: usize = 16;
+pub const max_upload_filename_bytes: usize = 96;
 
 pub const StreamChannel = enum {
     text,
@@ -45,9 +49,214 @@ pub const HubStatusSnapshot = struct {
     }
 };
 
+pub const UploadedAttachment = struct {
+    id: []u8,
+    name: []u8,
+    mime: []u8,
+    size: u64,
+    path: []u8,
+    url: []u8,
+    is_image: bool,
+
+    pub fn clone(self: UploadedAttachment, allocator: Allocator) Allocator.Error!UploadedAttachment {
+        return UploadedAttachmentView.fromOwned(self).toOwned(allocator);
+    }
+
+    pub fn deinit(self: UploadedAttachment, allocator: Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.name);
+        allocator.free(self.mime);
+        allocator.free(self.path);
+        allocator.free(self.url);
+    }
+};
+
+pub const UploadedAttachmentView = struct {
+    id: []const u8,
+    name: []const u8,
+    mime: []const u8,
+    size: u64,
+    path: []const u8,
+    url: []const u8,
+    is_image: bool,
+
+    pub fn fromOwned(a: UploadedAttachment) UploadedAttachmentView {
+        return .{
+            .id = a.id,
+            .name = a.name,
+            .mime = a.mime,
+            .size = a.size,
+            .path = a.path,
+            .url = a.url,
+            .is_image = a.is_image,
+        };
+    }
+
+    pub fn toOwned(self: UploadedAttachmentView, allocator: Allocator) Allocator.Error!UploadedAttachment {
+        const id = try allocator.dupe(u8, self.id);
+        errdefer allocator.free(id);
+        const name = try allocator.dupe(u8, self.name);
+        errdefer allocator.free(name);
+        const mime = try allocator.dupe(u8, self.mime);
+        errdefer allocator.free(mime);
+        const path = try allocator.dupe(u8, self.path);
+        errdefer allocator.free(path);
+        const url = try allocator.dupe(u8, self.url);
+        return .{
+            .id = id,
+            .name = name,
+            .mime = mime,
+            .size = self.size,
+            .path = path,
+            .url = url,
+            .is_image = self.is_image,
+        };
+    }
+};
+
+pub fn cloneAttachments(allocator: Allocator, items: []const UploadedAttachmentView) Allocator.Error![]UploadedAttachment {
+    if (items.len == 0) return &.{};
+    const out = try allocator.alloc(UploadedAttachment, items.len);
+    var count: usize = 0;
+    errdefer {
+        for (out[0..count]) |a| a.deinit(allocator);
+        allocator.free(out);
+    }
+    for (items, out) |src, *dst| {
+        dst.* = try src.toOwned(allocator);
+        count += 1;
+    }
+    return out;
+}
+
+pub fn cloneOwnedAttachments(allocator: Allocator, items: []const UploadedAttachment) Allocator.Error![]UploadedAttachment {
+    if (items.len == 0) return &.{};
+    const out = try allocator.alloc(UploadedAttachment, items.len);
+    var count: usize = 0;
+    errdefer {
+        for (out[0..count]) |a| a.deinit(allocator);
+        allocator.free(out);
+    }
+    for (items, out) |src, *dst| {
+        dst.* = try src.clone(allocator);
+        count += 1;
+    }
+    return out;
+}
+
+pub fn freeAttachments(allocator: Allocator, items: []const UploadedAttachment) void {
+    if (items.len == 0) return;
+    for (items) |a| a.deinit(allocator);
+    allocator.free(items);
+}
+
+pub fn isValidUploadId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 64) return false;
+    for (id) |c| {
+        if (!std.ascii.isAlphanumeric(c)) return false;
+    }
+    return true;
+}
+
+pub fn containsUnsafeFilenameSequence(raw: []const u8) bool {
+    if (std.mem.eql(u8, raw, ".") or std.mem.eql(u8, raw, "..")) return true;
+    if (std.mem.indexOf(u8, raw, "..") != null) return true;
+    for (raw) |c| {
+        if (c == 0 or c == '/' or c == '\\' or c == '\r' or c == '\n') return true;
+    }
+    return false;
+}
+
+pub fn sanitizeUploadFilename(allocator: Allocator, raw_name: []const u8, fallback_ext: []const u8) Allocator.Error![]u8 {
+    var clean: std.ArrayList(u8) = .empty;
+    defer clean.deinit(allocator);
+
+    const trimmed = std.mem.trim(u8, raw_name, " \t");
+    for (trimmed) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-') {
+            try clean.append(allocator, c);
+        } else {
+            if (clean.items.len == 0 or clean.items[clean.items.len - 1] != '_') {
+                try clean.append(allocator, '_');
+            }
+        }
+    }
+
+    var start: usize = 0;
+    while (start < clean.items.len and (clean.items[start] == '.' or clean.items[start] == '_')) : (start += 1) {}
+    var end: usize = clean.items.len;
+    while (end > start and (clean.items[end - 1] == '.' or clean.items[end - 1] == '_')) : (end -= 1) {}
+    const slice = clean.items[start..end];
+
+    if (slice.len == 0 or std.mem.indexOf(u8, slice, "..") != null) {
+        return std.fmt.allocPrint(allocator, "upload{s}", .{fallback_ext});
+    }
+
+    if (slice.len <= max_upload_filename_bytes) {
+        return allocator.dupe(u8, slice);
+    }
+
+    if (std.mem.lastIndexOfScalar(u8, slice, '.')) |dot| {
+        const ext = slice[dot..];
+        if (ext.len > 1 and ext.len <= 12 and max_upload_filename_bytes > ext.len + 1) {
+            const stem_len = max_upload_filename_bytes - ext.len;
+            return std.fmt.allocPrint(allocator, "{s}{s}", .{ slice[0..stem_len], ext });
+        }
+    }
+    return allocator.dupe(u8, slice[0..max_upload_filename_bytes]);
+}
+
+pub const ResolvedUpload = struct {
+    path: []u8,
+    name: []u8,
+    size: u64,
+
+    pub fn deinit(self: ResolvedUpload, allocator: Allocator) void {
+        allocator.free(self.path);
+        allocator.free(self.name);
+    }
+};
+
+pub fn resolveUploadById(
+    allocator: Allocator,
+    io: Io,
+    assistant_dir_path: []const u8,
+    id: []const u8,
+) Allocator.Error!?ResolvedUpload {
+    if (!isValidUploadId(id) or assistant_dir_path.len == 0) return null;
+    const uploads_dir_path = try std.fs.path.join(allocator, &.{ assistant_dir_path, uploads_dir_name });
+    defer allocator.free(uploads_dir_path);
+
+    const dir = std.Io.Dir.openDirAbsolute(io, uploads_dir_path, .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+
+    var prefix_buf: [72]u8 = undefined;
+    const prefix = std.fmt.bufPrint(&prefix_buf, "{s}-", .{id}) catch return null;
+
+    var iter = dir.iterate();
+    while (iter.next(io) catch null) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
+        const suffix = entry.name[prefix.len..];
+        if (suffix.len == 0 or containsUnsafeFilenameSequence(suffix)) continue;
+        const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+        if (stat.kind != .file) continue;
+
+        const full_path = try std.fs.path.join(allocator, &.{ uploads_dir_path, entry.name });
+        errdefer allocator.free(full_path);
+        const name_copy = try allocator.dupe(u8, suffix);
+        return .{
+            .path = full_path,
+            .name = name_copy,
+            .size = stat.size,
+        };
+    }
+    return null;
+}
+
 pub const Callbacks = struct {
     ctx: ?*anyopaque = null,
     on_submit: ?*const fn (ctx: *anyopaque, prompt: []const u8, client_id: []const u8) bool = null,
+    on_submit_with_attachments: ?*const fn (ctx: *anyopaque, prompt: []const u8, attachments: []const UploadedAttachmentView, client_id: []const u8) bool = null,
     on_cancel_turn: ?*const fn (ctx: *anyopaque, client_id: []const u8) bool = null,
     on_deepen_start: ?*const fn (ctx: *anyopaque, draft: []const u8, draft_rev: u64, client_id: []const u8) bool = null,
     on_deepen_cancel: ?*const fn (ctx: *anyopaque, client_id: []const u8) bool = null,
@@ -136,6 +345,7 @@ pub const TranscriptEntry = struct {
     delegation_id: ?[]u8 = null,
     submission_id: ?[]u8 = null,
     tool_card: ?ToolCardSnapshot = null,
+    attachments: []UploadedAttachment = &.{},
 
     pub fn deinit(self: TranscriptEntry, allocator: Allocator) void {
         allocator.free(self.role);
@@ -143,6 +353,7 @@ pub const TranscriptEntry = struct {
         if (self.delegation_id) |id| allocator.free(id);
         if (self.submission_id) |sid| allocator.free(sid);
         if (self.tool_card) |card| card.deinit(allocator);
+        freeAttachments(allocator, self.attachments);
     }
 };
 
@@ -584,6 +795,10 @@ pub const SurfaceHub = struct {
         };
     }
 
+    pub fn assistantDirPath(self: *const SurfaceHub) []const u8 {
+        return self.assistant_dir_path;
+    }
+
     pub fn statusSnapshot(self: *SurfaceHub, allocator: Allocator) Allocator.Error!HubStatusSnapshot {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -866,7 +1081,7 @@ pub const SurfaceHub = struct {
     }
 
     pub fn submit(self: *SurfaceHub, text: []const u8, client_id: []const u8) Allocator.Error!SubmitResult {
-        return self.submitWithId(text, client_id, null);
+        return self.submitWithAttachments(text, client_id, null, &.{});
     }
 
     pub fn submitWithId(
@@ -874,6 +1089,16 @@ pub const SurfaceHub = struct {
         text: []const u8,
         client_id: []const u8,
         submission_id: ?[]const u8,
+    ) Allocator.Error!SubmitResult {
+        return self.submitWithAttachments(text, client_id, submission_id, &.{});
+    }
+
+    pub fn submitWithAttachments(
+        self: *SurfaceHub,
+        text: []const u8,
+        client_id: []const u8,
+        submission_id: ?[]const u8,
+        attachments: []const UploadedAttachmentView,
     ) Allocator.Error!SubmitResult {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
 
@@ -905,6 +1130,8 @@ pub const SurfaceHub = struct {
             defer if (!committed) {
                 if (entry_sid) |sid| self.allocator.free(sid);
             };
+            const entry_attachments = try cloneAttachments(self.allocator, attachments);
+            defer if (!committed) freeAttachments(self.allocator, entry_attachments);
 
             const rec_client: ?[]u8 = if (entry_sid != null) try self.allocator.dupe(u8, client_id) else null;
             defer if (!committed) {
@@ -932,6 +1159,7 @@ pub const SurfaceHub = struct {
             });
             defer self.allocator.free(draft_event);
 
+            const event_attachments: ?[]const UploadedAttachmentView = if (attachments.len > 0) attachments else null;
             const entry_event = try stdio_rpc.encodeJsonLine(self.allocator, .{
                 .type = "entry_append",
                 .seq = entry_seq,
@@ -941,6 +1169,7 @@ pub const SurfaceHub = struct {
                     .text = text,
                     .ts_ms = now_ms,
                     .submission_id = submission_id,
+                    .attachments = event_attachments,
                 },
             });
             defer self.allocator.free(entry_event);
@@ -966,8 +1195,17 @@ pub const SurfaceHub = struct {
                 try self.recent_submissions.ensureUnusedCapacity(self.allocator, 1);
             }
 
-            if (self.callbacks.on_submit) |on_submit| {
-                if (self.callbacks.ctx) |ctx| {
+            if (self.callbacks.ctx) |ctx| {
+                if (self.callbacks.on_submit_with_attachments) |on_submit_att| {
+                    if (!on_submit_att(ctx, text, attachments, client_id)) {
+                        break :blk .{
+                            .accepted = false,
+                            .seq = self.seq,
+                            .draft_rev = self.draft.rev,
+                            .entry_id = 0,
+                        };
+                    }
+                } else if (self.callbacks.on_submit) |on_submit| {
                     if (!on_submit(ctx, text, client_id)) {
                         break :blk .{
                             .accepted = false,
@@ -998,6 +1236,7 @@ pub const SurfaceHub = struct {
                 .text = entry_text,
                 .ts_ms = now_ms,
                 .submission_id = entry_sid,
+                .attachments = entry_attachments,
             });
             self.trimEntriesLocked();
 
@@ -2162,6 +2401,7 @@ pub const SurfaceHub = struct {
             delegation_id: ?[]const u8 = null,
             submission_id: ?[]const u8 = null,
             tool_card: ?ToolCardView = null,
+            attachments: ?[]const UploadedAttachment = null,
         };
         const entries = try self.allocator.alloc(EntryView, self.entries.items.len);
         defer self.allocator.free(entries);
@@ -2174,6 +2414,7 @@ pub const SurfaceHub = struct {
                 .delegation_id = e.delegation_id,
                 .submission_id = e.submission_id,
                 .tool_card = if (e.tool_card) |card| ToolCardView.fromSnapshot(card) else null,
+                .attachments = if (e.attachments.len > 0) e.attachments else null,
             };
         }
 
@@ -2609,4 +2850,58 @@ test "surface hub rejecting on_submit preserves draft, broadcasts no user entry,
     try std.testing.expectEqual(@as(usize, 0), snap_obj.get("entries").?.array.items.len);
     try std.testing.expectEqualStrings("keep my draft", snap_obj.get("draft").?.object.get("text").?.string);
     try std.testing.expectEqual(@as(i64, 1), snap_obj.get("draft").?.object.get("rev").?.integer);
+}
+
+test "surface hub submitWithAttachments preserves attachments in entry_append, snapshot, and callback" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const AttSpy = struct {
+        called: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+
+        fn onSubmitAtt(ctx: *anyopaque, prompt: []const u8, atts: []const UploadedAttachmentView, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (prompt.len == 0 and atts.len == 1 and atts[0].is_image) {
+                self.count.store(atts.len, .release);
+                self.called.store(true, .release);
+            }
+            return true;
+        }
+    };
+    var spy: AttSpy = .{};
+
+    const hub = try SurfaceHub.start(allocator, io, "/tmp/test-assistant-atts");
+    defer hub.stop();
+    hub.setCallbacks(.{
+        .ctx = &spy,
+        .on_submit_with_attachments = AttSpy.onSubmitAtt,
+    });
+
+    const atts = [_]UploadedAttachmentView{.{
+        .id = "deadbeef01234567",
+        .name = "diagram.png",
+        .mime = "image/png",
+        .size = 64,
+        .path = "/tmp/test-assistant-atts/uploads/deadbeef01234567-diagram.png",
+        .url = "/api/uploads/deadbeef01234567",
+        .is_image = true,
+    }};
+
+    const res = try hub.submitWithAttachments("", "web-1", "sub-att-1", &atts);
+    try std.testing.expect(res.accepted);
+    try std.testing.expect(spy.called.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), spy.count.load(.acquire));
+
+    const snap = try hub.encodeSnapshotJson(allocator, "{\"counts\":{},\"jobs\":[]}", true);
+    defer allocator.free(snap);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, snap, .{});
+    defer parsed.deinit();
+    const entries = parsed.value.object.get("entries").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    const entry_atts = entries[0].object.get("attachments").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), entry_atts.len);
+    try std.testing.expectEqualStrings("deadbeef01234567", entry_atts[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("/api/uploads/deadbeef01234567", entry_atts[0].object.get("url").?.string);
+    try std.testing.expect(entry_atts[0].object.get("is_image").?.bool);
 }

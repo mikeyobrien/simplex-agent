@@ -797,6 +797,11 @@ pub const Server = struct {
         text: []const u8,
         client_id: []const u8,
         submission_id: ?[]const u8,
+        attachments: []daemon_hub.UploadedAttachment = &.{},
+
+        fn deinit(self: ParsedSubmit, allocator: Allocator) void {
+            daemon_hub.freeAttachments(allocator, self.attachments);
+        }
     };
 
     const SubmitParseOutcome = union(enum) {
@@ -807,7 +812,123 @@ pub const Server = struct {
         },
     };
 
-    fn parseSubmitRequest(obj: std.json.ObjectMap, default_client_id: []const u8) SubmitParseOutcome {
+    fn parseSubmitAttachments(
+        self: *Server,
+        obj: std.json.ObjectMap,
+        submission_id: ?[]const u8,
+    ) Allocator.Error!union(enum) {
+        ok: []daemon_hub.UploadedAttachment,
+        err: struct { submission_id: ?[]const u8, message: []const u8 },
+    } {
+        const raw_val = obj.get("attachments") orelse return .{ .ok = &.{} };
+        if (raw_val == .null) return .{ .ok = &.{} };
+        if (raw_val != .array) {
+            return .{ .err = .{
+                .submission_id = submission_id,
+                .message = "submit 'attachments' must be an array.",
+            } };
+        }
+        const items = raw_val.array.items;
+        if (items.len == 0) return .{ .ok = &.{} };
+        if (items.len > daemon_hub.max_submit_attachments) {
+            return .{ .err = .{
+                .submission_id = submission_id,
+                .message = "submit 'attachments' exceeds maximum allowed count (16).",
+            } };
+        }
+
+        const assistant_dir = self.hub.assistantDirPath();
+        var list: std.ArrayList(daemon_hub.UploadedAttachment) = .empty;
+        errdefer {
+            for (list.items) |att| att.deinit(self.allocator);
+            list.deinit(self.allocator);
+        }
+
+        for (items) |item| {
+            if (item != .object) {
+                for (list.items) |att| att.deinit(self.allocator);
+                list.deinit(self.allocator);
+                return .{ .err = .{
+                    .submission_id = submission_id,
+                    .message = "Each submit attachment must be a JSON object.",
+                } };
+            }
+            const aobj = item.object;
+            const id_val = aobj.get("id") orelse {
+                for (list.items) |att| att.deinit(self.allocator);
+                list.deinit(self.allocator);
+                return .{ .err = .{
+                    .submission_id = submission_id,
+                    .message = "Attachment requires a valid string 'id'.",
+                } };
+            };
+            if (id_val != .string or !daemon_hub.isValidUploadId(id_val.string)) {
+                for (list.items) |att| att.deinit(self.allocator);
+                list.deinit(self.allocator);
+                return .{ .err = .{
+                    .submission_id = submission_id,
+                    .message = "Attachment 'id' is invalid.",
+                } };
+            }
+            const resolved_opt = try daemon_hub.resolveUploadById(self.allocator, self.io, assistant_dir, id_val.string);
+            const resolved = resolved_opt orelse {
+                for (list.items) |att| att.deinit(self.allocator);
+                list.deinit(self.allocator);
+                return .{ .err = .{
+                    .submission_id = submission_id,
+                    .message = "Attachment upload was not found.",
+                } };
+            };
+            defer resolved.deinit(self.allocator);
+
+            const name_raw = parseOptionalString(aobj, "name") catch {
+                for (list.items) |att| att.deinit(self.allocator);
+                list.deinit(self.allocator);
+                return .{ .err = .{
+                    .submission_id = submission_id,
+                    .message = "Attachment 'name' must be a string without NUL bytes.",
+                } };
+            };
+            const effective_name = if (name_raw) |n| (if (n.len > 0 and n.len <= 255 and std.mem.indexOfAny(u8, n, "\r\n") == null) n else resolved.name) else resolved.name;
+
+            const mime_raw = parseOptionalString(aobj, "mime") catch {
+                for (list.items) |att| att.deinit(self.allocator);
+                list.deinit(self.allocator);
+                return .{ .err = .{
+                    .submission_id = submission_id,
+                    .message = "Attachment 'mime' must be a string without NUL bytes.",
+                } };
+            };
+            const effective_mime = if (mime_raw) |m| (if (m.len > 0 and m.len <= 128 and std.mem.indexOfAny(u8, m, "\r\n") == null) m else "application/octet-stream") else "application/octet-stream";
+
+            const is_image = if (aobj.get("is_image")) |v| (v == .bool and v.bool) else false;
+
+            const id_copy = try self.allocator.dupe(u8, id_val.string);
+            errdefer self.allocator.free(id_copy);
+            const name_copy = try self.allocator.dupe(u8, effective_name);
+            errdefer self.allocator.free(name_copy);
+            const mime_copy = try self.allocator.dupe(u8, effective_mime);
+            errdefer self.allocator.free(mime_copy);
+            const path_copy = try self.allocator.dupe(u8, resolved.path);
+            errdefer self.allocator.free(path_copy);
+            const url_copy = try std.fmt.allocPrint(self.allocator, "/api/uploads/{s}", .{id_val.string});
+            errdefer self.allocator.free(url_copy);
+
+            try list.append(self.allocator, .{
+                .id = id_copy,
+                .name = name_copy,
+                .mime = mime_copy,
+                .size = resolved.size,
+                .path = path_copy,
+                .url = url_copy,
+                .is_image = is_image,
+            });
+        }
+
+        return .{ .ok = try list.toOwnedSlice(self.allocator) };
+    }
+
+    fn parseSubmitRequest(self: *Server, obj: std.json.ObjectMap, default_client_id: []const u8) Allocator.Error!SubmitParseOutcome {
         const parsed_sid = parseOptionalString(obj, "submission_id") catch {
             return .{ .err = .{
                 .submission_id = null,
@@ -824,34 +945,71 @@ pub const Server = struct {
         }
         const submission_id: ?[]const u8 = if (parsed_sid) |sid| (if (sid.len > 0) sid else null) else null;
 
-        const text_val = obj.get("text") orelse {
-            return .{ .err = .{
-                .submission_id = submission_id,
-                .message = "submit requires a non-empty string 'text'.",
-            } };
+        const attachments = switch (try self.parseSubmitAttachments(obj, submission_id)) {
+            .ok => |atts| atts,
+            .err => |failure| return .{ .err = .{
+                .submission_id = failure.submission_id,
+                .message = failure.message,
+            } },
         };
-        if (text_val != .string) {
-            return .{ .err = .{
-                .submission_id = submission_id,
-                .message = "submit requires a non-empty string 'text'.",
-            } };
-        }
-        validateSubmitText(text_val.string) catch |err| switch (err) {
-            error.EmptySubmit => return .{ .err = .{
-                .submission_id = submission_id,
-                .message = "submit requires a non-empty string 'text'.",
-            } },
-            error.InvalidSubmitNul => return .{ .err = .{
-                .submission_id = submission_id,
-                .message = "submit 'text' must be a string without NUL bytes.",
-            } },
-            error.SubmitTooLong => return .{ .err = .{
-                .submission_id = submission_id,
-                .message = "submit 'text' exceeds maximum allowed length (64 KiB).",
-            } },
+        errdefer daemon_hub.freeAttachments(self.allocator, attachments);
+
+        const text_str: []const u8 = blk: {
+            const text_val = obj.get("text") orelse {
+                if (attachments.len > 0) break :blk "";
+                daemon_hub.freeAttachments(self.allocator, attachments);
+                return .{ .err = .{
+                    .submission_id = submission_id,
+                    .message = "submit requires a non-empty string 'text'.",
+                } };
+            };
+            if (text_val == .null and attachments.len > 0) break :blk "";
+            if (text_val != .string) {
+                daemon_hub.freeAttachments(self.allocator, attachments);
+                return .{ .err = .{
+                    .submission_id = submission_id,
+                    .message = "submit requires a non-empty string 'text'.",
+                } };
+            }
+            if (attachments.len > 0) {
+                if (std.mem.indexOfScalar(u8, text_val.string, 0) != null) {
+                    daemon_hub.freeAttachments(self.allocator, attachments);
+                    return .{ .err = .{
+                        .submission_id = submission_id,
+                        .message = "submit 'text' must be a string without NUL bytes.",
+                    } };
+                }
+                if (text_val.string.len > daemon_hub.max_draft_bytes) {
+                    daemon_hub.freeAttachments(self.allocator, attachments);
+                    return .{ .err = .{
+                        .submission_id = submission_id,
+                        .message = "submit 'text' exceeds maximum allowed length (64 KiB).",
+                    } };
+                }
+            } else {
+                validateSubmitText(text_val.string) catch |err| {
+                    daemon_hub.freeAttachments(self.allocator, attachments);
+                    return switch (err) {
+                        error.EmptySubmit => .{ .err = .{
+                            .submission_id = submission_id,
+                            .message = "submit requires a non-empty string 'text'.",
+                        } },
+                        error.InvalidSubmitNul => .{ .err = .{
+                            .submission_id = submission_id,
+                            .message = "submit 'text' must be a string without NUL bytes.",
+                        } },
+                        error.SubmitTooLong => .{ .err = .{
+                            .submission_id = submission_id,
+                            .message = "submit 'text' exceeds maximum allowed length (64 KiB).",
+                        } },
+                    };
+                };
+            }
+            break :blk text_val.string;
         };
 
         const parsed_client = parseOptionalString(obj, "client_id") catch {
+            daemon_hub.freeAttachments(self.allocator, attachments);
             return .{ .err = .{
                 .submission_id = submission_id,
                 .message = "submit 'client_id' must be a string without NUL bytes.",
@@ -859,6 +1017,7 @@ pub const Server = struct {
         };
         const client_id = parsed_client orelse default_client_id;
         if (client_id.len > daemon_hub.max_client_id_bytes) {
+            daemon_hub.freeAttachments(self.allocator, attachments);
             return .{ .err = .{
                 .submission_id = submission_id,
                 .message = "submit 'client_id' exceeds maximum length.",
@@ -866,9 +1025,10 @@ pub const Server = struct {
         }
 
         return .{ .ok = .{
-            .text = text_val.string,
+            .text = text_str,
             .client_id = client_id,
             .submission_id = submission_id,
+            .attachments = attachments,
         } };
     }
 
@@ -878,14 +1038,26 @@ pub const Server = struct {
         obj: std.json.ObjectMap,
         default_client_id: []const u8,
     ) void {
-        const req = switch (parseSubmitRequest(obj, default_client_id)) {
+        const outcome = self.parseSubmitRequest(obj, default_client_id) catch {
+            self.hub.sendSubmitNack(subscriber_id, null, "internal_error", "Daemon failed to parse message.") catch {};
+            return;
+        };
+        const req = switch (outcome) {
             .ok => |parsed| parsed,
             .err => |failure| {
                 self.hub.sendSubmitNack(subscriber_id, failure.submission_id, "invalid_request", failure.message) catch {};
                 return;
             },
         };
-        const submitted = self.hub.submitWithId(req.text, req.client_id, req.submission_id) catch {
+        defer req.deinit(self.allocator);
+
+        var view_buf: [daemon_hub.max_submit_attachments]daemon_hub.UploadedAttachmentView = undefined;
+        for (req.attachments, 0..) |att, i| {
+            view_buf[i] = daemon_hub.UploadedAttachmentView.fromOwned(att);
+        }
+        const views = view_buf[0..req.attachments.len];
+
+        const submitted = self.hub.submitWithAttachments(req.text, req.client_id, req.submission_id, views) catch {
             self.hub.sendSubmitNack(subscriber_id, req.submission_id, "internal_error", "Daemon failed to accept message.") catch {};
             return;
         };
@@ -901,12 +1073,19 @@ pub const Server = struct {
         obj: std.json.ObjectMap,
         default_client_id: []const u8,
     ) Allocator.Error![]u8 {
-        const req = switch (parseSubmitRequest(obj, default_client_id)) {
+        const req = switch (try self.parseSubmitRequest(obj, default_client_id)) {
             .ok => |parsed| parsed,
             .err => |failure| return encodeError(self.allocator, "invalid_request", failure.message),
         };
+        defer req.deinit(self.allocator);
 
-        const submitted = try self.hub.submitWithId(req.text, req.client_id, req.submission_id);
+        var view_buf: [daemon_hub.max_submit_attachments]daemon_hub.UploadedAttachmentView = undefined;
+        for (req.attachments, 0..) |att, i| {
+            view_buf[i] = daemon_hub.UploadedAttachmentView.fromOwned(att);
+        }
+        const views = view_buf[0..req.attachments.len];
+
+        const submitted = try self.hub.submitWithAttachments(req.text, req.client_id, req.submission_id, views);
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
             .op = "submit",

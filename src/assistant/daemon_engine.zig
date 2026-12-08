@@ -5,6 +5,7 @@ const better_prompt_mod = @import("../agent/better_prompt.zig");
 const chat_mod = @import("../agent/chat.zig");
 const commands_mod = @import("../agent/commands.zig");
 const daemon_hub_mod = @import("daemon_hub.zig");
+const image_mod = @import("../image.zig");
 const provider_mod = @import("../providers/provider.zig");
 const runner_mod = @import("runner.zig");
 const store_mod = @import("store.zig");
@@ -41,9 +42,32 @@ pub const SetupNoticeHook = struct {
     current: *const fn (ctx: *anyopaque) ?[]const u8,
 };
 
+const PendingSubmit = struct {
+    prompt: []u8,
+    attachments: []daemon_hub_mod.UploadedAttachment = &.{},
+
+    fn deinit(self: PendingSubmit, allocator: Allocator) void {
+        allocator.free(self.prompt);
+        daemon_hub_mod.freeAttachments(allocator, self.attachments);
+    }
+};
+
+const PreparedSubmit = struct {
+    display_text: []u8,
+    model_text: []u8,
+    images: []image_mod.Attachment,
+
+    fn deinit(self: PreparedSubmit, allocator: Allocator) void {
+        allocator.free(self.display_text);
+        allocator.free(self.model_text);
+        image_mod.free(allocator, self.images);
+    }
+};
+
 const DaemonCommand = union(enum) {
     submit: struct {
         prompt: []u8,
+        attachments: []daemon_hub_mod.UploadedAttachment = &.{},
         client_id: []u8,
     },
     cancel_turn: struct {
@@ -62,6 +86,7 @@ const DaemonCommand = union(enum) {
         switch (self) {
             .submit => |s| {
                 allocator.free(s.prompt);
+                daemon_hub_mod.freeAttachments(allocator, s.attachments);
                 allocator.free(s.client_id);
             },
             .cancel_turn => |c| allocator.free(c.client_id),
@@ -411,7 +436,7 @@ pub const DaemonEngine = struct {
     command_pipe: WakePipe,
     cmd_mutex: Io.Mutex = .init,
     pending_cmds: std.ArrayList(DaemonCommand) = .empty,
-    pending_submits: std.ArrayList([]u8) = .empty,
+    pending_submits: std.ArrayList(PendingSubmit) = .empty,
     pending_submit_count: std.atomic.Value(usize) = .init(0),
     shutdown_requested: std.atomic.Value(bool) = .init(false),
     deepen: better_prompt_mod.DeepenWorker = .{},
@@ -479,6 +504,7 @@ pub const DaemonEngine = struct {
         self.runner.setDaemonCallbacks(.{
             .ctx = self,
             .on_submit = onSubmitCallback,
+            .on_submit_with_attachments = onSubmitWithAttachmentsCallback,
             .on_cancel_turn = onCancelTurnCallback,
             .on_deepen_start = onDeepenStartCallback,
             .on_deepen_cancel = onDeepenCancelCallback,
@@ -576,10 +602,24 @@ pub const DaemonEngine = struct {
     }
 
     fn onSubmitCallback(ctx: *anyopaque, prompt: []const u8, client_id: []const u8) bool {
+        return onSubmitWithAttachmentsCallback(ctx, prompt, &.{}, client_id);
+    }
+
+    fn onSubmitWithAttachmentsCallback(
+        ctx: *anyopaque,
+        prompt: []const u8,
+        attachments: []const daemon_hub_mod.UploadedAttachmentView,
+        client_id: []const u8,
+    ) bool {
         const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
         const prompt_copy = self.allocator.dupe(u8, prompt) catch return false;
         const client_copy = self.allocator.dupe(u8, client_id) catch {
             self.allocator.free(prompt_copy);
+            return false;
+        };
+        const att_copies = daemon_hub_mod.cloneAttachments(self.allocator, attachments) catch {
+            self.allocator.free(prompt_copy);
+            self.allocator.free(client_copy);
             return false;
         };
 
@@ -587,12 +627,14 @@ pub const DaemonEngine = struct {
         self.pending_cmds.append(self.allocator, .{
             .submit = .{
                 .prompt = prompt_copy,
+                .attachments = att_copies,
                 .client_id = client_copy,
             },
         }) catch {
             self.cmd_mutex.unlock(self.io);
             self.allocator.free(prompt_copy);
             self.allocator.free(client_copy);
+            daemon_hub_mod.freeAttachments(self.allocator, att_copies);
             return false;
         };
         self.cmd_mutex.unlock(self.io);
@@ -683,7 +725,7 @@ pub const DaemonEngine = struct {
 
         for (batch.items) |cmd| {
             switch (cmd) {
-                .submit => |s| try self.handleSubmit(s.prompt),
+                .submit => |s| try self.handleSubmit(s.prompt, s.attachments),
                 .cancel_turn => try self.handleCancelTurn(),
                 .deepen_start => |d| try self.handleDeepenStart(d.draft, d.draft_rev),
                 .deepen_cancel => try self.handleDeepenCancel(),
@@ -696,25 +738,34 @@ pub const DaemonEngine = struct {
     }
 
     fn clearPendingSubmits(self: *DaemonEngine) void {
-        for (self.pending_submits.items) |prompt| self.allocator.free(prompt);
+        for (self.pending_submits.items) |item| item.deinit(self.allocator);
         self.pending_submits.clearRetainingCapacity();
         self.pending_submit_count.store(0, .release);
     }
 
-    fn enqueuePendingSubmit(self: *DaemonEngine, trimmed: []const u8) Allocator.Error!void {
+    fn enqueuePendingSubmit(
+        self: *DaemonEngine,
+        trimmed: []const u8,
+        attachments: []const daemon_hub_mod.UploadedAttachment,
+    ) Allocator.Error!void {
         const copy = try self.allocator.dupe(u8, trimmed);
         errdefer self.allocator.free(copy);
-        try self.pending_submits.append(self.allocator, copy);
+        const att_copies = try daemon_hub_mod.cloneOwnedAttachments(self.allocator, attachments);
+        errdefer daemon_hub_mod.freeAttachments(self.allocator, att_copies);
+        try self.pending_submits.append(self.allocator, .{
+            .prompt = copy,
+            .attachments = att_copies,
+        });
         self.pending_submit_count.store(self.pending_submits.items.len, .release);
     }
 
     fn drainPendingSubmits(self: *DaemonEngine) !void {
         while (self.pending_submits.items.len > 0) {
             const next = self.pending_submits.items[0];
-            if (!try self.tryDispatchSubmit(next)) break;
+            if (!try self.tryDispatchSubmit(next.prompt, next.attachments)) break;
             _ = self.pending_submits.orderedRemove(0);
             self.pending_submit_count.store(self.pending_submits.items.len, .release);
-            self.allocator.free(next);
+            next.deinit(self.allocator);
         }
     }
 
@@ -804,11 +855,112 @@ pub const DaemonEngine = struct {
         }
     }
 
-    fn handleSubmit(self: *DaemonEngine, raw_prompt: []const u8) !void {
-        const trimmed = std.mem.trim(u8, raw_prompt, " \t\r\n");
-        if (trimmed.len == 0) return;
+    fn formatAttachmentSize(buf: []u8, bytes: u64) []const u8 {
+        if (bytes < 1024) {
+            return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "0 B";
+        }
+        if (bytes < 1024 * 1024) {
+            const tenths = (bytes * 10 + 512) / 1024;
+            return std.fmt.bufPrint(buf, "{d}.{d} KiB", .{ tenths / 10, tenths % 10 }) catch "1 KiB";
+        }
+        const tenths = (bytes * 10 + (512 * 1024)) / (1024 * 1024);
+        return std.fmt.bufPrint(buf, "{d}.{d} MiB", .{ tenths / 10, tenths % 10 }) catch "1 MiB";
+    }
 
-        if (std.mem.eql(u8, trimmed, "/shutdown")) {
+    fn readAttachmentBytes(self: *DaemonEngine, abs_path: []const u8, limit: usize) ?[]u8 {
+        const file = std.Io.Dir.openFileAbsolute(self.io, abs_path, .{}) catch return null;
+        defer file.close(self.io);
+        var read_buf: [4096]u8 = undefined;
+        var reader = file.reader(self.io, &read_buf);
+        return reader.interface.allocRemaining(self.allocator, .limited(limit)) catch null;
+    }
+
+    fn prepareSubmitPayload(
+        self: *DaemonEngine,
+        trimmed: []const u8,
+        attachments: []const daemon_hub_mod.UploadedAttachment,
+    ) Allocator.Error!PreparedSubmit {
+        if (attachments.len == 0) {
+            const display = try self.allocator.dupe(u8, trimmed);
+            errdefer self.allocator.free(display);
+            const model = try self.allocator.dupe(u8, trimmed);
+            return .{ .display_text = display, .model_text = model, .images = &.{} };
+        }
+
+        var loaded_images: std.ArrayList(image_mod.Attachment) = .empty;
+        errdefer {
+            for (loaded_images.items) |img| self.allocator.free(img.bytes);
+            loaded_images.deinit(self.allocator);
+        }
+        var total_image_bytes: usize = 0;
+
+        var context_buf: std.ArrayList(u8) = .empty;
+        defer context_buf.deinit(self.allocator);
+
+        for (attachments) |att| {
+            var loaded_as_image = false;
+            var effective_mime: []const u8 = att.mime;
+
+            if (att.path.len > 0 and (att.is_image or std.mem.startsWith(u8, att.mime, "image/"))) {
+                if (loaded_images.items.len < image_mod.max_attachments and total_image_bytes < image_mod.max_bytes) {
+                    const remaining_budget = image_mod.max_bytes - total_image_bytes;
+                    if (self.readAttachmentBytes(att.path, remaining_budget)) |bytes| {
+                        if (image_mod.Format.sniff(bytes)) |fmt| {
+                            try loaded_images.append(self.allocator, .{ .format = fmt, .bytes = bytes });
+                            total_image_bytes += bytes.len;
+                            effective_mime = fmt.mimeType();
+                            loaded_as_image = true;
+                        } else {
+                            self.allocator.free(bytes);
+                        }
+                    }
+                }
+            }
+
+            if (context_buf.items.len > 0) try context_buf.append(self.allocator, '\n');
+            var size_buf: [32]u8 = undefined;
+            const size_str = formatAttachmentSize(&size_buf, att.size);
+            const label: []const u8 = if (loaded_as_image) "Attached image" else "Attached file";
+            try context_buf.print(
+                self.allocator,
+                "[{s}: {s} ({s}, {s}) at {s}]",
+                .{ label, att.name, effective_mime, size_str, att.path },
+            );
+        }
+
+        const model_text = if (trimmed.len > 0 and context_buf.items.len > 0)
+            try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ trimmed, context_buf.items })
+        else if (context_buf.items.len > 0)
+            try self.allocator.dupe(u8, context_buf.items)
+        else
+            try self.allocator.dupe(u8, trimmed);
+        errdefer self.allocator.free(model_text);
+
+        const display_text = if (trimmed.len > 0)
+            try self.allocator.dupe(u8, trimmed)
+        else if (loaded_images.items.len > 0)
+            try self.allocator.dupe(u8, "")
+        else
+            try self.allocator.dupe(u8, context_buf.items);
+        errdefer self.allocator.free(display_text);
+
+        const images_slice = try loaded_images.toOwnedSlice(self.allocator);
+        return .{
+            .display_text = display_text,
+            .model_text = model_text,
+            .images = images_slice,
+        };
+    }
+
+    fn handleSubmit(
+        self: *DaemonEngine,
+        raw_prompt: []const u8,
+        attachments: []const daemon_hub_mod.UploadedAttachment,
+    ) !void {
+        const trimmed = std.mem.trim(u8, raw_prompt, " \t\r\n");
+        if (trimmed.len == 0 and attachments.len == 0) return;
+
+        if (attachments.len == 0 and std.mem.eql(u8, trimmed, "/shutdown")) {
             if (self.runner.surfaceHub()) |hub| {
                 hub.publishNotice("Assistant daemon shutting down.") catch {};
             }
@@ -817,29 +969,36 @@ pub const DaemonEngine = struct {
         }
 
         if (self.pending_submits.items.len > 0) {
-            try self.enqueuePendingSubmit(trimmed);
+            try self.enqueuePendingSubmit(trimmed, attachments);
             try self.drainPendingSubmits();
             return;
         }
 
-        if (!try self.tryDispatchSubmit(trimmed)) {
-            try self.enqueuePendingSubmit(trimmed);
+        if (!try self.tryDispatchSubmit(trimmed, attachments)) {
+            try self.enqueuePendingSubmit(trimmed, attachments);
         }
     }
 
-    fn tryDispatchSubmit(self: *DaemonEngine, trimmed: []const u8) !bool {
+    fn tryDispatchSubmit(
+        self: *DaemonEngine,
+        trimmed: []const u8,
+        attachments: []const daemon_hub_mod.UploadedAttachment,
+    ) !bool {
         if (self.worker.isBusy()) {
             if (self.worker.isAdvisoryTurn()) {
                 try self.app.appendNotice("Waiting for scheduled wake turn to finish before accepting new prompts.");
                 return true;
             }
+            const prepared = try self.prepareSubmitPayload(trimmed, attachments);
+            defer prepared.deinit(self.allocator);
+
             const pre_len = self.app.entries.items.len;
-            const enqueued = self.worker.enqueueUserMessage(trimmed) catch |err| switch (err) {
+            const enqueued = self.worker.enqueueUserMessageWithImages(prepared.model_text, prepared.images) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => false,
             };
             if (enqueued) {
-                try self.app.appendQueuedUserWithImages(trimmed, &.{});
+                try self.app.appendQueuedUserWithImages(prepared.display_text, prepared.images);
                 try self.mirror.skipPublishedEntry(pre_len);
                 return true;
             }
@@ -851,7 +1010,7 @@ pub const DaemonEngine = struct {
             if (self.worker.isBusy()) return false;
         }
 
-        if (trimmed[0] == '/') {
+        if (attachments.len == 0 and trimmed.len > 0 and trimmed[0] == '/') {
             if (self.command_executor) |exec| {
                 switch (try exec.execute(exec.ctx, trimmed)) {
                     .not_a_command => {},
@@ -874,7 +1033,7 @@ pub const DaemonEngine = struct {
                     },
                     .prompt => |expanded| {
                         defer expanded.deinit(self.allocator);
-                        _ = try self.startForegroundTurn(expanded.display_text, expanded.model_text, true);
+                        _ = try self.startForegroundTurn(expanded.display_text, expanded.model_text, &.{}, true);
                         return true;
                     },
                 }
@@ -886,7 +1045,10 @@ pub const DaemonEngine = struct {
             return true;
         }
 
-        const started = try self.startForegroundTurn(trimmed, trimmed, true);
+        const prepared = try self.prepareSubmitPayload(trimmed, attachments);
+        defer prepared.deinit(self.allocator);
+
+        const started = try self.startForegroundTurn(prepared.display_text, prepared.model_text, prepared.images, true);
         if (!started and self.worker.isBusy()) return false;
         return true;
     }
@@ -895,20 +1057,32 @@ pub const DaemonEngine = struct {
         self: *DaemonEngine,
         display_text: []const u8,
         model_text: []const u8,
+        images: []const image_mod.Attachment,
         user_already_in_hub: bool,
     ) !bool {
         if (self.user_profile_sync) |up| {
             try up.sync(up.ctx);
         }
         const pre_len = self.app.entries.items.len;
-        const started = try self.worker.startWithPrompt(
-            self.io,
-            self.session,
-            self.app,
-            self.provider,
-            display_text,
-            model_text,
-        );
+        const started = if (images.len > 0 or display_text.len == 0)
+            try self.worker.startWithPromptAndImages(
+                self.io,
+                self.session,
+                self.app,
+                self.provider,
+                display_text,
+                model_text,
+                images,
+            )
+        else
+            try self.worker.startWithPrompt(
+                self.io,
+                self.session,
+                self.app,
+                self.provider,
+                display_text,
+                model_text,
+            );
         if (started and user_already_in_hub and self.app.entries.items.len > pre_len and self.app.entries.items[pre_len].kind == .user_prose) {
             try self.mirror.skipPublishedEntry(pre_len);
         }
@@ -1225,4 +1399,101 @@ test "HubMirror propagates layout_mode, tool_reasoning_mode, and tool_reasoning_
 
     try std.testing.expect(saw_calm_event);
     try std.testing.expect(saw_plain_event);
+}
+
+test "DaemonEngine loads PNG upload as native image.Attachment and injects path context for attachment-only submit" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const hub = runner.surfaceHub().?;
+    const assistant_dir = hub.assistantDirPath();
+
+    var uploads_dir = try tmp.dir.createDirPathOpen(io, daemon_hub_mod.uploads_dir_name, .{ .permissions = .fromMode(0o700) });
+    uploads_dir.close(io);
+
+    const png_bytes = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89";
+    const log_bytes = "ERROR: connection refused\n";
+
+    const uploads_path = try std.fs.path.join(allocator, &.{ assistant_dir, daemon_hub_mod.uploads_dir_name });
+    defer allocator.free(uploads_path);
+    const png_path = try std.fs.path.join(allocator, &.{ uploads_path, "abc12345-shot.png" });
+    defer allocator.free(png_path);
+    const log_path = try std.fs.path.join(allocator, &.{ uploads_path, "def67890-error.log" });
+    defer allocator.free(log_path);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "uploads/abc12345-shot.png", .data = png_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "uploads/def67890-error.log", .data = log_bytes });
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Inspected both attachments." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "fake/vision", &steps);
+    defer scripted.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var engine = DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = scripted.chatProvider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const atts = [_]daemon_hub_mod.UploadedAttachmentView{
+        .{
+            .id = "abc12345",
+            .name = "shot.png",
+            .mime = "image/png",
+            .size = png_bytes.len,
+            .path = png_path,
+            .url = "/api/uploads/abc12345",
+            .is_image = true,
+        },
+        .{
+            .id = "def67890",
+            .name = "error.log",
+            .mime = "text/plain",
+            .size = log_bytes.len,
+            .path = log_path,
+            .url = "/api/uploads/def67890",
+            .is_image = false,
+        },
+    };
+    const sub_res = try hub.submitWithAttachments("", "web-1", "sub-img-only", &atts);
+    try std.testing.expect(sub_res.accepted);
+
+    var ticks: usize = 0;
+    while (ticks < 200) : (ticks += 1) {
+        try engine.step();
+        if (scripted.recordedCount() > 0 and !worker.isBusy()) break;
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(usize, 1), scripted.recordedCount());
+    const msgs = scripted.recordedMessages(0);
+    try std.testing.expect(msgs.len >= 1);
+    const user_msg = msgs[msgs.len - 1];
+    try std.testing.expectEqual(provider_mod.Role.user, user_msg.role);
+    try std.testing.expectEqual(@as(usize, 1), user_msg.images.len);
+    try std.testing.expectEqual(image_mod.Format.png, user_msg.images[0].format);
+    try std.testing.expectEqualSlices(u8, png_bytes, user_msg.images[0].bytes);
+    try std.testing.expect(std.mem.indexOf(u8, user_msg.content, png_path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, user_msg.content, log_path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, user_msg.content, "[Attached file: error.log") != null);
 }
