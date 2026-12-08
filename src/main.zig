@@ -884,7 +884,7 @@ const Runtime = struct {
 
     fn handleSubmitKey(self: *Runtime, outcome: *LoopOutcome) !void {
         if (self.app.completeSlashCommand(self.window)) outcome.dirty = true;
-        if (self.app.hasFocusedLink() and self.app.composer.isEmpty() and self.app.pendingImages().len == 0) {
+        if (!self.app.hasSelection() and self.app.hasFocusedLink() and self.app.composer.isEmpty() and self.app.pendingImages().len == 0) {
             if (try self.app.openFocusedLink(self.window)) {
                 outcome.dirty = true;
                 try self.dispatchPendingFileOpen(outcome);
@@ -1021,14 +1021,14 @@ const Runtime = struct {
             return;
         }
         if (!self.app.hasSelection() and try self.submitWorkerAnswer(outcome)) return;
-        if (self.worker.isBusy()) {
-            try self.handleSubmitWhileBusy(outcome);
-            return;
-        }
         if (self.app.hasSelection()) {
             if (try self.app.pinSelectionNote()) {
                 outcome.dirty = true;
             }
+            return;
+        }
+        if (self.worker.isBusy()) {
+            try self.handleSubmitWhileBusy(outcome);
             return;
         }
         try self.handleSubmitWithCommands(outcome);
@@ -2733,7 +2733,7 @@ fn runAssistantDaemonCommand(
 
     var app = App.init(allocator);
     defer app.deinit();
-    try configureApp(&app, opts, environ_map, true, foreground_path, initial_model_name, initial_effort_name, agy_model_notice);
+    try configureApp(&app, opts, environ_map, true, assistant_dir_path, foreground_path, initial_model_name, initial_effort_name, agy_model_notice);
 
     var session = Session.init(allocator);
     defer session.deinit();
@@ -3157,6 +3157,16 @@ const AttachedRuntime = struct {
 
     fn handleSubmit(self: *AttachedRuntime, outcome: *LoopOutcome) !void {
         if (self.app.completeSlashCommand(self.window)) outcome.dirty = true;
+        if (!self.app.hasSelection() and self.app.replaceTrailingBackslashWithNewline()) {
+            outcome.dirty = true;
+            return;
+        }
+        if (self.app.hasSelection()) {
+            if (try self.app.pinSelectionNote()) {
+                outcome.dirty = true;
+            }
+            return;
+        }
         if (self.app.hasFocusedLink() and self.app.composer.isEmpty() and self.app.pendingImages().len == 0) {
             if (try self.app.openFocusedLink(self.window)) {
                 outcome.dirty = true;
@@ -3166,9 +3176,9 @@ const AttachedRuntime = struct {
         const submitted = try self.app.expandPendingText(self.allocator);
         defer self.allocator.free(submitted);
         const trimmed = std.mem.trim(u8, submitted, " \t\r\n");
-        if (trimmed.len == 0) return;
 
-        if (commands_mod.parse(trimmed)) |cmd| {
+        const parsed_cmd = if (trimmed.len > 0) commands_mod.parse(trimmed) else null;
+        if (parsed_cmd) |cmd| {
             switch (cmd) {
                 .quit => {
                     self.app.clearPending();
@@ -3253,9 +3263,21 @@ const AttachedRuntime = struct {
             }
         }
 
-        _ = try self.app.recordPromptHistory(trimmed);
-        self.persistPromptHistory(trimmed);
-        self.client.sendSubmit(self.app, trimmed) catch {
+        const is_slash_command = parsed_cmd != null or (trimmed.len > 0 and skills_mod.parseSkillCommand(trimmed) != null);
+        const review_prompt = if (!is_slash_command and self.app.pendingAnnotationCount() > 0)
+            try self.app.takePendingReview(self.allocator)
+        else
+            null;
+        defer if (review_prompt) |buf| self.allocator.free(buf);
+
+        const payload = review_prompt orelse trimmed;
+        if (payload.len == 0) return;
+
+        if (trimmed.len > 0) {
+            _ = try self.app.recordPromptHistory(trimmed);
+            self.persistPromptHistory(trimmed);
+        }
+        self.client.sendSubmit(self.app, payload) catch {
             self.disconnected = true;
             try self.app.appendNotice("Assistant daemon disconnected.");
             outcome.dirty = true;
@@ -3610,7 +3632,7 @@ fn runAttachedAssistantTui(
 
     var app = App.init(allocator);
     defer app.deinit();
-    try configureApp(&app, opts, environ_map, true, foreground_path, "connecting...", opts.effort.name(), null);
+    try configureApp(&app, opts, environ_map, true, assistant_dir_path, foreground_path, "connecting...", opts.effort.name(), null);
     app.setAttachedDaemonMode(true);
     app.attachDelegationStore(&observer_store);
     app.inline_images = kitty.supported(environ_map);
@@ -3803,6 +3825,7 @@ fn configureApp(
     opts: cli_mod.EffectiveOptions,
     environ_map: *const std.process.Environ.Map,
     assistant_mode: bool,
+    assistant_dir_path: ?[]const u8,
     foreground_path: []const u8,
     initial_model_name: []const u8,
     initial_effort_name: []const u8,
@@ -3815,6 +3838,7 @@ fn configureApp(
     app.setShowReasoning(opts.show_reasoning);
     app.setShowTools(opts.show_tools);
     app.setAssistantMode(assistant_mode);
+    try app.setAssistantDir(if (assistant_mode) assistant_dir_path else null);
     try app.setWorkingDirectory(foreground_path, environ_map.get("HOME"));
     try app.setModelLabel(initial_model_name);
     app.setEffortLabel(initial_effort_name);
@@ -4123,7 +4147,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var app = App.init(allocator);
     defer app.deinit();
-    try configureApp(&app, opts, init.environ_map, assistant_mode, foreground_path, initial_model_name, initial_effort_name, agy_model_notice);
+    try configureApp(&app, opts, init.environ_map, assistant_mode, assistant_dir_path, foreground_path, initial_model_name, initial_effort_name, agy_model_notice);
 
     var session = Session.init(allocator);
     defer session.deinit();
@@ -9793,4 +9817,374 @@ test "second pane racing deepen_start while already deepening receives notice an
     try std.testing.expect(!runtime_a.disconnected);
     try std.testing.expect(!runtime_b.disconnected);
     try std.testing.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+}
+
+test "Runtime pins inline selection note while turn worker is busy without dispatching a turn or inbox message" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const GatedProvider = struct {
+        calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        entered_first: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release_first: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        saw_review_prompt: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        saw_unexpected_inbox: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            call_io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.calls.fetchAdd(1, .acq_rel);
+            if (idx == 0) {
+                self.entered_first.store(true, .release);
+                while (!self.release_first.load(.acquire)) {
+                    call_io.sleep(.fromMilliseconds(2), .awake) catch {};
+                }
+                return .{
+                    .model = try alloc.dupe(u8, "gpt-6.2-sol"),
+                    .text = try alloc.dupe(u8, "First turn complete."),
+                };
+            }
+            const last_msg = request.messages[request.messages.len - 1];
+            if (last_msg.role == .user and
+                std.mem.indexOf(u8, last_msg.content, "Regarding \"") != null and
+                std.mem.indexOf(u8, last_msg.content, "check fsync ordering") != null)
+            {
+                self.saw_review_prompt.store(true, .release);
+            } else {
+                self.saw_unexpected_inbox.store(true, .release);
+            }
+            return .{
+                .model = try alloc.dupe(u8, "gpt-6.2-sol"),
+                .text = try alloc.dupe(u8, "Addressed note."),
+            };
+        }
+
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var provider = GatedProvider{};
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    try app.appendEntry(.assistant_prose, "The agent records the command before replay.");
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.model_name = "gpt-6.2-sol";
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    defer provider.release_first.store(true, .release);
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    const window = app_mod.Window{ .rows = 16, .cols = 64 };
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider.chatProvider(),
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = window,
+        .last_spinner_ms = 0,
+    };
+
+    _ = app.addPendingSlice("initial task");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try std.testing.expect(worker.isBusy());
+    var waited: usize = 0;
+    while (!provider.entered_first.load(.acquire) and waited < 3_000) : (waited += 2) {
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expect(provider.entered_first.load(.acquire));
+
+    const entries_before_pin = app.entries.items.len;
+    try app.prepareLayout(window.cols);
+    var found_selection = false;
+    for (0..window.rows) |screen_row| {
+        const row_text = app.rowText(window, screen_row);
+        if (std.mem.indexOf(u8, row_text, "records the command")) |start_byte| {
+            const start_col = codeshape_mod.displayWidth(row_text[0..start_byte]);
+            const end_col = start_col + codeshape_mod.displayWidth("records the command") - 1;
+            _ = app.handleMouse(window, .press, screen_row, start_col);
+            _ = app.handleMouse(window, .drag, screen_row, end_col);
+            _ = app.handleMouse(window, .release, screen_row, end_col);
+            found_selection = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_selection);
+    try std.testing.expect(app.hasSelection());
+
+    _ = app.addPendingSlice("check fsync ordering");
+    const pin_outcome = try runtime.handleEvent(.submit);
+    try std.testing.expect(pin_outcome.dirty);
+    try std.testing.expect(!pin_outcome.quit);
+    try std.testing.expect(!app.hasSelection());
+    try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
+    try std.testing.expectEqualStrings("", app.pendingText());
+    try std.testing.expect(worker.isBusy());
+    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.held);
+    try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.parked);
+    try std.testing.expectEqual(entries_before_pin, app.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), provider.calls.load(.acquire));
+
+    provider.release_first.store(true, .release);
+    waited = 0;
+    while (worker.isBusy() and waited < 3_000) : (waited += 2) {
+        _ = try runtime.handleEvent(.wake);
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expect(!worker.isBusy());
+    _ = try runtime.handleEvent(.wake);
+    try std.testing.expectEqual(@as(usize, 1), provider.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    waited = 0;
+    while (worker.isBusy() and waited < 3_000) : (waited += 2) {
+        _ = try runtime.handleEvent(.wake);
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expect(!worker.isBusy());
+    _ = try runtime.handleEvent(.wake);
+    try std.testing.expectEqual(@as(usize, 2), provider.calls.load(.acquire));
+    try std.testing.expect(provider.saw_review_prompt.load(.acquire));
+    try std.testing.expect(!provider.saw_unexpected_inbox.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), app.pendingAnnotationCount());
+}
+
+test "AttachedRuntime pins inline annotations while busy or idle and submits formatted review prompt" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = tmp_buf[0..try tmp.dir.realPath(io, &tmp_buf)];
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+
+    const ScriptedReviewProvider = struct {
+        calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        entered_second: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release_second: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        saw_review_prompt: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        saw_unexpected_message: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            call_io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.calls.fetchAdd(1, .acq_rel);
+            if (idx == 0) {
+                return .{
+                    .model = try alloc.dupe(u8, "scripted"),
+                    .text = try alloc.dupe(u8, "The daemon replays records before flushing."),
+                };
+            }
+            if (idx == 1) {
+                self.entered_second.store(true, .release);
+                while (!self.release_second.load(.acquire)) {
+                    call_io.sleep(.fromMilliseconds(2), .awake) catch {};
+                }
+                return .{
+                    .model = try alloc.dupe(u8, "scripted"),
+                    .text = try alloc.dupe(u8, "Background turn finished."),
+                };
+            }
+            const last_msg = request.messages[request.messages.len - 1];
+            if (last_msg.role == .user and
+                std.mem.indexOf(u8, last_msg.content, "Regarding \"") != null and
+                std.mem.indexOf(u8, last_msg.content, "verify retry cap") != null and
+                std.mem.indexOf(u8, last_msg.content, "also check timeout") != null)
+            {
+                self.saw_review_prompt.store(true, .release);
+            } else {
+                self.saw_unexpected_message.store(true, .release);
+            }
+            return .{
+                .model = try alloc.dupe(u8, "scripted"),
+                .text = try alloc.dupe(u8, "Fixed both annotations."),
+            };
+        }
+
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    const Helpers = struct {
+        fn drainWake(rt: *AttachedRuntime) !void {
+            const fd = rt.client.wakeFd() orelse return;
+            var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            while ((std.posix.poll(&pfd, 0) catch 0) > 0) {
+                _ = try rt.handleEvent(.wake);
+            }
+        }
+
+        fn selectSubstring(app_ptr: *App, win: app_mod.Window, needle: []const u8) !void {
+            try app_ptr.prepareLayout(win.cols);
+            for (0..win.rows) |screen_row| {
+                const row_text = app_ptr.rowText(win, screen_row);
+                if (std.mem.indexOf(u8, row_text, needle)) |start_byte| {
+                    const start_col = codeshape_mod.displayWidth(row_text[0..start_byte]);
+                    const end_col = start_col + codeshape_mod.displayWidth(needle) - 1;
+                    _ = app_ptr.handleMouse(win, .press, screen_row, start_col);
+                    _ = app_ptr.handleMouse(win, .drag, screen_row, end_col);
+                    _ = app_ptr.handleMouse(win, .release, screen_row, end_col);
+                    return;
+                }
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+
+    var fake = ScriptedReviewProvider{};
+
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    var daemon_app = App.init(allocator);
+    defer daemon_app.deinit();
+    daemon_app.setAssistantMode(true);
+    try daemon_app.setModelLabel("scripted");
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.model_name = "scripted";
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &daemon_app,
+        .provider = fake.chatProvider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const sock_path = runner.controlSocketPath().?;
+    const daemon_thread = try std.Thread.spawn(.{}, struct {
+        fn run(eng: *daemon_engine_mod.DaemonEngine) void {
+            eng.run() catch {};
+        }
+    }.run, .{&engine});
+    defer {
+        engine.requestStop();
+        daemon_thread.join();
+    }
+    defer fake.release_second.store(true, .release);
+
+    var obs = try assistant_store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer obs.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.setAttachedDaemonMode(true);
+
+    var client = try attach_client_mod.AttachClient.connectAndApply(allocator, io, sock_path, "pane-notes", &app, &obs);
+    defer client.deinit();
+    client.draft_debounce_ms = 0;
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    const window = app_mod.Window{ .rows = 24, .cols = 90 };
+    var runtime = AttachedRuntime{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env,
+        .app = &app,
+        .screen = &screen,
+        .window = window,
+        .client = &client,
+        .observer_store = &obs,
+        .assistant_dir_path = tmp_path,
+        .launch_cwd = tmp_path,
+    };
+    _ = app.addPendingSlice("describe replay");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    var waited: usize = 0;
+    while (waited < 3_000) : (waited += 5) {
+        try Helpers.drainWake(&runtime);
+        if (!app.isBusy() and app.copyLatest() != null and std.mem.indexOf(u8, app.copyLatest().?, "replays records") != null) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(!app.isBusy());
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+    _ = app.addPendingSlice("run background check");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    waited = 0;
+    while (waited < 3_000) : (waited += 5) {
+        try Helpers.drainWake(&runtime);
+        if (fake.entered_second.load(.acquire) and app.isBusy()) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(app.isBusy());
+
+    try Helpers.selectSubstring(&app, window, "replays records");
+    try std.testing.expect(app.hasSelection());
+    _ = app.addPendingSlice("verify retry cap");
+    const busy_pin = try runtime.handleEvent(.submit);
+    try std.testing.expect(busy_pin.dirty and !busy_pin.quit);
+    try std.testing.expect(!app.hasSelection());
+    try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
+    try std.testing.expectEqualStrings("", app.pendingText());
+    try std.testing.expectEqual(@as(usize, 2), fake.calls.load(.acquire));
+    fake.release_second.store(true, .release);
+    waited = 0;
+    while (waited < 3_000) : (waited += 5) {
+        try Helpers.drainWake(&runtime);
+        if (!app.isBusy() and app.copyLatest() != null and std.mem.indexOf(u8, app.copyLatest().?, "Background turn finished.") != null) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(!app.isBusy());
+    try std.testing.expectEqual(@as(usize, 2), fake.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
+    try Helpers.selectSubstring(&app, window, "before flushing");
+    try std.testing.expect(app.hasSelection());
+    _ = app.addPendingSlice("also check timeout");
+    const idle_pin = try runtime.handleEvent(.submit);
+    try std.testing.expect(idle_pin.dirty and !idle_pin.quit);
+    try std.testing.expect(!app.hasSelection());
+    try std.testing.expectEqual(@as(usize, 2), app.pendingAnnotationCount());
+    try std.testing.expectEqual(@as(usize, 2), fake.calls.load(.acquire));
+
+    const submit_review = try runtime.handleEvent(.submit);
+    try std.testing.expect(submit_review.dirty and !submit_review.quit);
+    try std.testing.expectEqual(@as(usize, 0), app.pendingAnnotationCount());
+
+    waited = 0;
+    while (waited < 3_000) : (waited += 5) {
+        try Helpers.drainWake(&runtime);
+        if (!app.isBusy() and fake.calls.load(.acquire) >= 3 and app.copyLatest() != null and std.mem.indexOf(u8, app.copyLatest().?, "Fixed both annotations.") != null) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(!runtime.disconnected);
+    try std.testing.expectEqual(@as(usize, 3), fake.calls.load(.acquire));
+    try std.testing.expect(fake.saw_review_prompt.load(.acquire));
+    try std.testing.expect(!fake.saw_unexpected_message.load(.acquire));
 }
