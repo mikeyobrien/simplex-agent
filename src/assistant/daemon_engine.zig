@@ -671,6 +671,9 @@ pub const DaemonEngine = struct {
                 if (event.scheduled_wake) continue;
                 _ = try self.worker.enqueueHandoff(&self.runner.store, event);
             } else {
+                if (self.user_profile_sync) |up| {
+                    try up.sync(up.ctx);
+                }
                 _ = try self.worker.startHandoff(self.io, self.session, self.app, self.provider, &self.runner.store, event);
             }
         }
