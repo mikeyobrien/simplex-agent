@@ -1780,6 +1780,7 @@ pub const AssistantRunner = struct {
         var loop_guard: turn_policy.LoopGuard = .{};
         var overflow_compactions: usize = 0;
         var transient_retries: usize = 0;
+        var empty_reply_retries: usize = 0;
         var retried_idle_timeout = false;
         var tool_execution_started = false;
         var turn_deadline_ms: ?i64 = null;
@@ -1850,11 +1851,19 @@ pub const AssistantRunner = struct {
             }
             transient_retries = 0;
             turn_deadline_ms = null;
+            self.recordModelReply(snap, resp);
 
             if (resp.tool_calls.len == 0) {
-                try self.applyPlainReply(snap, &tool_context, resp.text, job_cancel);
-                return;
+                const reply_text = std.mem.trim(u8, resp.text, " \t\r\n");
+                if (reply_text.len > 0) return self.finishWithEvidence(snap, &tool_context, reply_text, &.{}, job_cancel);
+                if (empty_reply_retries < turn_policy.max_empty_reply_retries) {
+                    empty_reply_retries += 1;
+                    try self.retryEmptyReply(snap, &messages, resp, empty_reply_retries);
+                    continue;
+                }
+                return self.failEmptyReply(snap, resp);
             }
+            empty_reply_retries = 0;
 
             const trimmed_prose = std.mem.trim(u8, resp.text, " \t\r\n");
             if (trimmed_prose.len > 0) {
@@ -2128,7 +2137,12 @@ pub const AssistantRunner = struct {
         if (state.terminal_outcome) |outcome| return self.applyOwnedWorkerOutcome(snap, tools, outcome, cancelled);
         const reply = result catch |err| return if (err == error.Timeout) error.WorkerAcpTimeout else err;
         if (!std.mem.eql(u8, reply.stop_reason, "end_turn")) return error.WorkerAcpIncomplete;
-        try self.applyPlainReply(snap, tools, reply.text, cancelled);
+        const reply_text = std.mem.trim(u8, reply.text, " \t\r\n");
+        if (reply_text.len == 0) {
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = "Empty worker reply: the ACP agent ended its turn (stop reason end_turn) without any text." });
+            return;
+        }
+        try self.finishWithEvidence(snap, tools, reply_text, &.{}, cancelled);
     }
 
     const ProviderProgress = struct {
@@ -2237,13 +2251,60 @@ pub const AssistantRunner = struct {
         }
     }
 
-    fn applyPlainReply(self: *AssistantRunner, snap: WorkSnapshot, ctx: *ToolContext, raw_text: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
-        const trimmed = std.mem.trim(u8, raw_text, " \t\r\n");
-        if (trimmed.len == 0) {
-            _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = "Empty worker reply" });
-            return;
+    fn recordModelReply(self: *AssistantRunner, snap: WorkSnapshot, resp: provider_mod.ChatResponse) void {
+        _ = self.store.recordModelReply(snap.id, .{
+            .model = resp.model,
+            .stop_reason = if (resp.stop_reason) |reason| @tagName(reason) else null,
+            .prompt_tokens = resp.usage.prompt_tokens,
+            .completion_tokens = resp.usage.completion_tokens,
+            .reasoning_tokens = resp.usage.reasoning_tokens,
+            .text_bytes = resp.text.len,
+            .reasoning_bytes = if (resp.reasoning) |reasoning| reasoning.len else 0,
+            .tool_calls = resp.tool_calls.len,
+            .duration_ms = resp.duration_ms,
+        }) catch {};
+    }
+
+    fn describeReplyStop(allocator: Allocator, resp: provider_mod.ChatResponse) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        const w = &out.writer;
+        if (resp.stop_reason) |reason|
+            w.print("stop reason {s}", .{@tagName(reason)}) catch return error.OutOfMemory
+        else
+            w.writeAll("no stop reason reported") catch return error.OutOfMemory;
+        if (resp.usage.completion_tokens) |tokens| {
+            w.print(", {d} output tokens", .{tokens}) catch return error.OutOfMemory;
+            if (resp.usage.reasoning_tokens) |reasoning| w.print(" ({d} reasoning)", .{reasoning}) catch return error.OutOfMemory;
         }
-        try self.finishWithEvidence(snap, ctx, trimmed, &.{}, cancelled);
+        if (resp.usage.prompt_tokens) |tokens| w.print(", {d} input tokens", .{tokens}) catch return error.OutOfMemory;
+        if (resp.usage.completion_tokens == null and resp.usage.prompt_tokens == null) w.writeAll(", no token usage reported") catch return error.OutOfMemory;
+        return out.toOwnedSlice();
+    }
+
+    fn retryEmptyReply(self: *AssistantRunner, snap: WorkSnapshot, messages: *std.ArrayList(OwnedMessage), resp: provider_mod.ChatResponse, attempt: usize) !void {
+        const stop = try describeReplyStop(self.allocator, resp);
+        defer self.allocator.free(stop);
+        const note = try std.fmt.allocPrint(self.allocator, "Model reply was empty ({s}); retrying {d}/{d}.", .{ stop, attempt, turn_policy.max_empty_reply_retries });
+        defer self.allocator.free(note);
+        _ = self.store.appendEvent(snap.id, .progress, note) catch {};
+        self.signalWake();
+        const nudge = if (resp.stop_reason == .max_tokens) turn_policy.empty_max_tokens_nudge_text else turn_policy.empty_reply_nudge_text;
+        const nudge_msg = try OwnedMessage.createUser(self.allocator, nudge, &.{});
+        errdefer nudge_msg.deinit(self.allocator);
+        try messages.append(self.allocator, nudge_msg);
+    }
+
+    fn failEmptyReply(self: *AssistantRunner, snap: WorkSnapshot, resp: provider_mod.ChatResponse) !void {
+        const stop = try describeReplyStop(self.allocator, resp);
+        defer self.allocator.free(stop);
+        const what = if (resp.stop_reason == .max_tokens)
+            "the model reached the output token limit before writing any text or tool call"
+        else
+            "the model returned no text and no tool call";
+        const msg = try std.fmt.allocPrint(self.allocator, "Empty worker reply after {d} retries: {s} ({s}).", .{ turn_policy.max_empty_reply_retries, what, stop });
+        defer self.allocator.free(msg);
+        _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = msg });
     }
 
     pub fn evaluateCompletionGates(self: *AssistantRunner, arena: Allocator, snap: WorkSnapshot, ctx: *const ToolContext, cancelled: *const std.atomic.Value(bool)) !bool {
@@ -3021,6 +3082,94 @@ test "worker answers a max_tokens-truncated tool call with a truncation error wi
     const tr = (try runner.store.snapshotTranscript(ref.id)).?;
     defer tr.deinit(allocator);
     try std.testing.expect(tr.state != store_mod.JobState.failed);
+}
+
+const empty_max_tokens_step: provider_mod.ScriptedChatProvider.Step = .{ .tool_calls = .{
+    .tool_calls = &.{},
+    .stop_reason = .max_tokens,
+    .usage = .{ .prompt_tokens = 150000, .completion_tokens = 8192 },
+} };
+
+const read_source_call = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+    .id = "read_1",
+    .name = "codemode",
+    .arguments = "{\"code\":\"return 'source read';\"}",
+}};
+
+test "worker retries an empty max_tokens reply after real work and hands back the report" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &read_source_call } },
+        empty_max_tokens_step,
+        .{ .reply = "Ranked report: 1. Retry empty replies." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{ .provider = scripted.chatProvider(), .workspace = tmp.dir });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{ .title = "Compare post", .goal = "Write a long ranked report" });
+    defer ref.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+
+    try std.testing.expectEqual(@as(usize, 3), scripted.recordedCount());
+    const retry_request = scripted.recordedMessages(2);
+    const nudge = retry_request[retry_request.len - 1];
+    try std.testing.expectEqual(provider_mod.Role.user, nudge.role);
+    try std.testing.expectEqualStrings(turn_policy.empty_max_tokens_nudge_text, nudge.content);
+
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
+    try std.testing.expectEqualStrings("Ranked report: 1. Retry empty replies.", tr.outcome);
+    var saw_retry = false;
+    for (tr.events) |ev| {
+        if (ev.kind == .progress and std.mem.eql(u8, ev.text, "Model reply was empty (stop reason max_tokens, 8192 output tokens, 150000 input tokens); retrying 1/3.")) saw_retry = true;
+    }
+    try std.testing.expect(saw_retry);
+}
+
+test "worker that keeps hitting max_tokens with no text fails with the stop reason and usage, and journals each reply" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &read_source_call } },
+        empty_max_tokens_step,
+        empty_max_tokens_step,
+        empty_max_tokens_step,
+        empty_max_tokens_step,
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{ .provider = scripted.chatProvider(), .workspace = tmp.dir });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{ .title = "Compare post", .goal = "Write a long ranked report" });
+    defer ref.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+
+    try std.testing.expectEqual(@as(usize, 1 + 1 + turn_policy.max_empty_reply_retries), scripted.recordedCount());
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.failed, tr.state);
+    try std.testing.expectEqualStrings(
+        "Empty worker reply after 3 retries: the model reached the output token limit before writing any text or tool call (stop reason max_tokens, 8192 output tokens, 150000 input tokens).",
+        tr.outcome,
+    );
+
+    const log_bytes = try tmp.dir.readFileAlloc(io, store_mod.store_file_name, allocator, .limited(1024 * 1024));
+    defer allocator.free(log_bytes);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, log_bytes, "\"model\":\"worker-model\",\"stop_reason\":\"max_tokens\",\"prompt_tokens\":150000,\"completion_tokens\":8192,\"reasoning_tokens\":null,\"text_bytes\":0,\"reasoning_bytes\":0,\"tool_calls\":0"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log_bytes, "\"stop_reason\":null,\"prompt_tokens\":null,\"completion_tokens\":null,\"reasoning_tokens\":null,\"text_bytes\":0,\"reasoning_bytes\":0,\"tool_calls\":1"));
 }
 
 test "runner LoopGuard nudges at 3 repeats and aborts a stuck 6-repeat worker cleanly" {
@@ -5266,6 +5415,9 @@ test "runner fires delegation_ready, delegation_failed, and needs_you lifecycle 
     }};
     const steps = [_]provider_mod.ScriptedChatProvider.Step{
         .{ .reply = "All checks passed cleanly" },
+        .{ .reply = "" },
+        .{ .reply = "" },
+        .{ .reply = "" },
         .{ .reply = "" },
         .{ .tool_calls = .{ .tool_calls = &q_calls } },
     };

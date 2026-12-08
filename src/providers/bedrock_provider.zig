@@ -1773,6 +1773,40 @@ test "ConverseStreamAccumulator decodes binary EventStream reasoning, text, chun
     try std.testing.expectError(error.RateLimited, acc.feedFrame(err_frame, text_sink, reason_sink));
 }
 
+test "ConverseStream that spends max_tokens before any content returns no text, no tool call and stop reason max_tokens" {
+    const allocator = std.testing.allocator;
+    const NullSink = struct {
+        fn onDelta(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+    };
+    var dummy: u8 = 0;
+    const sink = StreamSink{ .ctx = &dummy, .onDelta = NullSink.onDelta };
+
+    var acc = ConverseStreamAccumulator.init(allocator);
+    defer acc.deinit();
+
+    const start = try buildTestEventFrame(allocator, "event", ":event-type", "messageStart", "{\"role\":\"assistant\"}");
+    defer allocator.free(start);
+    const stop = try buildTestEventFrame(allocator, "event", ":event-type", "messageStop", "{\"stopReason\":\"max_tokens\"}");
+    defer allocator.free(stop);
+    const metadata = try buildTestEventFrame(allocator, "event", ":event-type", "metadata", "{\"usage\":{\"inputTokens\":150000,\"outputTokens\":8192}}");
+    defer allocator.free(metadata);
+
+    try acc.feedFrame(start, sink, null);
+    try acc.feedFrame(stop, sink, null);
+    try acc.feedFrame(metadata, sink, null);
+
+    const resp = try acc.finish("us.anthropic.claude-fable-5-2");
+    defer resp.deinit(allocator);
+
+    try std.testing.expectEqualStrings("", resp.text);
+    try std.testing.expectEqual(@as(usize, 0), resp.tool_calls.len);
+    try std.testing.expectEqual(@as(?provider_mod.StopReason, .max_tokens), resp.stop_reason);
+    try std.testing.expectEqual(@as(?u64, 8192), resp.usage.completion_tokens);
+    try std.testing.expect(!resp.hasTruncatedToolCalls());
+}
+
 test "ConverseStream ending in max_tokens mid tool-use reports truncated tool calls with output token count" {
     const allocator = std.testing.allocator;
     const NullSink = struct {
