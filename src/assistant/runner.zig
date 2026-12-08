@@ -3176,6 +3176,19 @@ test "worker retries an empty max_tokens reply after real work and hands back th
     try std.testing.expectEqual(provider_mod.Role.user, nudge.role);
     try std.testing.expectEqualStrings(turn_policy.empty_max_tokens_nudge_text, nudge.content);
 
+    const request_before_empty_reply = scripted.recordedMessages(1);
+    try std.testing.expectEqual(request_before_empty_reply.len + 1, retry_request.len);
+    for (request_before_empty_reply, retry_request[0..request_before_empty_reply.len]) |earlier, kept| {
+        try std.testing.expectEqual(earlier.role, kept.role);
+        try std.testing.expectEqualStrings(earlier.content, kept.content);
+    }
+    const kept_tool_call = retry_request[retry_request.len - 3];
+    try std.testing.expectEqual(provider_mod.Role.assistant, kept_tool_call.role);
+    const kept_tool_result = retry_request[retry_request.len - 2];
+    try std.testing.expectEqual(provider_mod.Role.tool, kept_tool_result.role);
+    try std.testing.expectEqualStrings("read_1", kept_tool_result.tool_call_id.?);
+    try std.testing.expect(std.mem.indexOf(u8, kept_tool_result.content, "source read") != null);
+
     const tr = (try runner.store.snapshotTranscript(ref.id)).?;
     defer tr.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
