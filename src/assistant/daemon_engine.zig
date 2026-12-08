@@ -349,6 +349,8 @@ pub const DaemonEngine = struct {
     command_pipe: WakePipe,
     cmd_mutex: Io.Mutex = .init,
     pending_cmds: std.ArrayList(DaemonCommand) = .empty,
+    pending_submits: std.ArrayList([]u8) = .empty,
+    pending_submit_count: std.atomic.Value(usize) = .init(0),
     shutdown_requested: std.atomic.Value(bool) = .init(false),
     deepen: better_prompt_mod.DeepenWorker = .{},
     deepen_origin_rev: ?u64 = null,
@@ -401,6 +403,8 @@ pub const DaemonEngine = struct {
         for (self.pending_cmds.items) |cmd| cmd.deinit(self.allocator);
         self.pending_cmds.deinit(self.allocator);
         self.cmd_mutex.unlock(self.io);
+        self.clearPendingSubmits();
+        self.pending_submits.deinit(self.allocator);
         self.shown_attention.deinit(self.allocator);
         self.mirror.deinit();
         self.command_pipe.deinit();
@@ -463,6 +467,7 @@ pub const DaemonEngine = struct {
                 hook.refresh(hook.ctx) catch {};
             }
         }
+        try self.drainPendingSubmits();
 
         const current_work_version = self.runner.store.currentVersion();
         if (current_work_version != self.last_work_version) {
@@ -624,7 +629,35 @@ pub const DaemonEngine = struct {
         }
     }
 
+    pub fn pendingSubmitCount(self: *const DaemonEngine) usize {
+        return self.pending_submit_count.load(.acquire);
+    }
+
+    fn clearPendingSubmits(self: *DaemonEngine) void {
+        for (self.pending_submits.items) |prompt| self.allocator.free(prompt);
+        self.pending_submits.clearRetainingCapacity();
+        self.pending_submit_count.store(0, .release);
+    }
+
+    fn enqueuePendingSubmit(self: *DaemonEngine, trimmed: []const u8) Allocator.Error!void {
+        const copy = try self.allocator.dupe(u8, trimmed);
+        errdefer self.allocator.free(copy);
+        try self.pending_submits.append(self.allocator, copy);
+        self.pending_submit_count.store(self.pending_submits.items.len, .release);
+    }
+
+    fn drainPendingSubmits(self: *DaemonEngine) !void {
+        while (self.pending_submits.items.len > 0) {
+            const next = self.pending_submits.items[0];
+            if (!try self.tryDispatchSubmit(next)) break;
+            _ = self.pending_submits.orderedRemove(0);
+            self.pending_submit_count.store(self.pending_submits.items.len, .release);
+            self.allocator.free(next);
+        }
+    }
+
     fn handleCancelTurn(self: *DaemonEngine) !void {
+        self.clearPendingSubmits();
         if (try self.worker.cancel(self.session, self.app)) {
             self.mirror.resetActiveStreams();
         }
@@ -633,7 +666,7 @@ pub const DaemonEngine = struct {
     fn handleDeepenStart(self: *DaemonEngine, draft: []const u8, draft_rev: u64) !void {
         const hub = self.runner.surfaceHub();
         if (self.deepen.isBusy()) return;
-        if (self.worker.isBusy()) {
+        if (self.worker.isBusy() or self.pending_submits.items.len > 0) {
             if (hub) |h| {
                 try h.finishDeepenFailed(draft_rev, "Wait for the current turn to finish (or press Ctrl+C) before deepening a prompt.");
             }
@@ -721,61 +754,79 @@ pub const DaemonEngine = struct {
             return;
         }
 
-        if (trimmed[0] == '/' and !self.worker.isBusy()) {
-            if (self.command_executor) |exec| {
-                switch (try exec.execute(exec.ctx, trimmed)) {
-                    .not_a_command => {},
-                    .handled => {
-                        if (self.metadata_hook) |hook| hook.refresh(hook.ctx) catch {};
-                        return;
-                    },
-                    .quit => return,
-                    .shutdown => {
-                        if (self.runner.surfaceHub()) |hub| {
-                            hub.publishNotice("Assistant daemon shutting down.") catch {};
-                        }
-                        self.requestStop();
-                        return;
-                    },
-                    .deepen => |draft| {
-                        self.allocator.free(draft);
-                        try self.app.appendNotice("Use Ctrl+D or /deepen in an interactive pane (or the deepen_start control op) to deepen drafts.");
-                        return;
-                    },
-                    .prompt => |expanded| {
-                        defer expanded.deinit(self.allocator);
-                        try self.startForegroundTurn(expanded.display_text, expanded.model_text, true);
-                        return;
-                    },
-                }
-            }
+        if (self.pending_submits.items.len > 0) {
+            try self.enqueuePendingSubmit(trimmed);
+            try self.drainPendingSubmits();
+            return;
         }
 
+        if (!try self.tryDispatchSubmit(trimmed)) {
+            try self.enqueuePendingSubmit(trimmed);
+        }
+    }
+
+    fn tryDispatchSubmit(self: *DaemonEngine, trimmed: []const u8) !bool {
         if (self.worker.isBusy()) {
             if (self.worker.isAdvisoryTurn()) {
                 try self.app.appendNotice("Waiting for scheduled wake turn to finish before accepting new prompts.");
-                return;
+                return true;
             }
             const pre_len = self.app.entries.items.len;
-            const enqueued = self.worker.enqueueUserMessage(trimmed) catch false;
+            const enqueued = self.worker.enqueueUserMessage(trimmed) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => false,
+            };
             if (enqueued) {
                 try self.app.appendQueuedUserWithImages(trimmed, &.{});
                 try self.mirror.skipPublishedEntry(pre_len);
-                return;
+                return true;
             }
             if (try self.worker.pollCompletion(self.session, self.app)) {
                 if (self.metadata_hook) |hook| {
                     hook.refresh(hook.ctx) catch {};
                 }
             }
+            if (self.worker.isBusy()) return false;
+        }
+
+        if (trimmed[0] == '/') {
+            if (self.command_executor) |exec| {
+                switch (try exec.execute(exec.ctx, trimmed)) {
+                    .not_a_command => {},
+                    .handled => {
+                        if (self.metadata_hook) |hook| hook.refresh(hook.ctx) catch {};
+                        return true;
+                    },
+                    .quit => return true,
+                    .shutdown => {
+                        if (self.runner.surfaceHub()) |hub| {
+                            hub.publishNotice("Assistant daemon shutting down.") catch {};
+                        }
+                        self.requestStop();
+                        return true;
+                    },
+                    .deepen => |draft| {
+                        self.allocator.free(draft);
+                        try self.app.appendNotice("Use Ctrl+D or /deepen in an interactive pane (or the deepen_start control op) to deepen drafts.");
+                        return true;
+                    },
+                    .prompt => |expanded| {
+                        defer expanded.deinit(self.allocator);
+                        _ = try self.startForegroundTurn(expanded.display_text, expanded.model_text, true);
+                        return true;
+                    },
+                }
+            }
         }
 
         if (self.activeSetupNotice()) |notice| {
             try self.app.appendNotice(notice);
-            return;
+            return true;
         }
 
-        try self.startForegroundTurn(trimmed, trimmed, true);
+        const started = try self.startForegroundTurn(trimmed, trimmed, true);
+        if (!started and self.worker.isBusy()) return false;
+        return true;
     }
 
     fn startForegroundTurn(
@@ -783,7 +834,7 @@ pub const DaemonEngine = struct {
         display_text: []const u8,
         model_text: []const u8,
         user_already_in_hub: bool,
-    ) !void {
+    ) !bool {
         if (self.user_profile_sync) |up| {
             try up.sync(up.ctx);
         }
@@ -799,6 +850,7 @@ pub const DaemonEngine = struct {
         if (started and user_already_in_hub and self.app.entries.items.len > pre_len and self.app.entries.items[pre_len].kind == .user_prose) {
             try self.mirror.skipPublishedEntry(pre_len);
         }
+        return started;
     }
 
     fn showWorkAttention(self: *DaemonEngine) !void {

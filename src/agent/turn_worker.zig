@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const bash_mod = @import("bash.zig");
 const image = @import("../image.zig");
 const delegation_store = @import("../assistant/store.zig");
@@ -116,6 +117,7 @@ const ActiveTurn = struct {
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     closing: bool = false,
+    test_closing_gate: if (builtin.is_test) ?TurnWorker.TestClosingGate else void = if (builtin.is_test) null else {},
     mutex: std.Io.Mutex = .init,
     reasoning_stream: BlockStreamBuffer = .{},
     notified_thinking: bool = false,
@@ -465,10 +467,17 @@ const ActiveTurn = struct {
     }
 
     pub fn tryBeginCloseIfInboxEmpty(self: *ActiveTurn) bool {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.inbox.items.len > 0) return false;
-        self.closing = true;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.inbox.items.len > 0) return false;
+            self.closing = true;
+        }
+        if (builtin.is_test) {
+            if (self.test_closing_gate) |gate| {
+                gate.on_closing(gate.ctx);
+            }
+        }
         return true;
     }
 
@@ -1093,10 +1102,16 @@ fn formatAcpHandoffPrompt(allocator: std.mem.Allocator, scheduled_wake: bool, ev
 }
 
 pub const TurnWorker = struct {
+    pub const TestClosingGate = struct {
+        ctx: *anyopaque,
+        on_closing: *const fn (ctx: *anyopaque) void,
+    };
+
     allocator: std.mem.Allocator,
     wake_pipe: WakePipe = .{},
     active: ?*ActiveTurn = null,
     retired: std.ArrayList(*ActiveTurn) = .empty,
+    test_closing_gate: if (builtin.is_test) ?TestClosingGate else void = if (builtin.is_test) null else {},
 
     pub fn init(allocator: std.mem.Allocator) TurnWorker {
         return .{
@@ -1237,6 +1252,7 @@ pub const TurnWorker = struct {
             .has_initial_user = handoff == null,
             .scheduled_wake = scheduled,
             .notify_write_fd = self.wake_pipe.write_fd,
+            .test_closing_gate = if (builtin.is_test) self.test_closing_gate else {},
         };
 
         errdefer {
