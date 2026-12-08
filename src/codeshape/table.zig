@@ -2,9 +2,8 @@ const std = @import("std");
 const highlight = @import("highlight.zig");
 
 const ShapedRow = highlight.ShapedRow;
-const displayWidth = highlight.displayWidth;
+const nextGrapheme = highlight.nextGrapheme;
 const renderedProseWidth = highlight.renderedProseWidth;
-const utf8SequenceLen = highlight.utf8SequenceLen;
 
 fn freeRows(allocator: std.mem.Allocator, rows: [][]u8) void {
     for (rows) |row| allocator.free(row);
@@ -43,15 +42,26 @@ fn splitTableCells(allocator: std.mem.Allocator, raw_line: []const u8) error{Out
 
     var start: usize = 0;
     var index: usize = 0;
-    while (index < trimmed.len) : (index += 1) {
+    while (index < trimmed.len) {
         if (trimmed[index] == '\\' and index + 1 < trimmed.len) {
-            index += 1;
+            index += 2;
+            continue;
+        }
+        if (trimmed[index] == '`') {
+            if (highlight.findClosingBacktick(trimmed, index)) |close_end| {
+                index = close_end;
+                continue;
+            }
+            while (index < trimmed.len and trimmed[index] == '`') : (index += 1) {}
             continue;
         }
         if (trimmed[index] == '|') {
             try cells.append(allocator, std.mem.trim(u8, trimmed[start..index], " \t"));
             start = index + 1;
+            index += 1;
+            continue;
         }
+        index += 1;
     }
     try cells.append(allocator, std.mem.trim(u8, trimmed[start..], " \t"));
     return cells.toOwnedSlice(allocator);
@@ -85,21 +95,33 @@ const StyledGlyph = struct {
     bytes: []const u8,
     width: usize,
     style: CellStyle,
+    link_url: ?[]const u8 = null,
 };
+
+fn sameOptionalSlice(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return std.mem.eql(u8, a.?, b.?);
+}
 
 fn collectCellGlyphs(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(StyledGlyph),
     text: []const u8,
     style: CellStyle,
+    link_url: ?[]const u8,
 ) error{OutOfMemory}!void {
     if (style == .code) {
         var idx: usize = 0;
         while (idx < text.len) {
-            const step = utf8SequenceLen(text[idx]);
-            const end = @min(idx + step, text.len);
-            const slice = text[idx..end];
-            try out.append(allocator, .{ .bytes = slice, .width = displayWidth(slice), .style = .code });
+            const g = nextGrapheme(text, idx);
+            const end = @min(idx + g.len, text.len);
+            try out.append(allocator, .{
+                .bytes = text[idx..end],
+                .width = g.width,
+                .style = .code,
+                .link_url = link_url,
+            });
             idx = end;
         }
         return;
@@ -110,17 +132,21 @@ fn collectCellGlyphs(
         const byte = text[idx];
         if (byte == '\\' and idx + 1 < text.len and highlight.isEscapableMarkdownChar(text[idx + 1])) {
             const slice = text[idx + 1 .. idx + 2];
-            try out.append(allocator, .{ .bytes = slice, .width = 1, .style = style });
+            try out.append(allocator, .{ .bytes = slice, .width = 1, .style = style, .link_url = link_url });
             idx += 2;
             continue;
         }
         if (byte == '`') {
             if (highlight.findClosingBacktick(text, idx)) |close_end| {
                 const inner = highlight.stripInlineCodeDelimiters(text[idx..close_end]);
-                try collectCellGlyphs(allocator, out, inner, .code);
+                try collectCellGlyphs(allocator, out, inner, .code, link_url);
                 idx = close_end;
                 continue;
             }
+            while (idx < text.len and text[idx] == '`') : (idx += 1) {
+                try out.append(allocator, .{ .bytes = text[idx .. idx + 1], .width = 1, .style = style, .link_url = link_url });
+            }
+            continue;
         }
         if (highlight.matchEmphasisSpan(text, idx)) |span| {
             const next_style: CellStyle = switch (span.kind) {
@@ -129,36 +155,51 @@ fn collectCellGlyphs(
                 .bold_italic => .bold_italic,
                 .strikethrough => .strikethrough,
             };
-            try collectCellGlyphs(allocator, out, text[span.inner_start..span.inner_end], next_style);
+            try collectCellGlyphs(allocator, out, text[span.inner_start..span.inner_end], next_style, link_url);
             idx = span.next_index;
             continue;
         }
         if (byte == '!' and idx + 1 < text.len and text[idx + 1] == '[') {
             if (highlight.matchMarkdownImage(text, idx)) |img| {
                 const alt = text[img.label_start..img.label_end];
-                try collectCellGlyphs(allocator, out, if (alt.len > 0) alt else "image", style);
+                const url = text[img.url_start..img.url_end];
+                try collectCellGlyphs(allocator, out, if (alt.len > 0) alt else "image", style, url);
                 idx = img.end;
                 continue;
             }
         }
         if (byte == '[') {
             if (highlight.matchMarkdownLink(text, idx)) |link| {
-                try collectCellGlyphs(allocator, out, text[link.label_start..link.label_end], style);
+                const url = text[link.url_start..link.url_end];
+                try collectCellGlyphs(allocator, out, text[link.label_start..link.label_end], style, url);
                 idx = link.end;
                 continue;
             }
         }
         if (byte == '<') {
             if (highlight.matchAutolink(text, idx)) |auto| {
-                try collectCellGlyphs(allocator, out, text[auto.url_start..auto.url_end], style);
+                const url = text[auto.url_start..auto.url_end];
+                try collectCellGlyphs(allocator, out, url, style, url);
                 idx = auto.end;
                 continue;
             }
         }
-        const step = utf8SequenceLen(byte);
-        const end = @min(idx + step, text.len);
-        const slice = text[idx..end];
-        try out.append(allocator, .{ .bytes = slice, .width = displayWidth(slice), .style = style });
+        if (link_url == null) {
+            if (highlight.matchUrl(text, idx)) |url_end| {
+                const url = text[idx..url_end];
+                try collectCellGlyphs(allocator, out, url, style, url);
+                idx = url_end;
+                continue;
+            }
+        }
+        const g = nextGrapheme(text, idx);
+        const end = @min(idx + g.len, text.len);
+        try out.append(allocator, .{
+            .bytes = text[idx..end],
+            .width = g.width,
+            .style = style,
+            .link_url = link_url,
+        });
         idx = end;
     }
 }
@@ -167,15 +208,28 @@ fn isGlyphSpace(g: StyledGlyph) bool {
     return g.bytes.len == 1 and (g.bytes[0] == ' ' or g.bytes[0] == '\t');
 }
 
+fn isProseSpace(g: StyledGlyph) bool {
+    return g.style != .code and isGlyphSpace(g);
+}
+
 fn appendStyledRun(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
     glyphs: []const StyledGlyph,
     style: CellStyle,
+    link_url: ?[]const u8,
 ) error{OutOfMemory}!void {
     if (glyphs.len == 0) return;
 
     if (style == .plain) {
+        if (link_url) |url| {
+            try out.append(allocator, '[');
+            for (glyphs) |g| try out.appendSlice(allocator, g.bytes);
+            try out.appendSlice(allocator, "](");
+            try out.appendSlice(allocator, url);
+            try out.append(allocator, ')');
+            return;
+        }
         for (glyphs) |g| {
             if (g.bytes.len == 1 and (g.bytes[0] == '*' or g.bytes[0] == '_' or g.bytes[0] == '`' or g.bytes[0] == '~' or g.bytes[0] == '\\')) {
                 try out.append(allocator, '\\');
@@ -186,20 +240,43 @@ fn appendStyledRun(
     }
 
     if (style == .code) {
-        var has_backtick = false;
+        var max_backtick_run: usize = 0;
+        var current_run: usize = 0;
         for (glyphs) |g| {
-            if (std.mem.indexOfScalar(u8, g.bytes, '`') != null) {
-                has_backtick = true;
+            for (g.bytes) |b| {
+                if (b == '`') {
+                    current_run += 1;
+                    if (current_run > max_backtick_run) max_backtick_run = current_run;
+                } else {
+                    current_run = 0;
+                }
+            }
+        }
+        const tick_count = max_backtick_run + 1;
+        const first_byte = glyphs[0].bytes[0];
+        const last_slice = glyphs[glyphs.len - 1].bytes;
+        const last_byte = last_slice[last_slice.len - 1];
+        var all_spaces = true;
+        for (glyphs) |g| {
+            if (!(g.bytes.len == 1 and g.bytes[0] == ' ')) {
+                all_spaces = false;
                 break;
             }
         }
-        const delim = if (has_backtick) "``" else "`";
-        const needs_pad = has_backtick and (glyphs[0].bytes[0] == '`' or glyphs[glyphs.len - 1].bytes[glyphs[glyphs.len - 1].bytes.len - 1] == '`');
-        try out.appendSlice(allocator, delim);
+        const needs_pad = first_byte == '`' or last_byte == '`' or
+            (first_byte == ' ' and last_byte == ' ' and !all_spaces);
+
+        if (link_url != null) try out.append(allocator, '[');
+        try out.appendNTimes(allocator, '`', tick_count);
         if (needs_pad) try out.append(allocator, ' ');
         for (glyphs) |g| try out.appendSlice(allocator, g.bytes);
         if (needs_pad) try out.append(allocator, ' ');
-        try out.appendSlice(allocator, delim);
+        try out.appendNTimes(allocator, '`', tick_count);
+        if (link_url) |url| {
+            try out.appendSlice(allocator, "](");
+            try out.appendSlice(allocator, url);
+            try out.append(allocator, ')');
+        }
         return;
     }
 
@@ -218,7 +295,13 @@ fn appendStyledRun(
             .plain, .code => unreachable,
         };
         try out.appendSlice(allocator, delim);
+        if (link_url != null) try out.append(allocator, '[');
         for (glyphs[first..last]) |g| try out.appendSlice(allocator, g.bytes);
+        if (link_url) |url| {
+            try out.appendSlice(allocator, "](");
+            try out.appendSlice(allocator, url);
+            try out.append(allocator, ')');
+        }
         try out.appendSlice(allocator, delim);
     }
     for (glyphs[last..]) |g| try out.appendSlice(allocator, g.bytes);
@@ -234,12 +317,63 @@ fn serializeStyledLine(
     var idx: usize = 0;
     while (idx < glyphs.len) {
         const style = glyphs[idx].style;
+        const link_url = glyphs[idx].link_url;
         var end = idx + 1;
-        while (end < glyphs.len and glyphs[end].style == style) : (end += 1) {}
-        try appendStyledRun(allocator, &out, glyphs[idx..end], style);
+        while (end < glyphs.len and glyphs[end].style == style and sameOptionalSlice(glyphs[end].link_url, link_url)) : (end += 1) {}
+        try appendStyledRun(allocator, &out, glyphs[idx..end], style, link_url);
         idx = end;
     }
     return out.toOwnedSlice(allocator);
+}
+
+fn appendWrappedWordGlyphs(
+    allocator: std.mem.Allocator,
+    lines: *std.ArrayList([]u8),
+    current: *std.ArrayList(StyledGlyph),
+    current_cols: *usize,
+    word: []const StyledGlyph,
+    limit: usize,
+) error{OutOfMemory}!void {
+    var pos: usize = 0;
+    while (pos < word.len) {
+        const chunk_is_space = isGlyphSpace(word[pos]);
+        const chunk_start = pos;
+        var chunk_cols: usize = 0;
+        while (pos < word.len and isGlyphSpace(word[pos]) == chunk_is_space) : (pos += 1) {
+            chunk_cols += word[pos].width;
+        }
+        const chunk = word[chunk_start..pos];
+
+        if (current_cols.* > 0 and current_cols.* + chunk_cols <= limit) {
+            try current.appendSlice(allocator, chunk);
+            current_cols.* += chunk_cols;
+            continue;
+        }
+        if (chunk_cols <= limit) {
+            if (current_cols.* > 0) {
+                try lines.append(allocator, try serializeStyledLine(allocator, current.items));
+                current.clearRetainingCapacity();
+                current_cols.* = 0;
+            }
+            try current.appendSlice(allocator, chunk);
+            current_cols.* = chunk_cols;
+            continue;
+        }
+        if (current_cols.* > 0) {
+            try lines.append(allocator, try serializeStyledLine(allocator, current.items));
+            current.clearRetainingCapacity();
+            current_cols.* = 0;
+        }
+        for (chunk) |g| {
+            if (current_cols.* > 0 and current_cols.* + g.width > limit) {
+                try lines.append(allocator, try serializeStyledLine(allocator, current.items));
+                current.clearRetainingCapacity();
+                current_cols.* = 0;
+            }
+            try current.append(allocator, g);
+            current_cols.* += g.width;
+        }
+    }
 }
 
 fn wrapTableCell(
@@ -257,7 +391,7 @@ fn wrapTableCell(
 
     var glyphs: std.ArrayList(StyledGlyph) = .empty;
     defer glyphs.deinit(allocator);
-    try collectCellGlyphs(allocator, &glyphs, raw_cell, .plain);
+    try collectCellGlyphs(allocator, &glyphs, raw_cell, .plain, null);
 
     var lines: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -271,19 +405,27 @@ fn wrapTableCell(
 
     var idx: usize = 0;
     while (idx < glyphs.items.len) {
-        while (idx < glyphs.items.len and isGlyphSpace(glyphs.items[idx])) : (idx += 1) {}
+        var pending_space: ?StyledGlyph = null;
+        while (idx < glyphs.items.len and isProseSpace(glyphs.items[idx])) : (idx += 1) {
+            if (pending_space == null) pending_space = glyphs.items[idx];
+        }
         if (idx >= glyphs.items.len) break;
 
         const word_start = idx;
         var word_cols: usize = 0;
-        while (idx < glyphs.items.len and !isGlyphSpace(glyphs.items[idx])) : (idx += 1) {
+        while (idx < glyphs.items.len and !isProseSpace(glyphs.items[idx])) : (idx += 1) {
             word_cols += glyphs.items[idx].width;
         }
         const word = glyphs.items[word_start..idx];
 
         if (current_cols > 0 and current_cols + 1 + word_cols <= limit) {
-            const space_style: CellStyle = if (current.items[current.items.len - 1].style == word[0].style and word[0].style == .code) .code else .plain;
-            try current.append(allocator, .{ .bytes = " ", .width = 1, .style = space_style });
+            const space_glyph = StyledGlyph{
+                .bytes = " ",
+                .width = 1,
+                .style = if (pending_space) |sp| sp.style else .plain,
+                .link_url = if (pending_space) |sp| sp.link_url else null,
+            };
+            try current.append(allocator, space_glyph);
             try current.appendSlice(allocator, word);
             current_cols += 1 + word_cols;
             continue;
@@ -309,15 +451,7 @@ fn wrapTableCell(
             current_cols = 0;
         }
 
-        for (word) |g| {
-            if (current_cols > 0 and current_cols + g.width > limit) {
-                try lines.append(allocator, try serializeStyledLine(allocator, current.items));
-                current.clearRetainingCapacity();
-                current_cols = 0;
-            }
-            try current.append(allocator, g);
-            current_cols += g.width;
-        }
+        try appendWrappedWordGlyphs(allocator, &lines, &current, &current_cols, word, limit);
     }
 
     if (current.items.len > 0 or lines.items.len == 0) {
@@ -593,4 +727,49 @@ fn appendTableHeaderDivider(
         .kind = .rule,
         .quote_depth = quote_depth,
     });
+}
+
+test "splitTableCells skips pipes inside matched code spans while preserving escape parity and unmatched backticks" {
+    const allocator = std.testing.allocator;
+
+    const code_pipe = try splitTableCells(allocator, "| `a|b` | LAST |");
+    defer allocator.free(code_pipe);
+    try std.testing.expectEqual(@as(usize, 2), code_pipe.len);
+    try std.testing.expectEqualStrings("`a|b`", code_pipe[0]);
+    try std.testing.expectEqualStrings("LAST", code_pipe[1]);
+
+    const multi_tick = try splitTableCells(allocator, "| ``a|b`c`` | LAST |");
+    defer allocator.free(multi_tick);
+    try std.testing.expectEqual(@as(usize, 2), multi_tick.len);
+    try std.testing.expectEqualStrings("``a|b`c``", multi_tick[0]);
+    try std.testing.expectEqualStrings("LAST", multi_tick[1]);
+
+    const unmatched = try splitTableCells(allocator, "| ``a|b` | LAST |");
+    defer allocator.free(unmatched);
+    try std.testing.expectEqual(@as(usize, 3), unmatched.len);
+    try std.testing.expectEqualStrings("``a", unmatched[0]);
+    try std.testing.expectEqualStrings("b`", unmatched[1]);
+    try std.testing.expectEqualStrings("LAST", unmatched[2]);
+
+    const escaped_pipe = try splitTableCells(allocator, "| a\\|b | LAST |");
+    defer allocator.free(escaped_pipe);
+    try std.testing.expectEqual(@as(usize, 2), escaped_pipe.len);
+    try std.testing.expectEqualStrings("a\\|b", escaped_pipe[0]);
+    try std.testing.expectEqualStrings("LAST", escaped_pipe[1]);
+
+    const escaped_slash_pipe = try splitTableCells(allocator, "| a\\\\|b | LAST |");
+    defer allocator.free(escaped_slash_pipe);
+    try std.testing.expectEqual(@as(usize, 3), escaped_slash_pipe.len);
+    try std.testing.expectEqualStrings("a\\\\", escaped_slash_pipe[0]);
+    try std.testing.expectEqualStrings("b", escaped_slash_pipe[1]);
+    try std.testing.expectEqualStrings("LAST", escaped_slash_pipe[2]);
+
+    const escaped_bt = try splitTableCells(allocator, "| \\`a|b` | LAST |");
+    defer allocator.free(escaped_bt);
+    try std.testing.expectEqual(@as(usize, 3), escaped_bt.len);
+
+    const slash_before_bt = try splitTableCells(allocator, "| \\\\`a|b` | LAST |");
+    defer allocator.free(slash_before_bt);
+    try std.testing.expectEqual(@as(usize, 2), slash_before_bt.len);
+    try std.testing.expectEqualStrings("LAST", slash_before_bt[1]);
 }

@@ -83,12 +83,392 @@ pub const Grapheme = struct {
     width: usize,
 };
 
+const CodepointRange = struct {
+    start: u21,
+    end: u21,
+};
+
+const combining_mark_ranges = [_]CodepointRange{
+    .{ .start = 0x0300, .end = 0x036F },
+    .{ .start = 0x0483, .end = 0x0489 },
+    .{ .start = 0x0591, .end = 0x05BD },
+    .{ .start = 0x05BF, .end = 0x05BF },
+    .{ .start = 0x05C1, .end = 0x05C2 },
+    .{ .start = 0x05C4, .end = 0x05C5 },
+    .{ .start = 0x05C7, .end = 0x05C7 },
+    .{ .start = 0x0610, .end = 0x061A },
+    .{ .start = 0x064B, .end = 0x065F },
+    .{ .start = 0x0670, .end = 0x0670 },
+    .{ .start = 0x06D6, .end = 0x06DC },
+    .{ .start = 0x06DF, .end = 0x06E4 },
+    .{ .start = 0x06E7, .end = 0x06E8 },
+    .{ .start = 0x06EA, .end = 0x06ED },
+    .{ .start = 0x0711, .end = 0x0711 },
+    .{ .start = 0x0730, .end = 0x074A },
+    .{ .start = 0x07A6, .end = 0x07B0 },
+    .{ .start = 0x07EB, .end = 0x07F3 },
+    .{ .start = 0x07FD, .end = 0x07FD },
+    .{ .start = 0x0816, .end = 0x0819 },
+    .{ .start = 0x081B, .end = 0x0823 },
+    .{ .start = 0x0825, .end = 0x0827 },
+    .{ .start = 0x0829, .end = 0x082D },
+    .{ .start = 0x0859, .end = 0x085B },
+    .{ .start = 0x0897, .end = 0x089F },
+    .{ .start = 0x08CA, .end = 0x08E1 },
+    .{ .start = 0x08E3, .end = 0x0902 },
+    .{ .start = 0x093A, .end = 0x093A },
+    .{ .start = 0x093C, .end = 0x093C },
+    .{ .start = 0x0941, .end = 0x0948 },
+    .{ .start = 0x094D, .end = 0x094D },
+    .{ .start = 0x0951, .end = 0x0957 },
+    .{ .start = 0x0962, .end = 0x0963 },
+    .{ .start = 0x0981, .end = 0x0981 },
+    .{ .start = 0x09BC, .end = 0x09BC },
+    .{ .start = 0x09C1, .end = 0x09C4 },
+    .{ .start = 0x09CD, .end = 0x09CD },
+    .{ .start = 0x09E2, .end = 0x09E3 },
+    .{ .start = 0x09FE, .end = 0x09FE },
+    .{ .start = 0x0A01, .end = 0x0A02 },
+    .{ .start = 0x0A3C, .end = 0x0A3C },
+    .{ .start = 0x0A41, .end = 0x0A42 },
+    .{ .start = 0x0A47, .end = 0x0A48 },
+    .{ .start = 0x0A4B, .end = 0x0A4D },
+    .{ .start = 0x0A51, .end = 0x0A51 },
+    .{ .start = 0x0A70, .end = 0x0A71 },
+    .{ .start = 0x0A75, .end = 0x0A75 },
+    .{ .start = 0x0A81, .end = 0x0A82 },
+    .{ .start = 0x0ABC, .end = 0x0ABC },
+    .{ .start = 0x0AC1, .end = 0x0AC5 },
+    .{ .start = 0x0AC7, .end = 0x0AC8 },
+    .{ .start = 0x0ACD, .end = 0x0ACD },
+    .{ .start = 0x0AE2, .end = 0x0AE3 },
+    .{ .start = 0x0AFA, .end = 0x0AFF },
+    .{ .start = 0x0B01, .end = 0x0B01 },
+    .{ .start = 0x0B3C, .end = 0x0B3C },
+    .{ .start = 0x0B3F, .end = 0x0B3F },
+    .{ .start = 0x0B41, .end = 0x0B44 },
+    .{ .start = 0x0B4D, .end = 0x0B4D },
+    .{ .start = 0x0B55, .end = 0x0B56 },
+    .{ .start = 0x0B62, .end = 0x0B63 },
+    .{ .start = 0x0B82, .end = 0x0B82 },
+    .{ .start = 0x0BC0, .end = 0x0BC0 },
+    .{ .start = 0x0BCD, .end = 0x0BCD },
+    .{ .start = 0x0C00, .end = 0x0C00 },
+    .{ .start = 0x0C04, .end = 0x0C04 },
+    .{ .start = 0x0C3C, .end = 0x0C3C },
+    .{ .start = 0x0C3E, .end = 0x0C40 },
+    .{ .start = 0x0C46, .end = 0x0C48 },
+    .{ .start = 0x0C4A, .end = 0x0C4D },
+    .{ .start = 0x0C55, .end = 0x0C56 },
+    .{ .start = 0x0C62, .end = 0x0C63 },
+    .{ .start = 0x0C81, .end = 0x0C81 },
+    .{ .start = 0x0CBC, .end = 0x0CBC },
+    .{ .start = 0x0CBF, .end = 0x0CBF },
+    .{ .start = 0x0CC6, .end = 0x0CC6 },
+    .{ .start = 0x0CCC, .end = 0x0CCD },
+    .{ .start = 0x0CE2, .end = 0x0CE3 },
+    .{ .start = 0x0D00, .end = 0x0D01 },
+    .{ .start = 0x0D3B, .end = 0x0D3C },
+    .{ .start = 0x0D41, .end = 0x0D44 },
+    .{ .start = 0x0D4D, .end = 0x0D4D },
+    .{ .start = 0x0D62, .end = 0x0D63 },
+    .{ .start = 0x0D81, .end = 0x0D81 },
+    .{ .start = 0x0DCA, .end = 0x0DCA },
+    .{ .start = 0x0DD2, .end = 0x0DD4 },
+    .{ .start = 0x0DD6, .end = 0x0DD6 },
+    .{ .start = 0x0E31, .end = 0x0E31 },
+    .{ .start = 0x0E34, .end = 0x0E3A },
+    .{ .start = 0x0E47, .end = 0x0E4E },
+    .{ .start = 0x0EB1, .end = 0x0EB1 },
+    .{ .start = 0x0EB4, .end = 0x0EBC },
+    .{ .start = 0x0EC8, .end = 0x0ECE },
+    .{ .start = 0x0F18, .end = 0x0F19 },
+    .{ .start = 0x0F35, .end = 0x0F35 },
+    .{ .start = 0x0F37, .end = 0x0F37 },
+    .{ .start = 0x0F39, .end = 0x0F39 },
+    .{ .start = 0x0F71, .end = 0x0F7E },
+    .{ .start = 0x0F80, .end = 0x0F84 },
+    .{ .start = 0x0F86, .end = 0x0F87 },
+    .{ .start = 0x0F8D, .end = 0x0F97 },
+    .{ .start = 0x0F99, .end = 0x0FBC },
+    .{ .start = 0x0FC6, .end = 0x0FC6 },
+    .{ .start = 0x102D, .end = 0x1030 },
+    .{ .start = 0x1032, .end = 0x1037 },
+    .{ .start = 0x1039, .end = 0x103A },
+    .{ .start = 0x103D, .end = 0x103E },
+    .{ .start = 0x1058, .end = 0x1059 },
+    .{ .start = 0x105E, .end = 0x1060 },
+    .{ .start = 0x1071, .end = 0x1074 },
+    .{ .start = 0x1082, .end = 0x1082 },
+    .{ .start = 0x1085, .end = 0x1086 },
+    .{ .start = 0x108D, .end = 0x108D },
+    .{ .start = 0x109D, .end = 0x109D },
+    .{ .start = 0x135D, .end = 0x135F },
+    .{ .start = 0x1712, .end = 0x1714 },
+    .{ .start = 0x1732, .end = 0x1733 },
+    .{ .start = 0x1752, .end = 0x1753 },
+    .{ .start = 0x1772, .end = 0x1773 },
+    .{ .start = 0x17B4, .end = 0x17B5 },
+    .{ .start = 0x17B7, .end = 0x17BD },
+    .{ .start = 0x17C6, .end = 0x17C6 },
+    .{ .start = 0x17C9, .end = 0x17D3 },
+    .{ .start = 0x17DD, .end = 0x17DD },
+    .{ .start = 0x180B, .end = 0x180D },
+    .{ .start = 0x180F, .end = 0x180F },
+    .{ .start = 0x1885, .end = 0x1886 },
+    .{ .start = 0x18A9, .end = 0x18A9 },
+    .{ .start = 0x1920, .end = 0x1922 },
+    .{ .start = 0x1927, .end = 0x1928 },
+    .{ .start = 0x1932, .end = 0x1932 },
+    .{ .start = 0x1939, .end = 0x193B },
+    .{ .start = 0x1A17, .end = 0x1A18 },
+    .{ .start = 0x1A1B, .end = 0x1A1B },
+    .{ .start = 0x1A56, .end = 0x1A56 },
+    .{ .start = 0x1A58, .end = 0x1A5E },
+    .{ .start = 0x1A60, .end = 0x1A60 },
+    .{ .start = 0x1A62, .end = 0x1A62 },
+    .{ .start = 0x1A65, .end = 0x1A6C },
+    .{ .start = 0x1A73, .end = 0x1A7C },
+    .{ .start = 0x1A7F, .end = 0x1A7F },
+    .{ .start = 0x1AB0, .end = 0x1ADD },
+    .{ .start = 0x1AE0, .end = 0x1AEB },
+    .{ .start = 0x1B00, .end = 0x1B03 },
+    .{ .start = 0x1B34, .end = 0x1B34 },
+    .{ .start = 0x1B36, .end = 0x1B3A },
+    .{ .start = 0x1B3C, .end = 0x1B3C },
+    .{ .start = 0x1B42, .end = 0x1B42 },
+    .{ .start = 0x1B6B, .end = 0x1B73 },
+    .{ .start = 0x1B80, .end = 0x1B81 },
+    .{ .start = 0x1BA2, .end = 0x1BA5 },
+    .{ .start = 0x1BA8, .end = 0x1BA9 },
+    .{ .start = 0x1BAB, .end = 0x1BAD },
+    .{ .start = 0x1BE6, .end = 0x1BE6 },
+    .{ .start = 0x1BE8, .end = 0x1BE9 },
+    .{ .start = 0x1BED, .end = 0x1BED },
+    .{ .start = 0x1BEF, .end = 0x1BF1 },
+    .{ .start = 0x1C2C, .end = 0x1C33 },
+    .{ .start = 0x1C36, .end = 0x1C37 },
+    .{ .start = 0x1CD0, .end = 0x1CD2 },
+    .{ .start = 0x1CD4, .end = 0x1CE0 },
+    .{ .start = 0x1CE2, .end = 0x1CE8 },
+    .{ .start = 0x1CED, .end = 0x1CED },
+    .{ .start = 0x1CF4, .end = 0x1CF4 },
+    .{ .start = 0x1CF8, .end = 0x1CF9 },
+    .{ .start = 0x1DC0, .end = 0x1DFF },
+    .{ .start = 0x20D0, .end = 0x20F0 },
+    .{ .start = 0x2CEF, .end = 0x2CF1 },
+    .{ .start = 0x2D7F, .end = 0x2D7F },
+    .{ .start = 0x2DE0, .end = 0x2DFF },
+    .{ .start = 0x302A, .end = 0x302D },
+    .{ .start = 0x3099, .end = 0x309A },
+    .{ .start = 0xA66F, .end = 0xA672 },
+    .{ .start = 0xA674, .end = 0xA67D },
+    .{ .start = 0xA69E, .end = 0xA69F },
+    .{ .start = 0xA6F0, .end = 0xA6F1 },
+    .{ .start = 0xA802, .end = 0xA802 },
+    .{ .start = 0xA806, .end = 0xA806 },
+    .{ .start = 0xA80B, .end = 0xA80B },
+    .{ .start = 0xA825, .end = 0xA826 },
+    .{ .start = 0xA82C, .end = 0xA82C },
+    .{ .start = 0xA8C4, .end = 0xA8C5 },
+    .{ .start = 0xA8E0, .end = 0xA8F1 },
+    .{ .start = 0xA8FF, .end = 0xA8FF },
+    .{ .start = 0xA926, .end = 0xA92D },
+    .{ .start = 0xA947, .end = 0xA951 },
+    .{ .start = 0xA980, .end = 0xA982 },
+    .{ .start = 0xA9B3, .end = 0xA9B3 },
+    .{ .start = 0xA9B6, .end = 0xA9B9 },
+    .{ .start = 0xA9BC, .end = 0xA9BD },
+    .{ .start = 0xA9E5, .end = 0xA9E5 },
+    .{ .start = 0xAA29, .end = 0xAA2E },
+    .{ .start = 0xAA31, .end = 0xAA32 },
+    .{ .start = 0xAA35, .end = 0xAA36 },
+    .{ .start = 0xAA43, .end = 0xAA43 },
+    .{ .start = 0xAA4C, .end = 0xAA4C },
+    .{ .start = 0xAA7C, .end = 0xAA7C },
+    .{ .start = 0xAAB0, .end = 0xAAB0 },
+    .{ .start = 0xAAB2, .end = 0xAAB4 },
+    .{ .start = 0xAAB7, .end = 0xAAB8 },
+    .{ .start = 0xAABE, .end = 0xAABF },
+    .{ .start = 0xAAC1, .end = 0xAAC1 },
+    .{ .start = 0xAAEC, .end = 0xAAED },
+    .{ .start = 0xAAF6, .end = 0xAAF6 },
+    .{ .start = 0xABE5, .end = 0xABE5 },
+    .{ .start = 0xABE8, .end = 0xABE8 },
+    .{ .start = 0xABED, .end = 0xABED },
+    .{ .start = 0xFB1E, .end = 0xFB1E },
+    .{ .start = 0xFE00, .end = 0xFE0F },
+    .{ .start = 0xFE20, .end = 0xFE2F },
+    .{ .start = 0x101FD, .end = 0x101FD },
+    .{ .start = 0x102E0, .end = 0x102E0 },
+    .{ .start = 0x10376, .end = 0x1037A },
+    .{ .start = 0x10A01, .end = 0x10A03 },
+    .{ .start = 0x10A05, .end = 0x10A06 },
+    .{ .start = 0x10A0C, .end = 0x10A0F },
+    .{ .start = 0x10A38, .end = 0x10A3A },
+    .{ .start = 0x10A3F, .end = 0x10A3F },
+    .{ .start = 0x10AE5, .end = 0x10AE6 },
+    .{ .start = 0x10D24, .end = 0x10D27 },
+    .{ .start = 0x10D69, .end = 0x10D6D },
+    .{ .start = 0x10EAB, .end = 0x10EAC },
+    .{ .start = 0x10EFA, .end = 0x10EFF },
+    .{ .start = 0x10F46, .end = 0x10F50 },
+    .{ .start = 0x10F82, .end = 0x10F85 },
+    .{ .start = 0x11001, .end = 0x11001 },
+    .{ .start = 0x11038, .end = 0x11046 },
+    .{ .start = 0x11070, .end = 0x11070 },
+    .{ .start = 0x11073, .end = 0x11074 },
+    .{ .start = 0x1107F, .end = 0x11081 },
+    .{ .start = 0x110B3, .end = 0x110B6 },
+    .{ .start = 0x110B9, .end = 0x110BA },
+    .{ .start = 0x110C2, .end = 0x110C2 },
+    .{ .start = 0x11100, .end = 0x11102 },
+    .{ .start = 0x11127, .end = 0x1112B },
+    .{ .start = 0x1112D, .end = 0x11134 },
+    .{ .start = 0x11173, .end = 0x11173 },
+    .{ .start = 0x11180, .end = 0x11181 },
+    .{ .start = 0x111B6, .end = 0x111BE },
+    .{ .start = 0x111C9, .end = 0x111CC },
+    .{ .start = 0x111CF, .end = 0x111CF },
+    .{ .start = 0x1122F, .end = 0x11231 },
+    .{ .start = 0x11234, .end = 0x11234 },
+    .{ .start = 0x11236, .end = 0x11237 },
+    .{ .start = 0x1123E, .end = 0x1123E },
+    .{ .start = 0x11241, .end = 0x11241 },
+    .{ .start = 0x112DF, .end = 0x112DF },
+    .{ .start = 0x112E3, .end = 0x112EA },
+    .{ .start = 0x11300, .end = 0x11301 },
+    .{ .start = 0x1133B, .end = 0x1133C },
+    .{ .start = 0x11340, .end = 0x11340 },
+    .{ .start = 0x11366, .end = 0x1136C },
+    .{ .start = 0x11370, .end = 0x11374 },
+    .{ .start = 0x113BB, .end = 0x113C0 },
+    .{ .start = 0x113CE, .end = 0x113CE },
+    .{ .start = 0x113D0, .end = 0x113D0 },
+    .{ .start = 0x113D2, .end = 0x113D2 },
+    .{ .start = 0x113E1, .end = 0x113E2 },
+    .{ .start = 0x11438, .end = 0x1143F },
+    .{ .start = 0x11442, .end = 0x11444 },
+    .{ .start = 0x11446, .end = 0x11446 },
+    .{ .start = 0x1145E, .end = 0x1145E },
+    .{ .start = 0x114B3, .end = 0x114B8 },
+    .{ .start = 0x114BA, .end = 0x114BA },
+    .{ .start = 0x114BF, .end = 0x114C0 },
+    .{ .start = 0x114C2, .end = 0x114C3 },
+    .{ .start = 0x115B2, .end = 0x115B5 },
+    .{ .start = 0x115BC, .end = 0x115BD },
+    .{ .start = 0x115BF, .end = 0x115C0 },
+    .{ .start = 0x115DC, .end = 0x115DD },
+    .{ .start = 0x11633, .end = 0x1163A },
+    .{ .start = 0x1163D, .end = 0x1163D },
+    .{ .start = 0x1163F, .end = 0x11640 },
+    .{ .start = 0x116AB, .end = 0x116AB },
+    .{ .start = 0x116AD, .end = 0x116AD },
+    .{ .start = 0x116B0, .end = 0x116B5 },
+    .{ .start = 0x116B7, .end = 0x116B7 },
+    .{ .start = 0x1171D, .end = 0x1171D },
+    .{ .start = 0x1171F, .end = 0x1171F },
+    .{ .start = 0x11722, .end = 0x11725 },
+    .{ .start = 0x11727, .end = 0x1172B },
+    .{ .start = 0x1182F, .end = 0x11837 },
+    .{ .start = 0x11839, .end = 0x1183A },
+    .{ .start = 0x1193B, .end = 0x1193C },
+    .{ .start = 0x1193E, .end = 0x1193E },
+    .{ .start = 0x11943, .end = 0x11943 },
+    .{ .start = 0x119D4, .end = 0x119D7 },
+    .{ .start = 0x119DA, .end = 0x119DB },
+    .{ .start = 0x119E0, .end = 0x119E0 },
+    .{ .start = 0x11A01, .end = 0x11A0A },
+    .{ .start = 0x11A33, .end = 0x11A38 },
+    .{ .start = 0x11A3B, .end = 0x11A3E },
+    .{ .start = 0x11A47, .end = 0x11A47 },
+    .{ .start = 0x11A51, .end = 0x11A56 },
+    .{ .start = 0x11A59, .end = 0x11A5B },
+    .{ .start = 0x11A8A, .end = 0x11A96 },
+    .{ .start = 0x11A98, .end = 0x11A99 },
+    .{ .start = 0x11B60, .end = 0x11B60 },
+    .{ .start = 0x11B62, .end = 0x11B64 },
+    .{ .start = 0x11B66, .end = 0x11B66 },
+    .{ .start = 0x11C30, .end = 0x11C36 },
+    .{ .start = 0x11C38, .end = 0x11C3D },
+    .{ .start = 0x11C3F, .end = 0x11C3F },
+    .{ .start = 0x11C92, .end = 0x11CA7 },
+    .{ .start = 0x11CAA, .end = 0x11CB0 },
+    .{ .start = 0x11CB2, .end = 0x11CB3 },
+    .{ .start = 0x11CB5, .end = 0x11CB6 },
+    .{ .start = 0x11D31, .end = 0x11D36 },
+    .{ .start = 0x11D3A, .end = 0x11D3A },
+    .{ .start = 0x11D3C, .end = 0x11D3D },
+    .{ .start = 0x11D3F, .end = 0x11D45 },
+    .{ .start = 0x11D47, .end = 0x11D47 },
+    .{ .start = 0x11D90, .end = 0x11D91 },
+    .{ .start = 0x11D95, .end = 0x11D95 },
+    .{ .start = 0x11D97, .end = 0x11D97 },
+    .{ .start = 0x11EF3, .end = 0x11EF4 },
+    .{ .start = 0x11F00, .end = 0x11F01 },
+    .{ .start = 0x11F36, .end = 0x11F3A },
+    .{ .start = 0x11F40, .end = 0x11F40 },
+    .{ .start = 0x11F42, .end = 0x11F42 },
+    .{ .start = 0x11F5A, .end = 0x11F5A },
+    .{ .start = 0x13440, .end = 0x13440 },
+    .{ .start = 0x13447, .end = 0x13455 },
+    .{ .start = 0x1611E, .end = 0x16129 },
+    .{ .start = 0x1612D, .end = 0x1612F },
+    .{ .start = 0x16AF0, .end = 0x16AF4 },
+    .{ .start = 0x16B30, .end = 0x16B36 },
+    .{ .start = 0x16F4F, .end = 0x16F4F },
+    .{ .start = 0x16F8F, .end = 0x16F92 },
+    .{ .start = 0x16FE4, .end = 0x16FE4 },
+    .{ .start = 0x1BC9D, .end = 0x1BC9E },
+    .{ .start = 0x1CF00, .end = 0x1CF2D },
+    .{ .start = 0x1CF30, .end = 0x1CF46 },
+    .{ .start = 0x1D167, .end = 0x1D169 },
+    .{ .start = 0x1D17B, .end = 0x1D182 },
+    .{ .start = 0x1D185, .end = 0x1D18B },
+    .{ .start = 0x1D1AA, .end = 0x1D1AD },
+    .{ .start = 0x1D242, .end = 0x1D244 },
+    .{ .start = 0x1DA00, .end = 0x1DA36 },
+    .{ .start = 0x1DA3B, .end = 0x1DA6C },
+    .{ .start = 0x1DA75, .end = 0x1DA75 },
+    .{ .start = 0x1DA84, .end = 0x1DA84 },
+    .{ .start = 0x1DA9B, .end = 0x1DA9F },
+    .{ .start = 0x1DAA1, .end = 0x1DAAF },
+    .{ .start = 0x1E000, .end = 0x1E006 },
+    .{ .start = 0x1E008, .end = 0x1E018 },
+    .{ .start = 0x1E01B, .end = 0x1E021 },
+    .{ .start = 0x1E023, .end = 0x1E024 },
+    .{ .start = 0x1E026, .end = 0x1E02A },
+    .{ .start = 0x1E08F, .end = 0x1E08F },
+    .{ .start = 0x1E130, .end = 0x1E136 },
+    .{ .start = 0x1E2AE, .end = 0x1E2AE },
+    .{ .start = 0x1E2EC, .end = 0x1E2EF },
+    .{ .start = 0x1E4EC, .end = 0x1E4EF },
+    .{ .start = 0x1E5EE, .end = 0x1E5EF },
+    .{ .start = 0x1E6E3, .end = 0x1E6E3 },
+    .{ .start = 0x1E6E6, .end = 0x1E6E6 },
+    .{ .start = 0x1E6EE, .end = 0x1E6EF },
+    .{ .start = 0x1E6F5, .end = 0x1E6F5 },
+    .{ .start = 0x1E8D0, .end = 0x1E8D6 },
+    .{ .start = 0x1E944, .end = 0x1E94A },
+    .{ .start = 0xE0100, .end = 0xE01EF },
+};
+
 fn isCombiningMark(cp: u21) bool {
-    return (cp >= 0x0300 and cp <= 0x036F) or
-        (cp >= 0x1AB0 and cp <= 0x1AFF) or
-        (cp >= 0x1DC0 and cp <= 0x1DFF) or
-        (cp >= 0x20D0 and cp <= 0x20FF) or
-        (cp >= 0xFE20 and cp <= 0xFE2F);
+    if (cp < 0x0300) return false;
+    var lo: usize = 0;
+    var hi: usize = combining_mark_ranges.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const r = combining_mark_ranges[mid];
+        if (cp < r.start) {
+            hi = mid;
+        } else if (cp > r.end) {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn isVariationSelector(cp: u21) bool {
@@ -179,13 +559,7 @@ pub const RowScan = struct {
 };
 
 fn mayStartGraphemeExtender(text: []const u8, index: usize) bool {
-    const b0 = text[index];
-    if (b0 < 0xCC) return false;
-    return switch (b0) {
-        0xCC, 0xCD, 0xE1, 0xEF, 0xF0, 0xF3 => true,
-        0xE2 => index + 1 < text.len and (text[index + 1] == 0x80 or text[index + 1] == 0x83),
-        else => false,
-    };
+    return text[index] >= 0xCC;
 }
 
 pub fn graphemeExtenderTailLen(text: []const u8, start: usize) usize {
@@ -365,6 +739,10 @@ pub fn renderedProseWidth(text: []const u8) usize {
                 index = close_end;
                 continue;
             }
+            const start = index;
+            while (index < text.len and text[index] == '`') : (index += 1) {}
+            cols += index - start;
+            continue;
         }
         if (matchEmphasisSpan(text, index)) |span| {
             cols += renderedProseWidth(text[span.inner_start..span.inner_end]);
@@ -629,6 +1007,9 @@ fn skipNonEmphasisToken(body: []const u8, idx: usize) ?usize {
     if (byte == '\\' and idx + 1 < body.len) return idx + 2;
     if (byte == '`') {
         if (findClosingBacktick(body, idx)) |close_end| return close_end;
+        var end = idx;
+        while (end < body.len and body[end] == '`') : (end += 1) {}
+        return end;
     }
     if (byte == '!' and idx + 1 < body.len and body[idx + 1] == '[') {
         if (matchMarkdownImage(body, idx)) |img| return img.end;
@@ -1044,6 +1425,11 @@ pub fn highlightProseWithOptions(
                 first_word = false;
                 continue;
             }
+            const start = index;
+            while (index < text.len and text[index] == '`') : (index += 1) {}
+            try out.appendSlice(allocator, text[start..index]);
+            first_word = false;
+            continue;
         }
 
         if (matchEmphasisSpan(text, index)) |span| {
@@ -1278,20 +1664,50 @@ fn matchDelimitedSpan(text: []const u8, start: usize, delim: []const u8) ?Emphas
     if (delim.len == 1 and inner_start < text.len and text[inner_start] == delim[0]) return null;
 
     var scan = inner_start;
-    while (scan + delim.len <= text.len) : (scan += 1) {
-        if (text[scan] == '\n') return null;
-        if (text[scan] == '\\' and scan + 1 < text.len) {
-            scan += 1;
+    while (scan + delim.len <= text.len) {
+        const byte = text[scan];
+        if (byte == '\n') return null;
+        if (byte == '\\' and scan + 1 < text.len) {
+            scan += 2;
             continue;
         }
-        if (std.mem.startsWith(u8, text[scan..], delim)) {
-            if (scan == inner_start or std.ascii.isWhitespace(text[scan - 1])) continue;
-            return .{
-                .inner_start = inner_start,
-                .inner_end = scan,
-                .next_index = scan + delim.len,
-            };
+        if (byte == '`') {
+            if (findClosingBacktick(text, scan)) |close_end| {
+                if (std.mem.indexOfScalar(u8, text[scan..close_end], '\n') != null) return null;
+                scan = close_end;
+                continue;
+            }
+            while (scan < text.len and text[scan] == '`') : (scan += 1) {}
+            continue;
         }
+        if (byte == '!' and scan + 1 < text.len and text[scan + 1] == '[') {
+            if (matchMarkdownImage(text, scan)) |img| {
+                scan = img.end;
+                continue;
+            }
+        }
+        if (byte == '[') {
+            if (matchMarkdownLink(text, scan)) |link| {
+                scan = link.end;
+                continue;
+            }
+        }
+        if (byte == '<') {
+            if (matchAutolink(text, scan)) |auto| {
+                scan = auto.end;
+                continue;
+            }
+        }
+        if (std.mem.startsWith(u8, text[scan..], delim)) {
+            if (scan > inner_start and !std.ascii.isWhitespace(text[scan - 1])) {
+                return .{
+                    .inner_start = inner_start,
+                    .inner_end = scan,
+                    .next_index = scan + delim.len,
+                };
+            }
+        }
+        scan += 1;
     }
     return null;
 }
@@ -1342,7 +1758,7 @@ fn appendHyperlink(
     try out.appendSlice(allocator, "\x1b]8;;\x1b\\");
 }
 
-fn matchUrl(text: []const u8, start: usize) ?usize {
+pub fn matchUrl(text: []const u8, start: usize) ?usize {
     const rest = text[start..];
     const min_len: usize = if (std.mem.startsWith(u8, rest, "https://"))
         9
@@ -1604,4 +2020,73 @@ test "measures keycap emoji sequences as 2 cells without widening plain ASCII or
     const non_keycap = "a\u{20E3}";
     try std.testing.expectEqual(@as(usize, 1), displayWidth(non_keycap));
     try std.testing.expectEqual(@as(usize, 1), nextGrapheme(non_keycap, 0).width);
+}
+
+test "emphasis closer skips complete inline code spans and preserves literal delimiters" {
+    const allocator = std.testing.allocator;
+    const input = "**A `**` B**";
+
+    const span = matchEmphasisSpan(input, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(EmphasisKind.bold, span.kind);
+    try std.testing.expectEqualStrings("A `**` B", input[span.inner_start..span.inner_end]);
+    try std.testing.expectEqual(input.len, span.next_index);
+    try std.testing.expectEqual(@as(usize, 6), renderedProseWidth(input));
+
+    const highlighted = try highlightProse(allocator, input, false);
+    defer allocator.free(highlighted);
+    try std.testing.expect(std.mem.startsWith(u8, highlighted, palette.bold));
+    try std.testing.expect(std.mem.endsWith(u8, highlighted, palette.normal_weight));
+    try std.testing.expect(std.mem.indexOf(u8, highlighted, palette.inline_code_bg ++ palette.inline_code ++ "**") != null);
+
+    const plain = try stripAnsi(allocator, highlighted);
+    defer allocator.free(plain);
+    try std.testing.expectEqualStrings("A ** B", plain);
+    try std.testing.expect(std.mem.indexOfScalar(u8, plain, '`') == null);
+
+    const cases = [_]struct { md: []const u8, expected: []const u8 }{
+        .{ .md = "*A `*` B*", .expected = "A * B" },
+        .{ .md = "~~A `~~` B~~", .expected = "A ~~ B" },
+        .{ .md = "_A `_` B_", .expected = "A _ B" },
+        .{ .md = "**`**`**", .expected = "**" },
+        .{ .md = "**A ``**`` B**", .expected = "A ** B" },
+    };
+    for (cases) |tc| {
+        const rendered = try highlightProse(allocator, tc.md, false);
+        defer allocator.free(rendered);
+        const stripped = try stripAnsi(allocator, rendered);
+        defer allocator.free(stripped);
+        try std.testing.expectEqualStrings(tc.expected, stripped);
+        try std.testing.expectEqual(displayWidth(tc.expected), renderedProseWidth(tc.md));
+    }
+}
+
+test "measures Devanagari nukta and other non-Latin Unicode combining marks as zero-width extenders" {
+    const qa = "क\u{093C}";
+    try std.testing.expectEqual(@as(usize, 0), codepointWidth(0x093C));
+    try std.testing.expectEqual(@as(usize, 1), displayWidth(qa));
+    try std.testing.expectEqual(@as(usize, 1), renderedProseWidth(qa));
+    try std.testing.expectEqual(@as(usize, 1), scanDisplayRow(qa).cols);
+    const g_qa = nextGrapheme(qa, 0);
+    try std.testing.expectEqual(qa.len, g_qa.len);
+    try std.testing.expectEqual(@as(usize, 1), g_qa.width);
+
+    const dev_vowel = "क\u{0941}";
+    try std.testing.expectEqual(@as(usize, 1), displayWidth(dev_vowel));
+    try std.testing.expectEqual(dev_vowel.len, nextGrapheme(dev_vowel, 0).len);
+
+    const hebrew = "ש\u{05B8}";
+    try std.testing.expectEqual(@as(usize, 1), displayWidth(hebrew));
+    try std.testing.expectEqual(hebrew.len, nextGrapheme(hebrew, 0).len);
+
+    const arabic = "ب\u{064E}";
+    try std.testing.expectEqual(@as(usize, 1), displayWidth(arabic));
+    try std.testing.expectEqual(arabic.len, nextGrapheme(arabic, 0).len);
+
+    const thai = "ก\u{0E34}\u{0E48}";
+    try std.testing.expectEqual(@as(usize, 1), displayWidth(thai));
+    try std.testing.expectEqual(thai.len, nextGrapheme(thai, 0).len);
+
+    const dakuten = "か\u{3099}";
+    try std.testing.expectEqual(@as(usize, 2), displayWidth(dakuten));
+    try std.testing.expectEqual(dakuten.len, nextGrapheme(dakuten, 0).len);
 }
