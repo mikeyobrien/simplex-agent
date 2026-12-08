@@ -2314,6 +2314,98 @@ test "malformed, unknown, batched, and reused codemode calls never start a scrip
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched", .{}));
 }
 
+test "interleaved multi-index SSE tool calls are rejected as a batch at the worker boundary with zero side effects" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const openai_compat_mod = @import("../providers/openai_compat.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const InterleavedSseProvider = struct {
+        calls: usize = 0,
+        saw_alpha_rejection: bool = false,
+        saw_beta_rejection: bool = false,
+
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{
+                .ptr = self,
+                .vtable = &.{ .complete = complete },
+            };
+        }
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (self.calls == 1) {
+                var sse = openai_compat_mod.SseAccumulator.init(alloc);
+                defer sse.deinit();
+                const lines = [_][]const u8{
+                    "data: {\"model\":\"sse-stub\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_sse_0\",\"function\":{\"name\":\"codemode\",\"arguments\":\"{\\\"code\\\":\\\"bash('printf a > \"}}]}}]}",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_sse_1\",\"function\":{\"name\":\"codemode\",\"arguments\":\"{\\\"code\\\":\\\"bash('printf b > \"}}]}}]}",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"sse_batch_0')\"}}]}}]}",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"sse_batch_1')\\\"}\"}}]}}]}",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"}\"}}]}}]}",
+                    "data: [DONE]",
+                };
+                for (lines) |line| {
+                    if (try sse.feedLine(line, request.stream_sink, request.reasoning_sink) == .done) break;
+                }
+                return sse.toResponse(alloc, "fallback");
+            }
+
+            if (request.messages.len >= 2) {
+                const tail = request.messages[request.messages.len - 2 ..];
+                if (tail[0].role == .tool and
+                    tail[0].tool_call_id != null and
+                    std.mem.eql(u8, tail[0].tool_call_id.?, "call_sse_0") and
+                    std.mem.indexOf(u8, tail[0].content, "batched tool calls are not allowed") != null)
+                {
+                    self.saw_alpha_rejection = true;
+                }
+                if (tail[1].role == .tool and
+                    tail[1].tool_call_id != null and
+                    std.mem.eql(u8, tail[1].tool_call_id.?, "call_sse_1") and
+                    std.mem.indexOf(u8, tail[1].content, "batched tool calls are not allowed") != null)
+                {
+                    self.saw_beta_rejection = true;
+                }
+            }
+
+            return .{
+                .model = try alloc.dupe(u8, "sse-stub"),
+                .text = try alloc.dupe(u8, "Recovered after interleaved SSE batch."),
+            };
+        }
+    };
+
+    var provider = InterleavedSseProvider{};
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "test interleaved sse batch");
+    try std.testing.expect(try worker.start(io, &session, &app, provider.chatProvider()));
+    try waitForTestTurn(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 2), provider.calls);
+    try std.testing.expect(provider.saw_alpha_rejection);
+    try std.testing.expect(provider.saw_beta_rejection);
+    try std.testing.expectEqualStrings("Recovered after interleaved SSE batch.", app.copyLatest().?);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "sse_batch_0", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "sse_batch_1", .{}));
+}
+
 test "codemode allows more than 16 consecutive executions in one turn until the model answers" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -4098,6 +4190,122 @@ test "foreground turn enforces before_bash hook and delivers turn_done hook with
     const usage_obj = done_json.value.object.get("usage").?.object;
     try std.testing.expectEqual(@as(i64, 180), usage_obj.get("prompt_tokens").?.integer);
     try std.testing.expectEqual(@as(i64, 20), usage_obj.get("completion_tokens").?.integer);
+}
+
+test "failing post-turn notification hook is isolated from turn completion and subsequent notification hooks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "marker_notify.sh",
+        .data =
+        \\#!/bin/sh
+        \\printf 'ran\n' >> "$1"
+        \\cat > "$2"
+        \\
+        ,
+    });
+    {
+        const f = try tmp.dir.openFile(io, "marker_notify.sh", .{});
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o755));
+    }
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const missing_hook = try std.fs.path.join(allocator, &.{ root_path, "missing-post-turn-hook" });
+    defer allocator.free(missing_hook);
+    const marker_script = try std.fs.path.join(allocator, &.{ root_path, "marker_notify.sh" });
+    defer allocator.free(marker_script);
+    const marker_log = try std.fs.path.join(allocator, &.{ root_path, "marker.log" });
+    defer allocator.free(marker_log);
+    const payload_out = try std.fs.path.join(allocator, &.{ root_path, "marker_payload.json" });
+    defer allocator.free(payload_out);
+
+    const missing_argv = [_][]const u8{missing_hook};
+    const marker_argv = [_][]const u8{ marker_script, marker_log, payload_out };
+
+    var journal = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "stub-model" });
+    defer journal.close();
+
+    var hooks_runner = try hooks_mod.Runner.init(allocator, io, .{
+        .turn_done = &.{
+            .{ .name = "missing-notify", .argv = &missing_argv, .timeout_ms = 5000 },
+            .{ .name = "marker-notify", .argv = &marker_argv, .timeout_ms = 5000 },
+        },
+    }, .{ .default_cwd = root_path, .journal = &journal });
+    defer hooks_runner.deinit();
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Turn completed cleanly." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "stub-model", &steps);
+    defer scripted.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.provider_name = "stub";
+    session.model_name = "stub-model";
+    session.journal = &journal;
+    session.hooks = &hooks_runner;
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "finish turn with broken first hook");
+    try std.testing.expect(try worker.start(io, &session, &app, scripted.chatProvider()));
+    try runWorkerToCompletion(&worker, &session, &app);
+    try std.testing.expect(hooks_runner.waitForIdle(5000));
+
+    try std.testing.expectEqualStrings("Turn completed cleanly.", app.copyLatest().?);
+
+    const marker_bytes = try tmp.dir.readFileAlloc(io, "marker.log", allocator, .limited(1024));
+    defer allocator.free(marker_bytes);
+    try std.testing.expectEqualStrings("ran\n", marker_bytes);
+
+    const payload_bytes = try tmp.dir.readFileAlloc(io, "marker_payload.json", allocator, .limited(64 * 1024));
+    defer allocator.free(payload_bytes);
+    const payload_json = try std.json.parseFromSlice(std.json.Value, allocator, payload_bytes, .{});
+    defer payload_json.deinit();
+    try std.testing.expectEqualStrings("turn_done", payload_json.value.object.get("event").?.string);
+    try std.testing.expectEqualStrings("completed", payload_json.value.object.get("status").?.string);
+    try std.testing.expectEqualStrings("Turn completed cleanly.", payload_json.value.object.get("summary").?.string);
+
+    var reopened = try event_log.Log.openReadOnly(allocator, io, tmp.dir, journal.currentSessionId());
+    defer reopened.close();
+    var saw_completed_turn = false;
+    var hook_events: usize = 0;
+    for (reopened.entries.items) |entry| {
+        if (entry.kind == .turn_end) {
+            const parsed = try reopened.read(allocator, entry.offset);
+            defer parsed.deinit();
+            try std.testing.expectEqual(event_log.TurnOutcome.completed, parsed.value.event.turn_end.outcome);
+            saw_completed_turn = true;
+            continue;
+        }
+        if (entry.kind != .hook_event) continue;
+        const parsed = try reopened.read(allocator, entry.offset);
+        defer parsed.deinit();
+        const ev = parsed.value.event.hook_event;
+        try std.testing.expectEqual(event_log.HookTrigger.turn_done, ev.trigger);
+        if (hook_events == 0) {
+            try std.testing.expectEqual(event_log.HookOutcome.failed, ev.outcome);
+            try std.testing.expectEqualStrings("missing-notify", ev.name.?);
+            try std.testing.expectEqualStrings(missing_hook, ev.argv0);
+            try std.testing.expect(std.mem.indexOf(u8, ev.reason.?, "hook failed to start") != null);
+        } else if (hook_events == 1) {
+            try std.testing.expectEqual(event_log.HookOutcome.notified, ev.outcome);
+            try std.testing.expectEqualStrings("marker-notify", ev.name.?);
+            try std.testing.expectEqualStrings(marker_script, ev.argv0);
+        }
+        hook_events += 1;
+    }
+    try std.testing.expect(saw_completed_turn);
+    try std.testing.expectEqual(@as(usize, 2), hook_events);
 }
 
 test "ACP queued follow-up flips from amber to blue as soon as ACP steers it while turn is still busy" {

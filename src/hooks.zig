@@ -2591,10 +2591,31 @@ test "async notification hooks deliver sanitized JSON for turn_done, delegation_
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const tmp_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
 
+    const PosixFifo = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const release_fifo_path = try std.fs.path.joinZ(allocator, &.{ tmp_path, "release.fifo" });
+    defer allocator.free(release_fifo_path);
+    try std.testing.expectEqual(@as(c_int, 0), PosixFifo.mkfifo(release_fifo_path.ptr, 0o600));
+
+    const release_fifo = try tmp.dir.openFile(io, "release.fifo", .{ .mode = .read_write });
+    defer release_fifo.close(io);
+
+    const gated_capture_script = try writeExecutableScript(allocator, io, tmp.dir, "gated_capture.sh",
+        \\#!/bin/sh
+        \\out="$1"
+        \\started="$2"
+        \\fifo="$3"
+        \\cat > "$out"
+        \\: > "$started"
+        \\read _ < "$fifo" || true
+        \\
+    );
+    defer allocator.free(gated_capture_script);
+
     const capture_script = try writeExecutableScript(allocator, io, tmp.dir, "capture.sh",
         \\#!/bin/sh
         \\out="$1"
-        \\sleep 0.08
         \\cat > "$out"
         \\
     );
@@ -2610,6 +2631,8 @@ test "async notification hooks deliver sanitized JSON for turn_done, delegation_
 
     const turn_out = try std.fs.path.join(allocator, &.{ tmp_path, "turn_done.json" });
     defer allocator.free(turn_out);
+    const turn_started = try std.fs.path.join(allocator, &.{ tmp_path, "turn_started" });
+    defer allocator.free(turn_started);
     const ready_out = try std.fs.path.join(allocator, &.{ tmp_path, "delegation_ready.json" });
     defer allocator.free(ready_out);
     const failed_out = try std.fs.path.join(allocator, &.{ tmp_path, "delegation_failed.json" });
@@ -2617,7 +2640,7 @@ test "async notification hooks deliver sanitized JSON for turn_done, delegation_
     const needs_out = try std.fs.path.join(allocator, &.{ tmp_path, "needs_you.json" });
     defer allocator.free(needs_out);
 
-    const turn_argv = [_][]const u8{ capture_script, turn_out };
+    const turn_argv = [_][]const u8{ gated_capture_script, turn_out, turn_started, release_fifo_path };
     const ready_argv = [_][]const u8{ capture_script, ready_out };
     const failed_argv = [_][]const u8{ capture_script, failed_out };
     const needs_argv = [_][]const u8{ capture_script, needs_out };
@@ -2628,17 +2651,19 @@ test "async notification hooks deliver sanitized JSON for turn_done, delegation_
 
     var runner = try Runner.init(allocator, io, .{
         .turn_done = &.{
-            .{ .argv = &turn_argv, .timeout_ms = 5000 },
+            .{ .argv = &turn_argv, .timeout_ms = 10_000 },
             .{ .argv = &hang_argv, .timeout_ms = 120 },
         },
-        .delegation_ready = &.{.{ .argv = &ready_argv, .timeout_ms = 5000 }},
-        .delegation_failed = &.{.{ .argv = &failed_argv, .timeout_ms = 5000 }},
+        .delegation_ready = &.{.{ .argv = &ready_argv, .timeout_ms = 10_000 }},
+        .delegation_failed = &.{.{ .argv = &failed_argv, .timeout_ms = 10_000 }},
         .has_delegation_failed = true,
-        .needs_you = &.{.{ .argv = &needs_argv, .timeout_ms = 5000 }},
+        .needs_you = &.{.{ .argv = &needs_argv, .timeout_ms = 10_000 }},
     }, .{ .default_cwd = tmp_path, .journal = &journal });
     defer runner.deinit();
 
-    const notify_started = Io.Clock.awake.now(io);
+    var release_sent = false;
+    defer if (!release_sent) release_fifo.writeStreamingAll(io, "go\n") catch {};
+
     runner.notifyTurnDone(.{
         .status = .completed,
         .summary = "\x1b[31mBuild green\x1b[0m\nAll checks passed",
@@ -2666,10 +2691,24 @@ test "async notification hooks deliver sanitized JSON for turn_done, delegation_
         .prompt = "Proceed with \x1b[31mproduction\x1b[0m deploy?",
         .choices = &.{ "Approve", "Abort" },
     });
-    const enqueue_elapsed = elapsedMsSince(io, notify_started);
-    try std.testing.expect(enqueue_elapsed < 50);
 
-    try std.testing.expect(runner.waitForIdle(5000));
+    const wait_started = Io.Clock.awake.now(io);
+    var child_running = false;
+    while (elapsedMsSince(io, wait_started) < 10_000) {
+        if (tmp.dir.access(io, "turn_started", .{})) |_| {
+            child_running = true;
+            break;
+        } else |_| {
+            io.sleep(.fromMilliseconds(5), .awake) catch {};
+        }
+    }
+    try std.testing.expect(child_running);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "delegation_ready.json", .{}));
+
+    try release_fifo.writeStreamingAll(io, "go\n");
+    release_sent = true;
+
+    try std.testing.expect(runner.waitForIdle(10_000));
 
     const turn_bytes = try tmp.dir.readFileAlloc(io, "turn_done.json", allocator, .limited(64 * 1024));
     defer allocator.free(turn_bytes);
