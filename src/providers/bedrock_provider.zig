@@ -2,6 +2,7 @@ const std = @import("std");
 const http_stream = @import("http_stream.zig");
 const openai_compat_mod = @import("openai_compat.zig");
 const provider_mod = @import("provider.zig");
+const image = @import("../image.zig");
 
 const ChatProvider = provider_mod.ChatProvider;
 const ChatRequest = provider_mod.ChatRequest;
@@ -12,6 +13,10 @@ const ToolCall = provider_mod.ToolCall;
 const Usage = provider_mod.Usage;
 
 pub const default_max_tokens: u32 = 8192;
+const context_margin_min_tokens: u64 = 4096;
+const context_margin_percent: u64 = 15;
+const input_bytes_per_token: u64 = 3;
+const image_input_bytes: u64 = 4800;
 const sigv4_converse_service = "bedrock";
 const sigv4_mantle_service = "bedrock-mantle";
 const max_event_frame_bytes: usize = 16 * 1024 * 1024;
@@ -53,9 +58,123 @@ pub const Config = struct {
     runtime_endpoint: ?[]const u8 = null,
     mantle_endpoint: ?[]const u8 = null,
     control_endpoint: ?[]const u8 = null,
-    max_tokens: u32 = default_max_tokens,
+    max_tokens: ?u32 = null,
     auth: Auth = .{},
 };
+
+pub const ModelLimits = struct {
+    max_output_tokens: u32,
+    context_window_tokens: u32,
+};
+
+const KnownModelLimits = struct {
+    base_id: []const u8,
+    limits: ModelLimits,
+};
+
+const limits_128k_output: ModelLimits = .{ .max_output_tokens = 128_000, .context_window_tokens = 1_000_000 };
+const limits_64k_output: ModelLimits = .{ .max_output_tokens = 64_000, .context_window_tokens = 200_000 };
+const limits_32k_output: ModelLimits = .{ .max_output_tokens = 32_000, .context_window_tokens = 200_000 };
+
+const known_model_limits = [_]KnownModelLimits{
+    .{ .base_id = "claude-fable-5", .limits = limits_128k_output },
+    .{ .base_id = "claude-fable-5-1", .limits = limits_128k_output },
+    .{ .base_id = "claude-fable-5-2", .limits = limits_128k_output },
+    .{ .base_id = "claude-haiku-5-5", .limits = limits_128k_output },
+    .{ .base_id = "claude-opus-4-6", .limits = limits_128k_output },
+    .{ .base_id = "claude-opus-4-7", .limits = limits_128k_output },
+    .{ .base_id = "claude-opus-4-8", .limits = limits_128k_output },
+    .{ .base_id = "claude-opus-5", .limits = limits_128k_output },
+    .{ .base_id = "claude-opus-5-5", .limits = limits_128k_output },
+    .{ .base_id = "claude-sonnet-4-6", .limits = limits_128k_output },
+    .{ .base_id = "claude-sonnet-5", .limits = limits_128k_output },
+    .{ .base_id = "claude-sonnet-5-5", .limits = limits_128k_output },
+    .{ .base_id = "claude-haiku-4-5", .limits = limits_64k_output },
+    .{ .base_id = "claude-opus-4-5", .limits = limits_64k_output },
+    .{ .base_id = "claude-sonnet-4-5", .limits = limits_64k_output },
+    .{ .base_id = "claude-opus-4-1", .limits = limits_32k_output },
+};
+
+pub fn converseModelLimits(model: []const u8) ?ModelLimits {
+    const marker = "anthropic.";
+    const start = std.mem.lastIndexOf(u8, model, marker) orelse return null;
+    const base_id = stripModelVersion(model[start + marker.len ..]);
+    for (known_model_limits) |entry| {
+        if (std.mem.eql(u8, entry.base_id, base_id)) return entry.limits;
+    }
+    return null;
+}
+
+fn stripModelVersion(id: []const u8) []const u8 {
+    var rest = id;
+    if (std.mem.lastIndexOfScalar(u8, rest, ':')) |colon| {
+        if (isAllDigits(rest[colon + 1 ..])) rest = rest[0..colon];
+    }
+    if (std.mem.lastIndexOfScalar(u8, rest, '-')) |dash| {
+        const tail = rest[dash + 1 ..];
+        if (tail.len > 1 and tail[0] == 'v' and isAllDigits(tail[1..])) rest = rest[0..dash];
+    }
+    if (std.mem.lastIndexOfScalar(u8, rest, '-')) |dash| {
+        const tail = rest[dash + 1 ..];
+        if (tail.len == 8 and isAllDigits(tail)) rest = rest[0..dash];
+    }
+    return rest;
+}
+
+fn isAllDigits(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
+
+pub fn converseMaxTokens(override: ?u32, model: []const u8, request: ChatRequest) u32 {
+    const limits = converseModelLimits(model);
+    const wanted = override orelse if (limits) |known| known.max_output_tokens else default_max_tokens;
+    const known = limits orelse return wanted;
+    return fitOutputToContext(wanted, known.context_window_tokens, estimateConverseInputTokens(request));
+}
+
+fn fitOutputToContext(wanted: u32, context_window_tokens: u32, input_tokens: u64) u32 {
+    const margin = @max(context_margin_min_tokens, input_tokens * context_margin_percent / 100);
+    const used = input_tokens + margin;
+    const room: u64 = if (context_window_tokens > used) context_window_tokens - used else 0;
+    const floor: u64 = @min(wanted, default_max_tokens);
+    return @intCast(@min(@as(u64, wanted), @max(room, floor)));
+}
+
+fn estimateConverseInputTokens(request: ChatRequest) u64 {
+    var bytes: u64 = 0;
+    for (request.messages) |message| {
+        bytes += message.content.len;
+        bytes += message.images.len * image_input_bytes;
+        for (message.tool_calls) |call| bytes += call.name.len + call.arguments.len;
+    }
+    for (request.tools) |tool| bytes += tool.name.len + tool.description.len + tool.parameters_json.len;
+    return (bytes + input_bytes_per_token - 1) / input_bytes_per_token;
+}
+
+fn isMaxTokensRejection(detail: []const u8) bool {
+    return provider_mod.containsAsciiIgnoreCase(detail, "maximum tokens");
+}
+
+fn statedMaxTokensLimit(detail: []const u8) ?u32 {
+    const marker = "limit of ";
+    const start = std.mem.indexOf(u8, detail, marker) orelse return null;
+    const digits = detail[start + marker.len ..];
+    var end: usize = 0;
+    while (end < digits.len and std.ascii.isDigit(digits[end])) end += 1;
+    const limit = std.fmt.parseInt(u32, digits[0..end], 10) catch return null;
+    return if (limit > 0) limit else null;
+}
+
+fn explainMaxTokensRejection(detail: *provider_mod.ErrorDetail, sent: u32, model: []const u8) void {
+    var original: @TypeOf(detail.buf) = undefined;
+    const reason = original[0..detail.len];
+    @memcpy(reason, detail.slice());
+    detail.setFmt("Bedrock refused maxTokens {d} for {s}; set SIMPLEX_BEDROCK_MAX_TOKENS below the model's limit. {s}", .{ sent, model, reason });
+}
 
 const ResolvedAuth = union(enum) {
     bearer: []u8,
@@ -181,7 +300,14 @@ pub const BedrockProvider = struct {
             return self.completeMantle(allocator, io, auth, request);
         }
 
-        return self.completeConverse(allocator, io, auth, request) catch |err| {
+        var local_detail: provider_mod.ErrorDetail = .{};
+        var converse_request = request;
+        if (converse_request.error_detail == null) converse_request.error_detail = &local_detail;
+        const max_tokens = converseMaxTokens(self.config.max_tokens, self.config.model, request);
+        return self.completeConverse(allocator, io, auth, converse_request, max_tokens) catch |err| {
+            if (err == error.InvalidResponse and isMaxTokensRejection(converse_request.error_detail.?.slice())) {
+                return self.retryConverseUnderStatedLimit(allocator, io, auth, converse_request, max_tokens);
+            }
             const can_fallback = self.config.api_mode == .auto and
                 err == error.InvalidResponse and
                 (self.config.runtime_endpoint == null or self.config.mantle_endpoint != null);
@@ -192,14 +318,38 @@ pub const BedrockProvider = struct {
         };
     }
 
+    fn retryConverseUnderStatedLimit(
+        self: *const BedrockProvider,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        auth: ResolvedAuth,
+        request: ChatRequest,
+        rejected: u32,
+    ) ChatProvider.Error!ChatResponse {
+        const detail = request.error_detail.?;
+        const stated = statedMaxTokensLimit(detail.slice()) orelse rejected;
+        if (stated >= rejected) {
+            explainMaxTokensRejection(detail, rejected, self.config.model);
+            return error.InvalidResponse;
+        }
+        detail.clear();
+        return self.completeConverse(allocator, io, auth, request, stated) catch |err| {
+            if (err == error.InvalidResponse and isMaxTokensRejection(detail.slice())) {
+                explainMaxTokensRejection(detail, stated, self.config.model);
+            }
+            return err;
+        };
+    }
+
     fn completeConverse(
         self: *const BedrockProvider,
         allocator: std.mem.Allocator,
         io: std.Io,
         auth: ResolvedAuth,
         request: ChatRequest,
+        max_tokens: u32,
     ) ChatProvider.Error!ChatResponse {
-        const body = try encodeConverseRequest(allocator, request, self.config.max_tokens);
+        const body = try encodeConverseRequest(allocator, request, max_tokens);
         defer allocator.free(body);
 
         const streaming = request.stream_sink != null;
@@ -2200,6 +2350,224 @@ test "BedrockProvider auto-routes Mantle-only models on Converse rejection and c
 
     try std.testing.expectEqual(@as(usize, 1), converse_srv.hits.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), mantle_srv.hits.load(.acquire));
+}
+
+const ScriptedConverseServer = struct {
+    const Reply = struct {
+        status: std.http.Status,
+        body: []const u8,
+    };
+
+    server: std.Io.net.Server,
+    io: std.Io,
+    replies: []const Reply,
+    max_tokens_seen: [8]?u32 = @splat(null),
+    hits: usize = 0,
+
+    fn listen(io: std.Io, replies: []const Reply) !ScriptedConverseServer {
+        const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        return .{ .server = try addr.listen(io, .{ .reuse_address = true }), .io = io, .replies = replies };
+    }
+
+    fn endpoint(self: *const ScriptedConverseServer, allocator: std.mem.Allocator) ![]u8 {
+        return std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{self.server.socket.address.getPort()});
+    }
+
+    fn serve(self: *ScriptedConverseServer) void {
+        for (self.replies) |reply| {
+            var stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            var rb: [4096]u8 = undefined;
+            var wb: [4096]u8 = undefined;
+            var r = stream.reader(self.io, &rb);
+            var w = stream.writer(self.io, &wb);
+            var http_server = std.http.Server.init(&r.interface, &w.interface);
+            var req = http_server.receiveHead() catch return;
+            var br_buf: [1024]u8 = undefined;
+            const br = req.readerExpectNone(&br_buf);
+            var body: [16 * 1024]u8 = undefined;
+            const len = br.readSliceShort(&body) catch 0;
+            self.max_tokens_seen[self.hits] = sentMaxTokens(body[0..len]);
+            self.hits += 1;
+            req.respond(reply.body, .{
+                .status = reply.status,
+                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+            }) catch return;
+        }
+    }
+
+    fn sentMaxTokens(body: []const u8) ?u32 {
+        const marker = "\"maxTokens\":";
+        const start = std.mem.indexOf(u8, body, marker) orelse return null;
+        const digits = body[start + marker.len ..];
+        var end: usize = 0;
+        while (end < digits.len and std.ascii.isDigit(digits[end])) end += 1;
+        return std.fmt.parseInt(u32, digits[0..end], 10) catch null;
+    }
+};
+
+const converse_ok_reply: ScriptedConverseServer.Reply = .{
+    .status = .ok,
+    .body = "{\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"text\":\"ok\"}]}},\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":5,\"outputTokens\":2}}",
+};
+
+const closed_mantle_endpoint = "http://127.0.0.1:1";
+
+test "Converse asks for the model's output ceiling and keeps 8192 for models Simplex does not know" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const cases = [_]struct { model: []const u8, expected: u32 }{
+        .{ .model = "us.anthropic.claude-fable-5-2", .expected = 128_000 },
+        .{ .model = "global.anthropic.claude-opus-4-6-v1", .expected = 128_000 },
+        .{ .model = "anthropic.claude-sonnet-4-5-20250929-v1:0", .expected = 64_000 },
+        .{ .model = "us.anthropic.claude-opus-4-1-20250805-v1:0", .expected = 32_000 },
+        .{ .model = "us.amazon.nova-pro-v1:0", .expected = 8192 },
+    };
+    const replies: [cases.len]ScriptedConverseServer.Reply = @splat(converse_ok_reply);
+    var srv = try ScriptedConverseServer.listen(io, &replies);
+    defer srv.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, ScriptedConverseServer.serve, .{&srv});
+    const runtime_endpoint = try srv.endpoint(allocator);
+    defer allocator.free(runtime_endpoint);
+
+    const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
+    for (cases) |case| {
+        var provider = BedrockProvider.init(allocator, .{
+            .region = "us-east-1",
+            .model = case.model,
+            .api_mode = .converse,
+            .runtime_endpoint = runtime_endpoint,
+            .auth = .{ .bearer_token = "tok", .allow_cli_credentials = false },
+        });
+        defer provider.deinit();
+        const resp = try provider.complete(allocator, io, .{ .messages = &msgs });
+        defer resp.deinit(allocator);
+        try std.testing.expectEqualStrings("ok", resp.text);
+    }
+    thread.join();
+
+    for (cases, 0..) |case, index| {
+        try std.testing.expectEqual(@as(?u32, case.expected), srv.max_tokens_seen[index]);
+    }
+}
+
+test "Converse retries once at the limit Bedrock states when it refuses maxTokens, instead of falling back to Mantle" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const replies = [_]ScriptedConverseServer.Reply{
+        .{ .status = .bad_request, .body = "{\"message\":\"The maximum tokens you requested exceeds the model limit of 64000. Try again with a maximum tokens value that is lower than 64000.\"}" },
+        converse_ok_reply,
+    };
+    var srv = try ScriptedConverseServer.listen(io, &replies);
+    defer srv.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, ScriptedConverseServer.serve, .{&srv});
+    const runtime_endpoint = try srv.endpoint(allocator);
+    defer allocator.free(runtime_endpoint);
+
+    var provider = BedrockProvider.init(allocator, .{
+        .region = "us-east-1",
+        .model = "us.anthropic.claude-fable-5-2",
+        .api_mode = .auto,
+        .runtime_endpoint = runtime_endpoint,
+        .mantle_endpoint = closed_mantle_endpoint,
+        .auth = .{ .bearer_token = "tok", .allow_cli_credentials = false },
+    });
+    defer provider.deinit();
+
+    const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
+    const resp = try provider.complete(allocator, io, .{ .messages = &msgs });
+    defer resp.deinit(allocator);
+    thread.join();
+
+    try std.testing.expectEqualStrings("ok", resp.text);
+    try std.testing.expectEqual(@as(usize, 2), srv.hits);
+    try std.testing.expectEqual(@as(?u32, 128_000), srv.max_tokens_seen[0]);
+    try std.testing.expectEqual(@as(?u32, 64_000), srv.max_tokens_seen[1]);
+    try std.testing.expect(!provider.routesToMantle(io, "us.anthropic.claude-fable-5-2"));
+}
+
+test "Converse reports a refused maxTokens by name after one lower retry and never treats it as context overflow" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const refusal: ScriptedConverseServer.Reply = .{
+        .status = .bad_request,
+        .body = "{\"message\":\"The maximum tokens you requested exceeds the model limit of 64000. Try again with a maximum tokens value that is lower than 64000.\"}",
+    };
+    const replies = [_]ScriptedConverseServer.Reply{ refusal, refusal };
+    var srv = try ScriptedConverseServer.listen(io, &replies);
+    defer srv.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, ScriptedConverseServer.serve, .{&srv});
+    const runtime_endpoint = try srv.endpoint(allocator);
+    defer allocator.free(runtime_endpoint);
+
+    var provider = BedrockProvider.init(allocator, .{
+        .region = "us-east-1",
+        .model = "us.anthropic.claude-fable-5-2",
+        .api_mode = .auto,
+        .runtime_endpoint = runtime_endpoint,
+        .mantle_endpoint = closed_mantle_endpoint,
+        .auth = .{ .bearer_token = "tok", .allow_cli_credentials = false },
+    });
+    defer provider.deinit();
+
+    var detail: provider_mod.ErrorDetail = .{};
+    const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
+    try std.testing.expectError(error.InvalidResponse, provider.complete(allocator, io, .{ .messages = &msgs, .error_detail = &detail }));
+    thread.join();
+
+    try std.testing.expectEqual(@as(usize, 2), srv.hits);
+    try std.testing.expectEqual(@as(?u32, 64_000), srv.max_tokens_seen[1]);
+    try std.testing.expectEqualStrings(
+        "Bedrock refused maxTokens 64000 for us.anthropic.claude-fable-5-2; set SIMPLEX_BEDROCK_MAX_TOKENS below the model's limit. " ++
+            "HTTP 400: The maximum tokens you requested exceeds the model limit of 64000. Try again with a maximum tokens value that is lower than 64000.",
+        detail.slice(),
+    );
+    try std.testing.expect(!provider_mod.isContextOverflowError(detail.slice()));
+    try std.testing.expect(!provider.routesToMantle(io, "us.anthropic.claude-fable-5-2"));
+}
+
+test "converseModelLimits matches region prefixes, ARNs, and versioned ids exactly and ignores unknown models" {
+    const known = [_]struct { model: []const u8, max_output: u32, context: u32 }{
+        .{ .model = "us.anthropic.claude-fable-5-2", .max_output = 128_000, .context = 1_000_000 },
+        .{ .model = "eu.anthropic.claude-haiku-4-5-20251001-v1:0", .max_output = 64_000, .context = 200_000 },
+        .{ .model = "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-opus-4-5-20251101-v1:0", .max_output = 64_000, .context = 200_000 },
+        .{ .model = "anthropic.claude-opus-4-1", .max_output = 32_000, .context = 200_000 },
+    };
+    for (known) |case| {
+        const limits = converseModelLimits(case.model) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(case.max_output, limits.max_output_tokens);
+        try std.testing.expectEqual(case.context, limits.context_window_tokens);
+    }
+    for ([_][]const u8{
+        "us.anthropic.claude-opus-6",
+        "us.anthropic.claude-opus-4",
+        "us.anthropic.claude-fable-5-2x",
+        "us.amazon.nova-pro-v1:0",
+        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+        "",
+    }) |model| {
+        try std.testing.expectEqual(@as(?ModelLimits, null), converseModelLimits(model));
+    }
+}
+
+test "converseMaxTokens fits output beside the estimated input but never below the old 8192 default" {
+    const allocator = std.testing.allocator;
+    const text = try allocator.alloc(u8, 570_000);
+    defer allocator.free(text);
+    @memset(text, 'a');
+    const large_input = [_]Message{.{ .role = .user, .content = text[0..420_000] }};
+    const nearly_full = [_]Message{.{ .role = .user, .content = text }};
+    const images: [100]image.Attachment = @splat(.{ .format = .png, .bytes = "\x89PNG" });
+    const image_heavy = [_]Message{.{ .role = .user, .content = "", .images = &images }};
+
+    try std.testing.expectEqual(@as(u32, 39_000), converseMaxTokens(null, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", .{ .messages = &large_input }));
+    try std.testing.expectEqual(@as(u32, 128_000), converseMaxTokens(null, "us.anthropic.claude-fable-5-2", .{ .messages = &large_input }));
+    try std.testing.expectEqual(@as(u32, 8192), converseMaxTokens(null, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", .{ .messages = &nearly_full }));
+    try std.testing.expectEqual(@as(u32, 16_000), converseMaxTokens(null, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", .{ .messages = &image_heavy }));
+    try std.testing.expectEqual(@as(u32, 39_000), converseMaxTokens(100_000, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", .{ .messages = &large_input }));
+    try std.testing.expectEqual(@as(u32, 4096), converseMaxTokens(4096, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", .{ .messages = &nearly_full }));
+    try std.testing.expectEqual(@as(u32, 50_000), converseMaxTokens(50_000, "us.amazon.nova-pro-v1:0", .{ .messages = &nearly_full }));
+    try std.testing.expectEqual(@as(u32, 8192), converseMaxTokens(null, "us.amazon.nova-pro-v1:0", .{ .messages = &nearly_full }));
 }
 
 test "Bedrock Converse keeps user images alongside merged tool results with raw base64 bytes" {

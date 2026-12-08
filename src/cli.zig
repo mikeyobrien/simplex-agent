@@ -63,7 +63,7 @@ const cli_help_text =
     \\  SIMPLEX_API_KEY=<token>
     \\  AWS_REGION / SIMPLEX_BEDROCK_REGION=us-east-1
     \\  AWS_BEARER_TOKEN_BEDROCK / AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY / AWS_PROFILE
-    \\  SIMPLEX_BEDROCK_MAX_TOKENS=8192         Output tokens per Bedrock Converse reply, any model reasoning included (not used for Mantle)
+    \\  SIMPLEX_BEDROCK_MAX_TOKENS=<n>          Output tokens per Bedrock Converse reply, model reasoning included; default is the model's maximum, or 8192 for unknown models (not used for Mantle)
     \\  SIMPLEX_BEDROCK_ENDPOINT=https://...
     \\  SIMPLEX_AGY_BIN=/path/to/agy
     \\  SIMPLEX_LAYOUT=plain|clauses|codeshape|calm
@@ -200,12 +200,10 @@ fn resolveRegionAlloc(
     return try readAwsConfigRegion(allocator, io, environ_map);
 }
 
-fn parseBedrockMaxTokens(environ_map: *const std.process.Environ.Map) u32 {
-    if (environ_map.get("SIMPLEX_BEDROCK_MAX_TOKENS")) |raw| {
-        const parsed = std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return bedrock_provider_mod.default_max_tokens;
-        if (parsed > 0) return parsed;
-    }
-    return bedrock_provider_mod.default_max_tokens;
+fn parseBedrockMaxTokens(environ_map: *const std.process.Environ.Map) ?u32 {
+    const raw = environ_map.get("SIMPLEX_BEDROCK_MAX_TOKENS") orelse return null;
+    const parsed = std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return null;
+    return if (parsed > 0) parsed else null;
 }
 
 fn loadBedrockAuth(environ_map: *const std.process.Environ.Map) bedrock_provider_mod.Auth {
@@ -2020,17 +2018,19 @@ test "selectProviderWithOptions returns unconfigured when no provider or model i
     try std.testing.expectEqualStrings("eu-central-1", bedrock_profile.inner.bedrock.config.region);
 }
 
-test "Bedrock output limit stays 8192 by default and follows a valid SIMPLEX_BEDROCK_MAX_TOKENS" {
+test "Bedrock output limit is the model's ceiling, 8192 for unknown models, and a valid SIMPLEX_BEDROCK_MAX_TOKENS wins" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const empty_cfg = config_mod.LoadedConfig{};
-    const cases = [_]struct { raw: ?[]const u8, expected: u32 }{
-        .{ .raw = null, .expected = 8192 },
-        .{ .raw = "32000", .expected = 32000 },
-        .{ .raw = " 4096\n", .expected = 4096 },
-        .{ .raw = "0", .expected = 8192 },
-        .{ .raw = "32k", .expected = 8192 },
+    const cases = [_]struct { raw: ?[]const u8, model: []const u8, expected: u32 }{
+        .{ .raw = null, .model = "bedrock/us.anthropic.claude-fable-5-2", .expected = 128_000 },
+        .{ .raw = null, .model = "bedrock/test-model", .expected = 8192 },
+        .{ .raw = "32000", .model = "bedrock/us.anthropic.claude-fable-5-2", .expected = 32000 },
+        .{ .raw = " 4096\n", .model = "bedrock/test-model", .expected = 4096 },
+        .{ .raw = "0", .model = "bedrock/us.anthropic.claude-fable-5-2", .expected = 128_000 },
+        .{ .raw = "32k", .model = "bedrock/test-model", .expected = 8192 },
     };
+    const msgs = [_]provider_mod.Message{.{ .role = .user, .content = "hi" }};
     for (cases) |case| {
         var env = std.process.Environ.Map.init(allocator);
         defer env.deinit();
@@ -2038,10 +2038,11 @@ test "Bedrock output limit stays 8192 by default and follows a valid SIMPLEX_BED
         try env.put("AWS_BEARER_TOKEN_BEDROCK", "tok-123");
         if (case.raw) |raw| try env.put("SIMPLEX_BEDROCK_MAX_TOKENS", raw);
         var active = try selectProviderWithOptions(allocator, io, &env, &empty_cfg, null, .{
-            .model = ModelRef.parse("bedrock/test-model").?,
+            .model = ModelRef.parse(case.model).?,
         });
         defer active.deinit();
-        try std.testing.expectEqual(case.expected, active.inner.bedrock.config.max_tokens);
+        const config = active.inner.bedrock.config;
+        try std.testing.expectEqual(case.expected, bedrock_provider_mod.converseMaxTokens(config.max_tokens, config.model, .{ .messages = &msgs }));
     }
 }
 
