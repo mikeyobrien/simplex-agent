@@ -104,6 +104,91 @@ pub const DiscoverOptions = struct {
     extra_dirs: []const []const u8 = &.{},
 };
 
+pub const OwnedDiscoverOptions = struct {
+    cwd: []u8,
+    home_dir: ?[]u8 = null,
+    simplex_home_dir: ?[]u8 = null,
+    extra_dirs: []const []const u8 = &.{},
+
+    pub fn clone(allocator: std.mem.Allocator, options: DiscoverOptions) error{OutOfMemory}!OwnedDiscoverOptions {
+        const cwd = try allocator.dupe(u8, options.cwd);
+        errdefer allocator.free(cwd);
+        const home_dir = if (options.home_dir) |h|
+            (if (h.len > 0) try allocator.dupe(u8, h) else null)
+        else
+            null;
+        errdefer if (home_dir) |h| allocator.free(h);
+        const simplex_home_dir = if (options.simplex_home_dir) |sh|
+            (if (sh.len > 0) try allocator.dupe(u8, sh) else null)
+        else
+            null;
+        errdefer if (simplex_home_dir) |sh| allocator.free(sh);
+
+        var extra_list: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (extra_list.items) |item| allocator.free(item);
+            extra_list.deinit(allocator);
+        }
+        for (options.extra_dirs) |dir| {
+            const trimmed = std.mem.trim(u8, dir, " \t\r\n");
+            if (trimmed.len > 0) {
+                try extra_list.ensureUnusedCapacity(allocator, 1);
+                extra_list.appendAssumeCapacity(try allocator.dupe(u8, trimmed));
+            }
+        }
+        return .{
+            .cwd = cwd,
+            .home_dir = home_dir,
+            .simplex_home_dir = simplex_home_dir,
+            .extra_dirs = try extra_list.toOwnedSlice(allocator),
+        };
+    }
+
+    pub fn fromPath(
+        allocator: std.mem.Allocator,
+        cwd: []const u8,
+        environ_map: *const std.process.Environ.Map,
+    ) error{OutOfMemory}!OwnedDiscoverOptions {
+        const home = environ_map.get("HOME");
+        const simplex_home = try instructions_mod.resolveGlobalDir(allocator, environ_map);
+        defer if (simplex_home) |dir| allocator.free(dir);
+
+        var extra_list: std.ArrayList([]const u8) = .empty;
+        defer extra_list.deinit(allocator);
+        if (environ_map.get("SIMPLEX_SKILLS_DIRS")) |raw_extra| {
+            var it = std.mem.splitScalar(u8, raw_extra, ':');
+            while (it.next()) |piece| {
+                const trimmed = std.mem.trim(u8, piece, " \t\r\n");
+                if (trimmed.len > 0) try extra_list.append(allocator, trimmed);
+            }
+        }
+
+        return clone(allocator, .{
+            .cwd = cwd,
+            .home_dir = if (home) |h| (if (h.len > 0) h else null) else null,
+            .simplex_home_dir = simplex_home,
+            .extra_dirs = extra_list.items,
+        });
+    }
+
+    pub fn deinit(self: OwnedDiscoverOptions, allocator: std.mem.Allocator) void {
+        allocator.free(self.cwd);
+        if (self.home_dir) |h| allocator.free(h);
+        if (self.simplex_home_dir) |sh| allocator.free(sh);
+        for (self.extra_dirs) |dir| allocator.free(dir);
+        if (self.extra_dirs.len > 0) allocator.free(self.extra_dirs);
+    }
+
+    pub fn asOptions(self: *const OwnedDiscoverOptions) DiscoverOptions {
+        return .{
+            .cwd = self.cwd,
+            .home_dir = self.home_dir,
+            .simplex_home_dir = self.simplex_home_dir,
+            .extra_dirs = self.extra_dirs,
+        };
+    }
+};
+
 pub const ParsedSkillDoc = struct {
     name: ?[]u8 = null,
     description: ?[]u8 = null,
@@ -178,26 +263,67 @@ pub fn discoverForPath(
     cwd: []const u8,
     environ_map: *const std.process.Environ.Map,
 ) !Catalog {
-    const home = environ_map.get("HOME");
-    const simplex_home = try instructions_mod.resolveGlobalDir(allocator, environ_map);
-    defer if (simplex_home) |dir| allocator.free(dir);
+    const owned = try OwnedDiscoverOptions.fromPath(allocator, cwd, environ_map);
+    defer owned.deinit(allocator);
+    return discover(allocator, io, owned.asOptions());
+}
 
-    var extra_list: std.ArrayList([]const u8) = .empty;
-    defer extra_list.deinit(allocator);
-    if (environ_map.get("SIMPLEX_SKILLS_DIRS")) |raw_extra| {
-        var it = std.mem.splitScalar(u8, raw_extra, ':');
-        while (it.next()) |piece| {
-            const trimmed = std.mem.trim(u8, piece, " \t\r\n");
-            if (trimmed.len > 0) try extra_list.append(allocator, trimmed);
+pub fn fingerprint(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    options: DiscoverOptions,
+) error{OutOfMemory}!u64 {
+    var state: FingerprintState = .{};
+
+    if (options.home_dir) |home| {
+        const user_agents = try std.fs.path.join(allocator, &.{ home, ".agents", "skills" });
+        defer allocator.free(user_agents);
+        try fingerprintSkillsRoot(allocator, io, user_agents, 1, &state);
+    }
+
+    if (options.simplex_home_dir) |simplex_home| {
+        const user_simplex = try std.fs.path.join(allocator, &.{ simplex_home, "skills" });
+        defer allocator.free(user_simplex);
+        try fingerprintSkillsRoot(allocator, io, user_simplex, 2, &state);
+    }
+
+    const project_dirs = try instructions.collectProjectDirs(allocator, io, options.cwd);
+    defer {
+        for (project_dirs) |dir| allocator.free(dir);
+        if (project_dirs.len > 0) allocator.free(project_dirs);
+    }
+
+    for (project_dirs) |dir| {
+        const proj_agents = try std.fs.path.join(allocator, &.{ dir, ".agents", "skills" });
+        defer allocator.free(proj_agents);
+        try fingerprintSkillsRoot(allocator, io, proj_agents, 3, &state);
+
+        const proj_simplex = try std.fs.path.join(allocator, &.{ dir, ".simplex", "skills" });
+        defer allocator.free(proj_simplex);
+        try fingerprintSkillsRoot(allocator, io, proj_simplex, 4, &state);
+
+        const direct_skills = try std.fs.path.join(allocator, &.{ dir, "skills" });
+        defer allocator.free(direct_skills);
+        try fingerprintSkillsRoot(allocator, io, direct_skills, 5, &state);
+    }
+
+    for (options.extra_dirs) |extra_dir| {
+        const resolved = try resolveAbsoluteDir(allocator, io, options.cwd, extra_dir);
+        defer if (resolved) |p| allocator.free(p);
+        if (resolved) |dir_path| {
+            const direct_file = try std.fs.path.join(allocator, &.{ dir_path, "SKILL.md" });
+            defer allocator.free(direct_file);
+            if (statSkillFile(io, direct_file)) |st| {
+                state.mixEntry(7, direct_file, st);
+            } else {
+                try fingerprintSkillsRoot(allocator, io, dir_path, 6, &state);
+            }
+        } else {
+            state.mixEntry(6, extra_dir, null);
         }
     }
 
-    return discover(allocator, io, .{
-        .cwd = cwd,
-        .home_dir = if (home) |h| (if (h.len > 0) h else null) else null,
-        .simplex_home_dir = simplex_home,
-        .extra_dirs = extra_list.items,
-    });
+    return state.finish();
 }
 
 pub fn discover(
@@ -594,6 +720,85 @@ fn assignBlockField(allocator: std.mem.Allocator, result: *ParsedSkillDoc, key: 
     const slot = blockFieldSlot(result, key);
     if (slot.*) |old| allocator.free(old);
     slot.* = value;
+}
+
+const FingerprintState = struct {
+    sum: u64 = 0,
+    count: u64 = 0,
+
+    fn mixEntry(self: *FingerprintState, tag: u8, path: []const u8, st: ?std.Io.File.Stat) void {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(&.{tag});
+        hasher.update(path);
+        if (st) |s| {
+            const kind_byte: u8 = @backingInt(s.kind);
+            hasher.update(&.{ 1, kind_byte });
+            hasher.update(std.mem.asBytes(&s.inode));
+            hasher.update(std.mem.asBytes(&s.size));
+            hasher.update(std.mem.asBytes(&s.mtime.nanoseconds));
+            hasher.update(std.mem.asBytes(&s.ctime.nanoseconds));
+        } else {
+            hasher.update(&.{0});
+        }
+        self.sum +%= hasher.final();
+        self.count +%= 1;
+    }
+
+    fn finish(self: FingerprintState) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(std.mem.asBytes(&self.sum));
+        hasher.update(std.mem.asBytes(&self.count));
+        return hasher.final();
+    }
+};
+
+fn statSkillFile(io: std.Io, path: []const u8) ?std.Io.File.Stat {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    if (st.kind != .file) return null;
+    return st;
+}
+
+fn fingerprintSkillsRoot(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root_dir_path: []const u8,
+    source_tag: u8,
+    state: *FingerprintState,
+) error{OutOfMemory}!void {
+    try fingerprintSkillsDirDepth(allocator, io, root_dir_path, source_tag, 0, state);
+}
+
+fn fingerprintSkillsDirDepth(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+    source_tag: u8,
+    depth: usize,
+    state: *FingerprintState,
+) error{OutOfMemory}!void {
+    if (depth >= max_scan_depth) return;
+    const dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+
+    state.mixEntry(source_tag, dir_path, dir.stat(io) catch null);
+
+    var iter = dir.iterate();
+    while (iter.next(io) catch null) |entry| {
+        if (entry.name.len == 0) continue;
+        if (entry.kind != .directory and entry.kind != .sym_link) continue;
+        if (shouldSkipSubdir(entry.name)) continue;
+
+        const child_dir = try std.fs.path.join(allocator, &.{ dir_path, entry.name });
+        defer allocator.free(child_dir);
+
+        const skill_file = try std.fs.path.join(allocator, &.{ child_dir, "SKILL.md" });
+        defer allocator.free(skill_file);
+        if (statSkillFile(io, skill_file)) |st| {
+            state.mixEntry(source_tag, skill_file, st);
+            continue;
+        }
+        try fingerprintSkillsDirDepth(allocator, io, child_dir, source_tag, depth + 1, state);
+    }
 }
 
 fn scanSkillsRoot(
@@ -1086,4 +1291,81 @@ test "parseFrontmatter and discover parse optional model and effort fields while
     const plain = catalog.find("plain").?;
     try std.testing.expect(plain.model == null);
     try std.testing.expect(plain.effort == null);
+}
+
+test "fingerprint stays stable when unchanged and detects added, edited, and removed skills" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "home");
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
+    defer allocator.free(repo_dir);
+    const home_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "home" });
+    defer allocator.free(home_dir);
+
+    const opts = DiscoverOptions{ .cwd = repo_dir, .home_dir = home_dir };
+    const fp_empty_1 = try fingerprint(allocator, io, opts);
+    const fp_empty_2 = try fingerprint(allocator, io, opts);
+    try std.testing.expectEqual(fp_empty_1, fp_empty_2);
+
+    try tmp.dir.createDirPath(io, "home/.agents/skills/alpha");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.agents/skills/alpha/SKILL.md",
+        .data = "---\nname: alpha\ndescription: First skill\n---\nBody.\n",
+    });
+    const fp_alpha = try fingerprint(allocator, io, opts);
+    try std.testing.expect(fp_alpha != fp_empty_1);
+    try std.testing.expectEqual(fp_alpha, try fingerprint(allocator, io, opts));
+
+    try tmp.dir.createDirPath(io, "repo/.agents/skills/beta");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.agents/skills/beta/SKILL.md",
+        .data = "---\nname: beta\ndescription: Project skill\n---\nBody.\n",
+    });
+    const fp_both = try fingerprint(allocator, io, opts);
+    try std.testing.expect(fp_both != fp_alpha);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.agents/skills/beta/SKILL.md",
+        .data = "---\nname: beta\ndescription: Updated project skill description\n---\nBody v2.\n",
+    });
+    const fp_edited = try fingerprint(allocator, io, opts);
+    try std.testing.expect(fp_edited != fp_both);
+
+    try tmp.dir.deleteFile(io, "repo/.agents/skills/beta/SKILL.md");
+    const fp_removed = try fingerprint(allocator, io, opts);
+    try std.testing.expect(fp_removed != fp_edited);
+}
+
+test "OwnedDiscoverOptions.clone handles allocation failure at every step without leaking" {
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator) error{OutOfMemory}!void {
+            const extra_dirs = [_][]const u8{
+                " /extra/one ",
+                "   ",
+                "/extra/two",
+                "/extra/three",
+                "/extra/four",
+                "/extra/five",
+                "/extra/six",
+                "/extra/seven",
+                "/extra/eight",
+                "/extra/nine",
+            };
+            const owned = try OwnedDiscoverOptions.clone(allocator, .{
+                .cwd = "/workspace/project",
+                .home_dir = "/Users/tester",
+                .simplex_home_dir = "/Users/tester/.simplex",
+                .extra_dirs = &extra_dirs,
+            });
+            owned.deinit(allocator);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

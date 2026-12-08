@@ -191,6 +191,177 @@ const SuspendedTerminal = struct {
     }
 };
 
+const SkillCatalogRefresher = struct {
+    pub const default_poll_interval_ms: i64 = 1_000;
+
+    pub const Config = struct {
+        poll_interval_ms: i64 = default_poll_interval_ms,
+        notify_write_fd: std.posix.fd_t = -1,
+    };
+
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    options: skills_mod.OwnedDiscoverOptions,
+    poll_interval_ms: i64 = default_poll_interval_ms,
+    notify_write_fd: std.posix.fd_t = -1,
+    wake_pipe: wake_pipe_mod.WakePipe = .{},
+
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    shutdown: bool = false,
+    wake_requested: bool = false,
+    pending_snapshot: ?App.SlashSkillSnapshot = null,
+    thread: ?std.Thread = null,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        options: skills_mod.DiscoverOptions,
+        config: Config,
+    ) error{OutOfMemory}!SkillCatalogRefresher {
+        const owned = try skills_mod.OwnedDiscoverOptions.clone(allocator, options);
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .options = owned,
+            .poll_interval_ms = @max(config.poll_interval_ms, 1),
+            .notify_write_fd = config.notify_write_fd,
+            .wake_pipe = if (config.notify_write_fd < 0) wake_pipe_mod.WakePipe.init() else .{},
+        };
+    }
+
+    fn initForPath(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        cwd: []const u8,
+        environ_map: *const std.process.Environ.Map,
+        config: Config,
+    ) error{OutOfMemory}!SkillCatalogRefresher {
+        const owned = try skills_mod.OwnedDiscoverOptions.fromPath(allocator, cwd, environ_map);
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .options = owned,
+            .poll_interval_ms = @max(config.poll_interval_ms, 1),
+            .notify_write_fd = config.notify_write_fd,
+            .wake_pipe = if (config.notify_write_fd < 0) wake_pipe_mod.WakePipe.init() else .{},
+        };
+    }
+
+    fn start(self: *SkillCatalogRefresher) !void {
+        if (self.thread != null) return;
+        self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
+    }
+
+    fn deinit(self: *SkillCatalogRefresher) void {
+        self.mutex.lockUncancelable(self.io);
+        self.shutdown = true;
+        const thread = self.thread;
+        self.thread = null;
+        self.cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+
+        if (thread) |t| t.join();
+
+        if (self.pending_snapshot) |snap| {
+            snap.deinit(self.allocator);
+            self.pending_snapshot = null;
+        }
+        self.wake_pipe.deinit();
+        self.options.deinit(self.allocator);
+    }
+
+    fn wakeFd(self: *const SkillCatalogRefresher) ?std.posix.fd_t {
+        return self.wake_pipe.readFd();
+    }
+
+    fn requestRefresh(self: *SkillCatalogRefresher) void {
+        self.mutex.lockUncancelable(self.io);
+        self.wake_requested = true;
+        self.cond.signal(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    fn takePending(self: *SkillCatalogRefresher) ?App.SlashSkillSnapshot {
+        self.wake_pipe.drain();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const pending = self.pending_snapshot;
+        self.pending_snapshot = null;
+        return pending;
+    }
+
+    fn publishSnapshot(self: *SkillCatalogRefresher, snapshot: App.SlashSkillSnapshot) void {
+        self.mutex.lockUncancelable(self.io);
+        if (self.shutdown) {
+            self.mutex.unlock(self.io);
+            snapshot.deinit(self.allocator);
+            return;
+        }
+        const replaced = self.pending_snapshot;
+        self.pending_snapshot = snapshot;
+        const notify_fd = self.notify_write_fd;
+        self.mutex.unlock(self.io);
+
+        if (replaced) |old| old.deinit(self.allocator);
+        if (notify_fd >= 0) {
+            wake_pipe_mod.WakePipe.notifyFd(notify_fd);
+        } else {
+            self.wake_pipe.notify();
+        }
+    }
+
+    fn workerMain(self: *SkillCatalogRefresher) void {
+        var last_fingerprint: ?u64 = null;
+        while (true) {
+            self.mutex.lockUncancelable(self.io);
+            if (self.shutdown) {
+                self.mutex.unlock(self.io);
+                return;
+            }
+            self.wake_requested = false;
+            self.mutex.unlock(self.io);
+
+            const opts = self.options.asOptions();
+            if (skills_mod.fingerprint(self.allocator, self.io, opts)) |fp| {
+                const is_initial_scan = last_fingerprint == null;
+                if (is_initial_scan or last_fingerprint.? != fp) {
+                    if (skills_mod.discover(self.allocator, self.io, opts)) |catalog| {
+                        defer catalog.deinit(self.allocator);
+                        if (App.SlashSkillSnapshot.fromCatalog(self.allocator, catalog)) |snapshot| {
+                            last_fingerprint = fp;
+                            if (is_initial_scan and snapshot.entries.len == 0) {
+                                snapshot.deinit(self.allocator);
+                            } else {
+                                self.publishSnapshot(snapshot);
+                            }
+                        } else |_| {}
+                    } else |_| {}
+                }
+            } else |_| {}
+
+            self.mutex.lockUncancelable(self.io);
+            if (self.shutdown) {
+                self.mutex.unlock(self.io);
+                return;
+            }
+            if (self.wake_requested) {
+                self.mutex.unlock(self.io);
+                continue;
+            }
+            self.cond.waitTimeout(self.io, &self.mutex, .{
+                .duration = .{
+                    .clock = .awake,
+                    .raw = .fromMilliseconds(@intCast(self.poll_interval_ms)),
+                },
+            }) catch {};
+            const should_stop = self.shutdown;
+            self.mutex.unlock(self.io);
+            if (should_stop) return;
+        }
+    }
+};
+
 const Runtime = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -216,6 +387,7 @@ const Runtime = struct {
     terminal: ?*Terminal = null,
     editor_cmd_override: ?[]const u8 = null,
     rex_links: ?*rex_mod.Controller = null,
+    skill_refresher: ?*SkillCatalogRefresher = null,
     app: *App,
     session: *Session,
     worker: *TurnWorker,
@@ -513,7 +685,11 @@ const Runtime = struct {
                     return outcome;
                 }
                 _ = self.clearFocusedLink();
+                const was_slash_query = self.app.isSlashQueryActive();
                 self.app.addPendingByte(eventByte(event).?);
+                if (!was_slash_query and self.app.isSlashQueryActive()) {
+                    if (self.skill_refresher) |refresher| refresher.requestRefresh();
+                }
                 outcome.dirty = true;
             },
             .ignored, .toggle_work_rail => {},
@@ -608,12 +784,21 @@ const Runtime = struct {
         return finished;
     }
 
+    fn pollSkillRefresher(self: *Runtime, outcome: *LoopOutcome) void {
+        const refresher = self.skill_refresher orelse return;
+        const snapshot = refresher.takePending() orelse return;
+        if (self.app.applySlashSkillSnapshot(snapshot)) {
+            outcome.dirty = true;
+        }
+    }
+
     fn handleWake(self: *Runtime, outcome: *LoopOutcome) !void {
         if (self.assistant_runner) |runner| {
             runner.drainWake();
             if (self.app.refreshDelegations(self.nowMs())) outcome.dirty = true;
         }
         if (try self.pollWorkerCompletion()) {
+            if (self.skill_refresher) |refresher| refresher.requestRefresh();
             try self.refreshPlacesFromDisk();
             const model_label = self.currentModelName();
             self.session.model_name = model_label;
@@ -623,6 +808,7 @@ const Runtime = struct {
             }
             outcome.dirty = true;
         }
+        self.pollSkillRefresher(outcome);
         try self.pollDeepen(outcome);
         try self.pollRexLinks(outcome);
         self.maybeStartRexHostProbe();
@@ -729,6 +915,7 @@ const Runtime = struct {
 
     fn handleTick(self: *Runtime, outcome: *LoopOutcome) void {
         const now_ms = self.nowMs();
+        self.pollSkillRefresher(outcome);
         if (self.mcp_manager) |mgr| _ = mgr.reapIdle();
         if (self.expireArmedExitIfDue(now_ms)) {
             outcome.dirty = true;
@@ -1055,8 +1242,11 @@ const Runtime = struct {
             if (self.worker.isBusy()) {
                 if (event.scheduled_wake) continue;
                 if (try self.worker.enqueueHandoff(&runner.store, event)) outcome.dirty = true;
-            } else if (try self.worker.startHandoff(self.io, self.session, self.app, self.provider, &runner.store, event)) {
-                self.markTurnStarted(outcome);
+            } else {
+                try self.refreshUserProfile();
+                if (try self.worker.startHandoff(self.io, self.session, self.app, self.provider, &runner.store, event)) {
+                    self.markTurnStarted(outcome);
+                }
             }
         }
     }
@@ -1599,12 +1789,24 @@ const StartupPrompts = struct {
     }
 };
 
+const LivePromptBase = struct {
+    assistant_mode: bool,
+    base_prompt: []const u8,
+    mcp_inventory: ?[]const u8 = null,
+    places_inventory: ?[]const u8 = null,
+};
+
 const UserProfilePrompt = struct {
-    base_native: []const u8,
-    base_acp: []const u8,
+    base_native: []const u8 = "",
+    base_acp: []const u8 = "",
+    live_base: ?LivePromptBase = null,
+    skills_source: ?skills_mod.OwnedDiscoverOptions = null,
+    last_skills_fp: ?u64 = null,
+    cached_skills_inventory: ?[]u8 = null,
     user_md_path: ?[]u8 = null,
     initialized: bool = false,
     last_sig: ?instructions_mod.UserProfileSig = null,
+    cached_user_section: ?[]u8 = null,
     owned_native: ?[]u8 = null,
     owned_acp: ?[]u8 = null,
 
@@ -1620,8 +1822,57 @@ const UserProfilePrompt = struct {
         };
     }
 
+    fn initLive(
+        allocator: std.mem.Allocator,
+        assistant_dir_path: ?[]const u8,
+        live_base: LivePromptBase,
+        skills_options: ?skills_mod.DiscoverOptions,
+    ) error{OutOfMemory}!UserProfilePrompt {
+        const user_md_path = if (assistant_dir_path) |dir|
+            try std.fs.path.join(allocator, &.{ dir, "USER.md" })
+        else
+            null;
+        errdefer if (user_md_path) |p| allocator.free(p);
+        const skills_source = if (skills_options) |opts|
+            try skills_mod.OwnedDiscoverOptions.clone(allocator, opts)
+        else
+            null;
+        return .{
+            .base_native = live_base.base_prompt,
+            .base_acp = live_base.base_prompt,
+            .live_base = live_base,
+            .skills_source = skills_source,
+            .user_md_path = user_md_path,
+        };
+    }
+
+    fn initLiveForPath(
+        allocator: std.mem.Allocator,
+        assistant_dir_path: ?[]const u8,
+        live_base: LivePromptBase,
+        foreground_path: []const u8,
+        environ_map: *const std.process.Environ.Map,
+    ) error{OutOfMemory}!UserProfilePrompt {
+        const user_md_path = if (assistant_dir_path) |dir|
+            try std.fs.path.join(allocator, &.{ dir, "USER.md" })
+        else
+            null;
+        errdefer if (user_md_path) |p| allocator.free(p);
+        const skills_source = try skills_mod.OwnedDiscoverOptions.fromPath(allocator, foreground_path, environ_map);
+        return .{
+            .base_native = live_base.base_prompt,
+            .base_acp = live_base.base_prompt,
+            .live_base = live_base,
+            .skills_source = skills_source,
+            .user_md_path = user_md_path,
+        };
+    }
+
     fn deinit(self: *UserProfilePrompt, allocator: std.mem.Allocator) void {
+        if (self.skills_source) |src| src.deinit(allocator);
+        if (self.cached_skills_inventory) |p| allocator.free(p);
         if (self.user_md_path) |p| allocator.free(p);
+        if (self.cached_user_section) |p| allocator.free(p);
         if (self.owned_native) |p| allocator.free(p);
         if (self.owned_acp) |p| allocator.free(p);
     }
@@ -1641,36 +1892,116 @@ const UserProfilePrompt = struct {
         session: ?*Session,
         acp: ?*acp_client_mod.AcpClient,
     ) error{OutOfMemory}!bool {
-        const path = self.user_md_path orelse return false;
-        const sig = instructions_mod.statUserProfile(io, path);
-        if (self.initialized and std.meta.eql(sig, self.last_sig)) return false;
+        if (self.user_md_path == null and self.skills_source == null and self.live_base == null) {
+            return false;
+        }
 
-        const section = if (sig != null)
-            try instructions_mod.formatUserProfile(allocator, io, path, instructions_mod.max_user_profile_bytes)
-        else
-            null;
-        defer if (section) |s| allocator.free(s);
+        var changed = !self.initialized;
 
-        const next_native: ?[]u8 = if (section) |s|
-            try std.fmt.allocPrint(allocator, "{s}{s}", .{ self.base_native, s })
-        else
-            null;
+        var user_changed = false;
+        var next_sig: ?instructions_mod.UserProfileSig = null;
+        if (self.user_md_path) |path| {
+            next_sig = instructions_mod.statUserProfile(io, path);
+            if (!self.initialized or !std.meta.eql(next_sig, self.last_sig)) {
+                user_changed = true;
+                changed = true;
+            }
+        }
+
+        var skills_changed = false;
+        var next_skills_fp: ?u64 = null;
+        if (self.skills_source) |*src| {
+            next_skills_fp = try skills_mod.fingerprint(allocator, io, src.asOptions());
+            if (!self.initialized or !std.meta.eql(next_skills_fp, self.last_skills_fp)) {
+                skills_changed = true;
+                changed = true;
+            }
+        }
+
+        if (!changed) return false;
+
+        var next_user_section: ?[]u8 = null;
+        errdefer if (next_user_section) |s| allocator.free(s);
+        if (user_changed) {
+            if (self.user_md_path) |path| {
+                if (next_sig != null) {
+                    next_user_section = try instructions_mod.formatUserProfile(
+                        allocator,
+                        io,
+                        path,
+                        instructions_mod.max_user_profile_bytes,
+                    );
+                }
+            }
+        }
+        const effective_user_section: ?[]const u8 = if (user_changed) next_user_section else self.cached_user_section;
+
+        var next_skills_inventory: ?[]u8 = null;
+        errdefer if (next_skills_inventory) |inv| allocator.free(inv);
+        if (skills_changed) {
+            if (self.skills_source) |*src| {
+                const catalog = skills_mod.discover(allocator, io, src.asOptions()) catch skills_mod.Catalog{};
+                defer catalog.deinit(allocator);
+                next_skills_inventory = try skills_mod.formatPromptInventory(allocator, catalog);
+            }
+        }
+        const effective_skills_inventory: ?[]const u8 = if (skills_changed) next_skills_inventory else self.cached_skills_inventory;
+
+        var next_native: ?[]u8 = null;
         errdefer if (next_native) |p| allocator.free(p);
-        const next_acp: ?[]u8 = if (section) |s|
-            try std.fmt.allocPrint(allocator, "{s}{s}", .{ self.base_acp, s })
-        else
-            null;
+        var next_acp: ?[]u8 = null;
         errdefer if (next_acp) |p| allocator.free(p);
+
+        if (self.live_base) |base| {
+            const prompts = try buildStartupPrompts(
+                allocator,
+                base.assistant_mode,
+                base.base_prompt,
+                base.mcp_inventory,
+                effective_skills_inventory,
+                base.places_inventory,
+            );
+            defer prompts.deinit(allocator);
+            next_native = if (effective_user_section) |s|
+                try std.fmt.allocPrint(allocator, "{s}{s}", .{ prompts.native, s })
+            else
+                try allocator.dupe(u8, prompts.native);
+            next_acp = if (effective_user_section) |s|
+                try std.fmt.allocPrint(allocator, "{s}{s}", .{ prompts.acp_append, s })
+            else
+                try allocator.dupe(u8, prompts.acp_append);
+        } else {
+            next_native = if (effective_user_section) |s|
+                try std.fmt.allocPrint(allocator, "{s}{s}", .{ self.base_native, s })
+            else
+                null;
+            next_acp = if (effective_user_section) |s|
+                try std.fmt.allocPrint(allocator, "{s}{s}", .{ self.base_acp, s })
+            else
+                null;
+        }
 
         const effective_acp = next_acp orelse self.base_acp;
         if (acp) |client| {
             try client.setSystemPromptAppend(effective_acp);
         }
+
+        if (user_changed) {
+            if (self.cached_user_section) |old| allocator.free(old);
+            self.cached_user_section = next_user_section;
+            next_user_section = null;
+            self.last_sig = next_sig;
+        }
+        if (skills_changed) {
+            if (self.cached_skills_inventory) |old| allocator.free(old);
+            self.cached_skills_inventory = next_skills_inventory;
+            next_skills_inventory = null;
+            self.last_skills_fp = next_skills_fp;
+        }
         if (self.owned_native) |old| allocator.free(old);
         if (self.owned_acp) |old| allocator.free(old);
         self.owned_native = next_native;
         self.owned_acp = next_acp;
-        self.last_sig = sig;
         self.initialized = true;
         if (session) |s| {
             s.system_prompt = self.currentNative();
@@ -2303,11 +2634,6 @@ fn runAssistantDaemonCommand(
     const mcp_inventory = try mcp_mgr.formatPromptInventory(allocator);
     defer if (mcp_inventory) |inv| allocator.free(inv);
 
-    const discovered_skills = skills_mod.discoverForPath(allocator, io, foreground_path, environ_map) catch skills_mod.Catalog{};
-    defer discovered_skills.deinit(allocator);
-    const skills_inventory = try skills_mod.formatPromptInventory(allocator, discovered_skills);
-    defer if (skills_inventory) |inv| allocator.free(inv);
-
     var initial_places: places_mod.PlaceCatalog = .{};
     defer initial_places.deinit(allocator);
     {
@@ -2328,21 +2654,17 @@ fn runAssistantDaemonCommand(
     const places_inventory = try places_mod.formatPromptInventoryWithDir(allocator, initial_places, assistant_dir_path);
     defer if (places_inventory) |inv| allocator.free(inv);
 
-    const prompts = try buildStartupPrompts(
-        allocator,
-        true,
-        loaded_instructions.system_prompt,
-        mcp_inventory,
-        skills_inventory,
-        places_inventory,
-    );
-    defer prompts.deinit(allocator);
-
-    var user_profile = try UserProfilePrompt.init(
+    var user_profile = try UserProfilePrompt.initLiveForPath(
         allocator,
         assistant_dir_path,
-        prompts.native,
-        prompts.acp_append,
+        .{
+            .assistant_mode = true,
+            .base_prompt = loaded_instructions.system_prompt,
+            .mcp_inventory = mcp_inventory,
+            .places_inventory = places_inventory,
+        },
+        foreground_path,
+        environ_map,
     );
     defer user_profile.deinit(allocator);
     _ = try user_profile.sync(allocator, io, null, null);
@@ -2678,6 +3000,7 @@ const AttachedRuntime = struct {
     prompt_history_path: ?[]const u8 = null,
     terminal: ?*Terminal = null,
     clipboard_writer: clipboard_mod.Writer = .{},
+    skill_refresher: ?*SkillCatalogRefresher = null,
     exit_armed_at_ms: ?i64 = null,
     last_spinner_ms: i64 = 0,
     overlay_paste: bool = false,
@@ -2913,6 +3236,14 @@ const AttachedRuntime = struct {
         return true;
     }
 
+    fn pollSkillRefresher(self: *AttachedRuntime, outcome: *LoopOutcome) void {
+        const refresher = self.skill_refresher orelse return;
+        const snapshot = refresher.takePending() orelse return;
+        if (self.app.applySlashSkillSnapshot(snapshot)) {
+            outcome.dirty = true;
+        }
+    }
+
     fn handleEvent(self: *AttachedRuntime, event: terminal_mod.Event) !LoopOutcome {
         var outcome = LoopOutcome{};
         const disarms_exit = switch (event) {
@@ -2982,6 +3313,7 @@ const AttachedRuntime = struct {
                 outcome.dirty = true;
             },
             .wake => {
+                self.pollSkillRefresher(&outcome);
                 const poll = try self.client.pollEvents(self.app);
                 if (poll.dirty) outcome.dirty = true;
                 if (poll.work_updated) {
@@ -2995,6 +3327,7 @@ const AttachedRuntime = struct {
                 }
             },
             .tick => {
+                self.pollSkillRefresher(&outcome);
                 const now_ms = self.nowMs();
                 try self.client.flushDraftIfDue(self.app, now_ms);
                 if (self.expireArmedExitIfDue(now_ms)) outcome.dirty = true;
@@ -3075,7 +3408,11 @@ const AttachedRuntime = struct {
                     outcome.dirty = true;
                 } else if (eventByte(event)) |byte| {
                     _ = self.app.clearFocusedLinkState();
+                    const was_slash_query = self.app.isSlashQueryActive();
                     self.app.addPendingByte(byte);
+                    if (!was_slash_query and self.app.isSlashQueryActive()) {
+                        if (self.skill_refresher) |refresher| refresher.requestRefresh();
+                    }
                     outcome.dirty = true;
                 }
             },
@@ -3203,6 +3540,16 @@ fn runAttachedAssistantTui(
     var terminal = try Terminal.init();
     defer terminal.deinit();
 
+    var skill_refresher = try SkillCatalogRefresher.initForPath(
+        allocator,
+        io,
+        foreground_path,
+        environ_map,
+        .{},
+    );
+    defer skill_refresher.deinit();
+    skill_refresher.start() catch {};
+
     var runtime = AttachedRuntime{
         .allocator = allocator,
         .io = io,
@@ -3216,6 +3563,7 @@ fn runAttachedAssistantTui(
         .launch_cwd = cwd_path,
         .prompt_history_path = prompt_history_path,
         .terminal = &terminal,
+        .skill_refresher = &skill_refresher,
     };
 
     try screen_mod.enterAltScreen(io);
@@ -3228,7 +3576,7 @@ fn runAttachedAssistantTui(
 
     try runtime.render();
 
-    while (try terminal.nextEventWithExtraWake(client.wakeFd(), null, runtime.nextPollTimeoutMs())) |first_event| {
+    while (try terminal.nextEventWithExtraWake(client.wakeFd(), skill_refresher.wakeFd(), runtime.nextPollTimeoutMs())) |first_event| {
         const outcome = try runtime.processBatch(&terminal, first_event);
         if (outcome.dirty) try runtime.render();
         if (outcome.quit) break;
@@ -3577,11 +3925,6 @@ pub fn main(init: std.process.Init) !u8 {
         null;
     defer if (maybe_assistant_runner) |*runner| runner.deinit();
 
-    const discovered_skills = skills_mod.discoverForPath(allocator, io, foreground_path, init.environ_map) catch skills_mod.Catalog{};
-    defer discovered_skills.deinit(allocator);
-    const skills_inventory = try skills_mod.formatPromptInventory(allocator, discovered_skills);
-    defer if (skills_inventory) |inv| allocator.free(inv);
-
     var initial_places: places_mod.PlaceCatalog = .{};
     var initial_places_owned = true;
     defer if (initial_places_owned) initial_places.deinit(allocator);
@@ -3609,21 +3952,17 @@ pub fn main(init: std.process.Init) !u8 {
         null;
     defer if (places_inventory) |inv| allocator.free(inv);
 
-    const prompts = try buildStartupPrompts(
-        allocator,
-        assistant_mode,
-        loaded_instructions.system_prompt,
-        mcp_inventory,
-        skills_inventory,
-        places_inventory,
-    );
-    defer prompts.deinit(allocator);
-
-    var user_profile = try UserProfilePrompt.init(
+    var user_profile = try UserProfilePrompt.initLiveForPath(
         allocator,
         if (assistant_mode) assistant_dir_path else null,
-        prompts.native,
-        prompts.acp_append,
+        .{
+            .assistant_mode = assistant_mode,
+            .base_prompt = loaded_instructions.system_prompt,
+            .mcp_inventory = mcp_inventory,
+            .places_inventory = places_inventory,
+        },
+        foreground_path,
+        init.environ_map,
     );
     defer user_profile.deinit(allocator);
     _ = try user_profile.sync(allocator, io, null, null);
@@ -3750,11 +4089,22 @@ pub fn main(init: std.process.Init) !u8 {
         });
         defer rex_controller.deinit();
 
+        var skill_refresher = try SkillCatalogRefresher.initForPath(
+            allocator,
+            io,
+            foreground_path,
+            init.environ_map,
+            .{ .notify_write_fd = worker.wake_pipe.write_fd },
+        );
+        defer skill_refresher.deinit();
+        skill_refresher.start() catch {};
+
         var runtime = Runtime{
             .allocator = allocator,
             .io = io,
             .provider = provider,
             .rex_links = &rex_controller,
+            .skill_refresher = &skill_refresher,
             .active_provider = &active_provider,
             .acp_client = &acp_client,
             .loaded_config = &loaded_config,
@@ -3763,7 +4113,7 @@ pub fn main(init: std.process.Init) !u8 {
             .instruction_paths = loaded_instructions.paths,
             .foreground_path = foreground_path,
             .assistant_dir_path = assistant_dir_path,
-            .user_profile = if (assistant_mode) &user_profile else null,
+            .user_profile = &user_profile,
             .launch_cwd = cwd_path,
             .config_paths = loaded_config.paths,
             .config_store = &config_store,
@@ -7708,4 +8058,491 @@ test "yank feedback reports failure banner when native clipboard and OSC 52 both
     try std.testing.expectEqualStrings("Could not copy output (#1): clipboard unavailable.", banner);
     try std.testing.expect(std.mem.indexOf(u8, banner, "Copied") == null);
     try std.testing.expect(std.mem.indexOf(u8, banner, "OSC 52") == null);
+}
+
+test "UserProfilePrompt.initLive hot-reloads <available_skills> on change for Native and ACP without reallocating when unchanged" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/.agents/skills/alpha");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.agents/skills/alpha/SKILL.md",
+        .data = "---\nname: alpha\ndescription: Initial project skill\n---\nAlpha body.\n",
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
+    defer allocator.free(repo_dir);
+    const home_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "home" });
+    defer allocator.free(home_dir);
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var acp = try acp_client_mod.AcpClient.init(allocator, io, .{
+        .cwd = repo_dir,
+        .system_prompt_append = "BASE",
+    });
+    defer acp.deinit();
+
+    var up = try UserProfilePrompt.initLive(
+        allocator,
+        null,
+        .{ .assistant_mode = false, .base_prompt = "BASE_PROMPT" },
+        .{ .cwd = repo_dir, .home_dir = home_dir },
+    );
+    defer up.deinit(allocator);
+
+    try std.testing.expect(try up.sync(allocator, io, &session, &acp));
+    const v1_ptr = session.system_prompt.?.ptr;
+    try std.testing.expect(std.mem.indexOf(u8, session.system_prompt.?, "<name>alpha</name>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, acp.system_prompt_append.?, "<name>alpha</name>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, session.system_prompt.?, "<name>beta</name>") == null);
+
+    try std.testing.expect(!(try up.sync(allocator, io, &session, &acp)));
+    try std.testing.expectEqual(v1_ptr, session.system_prompt.?.ptr);
+
+    try tmp.dir.createDirPath(io, "home/.agents/skills/beta");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.agents/skills/beta/SKILL.md",
+        .data = "---\nname: beta\ndescription: Newly learned global skill\n---\nBeta body.\n",
+    });
+    try std.testing.expect(try up.sync(allocator, io, &session, &acp));
+    try std.testing.expect(std.mem.indexOf(u8, session.system_prompt.?, "<name>alpha</name>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, session.system_prompt.?, "<name>beta</name>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, acp.system_prompt_append.?, "<name>beta</name>") != null);
+
+    try tmp.dir.deleteFile(io, "repo/.agents/skills/alpha/SKILL.md");
+    try std.testing.expect(try up.sync(allocator, io, &session, &acp));
+    try std.testing.expect(std.mem.indexOf(u8, session.system_prompt.?, "<name>alpha</name>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, session.system_prompt.?, "<name>beta</name>") != null);
+}
+
+test "Runtime mid-session skill creation updates slash autocomplete, /skills, /skill:<name>, and next turn <available_skills> without restart" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "home");
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
+    defer allocator.free(repo_dir);
+    const home_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "home" });
+    defer allocator.free(home_dir);
+
+    const CaptureProvider = struct {
+        system_prompt: ?[]u8 = null,
+        last_user: ?[]u8 = null,
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+        fn complete(ptr: *anyopaque, alloc: std.mem.Allocator, _: std.Io, req: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            for (req.messages) |msg| {
+                if (msg.role == .system) {
+                    if (self.system_prompt) |old| alloc.free(old);
+                    self.system_prompt = alloc.dupe(u8, msg.content) catch null;
+                }
+            }
+            if (req.messages.len > 0) {
+                const last = req.messages[req.messages.len - 1];
+                if (self.last_user) |old| alloc.free(old);
+                self.last_user = alloc.dupe(u8, last.content) catch null;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, "ok"),
+            };
+        }
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var provider_impl = CaptureProvider{};
+    defer {
+        if (provider_impl.system_prompt) |p| allocator.free(p);
+        if (provider_impl.last_user) |p| allocator.free(p);
+    }
+
+    const discover_opts = skills_mod.DiscoverOptions{ .cwd = repo_dir, .home_dir = home_dir };
+    var live_prompt = try UserProfilePrompt.initLive(
+        allocator,
+        null,
+        .{ .assistant_mode = false, .base_prompt = "BASE_SYSTEM" },
+        discover_opts,
+    );
+    defer live_prompt.deinit(allocator);
+    _ = try live_prompt.sync(allocator, io, null, null);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.system_prompt = live_prompt.currentNative();
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var skill_refresher = try SkillCatalogRefresher.init(allocator, io, discover_opts, .{
+        .poll_interval_ms = 20,
+        .notify_write_fd = worker.wake_pipe.write_fd,
+    });
+    defer skill_refresher.deinit();
+    try skill_refresher.start();
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider_impl.chatProvider(),
+        .skills_override = discover_opts,
+        .user_profile = &live_prompt,
+        .skill_refresher = &skill_refresher,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 14, .cols = 72 },
+        .last_spinner_ms = 0,
+    };
+    _ = app.addPendingSlice("hello");
+    _ = try runtime.handleEvent(.submit);
+    try waitForRuntimeTurn(&runtime);
+    try std.testing.expect(std.mem.indexOf(u8, provider_impl.system_prompt.?, "<available_skills>") == null);
+    try tmp.dir.createDirPath(io, "repo/.agents/skills/quick-check");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.agents/skills/quick-check/SKILL.md",
+        .data = "---\n" ++
+            "name: quick-check\n" ++
+            "description: Verify invariants before commit.\n" ++
+            "---\n" ++
+            "Always run lint-check first.\n",
+    });
+    try tmp.dir.createDirPath(io, "repo/.agents/skills/bg-only");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.agents/skills/bg-only/SKILL.md",
+        .data = "---\n" ++
+            "name: bg-only\n" ++
+            "description: Background policy.\n" ++
+            "user-invocable: false\n" ++
+            "---\n" ++
+            "Model-only policy.\n",
+    });
+    for ("/quick") |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    try waitForSkillRefreshOnRuntime(&runtime, worker.wakeFd().?, "skill:quick-check");
+    try std.testing.expect(app.hasVisibleSlashMenu(runtime.window));
+    try std.testing.expect((try runtime.handleEvent(.tab)).dirty);
+    try std.testing.expectEqualStrings("/skill:quick-check ", app.pendingText());
+
+    app.clearPending();
+    for ("/bg-only") |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    try std.testing.expect(!app.hasVisibleSlashMenu(runtime.window));
+    app.clearPending();
+    _ = app.addPendingSlice("/skills");
+    _ = try runtime.handleEvent(.submit);
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "/skill:quick-check") != null);
+    _ = app.addPendingSlice("/skill:quick-check inspect main.zig");
+    _ = try runtime.handleEvent(.submit);
+    try waitForRuntimeTurn(&runtime);
+    try std.testing.expect(std.mem.indexOf(u8, provider_impl.last_user.?, "Always run lint-check first.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, provider_impl.system_prompt.?, "<available_skills>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, provider_impl.system_prompt.?, "<name>quick-check</name>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, provider_impl.system_prompt.?, "<name>bg-only</name>") != null);
+    try tmp.dir.createDirPath(io, "home/.agents/skills/global-helper");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.agents/skills/global-helper/SKILL.md",
+        .data = "---\nname: global-helper\ndescription: Global utility.\n---\nHelp globally.\n",
+    });
+    for ("/global-h") |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    try waitForSkillRefreshOnRuntime(&runtime, worker.wakeFd().?, "skill:global-helper");
+    try std.testing.expect(app.hasVisibleSlashMenu(runtime.window));
+    _ = try runtime.handleEvent(.submit);
+    try waitForRuntimeTurn(&runtime);
+    try std.testing.expect(std.mem.indexOf(u8, provider_impl.last_user.?, "Help globally.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, provider_impl.system_prompt.?, "<name>global-helper</name>") != null);
+}
+
+fn waitForFdReadable(fd: std.posix.fd_t, timeout_ms: i32) !bool {
+    var fds = [_]std.posix.pollfd{.{
+        .fd = fd,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    const ready = try std.posix.poll(&fds, timeout_ms);
+    return ready > 0 and (fds[0].revents & std.posix.POLL.IN) != 0;
+}
+
+fn appHasSlashMatch(app: *const App, expected_name: []const u8) bool {
+    for (app.slash_commands.matches[0..app.slash_commands.len]) |m| {
+        if (std.mem.eql(u8, m.name, expected_name)) return true;
+    }
+    return false;
+}
+
+fn waitForSkillRefreshOnRuntime(runtime: *Runtime, wake_fd: std.posix.fd_t, expected_name: []const u8) !void {
+    const deadline_ms = std.Io.Clock.awake.now(runtime.io).toMilliseconds() + 3_000;
+    while (!appHasSlashMatch(runtime.app, expected_name)) {
+        const remaining = deadline_ms - std.Io.Clock.awake.now(runtime.io).toMilliseconds();
+        if (remaining <= 0) return error.TestExpectedEqual;
+        if (try waitForFdReadable(wake_fd, @intCast(@min(remaining, 250)))) {
+            _ = try runtime.handleEvent(.wake);
+        }
+    }
+}
+
+test "Runtime background skill refresher updates an already-open /skill: menu without another keystroke" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "home");
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
+    defer allocator.free(repo_dir);
+    const home_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "home" });
+    defer allocator.free(home_dir);
+
+    const NoopProvider = struct {
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+        fn complete(_: *anyopaque, alloc: std.mem.Allocator, _: std.Io, _: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, "ok"),
+            };
+        }
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+    var provider_impl = NoopProvider{};
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    const discover_opts = skills_mod.DiscoverOptions{ .cwd = repo_dir, .home_dir = home_dir };
+    var skill_refresher = try SkillCatalogRefresher.init(allocator, io, discover_opts, .{
+        .poll_interval_ms = 20,
+        .notify_write_fd = worker.wake_pipe.write_fd,
+    });
+    defer skill_refresher.deinit();
+    try skill_refresher.start();
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider_impl.chatProvider(),
+        .skills_override = discover_opts,
+        .skill_refresher = &skill_refresher,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 14, .cols = 72 },
+        .last_spinner_ms = 0,
+    };
+
+    for ("/skill:") |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    try std.testing.expect(!app.hasVisibleSlashMenu(runtime.window));
+
+    try tmp.dir.createDirPath(io, "repo/.agents/skills/live-watch");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.agents/skills/live-watch/SKILL.md",
+        .data = "---\nname: live-watch\ndescription: Live background skill.\n---\nWatch it.\n",
+    });
+
+    const wake_fd = worker.wakeFd().?;
+    try std.testing.expect(try waitForFdReadable(wake_fd, 3_000));
+    const wake_outcome = try runtime.handleEvent(.wake);
+    try std.testing.expect(wake_outcome.dirty);
+    try std.testing.expect(app.hasVisibleSlashMenu(runtime.window));
+    try std.testing.expectEqual(@as(usize, 1), app.slash_commands.len);
+    try std.testing.expectEqualStrings("skill:live-watch", app.slash_commands.matches[0].name);
+
+    try tmp.dir.createDirPath(io, "home/.agents/skills/second-skill");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.agents/skills/second-skill/SKILL.md",
+        .data = "---\nname: second-skill\ndescription: Second live skill.\n---\nSecond.\n",
+    });
+
+    try std.testing.expect(try waitForFdReadable(wake_fd, 3_000));
+    const wake_outcome_2 = try runtime.handleEvent(.wake);
+    try std.testing.expect(wake_outcome_2.dirty);
+    try std.testing.expect(app.hasVisibleSlashMenu(runtime.window));
+    try std.testing.expectEqual(@as(usize, 2), app.slash_commands.len);
+    try std.testing.expect(appHasSlashMatch(&app, "skill:live-watch"));
+    try std.testing.expect(appHasSlashMatch(&app, "skill:second-skill"));
+
+    const tab_outcome = try runtime.handleEvent(.tab);
+    try std.testing.expect(tab_outcome.dirty);
+    try std.testing.expect(std.mem.startsWith(u8, app.pendingText(), "/skill:"));
+    try std.testing.expect(std.mem.endsWith(u8, app.pendingText(), " "));
+}
+
+test "AttachedRuntime picks up a mid-session SKILL.md in an open /skill: menu and completes /skill:<name> with zero leaks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "assistant");
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "home");
+
+    var assistant_dir = try tmp.dir.openDir(io, "assistant", .{ .iterate = true });
+    defer assistant_dir.close(io);
+    var repo_dir_handle = try tmp.dir.openDir(io, "repo", .{ .iterate = true });
+    defer repo_dir_handle.close(io);
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const assistant_dir_path = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "assistant" });
+    defer allocator.free(assistant_dir_path);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
+    defer allocator.free(repo_dir);
+    const home_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "home" });
+    defer allocator.free(home_dir);
+
+    const NoopProvider = struct {
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+        fn complete(_: *anyopaque, alloc: std.mem.Allocator, _: std.Io, _: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, "ok"),
+            };
+        }
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+    var fake_provider = NoopProvider{};
+
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, assistant_dir, .{
+        .workspace = repo_dir_handle,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    var daemon_app = App.init(allocator);
+    defer daemon_app.deinit();
+    daemon_app.setAssistantMode(true);
+    try daemon_app.setModelLabel("fake/attached-1");
+    daemon_app.setEffortLabel("medium");
+
+    var daemon_session = Session.init(allocator);
+    defer daemon_session.deinit();
+    daemon_session.model_name = "fake/attached-1";
+
+    var daemon_worker = TurnWorker.init(allocator);
+    defer daemon_worker.deinit();
+
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &daemon_session,
+        .worker = &daemon_worker,
+        .app = &daemon_app,
+        .provider = fake_provider.chatProvider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const sock_path = runner.controlSocketPath().?;
+    const daemon_thread = try std.Thread.spawn(.{}, struct {
+        fn run(eng: *daemon_engine_mod.DaemonEngine) void {
+            eng.run() catch {};
+        }
+    }.run, .{&engine});
+    defer {
+        engine.requestStop();
+        daemon_thread.join();
+    }
+
+    var observer_store = try assistant_store_mod.Store.openObserver(allocator, io, assistant_dir);
+    defer observer_store.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    app.setAttachedDaemonMode(true);
+    app.attachDelegationStore(&observer_store);
+
+    var client = try attach_client_mod.AttachClient.connectAndApply(
+        allocator,
+        io,
+        sock_path,
+        "attached-skill-test",
+        &app,
+        &observer_store,
+    );
+    defer client.deinit();
+
+    var environ_map = std.process.Environ.Map.init(allocator);
+    defer environ_map.deinit();
+    try environ_map.put("HOME", home_dir);
+
+    var skill_refresher = try SkillCatalogRefresher.initForPath(
+        allocator,
+        io,
+        repo_dir,
+        &environ_map,
+        .{ .poll_interval_ms = 20 },
+    );
+    defer skill_refresher.deinit();
+    try skill_refresher.start();
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var attached = AttachedRuntime{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &environ_map,
+        .app = &app,
+        .screen = &screen,
+        .window = .{ .rows = 14, .cols = 72 },
+        .client = &client,
+        .observer_store = &observer_store,
+        .assistant_dir_path = assistant_dir_path,
+        .launch_cwd = repo_dir,
+        .skill_refresher = &skill_refresher,
+    };
+
+    for ("/skill:") |byte| _ = try attached.handleEvent(.{ .char = byte });
+    try std.testing.expect(!app.hasVisibleSlashMenu(attached.window));
+
+    try tmp.dir.createDirPath(io, "repo/.agents/skills/attached-audit");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.agents/skills/attached-audit/SKILL.md",
+        .data = "---\nname: attached-audit\ndescription: Audit attached runtime.\n---\nRun audit.\n",
+    });
+
+    const wake_fd = skill_refresher.wakeFd().?;
+    try std.testing.expect(try waitForFdReadable(wake_fd, 3_000));
+    const wake_outcome = try attached.handleEvent(.wake);
+    try std.testing.expect(wake_outcome.dirty);
+    try std.testing.expect(app.hasVisibleSlashMenu(attached.window));
+    try std.testing.expectEqual(@as(usize, 1), app.slash_commands.len);
+    try std.testing.expectEqualStrings("skill:attached-audit", app.slash_commands.matches[0].name);
+
+    const tab_outcome = try attached.handleEvent(.tab);
+    try std.testing.expect(tab_outcome.dirty);
+    try std.testing.expectEqualStrings("/skill:attached-audit ", app.pendingText());
 }

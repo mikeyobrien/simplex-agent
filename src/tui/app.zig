@@ -14,6 +14,8 @@ const scroll_mod = @import("scroll.zig");
 const slash_menu = @import("slash_menu.zig");
 const tool_card_mod = @import("tool_card.zig");
 const rex_mod = @import("../rex.zig");
+const instructions_mod = @import("../instructions.zig");
+const skills_mod = @import("../skills.zig");
 
 const Composer = composer_mod.Composer;
 const PromptHistory = composer_mod.PromptHistory;
@@ -425,6 +427,8 @@ pub const App = struct {
     pending_images: std.ArrayList(image.Attachment) = .empty,
     inline_images: bool = false,
     slash_commands: slash_menu.Menu = .{},
+    slash_skills: SlashSkillSnapshot = .{},
+    slash_menu_dismissed_revision: ?u64 = null,
     prompt_history: PromptHistory = .{},
     stream_cache: StreamBlockCache = .{},
     activity: Activity = .idle,
@@ -496,6 +500,7 @@ pub const App = struct {
         self.clearImages();
         self.pending_images.deinit(self.allocator);
         self.deepen.deinit(self.allocator);
+        self.clearSlashSkills();
         self.composer.deinit(self.allocator);
         self.prompt_history.deinit(self.allocator);
         self.stream_cache.deinit(self.allocator);
@@ -2292,14 +2297,17 @@ pub const App = struct {
             if (cols > 2) line.append(if (selected) "→ " else "  ");
             if (cols > 0) line.append("/");
             const used_prefix: usize = if (cols > 2) 3 else 1;
-            const name = item.name[0..@min(item.name.len, cols -| used_prefix)];
+            const name = item.name[0..codeshape.nextColumnEnd(item.name, cols -| used_prefix)];
             line.append(name);
-            const name_cols = used_prefix + name.len;
-            if (cols > 40) {
+            const name_cols = used_prefix + displayWidth(name);
+            if (cols > 40 and name_cols + 2 < cols) {
                 const desc_col = @max(name_cols + 2, 16);
-                if (self.color and !selected) line.append(placeholder_fg);
-                line.appendRepeat(" ", desc_col - name_cols);
-                line.append(item.description[0..@min(item.description.len, cols -| desc_col)]);
+                if (desc_col < cols) {
+                    if (self.color and !selected) line.append(placeholder_fg);
+                    line.appendRepeat(" ", desc_col - name_cols);
+                    const desc = item.description[0..codeshape.nextColumnEnd(item.description, cols -| desc_col)];
+                    line.append(desc);
+                }
             }
             if (self.color) line.append(ansi_reset);
         }
@@ -2925,9 +2933,116 @@ pub const App = struct {
         if (self.color) line.append(default_fg);
     }
 
+    const max_slash_skill_description_bytes: usize = 160;
+
+    const OwnedSlashSkill = struct {
+        command_name: []u8,
+        description: []u8,
+
+        fn deinit(self: OwnedSlashSkill, allocator: std.mem.Allocator) void {
+            allocator.free(self.command_name);
+            allocator.free(self.description);
+        }
+    };
+
+    pub const SlashSkillSnapshot = struct {
+        owned: []OwnedSlashSkill = &.{},
+        entries: []slash_menu.SkillEntry = &.{},
+
+        pub fn fromCatalog(allocator: std.mem.Allocator, catalog: skills_mod.Catalog) error{OutOfMemory}!SlashSkillSnapshot {
+            var invocable_count: usize = 0;
+            for (catalog.items) |skill| {
+                if (skill.user_invocable) invocable_count += 1;
+            }
+            if (invocable_count == 0) return .{};
+
+            const owned = try allocator.alloc(OwnedSlashSkill, invocable_count);
+            var built: usize = 0;
+            errdefer {
+                for (owned[0..built]) |skill| skill.deinit(allocator);
+                allocator.free(owned);
+            }
+
+            const entries = try allocator.alloc(slash_menu.SkillEntry, invocable_count);
+            errdefer allocator.free(entries);
+
+            for (catalog.items) |skill| {
+                if (!skill.user_invocable) continue;
+                const command_name = try std.fmt.allocPrint(allocator, "skill:{s}", .{skill.name});
+                errdefer allocator.free(command_name);
+                const clipped_desc = instructions_mod.truncateUtf8(skill.description, max_slash_skill_description_bytes);
+                const description = try allocator.dupe(u8, clipped_desc);
+                owned[built] = .{
+                    .command_name = command_name,
+                    .description = description,
+                };
+                entries[built] = .{
+                    .command_name = command_name,
+                    .skill_name = command_name["skill:".len..],
+                    .description = description,
+                };
+                built += 1;
+            }
+
+            return .{
+                .owned = owned,
+                .entries = entries,
+            };
+        }
+
+        pub fn deinit(self: SlashSkillSnapshot, allocator: std.mem.Allocator) void {
+            for (self.owned) |skill| skill.deinit(allocator);
+            if (self.owned.len > 0) allocator.free(self.owned);
+            if (self.entries.len > 0) allocator.free(self.entries);
+        }
+    };
+
+    fn clearSlashSkills(self: *App) void {
+        self.slash_commands.len = 0;
+        self.slash_skills.deinit(self.allocator);
+        self.slash_skills = .{};
+    }
+
+    pub fn applySlashSkillSnapshot(self: *App, snapshot: SlashSkillSnapshot) bool {
+        const was_open = self.hasCurrentSlashMenu();
+        self.clearSlashSkills();
+        self.slash_skills = snapshot;
+
+        const dismissed = self.slash_menu_dismissed_revision != null and
+            self.slash_menu_dismissed_revision.? == self.composer.revision;
+        const active_slash_query = self.slash_commands.draft_revision == self.composer.revision and
+            !dismissed and
+            slash_menu.isSlashQuery(self.pendingText(), self.composer.cursor);
+        if (active_slash_query) {
+            self.refreshSlashMenu();
+        }
+        const is_open = self.hasCurrentSlashMenu();
+        if (was_open or is_open) {
+            self.meta_revision += 1;
+            return true;
+        }
+        return false;
+    }
+
+    pub fn setSlashSkillsFromCatalog(self: *App, catalog: skills_mod.Catalog) error{OutOfMemory}!bool {
+        const snapshot = try SlashSkillSnapshot.fromCatalog(self.allocator, catalog);
+        return self.applySlashSkillSnapshot(snapshot);
+    }
+
+    pub fn isSlashQueryActive(self: *const App) bool {
+        return !self.composer.paste_active and !self.hasOverlay() and !self.hasSelection() and
+            slash_menu.isSlashQuery(self.pendingText(), self.composer.cursor);
+    }
+
     fn refreshSlashMenu(self: *App) void {
         if (self.composer.paste_active or self.hasOverlay() or self.hasSelection()) return;
-        self.slash_commands.refresh(self.pendingText(), self.composer.cursor, self.composer.revision, self.assistant_mode);
+        self.slash_commands.refresh(
+            self.pendingText(),
+            self.composer.cursor,
+            self.composer.revision,
+            self.assistant_mode,
+            self.slash_skills.entries,
+        );
     }
 
     fn hasCurrentSlashMenu(self: *const App) bool {
@@ -2938,6 +3053,7 @@ pub const App = struct {
     pub fn dismissSlashMenu(self: *App) bool {
         const was_active = self.hasCurrentSlashMenu();
         self.slash_commands.len = 0;
+        self.slash_menu_dismissed_revision = self.composer.revision;
         if (was_active) self.meta_revision += 1;
         return was_active;
     }
@@ -2958,7 +3074,7 @@ pub const App = struct {
         const menu = &self.slash_commands;
         const name = menu.matches[menu.selected].name;
         var buf: [max_line]u8 = undefined;
-        const replacement = std.fmt.bufPrint(&buf, "/{s} ", .{name}) catch unreachable;
+        const replacement = std.fmt.bufPrint(&buf, "/{s} ", .{name}) catch return false;
         const end = menu.token_end + @as(usize, @intFromBool(menu.token_end < self.pendingText().len));
         if (!self.composer.replaceRange(menu.token_start, end, replacement)) return false;
         self.prompt_history.onEdit();
@@ -7901,4 +8017,110 @@ test "Active tab at 40x10 refuses preview focus trap and keeps decisions answera
     const tr = (try store.snapshotTranscript(dec_job.id)).?;
     defer tr.deinit(allocator);
     try std.testing.expectEqualStrings("Ship now", tr.events[tr.events.len - 1].text);
+}
+
+test "slash autocomplete lists user-invocable /skill:<name> entries, omits hidden skills, and completes cleanly" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "home/.agents/skills/codexbar-usage");
+    try tmp.dir.createDirPath(io, "repo/.agents/skills/private-bg");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.agents/skills/codexbar-usage/SKILL.md",
+        .data = "---\n" ++
+            "name: codexbar-usage\n" ++
+            "description: Reports remaining AI usage — quotas and reset windows.\n" ++
+            "---\n" ++
+            "Run codexbar.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.agents/skills/private-bg/SKILL.md",
+        .data = "---\n" ++
+            "name: private-bg\n" ++
+            "description: Background only skill.\n" ++
+            "user-invocable: false\n" ++
+            "---\n" ++
+            "Never show in slash menu.\n",
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
+    defer allocator.free(repo_dir);
+    const home_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "home" });
+    defer allocator.free(home_dir);
+
+    const catalog = try skills_mod.discover(allocator, io, .{ .cwd = repo_dir, .home_dir = home_dir });
+    defer catalog.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.color = false;
+    try std.testing.expect(!(try app.setSlashSkillsFromCatalog(catalog)));
+    const window: Window = .{ .rows = 14, .cols = 72 };
+
+    for ("/skill:") |byte| app.addPendingByte(byte);
+    try std.testing.expect(app.hasVisibleSlashMenu(window));
+    try std.testing.expectEqual(@as(usize, 1), app.slash_commands.len);
+    try std.testing.expectEqualStrings("skill:codexbar-usage", app.slash_commands.matches[0].name);
+    try std.testing.expect(app.completeSlashCommand(window));
+    try std.testing.expectEqualStrings("/skill:codexbar-usage ", app.pendingText());
+
+    app.clearPending();
+    for ("/codex") |byte| app.addPendingByte(byte);
+    try std.testing.expect(app.hasVisibleSlashMenu(window));
+    try std.testing.expectEqualStrings("skill:codexbar-usage", app.slash_commands.matches[0].name);
+    try std.testing.expect(app.completeSlashCommand(window));
+    try std.testing.expectEqualStrings("/skill:codexbar-usage ", app.pendingText());
+
+    app.clearPending();
+    for ("/private-bg") |byte| app.addPendingByte(byte);
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
+}
+
+test "applying a new slash skill snapshot refreshes an open /skill: menu in place and respects explicit dismissal" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/.agents/skills/live-lint");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.agents/skills/live-lint/SKILL.md",
+        .data = "---\n" ++
+            "name: live-lint\n" ++
+            "description: Freshly learned lint workflow.\n" ++
+            "---\n" ++
+            "Run zig build lint-check.\n",
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
+    defer allocator.free(repo_dir);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.color = false;
+    const window: Window = .{ .rows = 14, .cols = 72 };
+
+    for ("/skill:") |byte| app.addPendingByte(byte);
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
+
+    const catalog = try skills_mod.discover(allocator, io, .{ .cwd = repo_dir });
+    defer catalog.deinit(allocator);
+    const meta_before = app.meta_revision;
+    try std.testing.expect(try app.setSlashSkillsFromCatalog(catalog));
+    try std.testing.expect(app.meta_revision > meta_before);
+    try std.testing.expect(app.hasVisibleSlashMenu(window));
+    try std.testing.expectEqualStrings("skill:live-lint", app.slash_commands.matches[0].name);
+
+    try std.testing.expect(app.dismissSlashMenu());
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
+    try std.testing.expect(!(try app.setSlashSkillsFromCatalog(catalog)));
+    try std.testing.expect(!app.hasVisibleSlashMenu(window));
 }
