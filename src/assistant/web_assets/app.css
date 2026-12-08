@@ -851,10 +851,7 @@ input:focus-visible,
   margin-top: 22px;
 }
 
-.stream-inner.stream-assistant > .entry-tool + .entry-tool,
-.stream-inner.stream-assistant > .entry-tool + .entry-delegation-queued,
-.stream-inner.stream-assistant > .entry-delegation-queued + .entry-tool,
-.stream-inner.stream-assistant > .entry-delegation-queued + .entry-delegation-queued {
+.stream-inner.stream-assistant > .entry-tool + .entry-tool {
   margin-top: 2px;
 }
 
@@ -866,9 +863,7 @@ input:focus-visible,
 .stream-inner.stream-assistant > .entry-user + .entry-reasoning,
 .stream-inner.stream-assistant > .entry-reasoning + .entry-assistant,
 .stream-inner.stream-assistant > .entry-assistant + .entry-reasoning,
-.stream-inner.stream-assistant > .entry-tool + .entry-live,
-.stream-inner.stream-assistant > .entry-delegation-queued + .entry-assistant,
-.stream-inner.stream-assistant > .entry-delegation-queued + .entry-live {
+.stream-inner.stream-assistant > .entry-tool + .entry-live {
   margin-top: 8px;
 }
 
@@ -882,7 +877,7 @@ input:focus-visible,
   margin-top: 6px;
 }
 
-.stream-inner.stream-assistant > .entry-row + .entry-turn-summary {
+.stream-inner.stream-assistant > .entry-row + .transcript-divider {
   margin-top: 8px;
 }
 
@@ -1705,7 +1700,7 @@ input:focus-visible,
   color: var(--text-muted);
 }
 
-/* Quiet System Messages (delegations, handoffs, notices) */
+/* Quiet System Messages (notices) */
 .system-event {
   display: inline-flex;
   align-items: baseline;
@@ -1720,23 +1715,6 @@ input:focus-visible,
   font-size: 12px;
   line-height: 1.45;
   text-align: left;
-}
-
-.system-event-pill {
-  align-items: center;
-  border-radius: 999px;
-  padding: 4px 11px;
-}
-
-.system-event-clickable {
-  cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
-}
-
-.system-event-clickable:hover {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
-  color: var(--text-secondary);
 }
 
 .system-event-glyph {
@@ -1758,32 +1736,6 @@ input:focus-visible,
   line-height: 1.45;
 }
 
-.queued-delegation-glyph,
-.handoff-glyph {
-  color: var(--accent);
-  opacity: 0.85;
-}
-
-.queued-delegation-text {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.queued-delegation-meta {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--accent);
-  flex-shrink: 0;
-}
-
-.queued-delegation-chevron {
-  color: var(--text-muted);
-  font-size: 12px;
-  flex-shrink: 0;
-}
-
-.handoff-row,
 .notice-row {
   display: inline-flex;
   align-items: baseline;
@@ -1797,13 +1749,8 @@ input:focus-visible,
   line-height: 1.45;
 }
 
-.handoff-text {
-  min-width: 0;
-  word-break: break-word;
-}
-
-/* Ultra-quiet centered hairline divider for turn completion */
-.turn-summary-row {
+/* Centered hairline dividers for transcript milestones. */
+.transcript-divider {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1812,17 +1759,53 @@ input:focus-visible,
   font-size: 11px;
   color: var(--text-muted);
   opacity: 0.85;
-  padding: 4px 0;
   text-align: center;
 }
 
-.turn-summary-row::before,
-.turn-summary-row::after {
+.transcript-divider::before,
+.transcript-divider::after {
   content: "";
   flex: 1;
+  min-width: 12px;
   max-width: 72px;
   height: 1px;
   background: var(--border);
+}
+
+.transcript-divider-label {
+  min-width: 0;
+  max-width: 560px;
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.transcript-divider-action {
+  text-align: inherit;
+}
+
+.transcript-divider-action:hover,
+.transcript-divider-action:focus-visible,
+.transcript-divider-label a {
+  color: var(--text-secondary);
+  text-decoration: underline;
+}
+
+.transcript-divider-action-tail {
+  display: inline-block;
+  max-width: 100%;
+}
+
+.transcript-divider-label .delegation-pill {
+  display: inline-block;
+  max-width: 100%;
+  margin: 0;
+  font-size: inherit;
+  padding: 0 6px;
+  line-height: 1.45;
+}
+
+.transcript-divider-label .delegation-pill-glyph {
+  margin-inline-end: 5px;
 }
 
 .stream-indicator {

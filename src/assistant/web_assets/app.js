@@ -3221,7 +3221,7 @@
       return "Scheduled wake";
     }
 
-    // Strip redundant leading TUI prompt/handoff glyphs when rendered inside a system event pill.
+    // Strip redundant leading TUI prompt/handoff glyphs when rendered as a transcript system event.
     // Bare dlg_N linkification is handled safely inside ordinary text nodes by parseInlineNodes().
     return trimmed.replace(/^[⋔↳]\s+/, "");
   }
@@ -6118,34 +6118,32 @@
       }
 
       if (effectiveRole === "delegation_queued") {
-        wrapper.className = "entry-row entry-delegation-queued entry-system-event";
+        wrapper.className = "entry-row entry-delegation-queued transcript-divider";
         const did = entry.delegation_id || "";
         const handle = did ? resolveDelegationLabel(did) : "";
         const rawLabel = String(entry.text || did || "Delegation queued").replace(/^[⋔↳]\s+/, "");
         wrapper.innerHTML =
-          '<button type="button" class="system-event system-event-pill system-event-clickable queued-delegation-row" data-action="open-delegation" data-delegation-id="' + escapeHtml(did) + '">' +
-            '<span class="system-event-glyph queued-delegation-glyph" aria-hidden="true">⋔</span>' +
-            '<span class="system-event-text queued-delegation-text">' + escapeHtml(rawLabel) + "</span>" +
-            (handle ? '<span class="system-event-meta queued-delegation-meta">' + escapeHtml(handle) + "</span>" : "") +
-            '<span class="system-event-chevron queued-delegation-chevron" aria-hidden="true">›</span>' +
+          '<button type="button" class="transcript-divider-label transcript-divider-action" data-action="open-delegation" data-delegation-id="' + escapeHtml(did) + '">' +
+            '<span aria-hidden="true">⋔</span> ' + escapeHtml(rawLabel) + " " +
+            '<span class="transcript-divider-action-tail">' + (handle ? escapeHtml(handle) + " " : "") +
+              '<span aria-hidden="true">›</span>' +
+            "</span>" +
           "</button>";
         return wrapper;
       }
 
       if (effectiveRole === "handoff_sent") {
-        wrapper.className = "entry-row entry-handoff entry-system-event";
+        wrapper.className = "entry-row entry-handoff transcript-divider";
         const formatted = formatSystemEventText(entry.text || "");
         wrapper.innerHTML =
-          '<div class="system-event system-event-handoff handoff-row">' +
-            '<span class="system-event-glyph handoff-glyph" aria-hidden="true">↳</span>' +
-            '<span class="system-event-text handoff-text">' + renderInlineMarkdown(formatted, { resolveDelegationLabel: resolveDelegationLabel }) + "</span>" +
-          "</div>";
+          '<span class="transcript-divider-label"><span aria-hidden="true">↳</span> ' +
+            renderInlineMarkdown(formatted, { resolveDelegationLabel: resolveDelegationLabel }) + "</span>";
         return wrapper;
       }
 
       if (effectiveRole === "turn_summary") {
-        wrapper.className = "entry-row entry-turn-summary turn-summary-row";
-        wrapper.textContent = entry.text || "";
+        wrapper.className = "entry-row entry-turn-summary transcript-divider";
+        wrapper.innerHTML = '<span class="transcript-divider-label">' + escapeHtml(entry.text || "") + "</span>";
         return wrapper;
       }
 

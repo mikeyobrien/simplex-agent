@@ -1802,6 +1802,53 @@ test("Remote drafts sync quietly; divergent drafts offer inline Keep Local and U
   assert.ok(conflictBar.classList.contains("hidden"), "the bar must clear when drafts converge");
 });
 
+test("live entries and replay share transcript dividers without losing labels, links, or actions", () => {
+  const { app, doc } = createAppTestHarness();
+  const stream = doc.getElementById("streamInner");
+  const longLabel = "VeryLongDelegationTitle".repeat(20);
+  const entries = [
+    { id: 1, role: "handoff_sent", text: "↳ Handoff · dlg_7 · " + longLabel + " · [notes](https://example.org/notes)", ts_ms: 1000 },
+    { id: 2, role: "delegation_queued", delegation_id: "dlg_8", text: "⋔ Queued · " + longLabel + " <draft>", ts_ms: 2000 },
+    { id: 3, role: "turn_summary", text: "Worked for 3s", ts_ms: 3000 },
+    { id: 4, role: "notice", text: "Session notice", ts_ms: 4000 }
+  ];
+
+  function assertRenderedEntries() {
+    const rows = stream.querySelectorAll("[data-entry-id]");
+    assert.deepEqual(rows.map((row) => row.getAttribute("data-entry-id")), ["1", "2", "3", "4"]);
+    assert.deepEqual(app.store.entries.map((entry) => entry.ts_ms), [1000, 2000, 3000, 4000]);
+    const [handoff, queued, summary, notice] = rows;
+    for (const row of [handoff, queued, summary]) {
+      assert.ok(row.classList.contains("transcript-divider"));
+      assert.ok(row.firstElementChild.classList.contains("transcript-divider-label"));
+    }
+    assert.ok(!notice.classList.contains("transcript-divider"));
+    assert.ok(notice.querySelector(".system-event-notice"));
+
+    assert.equal(handoff.textContent, "↳ Handoff · ⋔#7 · " + longLabel + " · notes");
+    const handoffLink = handoff.querySelector("a");
+    assert.equal(handoffLink.getAttribute("href"), "https://example.org/notes");
+    assert.equal(handoff.querySelector('button[data-action="open-delegation"]').getAttribute("data-delegation-id"), "dlg_7");
+
+    const queuedButton = queued.firstElementChild;
+    assert.equal(queuedButton.tagName, "BUTTON");
+    assert.equal(queuedButton.getAttribute("type"), "button");
+    assert.equal(queuedButton.getAttribute("data-action"), "open-delegation");
+    assert.equal(queuedButton.getAttribute("data-delegation-id"), "dlg_8");
+    assert.equal(queuedButton.textContent, "⋔ Queued · " + longLabel + " <draft> #8 ›");
+    assert.equal(summary.textContent, "Worked for 3s");
+  }
+
+  app.handleIncomingEvent({ type: "snapshot", seq: 1, entries: [] });
+  for (const [index, entry] of entries.entries()) {
+    app.handleIncomingEvent({ type: "entry_append", seq: index + 2, entry });
+  }
+  assertRenderedEntries();
+
+  app.handleIncomingEvent({ type: "snapshot", seq: 6, entries });
+  assertRenderedEntries();
+});
+
 test("P1 #1: #failedQueueDock Retry sends failed text+attachments with reuseSubmissionId, preserves composer draft, and restores on disconnect", () => {
   const { app, doc, sentOps, setWsConnected } = createAppTestHarness();
   const composer = doc.getElementById("composerInput");

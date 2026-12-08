@@ -3,7 +3,7 @@
  * Strictly NEVER caches /api/*, /ws, or non-GET requests.
  */
 const CACHE_PREFIX = "simplex-shell-";
-const CACHE_NAME = CACHE_PREFIX + "v5";
+const CACHE_NAME = CACHE_PREFIX + "v6";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
