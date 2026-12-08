@@ -47,21 +47,82 @@ pub fn appendPng(out: *std.ArrayList(u8), allocator: std.mem.Allocator, id: u32,
     }
 }
 
+pub fn appendPlace(out: *std.ArrayList(u8), allocator: std.mem.Allocator, id: u32, size: Size) error{OutOfMemory}!void {
+    try out.print(allocator, "\x1b_Ga=p,q=2,i={d},c={d},r={d},C=1\x1b\\", .{ id, size.cols, size.rows });
+}
+
+pub fn appendDeletePlacement(out: *std.ArrayList(u8), allocator: std.mem.Allocator, id: u32) error{OutOfMemory}!void {
+    try out.print(allocator, "\x1b_Ga=d,d=i,i={d},q=2\x1b\\", .{id});
+}
+
 pub fn appendDelete(out: *std.ArrayList(u8), allocator: std.mem.Allocator, id: u32) error{OutOfMemory}!void {
     try out.print(allocator, "\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{id});
 }
 
-test "Kitty uploads base64 in independently bounded APC chunks" {
+test "Kitty uploads non-repeating bytes across APC base64 chunk boundaries and round-trips byte-for-byte" {
     const allocator = std.testing.allocator;
-    const bytes: [3075]u8 = @splat('a');
+    var payload: [3072 * 2 + 17]u8 = undefined;
+    var prng_state: u64 = 0x9e3779b97f4a7c15;
+    for (&payload) |*byte| {
+        prng_state = prng_state *% 6364136223846793005 +% 1442695040888963407;
+        byte.* = @truncate(prng_state >> 32);
+    }
+
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
-    try appendPng(&out, allocator, 12, .{ .cols = 7, .rows = 3 }, &bytes);
+    try appendPng(&out, allocator, 12, .{ .cols = 7, .rows = 3 }, &payload);
+
+    var reassembled: std.ArrayList(u8) = .empty;
+    defer reassembled.deinit(allocator);
+
     var chunks = std.mem.splitSequence(u8, out.items, "\x1b\\");
-    const first = chunks.next().?;
-    const first_header = "\x1b_Ga=T,t=d,f=100,q=2,i=12,c=7,r=3,C=1,m=1;";
-    try std.testing.expect(std.mem.startsWith(u8, first, first_header));
-    try std.testing.expectEqual(@as(usize, 4096), first.len - first_header.len);
-    try std.testing.expectEqualStrings("\x1b_Gm=0;YWFh", chunks.next().?);
-    try std.testing.expectEqualStrings("", chunks.next().?);
+    var chunk_index: usize = 0;
+    var saw_final = false;
+    while (chunks.next()) |chunk| {
+        if (chunk.len == 0) {
+            try std.testing.expect(saw_final);
+            try std.testing.expectEqual(@as(?[]const u8, null), chunks.next());
+            break;
+        }
+        try std.testing.expect(!saw_final);
+
+        const semi = std.mem.indexOfScalar(u8, chunk, ';') orelse return error.TestUnexpectedResult;
+        const header = chunk[0..semi];
+        const b64 = chunk[semi + 1 ..];
+        try std.testing.expect(b64.len > 0 and b64.len <= 4096);
+
+        if (chunk_index == 0) {
+            try std.testing.expectEqualStrings("\x1b_Ga=T,t=d,f=100,q=2,i=12,c=7,r=3,C=1,m=1", header);
+            try std.testing.expectEqual(@as(usize, 4096), b64.len);
+        } else if (chunk_index == 1) {
+            try std.testing.expectEqualStrings("\x1b_Gm=1", header);
+            try std.testing.expectEqual(@as(usize, 4096), b64.len);
+        } else {
+            try std.testing.expectEqualStrings("\x1b_Gm=0", header);
+            saw_final = true;
+        }
+
+        const decoded_len = try std.base64.standard.Decoder.calcSizeForSlice(b64);
+        const start = reassembled.items.len;
+        try reassembled.resize(allocator, start + decoded_len);
+        try std.base64.standard.Decoder.decode(reassembled.items[start..], b64);
+        chunk_index += 1;
+    }
+
+    try std.testing.expect(saw_final);
+    try std.testing.expectEqual(@as(usize, 3), chunk_index);
+    try std.testing.expectEqualSlices(u8, &payload, reassembled.items);
+}
+
+test "Kitty places existing images and deletes placements without freeing uploaded data" {
+    const allocator = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try appendDeletePlacement(&out, allocator, 42);
+    try appendPlace(&out, allocator, 42, .{ .cols = 10, .rows = 4 });
+    try appendDelete(&out, allocator, 42);
+    try std.testing.expectEqualStrings(
+        "\x1b_Ga=d,d=i,i=42,q=2\x1b\\\x1b_Ga=p,q=2,i=42,c=10,r=4,C=1\x1b\\\x1b_Ga=d,d=I,i=42,q=2\x1b\\",
+        out.items,
+    );
 }

@@ -9853,8 +9853,7 @@ test "Runtime pins inline selection note while turn worker is busy without dispa
             }
             const last_msg = request.messages[request.messages.len - 1];
             if (last_msg.role == .user and
-                std.mem.indexOf(u8, last_msg.content, "Regarding \"") != null and
-                std.mem.indexOf(u8, last_msg.content, "check fsync ordering") != null)
+                std.mem.eql(u8, last_msg.content, "Regarding \"records the command\":\ncheck fsync ordering"))
             {
                 self.saw_review_prompt.store(true, .release);
             } else {
@@ -10012,9 +10011,11 @@ test "AttachedRuntime pins inline annotations while busy or idle and submits for
             }
             const last_msg = request.messages[request.messages.len - 1];
             if (last_msg.role == .user and
-                std.mem.indexOf(u8, last_msg.content, "Regarding \"") != null and
-                std.mem.indexOf(u8, last_msg.content, "verify retry cap") != null and
-                std.mem.indexOf(u8, last_msg.content, "also check timeout") != null)
+                std.mem.eql(
+                    u8,
+                    last_msg.content,
+                    "Regarding \"replays records\":\nverify retry cap\n\nRegarding \"before flushing\":\nalso check timeout",
+                ))
             {
                 self.saw_review_prompt.store(true, .release);
             } else {
@@ -10190,4 +10191,230 @@ test "AttachedRuntime pins inline annotations while busy or idle and submits for
     try std.testing.expectEqual(@as(usize, 3), fake.calls.load(.acquire));
     try std.testing.expect(fake.saw_review_prompt.load(.acquire));
     try std.testing.expect(!fake.saw_unexpected_message.load(.acquire));
+}
+
+test "Runtime preserves busy streaming selection across ZWJ emoji, combining mark, reflow, and appended block" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const GatedStreamingProvider = struct {
+        calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        phase1_sent: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release_phase2: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        phase2_sent: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release_finish: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        review_len: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        review_buf: [512]u8 = undefined,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            call_io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.calls.fetchAdd(1, .acq_rel);
+            if (idx == 0) {
+                const sink = request.stream_sink orelse return error.InvalidResponse;
+                _ = sink.emit(
+                    "Alpha branch: 👨‍👩‍👧 retry cafe\u{0301} before flush.\n\n" ++
+                        "Beta branch: 👨‍👩‍👧 retry cafe\u{0301} before replay.\n\n",
+                );
+                self.phase1_sent.store(true, .release);
+                while (!self.release_phase2.load(.acquire)) {
+                    call_io.sleep(.fromMilliseconds(2), .awake) catch {};
+                }
+                _ = sink.emit("Gamma block: trailing streamed update.\n\n");
+                self.phase2_sent.store(true, .release);
+                while (!self.release_finish.load(.acquire)) {
+                    call_io.sleep(.fromMilliseconds(2), .awake) catch {};
+                }
+                return .{
+                    .model = try alloc.dupe(u8, "gpt-6.2-sol"),
+                    .text = try alloc.dupe(
+                        u8,
+                        "Alpha branch: 👨‍👩‍👧 retry cafe\u{0301} before flush.\n\n" ++
+                            "Beta branch: 👨‍👩‍👧 retry cafe\u{0301} before replay.\n\n" ++
+                            "Gamma block: trailing streamed update.",
+                    ),
+                };
+            }
+            const last_msg = request.messages[request.messages.len - 1];
+            if (last_msg.role == .user and last_msg.content.len <= self.review_buf.len) {
+                @memcpy(self.review_buf[0..last_msg.content.len], last_msg.content);
+                self.review_len.store(last_msg.content.len, .release);
+            }
+            return .{
+                .model = try alloc.dupe(u8, "gpt-6.2-sol"),
+                .text = try alloc.dupe(u8, "Updated beta branch."),
+            };
+        }
+
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var provider = GatedStreamingProvider{};
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(true);
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.model_name = "gpt-6.2-sol";
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    defer {
+        provider.release_phase2.store(true, .release);
+        provider.release_finish.store(true, .release);
+    }
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    const wide = app_mod.Window{ .rows = 20, .cols = 80 };
+    const narrow = app_mod.Window{ .rows = 20, .cols = 24 };
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider.chatProvider(),
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = wide,
+        .last_spinner_ms = 0,
+    };
+
+    _ = app.addPendingSlice("explain retry policy");
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    try std.testing.expect(worker.isBusy());
+
+    var waited: usize = 0;
+    while (waited < 3_000) : (waited += 2) {
+        _ = try runtime.handleEvent(.wake);
+        if (provider.phase1_sent.load(.acquire)) {
+            if (app.copyLatest()) |latest| {
+                if (std.mem.indexOf(u8, latest, "Beta branch:") != null) break;
+            }
+        }
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expect(worker.isBusy());
+    _ = try screen.renderFrame(&app, wide);
+
+    var alpha_row: ?usize = null;
+    var beta_row: ?usize = null;
+    for (0..wide.rows) |r| {
+        const plain = try codeshape_mod.stripAnsi(allocator, app.rowText(wide, r));
+        defer allocator.free(plain);
+        if (std.mem.eql(u8, plain, "Alpha branch: 👨‍👩‍👧 retry cafe\u{0301} before flush.")) {
+            alpha_row = r;
+        } else if (std.mem.eql(u8, plain, "Beta branch: 👨‍👩‍👧 retry cafe\u{0301} before replay.")) {
+            beta_row = r;
+        }
+    }
+    try std.testing.expect(alpha_row != null);
+    try std.testing.expect(beta_row != null);
+    try std.testing.expect(beta_row.? > alpha_row.?);
+
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = beta_row.?, .col = 16 } })).dirty);
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .drag, .row = beta_row.?, .col = 25 } })).dirty);
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .release, .row = beta_row.?, .col = 25 } })).dirty);
+    try std.testing.expect(app.hasSelection());
+
+    try std.testing.expect((try runtime.handleEvent(.{ .resized = narrow })).dirty);
+    _ = try screen.renderFrame(&app, narrow);
+    try std.testing.expect(app.hasSelection());
+
+    var beta_retry_row_idx: ?usize = null;
+    for (app.rendered_rows.items, 0..) |rendered, idx| {
+        if (std.mem.eql(u8, rendered.plain, "Beta branch: 👨‍👩‍👧 retry")) {
+            beta_retry_row_idx = idx;
+            break;
+        }
+    }
+    try std.testing.expect(beta_retry_row_idx != null);
+    const cafe_row_idx = beta_retry_row_idx.? + 1;
+    try std.testing.expect(cafe_row_idx < app.rendered_rows.items.len);
+    const cafe_row_trimmed = std.mem.trim(u8, app.rendered_rows.items[cafe_row_idx].plain, " ");
+    try std.testing.expect(std.mem.startsWith(u8, cafe_row_trimmed, "cafe\u{0301}"));
+
+    provider.release_phase2.store(true, .release);
+    waited = 0;
+    while (waited < 3_000) : (waited += 2) {
+        _ = try runtime.handleEvent(.wake);
+        if (provider.phase2_sent.load(.acquire)) {
+            if (app.copyLatest()) |latest| {
+                if (std.mem.indexOf(u8, latest, "Gamma block:") != null) break;
+            }
+        }
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expect(worker.isBusy());
+    _ = try screen.renderFrame(&app, narrow);
+    try std.testing.expect(app.hasSelection());
+
+    _ = app.addPendingSlice("use exponential backoff");
+    const pin_outcome = try runtime.handleEvent(.submit);
+    try std.testing.expect(pin_outcome.dirty and !pin_outcome.quit);
+    try std.testing.expect(!app.hasSelection());
+    try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
+    try std.testing.expectEqualStrings("", app.pendingText());
+    try std.testing.expect(worker.isBusy());
+    try std.testing.expectEqual(@as(usize, 1), provider.calls.load(.acquire));
+
+    _ = try screen.renderFrame(&app, narrow);
+    var pinned_beta_retry_idx: ?usize = null;
+    for (app.rendered_rows.items, 0..) |rendered, idx| {
+        if (std.mem.eql(u8, rendered.plain, "Beta branch: 👨‍👩‍👧 retry")) {
+            pinned_beta_retry_idx = idx;
+            break;
+        }
+    }
+    try std.testing.expect(pinned_beta_retry_idx != null);
+    for (app.rendered_rows.items[0..pinned_beta_retry_idx.?]) |rendered| {
+        try std.testing.expect(std.mem.indexOf(u8, rendered.text, annotations_mod.pending_annotation_bg) == null);
+    }
+    try std.testing.expect(
+        std.mem.indexOf(u8, app.rendered_rows.items[pinned_beta_retry_idx.?].text, annotations_mod.pending_annotation_bg ++ "retry") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, app.rendered_rows.items[pinned_beta_retry_idx.? + 1].text, annotations_mod.pending_annotation_bg ++ "cafe\u{0301}") != null,
+    );
+
+    provider.release_finish.store(true, .release);
+    waited = 0;
+    while (worker.isBusy() and waited < 3_000) : (waited += 2) {
+        _ = try runtime.handleEvent(.wake);
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expect(!worker.isBusy());
+    _ = try runtime.handleEvent(.wake);
+    try std.testing.expectEqual(@as(usize, 1), provider.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
+
+    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
+    waited = 0;
+    while (worker.isBusy() and waited < 3_000) : (waited += 2) {
+        _ = try runtime.handleEvent(.wake);
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expect(!worker.isBusy());
+    _ = try runtime.handleEvent(.wake);
+    try std.testing.expectEqual(@as(usize, 2), provider.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), app.pendingAnnotationCount());
+
+    const review_len = provider.review_len.load(.acquire);
+    const captured_review = provider.review_buf[0..review_len];
+    const expected_review =
+        "Regarding \"retry cafe\u{0301}\" (in \"Beta branch: 👨‍👩‍👧 retry cafe\u{0301} before replay.\"):\n" ++
+        "use exponential backoff";
+    try std.testing.expectEqualStrings(expected_review, captured_review);
+    try std.testing.expect(std.mem.indexOf(u8, captured_review, "Alpha branch") == null);
+    try std.testing.expect(std.mem.indexOf(u8, captured_review, "before flush") == null);
 }
