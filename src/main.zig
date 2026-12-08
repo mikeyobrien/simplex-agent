@@ -2488,6 +2488,7 @@ fn runAssistantWebUrlCommand(
     assistant_dir_path: []const u8,
     socket_path: []const u8,
     json_output: bool,
+    tailscale_only: bool,
 ) !u8 {
     var web_url = web_server_mod.readDaemonWebUrl(allocator, io, assistant_dir_path) catch null;
     if (web_url == null) {
@@ -2548,17 +2549,47 @@ fn runAssistantWebUrlCommand(
         allocator.free(pairing_url);
     }
 
+    var tailscale_url: ?[]u8 = null;
+    defer if (tailscale_url) |u| allocator.free(u);
+    if (tailscale_only) {
+        if (web_server_mod.parsePortFromWebUrl(bound_url)) |local_port| {
+            tailscale_url = web_server_mod.detectTailscaleServeUrl(allocator, io, local_port);
+        }
+        if (tailscale_url == null) {
+            return writeAssistantControlClientError(
+                allocator,
+                io,
+                json_output,
+                "tailscale_serve_unavailable",
+                "No Tailscale Serve HTTPS route was detected for the running assistant web bridge.",
+            );
+        }
+    }
+
     if (json_output) {
-        const line = try stdio_rpc_mod.encodeJsonLine(allocator, .{
-            .ok = true,
-            .op = "web-url",
-            .web_url = bound_url,
-            .pairing_url = pairing_url,
-        });
+        const line = if (tailscale_url) |ts_url|
+            try stdio_rpc_mod.encodeJsonLine(allocator, .{
+                .ok = true,
+                .op = "web-url",
+                .web_url = bound_url,
+                .pairing_url = pairing_url,
+                .tailscale_url = ts_url,
+            })
+        else
+            try stdio_rpc_mod.encodeJsonLine(allocator, .{
+                .ok = true,
+                .op = "web-url",
+                .web_url = bound_url,
+                .pairing_url = pairing_url,
+            });
         defer {
             std.crypto.secureZero(u8, line);
             allocator.free(line);
         }
+        try cli_mod.writeStdout(io, line);
+    } else if (tailscale_url) |ts_url| {
+        const line = try std.fmt.allocPrint(allocator, "{s}\n", .{ts_url});
+        defer allocator.free(line);
         try cli_mod.writeStdout(io, line);
     } else {
         const line = try std.fmt.allocPrint(allocator, "{s}\n", .{pairing_url});
@@ -2757,7 +2788,7 @@ fn runAssistantControlCommand(
     defer allocator.free(socket_path);
 
     if (flags.action == .web_url) {
-        return runAssistantWebUrlCommand(allocator, io, environ_map, global_dir, assistant_dir_path, socket_path, flags.json);
+        return runAssistantWebUrlCommand(allocator, io, environ_map, global_dir, assistant_dir_path, socket_path, flags.json, flags.tailscale);
     }
     if (flags.action == .upgrade) {
         return runAssistantUpgradeCommand(allocator, io, socket_path, flags);
@@ -3319,6 +3350,7 @@ fn runAssistantDaemonCommand(
     const web_enabled = flags.web or configured_web.enabled;
     const web_bind = flags.web_bind orelse configured_web.bind;
     const web_port = flags.web_port orelse configured_web.port;
+    const web_allow_tailscale = flags.web_tailscale_auth or configured_web.allow_tailscale;
 
     var web_server: ?*web_server_mod.WebServer = null;
     var remove_daemon_json_on_defer = true;
@@ -3349,6 +3381,8 @@ fn runAssistantDaemonCommand(
             .bind = web_bind,
             .port = web_port,
             .token = resolved_token,
+            .allow_tailscale = web_allow_tailscale,
+            .tailscale_allowed_users = configured_web.tailscale_allowed_users,
         });
     }
 
@@ -3429,6 +3463,7 @@ fn runAssistantDaemonCommand(
             .web = flags.web,
             .web_bind = flags.web_bind,
             .web_port = spawn_web_port,
+            .web_tailscale_auth = flags.web_tailscale_auth,
         }) catch |err| {
             std.log.err("failed to spawn upgraded daemon {s}: {s}", .{ target_bin, @errorName(err) });
             if (workers_timed_out) std.process.exit(1);
@@ -4551,6 +4586,7 @@ fn runAttachedAssistantTui(
             .web = chat_flags.web,
             .web_bind = chat_flags.web_bind,
             .web_port = chat_flags.web_port,
+            .web_tailscale_auth = chat_flags.web_tailscale_auth,
         }) catch |err| {
             try printStderr(io, "Could not connect to or start Assistant daemon at {s}: {s}\n", .{ sock_path, @errorName(err) });
             return 1;

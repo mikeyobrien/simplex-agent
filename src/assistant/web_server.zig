@@ -44,11 +44,29 @@ const asset_app_js = @embedFile("web_assets/app.js");
 const asset_manifest = @embedFile("web_assets/manifest.webmanifest");
 const asset_sw_js = @embedFile("web_assets/sw.js");
 const asset_icon_svg = @embedFile("web_assets/icon.svg");
+const asset_icon_192_png = @embedFile("web_assets/icon-192.png");
+const asset_icon_512_png = @embedFile("web_assets/icon-512.png");
+const asset_icon_maskable_512_png = @embedFile("web_assets/icon-maskable-512.png");
+
+pub const tailscale_whois_cache_max_entries: usize = 32;
+pub const default_tailscale_whois_cache_ttl_ms: i64 = 30_000;
+
+pub const TailscaleWhoisFn = *const fn (
+    ctx: ?*anyopaque,
+    allocator: Allocator,
+    io: Io,
+    client_ip: []const u8,
+) ?[]u8;
 
 pub const Options = struct {
     bind: []const u8 = "127.0.0.1",
     port: u16 = 8420,
     token: []const u8,
+    allow_tailscale: bool = false,
+    tailscale_allowed_users: []const []const u8 = &.{},
+    tailscale_whois_fn: ?TailscaleWhoisFn = null,
+    tailscale_whois_ctx: ?*anyopaque = null,
+    tailscale_whois_cache_ttl_ms: i64 = default_tailscale_whois_cache_ttl_ms,
 };
 
 pub fn webTokenPathForDir(allocator: Allocator, assistant_dir_path: []const u8) Allocator.Error![]u8 {
@@ -196,10 +214,36 @@ fn writeFileAbsoluteOwnerOnly(io: Io, path: []const u8, data: []const u8) !void 
     }
 }
 
-const AuthState = enum {
+const AuthKind = enum {
     none,
     bearer,
     cookie,
+    tailscale,
+};
+
+const AuthResult = struct {
+    kind: AuthKind = .none,
+    login_buf: [256]u8 = undefined,
+    login_len: usize = 0,
+
+    fn login(self: *const AuthResult) ?[]const u8 {
+        if (self.login_len == 0) return null;
+        return self.login_buf[0..self.login_len];
+    }
+
+    fn tailscale(verified_login: []const u8) AuthResult {
+        var res: AuthResult = .{ .kind = .tailscale };
+        const n = @min(verified_login.len, res.login_buf.len);
+        @memcpy(res.login_buf[0..n], verified_login[0..n]);
+        res.login_len = n;
+        return res;
+    }
+};
+
+const TailscaleWhoisCacheEntry = struct {
+    ip: []u8,
+    login: []u8,
+    expires_at_ms: i64,
 };
 
 const Header = struct {
@@ -336,6 +380,12 @@ pub const WebServer = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     stop_ws_close_code: std.atomic.Value(u16) = .init(1001),
     thread: ?std.Thread = null,
+    allow_tailscale: bool = false,
+    tailscale_allowed_users: [][]u8 = &.{},
+    tailscale_whois_fn: ?TailscaleWhoisFn = null,
+    tailscale_whois_ctx: ?*anyopaque = null,
+    tailscale_whois_cache_ttl_ms: i64 = default_tailscale_whois_cache_ttl_ms,
+    whois_cache: std.ArrayList(TailscaleWhoisCacheEntry) = .empty,
     conns: std.ArrayList(*ClientConn) = .empty,
     rate_limits: std.ArrayList(IpRateLimit) = .empty,
     next_ws_client_seq: u64 = 1,
@@ -373,6 +423,22 @@ pub const WebServer = struct {
         var token_hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(token_copy, &token_hash, .{});
 
+        var allowed_users_list: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (allowed_users_list.items) |u| allocator.free(u);
+            allowed_users_list.deinit(allocator);
+        }
+        for (opts.tailscale_allowed_users) |raw_user| {
+            const trimmed = std.mem.trim(u8, raw_user, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            try allowed_users_list.append(allocator, try allocator.dupe(u8, trimmed));
+        }
+        const owned_allowed_users = try allowed_users_list.toOwnedSlice(allocator);
+        errdefer {
+            for (owned_allowed_users) |u| allocator.free(u);
+            allocator.free(owned_allowed_users);
+        }
+
         const self = try allocator.create(WebServer);
         errdefer allocator.destroy(self);
 
@@ -386,6 +452,11 @@ pub const WebServer = struct {
             .token = token_copy,
             .token_hash = token_hash,
             .wake = WakePipe.init(),
+            .allow_tailscale = opts.allow_tailscale,
+            .tailscale_allowed_users = owned_allowed_users,
+            .tailscale_whois_fn = opts.tailscale_whois_fn,
+            .tailscale_whois_ctx = opts.tailscale_whois_ctx,
+            .tailscale_whois_cache_ttl_ms = opts.tailscale_whois_cache_ttl_ms,
         };
         errdefer self.wake.deinit();
 
@@ -424,6 +495,13 @@ pub const WebServer = struct {
         }
         self.conns.deinit(allocator);
         self.rate_limits.deinit(allocator);
+        for (self.whois_cache.items) |entry| {
+            allocator.free(entry.ip);
+            allocator.free(entry.login);
+        }
+        self.whois_cache.deinit(allocator);
+        for (self.tailscale_allowed_users) |u| allocator.free(u);
+        if (self.tailscale_allowed_users.len > 0) allocator.free(self.tailscale_allowed_users);
         self.wake.deinit();
         _ = std.c.close(self.listen_fd);
         std.crypto.secureZero(u8, self.token);
@@ -845,12 +923,12 @@ pub const WebServer = struct {
                 }
                 if (parseHttpHeadersOnly(conn.read_buf.items)) |hdr_req| {
                     if (std.mem.eql(u8, hdr_req.method, "POST") and std.mem.eql(u8, hdr_req.path, "/api/uploads")) {
-                        const auth = self.authenticateRequest(&hdr_req);
-                        if (auth == .none) {
+                        const auth = self.authenticateRequest(conn, &hdr_req, now);
+                        if (auth.kind == .none) {
                             self.sendSimpleJson(conn, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", null);
                             return;
                         }
-                        if (auth == .cookie and !checkCookieOrigin(&hdr_req)) {
+                        if ((auth.kind == .cookie or auth.kind == .tailscale) and !checkSameOrigin(&hdr_req, isLoopbackPeerIp(conn.peer_ip))) {
                             self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
                             return;
                         }
@@ -891,13 +969,15 @@ pub const WebServer = struct {
             return;
         }
 
+        const trust_forwarded = isLoopbackPeerIp(conn.peer_ip);
+
         if (std.mem.eql(u8, req.path, "/api/logout")) {
             if (!std.mem.eql(u8, req.method, "POST")) {
                 self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
                 return;
             }
-            const auth = self.authenticateRequest(req);
-            if (auth == .cookie and !checkCookieOrigin(req)) {
+            const auth = self.authenticateRequest(conn, req, now);
+            if ((auth.kind == .cookie or auth.kind == .tailscale) and !checkSameOrigin(req, trust_forwarded)) {
                 self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
                 return;
             }
@@ -920,11 +1000,24 @@ pub const WebServer = struct {
                 self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
                 return;
             }
-            const auth = self.authenticateRequest(req);
-            if (auth != .none) {
-                self.sendSimpleJson(conn, 200, "OK", "{\"authenticated\":true}", null);
-            } else {
-                self.sendSimpleJson(conn, 401, "Unauthorized", "{\"authenticated\":false}", null);
+            const auth = self.authenticateRequest(conn, req, now);
+            switch (auth.kind) {
+                .none => self.sendSimpleJson(conn, 401, "Unauthorized", "{\"authenticated\":false}", null),
+                .bearer => self.sendSimpleJson(conn, 200, "OK", "{\"authenticated\":true,\"method\":\"bearer\"}", null),
+                .cookie => self.sendSimpleJson(conn, 200, "OK", "{\"authenticated\":true,\"method\":\"cookie\"}", null),
+                .tailscale => {
+                    var json_out: std.Io.Writer.Allocating = .init(self.allocator);
+                    defer json_out.deinit();
+                    std.json.Stringify.value(.{
+                        .authenticated = true,
+                        .method = "tailscale",
+                        .user = auth.login() orelse "",
+                    }, .{}, &json_out.writer) catch {
+                        self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                        return;
+                    };
+                    self.sendSimpleJson(conn, 200, "OK", json_out.written(), null);
+                },
             }
             return;
         }
@@ -934,12 +1027,12 @@ pub const WebServer = struct {
                 self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
                 return;
             }
-            const auth = self.authenticateRequest(req);
-            if (auth == .none) {
+            const auth = self.authenticateRequest(conn, req, now);
+            if (auth.kind == .none) {
                 self.sendSimpleJson(conn, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", null);
                 return;
             }
-            if (auth == .cookie and !checkCookieOrigin(req)) {
+            if ((auth.kind == .cookie or auth.kind == .tailscale) and !checkSameOrigin(req, trust_forwarded)) {
                 self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
                 return;
             }
@@ -948,12 +1041,13 @@ pub const WebServer = struct {
         }
 
         if (std.mem.startsWith(u8, req.path, "/api/")) {
-            const auth = self.authenticateRequest(req);
-            if (auth == .none) {
+            const auth = self.authenticateRequest(conn, req, now);
+            if (auth.kind == .none) {
                 self.sendSimpleJson(conn, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", null);
                 return;
             }
-            if (std.mem.eql(u8, req.method, "POST") and auth == .cookie and !checkCookieOrigin(req)) {
+            const is_mutating = !std.mem.eql(u8, req.method, "GET") and !std.mem.eql(u8, req.method, "HEAD");
+            if (is_mutating and (auth.kind == .cookie or auth.kind == .tailscale) and !checkSameOrigin(req, trust_forwarded)) {
                 self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
                 return;
             }
@@ -1907,20 +2001,140 @@ pub const WebServer = struct {
         return std.crypto.timing_safe.eql([32]u8, self.token_hash, cand_hash);
     }
 
-    fn authenticateRequest(self: *const WebServer, req: *const HttpRequest) AuthState {
+    fn authenticateRequest(self: *WebServer, conn: *const ClientConn, req: *const HttpRequest, now: i64) AuthResult {
         if (req.getHeader("Authorization")) |auth_hdr| {
             const trimmed = std.mem.trim(u8, auth_hdr, " \t");
             if (trimmed.len > 7 and std.ascii.eqlIgnoreCase(trimmed[0..7], "Bearer ")) {
                 const token = std.mem.trim(u8, trimmed[7..], " \t");
-                if (self.tokenMatches(token)) return .bearer;
+                if (self.tokenMatches(token)) return .{ .kind = .bearer };
             }
         }
         if (req.getHeader("Cookie")) |cookie_hdr| {
             if (extractCookieValue(cookie_hdr, "simplex_session")) |cookie_tok| {
-                if (self.tokenMatches(cookie_tok)) return .cookie;
+                if (self.tokenMatches(cookie_tok)) return .{ .kind = .cookie };
             }
         }
-        return .none;
+        if (self.authenticateTailscaleRequest(conn, req, now)) |ts_auth| {
+            return ts_auth;
+        }
+        return .{ .kind = .none };
+    }
+
+    fn authenticateTailscaleRequest(
+        self: *WebServer,
+        conn: *const ClientConn,
+        req: *const HttpRequest,
+        now: i64,
+    ) ?AuthResult {
+        if (!self.allow_tailscale) return null;
+
+        if (req.getHeader("Tailscale-Funnel-Request") != null) return null;
+
+        if (!isLoopbackPeerIp(conn.peer_ip)) return null;
+
+        if (!isForwardedHttps(req)) return null;
+        const header_login = blk: {
+            const raw = req.getHeader("Tailscale-User-Login") orelse return null;
+            const trimmed = std.mem.trim(u8, raw, " \t");
+            if (trimmed.len == 0 or trimmed.len > 256) return null;
+            break :blk trimmed;
+        };
+        const xff = req.getHeader("X-Forwarded-For") orelse return null;
+        const client_ip = parseForwardedClientIp(xff) orelse return null;
+
+        var login_buf: [256]u8 = undefined;
+        const verified_login = self.resolveTailscaleWhoisLogin(client_ip, now, &login_buf) orelse return null;
+        if (verified_login.len == 0) return null;
+        if (!std.ascii.eqlIgnoreCase(verified_login, header_login)) return null;
+
+        if (self.tailscale_allowed_users.len > 0) {
+            var allowed = false;
+            for (self.tailscale_allowed_users) |entry| {
+                if (std.ascii.eqlIgnoreCase(verified_login, entry)) {
+                    allowed = true;
+                    break;
+                }
+            }
+            if (!allowed) return null;
+        } else if (std.ascii.eqlIgnoreCase(verified_login, "tagged-devices")) {
+            return null;
+        }
+
+        return AuthResult.tailscale(verified_login);
+    }
+
+    fn resolveTailscaleWhoisLogin(
+        self: *WebServer,
+        client_ip: []const u8,
+        now: i64,
+        out_buf: *[256]u8,
+    ) ?[]const u8 {
+        for (self.whois_cache.items) |entry| {
+            if (now < entry.expires_at_ms and std.mem.eql(u8, entry.ip, client_ip)) {
+                if (entry.login.len == 0 or entry.login.len > out_buf.len) return null;
+                @memcpy(out_buf[0..entry.login.len], entry.login);
+                return out_buf[0..entry.login.len];
+            }
+        }
+
+        const resolved_opt = if (self.tailscale_whois_fn) |hook|
+            hook(self.tailscale_whois_ctx, self.allocator, self.io, client_ip)
+        else
+            defaultTailscaleWhois(self.allocator, self.io, client_ip);
+
+        const resolved = resolved_opt orelse return null;
+        defer self.allocator.free(resolved);
+
+        const trimmed = std.mem.trim(u8, resolved, " \t\r\n");
+        if (trimmed.len == 0 or trimmed.len > out_buf.len) return null;
+
+        if (self.tailscale_whois_cache_ttl_ms > 0) {
+            self.putTailscaleWhoisCache(client_ip, trimmed, now + self.tailscale_whois_cache_ttl_ms);
+        }
+
+        @memcpy(out_buf[0..trimmed.len], trimmed);
+        return out_buf[0..trimmed.len];
+    }
+
+    fn putTailscaleWhoisCache(self: *WebServer, client_ip: []const u8, login: []const u8, expires_at_ms: i64) void {
+        for (self.whois_cache.items) |*entry| {
+            if (std.mem.eql(u8, entry.ip, client_ip)) {
+                const login_copy = self.allocator.dupe(u8, login) catch return;
+                self.allocator.free(entry.login);
+                entry.login = login_copy;
+                entry.expires_at_ms = expires_at_ms;
+                return;
+            }
+        }
+        const ip_copy = self.allocator.dupe(u8, client_ip) catch return;
+        const login_copy = self.allocator.dupe(u8, login) catch {
+            self.allocator.free(ip_copy);
+            return;
+        };
+        if (self.whois_cache.items.len >= tailscale_whois_cache_max_entries) {
+            var oldest_idx: usize = 0;
+            for (self.whois_cache.items, 0..) |entry, idx| {
+                if (entry.expires_at_ms < self.whois_cache.items[oldest_idx].expires_at_ms) {
+                    oldest_idx = idx;
+                }
+            }
+            self.allocator.free(self.whois_cache.items[oldest_idx].ip);
+            self.allocator.free(self.whois_cache.items[oldest_idx].login);
+            self.whois_cache.items[oldest_idx] = .{
+                .ip = ip_copy,
+                .login = login_copy,
+                .expires_at_ms = expires_at_ms,
+            };
+            return;
+        }
+        self.whois_cache.append(self.allocator, .{
+            .ip = ip_copy,
+            .login = login_copy,
+            .expires_at_ms = expires_at_ms,
+        }) catch {
+            self.allocator.free(ip_copy);
+            self.allocator.free(login_copy);
+        };
     }
 
     fn checkRateLimited(self: *WebServer, ip: [16]u8, now: i64) ?u64 {
@@ -1995,6 +2209,9 @@ fn matchStaticAsset(path: []const u8) ?StaticAsset {
     if (std.mem.eql(u8, path, "/manifest.webmanifest")) return .{ .content_type = "application/manifest+json", .body = asset_manifest };
     if (std.mem.eql(u8, path, "/sw.js")) return .{ .content_type = "application/javascript; charset=utf-8", .body = asset_sw_js };
     if (std.mem.eql(u8, path, "/icon.svg")) return .{ .content_type = "image/svg+xml", .body = asset_icon_svg };
+    if (std.mem.eql(u8, path, "/icon-192.png")) return .{ .content_type = "image/png", .body = asset_icon_192_png };
+    if (std.mem.eql(u8, path, "/icon-512.png")) return .{ .content_type = "image/png", .body = asset_icon_512_png };
+    if (std.mem.eql(u8, path, "/icon-maskable-512.png")) return .{ .content_type = "image/png", .body = asset_icon_maskable_512_png };
     return null;
 }
 
@@ -2217,6 +2434,7 @@ const Authority = struct {
 fn parseAuthority(raw: []const u8) ?Authority {
     const trimmed = std.mem.trim(u8, raw, " \t");
     if (trimmed.len == 0) return null;
+    if (std.mem.indexOfAny(u8, trimmed, "@ \t\r\n") != null) return null;
     if (trimmed[0] == '[') {
         const close_bracket = std.mem.indexOfScalar(u8, trimmed, ']') orelse return null;
         const host = trimmed[0 .. close_bracket + 1];
@@ -2235,33 +2453,197 @@ fn parseAuthority(raw: []const u8) ?Authority {
     return .{ .host = trimmed, .port = null };
 }
 
-fn checkCookieOrigin(req: *const HttpRequest) bool {
+fn firstForwardedValue(raw: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, raw, ',');
+    const first = std.mem.trim(u8, it.next() orelse "", " \t");
+    if (first.len == 0) return null;
+    return first;
+}
+
+fn checkSameOrigin(req: *const HttpRequest, trust_forwarded: bool) bool {
     const origin_hdr = req.getHeader("Origin") orelse return true;
-    const host_hdr = req.getHeader("Host") orelse return false;
 
     const origin = std.mem.trim(u8, origin_hdr, " \t");
     var origin_default_port: u16 = 80;
+    var origin_is_https = false;
     var after_scheme: []const u8 = undefined;
     if (std.ascii.startsWithIgnoreCase(origin, "http://")) {
         origin_default_port = 80;
+        origin_is_https = false;
         after_scheme = origin["http://".len..];
     } else if (std.ascii.startsWithIgnoreCase(origin, "https://")) {
         origin_default_port = 443;
+        origin_is_https = true;
         after_scheme = origin["https://".len..];
     } else {
         return false;
     }
 
+    const forwarded_https = trust_forwarded and isForwardedHttps(req);
+    if (forwarded_https and !origin_is_https) return false;
+
+    const target_host_hdr = blk: {
+        if (trust_forwarded) {
+            if (req.getHeader("X-Forwarded-Host")) |xfh| {
+                if (firstForwardedValue(xfh)) |first| break :blk first;
+            }
+        }
+        break :blk req.getHeader("Host") orelse return false;
+    };
+
     const slash = std.mem.indexOfScalar(u8, after_scheme, '/') orelse after_scheme.len;
     const origin_auth = parseAuthority(after_scheme[0..slash]) orelse return false;
-    const host_auth = parseAuthority(host_hdr) orelse return false;
+    const host_auth = parseAuthority(target_host_hdr) orelse return false;
 
     if (!std.ascii.eqlIgnoreCase(origin_auth.host, host_auth.host)) return false;
 
-    const req_default_port: u16 = if (isForwardedHttps(req)) 443 else 80;
+    const req_default_port: u16 = if (forwarded_https) 443 else 80;
     const origin_port = origin_auth.port orelse origin_default_port;
     const host_port = host_auth.port orelse req_default_port;
     return origin_port == host_port;
+}
+
+pub fn isLoopbackPeerIp(ip: [16]u8) bool {
+    const ipv4_mapped_prefix = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+    if (std.mem.eql(u8, ip[0..12], &ipv4_mapped_prefix)) {
+        return ip[12] == 127;
+    }
+    const ipv6_loopback = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    return std.mem.eql(u8, &ip, &ipv6_loopback);
+}
+
+pub fn parseForwardedClientIp(xff: []const u8) ?[]const u8 {
+    const first = firstForwardedValue(xff) orelse return null;
+    const unwrapped = if (first.len >= 2 and first[0] == '[' and first[first.len - 1] == ']')
+        first[1 .. first.len - 1]
+    else
+        first;
+    if (unwrapped.len == 0) return null;
+    _ = std.Io.net.IpAddress.parse(unwrapped, 0) catch return null;
+    return unwrapped;
+}
+
+fn tailscaleCliCandidates() []const []const u8 {
+    if (builtin.os.tag.isDarwin()) {
+        return &.{
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            "tailscale",
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+        };
+    }
+    return &.{
+        "tailscale",
+        "/usr/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    };
+}
+
+fn runTailscaleCli(allocator: Allocator, io: Io, subargs: []const []const u8) ?[]u8 {
+    var argv_buf: [8][]const u8 = undefined;
+    if (subargs.len + 1 > argv_buf.len) return null;
+    for (subargs, 0..) |arg, idx| {
+        argv_buf[idx + 1] = arg;
+    }
+    for (tailscaleCliCandidates()) |bin| {
+        argv_buf[0] = bin;
+        const result = std.process.run(allocator, io, .{
+            .argv = argv_buf[0 .. subargs.len + 1],
+            .stdout_limit = .limited(256 * 1024),
+            .stderr_limit = .limited(16 * 1024),
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } },
+        }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return null,
+        };
+        allocator.free(result.stderr);
+        if (result.term != .exited or result.term.exited != 0) {
+            allocator.free(result.stdout);
+            return null;
+        }
+        return result.stdout;
+    }
+    return null;
+}
+
+pub fn parseTailscaleWhoisLogin(allocator: Allocator, json_bytes: []const u8) ?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const profile = parsed.value.object.get("UserProfile") orelse return null;
+    if (profile != .object) return null;
+    const login_val = profile.object.get("LoginName") orelse return null;
+    if (login_val != .string) return null;
+    const trimmed = std.mem.trim(u8, login_val.string, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return allocator.dupe(u8, trimmed) catch null;
+}
+
+fn defaultTailscaleWhois(allocator: Allocator, io: Io, client_ip: []const u8) ?[]u8 {
+    _ = std.Io.net.IpAddress.parse(client_ip, 0) catch return null;
+    const stdout = runTailscaleCli(allocator, io, &.{ "whois", "--json", client_ip }) orelse return null;
+    defer allocator.free(stdout);
+    return parseTailscaleWhoisLogin(allocator, stdout);
+}
+
+pub fn parsePortFromWebUrl(url: []const u8) ?u16 {
+    const trimmed = std.mem.trim(u8, url, " \t\r\n");
+    const after_scheme = if (std.ascii.startsWithIgnoreCase(trimmed, "http://"))
+        trimmed["http://".len..]
+    else if (std.ascii.startsWithIgnoreCase(trimmed, "https://"))
+        trimmed["https://".len..]
+    else
+        return null;
+    const slash = std.mem.indexOfScalar(u8, after_scheme, '/') orelse after_scheme.len;
+    const auth = parseAuthority(after_scheme[0..slash]) orelse return null;
+    return auth.port;
+}
+
+pub fn parseTailscaleServeUrl(allocator: Allocator, json_bytes: []const u8, local_port: u16) ?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const web_val = parsed.value.object.get("Web") orelse return null;
+    if (web_val != .object) return null;
+
+    var port_suffix_buf: [16]u8 = undefined;
+    const port_suffix = std.fmt.bufPrint(&port_suffix_buf, ":{d}", .{local_port}) catch return null;
+
+    var web_it = web_val.object.iterator();
+    while (web_it.next()) |host_entry| {
+        const host_port = host_entry.key_ptr.*;
+        if (host_entry.value_ptr.* != .object) continue;
+        const handlers = host_entry.value_ptr.object.get("Handlers") orelse continue;
+        if (handlers != .object) continue;
+
+        var h_it = handlers.object.iterator();
+        while (h_it.next()) |handler_entry| {
+            const mount_path = handler_entry.key_ptr.*;
+            if (handler_entry.value_ptr.* != .object) continue;
+            const proxy_val = handler_entry.value_ptr.object.get("Proxy") orelse continue;
+            if (proxy_val != .string) continue;
+            const proxy = std.mem.trimEnd(u8, std.mem.trim(u8, proxy_val.string, " \t"), "/");
+            const matches_target = std.mem.endsWith(u8, proxy, port_suffix) and
+                (std.mem.indexOf(u8, proxy, "127.0.0.1") != null or
+                    std.mem.indexOf(u8, proxy, "localhost") != null or
+                    std.mem.indexOf(u8, proxy, "[::1]") != null);
+            if (!matches_target) continue;
+
+            const auth = parseAuthority(host_port) orelse continue;
+            const clean_mount = if (std.mem.eql(u8, mount_path, "/")) "" else mount_path;
+            if (auth.port == null or auth.port.? == 443) {
+                return std.fmt.allocPrint(allocator, "https://{s}{s}", .{ auth.host, clean_mount }) catch null;
+            }
+            return std.fmt.allocPrint(allocator, "https://{s}:{d}{s}", .{ auth.host, auth.port.?, clean_mount }) catch null;
+        }
+    }
+    return null;
+}
+
+pub fn detectTailscaleServeUrl(allocator: Allocator, io: Io, local_port: u16) ?[]u8 {
+    const stdout = runTailscaleCli(allocator, io, &.{ "serve", "status", "--json" }) orelse return null;
+    defer allocator.free(stdout);
+    return parseTailscaleServeUrl(allocator, stdout, local_port);
 }
 
 fn headerContainsToken(header_val: []const u8, token: []const u8) bool {
@@ -3532,4 +3914,397 @@ test "web server delivers daemon_restarting and WS 1012 close frame on upgrade a
         const snap_epoch = parsed.value.object.get("daemon").?.object.get("epoch").?.integer;
         try std.testing.expectEqual(new_epoch, snap_epoch);
     }
+}
+
+test "tailscale serve identity auth enforces opt-in, whois match, funnel rejection, allowlist, and CSWSH" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const FakeWhois = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+
+        fn lookup(ctx_opt: ?*anyopaque, alloc: Allocator, _: Io, client_ip: []const u8) ?[]u8 {
+            if (ctx_opt) |ctx| {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                _ = self.calls.fetchAdd(1, .monotonic);
+            }
+            if (std.mem.eql(u8, client_ip, "100.95.165.6")) {
+                return alloc.dupe(u8, "alice@example.com") catch null;
+            }
+            if (std.mem.eql(u8, client_ip, "100.95.165.7")) {
+                return alloc.dupe(u8, "bob@example.com") catch null;
+            }
+            if (std.mem.eql(u8, client_ip, "100.95.165.8")) {
+                return alloc.dupe(u8, "tagged-devices") catch null;
+            }
+            return null;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+    const ctrl = runner.controlServer().?;
+    const token = "tailscale-test-token-0123456789abcdef";
+
+    {
+        var whois = FakeWhois{};
+        const web = try WebServer.start(allocator, io, ctrl, .{
+            .bind = "127.0.0.1",
+            .port = 0,
+            .token = token,
+            .tailscale_whois_fn = FakeWhois.lookup,
+            .tailscale_whois_ctx = &whois,
+        });
+        defer web.stop();
+        const port = web.boundPort();
+
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: host.ts.net:8420\r\nX-Forwarded-For: 100.95.165.6\r\nTailscale-User-Login: alice@example.com\r\n\r\n",
+            .{port},
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+        try std.testing.expectEqual(@as(usize, 0), whois.calls.load(.monotonic));
+    }
+
+    {
+        var whois = FakeWhois{};
+        const web = try WebServer.start(allocator, io, ctrl, .{
+            .bind = "127.0.0.1",
+            .port = 0,
+            .token = token,
+            .allow_tailscale = true,
+            .tailscale_whois_fn = FakeWhois.lookup,
+            .tailscale_whois_ctx = &whois,
+        });
+        defer web.stop();
+        const port = web.boundPort();
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: host.ts.net:8420\r\nX-Forwarded-For: 100.95.165.6\r\nTailscale-User-Login: Alice@Example.com\r\n\r\n",
+                .{port},
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+            defer parsed.deinit();
+            try std.testing.expect(parsed.value.object.get("authenticated").?.bool);
+            try std.testing.expectEqualStrings("tailscale", parsed.value.object.get("method").?.string);
+            try std.testing.expectEqualStrings("alice@example.com", parsed.value.object.get("user").?.string);
+            try std.testing.expectEqual(@as(usize, 1), whois.calls.load(.monotonic));
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: host.ts.net:8420\r\nX-Forwarded-For: 100.95.165.6\r\nTailscale-User-Login: alice@example.com\r\n\r\n",
+                .{port},
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            try std.testing.expectEqual(@as(usize, 1), whois.calls.load(.monotonic));
+        }
+
+        {
+            const ts_ws_hdrs =
+                "X-Forwarded-Proto: https\r\n" ++
+                "X-Forwarded-Host: host.ts.net:8420\r\n" ++
+                "X-Forwarded-For: 100.95.165.6\r\n" ++
+                "Tailscale-User-Login: alice@example.com\r\n" ++
+                "Origin: https://host.ts.net:8420\r\n";
+            var ws_client = try TestWsClient.connect(allocator, io, port, ts_ws_hdrs);
+            defer ws_client.close();
+            const snap = try ws_client.readUntilEventType("snapshot", 4);
+            defer allocator.free(snap);
+            try std.testing.expect(std.mem.indexOf(u8, snap, "\"type\":\"snapshot\"") != null);
+        }
+
+        {
+            const body = "{\"id\":\"dlg_missing\",\"answer\":\"yes\"}";
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "POST /api/approve HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: host.ts.net:8420\r\nX-Forwarded-For: 100.95.165.6\r\nTailscale-User-Login: alice@example.com\r\nOrigin: https://host.ts.net:8420\r\nContent-Length: {d}\r\n\r\n{s}",
+                .{ port, body.len, body },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expect(resp.status != 401 and resp.status != 403);
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: host.ts.net:8420\r\nX-Forwarded-For: 100.95.165.6\r\nTailscale-User-Login: bob@example.com\r\n\r\n",
+                .{port},
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: host.ts.net:8420\r\nX-Forwarded-For: 100.95.165.6\r\nTailscale-User-Login: alice@example.com\r\nTailscale-Funnel-Request: ?1\r\n\r\n",
+                .{port},
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.95.165.6\r\nTailscale-User-Login: alice@example.com\r\nTailscale-Funnel-Request: ?1\r\n\r\n",
+                .{ port, token },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"method\":\"bearer\"") != null);
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: http\r\nX-Forwarded-For: 100.95.165.6\r\nTailscale-User-Login: alice@example.com\r\n\r\n",
+                .{port},
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.95.165.8\r\nTailscale-User-Login: tagged-devices\r\n\r\n",
+                .{port},
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: host.ts.net:8420\r\nX-Forwarded-For: 100.95.165.6\r\nTailscale-User-Login: alice@example.com\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                .{port},
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 403), resp.status);
+        }
+
+        {
+            const body = "{\"id\":\"dlg_1\",\"answer\":\"yes\"}";
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "POST /api/approve HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: host.ts.net:8420\r\nX-Forwarded-For: 100.95.165.6\r\nTailscale-User-Login: alice@example.com\r\nOrigin: https://evil.example\r\nContent-Length: {d}\r\n\r\n{s}",
+                .{ port, body.len, body },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 403), resp.status);
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: host.ts.net:8420\r\nX-Forwarded-For: 100.95.165.6\r\nTailscale-User-Login: alice@example.com\r\nOrigin: http://host.ts.net:8420\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                .{port},
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 403), resp.status);
+        }
+    }
+
+    {
+        var whois = FakeWhois{};
+        const allowed = [_][]const u8{"ALICE@EXAMPLE.COM"};
+        const web = try WebServer.start(allocator, io, ctrl, .{
+            .bind = "127.0.0.1",
+            .port = 0,
+            .token = token,
+            .allow_tailscale = true,
+            .tailscale_allowed_users = &allowed,
+            .tailscale_whois_fn = FakeWhois.lookup,
+            .tailscale_whois_ctx = &whois,
+        });
+        defer web.stop();
+        const port = web.boundPort();
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.95.165.6\r\nTailscale-User-Login: alice@example.com\r\n\r\n",
+                .{port},
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.95.165.7\r\nTailscale-User-Login: bob@example.com\r\n\r\n",
+                .{port},
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+        }
+    }
+}
+
+test "tailscale helper parsers enforce loopback check, IP validation, WhoIs JSON, Serve URL, and untrusted proxy origin" {
+    const allocator = std.testing.allocator;
+
+    try std.testing.expect(isLoopbackPeerIp(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1 }));
+    try std.testing.expect(isLoopbackPeerIp(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }));
+    try std.testing.expect(!isLoopbackPeerIp(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 100, 95, 165, 6 }));
+    try std.testing.expect(!isLoopbackPeerIp(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 10 }));
+    try std.testing.expect(!isLoopbackPeerIp(.{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }));
+
+    try std.testing.expectEqualStrings("100.95.165.6", parseForwardedClientIp("100.95.165.6, 127.0.0.1").?);
+    try std.testing.expectEqualStrings("fd7a:115c:a1e0::182f:a507", parseForwardedClientIp("[fd7a:115c:a1e0::182f:a507]").?);
+    try std.testing.expect(parseForwardedClientIp("--help") == null);
+    try std.testing.expect(parseForwardedClientIp("not-an-ip") == null);
+
+    {
+        const raw =
+            "GET /ws HTTP/1.1\r\n" ++
+            "Host: 100.64.0.10:8420\r\n" ++
+            "X-Forwarded-Proto: https\r\n" ++
+            "X-Forwarded-Host: evil.example\r\n" ++
+            "Origin: https://evil.example\r\n\r\n";
+        const parsed = parseHttpRequest(raw);
+        try std.testing.expect(parsed == .ready);
+        try std.testing.expect(!checkSameOrigin(&parsed.ready, false));
+    }
+
+    {
+        const sample_whois =
+            "{\"Node\":{\"Name\":\"phone.ts.net.\"},\"UserProfile\":{\"ID\":1,\"LoginName\":\"alice@example.com\",\"DisplayName\":\"Alice\"}}";
+        const login = parseTailscaleWhoisLogin(allocator, sample_whois).?;
+        defer allocator.free(login);
+        try std.testing.expectEqualStrings("alice@example.com", login);
+        try std.testing.expect(parseTailscaleWhoisLogin(allocator, "{\"UserProfile\":{\"LoginName\":\"\"}}") == null);
+    }
+
+    {
+        const sample_serve =
+            "{\"Web\":{\"studio.tailnet.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:9119\"}}},\"studio.tailnet.ts.net:8420\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:8420\"}}}}}";
+        const url8420 = parseTailscaleServeUrl(allocator, sample_serve, 8420).?;
+        defer allocator.free(url8420);
+        try std.testing.expectEqualStrings("https://studio.tailnet.ts.net:8420", url8420);
+
+        const url9119 = parseTailscaleServeUrl(allocator, sample_serve, 9119).?;
+        defer allocator.free(url9119);
+        try std.testing.expectEqualStrings("https://studio.tailnet.ts.net", url9119);
+
+        try std.testing.expect(parseTailscaleServeUrl(allocator, sample_serve, 9999) == null);
+    }
+}
+
+test "web server serves Android WebAPK PNG icons with valid PNG bytes and valid manifest.webmanifest" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    const web = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = "pwa-icon-test-token-0123456789abcdef",
+    });
+    defer web.stop();
+    const port = web.boundPort();
+
+    const png_magic = [_]u8{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+    const png_routes = [_][]const u8{ "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png" };
+    for (png_routes) |path| {
+        const req = try std.fmt.allocPrint(allocator, "GET {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{ path, port });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("image/png", resp.headerValue("Content-Type").?);
+        try std.testing.expectEqualStrings("nosniff", resp.headerValue("X-Content-Type-Options").?);
+        try std.testing.expect(resp.body.len > 64);
+        try std.testing.expectEqualSlices(u8, &png_magic, resp.body[0..8]);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /manifest.webmanifest HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port});
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("application/manifest+json", resp.headerValue("Content-Type").?);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("/", obj.get("id").?.string);
+        try std.testing.expectEqualStrings("/", obj.get("start_url").?.string);
+        try std.testing.expectEqualStrings("/", obj.get("scope").?.string);
+        try std.testing.expectEqualStrings("standalone", obj.get("display").?.string);
+
+        var has_192 = false;
+        var has_512 = false;
+        var has_maskable = false;
+        for (obj.get("icons").?.array.items) |icon| {
+            const src = icon.object.get("src").?.string;
+            const sizes = icon.object.get("sizes").?.string;
+            const mime = icon.object.get("type").?.string;
+            const purpose = icon.object.get("purpose").?.string;
+            if (std.mem.eql(u8, src, "/icon-192.png") and std.mem.eql(u8, sizes, "192x192") and std.mem.eql(u8, mime, "image/png")) has_192 = true;
+            if (std.mem.eql(u8, src, "/icon-512.png") and std.mem.eql(u8, sizes, "512x512") and std.mem.eql(u8, mime, "image/png")) has_512 = true;
+            if (std.mem.eql(u8, src, "/icon-maskable-512.png") and std.mem.eql(u8, sizes, "512x512") and std.mem.eql(u8, mime, "image/png") and std.mem.eql(u8, purpose, "maskable")) has_maskable = true;
+        }
+        try std.testing.expect(has_192);
+        try std.testing.expect(has_512);
+        try std.testing.expect(has_maskable);
+    }
+
+    try std.testing.expect(std.mem.indexOf(u8, asset_index_html, "rel=\"apple-touch-icon\" href=\"/icon-192.png\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, asset_sw_js, "\"/icon-192.png\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, asset_sw_js, "\"/icon-512.png\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, asset_sw_js, "\"/icon-maskable-512.png\"") != null);
 }

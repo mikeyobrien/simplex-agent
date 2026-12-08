@@ -2,14 +2,17 @@
  * Minimal network-first app-shell cache.
  * Strictly NEVER caches /api/*, /ws, or non-GET requests.
  */
-const CACHE_NAME = "simplex-shell-v1";
+const CACHE_NAME = "simplex-shell-v2";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
   "/app.css",
   "/app.js",
   "/manifest.webmanifest",
-  "/icon.svg"
+  "/icon.svg",
+  "/icon-192.png",
+  "/icon-512.png",
+  "/icon-maskable-512.png"
 ];
 
 self.addEventListener("install", (event) => {

@@ -30,8 +30,8 @@ const cli_help_text =
     \\  simplex-agent assistant trigger --goal <text> [--title <t>] [--space <slug>] [--source <name>] [--payload <text>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
-    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [--web] [--web-bind <addr>] [--web-port <port>]
-    \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [--web] [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth]
+    \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--tailscale] [--json]
     \\  simplex-agent assistant upgrade [--bin <path>] [--wait-idle-ms <ms>] [--force] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant reload [--bin <path>] [--wait-idle-ms <ms>] [--force] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant stop [--assistant-dir <dir>] [--json]
@@ -284,6 +284,7 @@ pub const ChatFlags = struct {
     web: bool = false,
     web_bind: ?[]const u8 = null,
     web_port: ?u16 = null,
+    web_tailscale_auth: bool = false,
 };
 
 pub const EffectiveOptions = struct {
@@ -342,7 +343,7 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
         if (parseAuthSubcommand(args[2], args[3..])) |auth_cmd| return auth_cmd;
     }
     if (parseChatFlags(args[1..])) |flags| {
-        if (flags.assistant_dir == null and !flags.web and flags.web_bind == null and flags.web_port == null) return .chat;
+        if (flags.assistant_dir == null and !flags.web and flags.web_bind == null and flags.web_port == null and !flags.web_tailscale_auth) return .chat;
     }
     return if (hasInvalidMaxWorkersFlag(args[1..])) .invalid_max_workers else .help;
 }
@@ -385,7 +386,7 @@ fn isAssistantControlSubcommand(sub: []const u8) bool {
 
 pub const assistant_daemon_usage =
     \\Usage:
-    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [-m|--model <provider/model>] [--effort <level>] [--region <region>] [--web] [--web-bind <addr>] [--web-port <port>]
+    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [-m|--model <provider/model>] [--effort <level>] [--region <region>] [--web] [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth]
     \\
 ;
 
@@ -399,6 +400,7 @@ pub const AssistantDaemonFlags = struct {
     web: bool = false,
     web_bind: ?[]const u8 = null,
     web_port: ?u16 = null,
+    web_tailscale_auth: bool = false,
 };
 
 pub fn parseAssistantDaemonFlags(args: []const [:0]const u8) ?AssistantDaemonFlags {
@@ -438,6 +440,8 @@ pub fn parseAssistantDaemonFlags(args: []const [:0]const u8) ?AssistantDaemonFla
         } else if (consumeFlagValue(args, &i, "--web-port")) |raw| {
             if (flags.web_port != null) return null;
             flags.web_port = std.fmt.parseInt(u16, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return null;
+        } else if (std.mem.eql(u8, arg, "--web-tailscale-auth")) {
+            flags.web_tailscale_auth = true;
         } else {
             return null;
         }
@@ -451,7 +455,7 @@ pub const assistant_control_usage =
     \\  simplex-agent assistant trigger --goal <text> [--title <t>] [--space <slug>] [--place <slug>] [--cwd <path>] [--source <name>] [--payload <text>] [--isolation <readonly|worktree>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
-    \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--tailscale] [--json]
     \\  simplex-agent assistant stop [--assistant-dir <dir>] [--json]
     \\
 ;
@@ -473,6 +477,7 @@ pub const AssistantControlFlags = struct {
     bin: ?[]const u8 = null,
     wait_idle_ms: ?u64 = null,
     force: bool = false,
+    tailscale: bool = false,
 };
 
 pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlFlags {
@@ -538,6 +543,9 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         } else if (std.mem.eql(u8, arg, "--force")) {
             if (flags.action != .upgrade) return null;
             flags.force = true;
+        } else if (std.mem.eql(u8, arg, "--tailscale")) {
+            if (flags.action != .web_url) return null;
+            flags.tailscale = true;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return null;
         } else {
@@ -773,6 +781,10 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
         }
         if (consumeFlagValue(args, &i, "--web-port")) |raw| {
             flags.web_port = std.fmt.parseInt(u16, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return null;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--web-tailscale-auth")) {
+            flags.web_tailscale_auth = true;
             continue;
         }
         switch (parseThinkingFlag(args[i])) {
@@ -2555,6 +2567,21 @@ test "assistant web flags parse on assistant and daemon commands and assistant w
 
     const plain_web = [_][:0]const u8{ "simplex-agent", "--web" };
     try std.testing.expectEqual(CliCommand.help, parseCliCommand(&plain_web));
+
+    const ts_asst = [_][:0]const u8{ "simplex-agent", "assistant", "--web", "--web-tailscale-auth" };
+    try std.testing.expectEqual(CliCommand.assistant, parseCliCommand(&ts_asst));
+    try std.testing.expect(parseChatFlags(ts_asst[2..]).?.web_tailscale_auth);
+
+    const ts_daemon = [_][:0]const u8{ "simplex-agent", "assistant", "daemon", "--web", "--web-tailscale-auth" };
+    try std.testing.expectEqual(CliCommand.assistant_daemon, parseCliCommand(&ts_daemon));
+    try std.testing.expect(parseAssistantDaemonFlags(ts_daemon[3..]).?.web_tailscale_auth);
+
+    const ts_url = [_][:0]const u8{ "simplex-agent", "assistant", "web-url", "--tailscale" };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&ts_url));
+    try std.testing.expect(parseAssistantControlFlags(ts_url[2..]).?.tailscale);
+
+    const plain_ts = [_][:0]const u8{ "simplex-agent", "--web-tailscale-auth" };
+    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&plain_ts));
 }
 
 test "assistant upgrade, reload, and restart flags parse and reject invalid bounds" {

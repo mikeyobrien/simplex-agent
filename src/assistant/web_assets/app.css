@@ -408,6 +408,16 @@ input:focus-visible,
   color: var(--text);
 }
 
+.rail-auth-badge {
+  font-size: 11px;
+  color: var(--text-muted);
+  max-width: 112px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 1;
+}
+
 .dot {
   width: 6px;
   height: 6px;
@@ -729,6 +739,16 @@ input:focus-visible,
 .menu-meta {
   font-size: 11.5px;
   color: var(--text-muted);
+}
+
+.menu-identity {
+  padding: 6px 10px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  user-select: text;
 }
 
 /* =====================================================================

@@ -1687,6 +1687,8 @@
     let draftDebounceTimer = null;
     let toastTimer = null;
     let signedOut = false;
+    let authMethod = "";
+    let authUser = "";
     let hasConnectedOnce = false;
     let currentSocketIsReconnect = false;
     let reviewTabs = [];
@@ -1722,6 +1724,7 @@
       railRecentList: $("railRecentList"),
       railStatusDot: $("railStatusDot"),
       railStatusLabel: $("railStatusLabel"),
+      railAuthBadge: $("railAuthBadge"),
       railSignOutBtn: $("railSignOutBtn"),
       railToggleBtn: $("railToggleBtn"),
       mobileNeedsDot: $("mobileNeedsDot"),
@@ -1738,6 +1741,8 @@
       themeLabel: $("themeLabel"),
       reconnectItem: $("reconnectItem"),
       menuConnMeta: $("menuConnMeta"),
+      menuAuthSep: $("menuAuthSep"),
+      menuAuthIdentity: $("menuAuthIdentity"),
       signOutItem: $("signOutItem"),
       stream: $("stream"),
       streamInner: $("streamInner"),
@@ -1866,6 +1871,34 @@
       }
     }
 
+    function applyAuthIdentity(method, user) {
+      authMethod = typeof method === "string" ? method : "";
+      authUser = typeof user === "string" ? user : "";
+      const isTailscale = authMethod === "tailscale";
+      const label = isTailscale
+        ? (authUser ? ("Tailscale · " + authUser) : "Tailscale")
+        : "";
+      if (els.railSignOutBtn) {
+        els.railSignOutBtn.classList.toggle("hidden", isTailscale);
+      }
+      if (els.signOutItem) {
+        els.signOutItem.classList.toggle("hidden", isTailscale);
+      }
+      if (els.railAuthBadge) {
+        els.railAuthBadge.textContent = label;
+        els.railAuthBadge.title = label;
+        els.railAuthBadge.classList.toggle("hidden", !isTailscale);
+      }
+      if (els.menuAuthIdentity) {
+        els.menuAuthIdentity.textContent = label;
+        els.menuAuthIdentity.title = label;
+        els.menuAuthIdentity.classList.toggle("hidden", !isTailscale);
+      }
+      if (els.menuAuthSep) {
+        els.menuAuthSep.classList.remove("hidden");
+      }
+    }
+
     async function apiFetch(path, options) {
       const init = Object.assign({ credentials: "same-origin" }, options || {});
       const resp = await win.fetch(path, init);
@@ -1893,6 +1926,7 @@
         });
         if (resp.ok) {
           signedOut = false;
+          applyAuthIdentity("cookie", "");
           if (els.authTokenInput) els.authTokenInput.value = "";
           hideAuthGate();
           connectWebSocket();
@@ -1934,7 +1968,10 @@
           credentials: "same-origin"
         });
         if (resp.ok) {
+          let authInfo = null;
+          try { authInfo = await resp.json(); } catch (_) {}
           signedOut = false;
+          applyAuthIdentity(authInfo && authInfo.method, authInfo && authInfo.user);
           hideAuthGate();
           connectWebSocket();
           return;
@@ -1953,7 +1990,12 @@
     }
 
     async function signOut() {
+      if (authMethod === "tailscale") {
+        showToast("Authentication is managed by Tailscale Serve.");
+        return;
+      }
       signedOut = true;
+      applyAuthIdentity("", "");
       closeSocket(false);
       setConnectionStatus("disconnected");
       try {

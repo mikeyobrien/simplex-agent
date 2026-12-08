@@ -8,6 +8,8 @@
   <title>Simplex</title>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
   <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
@@ -87,6 +89,7 @@
           <span class="status-dot" id="railStatusDot" aria-hidden="true"></span>
           <span id="railStatusLabel">Connecting…</span>
         </span>
+        <span class="rail-auth-badge hidden" id="railAuthBadge"></span>
         <button type="button" class="rail-footer-btn" id="railSignOutBtn" title="Sign out">Sign out</button>
       </div>
     </aside>
@@ -139,7 +142,8 @@
                 <span>Reconnect</span>
                 <span class="menu-meta" id="menuConnMeta">WS</span>
               </button>
-              <div class="menu-sep"></div>
+              <div class="menu-sep" id="menuAuthSep"></div>
+              <div class="menu-identity hidden" id="menuAuthIdentity"></div>
               <button type="button" class="menu-item menu-item-danger" id="signOutItem" role="menuitem">
                 <span>Sign out</span>
               </button>

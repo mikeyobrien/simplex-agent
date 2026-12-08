@@ -1244,6 +1244,8 @@ pub const RawConfig = struct {
             bind: ?[]const u8 = null,
             port: ?u16 = null,
             token: ?[]const u8 = null,
+            allow_tailscale: ?bool = null,
+            tailscale_allowed_users: ?[]const []const u8 = null,
         } = null,
     } = null,
     rex: ?struct {
@@ -1260,6 +1262,8 @@ pub const AssistantWebConfig = struct {
     bind: []const u8 = "127.0.0.1",
     port: u16 = 8420,
     token: ?[]const u8 = null,
+    allow_tailscale: bool = false,
+    tailscale_allowed_users: []const []const u8 = &.{},
 };
 
 pub const LoadedConfig = struct {
@@ -1278,6 +1282,9 @@ pub const LoadedConfig = struct {
     assistant_web_bind: ?[]u8 = null,
     assistant_web_port: ?u16 = null,
     assistant_web_token: ?[]u8 = null,
+    assistant_web_allow_tailscale: ?bool = null,
+    assistant_web_tailscale_allowed_users: []const []const u8 = &.{},
+    assistant_web_storage: ?std.heap.ArenaAllocator = null,
     max_workers: ?usize = null,
     provider_profiles: []const ProviderProfile = &.{},
     provider_storage: ?std.heap.ArenaAllocator = null,
@@ -1313,6 +1320,8 @@ pub const LoadedConfig = struct {
             .bind = self.assistant_web_bind orelse "127.0.0.1",
             .port = self.assistant_web_port orelse 8420,
             .token = self.assistant_web_token,
+            .allow_tailscale = self.assistant_web_allow_tailscale orelse false,
+            .tailscale_allowed_users = self.assistant_web_tailscale_allowed_users,
         };
     }
 
@@ -1342,6 +1351,10 @@ pub const LoadedConfig = struct {
             owned.deinit();
         }
         if (self.rex_storage) |storage| {
+            var owned = storage;
+            owned.deinit();
+        }
+        if (self.assistant_web_storage) |storage| {
             var owned = storage;
             owned.deinit();
         }
@@ -1680,15 +1693,17 @@ fn writeConfigFile(
         .remotes = if (cfg.remotes.len != 0) .{ .entries = cfg.remotes } else null,
         .hooks = if (!cfg.hooks.isEmpty()) cfg.hooks else null,
         .max_workers = if (cfg.max_workers) |count| .{ .count = count } else null,
-        .assistant = if (cfg.assistant_workspace != null or cfg.container_profiles.len != 0 or cfg.remote_profiles.len != 0 or cfg.assistant_web_enabled != null or cfg.assistant_web_bind != null or cfg.assistant_web_port != null or cfg.assistant_web_token != null) .{
+        .assistant = if (cfg.assistant_workspace != null or cfg.container_profiles.len != 0 or cfg.remote_profiles.len != 0 or cfg.assistant_web_enabled != null or cfg.assistant_web_bind != null or cfg.assistant_web_port != null or cfg.assistant_web_token != null or cfg.assistant_web_allow_tailscale != null or cfg.assistant_web_tailscale_allowed_users.len != 0) .{
             .workspace = cfg.assistant_workspace,
             .container_profiles = if (cfg.container_profiles.len != 0) cfg.container_profiles else null,
             .remote_profiles = if (cfg.remote_profiles.len != 0) cfg.remote_profiles else null,
-            .web = if (cfg.assistant_web_enabled != null or cfg.assistant_web_bind != null or cfg.assistant_web_port != null or cfg.assistant_web_token != null) .{
+            .web = if (cfg.assistant_web_enabled != null or cfg.assistant_web_bind != null or cfg.assistant_web_port != null or cfg.assistant_web_token != null or cfg.assistant_web_allow_tailscale != null or cfg.assistant_web_tailscale_allowed_users.len != 0) .{
                 .enabled = cfg.assistant_web_enabled,
                 .bind = cfg.assistant_web_bind,
                 .port = cfg.assistant_web_port,
                 .token = cfg.assistant_web_token,
+                .allow_tailscale = cfg.assistant_web_allow_tailscale,
+                .tailscale_allowed_users = if (cfg.assistant_web_tailscale_allowed_users.len != 0) cfg.assistant_web_tailscale_allowed_users else null,
             } else null,
         } else null,
         .rex = if (cfg.rex_enabled != null or cfg.rex_editor_argv.len != 0 or cfg.rex_editor_line_style != null) .{
@@ -1766,6 +1781,22 @@ fn mergeLayer(
             if (web.token) |token| {
                 const trimmed = std.mem.trim(u8, token, " \t\r\n");
                 if (trimmed.len > 0) try replaceOwned(allocator, &dst.assistant_web_token, trimmed);
+            }
+            if (web.allow_tailscale) |allow| dst.assistant_web_allow_tailscale = allow;
+            if (web.tailscale_allowed_users) |users| {
+                var storage = std.heap.ArenaAllocator.init(allocator);
+                errdefer storage.deinit();
+                const arena = storage.allocator();
+                var copied: std.ArrayList([]const u8) = .empty;
+                for (users) |item| {
+                    const trimmed = std.mem.trim(u8, item, " \t\r\n");
+                    if (trimmed.len == 0) continue;
+                    try copied.append(arena, try arena.dupe(u8, trimmed));
+                }
+                const owned = try copied.toOwnedSlice(arena);
+                if (dst.assistant_web_storage) |*previous| previous.deinit();
+                dst.assistant_web_storage = storage;
+                dst.assistant_web_tailscale_allowed_users = owned;
             }
         }
     }
@@ -2105,7 +2136,7 @@ test "assistant.web is global-only and repo-local config cannot enable or alter 
     try tmp.dir.createDirPath(io, "repo/.simplex");
     try tmp.dir.writeFile(io, .{
         .sub_path = "repo/.simplex/config.json",
-        .data = "{\"assistant\":{\"web\":{\"enabled\":true,\"bind\":\"0.0.0.0\",\"port\":9999,\"token\":\"repo-token\"}}}",
+        .data = "{\"assistant\":{\"web\":{\"enabled\":true,\"bind\":\"0.0.0.0\",\"port\":9999,\"token\":\"repo-token\",\"allow_tailscale\":true,\"tailscale_allowed_users\":[\"evil@example.com\"]}}}",
     });
 
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -2122,10 +2153,12 @@ test "assistant.web is global-only and repo-local config cannot enable or alter 
     try std.testing.expectEqualStrings("127.0.0.1", default_web.bind);
     try std.testing.expectEqual(@as(u16, 8420), default_web.port);
     try std.testing.expect(default_web.token == null);
+    try std.testing.expect(!default_web.allow_tailscale);
+    try std.testing.expectEqual(@as(usize, 0), default_web.tailscale_allowed_users.len);
 
     try tmp.dir.writeFile(io, .{
         .sub_path = "global/config.json",
-        .data = "{\"assistant\":{\"web\":{\"enabled\":true,\"bind\":\"100.64.0.10\",\"port\":8555,\"token\":\"global-secret\"}}}",
+        .data = "{\"assistant\":{\"web\":{\"enabled\":true,\"bind\":\"100.64.0.10\",\"port\":8555,\"token\":\"global-secret\",\"allow_tailscale\":true,\"tailscale_allowed_users\":[\" alice@example.com \", \"\", \"bob@example.com\"]}}}",
     });
     const global_cfg = try std.fs.path.join(allocator, &.{ global, "config.json" });
     defer allocator.free(global_cfg);
@@ -2138,6 +2171,10 @@ test "assistant.web is global-only and repo-local config cannot enable or alter 
     try std.testing.expectEqualStrings("100.64.0.10", merged_web.bind);
     try std.testing.expectEqual(@as(u16, 8555), merged_web.port);
     try std.testing.expectEqualStrings("global-secret", merged_web.token.?);
+    try std.testing.expect(merged_web.allow_tailscale);
+    try std.testing.expectEqual(@as(usize, 2), merged_web.tailscale_allowed_users.len);
+    try std.testing.expectEqualStrings("alice@example.com", merged_web.tailscale_allowed_users[0]);
+    try std.testing.expectEqualStrings("bob@example.com", merged_web.tailscale_allowed_users[1]);
 }
 
 test "container profiles are loaded only from global settings and survive a config update" {
