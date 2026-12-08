@@ -9,6 +9,7 @@
   const RECONNECT_BASE_MS = 600;
   const RECONNECT_MAX_MS = 15000;
   const MOBILE_BREAKPOINT = 860;
+  const RECENT_RAIL_LIMIT = 10;
   const VALID_DELEGATION_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
   const BACKTICK = String.fromCharCode(96);
   const TOKEN_MARK = String.fromCharCode(1);
@@ -941,6 +942,69 @@
    * Supports both native control_socket.zig { counts, jobs } and
    * pre-bucketed { needs_you, active, waiting, recent, wakes }.
    * ===================================================================== */
+  function extractJobNumericId(job) {
+    if (!job || typeof job !== "object") return -1;
+    if (typeof job.numeric_id === "number" && Number.isFinite(job.numeric_id)) {
+      return job.numeric_id;
+    }
+    const handle = typeof job.handle === "string" ? job.handle.trim() : "";
+    const handleMatch = /^#?(\d+)$/.exec(handle);
+    if (handleMatch) return Number(handleMatch[1]);
+    const id = typeof job.id === "string" ? job.id.trim() : "";
+    const idMatch = /(?:^|_)(\d+)$/.exec(id);
+    if (idMatch) return Number(idMatch[1]);
+    return -1;
+  }
+
+  function extractJobRecencyMs(job) {
+    if (!job || typeof job !== "object") return 0;
+    const fields = ["updated_at_ms", "completed_at_ms", "finished_at_ms", "created_at_ms", "timestamp_ms"];
+    for (let i = 0; i < fields.length; i += 1) {
+      const value = job[fields[i]];
+      if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+        return value;
+      }
+    }
+    return 0;
+  }
+
+  function compareJobsNewestFirst(a, b) {
+    const tsA = extractJobRecencyMs(a);
+    const tsB = extractJobRecencyMs(b);
+    if (tsA > 0 && tsB > 0 && tsB !== tsA) {
+      return tsB - tsA;
+    }
+
+    const idA = extractJobNumericId(a);
+    const idB = extractJobNumericId(b);
+    if (idB !== idA) {
+      return idB - idA;
+    }
+
+    if (tsB !== tsA) {
+      return tsB - tsA;
+    }
+
+    return String((b && b.id) || "").localeCompare(String((a && a.id) || ""));
+  }
+
+  function activeStateSortRank(job) {
+    const st = (job && (job.state || job.own_state)) || "";
+    switch (st) {
+      case "running": return 0;
+      case "queued": return 1;
+      case "contact_lost": return 2;
+      case "paused": return 3;
+      default: return 4;
+    }
+  }
+
+  function compareActiveJobs(a, b) {
+    const rankDiff = activeStateSortRank(a) - activeStateSortRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    return compareJobsNewestFirst(a, b);
+  }
+
   function normalizeWork(raw) {
     const empty = {
       counts: {
@@ -1006,6 +1070,11 @@
         waiting.push(Object.assign({ state: "scheduled", is_wake: true }, wake));
       }
     }
+
+    needs_you.sort(compareJobsNewestFirst);
+    active.sort(compareActiveJobs);
+    waiting.sort(compareJobsNewestFirst);
+    recent.sort(compareJobsNewestFirst);
 
     const counts = Object.assign({}, empty.counts, src.counts || {});
     if (!src.counts) {
@@ -1110,11 +1179,81 @@
     };
   }
 
-  function normalizeEntryRole(role) {
+  function isSystemHandoffPayloadText(rawText) {
+    const trimmed = String(rawText || "").trim();
+    if (!trimmed) return false;
+    if (/^(?:[⋔↳]\s*)?Handoff sent\s*·/i.test(trimmed)) return true;
+    if (/^\[SCHEDULED WAKE\b/i.test(trimmed)) return true;
+    if (/^Untrusted scheduled wake data\b/i.test(trimmed)) return true;
+    if (/^<scheduler-data>/i.test(trimmed)) return true;
+    if (/^A background worker (?:is ready|failed)\.\s+Consider its /i.test(trimmed)) return true;
+    if (/^\{\s*"(?:kind|type)"\s*:\s*"(?:delegation_ready|delegation_failed|scheduled_wake|handoff)"/i.test(trimmed)) {
+      return true;
+    }
+    return false;
+  }
+
+  function formatSystemEventText(rawText) {
+    const trimmed = String(rawText || "").trim();
+    if (!trimmed) return "";
+
+    // Summarize raw structured worker/wake handoff payloads if any arrive as text
+    if (
+      /^\[SCHEDULED WAKE\b/i.test(trimmed) ||
+      /^Untrusted scheduled wake data\b/i.test(trimmed) ||
+      /^<scheduler-data>/i.test(trimmed) ||
+      /^A background worker (?:is ready|failed)\.\s+Consider its /i.test(trimmed) ||
+      /^\{\s*"(?:kind|type)"\s*:\s*"(?:delegation_ready|delegation_failed|scheduled_wake|handoff)"/i.test(trimmed)
+    ) {
+      let parsed = null;
+      const jsonStart = trimmed.indexOf("{");
+      if (jsonStart >= 0) {
+        const jsonEnd = trimmed.lastIndexOf("}");
+        if (jsonEnd > jsonStart) {
+          try {
+            parsed = JSON.parse(trimmed.slice(jsonStart, jsonEnd + 1));
+          } catch (_) {
+            parsed = null;
+          }
+        }
+      }
+      if (parsed && typeof parsed === "object") {
+        const kind = String(parsed.kind || parsed.type || "");
+        const id = typeof parsed.id === "string"
+          ? parsed.id
+          : (typeof parsed.delegation_id === "string" ? parsed.delegation_id : "");
+        const title = typeof parsed.title === "string" ? parsed.title.trim() : "";
+        let label = "Worker handoff";
+        if (kind === "delegation_failed") label = "Worker failed";
+        else if (kind === "delegation_ready") label = "Worker ready";
+        else if (kind === "scheduled_wake") label = "Scheduled wake";
+        const parts = [label];
+        if (id && VALID_DELEGATION_ID_RE.test(id)) parts.push("[[delegation:" + id + "]]");
+        if (title) parts.push(title);
+        return parts.join(" · ");
+      }
+      if (/^A background worker failed\./i.test(trimmed)) return "Worker failed handoff";
+      if (/^A background worker is ready\./i.test(trimmed)) return "Worker ready handoff";
+      return "Scheduled wake";
+    }
+
+    // Strip redundant leading TUI prompt/handoff glyphs when rendered inside a system event pill
+    let cleaned = trimmed.replace(/^[⋔↳]\s+/, "");
+    // Linkify bare dlg_N references (when not already wrapped in [[delegation:...]])
+    cleaned = cleaned.replace(/(^|[^\w:\[])(dlg_\d+)\b/g, "$1[[delegation:$2]]");
+    return cleaned;
+  }
+
+  function normalizeEntryRole(role, text, attachments) {
     switch (role) {
       case "user":
-      case "user_prose":
+      case "user_prose": {
+        const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
+        if (!hasAttachments && isSystemHandoffPayloadText(text)) {
+          return "handoff_sent";
+        }
         return "user";
+      }
       case "assistant":
       case "assistant_prose":
         return "assistant";
@@ -1203,7 +1342,7 @@
 
       for (const raw of serverEntries) {
         if (!raw || typeof raw !== "object") continue;
-        const entry = Object.assign({}, raw, { role: normalizeEntryRole(raw.role) });
+        const entry = Object.assign({}, raw, { role: normalizeEntryRole(raw.role, raw.text, raw.attachments) });
         if (entry.submission_id) seenSubmissionIds.add(entry.submission_id);
         store.entries.push(entry);
         if (entry.id != null) store.entryById.set(entry.id, entry);
@@ -1244,7 +1383,7 @@
 
     if (type === "entry_append") {
       const raw = msg.entry && typeof msg.entry === "object" ? msg.entry : msg;
-      const role = normalizeEntryRole(raw.role);
+      const role = normalizeEntryRole(raw.role, raw.text, raw.attachments);
       const entry = Object.assign({}, raw, { role: role });
 
       if (entry.id != null && store.entryById.has(entry.id)) {
@@ -1288,7 +1427,7 @@
       if (raw.id == null) return { changed: [] };
       const existing = store.entryById.get(raw.id);
       const updated = Object.assign({}, existing || {}, raw, {
-        role: normalizeEntryRole(raw.role || (existing && existing.role))
+        role: normalizeEntryRole(raw.role || (existing && existing.role), raw.text !== undefined ? raw.text : (existing && existing.text), raw.attachments !== undefined ? raw.attachments : (existing && existing.attachments))
       });
       if (existing) {
         const idx = store.entries.indexOf(existing);
@@ -1696,6 +1835,13 @@
     let activeNoteId = "";
     let editingAnchor = null;
     let workModalSelectedIdx = 0;
+    let recentRailExpanded = false;
+    let mobileComposerFocused = false;
+    let mobileBlurTimer = null;
+    let mobileBaselineViewportHeight = 0;
+    let mobileBaselineViewportWidth = 0;
+    let mobileKbWasOpen = false;
+    let streamPinnedToBottom = true;
 
     const $ = function (id) { return doc.getElementById(id); };
 
@@ -2292,7 +2438,30 @@
       toggleSection(els.railNeedsYouSection, els.railNeedsYouCount, els.railNeedsYouList, w.needs_you);
       toggleSection(els.railActiveSection, els.railActiveCount, els.railActiveList, w.active);
       toggleSection(els.railWaitingSection, els.railWaitingCount, els.railWaitingList, w.waiting);
-      toggleSection(els.railRecentSection, els.railRecentCount, els.railRecentList, w.recent);
+
+      if (els.railRecentSection) {
+        const recentItems = w.recent;
+        const hasRecent = recentItems.length > 0;
+        els.railRecentSection.classList.toggle("hidden", !hasRecent);
+        if (els.railRecentCount) els.railRecentCount.textContent = String(recentItems.length);
+        const overflow = recentItems.length > RECENT_RAIL_LIMIT;
+        const visibleRecent = (overflow && !recentRailExpanded)
+          ? recentItems.slice(0, RECENT_RAIL_LIMIT)
+          : recentItems;
+        renderRailList(els.railRecentList, visibleRecent);
+        if (overflow && els.railRecentList) {
+          const moreLabel = recentRailExpanded
+            ? "Show less"
+            : ("Show all (" + recentItems.length + ")");
+          els.railRecentList.insertAdjacentHTML(
+            "beforeend",
+            '<button type="button" class="rail-more-btn" data-action="toggle-recent-all" aria-expanded="' +
+              (recentRailExpanded ? "true" : "false") + '">' +
+              escapeHtml(moreLabel) +
+            "</button>"
+          );
+        }
+      }
 
       if (els.mobileNeedsDot) {
         els.mobileNeedsDot.classList.toggle("hidden", w.needs_you.length === 0);
@@ -2351,6 +2520,7 @@
 
     function scrollToBottom(smooth) {
       if (!els.stream || typeof els.stream.scrollTo !== "function") return;
+      streamPinnedToBottom = true;
       els.stream.scrollTo({
         top: els.stream.scrollHeight,
         behavior: smooth ? "smooth" : "auto"
@@ -2601,8 +2771,9 @@
     function buildEntryDom(entry) {
       const wrapper = doc.createElement("div");
       wrapper.setAttribute("data-entry-id", String(entry.id));
+      const effectiveRole = normalizeEntryRole(entry.role, entry.text, entry.attachments);
 
-      if (entry.role === "user") {
+      if (effectiveRole === "user") {
         wrapper.className = "entry-row entry-user msg-user-wrap";
         const isPending = Boolean(entry.pending);
         const attsHtml = buildUserAttachmentsHtml(entry.attachments, false);
@@ -2612,7 +2783,6 @@
           : "";
         wrapper.innerHTML =
           '<div class="msg-user' + (isPending ? " pending" : "") + '">' +
-            '<span class="msg-user-gutter" aria-hidden="true">›</span>' +
             '<div class="msg-user-body">' +
               textHtml +
               attsHtml +
@@ -2622,56 +2792,63 @@
         return wrapper;
       }
 
-      if (entry.role === "assistant") {
+      if (effectiveRole === "assistant") {
         wrapper.className = "entry-row entry-assistant msg-assistant";
         wrapper.innerHTML = '<div class="prose">' + renderProseMarkdown(entry.text || "") + "</div>";
         return wrapper;
       }
 
-      if (entry.role === "reasoning") {
+      if (effectiveRole === "reasoning") {
         wrapper.className = "entry-row entry-reasoning";
         wrapper.innerHTML = buildReasoningHtml(entry);
         return wrapper;
       }
 
-      if (entry.role === "tool") {
+      if (effectiveRole === "tool") {
         wrapper.className = "entry-row entry-tool";
         wrapper.innerHTML = buildToolCardHtml(entry);
         return wrapper;
       }
 
-      if (entry.role === "delegation_queued") {
-        wrapper.className = "entry-row entry-delegation-queued";
+      if (effectiveRole === "delegation_queued") {
+        wrapper.className = "entry-row entry-delegation-queued entry-system-event";
         const did = entry.delegation_id || "";
         const handle = did ? resolveDelegationLabel(did) : "";
+        const rawLabel = String(entry.text || did || "Delegation queued").replace(/^[⋔↳]\s+/, "");
         wrapper.innerHTML =
-          '<button type="button" class="queued-delegation-row" data-action="open-delegation" data-delegation-id="' + escapeHtml(did) + '">' +
-            '<span class="queued-delegation-glyph" aria-hidden="true">⋔</span>' +
-            '<span class="queued-delegation-text">' + escapeHtml(entry.text || did || "Delegation queued") + "</span>" +
-            (handle ? '<span class="queued-delegation-meta">' + escapeHtml(handle) + "</span>" : "") +
-            '<span class="queued-delegation-chevron" aria-hidden="true">›</span>' +
+          '<button type="button" class="system-event system-event-pill system-event-clickable queued-delegation-row" data-action="open-delegation" data-delegation-id="' + escapeHtml(did) + '">' +
+            '<span class="system-event-glyph queued-delegation-glyph" aria-hidden="true">⋔</span>' +
+            '<span class="system-event-text queued-delegation-text">' + escapeHtml(rawLabel) + "</span>" +
+            (handle ? '<span class="system-event-meta queued-delegation-meta">' + escapeHtml(handle) + "</span>" : "") +
+            '<span class="system-event-chevron queued-delegation-chevron" aria-hidden="true">›</span>' +
           "</button>";
         return wrapper;
       }
 
-      if (entry.role === "handoff_sent") {
-        wrapper.className = "entry-row entry-handoff";
+      if (effectiveRole === "handoff_sent") {
+        wrapper.className = "entry-row entry-handoff entry-system-event";
+        const formatted = formatSystemEventText(entry.text || "");
         wrapper.innerHTML =
-          '<div class="handoff-row">' +
-            '<span class="handoff-glyph" aria-hidden="true">↳</span>' +
-            '<span class="handoff-text">' + renderInlineMarkdown(entry.text || "", { resolveDelegationLabel: resolveDelegationLabel }) + "</span>" +
+          '<div class="system-event system-event-handoff handoff-row">' +
+            '<span class="system-event-glyph handoff-glyph" aria-hidden="true">↳</span>' +
+            '<span class="system-event-text handoff-text">' + renderInlineMarkdown(formatted, { resolveDelegationLabel: resolveDelegationLabel }) + "</span>" +
           "</div>";
         return wrapper;
       }
 
-      if (entry.role === "turn_summary") {
+      if (effectiveRole === "turn_summary") {
         wrapper.className = "entry-row entry-turn-summary turn-summary-row";
         wrapper.textContent = entry.text || "";
         return wrapper;
       }
 
-      wrapper.className = "entry-row entry-notice notice-row";
-      wrapper.innerHTML = '<div class="prose">' + renderInlineMarkdown(entry.text || "", { resolveDelegationLabel: resolveDelegationLabel }) + "</div>";
+      wrapper.className = "entry-row entry-notice entry-system-event";
+      const noticeText = formatSystemEventText(entry.text || "");
+      wrapper.innerHTML =
+        '<div class="system-event system-event-notice notice-row">' +
+          '<span class="system-event-glyph notice-glyph" aria-hidden="true">·</span>' +
+          '<span class="system-event-text">' + renderInlineMarkdown(noticeText, { resolveDelegationLabel: resolveDelegationLabel }) + "</span>" +
+        "</div>";
       return wrapper;
     }
 
@@ -3086,10 +3263,96 @@
         timelineHtml;
     }
 
+    function composerMaxHeightPx() {
+      const isMobile = win.innerWidth < MOBILE_BREAKPOINT;
+      const isMobileActive = Boolean(
+        isMobile &&
+        els.app &&
+        (els.app.classList.contains("mobile-composer-focused") || els.app.classList.contains("mobile-kb-open"))
+      );
+      if (isMobileActive) {
+        const vh = (win.visualViewport && win.visualViewport.height) || win.innerHeight || 640;
+        return Math.max(44, Math.min(116, Math.floor(vh * 0.26)));
+      }
+      return 180;
+    }
+
     function autoResizeComposer() {
       if (!els.composerInput) return;
       els.composerInput.style.height = "auto";
-      els.composerInput.style.height = Math.min(els.composerInput.scrollHeight, 180) + "px";
+      els.composerInput.style.height = Math.min(els.composerInput.scrollHeight, composerMaxHeightPx()) + "px";
+    }
+
+    function keepLatestMessageVisibleOnMobile(smooth) {
+      if (!streamPinnedToBottom || !els.stream) return;
+      const runScroll = function () {
+        if (streamPinnedToBottom) scrollToBottom(smooth);
+      };
+      if (typeof win.requestAnimationFrame === "function") {
+        win.requestAnimationFrame(runScroll);
+      } else {
+        runScroll();
+      }
+      win.setTimeout(function () {
+        if (streamPinnedToBottom) scrollToBottom(false);
+      }, 120);
+    }
+
+    function syncMobileViewportState(opts) {
+      const options = opts || {};
+      if (!els.app) return;
+      const isMobile = win.innerWidth < MOBILE_BREAKPOINT;
+
+      if (!isMobile) {
+        mobileComposerFocused = false;
+        mobileKbWasOpen = false;
+        els.app.classList.remove("mobile-composer-focused", "mobile-kb-open");
+        if (doc.documentElement && doc.documentElement.style) {
+          doc.documentElement.style.removeProperty("--vvh");
+        }
+        autoResizeComposer();
+        return;
+      }
+
+      const vv = win.visualViewport;
+      const currentVh = (vv && typeof vv.height === "number" && vv.height > 0)
+        ? vv.height
+        : win.innerHeight;
+      const currentVw = (vv && typeof vv.width === "number" && vv.width > 0)
+        ? vv.width
+        : win.innerWidth;
+
+      if (Math.abs(currentVw - mobileBaselineViewportWidth) > 80 || mobileBaselineViewportHeight === 0) {
+        mobileBaselineViewportWidth = currentVw;
+        mobileBaselineViewportHeight = Math.max(win.innerHeight || 0, currentVh || 0);
+      } else if (!mobileComposerFocused && currentVh > mobileBaselineViewportHeight) {
+        mobileBaselineViewportHeight = currentVh;
+      } else if (win.innerHeight > mobileBaselineViewportHeight) {
+        mobileBaselineViewportHeight = win.innerHeight;
+      }
+
+      if (doc.documentElement && doc.documentElement.style && currentVh > 0) {
+        doc.documentElement.style.setProperty("--vvh", Math.round(currentVh) + "px");
+      }
+
+      const shrunkFromInner = vv ? (win.innerHeight - vv.height > 110) : false;
+      const shrunkFromBaseline = mobileBaselineViewportHeight - currentVh > 110;
+      const kbOpen = Boolean(shrunkFromInner || (mobileComposerFocused && shrunkFromBaseline));
+
+      els.app.classList.toggle("mobile-composer-focused", mobileComposerFocused);
+      els.app.classList.toggle("mobile-kb-open", kbOpen);
+      autoResizeComposer();
+
+      if (kbOpen && vv && vv.offsetTop > 0 && (!vv.scale || vv.scale <= 1.01) && typeof win.scrollTo === "function") {
+        win.scrollTo(0, 0);
+      }
+
+      const kbJustOpened = kbOpen && !mobileKbWasOpen;
+      mobileKbWasOpen = kbOpen;
+
+      if (kbJustOpened || (options.keepBottom && (mobileComposerFocused || kbOpen))) {
+        keepLatestMessageVisibleOnMobile(kbJustOpened);
+      }
     }
 
     function syncComposerFromStore() {
@@ -3878,6 +4141,13 @@
       } else {
         els.app.classList.toggle("rail-collapsed");
       }
+      const isOpenOnMobile = win.innerWidth < MOBILE_BREAKPOINT && !els.app.classList.contains("rail-collapsed");
+      if (isOpenOnMobile) {
+        closeMenus();
+        if (els.composerInput && doc.activeElement === els.composerInput && typeof els.composerInput.blur === "function") {
+          els.composerInput.blur();
+        }
+      }
     }
 
     function getSwitcherItems(query) {
@@ -4042,6 +4312,12 @@
 
       if (els.rail) {
         els.rail.addEventListener("click", function (e) {
+          const toggleRecentBtn = e.target.closest('[data-action="toggle-recent-all"]');
+          if (toggleRecentBtn) {
+            recentRailExpanded = !recentRailExpanded;
+            renderRail();
+            return;
+          }
           const btn = e.target.closest('[data-action="open-delegation"]');
           if (btn) {
             openDelegationThread(btn.getAttribute("data-delegation-id"));
@@ -4051,9 +4327,24 @@
 
       if (els.stream) {
         els.stream.addEventListener("scroll", function () {
+          const nearBottom = isNearBottom();
+          streamPinnedToBottom = nearBottom;
           if (els.jumpLatestBtn) {
-            els.jumpLatestBtn.classList.toggle("visible", !isNearBottom());
+            els.jumpLatestBtn.classList.toggle("visible", !nearBottom);
           }
+        });
+        els.stream.addEventListener("click", function (e) {
+          if (win.innerWidth >= MOBILE_BREAKPOINT) return;
+          if (!els.composerInput || doc.activeElement !== els.composerInput) return;
+          const sel = typeof win.getSelection === "function" ? win.getSelection() : null;
+          if (sel && String(sel).trim().length > 0) return;
+          const target = e.target;
+          if (target && typeof target.closest === "function") {
+            if (target.closest('a, button, input, textarea, select, label, summary, [role="button"], [data-action], [contenteditable="true"]')) {
+              return;
+            }
+          }
+          els.composerInput.blur();
         });
       }
       if (els.jumpLatestBtn) {
@@ -4310,6 +4601,27 @@
       }
 
       if (els.composerInput) {
+        els.composerInput.addEventListener("focus", function () {
+          if (mobileBlurTimer) {
+            win.clearTimeout(mobileBlurTimer);
+            mobileBlurTimer = null;
+          }
+          if (win.innerWidth < MOBILE_BREAKPOINT) {
+            streamPinnedToBottom = isNearBottom();
+            mobileComposerFocused = true;
+            syncMobileViewportState({ keepBottom: true });
+          }
+        });
+        els.composerInput.addEventListener("blur", function () {
+          if (win.innerWidth >= MOBILE_BREAKPOINT) return;
+          if (mobileBlurTimer) win.clearTimeout(mobileBlurTimer);
+          mobileBlurTimer = win.setTimeout(function () {
+            mobileBlurTimer = null;
+            if (doc.activeElement === els.composerInput) return;
+            mobileComposerFocused = false;
+            syncMobileViewportState();
+          }, 90);
+        });
         els.composerInput.addEventListener("input", function () {
           autoResizeComposer();
           renderComposerControls();
@@ -4607,7 +4919,21 @@
       if (win.innerWidth < MOBILE_BREAKPOINT) {
         toggleRail(true);
       }
+      if (win.visualViewport && typeof win.visualViewport.addEventListener === "function") {
+        win.visualViewport.addEventListener("resize", function () {
+          syncMobileViewportState({ keepBottom: true });
+        });
+        win.visualViewport.addEventListener("scroll", function () {
+          syncMobileViewportState();
+        });
+      }
+      if (typeof win.addEventListener === "function") {
+        win.addEventListener("resize", function () {
+          syncMobileViewportState({ keepBottom: mobileComposerFocused });
+        });
+      }
       bindEvents();
+      syncMobileViewportState();
       renderAll();
       registerServiceWorker();
       checkAuthAndBoot();
@@ -4641,6 +4967,8 @@
       renderMarkdown: renderMarkdown,
       renderInlineMarkdown: renderInlineMarkdown,
       normalizeWork: normalizeWork,
+      normalizeEntryRole: normalizeEntryRole,
+      formatSystemEventText: formatSystemEventText,
       normalizeDelegationDetail: normalizeDelegationDetail,
       createStore: createStore,
       applyServerEvent: applyServerEvent,
