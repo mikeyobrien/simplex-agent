@@ -266,6 +266,21 @@ const HttpRequest = struct {
         }
         return null;
     }
+
+    fn queryParam(self: *const HttpRequest, name: []const u8) ?[]const u8 {
+        const q_pos = std.mem.indexOfScalar(u8, self.target, '?') orelse return null;
+        const query = self.target[q_pos + 1 ..];
+        var it = std.mem.splitScalar(u8, query, '&');
+        while (it.next()) |pair| {
+            if (pair.len == 0) continue;
+            const eq = std.mem.indexOfScalar(u8, pair, '=');
+            const k = if (eq) |i| pair[0..i] else pair;
+            if (std.mem.eql(u8, k, name)) {
+                return if (eq) |i| pair[i + 1 ..] else "";
+            }
+        }
+        return null;
+    }
 };
 
 const IpRateLimit = struct {
@@ -1127,6 +1142,19 @@ pub const WebServer = struct {
                 self.sendSimpleJson(conn, 200, "OK", json, null);
                 return;
             }
+            if (std.mem.eql(u8, req.path, "/api/transcript")) {
+                self.handleGetTranscript(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/models")) {
+                const json = self.control.executeListModelsJson(self.allocator) catch {
+                    self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                    return;
+                };
+                defer self.allocator.free(json);
+                self.sendSimpleJson(conn, 200, "OK", json, null);
+                return;
+            }
             if (std.mem.startsWith(u8, req.path, "/api/delegations/")) {
                 const raw_id = req.path["/api/delegations/".len..];
                 if (raw_id.len == 0 or std.mem.indexOfScalar(u8, raw_id, '/') != null) {
@@ -1138,7 +1166,32 @@ pub const WebServer = struct {
                     return;
                 };
                 defer self.allocator.free(decoded_id);
-                const json_opt = self.encodeDelegationDetailJson(decoded_id) catch {
+
+                var before_opt: ?usize = null;
+                if (req.queryParam("before")) |raw_before| {
+                    if (raw_before.len > 0) {
+                        before_opt = std.fmt.parseInt(usize, raw_before, 10) catch {
+                            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_cursor\",\"message\":\"Query parameter 'before' must be a non-negative integer.\"}", null);
+                            return;
+                        };
+                    }
+                }
+                var limit_opt: ?usize = null;
+                if (req.queryParam("limit")) |raw_limit| {
+                    if (raw_limit.len > 0) {
+                        const parsed_limit = std.fmt.parseInt(usize, raw_limit, 10) catch {
+                            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_limit\",\"message\":\"Query parameter 'limit' must be a positive integer.\"}", null);
+                            return;
+                        };
+                        if (parsed_limit == 0) {
+                            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_limit\",\"message\":\"Query parameter 'limit' must be at least 1.\"}", null);
+                            return;
+                        }
+                        limit_opt = parsed_limit;
+                    }
+                }
+
+                const json_opt = self.encodeDelegationDetailJson(decoded_id, before_opt, limit_opt) catch {
                     self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
                     return;
                 };
@@ -1176,7 +1229,8 @@ pub const WebServer = struct {
                     return;
                 };
                 defer self.allocator.free(decoded_id);
-                const resp_line = self.control.executeCancelByIdJson(decoded_id) catch {
+                const rest_actor = restSurfaceActor(req);
+                const resp_line = self.control.executeCancelByIdJsonWithActor(decoded_id, rest_actor) catch {
                     self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
                     return;
                 };
@@ -1198,7 +1252,14 @@ pub const WebServer = struct {
             }
             const obj = parsed.value.object;
 
+            const rest_actor = restSurfaceActor(req);
             const resp_line: []u8 = blk: {
+                if (std.mem.eql(u8, req.path, "/api/model") or std.mem.eql(u8, req.path, "/api/config/model")) {
+                    break :blk self.control.executeSetModelJson(obj, rest_actor.client_id) catch {
+                        self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                        return;
+                    };
+                }
                 if (std.mem.eql(u8, req.path, "/api/submit")) {
                     break :blk self.control.executeSubmitJson(obj, "web-rest") catch {
                         self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
@@ -1207,7 +1268,7 @@ pub const WebServer = struct {
                 }
                 if (std.mem.eql(u8, req.path, "/api/cancel")) {
                     if (obj.get("id") != null) {
-                        break :blk self.control.executeCancelJson(obj) catch {
+                        break :blk self.control.executeCancelJsonWithActor(obj, rest_actor) catch {
                             self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
                             return;
                         };
@@ -1218,25 +1279,25 @@ pub const WebServer = struct {
                     };
                 }
                 if (std.mem.eql(u8, req.path, "/api/approve")) {
-                    break :blk self.control.executeApproveJson(obj) catch {
+                    break :blk self.control.executeApproveJsonWithActor(obj, rest_actor) catch {
                         self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
                         return;
                     };
                 }
                 if (std.mem.eql(u8, req.path, "/api/steer")) {
-                    break :blk self.control.executeSteerJson(obj) catch {
+                    break :blk self.control.executeSteerJsonWithActor(obj, rest_actor) catch {
                         self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
                         return;
                     };
                 }
                 if (std.mem.eql(u8, req.path, "/api/done")) {
-                    break :blk self.control.executeDoneJson(obj) catch {
+                    break :blk self.control.executeDoneJsonWithActor(obj, rest_actor) catch {
                         self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
                         return;
                     };
                 }
                 if (std.mem.eql(u8, req.path, "/api/wake")) {
-                    break :blk self.control.executeWakeControlJson(obj) catch {
+                    break :blk self.control.executeWakeControlJsonWithActor(obj, rest_actor) catch {
                         self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
                         return;
                     };
@@ -1250,6 +1311,47 @@ pub const WebServer = struct {
         }
 
         self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
+    }
+
+    fn handleGetTranscript(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        var decoded_before: ?[]u8 = null;
+        defer if (decoded_before) |b| self.allocator.free(b);
+        if (req.queryParam("before")) |raw_before| {
+            if (raw_before.len > 0) {
+                decoded_before = urlDecodeAlloc(self.allocator, raw_before) catch {
+                    self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_cursor\",\"message\":\"Invalid 'before' cursor encoding.\"}", null);
+                    return;
+                };
+            }
+        }
+
+        var limit_opt: ?usize = null;
+        if (req.queryParam("limit")) |raw_limit| {
+            if (raw_limit.len > 0) {
+                const parsed_limit = std.fmt.parseInt(usize, raw_limit, 10) catch {
+                    self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_limit\",\"message\":\"Query parameter 'limit' must be a positive integer.\"}", null);
+                    return;
+                };
+                if (parsed_limit == 0) {
+                    self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_limit\",\"message\":\"Query parameter 'limit' must be at least 1.\"}", null);
+                    return;
+                }
+                limit_opt = parsed_limit;
+            }
+        }
+
+        const json = self.control.surfaceHub().encodeTranscriptPageJson(self.allocator, decoded_before, limit_opt) catch |err| switch (err) {
+            error.InvalidCursor => {
+                self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_cursor\",\"message\":\"Invalid 'before' cursor.\"}", null);
+                return;
+            },
+            error.OutOfMemory => {
+                self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                return;
+            },
+        };
+        defer self.allocator.free(json);
+        self.sendSimpleJson(conn, 200, "OK", json, null);
     }
 
     fn handlePostUpload(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
@@ -1501,7 +1603,12 @@ pub const WebServer = struct {
         });
     }
 
-    fn encodeDelegationDetailJson(self: *WebServer, id_or_handle: []const u8) Allocator.Error!?[]u8 {
+    fn encodeDelegationDetailJson(
+        self: *WebServer,
+        id_or_handle: []const u8,
+        before_opt: ?usize,
+        limit_opt: ?usize,
+    ) Allocator.Error!?[]u8 {
         const runner = self.control.assistantRunner();
         const tr = (try runner.store.snapshotTranscript(id_or_handle)) orelse return null;
         defer tr.deinit(runner.allocator);
@@ -1523,8 +1630,19 @@ pub const WebServer = struct {
             text: []const u8,
         };
 
-        const start_idx = if (tr.events.len > max_delegation_events) tr.events.len - max_delegation_events else 0;
-        const visible_events = tr.events[start_idx..];
+        const effective_limit: usize = if (limit_opt) |l|
+            @max(@as(usize, 1), @min(l, max_delegation_events))
+        else
+            max_delegation_events;
+        var end_idx: usize = tr.events.len;
+        if (before_opt) |before_event_idx| {
+            end_idx = 0;
+            while (end_idx < tr.events.len and tr.events[end_idx].event_index < before_event_idx) : (end_idx += 1) {}
+        }
+        const start_idx = end_idx -| effective_limit;
+        const visible_events = tr.events[start_idx..end_idx];
+        const has_more = start_idx > 0;
+        const oldest_cursor: ?usize = if (visible_events.len > 0) visible_events[0].event_index else null;
         const event_views = try aa.alloc(EventView, visible_events.len);
         var last_error_text: ?[]const u8 = null;
         for (visible_events, 0..) |ev, i| {
@@ -1554,12 +1672,28 @@ pub const WebServer = struct {
         const clean_repo: ?[]const u8 = if (tr.repo_root) |r| try store_mod.sanitizePublicText(aa, r) else null;
         const clean_branch: ?[]const u8 = if (tr.branch_name.len > 0) try store_mod.sanitizePublicText(aa, tr.branch_name) else null;
         const clean_worktree: ?[]const u8 = if (tr.worktree_path.len > 0) try store_mod.sanitizePublicText(aa, tr.worktree_path) else null;
+        const raw_target_root: []const u8 = if (entry) |e|
+            (if (e.target_root.len > 0) e.target_root else (tr.repo_root orelse tr.cwd orelse ""))
+        else
+            (tr.repo_root orelse tr.cwd orelse "");
+        const space_slug = try self.control.resolveSpaceSlugForTarget(aa, raw_target_root, proj);
+        const is_cancelled = if (entry) |e|
+            e.canceled or (tr.state == .failed and std.mem.eql(u8, tr.outcome, "Cancelled."))
+        else
+            (tr.state == .failed and std.mem.eql(u8, tr.outcome, "Cancelled."));
+        const outcome_kind: ?[]const u8 = if (is_cancelled)
+            "cancelled"
+        else if (tr.state == .failed)
+            "failed"
+        else
+            null;
+
         const place: ?[]const u8 = if (entry) |e|
             (if (e.target_root.len > 0) try store_mod.sanitizePublicText(aa, e.target_root) else clean_repo orelse clean_cwd)
         else
             clean_repo orelse clean_cwd;
 
-        const err_text: ?[]const u8 = if (tr.state == .failed)
+        const err_text: ?[]const u8 = if (tr.state == .failed and !is_cancelled)
             (if (clean_outcome.len > 0) clean_outcome else last_error_text)
         else
             null;
@@ -1588,6 +1722,10 @@ pub const WebServer = struct {
             .title = clean_title,
             .goal = clean_goal,
             .state = @tagName(tr.state),
+            .space_slug = space_slug,
+            .cancelled = is_cancelled,
+            .is_cancelled = is_cancelled,
+            .outcome_kind = outcome_kind,
             .place = place,
             .cwd = clean_cwd,
             .repo_root = clean_repo,
@@ -1630,6 +1768,8 @@ pub const WebServer = struct {
                 .seen_at_ms = tr.seen_at_ms,
             },
             .total_events = tr.events.len,
+            .has_more = has_more,
+            .oldest_cursor = oldest_cursor,
             .events = event_views,
         });
     }
@@ -1681,11 +1821,26 @@ pub const WebServer = struct {
         disableSigpipe(pair[0]);
         disableSigpipe(pair[1]);
 
+        const surface_kind: daemon_hub.SurfaceKind = blk: {
+            if (req.queryParam("surface_kind")) |raw_kind| {
+                if (daemon_hub.SurfaceKind.parse(raw_kind)) |parsed_kind| break :blk parsed_kind;
+            }
+            break :blk daemon_hub.SurfaceKind.inferFromUserAgent(req.getHeader("User-Agent"));
+        };
+        var decoded_label: ?[]u8 = null;
+        defer if (decoded_label) |l| self.allocator.free(l);
+        if (req.queryParam("surface_label")) |raw_label| {
+            if (raw_label.len > 0) {
+                decoded_label = urlDecodeAlloc(self.allocator, raw_label) catch null;
+            }
+        }
+
         var client_id_buf: [48]u8 = undefined;
-        const client_id = std.fmt.bufPrint(&client_id_buf, "web-{d}", .{self.next_ws_client_seq}) catch "web";
+        const id_prefix: []const u8 = if (surface_kind == .web_mobile) "web-mobile" else "web";
+        const client_id = std.fmt.bufPrint(&client_id_buf, "{s}-{d}", .{ id_prefix, self.next_ws_client_seq }) catch "web";
         self.next_ws_client_seq += 1;
 
-        const sub_id = self.control.attachWebSubscriber(pair[0], client_id) catch |err| {
+        const sub_id = self.control.attachWebSubscriberWithSurface(pair[0], client_id, surface_kind, decoded_label) catch |err| {
             _ = std.c.close(pair[0]);
             _ = std.c.close(pair[1]);
             switch (err) {
@@ -2506,6 +2661,25 @@ fn checkSameOrigin(req: *const HttpRequest, trust_forwarded: bool) bool {
     const origin_port = origin_auth.port orelse origin_default_port;
     const host_port = host_auth.port orelse req_default_port;
     return origin_port == host_port;
+}
+
+fn restSurfaceActor(req: *const HttpRequest) control_socket.SurfaceActor {
+    const kind = daemon_hub.SurfaceKind.inferFromUserAgent(req.getHeader("User-Agent"));
+    const header_label = req.getHeader("X-Simplex-Surface-Label");
+    const label = if (header_label) |hl|
+        (if (std.mem.trim(u8, hl, " \t").len > 0) std.mem.trim(u8, hl, " \t") else kind.defaultLabel())
+    else
+        kind.defaultLabel();
+    const header_cid = req.getHeader("X-Simplex-Client-Id");
+    const cid = if (header_cid) |hc|
+        (if (std.mem.trim(u8, hc, " \t").len > 0) std.mem.trim(u8, hc, " \t") else "web-rest")
+    else
+        "web-rest";
+    return .{
+        .client_id = cid,
+        .surface_kind = @tagName(kind),
+        .surface_label = label,
+    };
 }
 
 pub fn isLoopbackPeerIp(ip: [16]u8) bool {
@@ -4397,4 +4571,682 @@ test "web server serves Android WebAPK PNG icons with valid PNG bytes and valid 
     try std.testing.expect(std.mem.indexOf(u8, asset_sw_js, "\"/icon-192.png\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, asset_sw_js, "\"/icon-512.png\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, asset_sw_js, "\"/icon-maskable-512.png\"") != null);
+}
+
+test "web server exposes spaces catalog, per-job space_slug, is_cancelled, resolution metadata, and delegation pagination" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const places_mod = @import("places.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var asst_dir = try tmp.dir.createDirPathOpen(io, "assistant", .{});
+    defer asst_dir.close(io);
+    var alpha_dir = try tmp.dir.createDirPathOpen(io, "alpha-repo", .{});
+    defer alpha_dir.close(io);
+
+    var asst_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const asst_path = asst_buf[0..try asst_dir.realPath(io, &asst_buf)];
+    var alpha_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const alpha_path = alpha_buf[0..try alpha_dir.realPath(io, &alpha_buf)];
+
+    const added_place = try places_mod.addSpace(allocator, io, asst_path, alpha_path, "alpha", null);
+    defer added_place.deinit(allocator);
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, asst_dir, .{ .workspace = alpha_dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    const token = "spaces-meta-token-0123456789abcdef";
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    const job_alpha_q = try runner.store.createJob(.{
+        .title = "Alpha question",
+        .goal = "Ask user a question in alpha",
+        .cwd = alpha_path,
+        .repo_root = alpha_path,
+    });
+    defer job_alpha_q.deinit(allocator);
+    {
+        const c1 = (try runner.store.claimNextQueued()).?;
+        defer c1.deinit(allocator);
+        try std.testing.expectEqual(store_mod.StepApplyResult.applied, try runner.store.applyStepOutcome(c1.id, c1.rev, .{ .progress = "step 1" }));
+        const c2 = (try runner.store.claimNextQueued()).?;
+        defer c2.deinit(allocator);
+        try std.testing.expectEqual(store_mod.StepApplyResult.applied, try runner.store.applyStepOutcome(c2.id, c2.rev, .{ .progress = "step 2" }));
+        const c3 = (try runner.store.claimNextQueued()).?;
+        defer c3.deinit(allocator);
+        try std.testing.expectEqual(store_mod.StepApplyResult.applied, try runner.store.applyStepOutcome(c3.id, c3.rev, .{
+            .question = "Proceed with deploy?",
+        }));
+    }
+
+    const job_alpha_fail = try runner.store.createJob(.{
+        .title = "Alpha failed job",
+        .goal = "Will fail for real",
+        .cwd = alpha_path,
+        .repo_root = alpha_path,
+    });
+    defer job_alpha_fail.deinit(allocator);
+    {
+        const claimed = (try runner.store.claimNextQueued()).?;
+        defer claimed.deinit(allocator);
+        try std.testing.expectEqualStrings(job_alpha_fail.id, claimed.id);
+        try std.testing.expectEqual(store_mod.StepApplyResult.applied, try runner.store.applyStepOutcome(claimed.id, claimed.rev, .{ .failed = "build failed" }));
+    }
+
+    const job_asst_cancel = try runner.store.createJob(.{
+        .title = "Assistant cancelled job",
+        .goal = "Will be cancelled",
+        .cwd = asst_path,
+        .repo_root = asst_path,
+    });
+    defer job_asst_cancel.deinit(allocator);
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/delegations/{s}/cancel HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Length: 0\r\n\r\n",
+            .{ job_asst_cancel.id, port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+
+        const spaces = obj.get("spaces").?.array.items;
+        var found_alpha_space = false;
+        for (spaces) |sp| {
+            if (std.mem.eql(u8, sp.object.get("slug").?.string, "alpha")) {
+                found_alpha_space = true;
+                try std.testing.expectEqualStrings("alpha", sp.object.get("label").?.string);
+                try std.testing.expectEqualStrings(alpha_path, sp.object.get("path").?.string);
+            }
+        }
+        try std.testing.expect(found_alpha_space);
+
+        const jobs = obj.get("work").?.object.get("jobs").?.array.items;
+        var saw_q = false;
+        var saw_cancel = false;
+        var saw_fail = false;
+        for (jobs) |job| {
+            const j_id = job.object.get("id").?.string;
+            if (std.mem.eql(u8, j_id, job_alpha_q.id)) {
+                saw_q = true;
+                try std.testing.expectEqualStrings("alpha", job.object.get("space_slug").?.string);
+                try std.testing.expect(!job.object.get("is_cancelled").?.bool);
+                try std.testing.expect(!job.object.get("cancelled").?.bool);
+                try std.testing.expect(job.object.get("outcome_kind") == null or job.object.get("outcome_kind").? == .null);
+            } else if (std.mem.eql(u8, j_id, job_asst_cancel.id)) {
+                saw_cancel = true;
+                try std.testing.expectEqualStrings("failed", job.object.get("state").?.string);
+                try std.testing.expectEqualStrings("assistant", job.object.get("space_slug").?.string);
+                try std.testing.expect(job.object.get("is_cancelled").?.bool);
+                try std.testing.expect(job.object.get("cancelled").?.bool);
+                try std.testing.expectEqualStrings("cancelled", job.object.get("outcome_kind").?.string);
+            } else if (std.mem.eql(u8, j_id, job_alpha_fail.id)) {
+                saw_fail = true;
+                try std.testing.expectEqualStrings("failed", job.object.get("state").?.string);
+                try std.testing.expectEqualStrings("alpha", job.object.get("space_slug").?.string);
+                try std.testing.expect(!job.object.get("is_cancelled").?.bool);
+                try std.testing.expect(!job.object.get("cancelled").?.bool);
+                try std.testing.expectEqualStrings("failed", job.object.get("outcome_kind").?.string);
+            }
+        }
+        try std.testing.expect(saw_q and saw_cancel and saw_fail);
+    }
+
+    const desktop_hdrs = try std.fmt.allocPrint(
+        allocator,
+        "Authorization: Bearer {s}\r\nUser-Agent: Mozilla/5.0 (Macintosh)\r\n",
+        .{token},
+    );
+    defer allocator.free(desktop_hdrs);
+    var ws_client = try TestWsClient.connect(allocator, io, port, desktop_hdrs);
+    defer ws_client.close();
+    const ws_snap = try ws_client.readUntilEventType("snapshot", 4);
+    defer allocator.free(ws_snap);
+
+    {
+        const body = try std.fmt.allocPrint(
+            allocator,
+            "{{\"id\":\"{s}\",\"answer\":\"yes\"}}",
+            .{job_alpha_q.id},
+        );
+        defer allocator.free(body);
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/approve HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, body.len, body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        const resolved_by = parsed.value.object.get("resolved_by").?.object;
+        try std.testing.expectEqualStrings("web_mobile", resolved_by.get("surface_kind").?.string);
+        try std.testing.expectEqualStrings("Mobile Web", resolved_by.get("surface_label").?.string);
+    }
+
+    {
+        const work_ev = try ws_client.readUntilEventType("work_update", 6);
+        defer allocator.free(work_ev);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, work_ev, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expect(obj.get("spaces").?.array.items.len >= 1);
+        const res_obj = obj.get("resolution").?.object;
+        try std.testing.expectEqualStrings(job_alpha_q.id, res_obj.get("delegation_id").?.string);
+        try std.testing.expectEqualStrings("approved", res_obj.get("action").?.string);
+        try std.testing.expectEqualStrings("web_mobile", res_obj.get("surface_kind").?.string);
+        try std.testing.expectEqualStrings("Mobile Web", res_obj.get("surface_label").?.string);
+    }
+
+    {
+        const req1 = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/delegations/{s}?limit=2 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ job_alpha_q.id, port, token },
+        );
+        defer allocator.free(req1);
+        const resp1 = try testHttpRequest(allocator, io, port, req1);
+        defer resp1.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp1.status);
+        const p1 = try std.json.parseFromSlice(std.json.Value, allocator, resp1.body, .{});
+        defer p1.deinit();
+        const o1 = p1.value.object;
+        try std.testing.expectEqualStrings("alpha", o1.get("space_slug").?.string);
+        try std.testing.expectEqual(@as(usize, 2), o1.get("events").?.array.items.len);
+        try std.testing.expect(o1.get("has_more").?.bool);
+        const cursor1 = o1.get("oldest_cursor").?.integer;
+
+        const req2 = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/delegations/{s}?before={d}&limit=2 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ job_alpha_q.id, cursor1, port, token },
+        );
+        defer allocator.free(req2);
+        const resp2 = try testHttpRequest(allocator, io, port, req2);
+        defer resp2.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp2.status);
+        const p2 = try std.json.parseFromSlice(std.json.Value, allocator, resp2.body, .{});
+        defer p2.deinit();
+        const ev2 = p2.value.object.get("events").?.array.items;
+        try std.testing.expect(ev2.len > 0);
+        try std.testing.expect(ev2[ev2.len - 1].object.get("event_index").?.integer < cursor1);
+    }
+}
+
+test "web server GET /api/transcript paginates across in-memory ring buffer and JSONL session journal" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const event_log = @import("../journal/event_log.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+        .provider = "test",
+        .model = "test-model",
+    });
+    defer writer.close();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    const hub = runner.surfaceHub().?;
+    const total_msgs: usize = 270;
+    var i: usize = 0;
+    while (i < total_msgs) : (i += 1) {
+        var text_buf: [64]u8 = undefined;
+        const text = try std.fmt.bufPrint(&text_buf, "turn-{d}", .{i});
+        if (i % 2 == 0) {
+            _ = try writer.appendUserRequest(allocator, text, .prompt, &.{});
+            _ = try hub.appendEntry("user", text);
+        } else {
+            _ = try writer.append(.{
+                .model_reply = .{
+                    .model = "test-model",
+                    .kind = .answer,
+                    .text = text,
+                    .final = true,
+                },
+            });
+            _ = try hub.appendEntry("assistant", text);
+        }
+    }
+
+    const token = "transcript-page-token-0123456789abcdef";
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    var pages: std.ArrayList([][]u8) = .empty;
+    defer {
+        for (pages.items) |page| {
+            for (page) |t| allocator.free(t);
+            allocator.free(page);
+        }
+        pages.deinit(allocator);
+    }
+
+    var cursor: []u8 = blk: {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const entries = obj.get("entries").?.array.items;
+        try std.testing.expectEqual(@as(usize, 50), entries.len);
+        try std.testing.expect(obj.get("has_more").?.bool);
+        const first_page = try allocator.alloc([]u8, entries.len);
+        for (entries, 0..) |e, idx| {
+            first_page[idx] = try allocator.dupe(u8, e.object.get("text").?.string);
+        }
+        try pages.append(allocator, first_page);
+        break :blk try allocator.dupe(u8, obj.get("oldest_cursor").?.string);
+    };
+    defer allocator.free(cursor);
+
+    var reached_start = false;
+    var step: usize = 0;
+    while (step < 15) : (step += 1) {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/transcript?before={s}&limit=50 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ cursor, port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const entries = obj.get("entries").?.array.items;
+        try std.testing.expect(entries.len > 0);
+        const page = try allocator.alloc([]u8, entries.len);
+        for (entries, 0..) |e, idx| {
+            page[idx] = try allocator.dupe(u8, e.object.get("text").?.string);
+        }
+        try pages.append(allocator, page);
+
+        const next_c = obj.get("oldest_cursor").?.string;
+        allocator.free(cursor);
+        cursor = try allocator.dupe(u8, next_c);
+
+        if (!obj.get("has_more").?.bool) {
+            reached_start = true;
+            break;
+        }
+    }
+    try std.testing.expect(reached_start);
+
+    var combined: std.ArrayList([]const u8) = .empty;
+    defer combined.deinit(allocator);
+    var p_i = pages.items.len;
+    while (p_i > 0) {
+        p_i -= 1;
+        for (pages.items[p_i]) |t| try combined.append(allocator, t);
+    }
+    try std.testing.expectEqual(total_msgs, combined.items.len);
+    for (combined.items, 0..) |t, idx| {
+        var exp_buf: [64]u8 = undefined;
+        const exp = try std.fmt.bufPrint(&exp_buf, "turn-{d}", .{idx});
+        try std.testing.expectEqualStrings(exp, t);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/transcript?before={s}&limit=50 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ cursor, port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("entries").?.array.items.len);
+        try std.testing.expect(!parsed.value.object.get("has_more").?.bool);
+        try std.testing.expect(parsed.value.object.get("oldest_cursor") == null or parsed.value.object.get("oldest_cursor").? == .null);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/transcript?before=bad-cursor HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
+    }
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/transcript?limit=0 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
+    }
+}
+
+test "web server tracks surface presence on WS connect and disconnect with UA detection" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    const token = "presence-ws-token-0123456789abcdef";
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    const desktop_hdrs = try std.fmt.allocPrint(
+        allocator,
+        "Authorization: Bearer {s}\r\nUser-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X)\r\n",
+        .{token},
+    );
+    defer allocator.free(desktop_hdrs);
+    const mobile_hdrs = try std.fmt.allocPrint(
+        allocator,
+        "Authorization: Bearer {s}\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)\r\n",
+        .{token},
+    );
+    defer allocator.free(mobile_hdrs);
+
+    var desktop = try TestWsClient.connect(allocator, io, port, desktop_hdrs);
+    defer desktop.close();
+    {
+        const snap = try desktop.readUntilEventType("snapshot", 4);
+        defer allocator.free(snap);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, snap, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("surface_count").?.integer);
+        const surfs = parsed.value.object.get("surfaces").?.array.items;
+        try std.testing.expectEqualStrings("web_desktop", surfs[0].object.get("kind").?.string);
+    }
+
+    var mobile = try TestWsClient.connect(allocator, io, port, mobile_hdrs);
+    var mobile_open = true;
+    defer if (mobile_open) mobile.close();
+    {
+        const snap = try mobile.readUntilEventType("snapshot", 4);
+        defer allocator.free(snap);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, snap, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("surface_count").?.integer);
+    }
+    {
+        const pres = try desktop.readUntilEventType("presence_update", 4);
+        defer allocator.free(pres);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, pres, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("surface_count").?.integer);
+        var has_mobile = false;
+        for (parsed.value.object.get("surfaces").?.array.items) |s| {
+            if (std.mem.eql(u8, s.object.get("kind").?.string, "web_mobile")) has_mobile = true;
+        }
+        try std.testing.expect(has_mobile);
+    }
+
+    mobile.close();
+    mobile_open = false;
+    {
+        const pres = try desktop.readUntilEventType("presence_update", 6);
+        defer allocator.free(pres);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, pres, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("surface_count").?.integer);
+        try std.testing.expectEqualStrings("web_desktop", parsed.value.object.get("surfaces").?.array.items[0].object.get("kind").?.string);
+    }
+}
+
+test "web server GET /api/models, POST /api/model, and WS set_model validate inputs and broadcast updates" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ModelBridgeSpy = struct {
+        model: []const u8 = "openai/gpt-4o",
+        effort: []const u8 = "medium",
+
+        fn listModels(_: *anyopaque, alloc: Allocator) Allocator.Error!?[][]u8 {
+            const out = try alloc.alloc([]u8, 2);
+            errdefer alloc.free(out);
+            out[0] = try alloc.dupe(u8, "openai/gpt-4o");
+            errdefer alloc.free(out[0]);
+            out[1] = try alloc.dupe(u8, "openai/gpt-5");
+            return out;
+        }
+
+        fn setModel(
+            ctx: *anyopaque,
+            alloc: Allocator,
+            model_opt: ?[]const u8,
+            effort_opt: ?[]const u8,
+            _: []const u8,
+        ) Allocator.Error!daemon_hub.ModelSelectionResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (model_opt) |m| {
+                if (std.mem.eql(u8, m, "openai/gpt-4o")) {
+                    self.model = "openai/gpt-4o";
+                } else if (std.mem.eql(u8, m, "openai/gpt-5")) {
+                    self.model = "openai/gpt-5";
+                } else {
+                    const mc = try alloc.dupe(u8, self.model);
+                    errdefer alloc.free(mc);
+                    const ec = try alloc.dupe(u8, self.effort);
+                    errdefer alloc.free(ec);
+                    return .{
+                        .ok = false,
+                        .code = "invalid_model",
+                        .message = try alloc.dupe(u8, "Unknown model"),
+                        .model = mc,
+                        .effort = ec,
+                    };
+                }
+            }
+            if (effort_opt) |e| {
+                if (std.mem.eql(u8, e, "high")) {
+                    self.effort = "high";
+                } else if (std.mem.eql(u8, e, "max")) {
+                    self.effort = "max";
+                } else if (std.mem.eql(u8, e, "low")) {
+                    self.effort = "low";
+                } else {
+                    self.effort = "medium";
+                }
+            }
+            return .{
+                .ok = true,
+                .model = try alloc.dupe(u8, self.model),
+                .effort = try alloc.dupe(u8, self.effort),
+            };
+        }
+    };
+    var spy: ModelBridgeSpy = .{};
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+    runner.setDaemonCallbacks(.{
+        .ctx = &spy,
+        .on_list_models = ModelBridgeSpy.listModels,
+        .on_set_model = ModelBridgeSpy.setModel,
+    });
+    const hub = runner.surfaceHub().?;
+    try hub.setMetadata("openai/gpt-4o", "medium");
+
+    const token = "model-switch-token-0123456789abcdef";
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/models HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expect(obj.get("ok").?.bool);
+        try std.testing.expectEqualStrings("openai/gpt-4o", obj.get("current").?.object.get("model").?.string);
+        try std.testing.expectEqualStrings("medium", obj.get("current").?.object.get("effort").?.string);
+        try std.testing.expectEqual(@as(usize, 2), obj.get("models").?.array.items.len);
+        try std.testing.expect(obj.get("efforts").?.array.items.len >= 4);
+    }
+
+    {
+        const body = "{}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/model HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, body.len, body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
+    }
+
+    {
+        const body = "{\"effort\":\"bogus\"}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/model HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, body.len, body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
+    }
+
+    try hub.setTurnState(true, "streaming");
+    {
+        const body = "{\"model\":\"openai/gpt-5\",\"effort\":\"high\"}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/model HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, body.len, body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 409), resp.status);
+    }
+    try hub.setTurnState(false, "idle");
+
+    const bearer_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}\r\n", .{token});
+    defer allocator.free(bearer_hdr);
+    var ws_client = try TestWsClient.connect(allocator, io, port, bearer_hdr);
+    defer ws_client.close();
+    const ws_snap = try ws_client.readUntilEventType("snapshot", 4);
+    defer allocator.free(ws_snap);
+
+    {
+        const body = "{\"model\":\"openai/gpt-5\",\"effort\":\"high\"}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/config/model HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, body.len, body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("openai/gpt-5", parsed.value.object.get("model").?.string);
+        try std.testing.expectEqualStrings("high", parsed.value.object.get("effort").?.string);
+    }
+
+    {
+        const meta_ev = try ws_client.readUntilEventType("metadata_update", 6);
+        defer allocator.free(meta_ev);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, meta_ev, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("openai/gpt-5", parsed.value.object.get("model").?.string);
+        try std.testing.expectEqualStrings("high", parsed.value.object.get("effort").?.string);
+    }
+
+    try ws_client.sendText("{\"op\":\"set_model\",\"effort\":\"max\"}");
+    {
+        const meta_ev = try ws_client.readUntilEventType("metadata_update", 6);
+        defer allocator.free(meta_ev);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, meta_ev, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("openai/gpt-5", parsed.value.object.get("model").?.string);
+        try std.testing.expectEqualStrings("max", parsed.value.object.get("effort").?.string);
+    }
 }

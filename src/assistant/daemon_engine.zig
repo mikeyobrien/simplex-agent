@@ -42,6 +42,33 @@ pub const SetupNoticeHook = struct {
     current: *const fn (ctx: *anyopaque) ?[]const u8,
 };
 
+pub const ModelHook = struct {
+    ctx: *anyopaque,
+    list_models: ?*const fn (ctx: *anyopaque, allocator: Allocator) Allocator.Error!?[][]u8 = null,
+    set_model: ?*const fn (
+        ctx: *anyopaque,
+        allocator: Allocator,
+        model_opt: ?[]const u8,
+        effort_opt: ?[]const u8,
+        provider_out: *ChatProvider,
+    ) Allocator.Error!daemon_hub_mod.ModelSelectionResult = null,
+};
+
+const PendingModelRequest = struct {
+    allocator: Allocator,
+    model_opt: ?[]const u8,
+    effort_opt: ?[]const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    result: ?daemon_hub_mod.ModelSelectionResult = null,
+};
+
+const PendingListModelsRequest = struct {
+    allocator: Allocator,
+    done: std.atomic.Value(bool) = .init(false),
+    result: ?[][]u8 = null,
+    failed_oom: bool = false,
+};
+
 const PendingSubmit = struct {
     prompt: []u8,
     attachments: []daemon_hub_mod.UploadedAttachment = &.{},
@@ -433,14 +460,18 @@ pub const DaemonEngine = struct {
     command_executor: ?CommandExecutor = null,
     metadata_hook: ?MetadataHook = null,
     setup_notice_hook: ?SetupNoticeHook = null,
+    model_hook: ?ModelHook = null,
     setup_notice: ?[]const u8 = null,
     external_stop: ?*const std.atomic.Value(bool) = null,
     command_pipe: WakePipe,
     cmd_mutex: Io.Mutex = .init,
     pending_cmds: std.ArrayList(DaemonCommand) = .empty,
+    pending_model_reqs: std.ArrayList(*PendingModelRequest) = .empty,
+    pending_list_reqs: std.ArrayList(*PendingListModelsRequest) = .empty,
     pending_submits: std.ArrayList(PendingSubmit) = .empty,
     pending_submit_count: std.atomic.Value(usize) = .init(0),
     foreground_busy: std.atomic.Value(bool) = .init(false),
+    in_run_loop: std.atomic.Value(bool) = .init(false),
     shutdown_requested: std.atomic.Value(bool) = .init(false),
     upgrade_mutex: Io.Mutex = .init,
     upgrade_state: UpgradeState = .none,
@@ -466,6 +497,7 @@ pub const DaemonEngine = struct {
         command_executor: ?CommandExecutor = null,
         metadata_hook: ?MetadataHook = null,
         setup_notice_hook: ?SetupNoticeHook = null,
+        model_hook: ?ModelHook = null,
         setup_notice: ?[]const u8 = null,
         external_stop: ?*const std.atomic.Value(bool) = null,
     };
@@ -484,6 +516,7 @@ pub const DaemonEngine = struct {
             .command_executor = opts.command_executor,
             .metadata_hook = opts.metadata_hook,
             .setup_notice_hook = opts.setup_notice_hook,
+            .model_hook = opts.model_hook,
             .setup_notice = opts.setup_notice,
             .external_stop = opts.external_stop,
             .command_pipe = WakePipe.init(),
@@ -498,6 +531,8 @@ pub const DaemonEngine = struct {
         self.cmd_mutex.lockUncancelable(self.io);
         for (self.pending_cmds.items) |cmd| cmd.deinit(self.allocator);
         self.pending_cmds.deinit(self.allocator);
+        self.pending_model_reqs.deinit(self.allocator);
+        self.pending_list_reqs.deinit(self.allocator);
         self.cmd_mutex.unlock(self.io);
         self.clearPendingSubmits();
         self.pending_submits.deinit(self.allocator);
@@ -528,6 +563,8 @@ pub const DaemonEngine = struct {
             .on_shutdown = onShutdownCallback,
             .on_upgrade = onUpgradeCallback,
             .is_upgrading = isUpgradingCallback,
+            .on_list_models = onListModelsCallback,
+            .on_set_model = onSetModelCallback,
         });
     }
 
@@ -565,6 +602,8 @@ pub const DaemonEngine = struct {
     }
 
     pub fn run(self: *DaemonEngine) !void {
+        self.in_run_loop.store(true, .release);
+        defer self.in_run_loop.store(false, .release);
         try self.step();
         while (!self.shouldStop()) {
             const timeout_ms: i32 = if (self.upgrade_active_flag.load(.acquire)) 50 else 100;
@@ -786,6 +825,175 @@ pub const DaemonEngine = struct {
         return self.upgrade_active_flag.load(.acquire);
     }
 
+    fn onListModelsCallback(ctx: *anyopaque, allocator: Allocator) Allocator.Error!?[][]u8 {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        if (!self.in_run_loop.load(.acquire)) {
+            return self.executeListModels(allocator);
+        }
+
+        var req = PendingListModelsRequest{ .allocator = allocator };
+        self.cmd_mutex.lockUncancelable(self.io);
+        self.pending_list_reqs.append(self.allocator, &req) catch {
+            self.cmd_mutex.unlock(self.io);
+            return error.OutOfMemory;
+        };
+        self.cmd_mutex.unlock(self.io);
+        self.command_pipe.notify();
+
+        const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + 5_000;
+        while (!req.done.load(.acquire)) {
+            if (self.shouldStop() or std.Io.Clock.awake.now(self.io).toMilliseconds() >= deadline) {
+                self.cmd_mutex.lockUncancelable(self.io);
+                if (!req.done.load(.acquire)) {
+                    for (self.pending_list_reqs.items, 0..) |item, i| {
+                        if (item == &req) {
+                            _ = self.pending_list_reqs.orderedRemove(i);
+                            break;
+                        }
+                    }
+                    self.cmd_mutex.unlock(self.io);
+                    return null;
+                }
+                self.cmd_mutex.unlock(self.io);
+                break;
+            }
+            self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+        }
+        if (req.failed_oom) return error.OutOfMemory;
+        return req.result;
+    }
+
+    fn onSetModelCallback(
+        ctx: *anyopaque,
+        allocator: Allocator,
+        model_opt: ?[]const u8,
+        effort_opt: ?[]const u8,
+        _: []const u8,
+    ) Allocator.Error!daemon_hub_mod.ModelSelectionResult {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        if (self.foreground_busy.load(.acquire) or self.pending_submit_count.load(.acquire) > 0) {
+            return self.makeModelError(allocator, "turn_busy", "Cannot switch model or effort while a foreground turn is running.");
+        }
+        if (!self.in_run_loop.load(.acquire)) {
+            return self.applyModelSelection(allocator, model_opt, effort_opt);
+        }
+
+        var req = PendingModelRequest{
+            .allocator = allocator,
+            .model_opt = model_opt,
+            .effort_opt = effort_opt,
+        };
+        self.cmd_mutex.lockUncancelable(self.io);
+        self.pending_model_reqs.append(self.allocator, &req) catch {
+            self.cmd_mutex.unlock(self.io);
+            return error.OutOfMemory;
+        };
+        self.cmd_mutex.unlock(self.io);
+        self.command_pipe.notify();
+
+        const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + 5_000;
+        while (!req.done.load(.acquire)) {
+            if (self.shouldStop() or std.Io.Clock.awake.now(self.io).toMilliseconds() >= deadline) {
+                self.cmd_mutex.lockUncancelable(self.io);
+                if (!req.done.load(.acquire)) {
+                    for (self.pending_model_reqs.items, 0..) |item, i| {
+                        if (item == &req) {
+                            _ = self.pending_model_reqs.orderedRemove(i);
+                            break;
+                        }
+                    }
+                    self.cmd_mutex.unlock(self.io);
+                    return self.makeModelError(allocator, "timeout", "Timed out waiting for daemon engine to apply model switch.");
+                }
+                self.cmd_mutex.unlock(self.io);
+                break;
+            }
+            self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+        }
+        return req.result orelse self.makeModelError(allocator, "set_model_failed", "Model switch produced no result.");
+    }
+
+    fn executeListModels(self: *DaemonEngine, allocator: Allocator) Allocator.Error!?[][]u8 {
+        if (self.model_hook) |hook| {
+            if (hook.list_models) |list_fn| {
+                return try list_fn(hook.ctx, allocator);
+            }
+        }
+        const cur = self.app.model_label orelse self.session.model_name orelse return null;
+        if (cur.len == 0) return null;
+        const out = try allocator.alloc([]u8, 1);
+        errdefer allocator.free(out);
+        out[0] = try allocator.dupe(u8, cur);
+        return out;
+    }
+
+    fn applyModelSelection(
+        self: *DaemonEngine,
+        allocator: Allocator,
+        model_opt: ?[]const u8,
+        effort_opt: ?[]const u8,
+    ) Allocator.Error!daemon_hub_mod.ModelSelectionResult {
+        if (self.worker.isBusy() or self.pending_submits.items.len > 0) {
+            return self.makeModelError(allocator, "turn_busy", "Cannot switch model or effort while a foreground turn is running.");
+        }
+        if (self.model_hook) |hook| {
+            if (hook.set_model) |set_fn| {
+                const res = try set_fn(hook.ctx, allocator, model_opt, effort_opt, &self.provider);
+                if (res.ok) {
+                    if (self.metadata_hook) |meta| {
+                        meta.refresh(meta.ctx) catch {};
+                    }
+                }
+                return res;
+            }
+        }
+        if (model_opt != null) {
+            return self.makeModelError(allocator, "unsupported", "Model switching requires a configured provider bridge.");
+        }
+        if (effort_opt) |eff_str| {
+            const parsed = provider_mod.ReasoningEffort.parse(eff_str) orelse {
+                return self.makeModelError(allocator, "invalid_effort", "Invalid reasoning effort.");
+            };
+            self.session.reasoning_effort = parsed;
+            if (self.acp_client) |acp| {
+                acp.setEffort(parsed.name()) catch {};
+            }
+            if (!self.session.use_acp) {
+                self.runner.publishNativeEffort(parsed);
+            }
+            self.app.setEffortLabel(parsed.name());
+            const m_copy = try allocator.dupe(u8, self.app.model_label orelse "default");
+            errdefer allocator.free(m_copy);
+            const e_copy = try allocator.dupe(u8, parsed.name());
+            return .{
+                .ok = true,
+                .model = m_copy,
+                .effort = e_copy,
+            };
+        }
+        return self.makeModelError(allocator, "invalid_request", "At least one of 'model' or 'effort' must be provided.");
+    }
+
+    fn makeModelError(
+        self: *const DaemonEngine,
+        allocator: Allocator,
+        code: []const u8,
+        msg: []const u8,
+    ) Allocator.Error!daemon_hub_mod.ModelSelectionResult {
+        const m_copy = try allocator.dupe(u8, self.app.model_label orelse "default");
+        errdefer allocator.free(m_copy);
+        const e_copy = try allocator.dupe(u8, self.app.effort_label orelse "medium");
+        errdefer allocator.free(e_copy);
+        const msg_copy = try allocator.dupe(u8, msg);
+        return .{
+            .ok = false,
+            .code = code,
+            .message = msg_copy,
+            .model = m_copy,
+            .effort = e_copy,
+        };
+    }
+
     fn onUpgradeCallback(ctx: *anyopaque, req: daemon_hub_mod.UpgradeRequest) daemon_hub_mod.UpgradeDecision {
         const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
         self.upgrade_mutex.lockUncancelable(self.io);
@@ -843,9 +1051,30 @@ pub const DaemonEngine = struct {
             batch.deinit(self.allocator);
         }
 
+        var model_reqs: std.ArrayList(*PendingModelRequest) = .empty;
+        defer model_reqs.deinit(self.allocator);
+        var list_reqs: std.ArrayList(*PendingListModelsRequest) = .empty;
+        defer list_reqs.deinit(self.allocator);
+
         self.cmd_mutex.lockUncancelable(self.io);
         std.mem.swap(std.ArrayList(DaemonCommand), &self.pending_cmds, &batch);
+        std.mem.swap(std.ArrayList(*PendingModelRequest), &self.pending_model_reqs, &model_reqs);
+        std.mem.swap(std.ArrayList(*PendingListModelsRequest), &self.pending_list_reqs, &list_reqs);
         self.cmd_mutex.unlock(self.io);
+
+        for (list_reqs.items) |lreq| {
+            if (self.executeListModels(lreq.allocator)) |models_opt| {
+                lreq.result = models_opt;
+            } else |_| {
+                lreq.failed_oom = true;
+            }
+            lreq.done.store(true, .release);
+        }
+
+        for (model_reqs.items) |mreq| {
+            mreq.result = self.applyModelSelection(mreq.allocator, mreq.model_opt, mreq.effort_opt) catch null;
+            mreq.done.store(true, .release);
+        }
 
         for (batch.items) |cmd| {
             switch (cmd) {
