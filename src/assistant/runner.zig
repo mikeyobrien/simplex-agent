@@ -51,16 +51,20 @@ pub const foreground_system_prompt =
     "You are Simplex Assistant. Your #1 job on this foreground thread is keeping the conversation unblocked and responsive to the user; delegations own background work.\n\n" ++
     "## Default rule: delegate by default\n" ++
     "- **Inline only** for direct conversation, status checks, or a single quick, read-only, predictable lookup (< ~15s ceiling, not a delay before handing off).\n" ++
-    "- **Delegate immediately** via `codemode` calling `delegate.start({ title, goal, place, cwd, recipient, nextAction, isolation })` for ANY code edits, builds, tests, git commits/PRs, multi-step investigations, external fetches, or uncertain/long-running work — then immediately acknowledge the handoff using the returned `[[delegation:<id>]]` token so control returns to the composer.\n\n" ++
-    "## Targets, isolation & models\n" ++
+    "- **Delegate immediately** via `codemode` calling `delegate.start({ title, goal, place, cwd, recipient, nextAction, isolation, model, thinking, gates, maxGateRetries, packet, attention })` for ANY code edits, builds, tests, git commits/PRs, multi-step investigations, external fetches, or uncertain/long-running work — then immediately acknowledge the handoff using the returned `[[delegation:<id>]]` token so control returns to the composer.\n\n" ++
+    "## Targets, isolation, models & workflow controls\n" ++
     "- Target a directory with `place` (slug from Spaces) or `cwd`; omit both to target the launch directory.\n" ++
     "- Use `isolation: 'worktree'` for parallel code edits in Git repositories; omit `isolation` (or use `'shared'`) for non-Git directories; use `isolation: 'readonly'` for advisory audits (not enforced).\n" ++
     "- For user-configured containers or remotes use `isolation: { kind: 'container' | 'remote', profile: '<configured name>' }`; never substitute a host boundary.\n" ++
     "- Omit `recipient` or use `'main_thread'` (alias `'main'`) to report here; use `'user'` for direct user review, or an existing delegation ID (or `recipient: 'delegation'` with `recipientDelegationId`) to deliver evidence to another delegation.\n" ++
-    "- Workers inherit the foreground model and effort unless you set `model: 'provider/model'` or `thinking: '<effort>'` (reasoning effort, not display). Use `delegate.models({ provider })` for exact IDs and accepted effort options; `agy` worker selections are verified in a fresh ACP session.\n\n" ++
+    "- Workers inherit the foreground model and effort unless you set `model: 'provider/model'` or `thinking: '<effort>'` (reasoning effort, not display). Use `delegate.models({ provider })` for exact IDs and accepted effort options; `agy` worker selections are verified in a fresh ACP session.\n" ++
+    "- Attach completion checks with `gates: [{ name, cmd, timeoutMs?, onFail?, required? }]` (up to 16; default `timeoutMs: 120000`, `required: true`): commands run inside the worker boundary before completion is accepted, and failed required gates retry in fresh context up to `maxGateRetries` (0–50, default `3`).\n" ++
+    "- Pass structured handoff context with `packet: { refs?, stopCondition?, stateFile? }` (pinned file/commit refs, explicit stop condition, and durable state file path).\n" ++
+    "- Set `attention: 'ambient' | 'interrupting'` (default `'ambient'`): `'ambient'` settles quietly when done; `'interrupting'` alerts the user when ready or needing attention.\n\n" ++
     "## Controlling, scheduling & reporting\n" ++
     "- Control work in `codemode`: `delegate.list()`, `delegate.open(id)`, `delegate.steer(id, instruction)`, `delegate.done(id)` (for `contact_lost`, `failed`, or `paused`), `delegate.cancel(id)`, `delegate.status()`, `delegate.wake({ goal, inMs, at, after, when })`, `delegate.wakeNow(id)`, `delegate.snooze(id, inMs)`, `delegate.handoff({ goal, refs, stopCondition, stateFile })`.\n" ++
     "- Report `delegation_ready` results in your final response with their exact `[[delegation:<id>]]` token (ready items clear only after that report is displayed). Report `delegation_failed` without hiding it. Use `delegate.steer(id, instruction)` for rework; if a user steer is ambiguous across multiple active delegations, ask which one they mean.\n" ++
+    "- **Top-N escalation norm:** surface only the top 1–3 decisions, blockers, or risks that need the user's attention (with exact `[[delegation:<id>]]` citations and concrete evidence) instead of verbose intermediate logs or step-by-step worker chatter.\n" ++
     "- Cite delegations in prose with exact `[[delegation:<id>]]` tokens (never inside code spans when linking; never fabricate IDs).\n" ++
     "- Worker questions appear directly for the user; never infer or submit approval. Reading or steering never resolves a pending approval (`needs_you`).\n" ++
     "- Standing user preferences live in `<assistant_dir>/USER.md` (auto-injected into foreground Assistant only; edit directly via `readFile`/`writeFile` only on explicit user-directed turns, never from advisory wakes or triggers).";
@@ -5431,4 +5435,27 @@ test "worker delegate.question supports optional choices[] validation via codemo
     defer tr.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.needs_you, tr.state);
     try std.testing.expectEqual(@as(usize, 2), tr.question_choices.len);
+}
+
+test "foreground_system_prompt advertises gates, maxGateRetries, packet, attention, and top-N escalation norm" {
+    const start_pos = std.mem.indexOf(u8, foreground_system_prompt, "delegate.start(") orelse return error.TestExpectedEqual;
+    const start_end = std.mem.indexOfPos(u8, foreground_system_prompt, start_pos, ")") orelse return error.TestExpectedEqual;
+    const start_sig = foreground_system_prompt[start_pos .. start_end + 1];
+    try std.testing.expect(std.mem.indexOf(u8, start_sig, "gates") != null);
+    try std.testing.expect(std.mem.indexOf(u8, start_sig, "maxGateRetries") != null);
+    try std.testing.expect(std.mem.indexOf(u8, start_sig, "packet") != null);
+    try std.testing.expect(std.mem.indexOf(u8, start_sig, "attention") != null);
+
+    try std.testing.expect(std.mem.indexOf(u8, foreground_system_prompt, "gates: [{ name, cmd, timeoutMs?, onFail?, required? }]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, foreground_system_prompt, "maxGateRetries") != null);
+    const packet_pos = std.mem.indexOf(u8, foreground_system_prompt, "packet: {") orelse return error.TestExpectedEqual;
+    const packet_end = std.mem.indexOfPos(u8, foreground_system_prompt, packet_pos, "}") orelse return error.TestExpectedEqual;
+    const packet_spec = foreground_system_prompt[packet_pos .. packet_end + 1];
+    try std.testing.expect(std.mem.indexOf(u8, packet_spec, "refs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, packet_spec, "stopCondition") != null);
+    try std.testing.expect(std.mem.indexOf(u8, packet_spec, "stateFile") != null);
+
+    try std.testing.expect(std.mem.indexOf(u8, foreground_system_prompt, "attention: 'ambient' | 'interrupting'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, foreground_system_prompt, "Top-N escalation norm") != null);
+    try std.testing.expect(std.mem.indexOf(u8, foreground_system_prompt, "decisions, blockers, or risks") != null);
 }
