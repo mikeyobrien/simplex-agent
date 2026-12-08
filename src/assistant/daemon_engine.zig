@@ -79,12 +79,48 @@ const AttentionKey = struct {
     rev: u64,
 };
 
+fn sliceHash(bytes: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, bytes);
+}
+
 const TrackedToolCard = struct {
     hub_entry_id: u64,
     state: app_mod.ToolState,
+    reasoning_len: usize,
+    reasoning_hash: u64,
     output_len: usize,
+    output_hash: u64,
     command_len: usize,
+    command_hash: u64,
+    exit_code: ?i32,
     elapsed_ms: u64,
+
+    fn fromCard(hub_entry_id: u64, card: app_mod.ToolCard) TrackedToolCard {
+        return .{
+            .hub_entry_id = hub_entry_id,
+            .state = card.state,
+            .reasoning_len = card.reasoning.len,
+            .reasoning_hash = sliceHash(card.reasoning),
+            .output_len = card.output.len,
+            .output_hash = sliceHash(card.output),
+            .command_len = card.command.len,
+            .command_hash = sliceHash(card.command),
+            .exit_code = card.exit_code,
+            .elapsed_ms = card.elapsed_ms,
+        };
+    }
+
+    fn differsFrom(self: TrackedToolCard, card: app_mod.ToolCard) bool {
+        return self.state != card.state or
+            self.reasoning_len != card.reasoning.len or
+            self.reasoning_hash != sliceHash(card.reasoning) or
+            self.output_len != card.output.len or
+            self.output_hash != sliceHash(card.output) or
+            self.command_len != card.command.len or
+            self.command_hash != sliceHash(card.command) or
+            self.exit_code != card.exit_code or
+            (card.state != .running and self.elapsed_ms != card.elapsed_ms);
+    }
 };
 
 const TurnPhase = enum {
@@ -107,6 +143,10 @@ pub const HubMirror = struct {
     last_phase: TurnPhase = .idle,
     last_model: ?[]u8 = null,
     last_effort: ?[]u8 = null,
+    last_layout_mode: ?[]u8 = null,
+    last_tool_reasoning_mode: ?[]u8 = null,
+    last_tool_reasoning_lines: ?usize = null,
+    display_synced: bool = false,
 
     pub fn init(allocator: Allocator) HubMirror {
         return .{ .allocator = allocator };
@@ -117,11 +157,22 @@ pub const HubMirror = struct {
         self.tool_cards.deinit(self.allocator);
         if (self.last_model) |m| self.allocator.free(m);
         if (self.last_effort) |e| self.allocator.free(e);
+        if (self.last_layout_mode) |l| self.allocator.free(l);
+        if (self.last_tool_reasoning_mode) |t| self.allocator.free(t);
     }
 
     pub fn markInitialEntriesSynced(self: *HubMirror, app: *const App, hub: *SurfaceHub) Allocator.Error!void {
-        for (app.entries.items) |entry| {
-            try self.publishFinalEntry(entry, hub);
+        for (app.entries.items, 0..) |entry, idx| {
+            if (entry.kind == .tool_card) {
+                if (entry.tool_card) |card| {
+                    const hub_id = try hub.appendToolCard(toolCardView(card));
+                    try self.tool_cards.put(self.allocator, idx, TrackedToolCard.fromCard(hub_id, card));
+                } else {
+                    _ = try hub.appendEntry("notice", entry.text);
+                }
+            } else {
+                try self.publishFinalEntry(entry, hub);
+            }
         }
         self.synced_entry_count = app.entries.items.len;
         self.skipped_entries.clearRetainingCapacity();
@@ -211,13 +262,7 @@ pub const HubMirror = struct {
                 if (entry.tool_card) |card| {
                     const view = toolCardView(card);
                     const hub_id = try hub.appendToolCard(view);
-                    try self.tool_cards.put(self.allocator, idx, .{
-                        .hub_entry_id = hub_id,
-                        .state = card.state,
-                        .output_len = card.output.len,
-                        .command_len = card.command.len,
-                        .elapsed_ms = card.elapsed_ms,
-                    });
+                    try self.tool_cards.put(self.allocator, idx, TrackedToolCard.fromCard(hub_id, card));
                 } else {
                     _ = try hub.appendEntry("notice", entry.text);
                 }
@@ -246,16 +291,9 @@ pub const HubMirror = struct {
             const card = entry.tool_card orelse continue;
             if (card.state == .running) has_running_tool = true;
             const tracked = kv.value_ptr;
-            if (tracked.state != card.state or
-                tracked.output_len != card.output.len or
-                tracked.command_len != card.command.len or
-                (card.state != .running and tracked.elapsed_ms != card.elapsed_ms))
-            {
+            if (tracked.differsFrom(card)) {
                 try hub.updateToolCard(tracked.hub_entry_id, toolCardView(card));
-                tracked.state = card.state;
-                tracked.output_len = card.output.len;
-                tracked.command_len = card.command.len;
-                tracked.elapsed_ms = card.elapsed_ms;
+                tracked.* = TrackedToolCard.fromCard(tracked.hub_entry_id, card);
             }
         }
 
@@ -280,21 +318,45 @@ pub const HubMirror = struct {
     }
 
     fn syncMetadata(self: *HubMirror, app: *const App, hub: *SurfaceHub) Allocator.Error!bool {
+        var changed = false;
+
         const model = app.model_label orelse "default";
         const effort = app.effort_label orelse "medium";
         const model_same = if (self.last_model) |m| std.mem.eql(u8, m, model) else false;
         const effort_same = if (self.last_effort) |e| std.mem.eql(u8, e, effort) else false;
-        if (model_same and effort_same) return false;
+        if (!model_same or !effort_same) {
+            try hub.setMetadata(model, effort);
+            const model_copy = try self.allocator.dupe(u8, model);
+            errdefer self.allocator.free(model_copy);
+            const effort_copy = try self.allocator.dupe(u8, effort);
+            if (self.last_model) |old| self.allocator.free(old);
+            if (self.last_effort) |old| self.allocator.free(old);
+            self.last_model = model_copy;
+            self.last_effort = effort_copy;
+            changed = true;
+        }
 
-        try hub.setMetadata(model, effort);
-        const model_copy = try self.allocator.dupe(u8, model);
-        errdefer self.allocator.free(model_copy);
-        const effort_copy = try self.allocator.dupe(u8, effort);
-        if (self.last_model) |old| self.allocator.free(old);
-        if (self.last_effort) |old| self.allocator.free(old);
-        self.last_model = model_copy;
-        self.last_effort = effort_copy;
-        return true;
+        const layout_mode = app.layout_mode.name();
+        const tool_reasoning_mode = app.tool_reasoning_mode.name();
+        const tool_reasoning_lines = app.tool_reasoning_lines;
+        const layout_same = if (self.last_layout_mode) |l| std.mem.eql(u8, l, layout_mode) else false;
+        const tool_reasoning_same = if (self.last_tool_reasoning_mode) |t| std.mem.eql(u8, t, tool_reasoning_mode) else false;
+        const lines_same = self.display_synced and self.last_tool_reasoning_lines == tool_reasoning_lines;
+        if (!layout_same or !tool_reasoning_same or !lines_same) {
+            try hub.setDisplayConfig(layout_mode, tool_reasoning_mode, tool_reasoning_lines);
+            const layout_copy = try self.allocator.dupe(u8, layout_mode);
+            errdefer self.allocator.free(layout_copy);
+            const tool_reasoning_copy = try self.allocator.dupe(u8, tool_reasoning_mode);
+            if (self.last_layout_mode) |old| self.allocator.free(old);
+            if (self.last_tool_reasoning_mode) |old| self.allocator.free(old);
+            self.last_layout_mode = layout_copy;
+            self.last_tool_reasoning_mode = tool_reasoning_copy;
+            self.last_tool_reasoning_lines = tool_reasoning_lines;
+            self.display_synced = true;
+            changed = true;
+        }
+
+        return changed;
     }
 
     fn publishFinalEntry(_: *HubMirror, entry: app_mod.Entry, hub: *SurfaceHub) Allocator.Error!void {
@@ -973,4 +1035,194 @@ test "HubMirror skips already-published user entries preceded by unsynced reason
         try std.testing.expectEqual(@as(usize, 1), hub.entries.items.len);
         try std.testing.expectEqualStrings("post-clear notice", hub.entries.items[0].text);
     }
+}
+
+fn readHubEventsForTest(
+    allocator: Allocator,
+    io: Io,
+    fd: std.posix.fd_t,
+    buf: *std.ArrayList(u8),
+) Allocator.Error!void {
+    var chunk: [4096]u8 = undefined;
+    var waited: usize = 0;
+    while (waited < 50) : (waited += 5) {
+        var got_any = false;
+        while (true) {
+            const n = std.posix.read(fd, &chunk) catch break;
+            if (n == 0) break;
+            try buf.appendSlice(allocator, chunk[0..n]);
+            got_any = true;
+        }
+        if (got_any) return;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+}
+
+fn setFdNonBlockingForTest(fd: std.posix.fd_t) void {
+    const flags = std.c.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
+    if (flags >= 0) {
+        _ = std.c.fcntl(fd, std.posix.F.SETFL, flags | @as(c_int, @bitCast(std.posix.O{ .NONBLOCK = true })));
+    }
+}
+
+test "HubMirror emits entry_update when tool card reasoning populates or changes after creation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var hub = try SurfaceHub.start(allocator, io, "/tmp/test-hub-mirror-reasoning");
+    defer hub.stop();
+
+    var peer: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &peer));
+    defer _ = std.c.close(peer[1]);
+    setFdNonBlockingForTest(peer[0]);
+    setFdNonBlockingForTest(peer[1]);
+    _ = try hub.addSubscriber(peer[0], "web-test", "{\"counts\":{},\"jobs\":[]}", true, "");
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var mirror = HubMirror.init(allocator);
+    defer mirror.deinit();
+
+    const card_idx = try app.upsertToolCard(null, .{
+        .tool_name = try allocator.dupe(u8, "bash"),
+        .reasoning = try allocator.dupe(u8, ""),
+        .command = try allocator.dupe(u8, "git status -sb"),
+        .output = try allocator.dupe(u8, ""),
+        .state = .running,
+        .started_at_ms = 1000,
+    });
+    try mirror.sync(&app, &session, hub);
+
+    _ = try app.upsertToolCard(card_idx, .{
+        .tool_name = try allocator.dupe(u8, "bash"),
+        .reasoning = try allocator.dupe(u8, "Check git status before staging changes"),
+        .command = try allocator.dupe(u8, "git status -sb"),
+        .output = try allocator.dupe(u8, ""),
+        .state = .running,
+        .started_at_ms = 1000,
+    });
+    try mirror.sync(&app, &session, hub);
+
+    _ = try app.upsertToolCard(card_idx, .{
+        .tool_name = try allocator.dupe(u8, "bash"),
+        .reasoning = try allocator.dupe(u8, "Check git branch before staging edits!!"),
+        .command = try allocator.dupe(u8, "git status -sb"),
+        .output = try allocator.dupe(u8, ""),
+        .state = .running,
+        .started_at_ms = 1000,
+    });
+    try mirror.sync(&app, &session, hub);
+
+    var raw_buf: std.ArrayList(u8) = .empty;
+    defer raw_buf.deinit(allocator);
+    var saw_first_update = false;
+    var saw_second_update = false;
+    var rounds: usize = 0;
+    while (rounds < 20 and !(saw_first_update and saw_second_update)) : (rounds += 1) {
+        try readHubEventsForTest(allocator, io, peer[1], &raw_buf);
+        var line_iter = std.mem.splitScalar(u8, raw_buf.items, '\n');
+        while (line_iter.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch continue;
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            const ev_type = if (obj.get("type")) |v| (if (v == .string) v.string else "") else "";
+            if (!std.mem.eql(u8, ev_type, "entry_update")) continue;
+            const entry_obj = obj.get("entry").?.object;
+            const tc = entry_obj.get("tool_card").?.object;
+            const reasoning = tc.get("reasoning").?.string;
+            if (std.mem.eql(u8, reasoning, "Check git status before staging changes")) saw_first_update = true;
+            if (std.mem.eql(u8, reasoning, "Check git branch before staging edits!!")) saw_second_update = true;
+        }
+    }
+
+    try std.testing.expect(saw_first_update);
+    try std.testing.expect(saw_second_update);
+
+    const snap_json = try hub.encodeSnapshotJson(allocator, "{\"counts\":{},\"jobs\":[]}", true);
+    defer allocator.free(snap_json);
+    const snap_parsed = try std.json.parseFromSlice(std.json.Value, allocator, snap_json, .{});
+    defer snap_parsed.deinit();
+    const entries = snap_parsed.value.object.get("entries").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    const snap_tc = entries[0].object.get("tool_card").?.object;
+    try std.testing.expectEqualStrings("Check git branch before staging edits!!", snap_tc.get("reasoning").?.string);
+}
+
+test "HubMirror propagates layout_mode, tool_reasoning_mode, and tool_reasoning_lines to snapshot and turn_state" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var hub = try SurfaceHub.start(allocator, io, "/tmp/test-hub-mirror-display");
+    defer hub.stop();
+
+    var peer: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &peer));
+    defer _ = std.c.close(peer[1]);
+    setFdNonBlockingForTest(peer[0]);
+    setFdNonBlockingForTest(peer[1]);
+    _ = try hub.addSubscriber(peer[0], "web-display", "{\"counts\":{},\"jobs\":[]}", true, "");
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var mirror = HubMirror.init(allocator);
+    defer mirror.deinit();
+
+    app.setLayoutMode(.calm);
+    app.setToolReasoningMode(.codeshape);
+    app.setToolReasoningLines(3);
+    try mirror.sync(&app, &session, hub);
+
+    {
+        const snap_json = try hub.encodeSnapshotJson(allocator, "{\"counts\":{},\"jobs\":[]}", true);
+        defer allocator.free(snap_json);
+        const snap = try std.json.parseFromSlice(std.json.Value, allocator, snap_json, .{});
+        defer snap.deinit();
+        const obj = snap.value.object;
+        try std.testing.expectEqualStrings("calm", obj.get("layout_mode").?.string);
+        try std.testing.expectEqualStrings("codeshape", obj.get("tool_reasoning_mode").?.string);
+        try std.testing.expectEqual(@as(i64, 3), obj.get("tool_reasoning_lines").?.integer);
+    }
+
+    app.setLayoutMode(.plain);
+    app.setToolReasoningMode(.compact);
+    app.setToolReasoningLines(null);
+    try mirror.sync(&app, &session, hub);
+
+    var raw_buf: std.ArrayList(u8) = .empty;
+    defer raw_buf.deinit(allocator);
+    var saw_calm_event = false;
+    var saw_plain_event = false;
+    var rounds: usize = 0;
+    while (rounds < 20 and !(saw_calm_event and saw_plain_event)) : (rounds += 1) {
+        try readHubEventsForTest(allocator, io, peer[1], &raw_buf);
+        var line_iter = std.mem.splitScalar(u8, raw_buf.items, '\n');
+        while (line_iter.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch continue;
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            const ev_type = if (obj.get("type")) |v| (if (v == .string) v.string else "") else "";
+            if (!std.mem.eql(u8, ev_type, "turn_state")) continue;
+            const lm = obj.get("layout_mode").?.string;
+            const trm = obj.get("tool_reasoning_mode").?.string;
+            const trl = obj.get("tool_reasoning_lines");
+            if (std.mem.eql(u8, lm, "calm") and std.mem.eql(u8, trm, "codeshape") and trl != null and trl.? == .integer and trl.?.integer == 3) {
+                saw_calm_event = true;
+            }
+            if (std.mem.eql(u8, lm, "plain") and std.mem.eql(u8, trm, "compact") and (trl == null or trl.? == .null)) {
+                saw_plain_event = true;
+            }
+        }
+    }
+
+    try std.testing.expect(saw_calm_event);
+    try std.testing.expect(saw_plain_event);
 }

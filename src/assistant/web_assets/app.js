@@ -143,7 +143,488 @@
     return null;
   }
 
-  function renderInlineMarkdown(raw) {
+  /* =====================================================================
+   * CODESHAPE / CODEPROSE & TUI TOOL-CARD HELPERS
+   * Mirrors src/codeshape/codeshape.zig, highlight.zig, and tool_card.zig.
+   * ===================================================================== */
+  const CS_DEFAULT_TARGET_WIDTH = 56;
+  const CS_MAX_SUBORDINATE_DEPTH = 2;
+  const CS_MIN_SUBORD_PREFIX_COLS = 14;
+  const CS_MIN_COORD_PREFIX_COLS = 24;
+  const CS_MIN_REMAINING_COLS = 14;
+  const CS_MIN_PUNCT_PREFIX_COLS = 18;
+  const CS_MIN_PUNCT_REMAINING_COLS = 12;
+  const CS_MIN_TRAILING_SEGMENT_COLS = 10;
+  const CS_MIN_PARENTHETICAL_INNER_COLS = 14;
+
+  const CS_ABBREVIATIONS = new Set([
+    "a.m", "approx", "apr", "aug", "co", "dec", "dr",
+    "e.g", "etc", "feb", "fig", "i.e", "inc", "jan",
+    "jr", "jul", "jun", "ltd", "mar", "mr", "mrs",
+    "ms", "no", "nov", "oct", "p.m", "sep", "sept",
+    "sr", "st", "u.s", "vol", "vs"
+  ]);
+
+  const CS_SUBORDINATING_WORDS = new Set([
+    "after", "although", "because", "before", "if",
+    "once", "since", "though", "unless", "until",
+    "when", "whenever", "where", "whereas", "which",
+    "while", "who", "whom", "whose"
+  ]);
+
+  const CS_COORDINATING_WORDS = new Set([
+    "and", "but", "nor", "or", "so", "yet"
+  ]);
+
+  const CS_ADVERBIAL_WORDS = new Set([
+    "also", "anyway", "besides", "furthermore", "however",
+    "instead", "meanwhile", "moreover", "otherwise", "still",
+    "then", "therefore", "thus"
+  ]);
+
+  const CS_NEGATION_WORDS = new Set([
+    "aren't", "can't", "cannot", "couldn't", "didn't", "doesn't",
+    "don't", "hadn't", "hasn't", "haven't", "isn't", "never",
+    "no", "nobody", "none", "nor", "not", "nothing",
+    "nowhere", "shouldn't", "wasn't", "weren't", "without", "won't",
+    "wouldn't"
+  ]);
+
+  const TOOL_LEAD_ADVERBS = [
+    "now, ", "now ", "first, ", "first ", "next, ", "next ", "then, ", "then "
+  ];
+
+  const TOOL_LEAD_OPENERS = [
+    "i'm going to ", "i\u2019m going to ", "i am going to ",
+    "i'll just ", "i\u2019ll just ", "i'll ", "i\u2019ll ",
+    "i will just ", "i will ", "i'm ", "i\u2019m ", "i am ",
+    "let me just ", "let me ", "we'll ", "we\u2019ll ", "we will ",
+    "let's ", "let\u2019s "
+  ];
+
+  function normalizeLayoutMode(raw) {
+    const val = String(raw || "").trim().toLowerCase();
+    if (val === "plain" || val === "ordinary") return "plain";
+    if (val === "clauses" || val === "clause_breaks" || val === "clause-breaks") return "clauses";
+    if (val === "codeshape") return "codeshape";
+    if (val === "calm" || val === "calm_codeprose" || val === "calm-codeprose" || val === "codeprose") {
+      return "calm";
+    }
+    return "codeshape";
+  }
+
+  function normalizeToolReasoningMode(raw) {
+    const val = String(raw || "").trim().toLowerCase();
+    if (val === "codeshape" || val === "multiline") return "codeshape";
+    if (val === "compact" || val === "single_line" || val === "single") return "compact";
+    return "compact";
+  }
+
+  function usesCodeShapeIndent(layoutMode) {
+    return layoutMode === "codeshape" || layoutMode === "calm";
+  }
+
+  function normalizeReasoningLead(raw) {
+    const text = String(raw == null ? "" : raw);
+    const trimmed = text.trim();
+    if (!trimmed) return text;
+
+    let candidate = trimmed;
+    const lowerCand = candidate.toLowerCase();
+    for (let i = 0; i < TOOL_LEAD_ADVERBS.length; i++) {
+      if (lowerCand.startsWith(TOOL_LEAD_ADVERBS[i])) {
+        candidate = candidate.slice(TOOL_LEAD_ADVERBS[i].length).replace(/^[ \t]+/, "");
+        break;
+      }
+    }
+
+    const lowerAfterAdv = candidate.toLowerCase();
+    let stripped = null;
+    for (let i = 0; i < TOOL_LEAD_OPENERS.length; i++) {
+      if (lowerAfterAdv.startsWith(TOOL_LEAD_OPENERS[i])) {
+        const rest = candidate.slice(TOOL_LEAD_OPENERS[i].length).replace(/^[ \t]+/, "");
+        if (rest.length > 0) stripped = rest;
+        break;
+      }
+    }
+
+    if (stripped == null) return text;
+    if (stripped.length > 0 && stripped[0] >= "a" && stripped[0] <= "z") {
+      return stripped[0].toUpperCase() + stripped.slice(1);
+    }
+    return stripped;
+  }
+
+  function toolGlyph(name) {
+    switch (String(name || "")) {
+      case "bash": return "$";
+      case "park": return "◈";
+      case "recall": return "?";
+      case "mcp": return "◇";
+      case "codemode": return "λ";
+      case "delegate": return "⋔";
+      default: return "·";
+    }
+  }
+
+  function normalizeToolState(rawState) {
+    const s = String(rawState || "").toLowerCase();
+    if (s === "running" || s === "pending" || s === "in_progress") return "running";
+    if (s === "failed" || s === "error") return "failed";
+    if (s === "denied" || s === "rejected") return "denied";
+    return "success";
+  }
+
+  function usesNestedToolDot(card) {
+    const depth = Number(card && card.depth) || 0;
+    return depth > 0 && String((card && card.tool_name) || "") !== "delegate";
+  }
+
+  function toolCardGlyph(card) {
+    if (usesNestedToolDot(card)) {
+      return normalizeToolState(card && card.state) === "running" ? "○" : "●";
+    }
+    return toolGlyph(card && card.tool_name);
+  }
+
+  function findClosingBacktickRun(text, start) {
+    let tickCount = 0;
+    while (start + tickCount < text.length && text[start + tickCount] === BACKTICK) tickCount++;
+    if (tickCount === 0) return -1;
+    let i = start + tickCount;
+    while (i < text.length) {
+      if (text[i] === BACKTICK) {
+        let run = 0;
+        while (i + run < text.length && text[i + run] === BACKTICK) run++;
+        if (run === tickCount) return i + run;
+        i += run;
+      } else {
+        i++;
+      }
+    }
+    return -1;
+  }
+
+  function matchBracketLinkEnd(text, start) {
+    const bracketStart = text[start] === "!" ? start + 1 : start;
+    if (text[bracketStart] !== "[") return -1;
+    if (text.startsWith("[[delegation:", bracketStart)) {
+      const closeChip = text.indexOf("]]", bracketStart + 13);
+      return closeChip >= 0 ? closeChip + 2 : -1;
+    }
+    const closeBracket = text.indexOf("]", bracketStart + 1);
+    if (closeBracket < 0 || text[closeBracket + 1] !== "(") return -1;
+    const closeParen = text.indexOf(")", closeBracket + 2);
+    if (closeParen < 0) return -1;
+    const urlPart = text.slice(closeBracket + 2, closeParen);
+    if (/\s/.test(urlPart)) return -1;
+    return closeParen + 1;
+  }
+
+  function tokenizeCodeShapeProse(text) {
+    const tokens = [];
+    let i = 0;
+    const len = text.length;
+    while (i < len) {
+      while (i < len && /\s/.test(text[i])) i++;
+      if (i >= len) break;
+      const start = i;
+      let atomic = false;
+      while (i < len && !/\s/.test(text[i])) {
+        if (text[i] === BACKTICK) {
+          const closeEnd = findClosingBacktickRun(text, i);
+          if (closeEnd > i) {
+            atomic = true;
+            i = closeEnd;
+            continue;
+          }
+        }
+        if (text[i] === "!" && i + 1 < len && text[i + 1] === "[") {
+          const imgEnd = matchBracketLinkEnd(text, i);
+          if (imgEnd > i) {
+            atomic = true;
+            i = imgEnd;
+            continue;
+          }
+        }
+        if (text[i] === "[") {
+          const linkEnd = matchBracketLinkEnd(text, i);
+          if (linkEnd > i) {
+            atomic = true;
+            i = linkEnd;
+            continue;
+          }
+        }
+        i++;
+      }
+      tokens.push({ text: text.slice(start, i), isAtomic: atomic });
+    }
+    return tokens;
+  }
+
+  function csNormalizeWord(word) {
+    const stripped = String(word || "")
+      .replace(/^[^a-zA-Z0-9']+/, "")
+      .replace(/[^a-zA-Z0-9']+$/, "")
+      .replace(/\u2019/g, "'")
+      .toLowerCase();
+    return stripped || null;
+  }
+
+  function csEndsWithSentencePunctuation(word) {
+    let slice = word;
+    while (slice.length > 0) {
+      const ch = slice[slice.length - 1];
+      if (ch === '"' || ch === "'" || ch === ")" || ch === "]" || ch === "\u201d" || ch === "\u2019") {
+        slice = slice.slice(0, -1);
+      } else {
+        break;
+      }
+    }
+    if (!slice) return false;
+    const last = slice[slice.length - 1];
+    return last === "." || last === "!" || last === "?" || last === "…";
+  }
+
+  function csIsAbbreviationOrInitial(word) {
+    if (word.length < 2 || word[word.length - 1] !== ".") return false;
+    const stem = word.slice(0, -1);
+    if (stem.length === 1 && stem >= "A" && stem <= "Z") return true;
+    return CS_ABBREVIATIONS.has(stem.toLowerCase());
+  }
+
+  function csStartsSentenceToken(word) {
+    let slice = word;
+    while (slice.length > 0) {
+      const ch = slice[0];
+      if (ch === '"' || ch === "'" || ch === "(" || ch === "[" || ch === "\u201c" || ch === "\u2018") {
+        slice = slice.slice(1);
+      } else {
+        break;
+      }
+    }
+    if (!slice) return false;
+    const c = slice[0];
+    return (c >= "A" && c <= "Z") || (c >= "0" && c <= "9");
+  }
+
+  function splitCodeShapeSentences(paragraph) {
+    const tokens = tokenizeCodeShapeProse(paragraph);
+    const sentences = [];
+    let current = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      current.push(token.text);
+      if (i + 1 >= tokens.length || token.isAtomic) continue;
+      const next = tokens[i + 1];
+      if (
+        csEndsWithSentencePunctuation(token.text) &&
+        !csIsAbbreviationOrInitial(token.text) &&
+        csStartsSentenceToken(next.text)
+      ) {
+        sentences.push(current.join(" "));
+        current = [];
+      }
+    }
+    if (current.length > 0) sentences.push(current.join(" "));
+    return sentences;
+  }
+
+  function splitParentheticalChunks(sentence) {
+    const stack = [];
+    const pairs = [];
+    let i = 0;
+    while (i < sentence.length) {
+      if (sentence[i] === BACKTICK) {
+        const closeEnd = findClosingBacktickRun(sentence, i);
+        if (closeEnd > i) { i = closeEnd; continue; }
+      }
+      if (sentence[i] === "[") {
+        const linkEnd = matchBracketLinkEnd(sentence, i);
+        if (linkEnd > i) { i = linkEnd; continue; }
+      }
+      if (i === 0 || /\s/.test(sentence[i - 1])) {
+        let tokenEnd = i;
+        while (tokenEnd < sentence.length && !/\s/.test(sentence[tokenEnd])) tokenEnd++;
+        if (sentence.slice(i, tokenEnd).includes("://")) {
+          i = tokenEnd;
+          continue;
+        }
+      }
+      if (sentence[i] === "(") {
+        stack.push(i);
+      } else if (sentence[i] === ")" && stack.length > 0) {
+        pairs.push({ start: stack.pop(), end: i + 1 });
+      }
+      i++;
+    }
+    pairs.sort(function (a, b) { return a.start - b.start; });
+    const outer = [];
+    for (let p = 0; p < pairs.length; p++) {
+      if (outer.length === 0 || pairs[p].start >= outer[outer.length - 1].end) {
+        outer.push(pairs[p]);
+      }
+    }
+    const chunks = [];
+    let last = 0;
+    for (let p = 0; p < outer.length; p++) {
+      const pair = outer[p];
+      const innerLen = pair.end - 1 - (pair.start + 1);
+      if (innerLen < CS_MIN_PARENTHETICAL_INNER_COLS) continue;
+      const before = sentence.slice(last, pair.start).trim();
+      if (before) chunks.push({ text: before, isParenthetical: false });
+      let chunkEnd = pair.end;
+      while (chunkEnd < sentence.length && ".,;:!?".includes(sentence[chunkEnd])) chunkEnd++;
+      chunks.push({ text: sentence.slice(pair.start, chunkEnd), isParenthetical: true });
+      last = chunkEnd;
+    }
+    const tail = sentence.slice(last).trim();
+    if (tail) {
+      if (chunks.length > 0 && /^[.,;:!?]+$/.test(tail)) {
+        chunks[chunks.length - 1].text += tail;
+      } else {
+        chunks.push({ text: tail, isParenthetical: false });
+      }
+    }
+    return chunks.length > 0 ? chunks : [{ text: sentence, isParenthetical: false }];
+  }
+
+  function csClauseDepthAfterConnector(word, depth, prefixCols, remainingCols) {
+    if (remainingCols < CS_MIN_REMAINING_COLS) return null;
+    const norm = csNormalizeWord(word);
+    if (!norm) return null;
+    let trigger = null;
+    if (CS_SUBORDINATING_WORDS.has(norm)) trigger = "subord";
+    else if (CS_COORDINATING_WORDS.has(norm)) trigger = "coord";
+    else if (CS_ADVERBIAL_WORDS.has(norm)) trigger = "adverb";
+    else return null;
+    const minPrefix = trigger === "coord" ? CS_MIN_COORD_PREFIX_COLS : CS_MIN_SUBORD_PREFIX_COLS;
+    if (prefixCols < minPrefix) return null;
+    return trigger === "subord" ? Math.min(depth + 1, CS_MAX_SUBORDINATE_DEPTH) : 1;
+  }
+
+  function csEndsWithClausePunctuation(word) {
+    if (!word) return false;
+    const last = word[word.length - 1];
+    return last === "," || last === ";" || last === ":" || last === "—" || last === "–";
+  }
+
+  function splitCodeShapeClauses(text) {
+    const tokens = tokenizeCodeShapeProse(text);
+    const segments = [];
+    let current = [];
+    const totalCols = text.length;
+    let currentCols = 0;
+    let consumedCols = 0;
+    let depth = 0;
+
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      const remainingCols = Math.max(0, totalCols - consumedCols);
+      if (current.length > 0 && !token.isAtomic) {
+        const nextDepth = csClauseDepthAfterConnector(token.text, depth, currentCols, remainingCols);
+        if (nextDepth !== null) {
+          segments.push({ text: current.join(" "), depth: depth });
+          current = [];
+          depth = nextDepth;
+          currentCols = 0;
+        }
+      }
+
+      const trailingDash = current.length > 0 && (token.text === "—" || token.text === "–");
+      current.push(trailingDash ? "—" : token.text);
+      const tokenCols = token.text.length + 1;
+      currentCols += tokenCols;
+      consumedCols += tokenCols;
+
+      const afterCols = Math.max(0, totalCols - consumedCols);
+      const breakAfterPunct = !token.isAtomic && csEndsWithClausePunctuation(token.text) &&
+        currentCols >= CS_MIN_PUNCT_PREFIX_COLS && afterCols >= CS_MIN_PUNCT_REMAINING_COLS;
+      if (trailingDash || breakAfterPunct) {
+        segments.push({ text: current.join(" "), depth: depth });
+        current = [];
+        depth = Math.max(depth, 1);
+        currentCols = 0;
+      }
+    }
+
+    if (current.length > 0) {
+      segments.push({ text: current.join(" "), depth: depth });
+    }
+
+    for (let idx = segments.length - 1; idx > 0; idx--) {
+      if (segments[idx].text.length < CS_MIN_TRAILING_SEGMENT_COLS) {
+        segments[idx - 1].text += " " + segments[idx].text;
+        segments.splice(idx, 1);
+      }
+    }
+    return segments;
+  }
+
+  function shapeParagraphClauses(paragraph, layoutMode) {
+    const mode = normalizeLayoutMode(layoutMode);
+    const clean = String(paragraph || "").replace(/\s+/g, " ").trim();
+    if (!clean) return [];
+    const indent = usesCodeShapeIndent(mode);
+    const sentences = splitCodeShapeSentences(clean);
+    const lines = [];
+
+    for (let s = 0; s < sentences.length; s++) {
+      const sentence = sentences[s];
+      if (sentence.length <= CS_DEFAULT_TARGET_WIDTH) {
+        lines.push({ text: sentence, depth: 0, parenthetical: false, sentenceStart: true });
+        continue;
+      }
+      const chunks = splitParentheticalChunks(sentence);
+      let firstSegment = true;
+      let lastDepth = 0;
+      for (let c = 0; c < chunks.length; c++) {
+        const chunk = chunks[c];
+        if (chunk.isParenthetical) {
+          const depth = indent ? Math.min(lastDepth + 1, CS_MAX_SUBORDINATE_DEPTH) : 0;
+          lines.push({ text: chunk.text, depth: depth, parenthetical: true, sentenceStart: false });
+          continue;
+        }
+        const segments = splitCodeShapeClauses(chunk.text);
+        for (let k = 0; k < segments.length; k++) {
+          const seg = segments[k];
+          const depth = indent ? (firstSegment ? 0 : Math.max(1, seg.depth)) : 0;
+          lines.push({
+            text: seg.text,
+            depth: depth,
+            parenthetical: false,
+            sentenceStart: firstSegment
+          });
+          lastDepth = depth;
+          firstSegment = false;
+        }
+      }
+    }
+    return lines;
+  }
+
+  function applyCodeShapeSemanticTokens(htmlText) {
+    // Only accent plain-text spans outside HTML tags and placeholder tokens.
+    return htmlText.replace(/(<[^>]+>|\x01[A-Z]+\d+\x01)|([^<\x01]+)/g, function (full, tagOrTok, plain) {
+      if (tagOrTok) return tagOrTok;
+      return plain.replace(/\b([A-Za-z][A-Za-z'’]*|\d+(?:[.,_]\d+)*(?:%|ms|s|px|kb|mb|gb)?)\b/g, function (word) {
+        if (/^\d/.test(word)) {
+          return '<span class="cs-tok-num">' + word + "</span>";
+        }
+        const norm = word.replace(/\u2019/g, "'").toLowerCase();
+        if (CS_NEGATION_WORDS.has(norm)) {
+          return '<span class="cs-tok-neg">' + word + "</span>";
+        }
+        if (CS_SUBORDINATING_WORDS.has(norm) || CS_COORDINATING_WORDS.has(norm) || CS_ADVERBIAL_WORDS.has(norm)) {
+          return '<span class="cs-tok-kw">' + word + "</span>";
+        }
+        return word;
+      });
+    });
+  }
+
+  function renderInlineMarkdown(raw, opts) {
+    const options = opts || {};
     const codeSpans = [];
     let work = String(raw || "").replace(INLINE_CODE_RE, function (_, inner) {
       const idx = codeSpans.length;
@@ -167,26 +648,40 @@
     work = escapeHtml(work);
 
     // Validated [[delegation:ID]] clickable pills (rejects path traversal like ../secret)
+    const pills = [];
     work = work.replace(/\[\[delegation:([^\]]+)\]\]/g, function (full, rawId) {
       const cleanId = String(rawId || "").trim();
       if (!VALID_DELEGATION_ID_RE.test(cleanId)) {
         return full;
       }
-      return (
+      const resolvedLabel = typeof options.resolveDelegationLabel === "function"
+        ? (options.resolveDelegationLabel(cleanId) || cleanId)
+        : cleanId;
+      const idx = pills.length;
+      pills.push(
         '<button type="button" class="delegation-pill" data-action="open-delegation" data-delegation-id="' +
-        cleanId +
+        cleanId + '" title="' + escapeHtml(cleanId) +
         '"><span class="delegation-pill-glyph" aria-hidden="true">⋔</span>' +
-        cleanId +
+        escapeHtml(resolvedLabel) +
         "</button>"
       );
+      return TOKEN_MARK + "PILL" + idx + TOKEN_MARK;
     });
 
     work = work.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     work = work.replace(/~~([^~]+)~~/g, "<del>$1</del>");
     work = work.replace(/(^|[^\w*])\*([^*]+)\*(?=[^\w*]|$)/g, "$1<em>$2</em>");
 
+    if (options.semanticTokens) {
+      work = applyCodeShapeSemanticTokens(work);
+    }
+
+    const pillRe = new RegExp(TOKEN_MARK + "PILL(\\d+)" + TOKEN_MARK, "g");
     const linkRe = new RegExp(TOKEN_MARK + "LINK(\\d+)" + TOKEN_MARK, "g");
     const codeRe = new RegExp(TOKEN_MARK + "CODE(\\d+)" + TOKEN_MARK, "g");
+    work = work.replace(pillRe, function (_, idx) {
+      return pills[Number(idx)] || "";
+    });
     work = work.replace(linkRe, function (_, idx) {
       return links[Number(idx)] || "";
     });
@@ -195,6 +690,49 @@
     });
 
     return work;
+  }
+
+  function renderShapedParagraphHtml(pLines, layoutMode, inlineOpts) {
+    const mode = normalizeLayoutMode(layoutMode);
+    if (mode === "plain") {
+      return "<p>" + pLines.map(function (ln) {
+        return renderInlineMarkdown(ln, inlineOpts);
+      }).join("<br />") + "</p>";
+    }
+
+    // Group soft-wrapped lines into logical prose runs while honoring hard line breaks (trailing \ or 2+ spaces)
+    const runs = [];
+    let current = [];
+    for (let idx = 0; idx < pLines.length; idx++) {
+      const rawLine = pLines[idx];
+      const hasBackslashBreak = /\\$/.test(rawLine);
+      const hasTwoSpaceBreak = / {2,}$/.test(rawLine);
+      const cleaned = hasBackslashBreak ? rawLine.slice(0, -1).trimEnd() : rawLine.trim();
+      if (cleaned) current.push(cleaned);
+      if (hasBackslashBreak || hasTwoSpaceBreak) {
+        if (current.length > 0) {
+          runs.push(current.join(" "));
+          current = [];
+        }
+      }
+    }
+    if (current.length > 0) runs.push(current.join(" "));
+
+    const shapedInlineOpts = Object.assign({}, inlineOpts || {}, {
+      semanticTokens: mode === "codeshape"
+    });
+    const lineHtmlParts = [];
+    for (let r = 0; r < runs.length; r++) {
+      const shaped = shapeParagraphClauses(runs[r], mode);
+      for (let k = 0; k < shaped.length; k++) {
+        const seg = shaped[k];
+        const cls = "cs-line cs-d" + seg.depth +
+          (seg.parenthetical ? " cs-parenthetical" : "") +
+          (seg.sentenceStart ? " cs-sent-start" : "");
+        lineHtmlParts.push('<span class="' + cls + '">' + renderInlineMarkdown(seg.text, shapedInlineOpts) + "</span>");
+      }
+    }
+    return '<p class="cs-para cs-mode-' + escapeHtml(mode) + '">' + lineHtmlParts.join("\n") + "</p>";
   }
 
   function renderCodeBlockHtml(lang, codeText) {
@@ -230,9 +768,17 @@
     );
   }
 
-  function renderMarkdown(source) {
+  function renderMarkdown(source, opts) {
     const text = String(source == null ? "" : source).replace(/\r\n/g, "\n");
     if (!text.trim()) return "";
+    const options = opts || {};
+    const layoutMode = options.layoutMode ? normalizeLayoutMode(options.layoutMode) : "plain";
+    const inlineOpts = {
+      resolveDelegationLabel: options.resolveDelegationLabel
+    };
+    const inlineMd = function (line) {
+      return renderInlineMarkdown(line, inlineOpts);
+    };
 
     const blocks = [];
     const lines = text.split("\n");
@@ -279,7 +825,7 @@
       const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
       if (headingMatch) {
         const level = headingMatch[1].length;
-        blocks.push("<h" + level + ">" + renderInlineMarkdown(headingMatch[2].trim()) + "</h" + level + ">");
+        blocks.push("<h" + level + ">" + inlineMd(headingMatch[2].trim()) + "</h" + level + ">");
         i++;
         continue;
       }
@@ -291,7 +837,7 @@
           qLines.push(lines[i].replace(/^>\s?/, ""));
           i++;
         }
-        blocks.push("<blockquote><p>" + qLines.map(renderInlineMarkdown).join("<br />") + "</p></blockquote>");
+        blocks.push("<blockquote>" + renderShapedParagraphHtml(qLines, layoutMode, inlineOpts) + "</blockquote>");
         continue;
       }
 
@@ -314,11 +860,11 @@
           i++;
         }
         const thead = "<thead><tr>" + headers.map(function (h) {
-          return "<th>" + renderInlineMarkdown(h) + "</th>";
+          return "<th>" + inlineMd(h) + "</th>";
         }).join("") + "</tr></thead>";
         const tbody = "<tbody>" + rows.map(function (r) {
           return "<tr>" + headers.map(function (_, colIdx) {
-            return "<td>" + renderInlineMarkdown(r[colIdx] || "") + "</td>";
+            return "<td>" + inlineMd(r[colIdx] || "") + "</td>";
           }).join("") + "</tr>";
         }).join("") + "</tbody>";
         blocks.push('<div class="md-table-wrap"><table class="md-table">' + thead + tbody + "</table></div>");
@@ -333,7 +879,7 @@
           i++;
         }
         blocks.push("<ul>" + items.map(function (it) {
-          return "<li>" + renderInlineMarkdown(it) + "</li>";
+          return "<li>" + inlineMd(it) + "</li>";
         }).join("") + "</ul>");
         continue;
       }
@@ -346,7 +892,7 @@
           i++;
         }
         blocks.push("<ol>" + items.map(function (it) {
-          return "<li>" + renderInlineMarkdown(it) + "</li>";
+          return "<li>" + inlineMd(it) + "</li>";
         }).join("") + "</ol>");
         continue;
       }
@@ -367,7 +913,7 @@
         i++;
       }
       if (pLines.length > 0) {
-        blocks.push("<p>" + pLines.map(renderInlineMarkdown).join("<br />") + "</p>");
+        blocks.push(renderShapedParagraphHtml(pLines, layoutMode, inlineOpts));
       } else {
         i++;
       }
@@ -507,6 +1053,9 @@
       daemon: null,
       model: "",
       effort: "",
+      layoutMode: "codeshape",
+      toolReasoningMode: "compact",
+      toolReasoningLines: null,
       connection: "disconnected",
       reconnectAttempt: 0,
       lastPongAt: 0,
@@ -585,6 +1134,20 @@
       store.daemon = msg.daemon || null;
       if (typeof msg.model === "string") store.model = msg.model;
       if (typeof msg.effort === "string") store.effort = msg.effort;
+      if (typeof msg.layout_mode === "string") {
+        store.layoutMode = normalizeLayoutMode(msg.layout_mode);
+      }
+      if (typeof msg.tool_reasoning_mode === "string") {
+        store.toolReasoningMode = normalizeToolReasoningMode(msg.tool_reasoning_mode);
+      }
+      if ("tool_reasoning_lines" in msg) {
+        const parsedLines = Number(msg.tool_reasoning_lines);
+        store.toolReasoningLines = (msg.tool_reasoning_lines != null && Number.isFinite(parsedLines) && parsedLines > 0)
+          ? Math.floor(parsedLines)
+          : null;
+      } else if (typeof msg.tool_reasoning_mode === "string") {
+        store.toolReasoningLines = null;
+      }
 
       const t = msg.turn || {};
       store.turn.busy = Boolean(t.busy);
@@ -729,6 +1292,41 @@
         store.effort = msg.effort;
         changed.push("meta");
       }
+      let displayChanged = false;
+      if (typeof msg.layout_mode === "string") {
+        const nextLayout = normalizeLayoutMode(msg.layout_mode);
+        if (nextLayout !== store.layoutMode) {
+          store.layoutMode = nextLayout;
+          displayChanged = true;
+        }
+      }
+      if (typeof msg.tool_reasoning_mode === "string") {
+        const nextToolMode = normalizeToolReasoningMode(msg.tool_reasoning_mode);
+        if (nextToolMode !== store.toolReasoningMode) {
+          store.toolReasoningMode = nextToolMode;
+          displayChanged = true;
+        }
+        const rawLines = msg.tool_reasoning_lines;
+        const parsedLines = Number(rawLines);
+        const nextLines = (rawLines != null && Number.isFinite(parsedLines) && parsedLines > 0)
+          ? Math.floor(parsedLines)
+          : null;
+        if (nextLines !== store.toolReasoningLines) {
+          store.toolReasoningLines = nextLines;
+          displayChanged = true;
+        }
+      } else if ("tool_reasoning_lines" in msg) {
+        const rawLines = msg.tool_reasoning_lines;
+        const parsedLines = Number(rawLines);
+        const nextLines = (rawLines != null && Number.isFinite(parsedLines) && parsedLines > 0)
+          ? Math.floor(parsedLines)
+          : null;
+        if (nextLines !== store.toolReasoningLines) {
+          store.toolReasoningLines = nextLines;
+          displayChanged = true;
+        }
+      }
+      if (displayChanged) changed.push("display");
       store.turn.busy = Boolean(msg.busy);
       store.turn.phase = typeof msg.phase === "string" ? msg.phase : (store.turn.busy ? "working" : "idle");
       if (!store.turn.busy) {
@@ -1460,6 +2058,12 @@
         if (store.activeThread.type === "assistant") {
           renderAssistantStream(true);
         }
+      } else if (changed.includes("display")) {
+        if (store.activeThread.type === "assistant") {
+          renderAssistantStream(false);
+        } else if (store.activeThread.type === "delegation") {
+          renderDelegationStream();
+        }
       } else if (changed.includes("entry_update") && res.entry) {
         if (store.activeThread.type === "assistant") {
           patchEntryDom(res.entry);
@@ -1636,44 +2240,156 @@
       });
     }
 
+    function resolveDelegationLabel(cleanId) {
+      const job = findWorkJob(cleanId);
+      if (job) {
+        if (job.handle) return job.handle;
+        if (job.numeric_id != null) return "#" + job.numeric_id;
+      }
+      const m = /^dlg_(\d+)$/.exec(cleanId);
+      if (m) return "#" + m[1];
+      return cleanId;
+    }
+
+    function renderProseMarkdown(text, layoutOverride) {
+      return renderMarkdown(text, {
+        layoutMode: layoutOverride || store.layoutMode,
+        resolveDelegationLabel: resolveDelegationLabel
+      });
+    }
+
+    function buildToolReasoningBodyHtml(card, fallbackCmd) {
+      const rawReasoning = String((card && card.reasoning) || "").trim();
+      const depth = Number(card && card.depth) || 0;
+      const inlineOpts = { resolveDelegationLabel: resolveDelegationLabel };
+
+      if (!rawReasoning) {
+        return {
+          hasReasoning: false,
+          html: '<span class="tool-command-fallback">' + escapeHtml(fallbackCmd) + "</span>"
+        };
+      }
+
+      const normalized = normalizeReasoningLead(rawReasoning);
+      const isCodemode = String((card && card.tool_name) || "") === "codemode";
+
+      if (depth === 0 && store.toolReasoningMode === "codeshape") {
+        const lines = shapeParagraphClauses(normalized, "codeshape");
+        if (lines.length > 0) {
+          const lineCap = (!isCodemode && store.toolReasoningLines > 0) ? store.toolReasoningLines : null;
+          const truncated = lineCap != null && lines.length > lineCap;
+          const parts = lines.map(function (seg, idx) {
+            const overflow = truncated && idx >= lineCap;
+            const isLastVisible = truncated && idx === lineCap - 1;
+            const cls = "cs-line cs-d" + seg.depth +
+              (seg.parenthetical ? " cs-parenthetical" : "") +
+              (overflow ? " tool-line-overflow" : "");
+            return (
+              '<span class="' + cls + '">' +
+                renderInlineMarkdown(seg.text, inlineOpts) +
+                (isLastVisible ? '<span class="tool-line-ellipsis" aria-hidden="true">…</span>' : "") +
+              "</span>"
+            );
+          });
+          return {
+            hasReasoning: true,
+            html: '<span class="tool-reasoning-inline tool-reasoning-codeshape">' + parts.join("\n") + "</span>"
+          };
+        }
+      }
+
+      // Compact mode (or nested tool card): render normalized reasoning inline via Markdown.
+      const compactLines = normalized.split(/\n+/).map(function (ln) {
+        return ln.trim();
+      }).filter(Boolean);
+      const inlineHtml = compactLines.length > 1
+        ? compactLines.map(function (ln) {
+            return '<span class="tool-reasoning-line">' + renderInlineMarkdown(ln, inlineOpts) + "</span>";
+          }).join("\n")
+        : renderInlineMarkdown(compactLines[0] || normalized, inlineOpts);
+
+      return {
+        hasReasoning: true,
+        html: '<span class="tool-reasoning-inline">' + inlineHtml + "</span>"
+      };
+    }
+
     function buildToolCardHtml(entry) {
       const card = entry.tool_card || {};
       const key = "tool_" + entry.id;
       const isOpen = store.openDisclosures.has(key);
-      const state = card.state || "done";
-      const cmd = card.command || card.tool_name || entry.text || "tool";
+      const state = normalizeToolState(card.state);
+      const nested = usesNestedToolDot(card);
+      const depth = Math.min(Math.max(Number(card.depth) || 0, 0), 3);
+      const glyph = toolCardGlyph(card);
+      const fallbackCmd = String(card.command || card.tool_name || entry.text || "tool")
+        .replace(/\s+/g, " ")
+        .trim();
+
+      const body = buildToolReasoningBodyHtml(card, fallbackCmd);
       const elapsed = formatDuration(card.elapsed_ms);
-      const exitMeta = card.exit_code != null ? "exit " + card.exit_code : "";
-      const metaParts = [state === "running" ? "running…" : "", exitMeta, elapsed].filter(Boolean);
+      const toolName = String(card.tool_name || "").trim();
+
+      const metaBadges = [];
+      if (body.hasReasoning && toolName && !nested) {
+        metaBadges.push('<span class="tool-meta-name">' + escapeHtml(toolName) + "</span>");
+      }
+      if (state === "running") {
+        metaBadges.push('<span class="tool-meta-running">running…</span>');
+      } else if (state === "failed") {
+        const failTxt = card.exit_code != null ? ("✗ exit " + card.exit_code) : "✗ error";
+        metaBadges.push('<span class="tool-meta-error">' + escapeHtml(failTxt) + "</span>");
+      } else if (state === "denied") {
+        metaBadges.push('<span class="tool-meta-error">✗ denied</span>');
+      }
+      if (elapsed && state !== "running") {
+        metaBadges.push('<span class="tool-meta-elapsed">' + escapeHtml(elapsed) + "</span>");
+      }
+
+      const rawCommand = String(card.command || "").trimEnd();
+      const rawOutput = String(card.output || "").trimEnd();
+      const hasDetails = Boolean(rawCommand || rawOutput);
+      const showFailedCmdPreview = state === "failed" && body.hasReasoning && rawCommand.length > 0;
+      const failedCmdOneLine = showFailedCmdPreview ? rawCommand.replace(/\s+/g, " ").trim() : "";
+
+      const detailSections = [];
+      if (rawCommand) {
+        detailSections.push(
+          '<div class="tool-detail-section">' +
+            '<div class="tool-detail-label">' + escapeHtml(toolName || "Command") + "</div>" +
+            '<pre class="tool-detail-pre">' + escapeHtml(rawCommand) + "</pre>" +
+          "</div>"
+        );
+      }
+      if (rawOutput) {
+        detailSections.push(
+          '<div class="tool-detail-section">' +
+            '<div class="tool-detail-label">Output</div>' +
+            '<pre class="tool-detail-pre">' + escapeHtml(rawOutput) + "</pre>" +
+          "</div>"
+        );
+      }
+      if (detailSections.length === 0) {
+        detailSections.push('<div class="tool-detail-empty">No command output recorded.</div>');
+      }
+
+      const depthCls = depth > 0 ? (" tool-depth-" + depth) : "";
+      const nestedCls = nested ? " tool-nested" : "";
 
       return (
-        '<div class="disclosure' + (isOpen ? " open" : "") + '" data-disclosure-key="' + escapeHtml(key) + '">' +
-          '<button type="button" class="disclosure-toggle" data-action="toggle-disclosure" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
-            '<span class="disclosure-chevron" aria-hidden="true">▸</span>' +
-            '<span class="tool-glyph state-' + escapeHtml(state) + '" aria-hidden="true">λ</span>' +
-            '<span class="disclosure-label disclosure-label-mono">' + escapeHtml(cmd) + "</span>" +
-            (metaParts.length ? '<span class="disclosure-meta">' + escapeHtml(metaParts.join(" · ")) + "</span>" : "") +
-          "</button>" +
-          '<div class="disclosure-body">' +
-            (card.reasoning ? (
-              '<div class="tool-detail-section">' +
-                '<div class="tool-detail-label">Reasoning</div>' +
-                "<div>" + escapeHtml(card.reasoning) + "</div>" +
-              "</div>"
-            ) : "") +
-            (card.command ? (
-              '<div class="tool-detail-section">' +
-                '<div class="tool-detail-label">' + escapeHtml(card.tool_name || "Command") + "</div>" +
-                '<pre class="tool-detail-pre">' + escapeHtml(card.command) + "</pre>" +
-              "</div>"
-            ) : "") +
-            (card.output ? (
-              '<div class="tool-detail-section">' +
-                '<div class="tool-detail-label">Output</div>' +
-                '<pre class="tool-detail-pre">' + escapeHtml(card.output) + "</pre>" +
-              "</div>"
-            ) : "") +
+        '<div class="disclosure tool-card state-' + escapeHtml(state) + depthCls + nestedCls + (isOpen ? " open" : "") + '" data-disclosure-key="' + escapeHtml(key) + '">' +
+          '<div class="disclosure-toggle tool-card-toggle" role="button" tabindex="0" data-action="toggle-disclosure" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
+            '<span class="tool-glyph state-' + escapeHtml(state) + (nested ? " nested-dot" : "") + '" aria-hidden="true">' + escapeHtml(glyph) + "</span>" +
+            '<span class="tool-card-main">' + body.html + "</span>" +
+            '<span class="tool-card-tail">' +
+              (metaBadges.length ? '<span class="disclosure-meta tool-card-meta">' + metaBadges.join("") + "</span>" : "") +
+              (hasDetails ? '<span class="disclosure-chevron tool-card-chevron" aria-hidden="true">▸</span>' : "") +
+            "</span>" +
           "</div>" +
+          (showFailedCmdPreview
+            ? '<div class="tool-failed-cmd">' + escapeHtml(failedCmdOneLine) + "</div>"
+            : "") +
+          '<div class="disclosure-body tool-card-body">' + detailSections.join("") + "</div>" +
         "</div>"
       );
     }
@@ -1681,14 +2397,18 @@
     function buildReasoningHtml(entry) {
       const key = "reason_" + entry.id;
       const isOpen = store.openDisclosures.has(key);
+      const raw = String(entry.text || "");
+      const preview = raw.replace(/\s+/g, " ").trim();
+      const shortPreview = preview.length > 96 ? (preview.slice(0, 95) + "…") : preview;
       return (
-        '<div class="disclosure' + (isOpen ? " open" : "") + '" data-disclosure-key="' + escapeHtml(key) + '">' +
-          '<button type="button" class="disclosure-toggle" data-action="toggle-disclosure" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
+        '<div class="disclosure reasoning-card' + (isOpen ? " open" : "") + '" data-disclosure-key="' + escapeHtml(key) + '">' +
+          '<button type="button" class="disclosure-toggle reasoning-toggle" data-action="toggle-disclosure" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
             '<span class="disclosure-chevron" aria-hidden="true">▸</span>' +
-            '<span class="disclosure-label">Thinking</span>' +
-            '<span class="disclosure-meta">' + escapeHtml(String((entry.text || "").length) + " chars") + "</span>" +
+            '<span class="reasoning-tag">Thinking</span>' +
+            (shortPreview ? '<span class="reasoning-preview">' + escapeHtml(shortPreview) + "</span>" : "") +
+            '<span class="disclosure-meta">' + escapeHtml(String(raw.length) + " chars") + "</span>" +
           "</button>" +
-          '<div class="disclosure-body"><div class="reasoning-body">' + escapeHtml(entry.text || "") + "</div></div>" +
+          '<div class="disclosure-body reasoning-disclosure-body"><div class="reasoning-body prose">' + renderProseMarkdown(raw) + "</div></div>" +
         "</div>"
       );
     }
@@ -1698,58 +2418,66 @@
       wrapper.setAttribute("data-entry-id", String(entry.id));
 
       if (entry.role === "user") {
-        wrapper.className = "msg-user-wrap";
+        wrapper.className = "entry-row entry-user msg-user-wrap";
         wrapper.innerHTML =
-          '<div class="msg-user' + (entry.pending ? " pending" : "") + '">' + escapeHtml(entry.text || "") + "</div>" +
+          '<div class="msg-user' + (entry.pending ? " pending" : "") + '">' +
+            '<span class="msg-user-gutter" aria-hidden="true">›</span>' +
+            '<div class="msg-user-text">' + escapeHtml(entry.text || "") + "</div>" +
+          "</div>" +
           (entry.pending ? '<div class="msg-user-meta">Sending…</div>' : "");
         return wrapper;
       }
 
       if (entry.role === "assistant") {
-        wrapper.className = "msg-assistant";
-        wrapper.innerHTML = '<div class="prose">' + renderMarkdown(entry.text || "") + "</div>";
+        wrapper.className = "entry-row entry-assistant msg-assistant";
+        wrapper.innerHTML = '<div class="prose">' + renderProseMarkdown(entry.text || "") + "</div>";
         return wrapper;
       }
 
       if (entry.role === "reasoning") {
-        wrapper.className = "msg-assistant";
+        wrapper.className = "entry-row entry-reasoning";
         wrapper.innerHTML = buildReasoningHtml(entry);
         return wrapper;
       }
 
       if (entry.role === "tool") {
-        wrapper.className = "msg-assistant";
+        wrapper.className = "entry-row entry-tool";
         wrapper.innerHTML = buildToolCardHtml(entry);
         return wrapper;
       }
 
       if (entry.role === "delegation_queued") {
-        wrapper.className = "msg-assistant";
+        wrapper.className = "entry-row entry-delegation-queued";
         const did = entry.delegation_id || "";
+        const handle = did ? resolveDelegationLabel(did) : "";
         wrapper.innerHTML =
-          '<div class="artifact-list">' +
-            '<button type="button" class="artifact-row" data-action="open-delegation" data-delegation-id="' + escapeHtml(did) + '">' +
-              '<span class="artifact-row-left">' +
-                '<span class="artifact-glyph" aria-hidden="true">⋔</span>' +
-                '<span class="artifact-name">' + escapeHtml(entry.text || did || "Delegation queued") + "</span>" +
-              "</span>" +
-              '<span class="artifact-row-right">' +
-                (did ? '<span class="artifact-meta">' + escapeHtml(did) + "</span>" : "") +
-                '<span class="artifact-chevron" aria-hidden="true">›</span>' +
-              "</span>" +
-            "</button>" +
+          '<button type="button" class="queued-delegation-row" data-action="open-delegation" data-delegation-id="' + escapeHtml(did) + '">' +
+            '<span class="queued-delegation-glyph" aria-hidden="true">⋔</span>' +
+            '<span class="queued-delegation-text">' + escapeHtml(entry.text || did || "Delegation queued") + "</span>" +
+            (handle ? '<span class="queued-delegation-meta">' + escapeHtml(handle) + "</span>" : "") +
+            '<span class="queued-delegation-chevron" aria-hidden="true">›</span>' +
+          "</button>";
+        return wrapper;
+      }
+
+      if (entry.role === "handoff_sent") {
+        wrapper.className = "entry-row entry-handoff";
+        wrapper.innerHTML =
+          '<div class="handoff-row">' +
+            '<span class="handoff-glyph" aria-hidden="true">↳</span>' +
+            '<span class="handoff-text">' + renderInlineMarkdown(entry.text || "", { resolveDelegationLabel: resolveDelegationLabel }) + "</span>" +
           "</div>";
         return wrapper;
       }
 
       if (entry.role === "turn_summary") {
-        wrapper.className = "turn-summary-row";
+        wrapper.className = "entry-row entry-turn-summary turn-summary-row";
         wrapper.textContent = entry.text || "";
         return wrapper;
       }
 
-      wrapper.className = "notice-row";
-      wrapper.innerHTML = '<div class="prose">' + renderInlineMarkdown(entry.text || "") + "</div>";
+      wrapper.className = "entry-row entry-notice notice-row";
+      wrapper.innerHTML = '<div class="prose">' + renderInlineMarkdown(entry.text || "", { resolveDelegationLabel: resolveDelegationLabel }) + "</div>";
       return wrapper;
     }
 
@@ -1848,19 +2576,82 @@
       }).join("");
     }
 
+    function patchToolCardInPlace(wrapper, entry) {
+      const cardEl = wrapper.querySelector(".tool-card");
+      if (!cardEl) {
+        wrapper.innerHTML = buildToolCardHtml(entry);
+        return;
+      }
+      const temp = doc.createElement("div");
+      temp.innerHTML = buildToolCardHtml(entry);
+      const nextCard = temp.firstElementChild;
+      if (!nextCard) return;
+
+      // Sync outer card classes (state, depth, open) while preserving DOM node identity
+      cardEl.className = nextCard.className;
+
+      const curToggle = cardEl.querySelector(".tool-card-toggle");
+      const nextToggle = nextCard.querySelector(".tool-card-toggle");
+      if (curToggle && nextToggle) {
+        curToggle.setAttribute("aria-expanded", nextToggle.getAttribute("aria-expanded") || "false");
+        const curGlyph = curToggle.querySelector(".tool-glyph");
+        const nextGlyph = nextToggle.querySelector(".tool-glyph");
+        if (curGlyph && nextGlyph) {
+          curGlyph.className = nextGlyph.className;
+          if (curGlyph.textContent !== nextGlyph.textContent) curGlyph.textContent = nextGlyph.textContent;
+        }
+        const curMain = curToggle.querySelector(".tool-card-main");
+        const nextMain = nextToggle.querySelector(".tool-card-main");
+        if (curMain && nextMain && curMain.innerHTML !== nextMain.innerHTML) {
+          curMain.innerHTML = nextMain.innerHTML;
+        }
+        const curTail = curToggle.querySelector(".tool-card-tail");
+        const nextTail = nextToggle.querySelector(".tool-card-tail");
+        if (curTail && nextTail && curTail.innerHTML !== nextTail.innerHTML) {
+          curTail.innerHTML = nextTail.innerHTML;
+        }
+      }
+
+      // Sync optional failed command preview line
+      const curFailed = cardEl.querySelector(".tool-failed-cmd");
+      const nextFailed = nextCard.querySelector(".tool-failed-cmd");
+      const curBody = cardEl.querySelector(".tool-card-body");
+      if (nextFailed) {
+        if (curFailed) {
+          if (curFailed.textContent !== nextFailed.textContent) curFailed.textContent = nextFailed.textContent;
+        } else if (curBody) {
+          cardEl.insertBefore(nextFailed, curBody);
+        } else {
+          cardEl.appendChild(nextFailed);
+        }
+      } else if (curFailed) {
+        curFailed.remove();
+      }
+
+      // Sync disclosure details body
+      const nextBody = nextCard.querySelector(".tool-card-body");
+      if (curBody && nextBody && curBody.innerHTML !== nextBody.innerHTML) {
+        curBody.innerHTML = nextBody.innerHTML;
+      }
+    }
+
     function patchEntryDom(entry) {
       if (!els.streamInner) return;
       const existing = els.streamInner.querySelector('[data-entry-id="' + escapeSelector(String(entry.id)) + '"]');
-      const next = buildEntryDom(entry);
       if (existing) {
-        existing.replaceWith(next);
-      } else {
-        const liveHost = doc.getElementById("liveStreamHost");
-        if (liveHost) {
-          els.streamInner.insertBefore(next, liveHost);
-        } else {
-          els.streamInner.appendChild(next);
+        if (entry.role === "tool" && existing.classList.contains("entry-tool")) {
+          patchToolCardInPlace(existing, entry);
+          return;
         }
+        existing.replaceWith(buildEntryDom(entry));
+        return;
+      }
+      const next = buildEntryDom(entry);
+      const liveHost = doc.getElementById("liveStreamHost");
+      if (liveHost) {
+        els.streamInner.insertBefore(next, liveHost);
+      } else {
+        els.streamInner.appendChild(next);
       }
     }
 
@@ -1880,7 +2671,7 @@
       if (!liveHost) {
         liveHost = doc.createElement("div");
         liveHost.id = "liveStreamHost";
-        liveHost.className = "msg-assistant";
+        liveHost.className = "entry-row entry-live msg-assistant";
         const needsHost = doc.getElementById("surfacedNeedsYouHost");
         if (needsHost) {
           els.streamInner.insertBefore(liveHost, needsHost);
@@ -1892,17 +2683,21 @@
       let html = "";
       if (hasReasoning) {
         const isOpen = store.openDisclosures.has("live_reasoning");
+        const rawR = store.turn.streaming_reasoning;
+        const preview = rawR.replace(/\s+/g, " ").trim();
+        const shortPreview = preview.length > 96 ? (preview.slice(0, 95) + "…") : preview;
         html +=
-          '<div class="disclosure' + (isOpen ? " open" : "") + '" data-disclosure-key="live_reasoning">' +
-            '<button type="button" class="disclosure-toggle" data-action="toggle-disclosure" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
+          '<div class="disclosure reasoning-card live-reasoning' + (isOpen ? " open" : "") + '" data-disclosure-key="live_reasoning">' +
+            '<button type="button" class="disclosure-toggle reasoning-toggle" data-action="toggle-disclosure" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
               '<span class="disclosure-chevron" aria-hidden="true">▸</span>' +
-              '<span class="disclosure-label">Thinking…</span>' +
+              '<span class="reasoning-tag">Thinking…</span>' +
+              (shortPreview ? '<span class="reasoning-preview">' + escapeHtml(shortPreview) + "</span>" : "") +
             "</button>" +
-            '<div class="disclosure-body"><div class="reasoning-body">' + escapeHtml(store.turn.streaming_reasoning) + "</div></div>" +
+            '<div class="disclosure-body reasoning-disclosure-body"><div class="reasoning-body prose">' + renderProseMarkdown(rawR) + "</div></div>" +
           "</div>";
       }
       if (hasText) {
-        html += '<div class="prose">' + renderMarkdown(store.turn.streaming_text) + "</div>";
+        html += '<div class="prose">' + renderProseMarkdown(store.turn.streaming_text) + "</div>";
       }
       if (showBusy) {
         const phaseTxt = store.turn.phase === "thinking" ? "Thinking…" : "Working…";
@@ -1916,6 +2711,7 @@
     function renderAssistantStream(autoScroll) {
       if (!els.streamInner) return;
       const stick = autoScroll && isNearBottom();
+      els.streamInner.classList.add("stream-assistant");
       els.streamInner.innerHTML = "";
 
       if (
@@ -1950,6 +2746,7 @@
 
     function renderDelegationStream() {
       if (!els.streamInner || store.activeThread.type !== "delegation") return;
+      els.streamInner.classList.remove("stream-assistant");
       const id = store.activeThread.id;
       const summary = findWorkJob(id);
       const detail = store.delegationDetails.get(id);
@@ -2048,7 +2845,7 @@
 
       const outcomeHtml = data.outcome ? (
         '<div class="delegation-section-heading">Outcome</div>' +
-        '<div class="prose">' + renderMarkdown(data.outcome) + "</div>"
+        '<div class="prose">' + renderProseMarkdown(data.outcome) + "</div>"
       ) : "";
 
       const events = Array.isArray(data.events) ? data.events : [];
@@ -2064,7 +2861,7 @@
                   '<span class="timeline-event-kind">' + escapeHtml(eventKindLabel(kind)) + "</span>" +
                   (ts ? '<span class="timeline-event-time">' + escapeHtml(ts) + "</span>" : "") +
                 "</div>" +
-                '<div class="timeline-event-body prose">' + renderMarkdown(ev.text || "") + "</div>" +
+                '<div class="timeline-event-body prose">' + renderProseMarkdown(ev.text || "") + "</div>" +
               "</div>"
             );
           }).join("") +
@@ -2878,12 +3675,22 @@
       }
 
       if (els.streamInner) {
+        els.streamInner.addEventListener("keydown", function (e) {
+          if (e.key !== "Enter" && e.key !== " ") return;
+          const toggle = e.target && e.target.closest ? e.target.closest('[role="button"][data-action="toggle-disclosure"]') : null;
+          if (!toggle || e.target !== toggle) return;
+          e.preventDefault();
+          toggle.click();
+        });
         els.streamInner.addEventListener("click", function (e) {
           const actionEl = e.target.closest("[data-action]");
           if (!actionEl) return;
           const action = actionEl.getAttribute("data-action");
 
           if (action === "toggle-disclosure") {
+            if (e.target && e.target.closest && e.target.closest("a")) {
+              return;
+            }
             const disc = actionEl.closest(".disclosure");
             if (!disc) return;
             const key = disc.getAttribute("data-disclosure-key");
@@ -3318,6 +4125,11 @@
     module.exports = {
       escapeHtml: escapeHtml,
       extractAndClearHashToken: extractAndClearHashToken,
+      normalizeLayoutMode: normalizeLayoutMode,
+      normalizeToolReasoningMode: normalizeToolReasoningMode,
+      normalizeReasoningLead: normalizeReasoningLead,
+      toolCardGlyph: toolCardGlyph,
+      shapeParagraphClauses: shapeParagraphClauses,
       renderMarkdown: renderMarkdown,
       renderInlineMarkdown: renderInlineMarkdown,
       normalizeWork: normalizeWork,

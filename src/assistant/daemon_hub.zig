@@ -470,6 +470,9 @@ pub const SurfaceHub = struct {
     assistant_dir_path: []u8,
     model_label: []u8,
     effort_label: []u8,
+    layout_mode: []u8,
+    tool_reasoning_mode: []u8,
+    tool_reasoning_lines: ?usize = null,
     seq: u64 = 0,
     next_entry_id: u64 = 1,
     next_subscriber_id: u64 = 1,
@@ -500,6 +503,10 @@ pub const SurfaceHub = struct {
         errdefer allocator.free(model_copy);
         const effort_copy = try allocator.dupe(u8, "medium");
         errdefer allocator.free(effort_copy);
+        const layout_copy = try allocator.dupe(u8, "codeshape");
+        errdefer allocator.free(layout_copy);
+        const tool_reasoning_copy = try allocator.dupe(u8, "compact");
+        errdefer allocator.free(tool_reasoning_copy);
         const phase_copy = try allocator.dupe(u8, "idle");
         errdefer allocator.free(phase_copy);
         const draft_text = try allocator.dupe(u8, "");
@@ -521,6 +528,9 @@ pub const SurfaceHub = struct {
             .assistant_dir_path = dir_copy,
             .model_label = model_copy,
             .effort_label = effort_copy,
+            .layout_mode = layout_copy,
+            .tool_reasoning_mode = tool_reasoning_copy,
+            .tool_reasoning_lines = null,
             .turn_phase = phase_copy,
             .draft = .{
                 .text = draft_text,
@@ -561,6 +571,8 @@ pub const SurfaceHub = struct {
         allocator.free(self.assistant_dir_path);
         allocator.free(self.model_label);
         allocator.free(self.effort_label);
+        allocator.free(self.layout_mode);
+        allocator.free(self.tool_reasoning_mode);
         allocator.free(self.turn_phase);
         allocator.destroy(self);
     }
@@ -652,6 +664,25 @@ pub const SurfaceHub = struct {
         self.allocator.free(self.effort_label);
         self.model_label = model_copy;
         self.effort_label = effort_copy;
+    }
+
+    pub fn setDisplayConfig(
+        self: *SurfaceHub,
+        layout_mode: []const u8,
+        tool_reasoning_mode: []const u8,
+        tool_reasoning_lines: ?usize,
+    ) Allocator.Error!void {
+        const layout_copy = try self.allocator.dupe(u8, layout_mode);
+        errdefer self.allocator.free(layout_copy);
+        const tool_reasoning_copy = try self.allocator.dupe(u8, tool_reasoning_mode);
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.allocator.free(self.layout_mode);
+        self.allocator.free(self.tool_reasoning_mode);
+        self.layout_mode = layout_copy;
+        self.tool_reasoning_mode = tool_reasoning_copy;
+        self.tool_reasoning_lines = tool_reasoning_lines;
     }
 
     pub fn subscriberCount(self: *SurfaceHub) usize {
@@ -1157,9 +1188,15 @@ pub const SurfaceHub = struct {
         return entry_id;
     }
 
+    fn toolCardSummary(card: ToolCardView) []const u8 {
+        if (std.mem.trim(u8, card.reasoning, " \t\r\n").len > 0) return card.reasoning;
+        if (card.command.len > 0) return card.command;
+        return card.tool_name;
+    }
+
     pub fn appendToolCard(self: *SurfaceHub, card: ToolCardView) Allocator.Error!u64 {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
-        const summary = if (card.command.len > 0) card.command else card.tool_name;
+        const summary = toolCardSummary(card);
 
         self.mutex.lockUncancelable(self.io);
         const entry_id = blk: {
@@ -1216,7 +1253,7 @@ pub const SurfaceHub = struct {
 
     pub fn updateToolCard(self: *SurfaceHub, entry_id: u64, card: ToolCardView) Allocator.Error!void {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
-        const summary = if (card.command.len > 0) card.command else card.tool_name;
+        const summary = toolCardSummary(card);
 
         self.mutex.lockUncancelable(self.io);
         var updated = false;
@@ -1343,6 +1380,9 @@ pub const SurfaceHub = struct {
                 .phase = phase,
                 .model = self.model_label,
                 .effort = self.effort_label,
+                .layout_mode = self.layout_mode,
+                .tool_reasoning_mode = self.tool_reasoning_mode,
+                .tool_reasoning_lines = self.tool_reasoning_lines,
             });
             defer self.allocator.free(event_line);
 
@@ -1386,6 +1426,9 @@ pub const SurfaceHub = struct {
                 .phase = "idle",
                 .model = self.model_label,
                 .effort = self.effort_label,
+                .layout_mode = self.layout_mode,
+                .tool_reasoning_mode = self.tool_reasoning_mode,
+                .tool_reasoning_lines = self.tool_reasoning_lines,
             });
             defer self.allocator.free(event_line);
 
@@ -2145,6 +2188,9 @@ pub const SurfaceHub = struct {
             },
             .model = self.model_label,
             .effort = self.effort_label,
+            .layout_mode = self.layout_mode,
+            .tool_reasoning_mode = self.tool_reasoning_mode,
+            .tool_reasoning_lines = self.tool_reasoning_lines,
             .turn = .{
                 .busy = self.turn_busy,
                 .phase = self.turn_phase,
