@@ -92,6 +92,7 @@ pub const Screen = struct {
     frame_buffer: std.ArrayList(u8) = .empty,
     needs_clear: bool = true,
     cursor: ?CursorPosition = null,
+    cursor_hidden: bool = false,
     last_window: ?Window = null,
     last_geom: ?app_mod.FrameGeometry = null,
     last_state_key: ?app_mod.FrameStateKey = null,
@@ -121,6 +122,7 @@ pub const Screen = struct {
             row.valid = false;
         }
         self.cursor = null;
+        self.cursor_hidden = false;
         self.last_window = null;
         self.last_geom = null;
         self.last_state_key = null;
@@ -183,7 +185,9 @@ pub const Screen = struct {
             self.last_geom != null and
             app.rendered_entry_count == app.entries.items.len and
             app.workProjectionCurrent() and
-            app.rendered_width == @max(window.cols -| app.workDock(window.cols).chatOffset(), 1) and
+            !app.activeThreadNeedsLayout(window.cols) and
+            self.cursor_hidden == app.shouldHideCursor() and
+            (app.hasActiveThread() or app.rendered_width == @max(window.cols -| app.workDock(window.cols).chatOffset(), 1)) and
             !app.needs_full_layout)
         {
             if (app.spinner_revision == self.last_spinner_revision) {
@@ -258,15 +262,21 @@ pub const Screen = struct {
         self.last_state_key = app.frameStateKey();
         self.last_spinner_revision = app.spinner_revision;
 
-        const cursor_changed = self.cursor == null or !self.cursor.?.eql(target_cursor);
+        const hide_cursor = app.shouldHideCursor();
+        const cursor_changed = self.cursor == null or !self.cursor.?.eql(target_cursor) or self.cursor_hidden != hide_cursor;
         if (!frame_started and !cursor_changed) {
             return self.frame_buffer.items;
         }
 
         try self.beginFrame(&frame_started);
-        try appendCursorMove(self.allocator, &self.frame_buffer, target_cursor);
-        try self.frame_buffer.appendSlice(self.allocator, ansi.show_cursor ++ ansi.end_sync_update);
+        if (hide_cursor) {
+            try self.frame_buffer.appendSlice(self.allocator, ansi.end_sync_update);
+        } else {
+            try appendCursorMove(self.allocator, &self.frame_buffer, target_cursor);
+            try self.frame_buffer.appendSlice(self.allocator, ansi.show_cursor ++ ansi.end_sync_update);
+        }
         self.cursor = target_cursor;
+        self.cursor_hidden = hide_cursor;
 
         return self.frame_buffer.items;
     }

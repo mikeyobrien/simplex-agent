@@ -292,13 +292,12 @@ test "100-worker fan-out stays quiet in chat and Work inspector restores exact d
     }
     try std.testing.expect(saw_deploy);
     _ = try app.handleOverlayKey(phone_win, .enter);
-    try std.testing.expect(app.overlay == .transcript_peek);
-    _ = try app.handleOverlayKey(phone_win, .escape);
-    try std.testing.expect(app.overlay == .work_list);
-
-    const esc_res = try app.handleOverlayKey(phone_win, .escape);
-    try std.testing.expect(esc_res.dirty);
     try std.testing.expect(!app.hasOverlay());
+    try std.testing.expect(app.hasActiveThread());
+
+    const esc_res = try app.handleThreadKey(phone_win, .escape);
+    try std.testing.expect(esc_res.dirty);
+    try std.testing.expect(!app.hasActiveThread());
     try std.testing.expectEqualStrings("keep this exact draft", app.pendingText());
     try std.testing.expectEqual(saved_cursor, app.composer.cursor);
 }
@@ -384,35 +383,35 @@ test "transcript contract checks 1, 2, 3: repeated refs return to exact second o
     try std.testing.expect(app.focused_link.?.eql(unique_anchors[1]));
 
     try std.testing.expect(try app.openFocusedLink(start_win));
-    try std.testing.expect(app.hasOverlay());
+    try std.testing.expect(!app.hasOverlay());
+    try std.testing.expect(app.hasActiveThread());
 
     const peek_win = Window{ .rows = 12, .cols = 34 };
     _ = app.frameGeometry(peek_win);
 
-    try std.testing.expect(app.handleOverlayScroll(peek_win, -5));
-    const locked_scroll = app.overlay.transcript_peek.scroll_top;
-    try std.testing.expect(!app.overlay.transcript_peek.follow_bottom);
+    try std.testing.expect(app.scrollBy(peek_win, -5));
+    const locked_scroll = app.active_thread.?.scroll.manual.top;
 
     _ = try store.appendEvent(job.id, .progress, "Live background update while user is scrolled up");
     _ = app.refreshDelegations(5000);
     _ = app.frameGeometry(peek_win);
-    try std.testing.expectEqual(locked_scroll, app.overlay.transcript_peek.scroll_top);
+    try std.testing.expectEqual(locked_scroll, app.active_thread.?.scroll.manual.top);
 
-    _ = try app.handleOverlayKey(peek_win, .{ .char = 's' });
-    try std.testing.expectEqual(delegation_ui.OverlayInputMode.steer, app.overlay.transcript_peek.input_mode);
-    _ = try app.handleOverlayKey(peek_win, .{ .char = 'x' });
-    _ = try app.handleOverlayKey(peek_win, .escape);
-    try std.testing.expectEqual(delegation_ui.OverlayInputMode.none, app.overlay.transcript_peek.input_mode);
-    try std.testing.expect(app.hasOverlay());
+    _ = try app.handleThreadKey(peek_win, .{ .char = 's' });
+    try std.testing.expectEqual(delegation_ui.OverlayInputMode.steer, app.active_thread.?.input_mode);
+    _ = try app.handleThreadKey(peek_win, .{ .char = 'x' });
+    _ = try app.handleThreadKey(peek_win, .escape);
+    try std.testing.expectEqual(delegation_ui.OverlayInputMode.none, app.active_thread.?.input_mode);
+    try std.testing.expect(app.hasActiveThread());
 
-    _ = try app.handleOverlayKey(peek_win, .{ .char = 's' });
+    _ = try app.handleThreadKey(peek_win, .{ .char = 's' });
     for ("Compare Linux launches only") |b| {
-        _ = try app.handleOverlayKey(peek_win, .{ .char = b });
+        _ = try app.handleThreadKey(peek_win, .{ .char = b });
     }
-    const send_res = try app.handleOverlayKey(peek_win, .enter);
+    const send_res = try app.handleThreadKey(peek_win, .enter);
     try std.testing.expect(send_res.mutated_store);
-    try std.testing.expectEqual(delegation_ui.OverlayInputMode.none, app.overlay.transcript_peek.input_mode);
-    try std.testing.expect(app.hasOverlay());
+    try std.testing.expectEqual(delegation_ui.OverlayInputMode.none, app.active_thread.?.input_mode);
+    try std.testing.expect(app.hasActiveThread());
 
     const after_steer_tr = (try store.snapshotTranscript(job.id)).?;
     defer after_steer_tr.deinit(allocator);
@@ -421,7 +420,7 @@ test "transcript contract checks 1, 2, 3: repeated refs return to exact second o
     try std.testing.expectEqual(@as(u64, 0), after_steer_tr.ack_rev);
 
     const resized_win = Window{ .rows = 10, .cols = 30 };
-    const close_res = try app.handleOverlayKey(resized_win, .escape);
+    const close_res = try app.handleThreadKey(resized_win, .escape);
     try std.testing.expect(close_res.dirty);
     try std.testing.expect(!app.hasOverlay());
 
@@ -517,11 +516,11 @@ test "mouse click on wrapped narrow inline link opens transcript and Back click 
     try std.testing.expect(second_span != null);
     const click_screen_row = geom1.layout.first_message_row + (second_span.?.rendered_row - geom1.first_visible_row);
     try std.testing.expect(app.handleMouse(narrow, .press, click_screen_row, second_span.?.start_col));
-    try std.testing.expect(app.hasOverlay());
-    try std.testing.expect(app.overlay == .transcript_peek);
+    try std.testing.expect(!app.hasOverlay());
+    try std.testing.expect(app.hasActiveThread());
 
     try std.testing.expect(app.handleMouse(narrow, .press, 0, 2));
-    try std.testing.expect(!app.hasOverlay());
+    try std.testing.expect(!app.hasActiveThread());
     try std.testing.expectEqualStrings("my pending draft", app.pendingText());
     try std.testing.expectEqual(saved_cursor, app.composer.cursor);
     try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
@@ -584,9 +583,9 @@ test "sgx acceptance tests 1 & 2: only unauthorized fix raises needs_you, and pe
         phone_app.attachDelegationStore(&store);
 
         const phone_win = Window{ .rows = 16, .cols = 36 };
-        try std.testing.expect(try phone_app.openTranscriptPeek(phone_win, fix.id, false, null));
+        try std.testing.expect(try phone_app.openDelegationThread(phone_win, fix.id, null));
         _ = phone_app.frameGeometry(phone_win);
-        try std.testing.expect(phone_app.closeOverlay(phone_win));
+        try std.testing.expect(phone_app.closeDelegationThread(phone_win));
 
         const phone_snap = try store.summarySnapshot();
         defer phone_snap.deinit(allocator);
@@ -618,7 +617,8 @@ test "sgx acceptance tests 1 & 2: only unauthorized fix raises needs_you, and pe
     try desktop_app.openWorkList(desktop_win);
     const open_res = try desktop_app.handleOverlayKey(desktop_win, .enter);
     try std.testing.expect(open_res.dirty);
-    try std.testing.expect(desktop_app.overlay == .transcript_peek);
+    try std.testing.expect(!desktop_app.hasOverlay());
+    try std.testing.expect(desktop_app.hasActiveThread());
     const peek_geom = desktop_app.frameGeometry(desktop_win);
     var saw_approval = false;
     for (0..desktop_win.rows) |r| {
@@ -719,9 +719,9 @@ test "foreground starts are clickable before codemode returns and replay once wi
         const col = codeshape.displayWidth("Queued #2 · 文");
         const screen_row = geom.layout.first_message_row + (span.rendered_row - geom.first_visible_row);
         try std.testing.expect(app.handleMouse(window, .press, screen_row, col));
-        try std.testing.expect(app.overlay == .transcript_peek);
-        try std.testing.expectEqualStrings("dlg_2", app.overlay.transcript_peek.delegation_id);
-        try std.testing.expect(app.closeOverlay(window));
+        try std.testing.expect(!app.hasOverlay());
+        try std.testing.expectEqualStrings("dlg_2", app.activeThreadId().?);
+        try std.testing.expect(app.closeDelegationThread(window));
 
         try tmp.dir.writeFile(io, .{ .sub_path = "continue", .data = "" });
         while (worker.isBusy()) {
