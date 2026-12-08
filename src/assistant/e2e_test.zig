@@ -1059,7 +1059,7 @@ test "assistant state unifies parallel worktrees and foreground sessions across 
     try std.testing.expectEqual(@as(usize, 2), roots.len);
     var list = delegation_ui.WorkListState{ .tab = .now };
     defer list.deinit(allocator);
-    const rendered = try delegation_ui.renderWorkLenses(allocator, projection, &list, roots, 16, 100, false, false, .{});
+    const rendered = try delegation_ui.renderWorkLenses(allocator, projection, &list, roots, 16, 100, false, false, .{}, .codeshape);
     defer rendered.deinit(allocator);
     const choices = try delegation_ui.buildWorkChoices(allocator, projection, .now);
     defer allocator.free(choices);

@@ -5798,7 +5798,8 @@ test "native Assistant turn queues a delegation in Work and restores its card fr
 
     try std.testing.expect((try runtime.handleEvent(.open_work_list)).dirty);
     const work_frame = try screen.renderFrame(&app, runtime.window);
-    try std.testing.expect(std.mem.indexOf(u8, work_frame, "1 in background") != null);
+    try std.testing.expect(std.mem.indexOf(u8, work_frame, "Active (1)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, work_frame, "Trace startup") != null);
     const job = (try runner.store.claimNextQueued()) orelse return error.MissingDelegation;
     defer job.deinit(allocator);
     _ = try runner.store.applyStepOutcome(job.id, job.rev, .{ .question = "Which platform should I trace?" });
