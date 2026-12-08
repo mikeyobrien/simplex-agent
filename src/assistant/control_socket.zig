@@ -834,6 +834,12 @@ pub const Server = struct {
             if (isErrorJsonLine(resp)) self.hub.sendLineToSubscriber(subscriber_id, resp);
             return;
         }
+        if (std.mem.eql(u8, op, "transcript_page")) {
+            const resp = self.handleTranscriptPage(obj) catch return;
+            defer self.allocator.free(resp);
+            self.hub.sendLineToSubscriber(subscriber_id, resp);
+            return;
+        }
         const sub_actor = SurfaceActor{
             .client_id = default_client_id,
             .surface_kind = @tagName(daemon_hub.SurfaceKind.inferFromClientId(default_client_id)),
@@ -916,6 +922,7 @@ pub const Server = struct {
         if (std.mem.eql(u8, op, "deepen_cancel")) return .{ .reply = try self.handleDeepenCancel(obj, "") };
         if (std.mem.eql(u8, op, "deepen_undo")) return .{ .reply = try self.handleDeepenUndo(obj, "") };
         if (std.mem.eql(u8, op, "set_model") or std.mem.eql(u8, op, "set_model_effort")) return .{ .reply = try self.handleSetModel(obj, "") };
+        if (std.mem.eql(u8, op, "transcript_page")) return .{ .reply = try self.handleTranscriptPage(obj) };
         if (std.mem.eql(u8, op, "shutdown")) return self.handleShutdown();
         if (std.mem.eql(u8, op, "upgrade") or std.mem.eql(u8, op, "restart") or std.mem.eql(u8, op, "reload")) {
             return .{ .reply = try self.handleUpgrade(obj) };
@@ -923,7 +930,7 @@ pub const Server = struct {
         return .{ .reply = try encodeError(
             self.allocator,
             "unsupported_op",
-            "Unsupported control operation. Supported operations: status, trigger, approve, steer, done, cancel, wake_control, subscribe, draft_update, submit, cancel_turn, deepen_start, deepen_cancel, deepen_undo, upgrade, restart, reload, shutdown.",
+            "Unsupported control operation. Supported operations: status, trigger, approve, steer, done, cancel, wake_control, subscribe, transcript_page, draft_update, submit, cancel_turn, deepen_start, deepen_cancel, deepen_undo, upgrade, restart, reload, shutdown.",
         ) };
     }
 
@@ -948,6 +955,16 @@ pub const Server = struct {
             return .{ .reply = try encodeError(self.allocator, "invalid_request", "subscribe 'surface_label' must be a string without NUL bytes.") };
         };
         const surface_kind_opt: ?daemon_hub.SurfaceKind = if (surface_kind_str) |sk| daemon_hub.SurfaceKind.parse(sk) else null;
+        var snapshot_limit_opt: ?usize = null;
+        if (obj.get("snapshot_limit")) |lim_val| {
+            if (lim_val != .null) {
+                if (lim_val != .integer or lim_val.integer <= 0) {
+                    return .{ .reply = try encodeError(self.allocator, "invalid_request", "subscribe 'snapshot_limit' must be a positive integer.") };
+                }
+                const raw_limit: u64 = @intCast(lim_val.integer);
+                snapshot_limit_opt = @intCast(@min(raw_limit, @as(u64, daemon_hub.max_transcript_entries)));
+            }
+        }
 
         const work_parts = try self.encodeWorkParts();
         defer work_parts.deinit(self.allocator);
@@ -965,6 +982,7 @@ pub const Server = struct {
                 .surface_kind = surface_kind_opt,
                 .surface_label = surface_label,
                 .spaces_raw_json = work_parts.spaces_json,
+                .snapshot_entry_limit = snapshot_limit_opt,
             },
             work_raw,
             self.runner.isSchedulerOwner(),
@@ -976,6 +994,37 @@ pub const Server = struct {
             },
         };
         return .upgraded_subscriber;
+    }
+
+    fn handleTranscriptPage(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        const before_opt = parseOptionalString(obj, "before") catch {
+            return encodeError(self.allocator, "invalid_cursor", "transcript_page 'before' must be a string without NUL bytes.");
+        };
+        var limit_opt: ?usize = null;
+        if (obj.get("limit")) |lim_val| {
+            if (lim_val != .null) {
+                if (lim_val != .integer or lim_val.integer <= 0) {
+                    return encodeError(self.allocator, "invalid_limit", "transcript_page 'limit' must be a positive integer.");
+                }
+                const raw_limit: u64 = @intCast(lim_val.integer);
+                limit_opt = @intCast(@min(raw_limit, @as(u64, daemon_hub.max_transcript_page_limit)));
+            }
+        }
+
+        const page_json = self.hub.encodeTranscriptPageJson(self.allocator, before_opt, limit_opt) catch |err| switch (err) {
+            error.InvalidCursor => return encodeError(self.allocator, "invalid_cursor", "Invalid 'before' cursor."),
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        defer self.allocator.free(page_json);
+
+        if (page_json.len < 2 or page_json[0] != '{') {
+            return encodeError(self.allocator, "internal_error", "Malformed transcript page payload.");
+        }
+        return std.fmt.allocPrint(
+            self.allocator,
+            "{{\"ok\":true,\"op\":\"transcript_page\",\"type\":\"transcript_page\",{s}\n",
+            .{page_json[1..]},
+        );
     }
 
     fn handleDraftUpdate(
@@ -2461,6 +2510,7 @@ pub const Subscription = struct {
         const req = try stdio_rpc.encodeJsonLine(allocator, .{
             .op = "subscribe",
             .client_id = client_id,
+            .snapshot_limit = daemon_hub.max_transcript_entries,
         });
         defer allocator.free(req);
         if (!writeBoundedBytes(io, fd, req, @intCast(client_timeout_ms))) return error.TimedOut;
@@ -2510,6 +2560,7 @@ pub const Subscription = struct {
         try sub.enqueueCommandNonBlocking(.{
             .op = "subscribe",
             .client_id = client_id,
+            .snapshot_limit = daemon_hub.max_transcript_entries,
         }, .ordered);
         return sub;
     }
