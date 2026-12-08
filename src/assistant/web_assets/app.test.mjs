@@ -547,3 +547,396 @@ test("light-theme --cs-num and --text-muted meet >= 4.5:1 WCAG AA contrast on li
   assert.ok(ratio(getVar("--text-muted"), bg) >= 4.5, "light --text-muted below 4.5:1");
   assert.ok(ratio(getVar("--text-secondary"), bg) >= 4.5, "light --text-secondary below 4.5:1");
 });
+
+/* =========================================================================
+ * 4. ASTRA AUDIT REGRESSION SUITE (P0 / P1 / P2 CODEPROSE & CODESHAPE)
+ * ========================================================================= */
+test("P0: 4-space indented code blocks at top level, inside list items, and inside blockquotes stay literal", () => {
+  const topLevel = [
+    "Intro paragraph.",
+    "",
+    "    const x = 1;",
+    "      const y = 2;",
+    "",
+    "    **not bold** and -1"
+  ].join("\n");
+
+  for (const mode of ["plain", "calm", "codeshape"]) {
+    const html = pwa.renderMarkdown(topLevel, { layoutMode: mode });
+    assert.ok(
+      html.includes("<pre><code>const x = 1;\n  const y = 2;\n\n**not bold** and -1</code></pre>"),
+      `mode=${mode} flattened or corrupted top-level 4-space code block: ${html}`
+    );
+    assert.ok(!html.includes("<strong>not bold</strong>"), `mode=${mode} parsed markdown inside indented code`);
+  }
+
+  // 6-space code block after a blank line inside a list item (2 list spaces + 4 code spaces)
+  const listCode = [
+    "- List item intro.",
+    "",
+    "      const inside = true;",
+    "        nestedCall();"
+  ].join("\n");
+
+  for (const mode of ["plain", "calm", "codeshape"]) {
+    const html = pwa.renderMarkdown(listCode, { layoutMode: mode });
+    assert.ok(
+      html.includes("<pre><code>const inside = true;\n  nestedCall();</code></pre>"),
+      `mode=${mode} failed 6-space indented code block inside list item: ${html}`
+    );
+  }
+
+  // 4-space indented code block inside a blockquote (> + space + 4 code spaces)
+  const quoteCode = ">     quoted_fn()\n>     second_line()";
+  for (const mode of ["plain", "calm", "codeshape"]) {
+    const html = pwa.renderMarkdown(quoteCode, { layoutMode: mode });
+    assert.ok(
+      html.includes("<blockquote><div class=\"code-block\">") &&
+      html.includes("<pre><code>quoted_fn()\nsecond_line()</code></pre>"),
+      `mode=${mode} failed indented code block inside blockquote: ${html}`
+    );
+  }
+
+  // Indented line immediately after paragraph without blank line does NOT interrupt paragraph
+  const cont = "Paragraph line\n    continuation text";
+  for (const mode of ["plain", "calm", "codeshape"]) {
+    const html = pwa.renderMarkdown(cont, { layoutMode: mode });
+    assert.ok(!html.includes("<pre><code>"), `mode=${mode} wrongly interrupted paragraph with indented code: ${html}`);
+  }
+});
+
+test("P0: terminal backslash at EOF is preserved, backslash runs are counted, and code spans stay untouched", () => {
+  // Single trailing backslash at EOF must stay literal across all modes
+  for (const mode of ["plain", "calm", "codeshape"]) {
+    const html = pwa.renderMarkdown("Use C:\\", { layoutMode: mode });
+    assert.ok(html.includes("Use C:\\"), `mode=${mode} stripped EOF backslash: ${html}`);
+    assert.ok(!html.includes("<br"), `mode=${mode} emitted <br> at EOF: ${html}`);
+  }
+
+  // Single trailing backslash BEFORE a following line emits a hard line break
+  const hardBreakMd = "Line one\\\nLine two";
+  const plainHard = pwa.renderMarkdown(hardBreakMd, { layoutMode: "plain" });
+  assert.equal(plainHard, "<p>Line one<br />Line two</p>");
+  for (const mode of ["calm", "codeshape"]) {
+    const html = pwa.renderMarkdown(hardBreakMd, { layoutMode: mode });
+    const lines = html.match(/<span class="cs-line[^>]*>.*?<\/span>/g) || [];
+    assert.equal(lines.length, 2, `mode=${mode} expected 2 hard-broken lines: ${html}`);
+    assert.ok(lines[0].includes("Line one") && !lines[0].includes("\\"));
+    assert.ok(lines[1].includes("Line two"));
+  }
+
+  // Even backslash run (\\) before newline is an escaped literal backslash + soft break (NOT hard break)
+  const evenRunMd = "Path C:\\\\\nnext";
+  assert.equal(pwa.renderMarkdown(evenRunMd, { layoutMode: "plain" }), "<p>Path C:\\\nnext</p>");
+  for (const mode of ["calm", "codeshape"]) {
+    const html = pwa.renderMarkdown(evenRunMd, { layoutMode: mode });
+    const lines = html.match(/<span class="cs-line[^>]*>.*?<\/span>/g) || [];
+    assert.equal(lines.length, 1, `mode=${mode} misread \\\\ as hard break: ${html}`);
+    assert.ok(lines[0].includes("Path C:\\ next"), `mode=${mode} lost escaped backslash: ${html}`);
+  }
+
+  // Odd backslash run (\\\) before newline is literal backslash + hard break
+  const oddRunMd = "Path C:\\\\\\\nnext";
+  assert.equal(pwa.renderMarkdown(oddRunMd, { layoutMode: "plain" }), "<p>Path C:\\<br />next</p>");
+
+  // Backslash inside inline code span is never altered
+  for (const mode of ["plain", "calm", "codeshape"]) {
+    const html = pwa.renderMarkdown("Run `C:\\`\nnext", { layoutMode: mode });
+    assert.ok(html.includes("<code>C:\\</code>"), `mode=${mode} altered backslash inside inline code: ${html}`);
+  }
+});
+
+test("P1: inline code CSS preserves spaces visually with pre-wrap and wrap safety while pre blocks stay pre", () => {
+  const css = fs.readFileSync(path.join(ASSETS_DIR, "app.css"), "utf8");
+  const proseCodeMatch = css.match(/\.prose code\s*\{([\s\S]*?)\}/);
+  assert.ok(proseCodeMatch, "missing .prose code rule in app.css");
+  assert.match(proseCodeMatch[1], /white-space:\s*pre-wrap;/);
+  assert.match(proseCodeMatch[1], /overflow-wrap:\s*anywhere;/);
+  assert.match(proseCodeMatch[1], /word-break:\s*break-word;/);
+
+  const preCodeMatch = css.match(/\.code-block pre code\s*\{([\s\S]*?)\}/);
+  assert.ok(preCodeMatch, "missing .code-block pre code rule in app.css");
+  assert.match(preCodeMatch[1], /white-space:\s*pre;/);
+
+  const toolCodeMatch = css.match(/\.tool-reasoning-inline code\s*\{([\s\S]*?)\}/);
+  assert.ok(toolCodeMatch, "missing .tool-reasoning-inline code rule in app.css");
+  assert.match(toolCodeMatch[1], /white-space:\s*pre-wrap;/);
+});
+
+test("P1: mode-consistent inline Markdown and flanking delimiter runs (***b***, _a_, snake_case, cross-break emphasis)", () => {
+  // ***b*** emits bold+italic in all modes, never <strong>*b</strong>*
+  for (const mode of ["plain", "calm", "codeshape"]) {
+    const html = pwa.renderMarkdown("***b***", { layoutMode: mode });
+    assert.ok(!html.includes("<strong>*b</strong>*"), `mode=${mode} misparsed ***b***: ${html}`);
+    assert.ok(
+      html.includes("<em><strong>b</strong></em>") || html.includes("<strong><em>b</em></strong>"),
+      `mode=${mode} did not emit bold+italic for ***b***: ${html}`
+    );
+  }
+
+  // _a_ emits <em>a</em> while snake_case_identifiers stays untouched across all modes
+  for (const mode of ["plain", "calm", "codeshape"]) {
+    const html = pwa.renderMarkdown("_a_ and snake_case_identifiers", { layoutMode: mode });
+    assert.ok(html.includes("<em>a</em>"), `mode=${mode} failed _a_: ${html}`);
+    assert.ok(html.includes("snake_case_identifiers"), `mode=${mode} mangled snake_case_identifiers: ${html}`);
+    const emMatches = html.match(/<em>/g) || [];
+    assert.equal(emMatches.length, 1, `mode=${mode} wrongly matched underscore inside snake_case_identifiers: ${html}`);
+  }
+
+  // Emphasis spans cleanly across soft line breaks (**X\nY**) in ALL three modes
+  for (const mode of ["plain", "calm", "codeshape"]) {
+    const html = pwa.renderMarkdown("**X\nY**", { layoutMode: mode });
+    assert.ok(!html.includes("**"), `mode=${mode} left literal ** across soft break: ${html}`);
+    assert.ok(html.includes("<strong>"), `mode=${mode} missing <strong> across soft break: ${html}`);
+  }
+
+  // Emphasis spans cleanly across hard breaks (**one  \ntwo**) in ALL three modes
+  const hardEmph = "**one  \ntwo**";
+  const plainHardEmph = pwa.renderMarkdown(hardEmph, { layoutMode: "plain" });
+  assert.equal(plainHardEmph, "<p><strong>one<br />two</strong></p>");
+  for (const mode of ["calm", "codeshape"]) {
+    const html = pwa.renderMarkdown(hardEmph, { layoutMode: mode });
+    assert.ok(!html.includes("**"), `mode=${mode} left literal ** across hard break: ${html}`);
+    const lines = html.match(/<span class="cs-line[^>]*>.*?<\/span>/g) || [];
+    assert.equal(lines.length, 2, `mode=${mode} expected 2 lines for hard break in bold: ${html}`);
+    assert.ok(lines[0].includes("<strong>one</strong>"), `line 0 missing balanced strong: ${lines[0]}`);
+    assert.ok(lines[1].includes("<strong>two</strong>"), `line 1 missing balanced strong: ${lines[1]}`);
+  }
+});
+
+test("P1: streaming preserves completed-block DOM node identity & link focus despite browser innerHTML normalization", () => {
+  // Minimal fake DOM simulating browser innerHTML normalization (<br /> -> <br>, &#39; -> ')
+  function createFakeDoc() {
+    let nextId = 1;
+    function normalizeBrowserHtml(raw) {
+      return String(raw || "")
+        .replace(/<br\s*\/>/g, "<br>")
+        .replace(/<hr\s*\/>/g, "<hr>")
+        .replace(/&#39;/g, "'");
+    }
+    function makeEl(tag) {
+      const el = {
+        _id: nextId++,
+        tagName: tag.toUpperCase(),
+        className: "",
+        parentNode: null,
+        ownerDocument: doc,
+        children: [],
+        _rawHtml: "",
+        get firstElementChild() { return this.children[0] || null; },
+        get innerHTML() {
+          if (this.children.length > 0) {
+            return this.children.map((c) => c._outerHtml || normalizeBrowserHtml(c._rawHtml)).join("");
+          }
+          return normalizeBrowserHtml(this._rawHtml);
+        },
+        set innerHTML(val) {
+          this.children = [];
+          this._rawHtml = String(val || "");
+          // Parse single top-level block HTML into one child node carrying a nested link marker if present
+          const trimmed = this._rawHtml.trim();
+          if (trimmed.startsWith("<")) {
+            const tagMatch = /^<([a-z0-9]+)/i.exec(trimmed);
+            const child = makeEl(tagMatch ? tagMatch[1] : "div");
+            child._outerHtml = normalizeBrowserHtml(trimmed);
+            child._rawHtml = trimmed;
+            if (trimmed.includes("<a ")) {
+              child._linkNode = { _id: nextId++, tagName: "A", focused: false };
+            }
+            child.parentNode = this;
+            this.children.push(child);
+          }
+        },
+        appendChild(child) {
+          if (child.parentNode && child.parentNode.children) {
+            const idx = child.parentNode.children.indexOf(child);
+            if (idx >= 0) child.parentNode.children.splice(idx, 1);
+          }
+          child.parentNode = this;
+          this.children.push(child);
+          return child;
+        },
+        removeChild(child) {
+          const idx = this.children.indexOf(child);
+          if (idx >= 0) {
+            this.children.splice(idx, 1);
+            child.parentNode = null;
+          }
+          return child;
+        },
+        remove() {
+          if (this.parentNode) this.parentNode.removeChild(this);
+        }
+      };
+      return el;
+    }
+    const doc = { createElement: makeEl };
+    return doc;
+  }
+
+  const doc = createFakeDoc();
+  const proseContainer = doc.createElement("div");
+
+  // Frame 1: paragraph 1 (with link + apostrophe + hard break) + partial paragraph 2
+  const p1 = "Don't miss [docs](https://example.com)  \nright here.";
+  pwa.patchStreamingMarkdownContainer(proseContainer, p1 + "\n\nSecond par", { layoutMode: "codeshape" }, doc);
+  assert.equal(proseContainer.children.length, 2);
+  const firstParaNode = proseContainer.children[0];
+  const firstLinkNode = firstParaNode._linkNode;
+  firstLinkNode.focused = true;
+
+  // Frame 2: more deltas stream into paragraph 2
+  pwa.patchStreamingMarkdownContainer(proseContainer, p1 + "\n\nSecond paragraph keeps growing.", { layoutMode: "codeshape" }, doc);
+  assert.equal(proseContainer.children.length, 2);
+  assert.strictEqual(proseContainer.children[0], firstParaNode, "completed paragraph 1 DOM node must keep identity");
+  assert.strictEqual(proseContainer.children[0]._linkNode, firstLinkNode, "focused link inside paragraph 1 must survive streaming");
+  assert.equal(proseContainer.children[0]._linkNode.focused, true);
+
+  // Frame 3: identical text re-patched (browser innerHTML differs due to &#39; -> ') -> zero replacement
+  const secondParaNode = proseContainer.children[1];
+  pwa.patchStreamingMarkdownContainer(proseContainer, p1 + "\n\nSecond paragraph keeps growing.", { layoutMode: "codeshape" }, doc);
+  assert.strictEqual(proseContainer.children[0], firstParaNode);
+  assert.strictEqual(proseContainer.children[1], secondParaNode, "unchanged trailing block must not be rebuilt");
+
+  // Frame 4: paragraph 3 starts -> both paragraph 1 and paragraph 2 stay untouched
+  pwa.patchStreamingMarkdownContainer(proseContainer, p1 + "\n\nSecond paragraph keeps growing.\n\nThird block.", { layoutMode: "codeshape" }, doc);
+  assert.equal(proseContainer.children.length, 3);
+  assert.strictEqual(proseContainer.children[0], firstParaNode);
+  assert.strictEqual(proseContainer.children[1], secondParaNode);
+
+  // Streaming reasoning container uses the exact same stable prefix retention
+  const reasoningContainer = doc.createElement("div");
+  pwa.patchStreamingMarkdownContainer(reasoningContainer, "Step 1 done.\n\nStep 2 thinking", { layoutMode: "plain" }, doc);
+  const firstReasonNode = reasoningContainer.children[0];
+  pwa.patchStreamingMarkdownContainer(reasoningContainer, "Step 1 done.\n\nStep 2 thinking harder...", { layoutMode: "plain" }, doc);
+  assert.strictEqual(reasoningContainer.children[0], firstReasonNode, "completed reasoning block must keep identity");
+
+  // Switching layoutMode mid-stream re-renders cleanly
+  pwa.patchStreamingMarkdownContainer(proseContainer, p1 + "\n\nSecond paragraph keeps growing.\n\nThird block.", { layoutMode: "plain" }, doc);
+  assert.notStrictEqual(proseContainer.children[0], firstParaNode, "layout mode switch should update block rendering");
+});
+
+test("P1: multiline tool reasoning preserves explicit lines and caps displayed rows while keeping codemode exempt", () => {
+  // CodeShape mode preserves explicit newlines instead of merging into "line one line two"
+  const twoLine = pwa.formatToolReasoningBodyHtml(
+    { tool_name: "bash", depth: 0, reasoning: "line one\nline two" },
+    "echo hi",
+    { toolReasoningMode: "codeshape", toolReasoningLines: 4 }
+  );
+  assert.equal(twoLine.hasReasoning, true);
+  assert.ok(!twoLine.html.includes("line one line two"), `explicit newline was merged: ${twoLine.html}`);
+  const csSpans = twoLine.html.match(/<span class="cs-line[^>]*>.*?<\/span>/g) || [];
+  assert.equal(csSpans.length, 2, `expected 2 displayed rows: ${twoLine.html}`);
+
+  // Line cap applies to displayed rows (including clause splits + explicit lines)
+  const capped = pwa.formatToolReasoningBodyHtml(
+    { tool_name: "bash", depth: 0, reasoning: "First line.\nSecond line.\nThird line." },
+    "echo hi",
+    { toolReasoningMode: "codeshape", toolReasoningLines: 2 }
+  );
+  assert.ok(capped.html.includes("tool-line-ellipsis"), `missing ellipsis on capped row: ${capped.html}`);
+  const overflowCount = (capped.html.match(/tool-line-overflow/g) || []).length;
+  assert.equal(overflowCount, 1, `expected exactly 1 overflow row beyond cap 2: ${capped.html}`);
+
+  // Codemode remains exempt from toolReasoningLines cap
+  const codemodeRes = pwa.formatToolReasoningBodyHtml(
+    { tool_name: "codemode", depth: 0, reasoning: "First line.\nSecond line.\nThird line." },
+    "codemode",
+    { toolReasoningMode: "codeshape", toolReasoningLines: 2 }
+  );
+  assert.ok(!codemodeRes.html.includes("tool-line-overflow"), "codemode must remain exempt from line cap");
+  assert.ok(!codemodeRes.html.includes("tool-line-ellipsis"));
+
+  // Compact mode also preserves explicit lines and caps displayed rows (except codemode)
+  const compactCapped = pwa.formatToolReasoningBodyHtml(
+    { tool_name: "bash", depth: 0, reasoning: "row 1\nrow 2\nrow 3" },
+    "echo hi",
+    { toolReasoningMode: "compact", toolReasoningLines: 2 }
+  );
+  assert.equal((compactCapped.html.match(/tool-line-overflow/g) || []).length, 1);
+  assert.ok(compactCapped.html.includes("tool-line-ellipsis"));
+});
+
+test("P2: GFM table alignment, setext H2 vs HR, task list checkboxes, and tight vs loose lists", () => {
+  // Table alignments (:---, :---:, ---:, ---) on header and body cells + CSS classes
+  const tableMd = [
+    "| Left | Center | Right | Default |",
+    "| :--- | :---: | ---: | --- |",
+    "| a | b | c | d |"
+  ].join("\n");
+  const tableHtml = pwa.renderMarkdown(tableMd, { layoutMode: "codeshape" });
+  assert.ok(tableHtml.includes('<th class="md-align-left">Left</th>'));
+  assert.ok(tableHtml.includes('<th class="md-align-center">Center</th>'));
+  assert.ok(tableHtml.includes('<th class="md-align-right">Right</th>'));
+  assert.ok(tableHtml.includes("<th>Default</th>"));
+  assert.ok(tableHtml.includes('<td class="md-align-left">a</td>'));
+  assert.ok(tableHtml.includes('<td class="md-align-center">b</td>'));
+  assert.ok(tableHtml.includes('<td class="md-align-right">c</td>'));
+  assert.ok(tableHtml.includes("<td>d</td>"));
+
+  const css = fs.readFileSync(path.join(ASSETS_DIR, "app.css"), "utf8");
+  assert.ok(css.includes(".md-table td.md-align-center"));
+  assert.ok(css.includes(".md-table td.md-align-right"));
+
+  // Setext H2 (Title\n---) before standalone HR (---)
+  const setextMd = "Section Title\n---\n\n---";
+  for (const mode of ["plain", "calm", "codeshape"]) {
+    assert.equal(pwa.renderMarkdown(setextMd, { layoutMode: mode }), "<h2>Section Title</h2><hr />");
+  }
+  assert.equal(pwa.renderMarkdown("Top Title\n===", { layoutMode: "plain" }), "<h1>Top Title</h1>");
+
+  // Task list checkboxes without false-matching [x](url) links
+  const taskMd = "- [x] Shipped\n- [ ] Pending\n- [x](https://example.com)";
+  for (const mode of ["plain", "calm", "codeshape"]) {
+    const html = pwa.renderMarkdown(taskMd, { layoutMode: mode });
+    assert.ok(html.includes('<ul class="md-task-list">'), `mode=${mode} missing md-task-list: ${html}`);
+    assert.ok(html.includes('<input type="checkbox" class="md-task-checkbox" disabled checked />'), `mode=${mode} missing checked box: ${html}`);
+    assert.ok(html.includes('<input type="checkbox" class="md-task-checkbox" disabled />'), `mode=${mode} missing unchecked box: ${html}`);
+    assert.ok(html.includes('<a href="https://example.com"'), `mode=${mode} misparsed link [x](url) as task checkbox: ${html}`);
+  }
+
+  // Tight vs loose list spacing
+  for (const mode of ["plain", "calm", "codeshape"]) {
+    const tightHtml = pwa.renderMarkdown("- one\n- two", { layoutMode: mode });
+    const looseHtml = pwa.renderMarkdown("- one\n\n- two", { layoutMode: mode });
+    assert.ok(!tightHtml.includes("<p"), `mode=${mode} tight list should not wrap items in <p>: ${tightHtml}`);
+    assert.ok(looseHtml.includes("<p") && looseHtml.includes("md-li-loose"), `mode=${mode} loose list should wrap items in <p> with md-li-loose: ${looseHtml}`);
+  }
+});
+
+test("P2: semantic tokens handle -1, 10–15m, and skip ALL-CAPS OR AND NOT IF; nbsp and Unicode widths are preserved", () => {
+  const semMd = "Exit -1 after 10–15m or 10-15ms with OR AND NOT IF while utf-8 and foo-1 and 2026-12-08 stay plain.";
+  const csHtml = pwa.renderMarkdown(semMd, { layoutMode: "codeshape" });
+  assert.ok(csHtml.includes('<span class="cs-tok-num">-1</span>'), `missing signed -1 token: ${csHtml}`);
+  assert.ok(csHtml.includes('<span class="cs-tok-num">10–15m</span>'), `missing 10–15m range token: ${csHtml}`);
+  assert.ok(csHtml.includes('<span class="cs-tok-num">10-15ms</span>'), `missing 10-15ms range token: ${csHtml}`);
+  assert.ok(csHtml.includes("with OR AND NOT IF"), `ALL-CAPS OR AND NOT IF must not be colored: ${csHtml}`);
+  assert.doesNotMatch(csHtml, /cs-tok-(?:kw|neg)">(?:OR|AND|NOT|IF)</);
+  assert.ok(csHtml.includes("utf-8"), `utf-8 corrupted: ${csHtml}`);
+  assert.ok(csHtml.includes("foo-1"), `foo-1 corrupted: ${csHtml}`);
+  assert.ok(csHtml.includes("2026-12-08"), `ISO date corrupted: ${csHtml}`);
+
+  // Nonbreaking whitespace \u00a0 preserved in shaped modes
+  const nbspMd = "Keep 10\u00a0ms and A\u00a0B together.";
+  for (const mode of ["plain", "calm", "codeshape"]) {
+    const html = pwa.renderMarkdown(nbspMd, { layoutMode: mode });
+    assert.ok(html.includes("\u00a0ms") && html.includes("A\u00a0B"), `mode=${mode} collapsed \u00a0 to ASCII space: ${html}`);
+  }
+
+  // Grapheme / CJK-aware visible width measurement
+  assert.equal(pwa.measureVisibleWidth("界"), 2);
+  assert.equal(pwa.measureVisibleWidth("👩‍💻"), 2);
+  assert.equal(pwa.measureVisibleWidth("e\u0301"), 1);
+  assert.equal(pwa.measureVisibleWidth("界👩‍💻e\u0301"), 5);
+
+  // Decomposed e\u0301 counts as 1 column so 50 of them stay <= 56-col target width (single unsplit line)
+  const decomposedSentence = ("e\u0301".repeat(20) + " because " + "e\u0301".repeat(20));
+  const decompLines = pwa.shapeParagraphClauses(decomposedSentence, "codeshape");
+  assert.equal(decompLines.length, 1, `decomposed e\u0301 overcounted width and split early: ${JSON.stringify(decompLines.map(l => l.text))}`);
+  assert.equal(decompLines[0].visibleLen, 49);
+
+  // Wide CJK counts as 2 columns so 15 CJK chars + connector + 15 CJK chars exceeds 56-col target width and splits
+  const cjkSentence = "界".repeat(15) + " because " + "界".repeat(15);
+  const cjkLines = pwa.shapeParagraphClauses(cjkSentence, "codeshape");
+  assert.ok(cjkLines.length >= 2, `wide CJK undercounted width and failed to split: ${JSON.stringify(cjkLines.map(l => l.text))}`);
+});
