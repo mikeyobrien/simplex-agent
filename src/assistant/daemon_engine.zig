@@ -97,6 +97,7 @@ const TurnPhase = enum {
 pub const HubMirror = struct {
     allocator: Allocator,
     synced_entry_count: usize = 0,
+    skipped_entries: std.AutoHashMapUnmanaged(usize, void) = .empty,
     active_stream_idx: ?usize = null,
     sent_stream_len: usize = 0,
     active_reasoning_idx: ?usize = null,
@@ -112,6 +113,7 @@ pub const HubMirror = struct {
     }
 
     pub fn deinit(self: *HubMirror) void {
+        self.skipped_entries.deinit(self.allocator);
         self.tool_cards.deinit(self.allocator);
         if (self.last_model) |m| self.allocator.free(m);
         if (self.last_effort) |e| self.allocator.free(e);
@@ -122,13 +124,20 @@ pub const HubMirror = struct {
             try self.publishFinalEntry(entry, hub);
         }
         self.synced_entry_count = app.entries.items.len;
+        self.skipped_entries.clearRetainingCapacity();
         _ = try self.syncMetadata(app, hub);
     }
 
-    pub fn skipPublishedEntry(self: *HubMirror, expected_index: usize) void {
+    pub fn skipPublishedEntry(self: *HubMirror, expected_index: usize) Allocator.Error!void {
+        if (expected_index < self.synced_entry_count) return;
         if (self.synced_entry_count == expected_index) {
             self.synced_entry_count = expected_index + 1;
+            while (self.skipped_entries.fetchRemove(self.synced_entry_count) != null) {
+                self.synced_entry_count += 1;
+            }
+            return;
         }
+        try self.skipped_entries.put(self.allocator, expected_index, {});
     }
 
     pub fn resetActiveStreams(self: *HubMirror) void {
@@ -141,8 +150,11 @@ pub const HubMirror = struct {
     pub fn sync(self: *HubMirror, app: *const App, session: *const Session, hub: *SurfaceHub) Allocator.Error!void {
         const meta_changed = try self.syncMetadata(app, hub);
 
-        if (app.entries.items.len < self.synced_entry_count) {
+        if (app.entries.items.len < self.synced_entry_count or
+            (app.entries.items.len == 0 and self.skipped_entries.count() > 0))
+        {
             self.synced_entry_count = 0;
+            self.skipped_entries.clearRetainingCapacity();
             self.resetActiveStreams();
             self.tool_cards.clearRetainingCapacity();
             try hub.clearEntries();
@@ -180,6 +192,10 @@ pub const HubMirror = struct {
 
         while (self.synced_entry_count < app.entries.items.len) {
             const idx = self.synced_entry_count;
+            if (self.skipped_entries.fetchRemove(idx) != null) {
+                self.synced_entry_count += 1;
+                continue;
+            }
             if (session.streaming_entry_index != null and session.streaming_entry_index.? == idx) break;
             if (session.reasoning_entry_index != null and
                 session.reasoning_entry_index.? == idx and
@@ -744,8 +760,13 @@ pub const DaemonEngine = struct {
             const enqueued = self.worker.enqueueUserMessage(trimmed) catch false;
             if (enqueued) {
                 try self.app.appendQueuedUserWithImages(trimmed, &.{});
-                self.mirror.skipPublishedEntry(pre_len);
+                try self.mirror.skipPublishedEntry(pre_len);
                 return;
+            }
+            if (try self.worker.pollCompletion(self.session, self.app)) {
+                if (self.metadata_hook) |hook| {
+                    hook.refresh(hook.ctx) catch {};
+                }
             }
         }
 
@@ -776,7 +797,7 @@ pub const DaemonEngine = struct {
             model_text,
         );
         if (started and user_already_in_hub and self.app.entries.items.len > pre_len and self.app.entries.items[pre_len].kind == .user_prose) {
-            self.mirror.skipPublishedEntry(pre_len);
+            try self.mirror.skipPublishedEntry(pre_len);
         }
     }
 
@@ -840,3 +861,64 @@ pub const DaemonEngine = struct {
         }
     }
 };
+
+test "HubMirror skips already-published user entries preceded by unsynced reasoning or notice entries and clears skips on transcript reset" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var hub = try SurfaceHub.start(allocator, io, "/tmp/test-hub-mirror");
+    defer hub.stop();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var mirror = HubMirror.init(allocator);
+    defer mirror.deinit();
+
+    app.setBusy(true);
+    app.setBusyPhase(.thinking);
+    try session.applyReasoningPrefix(&app, "thinking through options");
+    try mirror.sync(&app, &session, hub);
+    try std.testing.expectEqual(@as(usize, 0), mirror.synced_entry_count);
+
+    const queued_idx = app.entries.items.len;
+    try app.appendQueuedUserWithImages("follow-up during thinking", &.{});
+    try mirror.skipPublishedEntry(queued_idx);
+
+    try app.appendNotice("background note");
+    const second_user_idx = app.entries.items.len;
+    try app.appendQueuedUserWithImages("second follow-up", &.{});
+    try mirror.skipPublishedEntry(second_user_idx);
+
+    session.reasoning_entry_index = null;
+    app.setBusyPhase(.working);
+    try mirror.sync(&app, &session, hub);
+
+    try std.testing.expectEqual(@as(usize, 4), mirror.synced_entry_count);
+    try std.testing.expectEqual(@as(usize, 0), mirror.skipped_entries.count());
+
+    {
+        hub.mutex.lockUncancelable(io);
+        defer hub.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 2), hub.entries.items.len);
+        try std.testing.expectEqualStrings("reasoning", hub.entries.items[0].role);
+        try std.testing.expectEqualStrings("notice", hub.entries.items[1].role);
+    }
+
+    try mirror.skipPublishedEntry(app.entries.items.len + 1);
+    app.clearTranscript();
+    app.setBusy(false);
+    try mirror.sync(&app, &session, hub);
+    try std.testing.expectEqual(@as(usize, 0), mirror.synced_entry_count);
+    try std.testing.expectEqual(@as(usize, 0), mirror.skipped_entries.count());
+
+    try app.appendNotice("post-clear notice");
+    try mirror.sync(&app, &session, hub);
+    {
+        hub.mutex.lockUncancelable(io);
+        defer hub.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 1), hub.entries.items.len);
+        try std.testing.expectEqualStrings("post-clear notice", hub.entries.items[0].text);
+    }
+}
