@@ -6212,7 +6212,7 @@ pub const App = struct {
                 wl.cancelInput(allocator);
                 return self.workDirty(true);
             }
-            const receipt = (if (answering) store.answerDecision(target, guard, wl.input_buf.items) else store.steerAtRevision(target, guard, wl.input_buf.items)) catch |err| {
+            const receipt = (if (answering) store.answerDecision(target, guard, wl.input_buf.items) else store.steerAtRevisionAs(target, guard, wl.input_buf.items, .user)) catch |err| {
                 wl.stale_input = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
                 try wl.setStatusBanner(allocator, if (wl.stale_input) "Target changed. Nothing sent. Esc to reread." else "Not sent. Draft kept.");
                 return self.workDirty(false);
@@ -7970,7 +7970,7 @@ pub const App = struct {
                 const receipt = (if (mode == .answer)
                     store.answerDecision(thread.delegation_id, guard, text)
                 else
-                    store.steerAtRevision(thread.delegation_id, guard, text)) catch |err| {
+                    store.steerAtRevisionAs(thread.delegation_id, guard, text, .user)) catch |err| {
                     thread.stale_input = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
                     try thread.setStatusBanner(self.allocator, if (thread.stale_input) "Target changed. Nothing sent. Esc to cancel." else "Not sent. Draft kept.");
                     return .{ .dirty = true };

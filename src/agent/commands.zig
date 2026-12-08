@@ -2132,7 +2132,7 @@ fn executeSteerCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
         try ctx.app.appendEntry(.literal, "Usage: /steer <#N|delegation-id> <instruction>");
         return;
     };
-    const receipt = runner.steerJob(parts.target, parts.body) catch |err| {
+    const receipt = runner.steerJobAs(parts.target, parts.body, .user) catch |err| {
         const msg: []const u8 = switch (err) {
             error.DelegationUnavailable => "[delegation unavailable]",
             error.JobClosed => "Delegation is closed. Start a new delegation instead.",

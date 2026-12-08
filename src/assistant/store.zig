@@ -203,12 +203,41 @@ pub const EventKind = enum {
 
 pub const max_question_choices: usize = 8;
 pub const max_question_choice_bytes: usize = 120;
+pub const max_handoff_user_steer_bytes: usize = 2000;
+
+pub const SteerActor = enum {
+    user,
+    assistant,
+};
+
+pub const TranscriptCursor = struct {
+    delegation_id: []const u8,
+    event_index: usize,
+    rev: u64,
+    total_events: usize,
+    ref: []const u8,
+};
+
+pub const UserSteerContext = struct {
+    text: []const u8,
+    rev: u64,
+    ts_ms: i64,
+    cursor: TranscriptCursor,
+
+    pub fn deinit(self: UserSteerContext, allocator: Allocator) void {
+        allocator.free(self.text);
+        allocator.free(self.cursor.delegation_id);
+        allocator.free(self.cursor.ref);
+    }
+};
 
 pub const TranscriptEvent = struct {
+    event_index: usize = 0,
     kind: EventKind,
     timestamp_ms: i64,
     rev: u64 = 0,
     text: []u8,
+    actor: ?SteerActor = null,
     choices: [][]u8 = &.{},
     journal_offset: ?u64 = null,
     workflow: ?WorkflowEvent = null,
@@ -225,10 +254,12 @@ pub const TranscriptEvent = struct {
         const choices = try dupeOwnedStrings(allocator, self.choices);
         errdefer freeOwnedStrings(allocator, choices);
         return .{
+            .event_index = self.event_index,
             .kind = self.kind,
             .timestamp_ms = self.timestamp_ms,
             .rev = self.rev,
             .text = text,
+            .actor = self.actor,
             .choices = choices,
             .journal_offset = self.journal_offset,
             .workflow = if (self.workflow) |event| try event.clone(allocator) else null,
@@ -2750,6 +2781,7 @@ pub const Store = struct {
         }
         for (j.events.items, 0..) |ev, i| {
             events[i] = try ev.clone(self.allocator);
+            events[i].event_index = i;
             cloned += 1;
         }
 
@@ -3087,12 +3119,27 @@ pub const Store = struct {
         defer self.allocator.free(src_outcome);
         const src_is_child = src.parent_id != null and std.mem.eql(u8, src.parent_id.?, self.jobs.items[target_idx].id);
 
-        const delivery = try std.fmt.allocPrint(
+        const user_steers = try collectUserSteersLocked(self.allocator, src);
+        defer freeUserSteers(self.allocator, user_steers);
+
+        var delivery_buf: std.ArrayList(u8) = .empty;
+        defer delivery_buf.deinit(self.allocator);
+        try delivery_buf.print(
             self.allocator,
             "From #{d} {s} ({s}): {s}",
             .{ src_num, src_title, src_state_label, src_outcome },
         );
-        defer self.allocator.free(delivery);
+        if (user_steers.len > 0) {
+            try delivery_buf.appendSlice(self.allocator, "\nUser steers:");
+            for (user_steers) |item| {
+                try delivery_buf.print(
+                    self.allocator,
+                    "\n- [{s} rev={d}] {s}",
+                    .{ item.cursor.ref, item.rev, item.text },
+                );
+            }
+        }
+        const delivery = delivery_buf.items;
 
         const target = &self.jobs.items[target_idx];
         try target.events.append(self.allocator, .{
@@ -3139,10 +3186,18 @@ pub const Store = struct {
     }
 
     pub fn steer(self: *Store, id_or_handle: []const u8, raw_instruction: []const u8) !SteerReceipt {
-        return self.steerAtRevision(id_or_handle, null, raw_instruction);
+        return self.steerAtRevisionAs(id_or_handle, null, raw_instruction, .assistant);
+    }
+
+    pub fn steerAs(self: *Store, id_or_handle: []const u8, raw_instruction: []const u8, actor: SteerActor) !SteerReceipt {
+        return self.steerAtRevisionAs(id_or_handle, null, raw_instruction, actor);
     }
 
     pub fn steerAtRevision(self: *Store, id_or_handle: []const u8, guard: ?WorkGuard, raw_instruction: []const u8) !SteerReceipt {
+        return self.steerAtRevisionAs(id_or_handle, guard, raw_instruction, .assistant);
+    }
+
+    pub fn steerAtRevisionAs(self: *Store, id_or_handle: []const u8, guard: ?WorkGuard, raw_instruction: []const u8, actor: SteerActor) !SteerReceipt {
         if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -3164,7 +3219,7 @@ pub const Store = struct {
             return error.AlreadyDeliveredToParent;
         }
 
-        return self.applyWorkInstructionLocked(j, .steer_sent, trimmed);
+        return self.applyWorkInstructionLocked(j, .steer_sent, actor, trimmed);
     }
 
     pub fn answer(self: *Store, id_or_handle: []const u8, raw_answer: []const u8) !SteerReceipt {
@@ -3203,10 +3258,10 @@ pub const Store = struct {
         const trimmed = std.mem.trim(u8, clean, " \t\r\n");
         if (trimmed.len == 0) return error.EmptyInstruction;
 
-        return self.applyWorkInstructionLocked(j, .answer, trimmed);
+        return self.applyWorkInstructionLocked(j, .answer, null, trimmed);
     }
 
-    fn applyWorkInstructionLocked(self: *Store, j: *JobRecord, kind: EventKind, text: []const u8) !SteerReceipt {
+    fn applyWorkInstructionLocked(self: *Store, j: *JobRecord, kind: EventKind, actor: ?SteerActor, text: []const u8) !SteerReceipt {
         const now_ms = self.nowMs();
         const receipt: SteerReceipt = .{
             .id = try self.allocator.dupe(u8, j.id),
@@ -3225,11 +3280,12 @@ pub const Store = struct {
             .record = "work_instruction",
             .id = j.id,
             .kind = @tagName(kind),
+            .actor = if (actor) |a| @tagName(a) else null,
             .timestamp_ms = now_ms,
             .rev = receipt.rev,
             .text = text,
         });
-        self.publishWorkInstruction(j, kind, now_ms, event_text, instruction);
+        self.publishWorkInstruction(j, kind, actor, now_ms, event_text, instruction);
         self.bumpVersion();
         return receipt;
     }
@@ -3247,7 +3303,7 @@ pub const Store = struct {
         return false;
     }
 
-    fn publishWorkInstruction(self: *Store, j: *JobRecord, kind: EventKind, timestamp: i64, text: []u8, steering: ?[]u8) void {
+    fn publishWorkInstruction(self: *Store, j: *JobRecord, kind: EventKind, actor: ?SteerActor, timestamp: i64, text: []u8, steering: ?[]u8) void {
         const resume_gated_job = kind == .steer_sent and canSteerGateFailure(j);
         j.rev += 1;
         j.updated_at_ms = timestamp;
@@ -3273,7 +3329,7 @@ pub const Store = struct {
                 }
             }
         }
-        j.events.appendAssumeCapacity(.{ .kind = kind, .timestamp_ms = timestamp, .rev = j.rev, .text = text });
+        j.events.appendAssumeCapacity(.{ .kind = kind, .timestamp_ms = timestamp, .rev = j.rev, .text = text, .actor = actor });
     }
 
     pub fn markSeen(self: *Store, id_or_handle: []const u8) !bool {
@@ -3386,6 +3442,7 @@ pub const Store = struct {
         }
         for (j.events.items, 0..) |ev, i| {
             events[i] = try ev.clone(self.allocator);
+            events[i].event_index = i;
             cloned += 1;
         }
 
@@ -3502,8 +3559,24 @@ pub const Store = struct {
             "Report this result to the user in your final response. Include the exact delegation reference to accept and clear it after the report, or use delegate.steer(id, instruction) for rework.";
         const scheduled = j.workflow.wake != null and j.workflow.wake.?.target == .main;
         if (scheduled != event.scheduled_wake) return null;
+        const user_steers = try collectUserSteersLocked(allocator, j);
+        defer freeUserSteers(allocator, user_steers);
         const evidence = if (scheduled) blk: {
             const fired = wakeFired(j) orelse return null;
+            if (user_steers.len > 0) {
+                break :blk try std.json.Stringify.valueAlloc(allocator, .{
+                    .kind = "scheduled_wake",
+                    .authority = "advisory",
+                    .watch_evidence = fired.watch_evidence,
+                    .reference = reference,
+                    .trigger = fired.reason,
+                    .dependency_id = fired.dependency_id,
+                    .dependency_outcomes = fired.dependency_outcomes,
+                    .packet = j.workflow.handoff_packet,
+                    .steering = j.last_steer_text,
+                    .user_steers = user_steers,
+                }, .{});
+            }
             break :blk try std.json.Stringify.valueAlloc(allocator, .{
                 .kind = "scheduled_wake",
                 .authority = "advisory",
@@ -3515,15 +3588,28 @@ pub const Store = struct {
                 .packet = j.workflow.handoff_packet,
                 .steering = j.last_steer_text,
             }, .{});
-        } else try std.json.Stringify.valueAlloc(allocator, .{
-            .kind = kind_label,
-            .authority = authority_label,
-            .hint = hint_label,
-            .title = j.title,
-            .reference = reference,
-            .revision = j.rev,
-            .outcome = j.outcome,
-        }, .{});
+        } else blk: {
+            const HandoffPayload = struct {
+                kind: []const u8,
+                authority: []const u8,
+                hint: []const u8,
+                title: []const u8,
+                reference: []const u8,
+                revision: u64,
+                outcome: []const u8,
+                user_steers: ?[]const UserSteerContext = null,
+            };
+            break :blk try std.json.Stringify.valueAlloc(allocator, HandoffPayload{
+                .kind = kind_label,
+                .authority = authority_label,
+                .hint = hint_label,
+                .title = j.title,
+                .reference = reference,
+                .revision = j.rev,
+                .outcome = j.outcome,
+                .user_steers = if (user_steers.len > 0) user_steers else null,
+            }, .{ .emit_null_optional_fields = false });
+        };
         errdefer allocator.free(evidence);
         const title = try allocator.dupe(u8, j.title);
         errdefer allocator.free(title);
@@ -4491,11 +4577,12 @@ pub const Store = struct {
             if (kind != .answer and kind != .steer_sent) return error.CorruptDelegationStore;
             if (getInt(obj, "rev") != @as(i64, @intCast(j.rev + 1))) return error.CorruptDelegationStore;
             const text = getString(obj, "text") orelse return error.CorruptDelegationStore;
+            const actor = try parsePersistedSteerActor(obj, kind);
             try j.events.ensureUnusedCapacity(self.allocator, 1);
             const event_text = try self.allocator.dupe(u8, text);
             errdefer self.allocator.free(event_text);
             const steering = if (kind == .steer_sent) try self.allocator.dupe(u8, text) else null;
-            self.publishWorkInstruction(j, kind, getInt(obj, "timestamp_ms") orelse 0, event_text, steering);
+            self.publishWorkInstruction(j, kind, actor, getInt(obj, "timestamp_ms") orelse 0, event_text, steering);
             return;
         }
 
@@ -4536,6 +4623,7 @@ pub const Store = struct {
             const ts = getInt(obj, "timestamp_ms") orelse 0;
             const rev: u64 = @intCast(getInt(obj, "rev") orelse 0);
             const text = getString(obj, "text") orelse "";
+            const actor = try parsePersistedSteerActor(obj, kind);
             const choices = try parseOptionalChoices(self.allocator, obj, "choices");
             errdefer freeOwnedStrings(self.allocator, choices);
             try j.events.ensureUnusedCapacity(self.allocator, 1);
@@ -4545,12 +4633,69 @@ pub const Store = struct {
                 .timestamp_ms = ts,
                 .rev = rev,
                 .text = event_text,
+                .actor = actor,
                 .choices = choices,
                 .journal_offset = offset,
             });
             return;
         }
         return error.CorruptDelegationStore;
+    }
+
+    fn parsePersistedSteerActor(obj: std.json.ObjectMap, kind: EventKind) error{CorruptDelegationStore}!?SteerActor {
+        if (kind != .steer_sent) return null;
+        const actor_val = obj.get("actor") orelse return .assistant;
+        if (actor_val == .null) return .assistant;
+        if (actor_val != .string) return error.CorruptDelegationStore;
+        return std.meta.stringToEnum(SteerActor, actor_val.string) orelse error.CorruptDelegationStore;
+    }
+
+    fn boundUtf8Text(allocator: Allocator, text: []const u8, max_bytes: usize) Allocator.Error![]u8 {
+        if (text.len <= max_bytes) return allocator.dupe(u8, text);
+        const suffix = "...";
+        if (max_bytes <= suffix.len) return allocator.dupe(u8, text[0..max_bytes]);
+        var cut = max_bytes - suffix.len;
+        while (cut > 0 and (text[cut] & 0b1100_0000) == 0b1000_0000) : (cut -= 1) {}
+        var out = try allocator.alloc(u8, cut + suffix.len);
+        @memcpy(out[0..cut], text[0..cut]);
+        @memcpy(out[cut..], suffix);
+        return out;
+    }
+
+    fn collectUserSteersLocked(allocator: Allocator, j: *const JobRecord) Allocator.Error![]UserSteerContext {
+        const total_events = j.events.items.len;
+        var out: std.ArrayList(UserSteerContext) = .empty;
+        errdefer {
+            for (out.items) |item| item.deinit(allocator);
+            out.deinit(allocator);
+        }
+        for (j.events.items, 0..) |ev, event_index| {
+            if (ev.kind != .steer_sent or ev.actor != .user) continue;
+            const bounded_text = try boundUtf8Text(allocator, ev.text, max_handoff_user_steer_bytes);
+            errdefer allocator.free(bounded_text);
+            const delegation_id = try allocator.dupe(u8, j.id);
+            errdefer allocator.free(delegation_id);
+            const ref = try std.fmt.allocPrint(allocator, "{s}#event:{d}", .{ j.id, event_index });
+            errdefer allocator.free(ref);
+            try out.append(allocator, .{
+                .text = bounded_text,
+                .rev = ev.rev,
+                .ts_ms = ev.timestamp_ms,
+                .cursor = .{
+                    .delegation_id = delegation_id,
+                    .event_index = event_index,
+                    .rev = ev.rev,
+                    .total_events = total_events,
+                    .ref = ref,
+                },
+            });
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn freeUserSteers(allocator: Allocator, items: []const UserSteerContext) void {
+        for (items) |item| item.deinit(allocator);
+        allocator.free(items);
     }
 
     fn replayJobCreatedLocked(self: *Store, obj: std.json.ObjectMap, version: i64, scheduled: bool, offset: u64) !void {
@@ -6877,4 +7022,235 @@ test "evidenceOnly barrier starts fresh, forwards commit/patch/artifact refs wit
         try std.testing.expect(std.mem.indexOf(u8, normal_snap.child_outcomes[0], "UPSTREAM_PROSE_RATIONALE_DO_NOT_FORWARD") != null);
         try std.testing.expect(std.mem.indexOf(u8, normal_snap.child_outcomes[1], "UPSTREAM_FAILURE_RATIONALE_DO_NOT_FORWARD") != null);
     }
+}
+
+test "steer actor attribution persists across reload and legacy work_instruction defaults to assistant" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const job_id = blk: {
+        var store = try Store.openWithClock(allocator, io, tmp.dir, 1_700_000_000_000);
+        defer store.deinit();
+
+        const ref = try store.createJob(.{ .title = "Actor attribution", .goal = "Verify steer actors" });
+        defer ref.deinit(allocator);
+
+        const user_r = try store.steerAs(ref.id, "Direct human guidance", .user);
+        defer user_r.deinit(allocator);
+        const asst_r = try store.steer(ref.id, "Assistant follow-up");
+        defer asst_r.deinit(allocator);
+
+        break :blk try allocator.dupe(u8, ref.id);
+    };
+    defer allocator.free(job_id);
+
+    {
+        const legacy_line = try record_codec.encodeLine(allocator, .{
+            .schema = schema_version,
+            .record = "work_instruction",
+            .id = job_id,
+            .kind = "steer_sent",
+            .timestamp_ms = @as(i64, 1_700_000_000_500),
+            .rev = @as(u64, 3),
+            .text = "Legacy persisted steer",
+        });
+        defer allocator.free(legacy_line.line);
+
+        var file = try tmp.dir.openFile(io, store_file_name, .{ .mode = .read_write });
+        defer file.close(io);
+        const end = (try file.stat(io)).size;
+        try file.writePositionalAll(io, legacy_line.line, end);
+    }
+
+    var reopened = try Store.openWithClock(allocator, io, tmp.dir, 1_700_000_001_000);
+    defer reopened.deinit();
+
+    const tr = (try reopened.snapshotTranscript(job_id)).?;
+    defer tr.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 4), tr.events.len);
+    for (tr.events, 0..) |ev, i| {
+        try std.testing.expectEqual(i, ev.event_index);
+    }
+    try std.testing.expectEqual(EventKind.request, tr.events[0].kind);
+    try std.testing.expectEqual(@as(?SteerActor, null), tr.events[0].actor);
+
+    try std.testing.expectEqual(EventKind.steer_sent, tr.events[1].kind);
+    try std.testing.expectEqual(@as(?SteerActor, .user), tr.events[1].actor);
+    try std.testing.expectEqualStrings("Direct human guidance", tr.events[1].text);
+
+    try std.testing.expectEqual(EventKind.steer_sent, tr.events[2].kind);
+    try std.testing.expectEqual(@as(?SteerActor, .assistant), tr.events[2].actor);
+    try std.testing.expectEqualStrings("Assistant follow-up", tr.events[2].text);
+
+    try std.testing.expectEqual(EventKind.steer_sent, tr.events[3].kind);
+    try std.testing.expectEqual(@as(?SteerActor, .assistant), tr.events[3].actor);
+    try std.testing.expectEqualStrings("Legacy persisted steer", tr.events[3].text);
+}
+
+test "handoff payloads include human user_steers with transcript cursors and exclude assistant steers" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const ready_ref = try store.createJob(.{ .title = "Ready with steers", .goal = "Build feature" });
+    defer ready_ref.deinit(allocator);
+
+    const r_asst = try store.steerAs(ready_ref.id, "Internal assistant rework", .assistant);
+    defer r_asst.deinit(allocator);
+    const r_user1 = try store.steerAs(ready_ref.id, "Keep output JSON compact", .user);
+    defer r_user1.deinit(allocator);
+    try std.testing.expect(try store.appendEvent(ready_ref.id, .progress, "Running checks"));
+
+    const huge_steer = try allocator.alloc(u8, max_handoff_user_steer_bytes + 120);
+    defer allocator.free(huge_steer);
+    @memset(huge_steer, 'a');
+    const r_user2 = try store.steerAs(ready_ref.id, huge_steer, .user);
+    defer r_user2.deinit(allocator);
+
+    const ready_work = (try store.claimNextQueued()).?;
+    defer ready_work.deinit(allocator);
+    try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(ready_work.id, ready_work.rev, .{ .finish = "Done." }));
+
+    const ready_tr = (try store.snapshotTranscript(ready_ref.id)).?;
+    defer ready_tr.deinit(allocator);
+
+    const ready_handoff = (try store.claimReadyHandoff(allocator, .{ .id = ready_ref.id, .rev = ready_tr.rev })).?;
+    defer {
+        allocator.free(ready_handoff.evidence);
+        allocator.free(ready_handoff.title);
+    }
+
+    const parsed_ready = try std.json.parseFromSlice(std.json.Value, allocator, ready_handoff.evidence, .{});
+    defer parsed_ready.deinit();
+    const ready_obj = parsed_ready.value.object;
+    try std.testing.expectEqualStrings("delegation_ready", ready_obj.get("kind").?.string);
+    const ready_steers = ready_obj.get("user_steers").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), ready_steers.len);
+
+    {
+        const item = ready_steers[0].object;
+        try std.testing.expectEqualStrings("Keep output JSON compact", item.get("text").?.string);
+        const cursor = item.get("cursor").?.object;
+        const idx: usize = @intCast(cursor.get("event_index").?.integer);
+        try std.testing.expectEqualStrings(ready_ref.id, cursor.get("delegation_id").?.string);
+        try std.testing.expectEqual(@as(i64, @intCast(ready_tr.events.len)), cursor.get("total_events").?.integer);
+        try std.testing.expectEqual(EventKind.steer_sent, ready_tr.events[idx].kind);
+        try std.testing.expectEqual(@as(?SteerActor, .user), ready_tr.events[idx].actor);
+        try std.testing.expectEqualStrings("Keep output JSON compact", ready_tr.events[idx].text);
+        try std.testing.expectEqual(@as(i64, @intCast(ready_tr.events[idx].rev)), item.get("rev").?.integer);
+        try std.testing.expectEqual(ready_tr.events[idx].timestamp_ms, item.get("ts_ms").?.integer);
+        const expected_ref = try std.fmt.allocPrint(allocator, "{s}#event:{d}", .{ ready_ref.id, idx });
+        defer allocator.free(expected_ref);
+        try std.testing.expectEqualStrings(expected_ref, cursor.get("ref").?.string);
+    }
+
+    {
+        const item = ready_steers[1].object;
+        const bounded = item.get("text").?.string;
+        try std.testing.expect(bounded.len <= max_handoff_user_steer_bytes);
+        try std.testing.expect(std.mem.endsWith(u8, bounded, "..."));
+        const cursor = item.get("cursor").?.object;
+        const idx: usize = @intCast(cursor.get("event_index").?.integer);
+        try std.testing.expectEqual(EventKind.steer_sent, ready_tr.events[idx].kind);
+        try std.testing.expectEqual(@as(?SteerActor, .user), ready_tr.events[idx].actor);
+        try std.testing.expectEqual(huge_steer.len, ready_tr.events[idx].text.len);
+    }
+
+    try std.testing.expect(std.mem.indexOf(u8, ready_handoff.evidence, "Internal assistant rework") == null);
+
+    const failed_ref = try store.createJob(.{ .title = "Failed with steer", .goal = "Deploy" });
+    defer failed_ref.deinit(allocator);
+    const f_user = try store.steerAs(failed_ref.id, "Use staging cluster only", .user);
+    defer f_user.deinit(allocator);
+    const f_asst = try store.steerAs(failed_ref.id, "Retry timeout", .assistant);
+    defer f_asst.deinit(allocator);
+
+    const failed_work = (try store.claimNextQueued()).?;
+    defer failed_work.deinit(allocator);
+    try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(failed_work.id, failed_work.rev, .{ .failed = "Cluster unreachable" }));
+
+    const failed_tr = (try store.snapshotTranscript(failed_ref.id)).?;
+    defer failed_tr.deinit(allocator);
+
+    const failed_handoff = (try store.claimReadyHandoff(allocator, .{ .id = failed_ref.id, .rev = failed_tr.rev })).?;
+    defer {
+        allocator.free(failed_handoff.evidence);
+        allocator.free(failed_handoff.title);
+    }
+
+    const parsed_failed = try std.json.parseFromSlice(std.json.Value, allocator, failed_handoff.evidence, .{});
+    defer parsed_failed.deinit();
+    const failed_obj = parsed_failed.value.object;
+    try std.testing.expectEqualStrings("delegation_failed", failed_obj.get("kind").?.string);
+    const failed_steers = failed_obj.get("user_steers").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), failed_steers.len);
+    try std.testing.expectEqualStrings("Use staging cluster only", failed_steers[0].object.get("text").?.string);
+    const failed_idx: usize = @intCast(failed_steers[0].object.get("cursor").?.object.get("event_index").?.integer);
+    try std.testing.expectEqualStrings("Use staging cluster only", failed_tr.events[failed_idx].text);
+    try std.testing.expect(std.mem.indexOf(u8, failed_handoff.evidence, "Retry timeout") == null);
+
+    const asst_only_ref = try store.createJob(.{ .title = "Assistant only", .goal = "Audit" });
+    defer asst_only_ref.deinit(allocator);
+    const ao_r = try store.steerAs(asst_only_ref.id, "Assistant only instruction", .assistant);
+    defer ao_r.deinit(allocator);
+
+    const ao_work = (try store.claimNextQueued()).?;
+    defer ao_work.deinit(allocator);
+    try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(ao_work.id, ao_work.rev, .{ .finish = "Clean." }));
+
+    const ao_tr = (try store.snapshotTranscript(asst_only_ref.id)).?;
+    defer ao_tr.deinit(allocator);
+
+    const ao_handoff = (try store.claimReadyHandoff(allocator, .{ .id = asst_only_ref.id, .rev = ao_tr.rev })).?;
+    defer {
+        allocator.free(ao_handoff.evidence);
+        allocator.free(ao_handoff.title);
+    }
+    const parsed_ao = try std.json.parseFromSlice(std.json.Value, allocator, ao_handoff.evidence, .{});
+    defer parsed_ao.deinit();
+    try std.testing.expect(parsed_ao.value.object.get("user_steers") == null);
+
+    const parent_ref = try store.createJob(.{ .title = "Parent job", .goal = "Coordinate" });
+    defer parent_ref.deinit(allocator);
+    const parent_work = (try store.claimNextQueued()).?;
+    defer parent_work.deinit(allocator);
+    try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(parent_work.id, parent_work.rev, .{
+        .split = &.{.{ .title = "Child task", .goal = "Inspect module" }},
+    }));
+
+    const child_work = (try store.claimNextQueued()).?;
+    defer child_work.deinit(allocator);
+    const c_asst = try store.steerAs(child_work.id, "Assistant child note", .assistant);
+    defer c_asst.deinit(allocator);
+    const c_user = try store.steerAs(child_work.id, "Check error handling path", .user);
+    defer c_user.deinit(allocator);
+
+    const child_tr_mid = (try store.snapshotTranscript(child_work.id)).?;
+    defer child_tr_mid.deinit(allocator);
+    var user_steer_idx: ?usize = null;
+    for (child_tr_mid.events) |ev| {
+        if (ev.kind == .steer_sent and ev.actor == .user) user_steer_idx = ev.event_index;
+    }
+    try std.testing.expect(user_steer_idx != null);
+
+    try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(child_work.id, c_user.rev, .{ .finish = "Checked." }));
+
+    const parent_tr = (try store.snapshotTranscript(parent_ref.id)).?;
+    defer parent_tr.deinit(allocator);
+    var delivered_text: ?[]const u8 = null;
+    for (parent_tr.events) |ev| {
+        if (ev.kind == .child_delivered) delivered_text = ev.text;
+    }
+    try std.testing.expect(delivered_text != null);
+    const expected_child_ref = try std.fmt.allocPrint(allocator, "{s}#event:{d}", .{ child_work.id, user_steer_idx.? });
+    defer allocator.free(expected_child_ref);
+    try std.testing.expect(std.mem.indexOf(u8, delivered_text.?, expected_child_ref) != null);
+    try std.testing.expect(std.mem.indexOf(u8, delivered_text.?, "Check error handling path") != null);
+    try std.testing.expect(std.mem.indexOf(u8, delivered_text.?, "Assistant child note") == null);
 }
