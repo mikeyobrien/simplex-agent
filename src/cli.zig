@@ -32,6 +32,8 @@ const cli_help_text =
     \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [--web] [--web-bind <addr>] [--web-port <port>]
     \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant upgrade [--bin <path>] [--wait-idle-ms <ms>] [--force] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant reload [--bin <path>] [--wait-idle-ms <ms>] [--force] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant stop [--assistant-dir <dir>] [--json]
     \\  simplex-agent wake --due [--assistant-dir <dir>]
     \\  simplex-agent wake install-timer [--assistant-dir <dir>] [--interval <seconds>] [--unit-dir <dir>]
@@ -375,6 +377,9 @@ fn isAssistantControlSubcommand(sub: []const u8) bool {
         std.mem.eql(u8, sub, "approve") or
         std.mem.eql(u8, sub, "cancel") or
         std.mem.eql(u8, sub, "stop") or
+        std.mem.eql(u8, sub, "upgrade") or
+        std.mem.eql(u8, sub, "reload") or
+        std.mem.eql(u8, sub, "restart") or
         std.mem.eql(u8, sub, "web-url");
 }
 
@@ -452,7 +457,7 @@ pub const assistant_control_usage =
 ;
 
 pub const AssistantControlFlags = struct {
-    action: enum { status, trigger, approve, cancel, stop, web_url, help },
+    action: enum { status, trigger, approve, cancel, stop, upgrade, web_url, help },
     assistant_dir: ?[]const u8 = null,
     json: bool = false,
     goal: ?[]const u8 = null,
@@ -465,6 +470,9 @@ pub const AssistantControlFlags = struct {
     id: ?[]const u8 = null,
     answer: ?[]const u8 = null,
     rev: ?u64 = null,
+    bin: ?[]const u8 = null,
+    wait_idle_ms: ?u64 = null,
+    force: bool = false,
 };
 
 pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlFlags {
@@ -478,6 +486,9 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         .{ "approve", .approve },
         .{ "cancel", .cancel },
         .{ "stop", .stop },
+        .{ "upgrade", .upgrade },
+        .{ "reload", .upgrade },
+        .{ "restart", .upgrade },
         .{ "web-url", .web_url },
     }).get(args[0]) orelse return null;
 
@@ -516,6 +527,17 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         } else if (consumeFlagValue(args, &i, "--rev")) |raw_rev| {
             if (flags.action != .approve or flags.rev != null) return null;
             flags.rev = std.fmt.parseInt(u64, std.mem.trim(u8, raw_rev, " \t\r\n"), 10) catch return null;
+        } else if (consumeFlagValue(args, &i, "--bin")) |bin| {
+            if (flags.action != .upgrade or flags.bin != null or std.mem.trim(u8, bin, " \t\r\n").len == 0) return null;
+            flags.bin = bin;
+        } else if (consumeFlagValue(args, &i, "--wait-idle-ms")) |raw_wait| {
+            if (flags.action != .upgrade or flags.wait_idle_ms != null) return null;
+            const parsed = std.fmt.parseInt(u64, std.mem.trim(u8, raw_wait, " \t\r\n"), 10) catch return null;
+            if (parsed > 600_000) return null;
+            flags.wait_idle_ms = parsed;
+        } else if (std.mem.eql(u8, arg, "--force")) {
+            if (flags.action != .upgrade) return null;
+            flags.force = true;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return null;
         } else {
@@ -539,7 +561,7 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
     }
 
     switch (flags.action) {
-        .status, .stop, .web_url, .help => {},
+        .status, .stop, .upgrade, .web_url, .help => {},
         .trigger => if (flags.goal == null) return null,
         .approve => if (flags.id == null or flags.answer == null) return null,
         .cancel => if (flags.id == null) return null,
@@ -2533,4 +2555,34 @@ test "assistant web flags parse on assistant and daemon commands and assistant w
 
     const plain_web = [_][:0]const u8{ "simplex-agent", "--web" };
     try std.testing.expectEqual(CliCommand.help, parseCliCommand(&plain_web));
+}
+
+test "assistant upgrade, reload, and restart flags parse and reject invalid bounds" {
+    const up_args = [_][:0]const u8{
+        "simplex-agent", "assistant",                    "upgrade",
+        "--bin",         "/usr/local/bin/simplex-agent", "--wait-idle-ms",
+        "12000",         "--force",                      "--assistant-dir",
+        "/tmp/a",        "--json",
+    };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&up_args));
+    const up_flags = parseAssistantControlFlags(up_args[2..]).?;
+    try std.testing.expectEqual(@as(@FieldType(AssistantControlFlags, "action"), .upgrade), up_flags.action);
+    try std.testing.expectEqualStrings("/usr/local/bin/simplex-agent", up_flags.bin.?);
+    try std.testing.expectEqual(@as(?u64, 12_000), up_flags.wait_idle_ms);
+    try std.testing.expect(up_flags.force);
+    try std.testing.expectEqualStrings("/tmp/a", up_flags.assistant_dir.?);
+    try std.testing.expect(up_flags.json);
+
+    const reload_args = [_][:0]const u8{ "simplex-agent", "assistant", "reload" };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&reload_args));
+    try std.testing.expectEqual(@as(@FieldType(AssistantControlFlags, "action"), .upgrade), parseAssistantControlFlags(reload_args[2..]).?.action);
+
+    const restart_args = [_][:0]const u8{ "simplex-agent", "assistant", "restart" };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&restart_args));
+    try std.testing.expectEqual(@as(@FieldType(AssistantControlFlags, "action"), .upgrade), parseAssistantControlFlags(restart_args[2..]).?.action);
+
+    try std.testing.expect(parseAssistantControlFlags(&.{ "upgrade", "--wait-idle-ms", "600001" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "upgrade", "--wait-idle-ms", "-1" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--bin", "/bin/sh" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--force" }) == null);
 }

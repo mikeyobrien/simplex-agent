@@ -16,6 +16,40 @@ pub const max_goal_bytes: usize = 8 * 1024;
 pub const server_read_timeout_ms: i64 = 5_000;
 pub const server_write_timeout_ms: i32 = 5_000;
 pub const client_timeout_ms: i64 = 10_000;
+pub const default_upgrade_wait_idle_ms: u64 = 30_000;
+pub const max_upgrade_wait_idle_ms: u64 = 600_000;
+
+pub const BinaryValidationError = error{
+    InvalidBinaryPath,
+    BinaryNotFound,
+    BinaryNotExecutable,
+    OutOfMemory,
+};
+
+pub fn validateExecutableBinary(allocator: Allocator, io: Io, raw_path: []const u8) BinaryValidationError![]u8 {
+    const trimmed = std.mem.trim(u8, raw_path, " \t\r\n");
+    if (trimmed.len == 0 or trimmed.len >= std.fs.max_path_bytes) return error.InvalidBinaryPath;
+    for (trimmed) |c| {
+        if (c < 0x20 or c == 0x7f) return error.InvalidBinaryPath;
+    }
+    var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved_len = std.Io.Dir.cwd().realPathFile(io, trimmed, &resolved_buf) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return error.BinaryNotFound,
+        else => return error.InvalidBinaryPath,
+    };
+    const resolved_slice = resolved_buf[0..resolved_len];
+
+    const stat = std.Io.Dir.cwd().statFile(io, resolved_slice, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return error.BinaryNotFound,
+        else => return error.BinaryNotExecutable,
+    };
+    if (stat.kind != .file) return error.BinaryNotExecutable;
+    if ((stat.permissions.toMode() & 0o111) == 0) return error.BinaryNotExecutable;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_z = toPathZ(&path_buf, resolved_slice) orelse return error.InvalidBinaryPath;
+    if (std.c.access(path_z, std.posix.X_OK) != 0) return error.BinaryNotExecutable;
+    return allocator.dupe(u8, resolved_slice);
+}
 
 pub const ClientError = error{
     AssistantUnavailable,
@@ -307,7 +341,7 @@ pub const Server = struct {
     runner: *AssistantRunner,
     hub: *daemon_hub.SurfaceHub,
     abs_path: []u8,
-    listen_fd: std.posix.fd_t,
+    listen_fd: std.posix.fd_t = -1,
     wake: WakePipe,
     stopping: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
@@ -315,32 +349,32 @@ pub const Server = struct {
     web_url: ?[]u8 = null,
 
     pub fn start(allocator: Allocator, io: Io, runner: *AssistantRunner, assistant_dir: std.Io.Dir) !*Server {
+        const self = try initDeferred(allocator, io, runner, assistant_dir);
+        errdefer self.stop();
+        try self.startListening();
+        return self;
+    }
+
+    pub fn initDeferred(allocator: Allocator, io: Io, runner: *AssistantRunner, assistant_dir: std.Io.Dir) !*Server {
         if (!runner.isSchedulerOwner()) return error.AssistantReadOnly;
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         const dir_len = try assistant_dir.realPath(io, &dir_buf);
         const abs_path = try socketPathForDir(allocator, dir_buf[0..dir_len]);
         defer allocator.free(abs_path);
-        return startAtPath(allocator, io, runner, abs_path);
+        return initDeferredAtPath(allocator, io, runner, abs_path);
     }
 
     pub fn startAtPath(allocator: Allocator, io: Io, runner: *AssistantRunner, abs_path: []const u8) !*Server {
+        const self = try initDeferredAtPath(allocator, io, runner, abs_path);
+        errdefer self.stop();
+        try self.startListening();
+        return self;
+    }
+
+    pub fn initDeferredAtPath(allocator: Allocator, io: Io, runner: *AssistantRunner, abs_path: []const u8) !*Server {
         if (!runner.isSchedulerOwner()) return error.AssistantReadOnly;
         const owned_abs = try allocator.dupe(u8, abs_path);
         errdefer allocator.free(owned_abs);
-
-        const bind_path = try resolveSocketAddrPath(allocator, io, owned_abs);
-        defer allocator.free(bind_path);
-
-        unlinkPath(owned_abs);
-        const addr = try std.Io.net.UnixAddress.init(bind_path);
-        const listener = try addr.listen(io, .{ .kernel_backlog = 16 });
-        errdefer {
-            _ = std.c.close(listener.socket.handle);
-            unlinkPath(owned_abs);
-        }
-
-        try chmodOwnerOnly(owned_abs);
-        setNonBlocking(listener.socket.handle);
 
         const dir_path = std.fs.path.dirname(owned_abs) orelse "";
         const hub = try daemon_hub.SurfaceHub.start(allocator, io, dir_path);
@@ -355,7 +389,7 @@ pub const Server = struct {
             .runner = runner,
             .hub = hub,
             .abs_path = owned_abs,
-            .listen_fd = listener.socket.handle,
+            .listen_fd = -1,
             .wake = WakePipe.init(),
         };
         errdefer self.wake.deinit();
@@ -364,10 +398,31 @@ pub const Server = struct {
             .ctx = self,
             .on_line = handleInlineSubscriberLine,
         });
-        errdefer self.hub.setInlineHandler(null);
+        return self;
+    }
+
+    pub fn startListening(self: *Server) !void {
+        if (self.listen_fd >= 0) return;
+
+        const bind_path = try resolveSocketAddrPath(self.allocator, self.io, self.abs_path);
+        defer self.allocator.free(bind_path);
+
+        unlinkPath(self.abs_path);
+        const addr = try std.Io.net.UnixAddress.init(bind_path);
+        const listener = try addr.listen(self.io, .{ .kernel_backlog = 16 });
+        errdefer {
+            _ = std.c.close(listener.socket.handle);
+            unlinkPath(self.abs_path);
+        }
+
+        try chmodOwnerOnly(self.abs_path);
+        setNonBlocking(listener.socket.handle);
+        self.listen_fd = listener.socket.handle;
+        errdefer {
+            self.listen_fd = -1;
+        }
 
         self.thread = try std.Thread.spawn(.{}, serveLoop, .{self});
-        return self;
     }
 
     pub fn socketPath(self: *const Server) []const u8 {
@@ -495,8 +550,11 @@ pub const Server = struct {
         self.hub.setInlineHandler(null);
         self.hub.stop();
         self.wake.deinit();
-        _ = std.c.close(self.listen_fd);
-        unlinkPath(self.abs_path);
+        if (self.listen_fd >= 0) {
+            _ = std.c.close(self.listen_fd);
+            self.listen_fd = -1;
+            unlinkPath(self.abs_path);
+        }
         const allocator = self.allocator;
         if (self.web_url) |u| allocator.free(u);
         allocator.free(self.abs_path);
@@ -691,10 +749,13 @@ pub const Server = struct {
         if (std.mem.eql(u8, op, "deepen_cancel")) return .{ .reply = try self.handleDeepenCancel(obj, "") };
         if (std.mem.eql(u8, op, "deepen_undo")) return .{ .reply = try self.handleDeepenUndo(obj, "") };
         if (std.mem.eql(u8, op, "shutdown")) return self.handleShutdown();
+        if (std.mem.eql(u8, op, "upgrade") or std.mem.eql(u8, op, "restart") or std.mem.eql(u8, op, "reload")) {
+            return .{ .reply = try self.handleUpgrade(obj) };
+        }
         return .{ .reply = try encodeError(
             self.allocator,
             "unsupported_op",
-            "Unsupported control operation. Supported operations: status, trigger, approve, steer, done, cancel, wake_control, subscribe, draft_update, submit, cancel_turn, deepen_start, deepen_cancel, deepen_undo, shutdown.",
+            "Unsupported control operation. Supported operations: status, trigger, approve, steer, done, cancel, wake_control, subscribe, draft_update, submit, cancel_turn, deepen_start, deepen_cancel, deepen_undo, upgrade, restart, reload, shutdown.",
         ) };
     }
 
@@ -1280,6 +1341,104 @@ pub const Server = struct {
         return .{ .reply_and_shutdown = line };
     }
 
+    fn handleUpgrade(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        const raw_bin_opt = parseOptionalString(obj, "bin") catch {
+            return encodeError(self.allocator, "invalid_request", "'bin' must be a string path.");
+        };
+
+        const resolved_bin: []u8 = if (raw_bin_opt) |raw_bin| blk: {
+            break :blk validateExecutableBinary(self.allocator, self.io, raw_bin) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.BinaryNotFound => return encodeError(self.allocator, "invalid_binary", "Upgrade binary path does not exist."),
+                error.BinaryNotExecutable => return encodeError(self.allocator, "invalid_binary", "Upgrade binary path is not an executable file."),
+                error.InvalidBinaryPath => return encodeError(self.allocator, "invalid_binary", "Upgrade binary path is invalid."),
+            };
+        } else blk: {
+            const self_exe = std.process.executablePathAlloc(self.io, self.allocator) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return encodeError(self.allocator, "invalid_binary", "Could not resolve current daemon executable path."),
+            };
+            defer self.allocator.free(self_exe);
+            break :blk validateExecutableBinary(self.allocator, self.io, self_exe) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return encodeError(self.allocator, "invalid_binary", "Current daemon executable path is not valid for upgrade."),
+            };
+        };
+        defer self.allocator.free(resolved_bin);
+
+        var wait_idle_ms: u64 = default_upgrade_wait_idle_ms;
+        if (obj.get("wait_idle_ms")) |v| {
+            switch (v) {
+                .null => {},
+                .integer => |n| {
+                    if (n < 0 or n > @as(i64, @intCast(max_upgrade_wait_idle_ms))) {
+                        return encodeError(self.allocator, "invalid_request", "'wait_idle_ms' must be between 0 and 600000.");
+                    }
+                    wait_idle_ms = @intCast(n);
+                },
+                else => return encodeError(self.allocator, "invalid_request", "'wait_idle_ms' must be an integer."),
+            }
+        }
+
+        var force = false;
+        if (obj.get("force")) |v| {
+            switch (v) {
+                .null => {},
+                .bool => |b| force = b,
+                else => return encodeError(self.allocator, "invalid_request", "'force' must be a boolean."),
+            }
+        }
+
+        const decision = self.hub.requestUpgrade(.{
+            .binary_path = resolved_bin,
+            .wait_idle_ms = wait_idle_ms,
+            .force = force,
+        });
+        const info = self.hub.daemonInfo();
+        switch (decision.status) {
+            .unsupported => return encodeError(self.allocator, "upgrade_unsupported", "Daemon upgrade is not supported by this Assistant process."),
+            .failed => return encodeError(self.allocator, "upgrade_failed", "Failed to schedule Assistant daemon upgrade."),
+            .already_upgrading => return stdio_rpc.encodeJsonLine(self.allocator, .{
+                .ok = true,
+                .op = "upgrade",
+                .status = "already_upgrading",
+                .pid = info.pid,
+                .epoch = info.epoch,
+                .binary = resolved_bin,
+                .idle = decision.idle,
+                .foreground_busy = decision.foreground_busy,
+                .active_jobs = decision.active_jobs,
+            }),
+            .draining => {
+                self.hub.publishNotice("Assistant daemon upgrade queued; waiting for active work to finish.") catch {};
+                return stdio_rpc.encodeJsonLine(self.allocator, .{
+                    .ok = true,
+                    .op = "upgrade",
+                    .status = "draining",
+                    .pid = info.pid,
+                    .epoch = info.epoch,
+                    .binary = resolved_bin,
+                    .idle = decision.idle,
+                    .foreground_busy = decision.foreground_busy,
+                    .active_jobs = decision.active_jobs,
+                });
+            },
+            .upgrading => {
+                return stdio_rpc.encodeJsonLine(self.allocator, .{
+                    .ok = true,
+                    .op = "upgrade",
+                    .status = "upgrading",
+                    .pid = info.pid,
+                    .epoch = info.epoch,
+                    .binary = resolved_bin,
+                    .idle = decision.idle,
+                    .foreground_busy = decision.foreground_busy,
+                    .active_jobs = decision.active_jobs,
+                });
+            },
+        }
+    }
+
     fn encodeWorkParts(self: *Server) Allocator.Error!WorkJsonParts {
         const snap = try self.runner.store.summarySnapshot();
         defer snap.deinit(self.runner.allocator);
@@ -1364,10 +1523,14 @@ pub const Server = struct {
         defer parts.deinit(self.allocator);
         const web_url = try self.webUrlAlloc(self.allocator);
         defer if (web_url) |u| self.allocator.free(u);
+        const info = self.hub.daemonInfo();
 
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
             .op = "status",
+            .pid = info.pid,
+            .epoch = info.epoch,
+            .upgrading = self.hub.isUpgrading(),
             .scheduler_owner = self.runner.isSchedulerOwner(),
             .web_url = web_url,
             .counts = stdio_rpc.RawJson{ .raw = parts.counts_json },
@@ -2228,6 +2391,14 @@ pub fn formatHumanResponse(allocator: Allocator, response_json: []const u8) Allo
         return .{
             .ok = true,
             .text = try std.fmt.allocPrint(allocator, "Assistant daemon stopping (pid {d}).\n", .{pid}),
+        };
+    }
+    if (std.mem.eql(u8, op, "upgrade")) {
+        const status = jsonStringOr(obj, "status", "upgrading");
+        const pid = jsonIntOr(obj, "pid", 0);
+        return .{
+            .ok = true,
+            .text = try std.fmt.allocPrint(allocator, "Assistant daemon upgrade: {s} (pid {d}).\n", .{ status, pid }),
         };
     }
     return .{
@@ -3229,4 +3400,137 @@ test "openNonBlockingUnixSocket sets O_NONBLOCK before connect and checkConnectN
         .connecting = true,
     };
     try std.testing.expectError(error.ProtocolError, bad_sub.checkConnectNonBlocking());
+}
+
+test "control socket upgrade validates executable binary, exposes pid/epoch/upgrading in status, and dispatches upgrade callback" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+    defer runner.deinit();
+
+    const server = try Server.start(allocator, io, &runner, tmp.dir);
+    defer server.stop();
+
+    const Recorder = struct {
+        allocator: Allocator,
+        io: Io,
+        mutex: Io.Mutex = .init,
+        upgrading: std.atomic.Value(bool) = .init(false),
+        captured_bin: ?[]u8 = null,
+        captured_wait: u64 = 0,
+        captured_force: bool = false,
+
+        fn deinit(self: *@This()) void {
+            if (self.captured_bin) |b| self.allocator.free(b);
+        }
+
+        fn onUpgrade(ctx: *anyopaque, req: daemon_hub.UpgradeRequest) daemon_hub.UpgradeDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.upgrading.load(.acquire)) {
+                return .{ .status = .already_upgrading, .idle = true };
+            }
+            self.captured_bin = self.allocator.dupe(u8, req.binary_path) catch return .{ .status = .failed };
+            self.captured_wait = req.wait_idle_ms;
+            self.captured_force = req.force;
+            self.upgrading.store(true, .release);
+            return .{ .status = .upgrading, .idle = true };
+        }
+
+        fn isUpgrading(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.upgrading.load(.acquire);
+        }
+    };
+    var rec = Recorder{ .allocator = allocator, .io = io };
+    defer rec.deinit();
+    server.setCallbacks(.{
+        .ctx = &rec,
+        .on_upgrade = Recorder.onUpgrade,
+        .is_upgrading = Recorder.isUpgrading,
+    });
+
+    {
+        const bad_resp = try sendRequest(allocator, io, server.socketPath(), .{
+            .op = "upgrade",
+            .bin = "/nonexistent/simplex-agent-does-not-exist",
+        });
+        defer allocator.free(bad_resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, bad_resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("invalid_binary", parsed.value.object.get("error").?.string);
+        try std.testing.expect(!rec.upgrading.load(.acquire));
+    }
+
+    {
+        const non_exec = try tmp.dir.createFile(io, "not_exec.bin", .{ .permissions = .fromMode(0o644) });
+        non_exec.close(io);
+        const non_exec_path = try tmp.dir.realPathFileAlloc(io, "not_exec.bin", allocator);
+        defer allocator.free(non_exec_path);
+
+        const bad_resp = try sendRequest(allocator, io, server.socketPath(), .{
+            .op = "upgrade",
+            .bin = non_exec_path,
+        });
+        defer allocator.free(bad_resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, bad_resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("invalid_binary", parsed.value.object.get("error").?.string);
+        try std.testing.expect(!rec.upgrading.load(.acquire));
+    }
+
+    const exec_file = try tmp.dir.createFile(io, "fake_simplex_bin", .{ .permissions = .fromMode(0o755) });
+    exec_file.close(io);
+    const exec_path = try tmp.dir.realPathFileAlloc(io, "fake_simplex_bin", allocator);
+    defer allocator.free(exec_path);
+
+    {
+        const resp = try sendRequest(allocator, io, server.socketPath(), .{
+            .op = "reload",
+            .bin = exec_path,
+            .wait_idle_ms = 5_000,
+            .force = true,
+        });
+        defer allocator.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("upgrade", parsed.value.object.get("op").?.string);
+        try std.testing.expectEqualStrings("upgrading", parsed.value.object.get("status").?.string);
+        try std.testing.expect(parsed.value.object.get("pid").?.integer > 0);
+        try std.testing.expect(parsed.value.object.get("epoch").?.integer > 0);
+        try std.testing.expectEqualStrings(exec_path, rec.captured_bin.?);
+        try std.testing.expectEqual(@as(u64, 5_000), rec.captured_wait);
+        try std.testing.expect(rec.captured_force);
+    }
+
+    {
+        const st_resp = try sendRequest(allocator, io, server.socketPath(), .{ .op = "status" });
+        defer allocator.free(st_resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, st_resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        try std.testing.expect(parsed.value.object.get("pid").?.integer > 0);
+        try std.testing.expect(parsed.value.object.get("epoch").?.integer > 0);
+        try std.testing.expect(parsed.value.object.get("upgrading").?.bool);
+    }
+
+    {
+        const dup_resp = try sendRequest(allocator, io, server.socketPath(), .{
+            .op = "restart",
+            .bin = exec_path,
+        });
+        defer allocator.free(dup_resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, dup_resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("already_upgrading", parsed.value.object.get("status").?.string);
+    }
 }

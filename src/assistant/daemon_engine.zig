@@ -418,6 +418,8 @@ pub const HubMirror = struct {
     }
 };
 
+const UpgradeState = enum { none, draining, ready };
+
 pub const DaemonEngine = struct {
     allocator: Allocator,
     io: Io,
@@ -438,7 +440,14 @@ pub const DaemonEngine = struct {
     pending_cmds: std.ArrayList(DaemonCommand) = .empty,
     pending_submits: std.ArrayList(PendingSubmit) = .empty,
     pending_submit_count: std.atomic.Value(usize) = .init(0),
+    foreground_busy: std.atomic.Value(bool) = .init(false),
     shutdown_requested: std.atomic.Value(bool) = .init(false),
+    upgrade_mutex: Io.Mutex = .init,
+    upgrade_state: UpgradeState = .none,
+    upgrade_binary: ?[]u8 = null,
+    upgrade_deadline_ms: i64 = 0,
+    upgrade_force: bool = false,
+    upgrade_active_flag: std.atomic.Value(bool) = .init(false),
     deepen: better_prompt_mod.DeepenWorker = .{},
     deepen_origin_rev: ?u64 = null,
     mirror: HubMirror,
@@ -492,6 +501,14 @@ pub const DaemonEngine = struct {
         self.cmd_mutex.unlock(self.io);
         self.clearPendingSubmits();
         self.pending_submits.deinit(self.allocator);
+        self.upgrade_mutex.lockUncancelable(self.io);
+        if (self.upgrade_binary) |bin| {
+            self.allocator.free(bin);
+            self.upgrade_binary = null;
+        }
+        self.upgrade_state = .none;
+        self.upgrade_active_flag.store(false, .release);
+        self.upgrade_mutex.unlock(self.io);
         self.shown_attention.deinit(self.allocator);
         self.mirror.deinit();
         self.command_pipe.deinit();
@@ -509,6 +526,8 @@ pub const DaemonEngine = struct {
             .on_deepen_start = onDeepenStartCallback,
             .on_deepen_cancel = onDeepenCancelCallback,
             .on_shutdown = onShutdownCallback,
+            .on_upgrade = onUpgradeCallback,
+            .is_upgrading = isUpgradingCallback,
         });
     }
 
@@ -529,10 +548,27 @@ pub const DaemonEngine = struct {
         return self.command_pipe.write_fd;
     }
 
+    pub fn isIdleForUpgrade(self: *DaemonEngine) bool {
+        return !self.worker.isBusy() and
+            !self.deepen.isBusy() and
+            self.pending_submits.items.len == 0 and
+            self.runner.activeJobCount() == 0;
+    }
+
+    pub fn takeUpgradeBinary(self: *DaemonEngine) ?[]u8 {
+        self.upgrade_mutex.lockUncancelable(self.io);
+        defer self.upgrade_mutex.unlock(self.io);
+        if (self.upgrade_state != .ready) return null;
+        const bin = self.upgrade_binary;
+        self.upgrade_binary = null;
+        return bin;
+    }
+
     pub fn run(self: *DaemonEngine) !void {
         try self.step();
         while (!self.shouldStop()) {
-            self.waitForActivity(100);
+            const timeout_ms: i32 = if (self.upgrade_active_flag.load(.acquire)) 50 else 100;
+            self.waitForActivity(timeout_ms);
             try self.step();
         }
         if (self.deepen.isBusy()) {
@@ -563,8 +599,11 @@ pub const DaemonEngine = struct {
             self.runner.notifyControlSocketWorkUpdate();
         }
 
+        const draining_for_upgrade = self.upgrade_active_flag.load(.acquire);
         try self.showWorkAttention();
-        try self.dispatchReadyHandoffs();
+        if (!draining_for_upgrade) {
+            try self.dispatchReadyHandoffs();
+        }
 
         const post_work_version = self.runner.store.currentVersion();
         if (post_work_version != self.last_work_version) {
@@ -572,8 +611,42 @@ pub const DaemonEngine = struct {
             self.runner.notifyControlSocketWorkUpdate();
         }
 
+        self.foreground_busy.store(self.worker.isBusy() or self.deepen.isBusy(), .release);
+
         if (self.runner.surfaceHub()) |hub| {
             try self.mirror.sync(self.app, self.session, hub);
+        }
+
+        if (draining_for_upgrade) {
+            try self.pollUpgradeDrain();
+        }
+    }
+
+    fn pollUpgradeDrain(self: *DaemonEngine) Allocator.Error!void {
+        var cancelled_timeout = false;
+        self.upgrade_mutex.lockUncancelable(self.io);
+        if (self.upgrade_state == .draining) {
+            const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+            if (self.isIdleForUpgrade() or (self.upgrade_force and now_ms >= self.upgrade_deadline_ms)) {
+                self.upgrade_state = .ready;
+                self.shutdown_requested.store(true, .release);
+            } else if (now_ms >= self.upgrade_deadline_ms) {
+                if (self.upgrade_binary) |bin| {
+                    self.allocator.free(bin);
+                    self.upgrade_binary = null;
+                }
+                self.upgrade_state = .none;
+                self.upgrade_active_flag.store(false, .release);
+                self.runner.setDraining(false);
+                cancelled_timeout = true;
+            }
+        }
+        self.upgrade_mutex.unlock(self.io);
+
+        if (cancelled_timeout) {
+            if (self.runner.surfaceHub()) |hub| {
+                try hub.publishNotice("Daemon upgrade cancelled: timed out waiting for active work to finish.");
+            }
         }
     }
 
@@ -612,6 +685,7 @@ pub const DaemonEngine = struct {
         client_id: []const u8,
     ) bool {
         const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        if (self.shouldStop() or self.upgrade_active_flag.load(.acquire)) return false;
         const prompt_copy = self.allocator.dupe(u8, prompt) catch return false;
         const client_copy = self.allocator.dupe(u8, client_id) catch {
             self.allocator.free(prompt_copy);
@@ -705,6 +779,56 @@ pub const DaemonEngine = struct {
     fn onShutdownCallback(ctx: *anyopaque) void {
         const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
         self.requestStop();
+    }
+
+    fn isUpgradingCallback(ctx: *anyopaque) bool {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        return self.upgrade_active_flag.load(.acquire);
+    }
+
+    fn onUpgradeCallback(ctx: *anyopaque, req: daemon_hub_mod.UpgradeRequest) daemon_hub_mod.UpgradeDecision {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        self.upgrade_mutex.lockUncancelable(self.io);
+        defer self.upgrade_mutex.unlock(self.io);
+
+        const fg_busy = self.foreground_busy.load(.acquire) or self.pending_submit_count.load(.acquire) > 0;
+        const active_jobs = self.runner.activeJobCount();
+        const idle = !fg_busy and active_jobs == 0;
+
+        if (self.upgrade_state != .none) {
+            return .{
+                .status = .already_upgrading,
+                .idle = idle,
+                .foreground_busy = fg_busy,
+                .active_jobs = active_jobs,
+            };
+        }
+
+        const bin_copy = self.allocator.dupe(u8, req.binary_path) catch {
+            return .{
+                .status = .failed,
+                .idle = idle,
+                .foreground_busy = fg_busy,
+                .active_jobs = active_jobs,
+            };
+        };
+
+        self.upgrade_binary = bin_copy;
+        self.upgrade_force = req.force;
+        const clamped_wait_ms: u64 = @min(req.wait_idle_ms, 600_000);
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        self.upgrade_deadline_ms = now_ms + @as(i64, @intCast(clamped_wait_ms));
+        self.upgrade_state = .draining;
+        self.upgrade_active_flag.store(true, .release);
+        self.runner.setDraining(true);
+        self.command_pipe.notify();
+
+        return .{
+            .status = if (idle or (req.force and clamped_wait_ms == 0)) .upgrading else .draining,
+            .idle = idle,
+            .foreground_busy = fg_busy,
+            .active_jobs = active_jobs,
+        };
     }
 
     fn activeSetupNotice(self: *const DaemonEngine) ?[]const u8 {
