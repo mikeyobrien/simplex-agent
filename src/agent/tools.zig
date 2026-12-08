@@ -33,8 +33,8 @@ const codemode_description =
     "(pass an argv array like `bash([\"git\", \"commit\", \"-m\", msg])` to avoid shell escaping for multiline text or special characters; large or binary output spills to `.simplex/blobs/`; `background: true` or `waitMs` yields a turn-owned `jobId` managed via `jobs.{list(), status(id), tail(id, bytes?), send(id, text, close?), kill(id)}`); " ++
     "`await recall(query, limit = 5, {lineage_root_id}?)` -> `[{sessionId, offset, seq, turnId, timestampMs, kind, score, text, stdoutBlob, stderrBlob}]` (searches workspace `.simplex/sessions/*.jsonl`); " ++
     "`await mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?), resources(server?), readResource(server, uri)}`. " ++
-    "Sync helpers: `readFile(path)` -> string, `writeFile(path, content)` -> `{bytesWritten}` (creates parent dirs). " ++
-    "Use template literals (`` `...` ``) for multiline strings and prefer `writeFile` over shell heredocs. Call `codemode` at most once per reply.";
+    "Sync JS helpers inside `code` (not standalone tools): `readFile(path)` -> string, `writeFile(path, content)` -> `{bytesWritten}` (creates parent dirs). " ++
+    "Use template literals (`` `...` ``) for multiline strings and call `writeFile(...)` inside `codemode` instead of shell heredocs. Call `codemode` at most once per reply.";
 
 const assistant_codemode_description =
     "Run an async JavaScript function body in a fresh QuickJS sandbox (top-level `await`, `Promise.all`, `Promise.allSettled`). " ++
@@ -44,7 +44,7 @@ const assistant_codemode_description =
     "`await bash(command | argv[], {stdin?, timeoutMs?, idleTimeoutMs?}?)` -> `{exitCode, timedOut, stdout, stderr, stdoutBlob, stderrBlob}` (pass `argv[]` to avoid shell escaping); " ++
     "`await recall(query, limit = 5, {lineage_root_id}?)`; " ++
     "`await mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?), resources(server?), readResource(server, uri)}`; " ++
-    "sync `readFile(path)` -> string, `writeFile(path, content)` -> `{bytesWritten}`. " ++
+    "sync JS helpers inside `code` (not standalone tools): `readFile(path)` -> string, `writeFile(path, content)` -> `{bytesWritten}`. " ++
     "Use template literals (`` `...` ``) for multiline strings. Call `codemode` at most once per reply.";
 
 const park_description =

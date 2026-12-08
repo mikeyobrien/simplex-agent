@@ -11,6 +11,9 @@ pub const max_overflow_compactions: usize = 4;
 pub const max_empty_reply_retries: usize = 3;
 pub const empty_reply_nudge_text =
     "Your previous response was empty. Continue working on the task and either invoke a tool or provide your final answer.";
+pub const max_leaked_tool_call_retries: usize = 2;
+pub const leaked_tool_call_nudge_text =
+    "Your previous reply emitted a raw tool-call tag as plain text instead of a structured tool call, so nothing was executed. Only structured `codemode` tool calls execute (`readFile`, `writeFile`, `bash`, `recall`, and `mcp` are JavaScript helpers inside `codemode`'s `code` argument, not standalone tools). Invoke `codemode` via a structured tool call to perform the action, or reply directly with your final answer.";
 pub const default_context_window_tokens: usize = 200_000;
 pub const proactive_compact_bytes_per_token: usize = 3;
 pub const min_proactive_compact_bytes: usize = 64 * 1024;
@@ -253,15 +256,210 @@ pub const LoopGuard = struct {
     }
 };
 
+fn isToolIdentChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.' or c == ':';
+}
+
+fn skipAsciiSpace(text: []const u8, start: usize) usize {
+    var i = start;
+    while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == '\r' or text[i] == '\n')) : (i += 1) {}
+    return i;
+}
+
+fn findLineEnd(text: []const u8, start: usize) usize {
+    var i = start;
+    while (i < text.len and text[i] != '\n' and text[i] != '\r') : (i += 1) {}
+    return i;
+}
+
+fn advancePastLineEnd(text: []const u8, start: usize) usize {
+    var i = findLineEnd(text, start);
+    if (i < text.len and text[i] == '\r') i += 1;
+    if (i < text.len and text[i] == '\n') i += 1;
+    return i;
+}
+
+fn findClosingBackticks(text: []const u8, start: usize, ticks: usize) ?usize {
+    var i = start;
+    while (i < text.len) {
+        if (text[i] == '\n') {
+            const next = i + 1;
+            if (next < text.len and (text[next] == '\n' or (text[next] == '\r' and next + 1 < text.len and text[next + 1] == '\n'))) {
+                return null;
+            }
+            i += 1;
+            continue;
+        }
+        if (text[i] == '`') {
+            var count: usize = 0;
+            while (i + count < text.len and text[i + count] == '`') : (count += 1) {}
+            if (count == ticks) return i + count;
+            i += count;
+            continue;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn matchNamedTag(text: []const u8, pos: usize, comptime prefix: []const u8) ?usize {
+    if (!std.mem.startsWith(u8, text[pos..], prefix)) return null;
+    var i = pos + prefix.len;
+    const name_start = i;
+    while (i < text.len and isToolIdentChar(text[i])) : (i += 1) {}
+    if (i == name_start or i >= text.len or text[i] != '>') return null;
+    return i + 1;
+}
+
+fn matchesLeakedToolCallAt(text: []const u8, pos: usize) bool {
+    if (std.mem.startsWith(u8, text[pos..], "<tool_call>")) {
+        const after_open = skipAsciiSpace(text, pos + "<tool_call>".len);
+        if (matchNamedTag(text, after_open, "<function=")) |after_fn| {
+            const after_fn_ws = skipAsciiSpace(text, after_fn);
+            if (matchNamedTag(text, after_fn_ws, "<parameter=") != null or
+                std.mem.startsWith(u8, text[after_fn_ws..], "</function>") or
+                std.mem.startsWith(u8, text[after_fn_ws..], "</tool_call>"))
+            {
+                return true;
+            }
+        }
+        if (after_open < text.len and text[after_open] == '{') {
+            const after_brace = skipAsciiSpace(text, after_open + 1);
+            if (std.mem.startsWith(u8, text[after_brace..], "\"name\"")) {
+                const after_key = skipAsciiSpace(text, after_brace + "\"name\"".len);
+                if (after_key < text.len and text[after_key] == ':' and
+                    std.mem.indexOf(u8, text[after_key..], "</tool_call>") != null)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    if (matchNamedTag(text, pos, "<function=")) |after_fn| {
+        const after_fn_ws = skipAsciiSpace(text, after_fn);
+        if (matchNamedTag(text, after_fn_ws, "<parameter=") != null and
+            std.mem.indexOf(u8, text[after_fn_ws..], "</function>") != null)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn containsLeakedToolCall(text: []const u8) bool {
+    var i: usize = 0;
+    var at_line_start = true;
+    var fence_char: u8 = 0;
+    var fence_len: usize = 0;
+
+    while (i < text.len) {
+        if (fence_len > 0) {
+            if (at_line_start) {
+                var j = i;
+                var spaces: usize = 0;
+                while (j < text.len and text[j] == ' ' and spaces < 3) : ({
+                    j += 1;
+                    spaces += 1;
+                }) {}
+                var count: usize = 0;
+                while (j < text.len and text[j] == fence_char) : ({
+                    j += 1;
+                    count += 1;
+                }) {}
+                if (count >= fence_len) {
+                    while (j < text.len and (text[j] == ' ' or text[j] == '\t')) : (j += 1) {}
+                    if (j == text.len or text[j] == '\n' or text[j] == '\r') {
+                        fence_len = 0;
+                        fence_char = 0;
+                        i = advancePastLineEnd(text, j);
+                        at_line_start = true;
+                        continue;
+                    }
+                }
+            }
+            i = advancePastLineEnd(text, i);
+            at_line_start = true;
+            continue;
+        }
+
+        if (at_line_start) {
+            var j = i;
+            var spaces: usize = 0;
+            while (j < text.len and text[j] == ' ' and spaces < 3) : ({
+                j += 1;
+                spaces += 1;
+            }) {}
+            if (j < text.len and (text[j] == '`' or text[j] == '~')) {
+                const ch = text[j];
+                var count: usize = 0;
+                while (j < text.len and text[j] == ch) : ({
+                    j += 1;
+                    count += 1;
+                }) {}
+                if (count >= 3) {
+                    const line_end = findLineEnd(text, j);
+                    const valid_fence = ch == '~' or std.mem.indexOfScalar(u8, text[j..line_end], '`') == null;
+                    if (valid_fence) {
+                        fence_char = ch;
+                        fence_len = count;
+                        i = advancePastLineEnd(text, line_end);
+                        at_line_start = true;
+                        continue;
+                    }
+                }
+            }
+            at_line_start = false;
+        }
+
+        if (text[i] == '\n') {
+            i += 1;
+            at_line_start = true;
+            continue;
+        }
+
+        if (text[i] == '`') {
+            var ticks: usize = 0;
+            while (i + ticks < text.len and text[i + ticks] == '`') : (ticks += 1) {}
+            if (findClosingBackticks(text, i + ticks, ticks)) |close_end| {
+                i = close_end;
+                continue;
+            }
+            i += ticks;
+            continue;
+        }
+
+        if (text[i] == '<' and matchesLeakedToolCallAt(text, i)) {
+            return true;
+        }
+
+        i += 1;
+    }
+    return false;
+}
+
 pub const NativeReplyKind = enum {
     tool_calls,
     retry_empty,
+    retry_leaked_tool_call,
     prose,
     empty,
 
-    pub fn classify(response: ChatResponse, has_parked_items: bool, empty_reply_retries: usize) NativeReplyKind {
+    pub fn classify(
+        response: ChatResponse,
+        has_parked_items: bool,
+        has_tools: bool,
+        empty_reply_retries: usize,
+        leaked_tool_call_retries: usize,
+    ) NativeReplyKind {
         if (response.tool_calls.len > 0) return .tool_calls;
-        if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) return .prose;
+        if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
+            if (has_tools and leaked_tool_call_retries < max_leaked_tool_call_retries and containsLeakedToolCall(response.text)) {
+                return .retry_leaked_tool_call;
+            }
+            return .prose;
+        }
         if (!has_parked_items and empty_reply_retries < max_empty_reply_retries) return .retry_empty;
         return .empty;
     }
@@ -520,4 +718,44 @@ test "proactiveCompactBytes derives threshold from model context window with fal
     try std.testing.expectEqual(@as(usize, 3_000_000), proactiveCompactBytesForModel("gemini-4-neon"));
     try std.testing.expectEqual(@as(usize, 600_000), proactiveCompactBytesForModel("custom/unknown-model"));
     try std.testing.expectEqual(min_proactive_compact_bytes, proactiveCompactBytes(1024));
+}
+
+test "containsLeakedToolCall detects raw leaked tool-call envelopes and ignores Markdown examples" {
+    try std.testing.expect(containsLeakedToolCall(
+        "<tool_call>\n<function=writeFile>\n<parameter=path>\n/app/sentiment_api.py\n</parameter>\n<parameter=content>\nprint(1)\n</parameter>\n</function>\n</tool_call>",
+    ));
+    try std.testing.expect(containsLeakedToolCall(
+        "Only `algo.py` conflicts. Writing fix.<tool_call>\n<function=writeFile>\n<parameter=content>\ndef map(g): return g\n</parameter>\n</function>\n</tool_call>",
+    ));
+    try std.testing.expect(containsLeakedToolCall(
+        "<tool_call>\n<function=list_files>\n</function>\n</tool_call>",
+    ));
+    try std.testing.expect(containsLeakedToolCall(
+        "<tool_call>\n{\"name\": \"writeFile\", \"arguments\": {\"path\": \"/tmp/a\"}}\n</tool_call>",
+    ));
+    try std.testing.expect(containsLeakedToolCall(
+        "<function=writeFile>\n<parameter=path>/tmp/a.py</parameter>\n</function>",
+    ));
+
+    try std.testing.expect(!containsLeakedToolCall(
+        "Here is the leaked XML format:\n\n```xml\n<tool_call>\n<function=writeFile>\n<parameter=path>/tmp/a.py</parameter>\n</function>\n</tool_call>\n```\n",
+    ));
+    try std.testing.expect(!containsLeakedToolCall(
+        "Run this command:\n\n```bash\necho '<tool_call><function=writeFile><parameter=path>/tmp/a</parameter></function></tool_call>'\n```\n",
+    ));
+    try std.testing.expect(!containsLeakedToolCall(
+        "~~~xml\n<tool_call>\n<function=writeFile>\n<parameter=path>/tmp/a</parameter>\n</function>\n</tool_call>\n~~~",
+    ));
+    try std.testing.expect(!containsLeakedToolCall(
+        "The model emitted `<tool_call><function=writeFile><parameter=path>/tmp/a</parameter></function></tool_call>` as plain text.",
+    ));
+    try std.testing.expect(!containsLeakedToolCall(
+        "Use `` `<tool_call><function=writeFile><parameter=path>/tmp/a</parameter></function></tool_call>` `` in docs.",
+    ));
+    try std.testing.expect(!containsLeakedToolCall(
+        "When a local model emits <tool_call> or <function=writeFile> in prose without parameters, it is just explaining the tag.",
+    ));
+    try std.testing.expect(!containsLeakedToolCall(
+        "Normal XML like <root><item name=\"x\">hello</item></root> is fine.",
+    ));
 }
