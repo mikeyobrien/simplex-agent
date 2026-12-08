@@ -52,7 +52,10 @@ const cli_help_text =
     \\  simplex-agent --max-steps <n>              Max model steps per turn (0 = unlimited)
     \\  simplex-agent mcp serve                    Run Simplex stdio MCP server (codemode, recall, proxied MCPs)
     \\  simplex-agent config [set|unset] [...]     Show or edit .simplex/config.json
-    \\  simplex-agent hooks list [--json]          Show effective hooks and ignored workspace hooks
+    \\  simplex-agent hooks list [--json]          Show effective hooks and repo-hook trust status
+    \\  simplex-agent hooks trust [path]           SHA-256 pin and trust a repo .simplex/hooks.json
+    \\  simplex-agent hooks untrust [path]         Revoke trust for a repo .simplex/hooks.json
+    \\  simplex-agent hooks import-claude [opts]   Import Claude Code hooks into global config
     \\  simplex-agent hooks test <event> [opts]    Run configured hooks against a synthetic payload
     \\  simplex-agent hooks log [--limit N] [--json]  Show recent hook_event entries from journals
     \\  simplex-agent login                        Sign in with ChatGPT OAuth
@@ -1594,6 +1597,9 @@ pub fn runConfigCommand(
 pub const hooks_usage =
     \\Usage:
     \\  simplex-agent hooks list [--json] [--cwd <dir>]
+    \\  simplex-agent hooks trust [path] [--cwd <dir>] [--json]
+    \\  simplex-agent hooks untrust [path] [--cwd <dir>] [--json]
+    \\  simplex-agent hooks import-claude [--from <path>] [--dry-run] [--apply] [--json]
     \\  simplex-agent hooks test <event> [--command <cmd>] [--path <path>] [--content <text>] [--server <name>] [--tool <name>] [--args <json>] [--prompt <text>] [--response <text>] [--continuation <N>] [--cwd <dir>] [--status <status>] [--json]
     \\  simplex-agent hooks log [--session <id>] [--limit <N>] [--cwd <dir>] [--json]
     \\
@@ -1607,6 +1613,21 @@ pub const HooksAction = union(enum) {
     list: struct {
         json: bool = false,
         cwd: ?[]const u8 = null,
+    },
+    trust: struct {
+        path: ?[]const u8 = null,
+        cwd: ?[]const u8 = null,
+        json: bool = false,
+    },
+    untrust: struct {
+        path: ?[]const u8 = null,
+        cwd: ?[]const u8 = null,
+        json: bool = false,
+    },
+    import_claude: struct {
+        from: ?[]const u8 = null,
+        apply: bool = false,
+        json: bool = false,
     },
     test_event: struct {
         trigger: event_log_mod.HookTrigger,
@@ -1662,6 +1683,63 @@ pub fn parseHooksFlags(sub_args: []const [:0]const u8) ?HooksAction {
             }
         }
         return .{ .list = .{ .json = json, .cwd = cwd } };
+    }
+
+    if (std.mem.eql(u8, sub, "trust") or std.mem.eql(u8, sub, "untrust")) {
+        const is_trust = std.mem.eql(u8, sub, "trust");
+        var target_path: ?[]const u8 = null;
+        var cwd: ?[]const u8 = null;
+        var json = false;
+        var i: usize = 1;
+        while (i < sub_args.len) : (i += 1) {
+            const arg = sub_args[i];
+            if (std.mem.eql(u8, arg, "--json")) {
+                json = true;
+            } else if (consumeFlagValue(sub_args, &i, "--cwd")) |val| {
+                if (!validDirectoryFlag(val)) return null;
+                cwd = val;
+            } else if (std.mem.startsWith(u8, arg, "-")) {
+                return null;
+            } else if (target_path == null) {
+                if (arg.len == 0) return null;
+                target_path = arg;
+            } else {
+                return null;
+            }
+        }
+        return if (is_trust)
+            .{ .trust = .{ .path = target_path, .cwd = cwd, .json = json } }
+        else
+            .{ .untrust = .{ .path = target_path, .cwd = cwd, .json = json } };
+    }
+
+    if (std.mem.eql(u8, sub, "import-claude")) {
+        var from: ?[]const u8 = null;
+        var dry_run = false;
+        var apply = false;
+        var json = false;
+        var i: usize = 1;
+        while (i < sub_args.len) : (i += 1) {
+            const arg = sub_args[i];
+            if (std.mem.eql(u8, arg, "--dry-run")) {
+                dry_run = true;
+            } else if (std.mem.eql(u8, arg, "--apply")) {
+                apply = true;
+            } else if (std.mem.eql(u8, arg, "--json")) {
+                json = true;
+            } else if (consumeFlagValue(sub_args, &i, "--from")) |val| {
+                if (val.len == 0) return null;
+                from = val;
+            } else {
+                return null;
+            }
+        }
+        if (dry_run and apply) return null;
+        return .{ .import_claude = .{
+            .from = from,
+            .apply = apply,
+            .json = json,
+        } };
     }
 
     if (std.mem.eql(u8, sub, "test")) {
@@ -1781,36 +1859,106 @@ pub fn executeHooksCommandAlloc(
         .list => |opts| {
             const global_dir = try instructions_mod.resolveGlobalDir(allocator, environ_map);
             defer if (global_dir) |d| allocator.free(d);
-            var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const cwd_path: ?[]const u8 = opts.cwd orelse if (std.Io.Dir.cwd().realPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| null;
+            const cwd_owned = try resolveAbsoluteCwdOpt(allocator, io, opts.cwd);
+            defer if (cwd_owned) |c| allocator.free(c);
             const loaded = try config_mod.load(allocator, io, .{
-                .cwd = cwd_path,
+                .cwd = cwd_owned,
                 .global_dir = global_dir,
                 .validate_worker_limits = false,
             });
             defer loaded.deinit(allocator);
             if (opts.json) {
-                const raw = try hooks_mod.formatHooksListJson(
+                const raw = try hooks_mod.formatHooksListJsonWithRepoStatus(
                     allocator,
                     loaded.hooks,
                     loaded.ignored_workspace_hooks,
                     loaded.ignored_workspace_hooks_paths,
+                    loaded.repo_hook_statuses,
                 );
                 defer allocator.free(raw);
                 return std.fmt.allocPrint(allocator, "{s}\n", .{raw});
             }
-            return hooks_mod.formatHooksListText(
+            return hooks_mod.formatHooksListTextWithRepoStatus(
                 allocator,
                 loaded.hooks,
                 loaded.ignored_workspace_hooks,
                 loaded.ignored_workspace_hooks_paths,
+                loaded.repo_hook_statuses,
             );
+        },
+        .trust => |opts| {
+            const global_dir = (try instructions_mod.resolveGlobalDir(allocator, environ_map)) orelse return error.MissingHomeDirectory;
+            defer allocator.free(global_dir);
+            const cwd_owned = (try resolveAbsoluteCwdOpt(allocator, io, opts.cwd)) orelse return error.FileNotFound;
+            defer allocator.free(cwd_owned);
+
+            const res = try config_mod.trustRepoHooksFile(allocator, io, global_dir, cwd_owned, opts.path);
+            defer res.deinit(allocator);
+
+            if (opts.json) {
+                const raw = try hooks_mod.formatTrustResultJson(allocator, res);
+                defer allocator.free(raw);
+                return std.fmt.allocPrint(allocator, "{s}\n", .{raw});
+            }
+            return hooks_mod.formatTrustResultText(allocator, res);
+        },
+        .untrust => |opts| {
+            const global_dir = (try instructions_mod.resolveGlobalDir(allocator, environ_map)) orelse return error.MissingHomeDirectory;
+            defer allocator.free(global_dir);
+            const cwd_owned = (try resolveAbsoluteCwdOpt(allocator, io, opts.cwd)) orelse return error.FileNotFound;
+            defer allocator.free(cwd_owned);
+
+            const res = try config_mod.untrustRepoHooksFile(allocator, io, global_dir, cwd_owned, opts.path);
+            defer res.deinit(allocator);
+
+            if (opts.json) {
+                const raw = try hooks_mod.formatUntrustResultJson(allocator, res);
+                defer allocator.free(raw);
+                return std.fmt.allocPrint(allocator, "{s}\n", .{raw});
+            }
+            return hooks_mod.formatUntrustResultText(allocator, res);
+        },
+        .import_claude => |opts| {
+            const source_path = if (opts.from) |from_arg| blk: {
+                if (std.fs.path.isAbsolute(from_arg)) {
+                    break :blk try allocator.dupe(u8, from_arg);
+                }
+                const cwd_owned = (try resolveAbsoluteCwdOpt(allocator, io, null)) orelse return error.FileNotFound;
+                defer allocator.free(cwd_owned);
+                break :blk try std.fs.path.join(allocator, &.{ cwd_owned, from_arg });
+            } else blk: {
+                const home = environ_map.get("HOME") orelse return error.MissingHomeDirectory;
+                if (home.len == 0) return error.MissingHomeDirectory;
+                break :blk try std.fs.path.join(allocator, &.{ home, ".claude", "settings.json" });
+            };
+            defer allocator.free(source_path);
+
+            const target_config_path = try config_mod.resolveGlobalConfigPath(allocator, environ_map);
+            defer if (target_config_path) |tp| allocator.free(tp);
+            if (opts.apply and target_config_path == null) return error.MissingHomeDirectory;
+
+            var report = try hooks_mod.importClaudeHooksFromFile(
+                allocator,
+                io,
+                source_path,
+                target_config_path,
+                opts.apply,
+            );
+            defer report.deinit();
+
+            if (opts.json) {
+                const raw = try hooks_mod.formatClaudeImportJson(allocator, report);
+                defer allocator.free(raw);
+                return std.fmt.allocPrint(allocator, "{s}\n", .{raw});
+            }
+            return hooks_mod.formatClaudeImportText(allocator, report);
         },
         .test_event => |opts| {
             const global_dir = try instructions_mod.resolveGlobalDir(allocator, environ_map);
             defer if (global_dir) |d| allocator.free(d);
-            var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const effective_cwd: []const u8 = opts.cwd orelse if (std.Io.Dir.cwd().realPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| "";
+            const cwd_owned = try resolveAbsoluteCwdOpt(allocator, io, opts.cwd);
+            defer if (cwd_owned) |c| allocator.free(c);
+            const effective_cwd: []const u8 = cwd_owned orelse "";
             const loaded = try config_mod.load(allocator, io, .{
                 .cwd = if (effective_cwd.len > 0) effective_cwd else null,
                 .global_dir = global_dir,
@@ -1831,6 +1979,7 @@ pub fn executeHooksCommandAlloc(
                 .response_text = opts.response,
                 .continuation_count = opts.continuation_count,
                 .status = opts.status,
+                .trust_store_path = loaded.hooks_trust_store_path,
             }, environ_map);
             defer report.deinit(allocator);
             if (opts.json) {
@@ -1864,6 +2013,35 @@ pub fn executeHooksCommandAlloc(
     }
 }
 
+fn resolveAbsoluteCwdOpt(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    explicit_cwd: ?[]const u8,
+) error{OutOfMemory}!?[]u8 {
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (explicit_cwd) |dir| {
+        if (std.fs.path.isAbsolute(dir)) {
+            if (std.Io.Dir.cwd().realPathFile(io, dir, &cwd_buf)) |len| {
+                return try allocator.dupe(u8, cwd_buf[0..len]);
+            } else |_| {
+                return try allocator.dupe(u8, dir);
+            }
+        }
+        const proc_cwd = if (std.Io.Dir.cwd().realPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| return try allocator.dupe(u8, dir);
+        const joined = try std.fs.path.join(allocator, &.{ proc_cwd, dir });
+        errdefer allocator.free(joined);
+        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.Io.Dir.cwd().realPathFile(io, joined, &real_buf)) |len| {
+            allocator.free(joined);
+            return try allocator.dupe(u8, real_buf[0..len]);
+        } else |_| {
+            return joined;
+        }
+    }
+    const len = std.Io.Dir.cwd().realPath(io, &cwd_buf) catch return null;
+    return try allocator.dupe(u8, cwd_buf[0..len]);
+}
+
 pub fn runHooksCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1874,6 +2052,26 @@ pub fn runHooksCommand(
         error.InvalidArguments => {
             try writeStderr(io, hooks_usage);
             return error.InvalidArguments;
+        },
+        error.MissingHomeDirectory => {
+            try writeStderr(io, "Could not resolve global Simplex home directory (HOME / SIMPLEX_HOME is unset).\n");
+            return error.MissingHomeDirectory;
+        },
+        error.InvalidHooksFile => {
+            try writeStderr(io, "Target repo hooks file is not a valid Simplex hooks JSON object.\n");
+            return error.InvalidHooksFile;
+        },
+        error.InvalidClaudeSettings => {
+            try writeStderr(io, "Source Claude Code settings file is not valid JSON or has an invalid \"hooks\" field.\n");
+            return error.InvalidClaudeSettings;
+        },
+        error.InvalidConfigFile => {
+            try writeStderr(io, "Global Simplex config.json is not a valid JSON object; refusing to overwrite.\n");
+            return error.InvalidConfigFile;
+        },
+        error.FileNotFound => {
+            try writeStderr(io, "Target file not found.\n");
+            return error.FileNotFound;
         },
         else => return err,
     };
@@ -2804,4 +3002,131 @@ test "hooks CLI list and test support before_turn, before_turn_end retry cap, an
     try std.testing.expect(std.mem.indexOf(u8, wh_text, "cli-literal-secret-222") == null);
     try std.testing.expect(std.mem.indexOf(u8, wh_text, "cli-query-secret-111") == null);
     try std.testing.expectEqualStrings("Bearer cli-env-secret-333", webhook_state.auth_header.?);
+}
+
+test "hooks CLI trust, untrust, list, and import-claude subcommands work end-to-end" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expect(parseHooksFlags(&.{ "import-claude", "--dry-run", "--apply" }) == null);
+    try std.testing.expect(parseHooksFlags(&.{ "trust", "--json" }) != null);
+    try std.testing.expect(parseHooksFlags(&.{ "untrust", "--json" }) != null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root_path, "global" });
+    defer allocator.free(global_dir);
+    const ws_dir = try std.fs.path.join(allocator, &.{ root_path, "workspace" });
+    defer allocator.free(ws_dir);
+    const ws_dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{ws_dir}, 0);
+    defer allocator.free(ws_dir_z);
+    const claude_path = try std.fs.path.join(allocator, &.{ root_path, "claude.json" });
+    defer allocator.free(claude_path);
+    const claude_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{claude_path}, 0);
+    defer allocator.free(claude_path_z);
+
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "workspace/.simplex");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/config.json",
+        .data =
+        \\{
+        \\  "model": "openai/gpt-5"
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "workspace/.simplex/hooks.json",
+        .data =
+        \\{
+        \\  "before_bash": [
+        \\    {
+        \\      "name": "repo-check",
+        \\      "argv": ["/usr/bin/true"]
+        \\    }
+        \\  ]
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "claude.json",
+        .data =
+        \\{
+        \\  "hooks": {
+        \\    "PreToolUse": [
+        \\      {
+        \\        "matcher": "Bash",
+        \\        "hooks": [{ "type": "command", "command": "/usr/bin/true" }]
+        \\      }
+        \\    ],
+        \\    "PostToolUse": [
+        \\      {
+        \\        "matcher": "Write",
+        \\        "hooks": [{ "type": "command", "command": "/usr/bin/true" }]
+        \\      }
+        \\    ]
+        \\  }
+        \\}
+        \\
+        ,
+    });
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", global_dir);
+
+    {
+        const out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "list", "--cwd", ws_dir_z });
+        defer allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "untrusted repo hooks were NOT executed") != null);
+    }
+
+    {
+        const out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "list", "--json", "--cwd", ws_dir_z });
+        defer allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"status\": \"untrusted\"") != null);
+    }
+
+    {
+        const out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "trust", "--cwd", ws_dir_z });
+        defer allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Trusted repo hooks file:") != null);
+    }
+
+    {
+        const out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "list", "--cwd", ws_dir_z });
+        defer allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Trusted repo hooks:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "repo-check") != null);
+    }
+
+    {
+        const out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "untrust", "--cwd", ws_dir_z });
+        defer allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Removed repo hooks trust:") != null);
+    }
+
+    {
+        const out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "import-claude", "--from", claude_path_z, "--dry-run" });
+        defer allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "dry-run preview") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "PostToolUse") != null);
+    }
+
+    {
+        const out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "import-claude", "--from", claude_path_z, "--apply", "--json" });
+        defer allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"applied\": true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"added_count\": 1") != null);
+    }
+
+    const loaded = try config_mod.load(allocator, io, .{ .global_dir = global_dir });
+    defer loaded.deinit(allocator);
+    try std.testing.expectEqualStrings("openai/gpt-5", loaded.model.?);
+    try std.testing.expectEqual(@as(usize, 1), loaded.hooks.before_bash.len);
 }

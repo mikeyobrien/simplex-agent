@@ -1560,6 +1560,7 @@ const Runtime = struct {
             .hooks_config = if (self.loaded_config) |cfg| cfg.hooks else .{},
             .ignored_workspace_hooks = if (self.loaded_config) |cfg| cfg.ignored_workspace_hooks else false,
             .ignored_workspace_hooks_paths = if (self.loaded_config) |cfg| cfg.ignored_workspace_hooks_paths else &.{},
+            .repo_hook_statuses = if (self.loaded_config) |cfg| cfg.repo_hook_statuses else &.{},
             .set_provider = if (has_provider_ctl) .{ .ctx = self, .set = Runtime.setProviderErased } else null,
             .set_model = if (has_provider_ctl) .{ .ctx = self, .set = Runtime.setModelErased } else null,
             .list_models = if (has_provider_ctl) .{ .ctx = self, .list = Runtime.listModelsErased } else null,
@@ -3116,8 +3117,14 @@ fn runAssistantDaemonCommand(
     var hooks_runner = try hooks_mod.Runner.init(allocator, io, loaded_config.hooks, .{
         .environ_map = environ_map,
         .default_cwd = foreground_path,
+        .trust_store_path = loaded_config.hooks_trust_store_path,
     });
     defer hooks_runner.deinit();
+
+    if (try hooks_mod.formatUntrustedRepoHooksNotice(allocator, loaded_config.repo_hook_statuses)) |repo_notice| {
+        defer allocator.free(repo_notice);
+        printStderr(io, "{s}\n", .{repo_notice}) catch {};
+    }
 
     var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, assistant_dir, .{
         .hooks = &hooks_runner,
@@ -4739,7 +4746,15 @@ fn dispatchNonInteractiveCommand(
         },
         .hooks => {
             cli_mod.runHooksCommand(allocator, io, environ_map, if (args.len > 2) args[2..] else &.{}) catch |err| switch (err) {
-                error.InvalidArguments, error.FileNotFound, error.NotDir, error.AccessDenied => return 1,
+                error.InvalidArguments,
+                error.MissingHomeDirectory,
+                error.InvalidHooksFile,
+                error.InvalidClaudeSettings,
+                error.InvalidConfigFile,
+                error.FileNotFound,
+                error.NotDir,
+                error.AccessDenied,
+                => return 1,
                 else => return err,
             };
             return 0;
@@ -5010,6 +5025,7 @@ pub fn main(init: std.process.Init) !u8 {
     var hooks_runner = try hooks_mod.Runner.init(allocator, io, loaded_config.hooks, .{
         .environ_map = init.environ_map,
         .default_cwd = foreground_path,
+        .trust_store_path = loaded_config.hooks_trust_store_path,
     });
     defer hooks_runner.deinit();
 
@@ -5159,6 +5175,15 @@ pub fn main(init: std.process.Init) !u8 {
 
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
+
+    if (try hooks_mod.formatUntrustedRepoHooksNotice(allocator, loaded_config.repo_hook_statuses)) |repo_notice| {
+        defer allocator.free(repo_notice);
+        if (chat_flags.prompt != null) {
+            printStderr(io, "{s}\n", .{repo_notice}) catch {};
+        } else {
+            try app.appendNotice(repo_notice);
+        }
+    }
 
     if (chat_flags.prompt) |prompt_text| {
         return try runHeadlessPrompt(allocator, io, init.environ_map, &session, &app, &worker, provider, prompt_text, foreground_path);
