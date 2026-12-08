@@ -26,6 +26,7 @@
   --text: #e8eaee;
   --text-secondary: #989fab;
   --text-muted: #7e8694;
+  --scroll-thumb: #626b79;
   --accent: #3bb88a;
   --accent-hover: #49c99a;
   --accent-soft: rgba(59, 184, 138, 0.13);
@@ -77,6 +78,7 @@
   --text: #181a1f;
   --text-secondary: #4c5260;
   --text-muted: #5f6674;
+  --scroll-thumb: #878178;
   --accent: #228f68;
   --accent-hover: #1b7d5a;
   --accent-soft: rgba(34, 143, 104, 0.10);
@@ -156,6 +158,20 @@ input:focus-visible,
   color: var(--accent);
   font-weight: 600;
   line-height: 1;
+}
+
+/* Keep the rail and conversation scrollbars native; only tint the thumb. */
+@media (forced-colors: none) and (prefers-contrast: no-preference) {
+  .rail-scroll,
+  .stream {
+    scrollbar-color: var(--scroll-thumb) transparent;
+  }
+
+  /* The property inherits; leave nested scrollers (e.g. code and tables) alone. */
+  .rail-scroll > *,
+  .stream > * {
+    scrollbar-color: auto;
+  }
 }
 
 /* =====================================================================
