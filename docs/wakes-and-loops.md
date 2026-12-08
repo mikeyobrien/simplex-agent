@@ -173,6 +173,12 @@ When multiple trigger conditions are supplied on the same wake (for example, `ru
   - **Worker → Worker:** A worker finishing an exploratory phase writes structured findings to `state_file`, calls `delegate.handoff(...)`, and finishes. The child worker launches immediately (`run_after_ms: 0`) with a fresh empty provider conversation seeded **only** by the compact `HandoffPacket`—zero stale exploration tokens dragged forward.
   - **Foreground → Fresh Session Brief (`target: "main", fresh: true`):** Records a handoff marker in the Assistant session journal and starts a clean foreground turn/session brief seeded from the `HandoffPacket`, keeping prior turns discoverable via `recall()` and `/open`.
 
+#### Review context tiers
+
+- **`fresh` (shipped):** Use `fresh: true` or `delegate.handoff` for multi-phase builds and retries. The next phase starts from the `HandoffPacket` (`goal`, `refs`, `stopCondition`, `stateFile`) without prior turn exploration or public event history in its prompt. Upstream barrier summaries remain available, as does `recall()` where the boundary permits it.
+- **`evidenceOnly` (planned in W11):** For independent review, start fresh and forward only `commit`/`patch`/`artifact` refs from `after` barriers, not the producer’s prose `outcome`. Disable `recall()` and omit ACP `recall_*` MCP tools so the reviewer checks primary artifacts against the spec without first seeing the producer’s conclusions. Pair this tier with a `container` boundary to enforce isolation from host files and session history.
+- **`blinded` (evaluation pattern, not a flag):** Start with `evidenceOnly` and also withhold information that would give away the answer. For example, anonymize speaker identities and labels in an A/B voice audition, or withhold the intended prompt and ask a reviewer to describe what an image actually shows.
+
 ### Mode 5: Soft Budget Alarms (`softDeadlineMs`)
 - **Spec:** Optional `softDeadlineMs` on `delegate.start` / `delegate.wake` / `delegate.loop` (must be `> 0`, and `< max_runtime_ms` when an explicit `max_runtime_ms` cap is set; otherwise unbounded runs accept any positive soft deadline).
 - **Behavior:** While a worker is `running`, `AssistantRunner.runWorkSnapshot` checks elapsed runtime before each subsequent provider step. The first time `elapsed_ms >= softDeadlineMs`:

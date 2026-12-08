@@ -41,6 +41,8 @@ Every delegation separates three concerns (`src/assistant/isolation.zig`):
 2. **Boundary** — `kind`, user-configured `profile`, monotonic `generation`, lifecycle `status` (`unprepared`, `preparing`, `prepared`, `released`), and runtime handle / capabilities / enforcement.
 3. **Result Evidence** — revision- and generation-stamped outcome plus `git_commit`, `patch` (`baseCommit` + SHA-256 digest), or `artifact` (SHA-256 digest) references stored independently of runtime lifetime.
 
+The boundary controls where tools run. For what a reviewer sees, see [review context tiers](wakes-and-loops.md#review-context-tiers).
+
 ### Model-Facing API (`delegate.start`)
 
 ```ts
