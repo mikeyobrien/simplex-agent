@@ -73,6 +73,7 @@ const KnownModelLimits = struct {
 };
 
 const limits_128k_output: ModelLimits = .{ .max_output_tokens = 128_000, .context_window_tokens = 1_000_000 };
+const limits_64k_output_1m_context: ModelLimits = .{ .max_output_tokens = 64_000, .context_window_tokens = 1_000_000 };
 const limits_64k_output: ModelLimits = .{ .max_output_tokens = 64_000, .context_window_tokens = 200_000 };
 const limits_32k_output: ModelLimits = .{ .max_output_tokens = 32_000, .context_window_tokens = 200_000 };
 
@@ -86,9 +87,9 @@ const known_model_limits = [_]KnownModelLimits{
     .{ .base_id = "claude-opus-4-8", .limits = limits_128k_output },
     .{ .base_id = "claude-opus-5", .limits = limits_128k_output },
     .{ .base_id = "claude-opus-5-5", .limits = limits_128k_output },
-    .{ .base_id = "claude-sonnet-4-6", .limits = limits_128k_output },
     .{ .base_id = "claude-sonnet-5", .limits = limits_128k_output },
     .{ .base_id = "claude-sonnet-5-5", .limits = limits_128k_output },
+    .{ .base_id = "claude-sonnet-4-6", .limits = limits_64k_output_1m_context },
     .{ .base_id = "claude-haiku-4-5", .limits = limits_64k_output },
     .{ .base_id = "claude-opus-4-5", .limits = limits_64k_output },
     .{ .base_id = "claude-sonnet-4-5", .limits = limits_64k_output },
@@ -2529,6 +2530,7 @@ test "Converse reports a refused maxTokens by name after one lower retry and nev
 test "converseModelLimits matches region prefixes, ARNs, and versioned ids exactly and ignores unknown models" {
     const known = [_]struct { model: []const u8, max_output: u32, context: u32 }{
         .{ .model = "us.anthropic.claude-fable-5-2", .max_output = 128_000, .context = 1_000_000 },
+        .{ .model = "us.anthropic.claude-sonnet-4-6", .max_output = 64_000, .context = 1_000_000 },
         .{ .model = "eu.anthropic.claude-haiku-4-5-20251001-v1:0", .max_output = 64_000, .context = 200_000 },
         .{ .model = "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-opus-4-5-20251101-v1:0", .max_output = 64_000, .context = 200_000 },
         .{ .model = "anthropic.claude-opus-4-1", .max_output = 32_000, .context = 200_000 },

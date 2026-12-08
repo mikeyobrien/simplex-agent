@@ -42,7 +42,7 @@ To refine a prompt before sending it, press `Ctrl+D` on your draft or type `/dee
 
 - **OpenAI:** Set `OPENAI_API_KEY`. For a local or third-party OpenAI-compatible endpoint, set `SIMPLEX_BASE_URL` and, if needed, `SIMPLEX_API_KEY`. Select the model as `openai/<model-id>`.
 - **Amazon Bedrock:** Set `AWS_REGION` and use your AWS credentials or `AWS_BEARER_TOKEN_BEDROCK`. Select `bedrock/<model-id>`.
-- **Bedrock output limit:** Each Bedrock Converse reply may use up to the model's maximum output: 128000 tokens for Claude Fable 5.x, Opus 4.6 and later, Sonnet 4.6 and later, and Haiku 5.5; 64000 for the Claude 4.5 models; 32000 for Opus 4.1. Other models get 8192. Set `SIMPLEX_BEDROCK_MAX_TOKENS` to use one limit for every model.
+- **Bedrock output limit:** Each Bedrock Converse reply may use up to the model's maximum output: 128000 tokens for Claude Fable 5.x, Opus 4.6 and later, Sonnet 5 and later, and Haiku 5.5; 64000 for Sonnet 4.6 and the Claude 4.5 models; 32000 for Opus 4.1. Other models get 8192. Set `SIMPLEX_BEDROCK_MAX_TOKENS` to use one limit for every model.
   - Simplex does not send a thinking or effort setting to Converse models, so `--effort` has no effect on them.
   - The limit covers the reply text, tool-call arguments, and any reasoning the model does on its own. Some models reason on Converse without being asked and do not return that reasoning. If it uses the whole limit, the reply comes back empty.
   - If input and output together would not fit the model's context window, Simplex lowers the limit for that request, but not below 8192.
