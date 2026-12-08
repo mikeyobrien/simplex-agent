@@ -30,6 +30,7 @@ pub const schema_version: u32 = 3;
 
 const WakePipe = @import("../tui/wake_pipe.zig").WakePipe;
 const wake_types = @import("wake_types.zig");
+const workflow_options = @import("workflow_options.zig");
 pub const WakeTarget = wake_types.WakeTarget;
 pub const AttentionTier = wake_types.AttentionTier;
 pub const WakeAuthority = wake_types.WakeAuthority;
@@ -1440,6 +1441,28 @@ pub const Store = struct {
         const chain_depth = if (parent) |job| job.chain_depth + 1 else 0;
         const reschedule = parent != null and (opts.timer != null or opts.workflow.wake != null or opts.workflow.handoff_packet != null);
         var workflow_input = opts.workflow;
+        if (workflow_input.wake) |*wake| {
+            if (wake.trigger.isRecurring()) {
+                if (parent != null) return error.WorkerRecurringWakeForbidden;
+                if (opts.timer != null) return error.ConflictingWakeTimers;
+                if (wake.trigger.every_ms != null and wake.trigger.cron != null) return error.ConflictingWakeTimers;
+                if (wake.trigger.barrier != null or wake.trigger.watch != null) return error.ConflictingWakeTimers;
+                if (wake.trigger.every_ms) |every_ms| {
+                    _ = try workflow_options.everyInterval(every_ms);
+                    if (wake.trigger.run_after_ms == null) {
+                        wake.trigger.run_after_ms = now_ms +| every_ms;
+                    }
+                }
+                if (wake.trigger.cron) |cron_expr| {
+                    const trimmed = std.mem.trim(u8, cron_expr, " \t\r\n");
+                    const next_ms = try workflow_options.nextCronFireMs(trimmed, now_ms);
+                    wake.trigger.cron = trimmed;
+                    if (wake.trigger.run_after_ms == null) {
+                        wake.trigger.run_after_ms = next_ms;
+                    }
+                }
+            }
+        }
         if (opts.timer) |timer| {
             var wake = workflow_input.wake orelse WakeSpec{};
             if (wake.trigger.run_after_ms != null) return error.ConflictingWakeTimers;
@@ -1594,6 +1617,12 @@ pub const Store = struct {
 
     fn validateWakeTriggerLocked(self: *const Store, wake: WakeSpec) !void {
         const trigger = wake.trigger;
+        if (trigger.isRecurring()) {
+            if (trigger.every_ms != null and trigger.cron != null) return error.ConflictingWakeTimers;
+            if (trigger.barrier != null or trigger.watch != null) return error.ConflictingWakeTimers;
+            if (trigger.every_ms) |every_ms| _ = try workflow_options.everyInterval(every_ms);
+            if (trigger.cron) |cron_expr| _ = try workflow_options.CronSchedule.parse(cron_expr);
+        }
         if (trigger.watch) |watch| {
             if (watch.cmd.len == 0 or std.mem.indexOfScalar(u8, watch.cmd, 0) != null or
                 watch.interval_ms <= 0 or watch.timeout_ms <= 0 or watch.probe_timeout_ms == 0) return error.InvalidWatchProbe;
@@ -1643,7 +1672,10 @@ pub const Store = struct {
         var tick: WakeTick = .{ .now_ms = self.nowMs() };
         if (!self.is_scheduler_owner) return tick;
         defer if (tick.changed) self.bumpVersion();
-        for (self.jobs.items) |*job| {
+        const initial_count = self.jobs.items.len;
+        var idx: usize = 0;
+        while (idx < initial_count) : (idx += 1) {
+            const job = &self.jobs.items[idx];
             if (job.state != .scheduled or !job.authorized) continue;
             if (job.workflow.caps) |caps| if (caps.expires_at_ms) |expiry| {
                 if (expiry <= tick.now_ms) {
@@ -1652,13 +1684,217 @@ pub const Store = struct {
                 }
                 tick.consider(expiry);
             };
-            if (try self.evaluateWakeLocked(job, &tick)) tick.changed = true;
+            if (try self.evaluateWakeLocked(idx, &tick)) tick.changed = true;
         }
         return tick;
     }
 
-    fn evaluateWakeLocked(self: *Store, job: *JobRecord, tick: *WakeTick) !bool {
-        const trigger = job.workflow.wake.?.trigger;
+    fn nextRecurringFireMs(trigger: WakeTrigger, due_ms: i64, now_ms: i64) !i64 {
+        if (due_ms > now_ms) return due_ms;
+        if (trigger.every_ms) |interval| {
+            const elapsed = now_ms -| due_ms;
+            const steps = @divFloor(elapsed, interval) + 1;
+            return due_ms +| (steps *| interval);
+        }
+        if (trigger.cron) |expr| {
+            return workflow_options.nextCronFireMs(expr, now_ms);
+        }
+        return error.InvalidWakeTime;
+    }
+
+    fn hasActiveRecurringChildLocked(self: *const Store, standing: *const JobRecord) bool {
+        const main_target = if (standing.workflow.wake) |wake| wake.target == .main else false;
+        for (self.jobs.items) |*child| {
+            if (!child.authorized) continue;
+            const pid = child.parent_id orelse continue;
+            if (!std.mem.eql(u8, pid, standing.id)) continue;
+            if (child.state.isActive() or (main_target and child.state == .ready)) return true;
+        }
+        return false;
+    }
+
+    fn spawnRecurringChildLocked(self: *Store, parent_idx: usize, now_ms: i64) !usize {
+        const parent = &self.jobs.items[parent_idx];
+        const wake = parent.workflow.wake.?;
+        const numeric_id = self.next_numeric_id;
+        const child_id = try std.fmt.allocPrint(self.allocator, "dlg_{d}", .{numeric_id});
+        errdefer self.allocator.free(child_id);
+
+        const owned_parent_id = try self.allocator.dupe(u8, parent.id);
+        errdefer self.allocator.free(owned_parent_id);
+        const owned_lineage = try self.allocator.dupe(u8, child_id);
+        errdefer self.allocator.free(owned_lineage);
+        const owned_title = try self.allocator.dupe(u8, parent.title);
+        errdefer self.allocator.free(owned_title);
+        const owned_goal = try self.allocator.dupe(u8, parent.goal);
+        errdefer self.allocator.free(owned_goal);
+        const owned_recipient_job = if (parent.recipient_job_id) |r| try self.allocator.dupe(u8, r) else null;
+        errdefer if (owned_recipient_job) |r| self.allocator.free(r);
+        const owned_next = try self.allocator.dupe(u8, parent.next_action);
+        errdefer self.allocator.free(owned_next);
+        const owned_target = if (parent.target) |t| try t.clone(self.allocator) else null;
+        errdefer if (owned_target) |t| t.deinit(self.allocator);
+        const owned_boundary = try isolation.Boundary.init(parent.boundary.spec(), self.allocator);
+        errdefer owned_boundary.deinit(self.allocator);
+        const owned_model = try self.allocator.dupe(u8, parent.model_name);
+        errdefer self.allocator.free(owned_model);
+
+        var packet: HandoffPacket = parent.workflow.handoff_packet orelse .{ .goal = parent.goal };
+        packet.goal = parent.goal;
+        packet.parent_id = parent.id;
+        packet.lineage_root_id = child_id;
+        const merged_context: ?[]u8 = if (parent.last_steer_text.len > 0) blk: {
+            if (packet.context) |ctx| {
+                break :blk try std.fmt.allocPrint(self.allocator, "{s}\n\nStanding wake guidance: {s}", .{ ctx, parent.last_steer_text });
+            }
+            break :blk try std.fmt.allocPrint(self.allocator, "Standing wake guidance: {s}", .{parent.last_steer_text});
+        } else null;
+        defer if (merged_context) |ctx| self.allocator.free(ctx);
+        if (merged_context) |ctx| packet.context = ctx;
+
+        const child_wake: ?WakeSpec = if (wake.target == .main) .{
+            .target = .main,
+            .missed_policy = wake.missed_policy,
+            .trigger = .{
+                .run_after_ms = now_ms,
+                .fresh_context = wake.trigger.fresh_context,
+            },
+        } else null;
+
+        const child_workflow_input: WorkflowSpec = .{
+            .wake = child_wake,
+            .attention = parent.workflow.attention,
+            .authority = .advisory,
+            .handoff_packet = packet,
+            .caps = parent.workflow.caps,
+            .gates = parent.workflow.gates,
+            .max_gate_retries = parent.workflow.max_gate_retries,
+        };
+        const child_workflow = try child_workflow_input.clone(self.allocator);
+        errdefer child_workflow.deinit(self.allocator);
+
+        var rec = JobRecord{
+            .id = child_id,
+            .numeric_id = numeric_id,
+            .parent_id = owned_parent_id,
+            .lineage_root_id = owned_lineage,
+            .chain_depth = parent.chain_depth + 1,
+            .workflow = child_workflow,
+            .reschedules = 0,
+            .iterations = 0,
+            .title = owned_title,
+            .goal = owned_goal,
+            .recipient_kind = parent.recipient_kind,
+            .recipient_job_id = owned_recipient_job,
+            .next_action = owned_next,
+            .state = if (child_wake != null) .scheduled else .queued,
+            .location = parent.location,
+            .target = owned_target,
+            .boundary = owned_boundary,
+            .model_name = owned_model,
+            .reasoning_effort = parent.reasoning_effort,
+            .created_at_ms = now_ms,
+            .updated_at_ms = now_ms,
+            .last_contact_ms = now_ms,
+            .waiting_reason = &.{},
+            .blocker_text = &.{},
+            .last_progress = &.{},
+            .outcome = &.{},
+            .last_steer_text = &.{},
+        };
+        errdefer rec.events.deinit(self.allocator);
+
+        const req_ev = TranscriptEvent{
+            .kind = .request,
+            .timestamp_ms = now_ms,
+            .rev = 0,
+            .text = try self.allocator.dupe(u8, rec.goal),
+        };
+        errdefer self.allocator.free(req_ev.text);
+        try rec.events.append(self.allocator, req_ev);
+
+        try self.jobs.ensureUnusedCapacity(self.allocator, 1);
+        if (rec.state == .scheduled) {
+            try rec.events.ensureUnusedCapacity(self.allocator, 1);
+            const text = try self.allocator.dupe(u8, EventKind.wake_scheduled.label());
+            errdefer self.allocator.free(text);
+            const offset = try self.persistJobCreatedLocked(&rec);
+            rec.events.appendAssumeCapacity(.{ .kind = .wake_scheduled, .timestamp_ms = now_ms, .text = text, .journal_offset = offset });
+        } else {
+            _ = try self.persistJobCreatedLocked(&rec);
+        }
+        const child_idx = self.jobs.items.len;
+        self.jobs.appendAssumeCapacity(rec);
+        self.next_numeric_id += 1;
+        return child_idx;
+    }
+
+    fn fireRecurringWakeLocked(self: *Store, job_idx: usize, now_ms: i64, reason: []const u8) !bool {
+        const wake = self.jobs.items[job_idx].workflow.wake.?;
+        const due_ms = wake.trigger.run_after_ms orelse self.jobs.items[job_idx].created_at_ms;
+        const next_ms = try nextRecurringFireMs(wake.trigger, due_ms, now_ms);
+        const is_main = wake.target == .main;
+        const child_idx = try self.spawnRecurringChildLocked(job_idx, now_ms);
+        if (is_main) {
+            try self.publishWorkflowEventLocked(&self.jobs.items[child_idx], .{ .wake_fired = .{
+                .reason = reason,
+            } }, now_ms, true, null);
+        }
+        const child_id = try self.allocator.dupe(u8, self.jobs.items[child_idx].id);
+        defer self.allocator.free(child_id);
+        try self.publishWorkflowEventLocked(&self.jobs.items[job_idx], .{ .wake_fired = .{
+            .reason = reason,
+            .child_id = child_id,
+            .next_run_after_ms = next_ms,
+        } }, now_ms, true, null);
+        return true;
+    }
+
+    fn evaluateWakeLocked(self: *Store, job_idx: usize, tick: *WakeTick) !bool {
+        const job = &self.jobs.items[job_idx];
+        const wake = job.workflow.wake.?;
+        const trigger = wake.trigger;
+        if (trigger.isRecurring()) {
+            const due_ms = trigger.run_after_ms orelse job.created_at_ms;
+            if (due_ms > tick.now_ms) {
+                tick.consider(due_ms);
+                return false;
+            }
+            if (!try self.checkActiveBudgetLocked(job, tick.now_ms, false)) return true;
+            const overdue_ms = tick.now_ms -| due_ms;
+            if (overdue_ms > missed_wake_grace_ms) {
+                switch (wake.missed_policy) {
+                    .ask => {
+                        try self.publishWorkflowEventLocked(job, .{ .wake_overdue = .{ .overdue_ms = overdue_ms } }, tick.now_ms, true, null);
+                        return true;
+                    },
+                    .drop => {
+                        const next_ms = try nextRecurringFireMs(trigger, due_ms, tick.now_ms);
+                        try self.publishWorkflowEventLocked(job, .{ .wake_disposition = .{
+                            .action = .skip_missed,
+                            .reason = "Missed recurring ticks skipped by policy",
+                            .run_after_ms = next_ms,
+                        } }, tick.now_ms, true, null);
+                        tick.consider(next_ms);
+                        return true;
+                    },
+                    .fire_once => {},
+                }
+            }
+            if (self.hasActiveRecurringChildLocked(job)) {
+                const next_ms = try nextRecurringFireMs(trigger, due_ms, tick.now_ms);
+                try self.publishWorkflowEventLocked(job, .{ .wake_disposition = .{
+                    .action = .skip_overlap,
+                    .reason = "Skipped overlapping tick while prior child is active",
+                    .run_after_ms = next_ms,
+                } }, tick.now_ms, true, null);
+                tick.consider(next_ms);
+                return true;
+            }
+            const fired = try self.fireRecurringWakeLocked(job_idx, tick.now_ms, "Recurring wake due");
+            if (self.jobs.items[job_idx].workflow.wake.?.trigger.run_after_ms) |next_ms| tick.consider(next_ms);
+            return fired;
+        }
         if (trigger.watch) |watch| {
             const deadline = watchDeadline(job, watch);
             if (deadline <= tick.now_ms) return self.fireWatchLocked(job, tick.now_ms, "watch_timeout", null);
@@ -1927,7 +2163,8 @@ pub const Store = struct {
         if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const job = &self.jobs.items[self.findJobIndexLocked(id) orelse return error.DelegationUnavailable];
+        const job_idx = self.findJobIndexLocked(id) orelse return error.DelegationUnavailable;
+        const job = &self.jobs.items[job_idx];
         if (!job.authorized) return error.DelegationUnavailable;
         if (guard) |expected| {
             if (!std.meta.eql(expected, workGuard(job))) return error.StaleWorkTarget;
@@ -1939,6 +2176,21 @@ pub const Store = struct {
         }
         const actions = workActions(job);
         const now_ms = self.nowMs();
+        if (action == .run_now and job.workflow.wake != null and job.workflow.wake.?.trigger.isRecurring()) {
+            if (!actions.run_now) return error.StaleWorkTarget;
+            if (self.hasActiveRecurringChildLocked(job)) return error.RecurringWakeOverlap;
+            if (!try self.checkActiveBudgetLocked(job, now_ms, false)) return error.LineageCapReached;
+            const owned_id = try self.allocator.dupe(u8, job.id);
+            errdefer self.allocator.free(owned_id);
+            _ = try self.fireRecurringWakeLocked(job_idx, now_ms, "Run now by request");
+            self.bumpVersion();
+            const updated = &self.jobs.items[job_idx];
+            return .{
+                .id = owned_id,
+                .state = updated.state,
+                .run_after_ms = updated.workflow.wake.?.trigger.run_after_ms,
+            };
+        }
         const event: WorkflowEvent = switch (action) {
             .run_now => blk: {
                 if (!actions.run_now) return error.StaleWorkTarget;
@@ -1984,7 +2236,7 @@ pub const Store = struct {
                 if (!try self.checkActiveBudgetLocked(job, now_ms, false)) return false;
             },
             .wake_disposition => |value| switch (value.action) {
-                .cap_tripped, .expired => return error.InvalidWakeDisposition,
+                .cap_tripped, .expired, .skip_overlap, .skip_missed => return error.InvalidWakeDisposition,
                 .run_now, .snooze, .drop => if ((!armed and !overdue) or value.cap != null) return false,
             },
             .gate_retry => |retry| {
@@ -2064,10 +2316,15 @@ pub const Store = struct {
         blocker: ?[]u8,
     ) void {
         switch (event) {
-            .wake_fired => {
+            .wake_fired => |fired| {
                 job.clearOverdue(self.allocator);
                 job.rev += 1;
-                self.setJobStateLocked(job, if (job.workflow.wake.?.target == .worker) .queued else .ready, now_ms);
+                if (fired.next_run_after_ms) |next_ms| {
+                    job.workflow.wake.?.trigger.run_after_ms = next_ms;
+                    self.setJobStateLocked(job, .scheduled, now_ms);
+                } else {
+                    self.setJobStateLocked(job, if (job.workflow.wake.?.target == .worker) .queued else .ready, now_ms);
+                }
                 job.announced = false;
             },
             .wake_snoozed => |value| {
@@ -2117,6 +2374,14 @@ pub const Store = struct {
                     self.setJobStateLocked(job, .handled, now_ms);
                     job.handled_at_ms = now_ms;
                     job.settled_failed = true;
+                } else if (value.action == .skip_overlap or value.action == .skip_missed) {
+                    job.rev += 1;
+                    job.clearOverdue(self.allocator);
+                    if (value.run_after_ms) |next_ms| {
+                        job.workflow.wake.?.trigger.run_after_ms = next_ms;
+                    }
+                    self.setJobStateLocked(job, .scheduled, now_ms);
+                    job.announced = false;
                 }
             },
             else => {},
@@ -3798,10 +4063,25 @@ pub const Store = struct {
                 if (wake.trigger.run_after_ms) |due_ms| {
                     const overdue_ms = now_ms -| due_ms;
                     if (overdue_ms > missed_wake_grace_ms) {
-                        switch (wake.missed_policy) {
-                            .ask => try self.publishWorkflowEventLocked(j, .{ .wake_overdue = .{ .overdue_ms = overdue_ms } }, now_ms, true, null),
-                            .drop => try self.publishWorkflowEventLocked(j, .{ .wake_disposition = .{ .action = .drop, .reason = "Missed wake dropped by policy" } }, now_ms, true, null),
-                            .fire_once => continue,
+                        if (wake.trigger.isRecurring()) {
+                            switch (wake.missed_policy) {
+                                .ask => try self.publishWorkflowEventLocked(j, .{ .wake_overdue = .{ .overdue_ms = overdue_ms } }, now_ms, true, null),
+                                .drop => {
+                                    const next_ms = try nextRecurringFireMs(wake.trigger, due_ms, now_ms);
+                                    try self.publishWorkflowEventLocked(j, .{ .wake_disposition = .{
+                                        .action = .skip_missed,
+                                        .reason = "Missed recurring ticks skipped by policy",
+                                        .run_after_ms = next_ms,
+                                    } }, now_ms, true, null);
+                                },
+                                .fire_once => continue,
+                            }
+                        } else {
+                            switch (wake.missed_policy) {
+                                .ask => try self.publishWorkflowEventLocked(j, .{ .wake_overdue = .{ .overdue_ms = overdue_ms } }, now_ms, true, null),
+                                .drop => try self.publishWorkflowEventLocked(j, .{ .wake_disposition = .{ .action = .drop, .reason = "Missed wake dropped by policy" } }, now_ms, true, null),
+                                .fire_once => continue,
+                            }
                         }
                         changed = true;
                     }
@@ -4467,6 +4747,10 @@ pub const Store = struct {
                 defer payload.deinit();
                 if ((kind == .wake_fired or kind == .wake_snoozed or kind == .wake_overdue) and job.workflow.wake == null)
                     return error.CorruptDelegationStore;
+                if (kind == .wake_disposition) {
+                    if ((payload.value.action == .skip_overlap or payload.value.action == .skip_missed) and job.workflow.wake == null)
+                        return error.CorruptDelegationStore;
+                }
                 try self.publishWorkflowEventLocked(job, @unionInit(WorkflowEvent, @tagName(kind), payload.value), timestamp, false, offset);
             },
         }
@@ -6212,4 +6496,246 @@ test "dependency wake firing and legacy wake replay avoid barrier jargon" {
         }
     }
     try std.testing.expect(saw_normalized);
+}
+
+test "standing recurring wake spawns one child per tick, skips overlapping ticks while child is active or needs_you, and cancels cleanly on drop" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+    store.now_ms_override = 1_000;
+
+    const standing = try store.createJob(.{
+        .title = "Periodic health check",
+        .goal = "Check service health",
+        .workflow = .{
+            .wake = .{
+                .missed_policy = .fire_once,
+                .trigger = .{ .every_ms = 60_000 },
+            },
+        },
+    });
+    defer standing.deinit(allocator);
+    try std.testing.expectEqual(JobState.scheduled, standing.state);
+    try std.testing.expectEqual(@as(?i64, 61_000), standing.run_after_ms);
+
+    const early = try store.evaluateWakes();
+    try std.testing.expect(!early.changed);
+    try std.testing.expectEqual(@as(?i64, 61_000), early.next_due_ms);
+
+    store.now_ms_override = 61_000;
+    const tick1 = try store.evaluateWakes();
+    try std.testing.expect(tick1.changed);
+    try std.testing.expectEqual(@as(?i64, 121_000), tick1.next_due_ms);
+
+    const standing_after_1 = (try store.snapshotTranscript(standing.id)).?;
+    defer standing_after_1.deinit(allocator);
+    try std.testing.expectEqual(JobState.scheduled, standing_after_1.state);
+    try std.testing.expectEqual(@as(?i64, 121_000), standing_after_1.workflow.wake.?.trigger.run_after_ms);
+
+    const child1 = (try store.snapshotTranscript("dlg_2")).?;
+    defer child1.deinit(allocator);
+    try std.testing.expectEqual(JobState.queued, child1.state);
+    try std.testing.expectEqualStrings(standing.id, child1.parent_id.?);
+    try std.testing.expectEqual(WakeAuthority.advisory, child1.workflow.authority);
+    try std.testing.expect(child1.workflow.handoff_packet != null);
+
+    store.now_ms_override = 121_000;
+    const tick2 = try store.evaluateWakes();
+    try std.testing.expect(tick2.changed);
+    try std.testing.expectEqual(@as(?i64, 181_000), tick2.next_due_ms);
+    try std.testing.expect((try store.snapshotTranscript("dlg_3")) == null);
+
+    const claimed1 = (try store.claimNextQueued()).?;
+    defer claimed1.deinit(allocator);
+    try std.testing.expectEqualStrings("dlg_2", claimed1.id);
+    _ = try store.applyStepOutcome(claimed1.id, claimed1.rev, .{ .question = "Approve restart?" });
+
+    store.now_ms_override = 181_000;
+    const tick3 = try store.evaluateWakes();
+    try std.testing.expect(tick3.changed);
+    try std.testing.expectEqual(@as(?i64, 241_000), tick3.next_due_ms);
+    try std.testing.expect((try store.snapshotTranscript("dlg_3")) == null);
+    try std.testing.expectError(error.RecurringWakeOverlap, store.controlWake(standing.id, null, .run_now));
+
+    const ans = try store.answer(claimed1.id, "Yes");
+    ans.deinit(allocator);
+    const resumed1 = (try store.claimNextQueued()).?;
+    defer resumed1.deinit(allocator);
+    _ = try store.applyStepOutcome(resumed1.id, resumed1.rev, .{ .finish = "Healthy" });
+
+    store.now_ms_override = 241_000;
+    const tick4 = try store.evaluateWakes();
+    try std.testing.expect(tick4.changed);
+    try std.testing.expectEqual(@as(?i64, 301_000), tick4.next_due_ms);
+    const child2 = (try store.snapshotTranscript("dlg_3")).?;
+    defer child2.deinit(allocator);
+    try std.testing.expectEqual(JobState.queued, child2.state);
+    try std.testing.expectEqualStrings(standing.id, child2.parent_id.?);
+
+    try store.controlWake(standing.id, null, .drop);
+    const dropped = (try store.snapshotTranscript(standing.id)).?;
+    defer dropped.deinit(allocator);
+    try std.testing.expectEqual(JobState.handled, dropped.state);
+
+    store.now_ms_override = 400_000;
+    const after_drop = try store.evaluateWakes();
+    try std.testing.expect(!after_drop.changed);
+    try std.testing.expect((try store.snapshotTranscript("dlg_4")) == null);
+}
+
+test "recurring wakes coalesce missed ticks after simulated sleep via missed_policy without burst catch-up" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const start_ms: i64 = 1_773_136_800_000;
+    {
+        var store = try Store.openWithClock(allocator, io, tmp.dir, start_ms);
+        defer store.deinit();
+        defer store.closeCleanly();
+
+        const fire_once = try store.createJob(.{
+            .title = "Fire once every 1m",
+            .goal = "Sweep cache",
+            .workflow = .{ .wake = .{ .missed_policy = .fire_once, .trigger = .{ .every_ms = 60_000 } } },
+        });
+        defer fire_once.deinit(allocator);
+
+        const drop_missed = try store.createJob(.{
+            .title = "Drop missed every 1m",
+            .goal = "Ephemeral ping",
+            .workflow = .{ .wake = .{ .missed_policy = .drop, .trigger = .{ .every_ms = 60_000 } } },
+        });
+        defer drop_missed.deinit(allocator);
+
+        const ask_missed = try store.createJob(.{
+            .title = "Ask missed every 1m",
+            .goal = "Sensitive check",
+            .workflow = .{ .wake = .{ .missed_policy = .ask, .trigger = .{ .every_ms = 60_000 } } },
+        });
+        defer ask_missed.deinit(allocator);
+
+        const cron_fire_once = try store.createJob(.{
+            .title = "Cron every 5m",
+            .goal = "Cron sweep",
+            .workflow = .{ .wake = .{ .missed_policy = .fire_once, .trigger = .{ .cron = "*/5 * * * *" } } },
+        });
+        defer cron_fire_once.deinit(allocator);
+    }
+
+    const wake_ms: i64 = start_ms + 3_600_000;
+    var reopened = try Store.openWithClock(allocator, io, tmp.dir, wake_ms);
+    defer reopened.deinit();
+    defer reopened.closeCleanly();
+
+    const tr_drop = (try reopened.snapshotTranscript("dlg_2")).?;
+    defer tr_drop.deinit(allocator);
+    try std.testing.expectEqual(JobState.scheduled, tr_drop.state);
+    try std.testing.expect(tr_drop.workflow.wake.?.trigger.run_after_ms.? > wake_ms);
+
+    const tr_ask = (try reopened.snapshotTranscript("dlg_3")).?;
+    defer tr_ask.deinit(allocator);
+    try std.testing.expectEqual(JobState.needs_you, tr_ask.state);
+
+    const tick = try reopened.evaluateWakes();
+    try std.testing.expect(tick.changed);
+    const second_tick = try reopened.evaluateWakes();
+    try std.testing.expect(!second_tick.changed);
+
+    var fire_once_children: usize = 0;
+    var drop_children: usize = 0;
+    var ask_children: usize = 0;
+    var cron_children: usize = 0;
+    for (reopened.jobs.items) |*job| {
+        const pid = job.parent_id orelse continue;
+        if (std.mem.eql(u8, pid, "dlg_1")) fire_once_children += 1;
+        if (std.mem.eql(u8, pid, "dlg_2")) drop_children += 1;
+        if (std.mem.eql(u8, pid, "dlg_3")) ask_children += 1;
+        if (std.mem.eql(u8, pid, "dlg_4")) cron_children += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), fire_once_children);
+    try std.testing.expectEqual(@as(usize, 0), drop_children);
+    try std.testing.expectEqual(@as(usize, 0), ask_children);
+    try std.testing.expectEqual(@as(usize, 1), cron_children);
+
+    const tr_fire_once = (try reopened.snapshotTranscript("dlg_1")).?;
+    defer tr_fire_once.deinit(allocator);
+    try std.testing.expectEqual(JobState.scheduled, tr_fire_once.state);
+    try std.testing.expectEqual(@as(?i64, wake_ms + 60_000), tr_fire_once.workflow.wake.?.trigger.run_after_ms);
+
+    const tr_cron = (try reopened.snapshotTranscript("dlg_4")).?;
+    defer tr_cron.deinit(allocator);
+    try std.testing.expectEqual(JobState.scheduled, tr_cron.state);
+    try std.testing.expect(tr_cron.workflow.wake.?.trigger.run_after_ms.? > wake_ms);
+
+    const resumed = try reopened.controlWakeUpdate("dlg_3", null, .run_now, null);
+    defer allocator.free(resumed.id);
+    try std.testing.expectEqual(JobState.scheduled, resumed.state);
+    try std.testing.expect(resumed.run_after_ms.? > wake_ms);
+}
+
+test "Store rejects recurring wakes from background child lineage and replays legacy and recurring delegations.jsonl cleanly" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const legacy_json =
+        "{\"schema\":3,\"record\":\"wake_scheduled\",\"id\":\"dlg_1\",\"numeric_id\":1,\"parent_id\":null,\"lineage_root_id\":\"dlg_1\",\"chain_depth\":0,\"workflow\":{\"wake\":{\"trigger\":{\"run_after_ms\":50000,\"barrier\":null,\"watch\":null,\"fresh_context\":false},\"target\":\"worker\",\"missed_policy\":\"ask\"},\"attention\":\"ambient\",\"authority\":\"advisory\",\"handoff_packet\":{\"goal\":\"Legacy timer\",\"context\":null,\"refs\":[],\"stop_condition\":\"\",\"state_file\":null,\"parent_id\":null,\"lineage_root_id\":\"dlg_1\",\"origin_session_id\":null,\"origin_event_offset\":null},\"caps\":null,\"gates\":[],\"max_gate_retries\":3},\"reschedules\":0,\"iterations\":0,\"title\":\"Legacy timer\",\"goal\":\"Legacy timer\",\"recipient_kind\":\"main_thread\",\"recipient_job_id\":null,\"next_action\":\"Report\",\"location\":\"local\",\"target\":null,\"boundary\":{\"kind\":\"shared\",\"profile\":null},\"model_name\":\"\",\"reasoning_effort\":null,\"created_at_ms\":1000}";
+    const framed = try record_codec.frameJsonObject(allocator, legacy_json);
+    defer allocator.free(framed.line);
+    try tmp.dir.writeFile(io, .{ .sub_path = store_file_name, .data = framed.line });
+
+    {
+        var store = try Store.openWithClock(allocator, io, tmp.dir, 10_000);
+        defer store.deinit();
+        defer store.closeCleanly();
+
+        const legacy = (try store.snapshotTranscript("dlg_1")).?;
+        defer legacy.deinit(allocator);
+        try std.testing.expectEqual(JobState.scheduled, legacy.state);
+        try std.testing.expect(legacy.workflow.wake.?.trigger.every_ms == null);
+        try std.testing.expect(legacy.workflow.wake.?.trigger.cron == null);
+
+        const parent = try store.createJob(.{ .goal = "Parent worker" });
+        defer parent.deinit(allocator);
+        try std.testing.expectError(error.WorkerRecurringWakeForbidden, store.createJob(.{
+            .goal = "Illegal worker interval",
+            .parent_id = parent.id,
+            .workflow = .{ .wake = .{ .trigger = .{ .every_ms = 60_000 } } },
+        }));
+        try std.testing.expectError(error.WorkerRecurringWakeForbidden, store.createJob(.{
+            .goal = "Illegal worker cron",
+            .parent_id = parent.id,
+            .workflow = .{ .wake = .{ .trigger = .{ .cron = "*/5 * * * *" } } },
+        }));
+
+        const recurring = try store.createJob(.{
+            .title = "Standing cron",
+            .goal = "Audit metrics",
+            .workflow = .{ .wake = .{ .missed_policy = .fire_once, .trigger = .{ .every_ms = 60_000 } } },
+        });
+        defer recurring.deinit(allocator);
+        store.now_ms_override = 70_000;
+        _ = try store.evaluateWakes();
+        store.now_ms_override = 130_000;
+        _ = try store.evaluateWakes();
+    }
+
+    var replayed = try Store.openWithClock(allocator, io, tmp.dir, 130_000);
+    defer replayed.deinit();
+    defer replayed.closeCleanly();
+
+    const standing = (try replayed.snapshotTranscript("dlg_3")).?;
+    defer standing.deinit(allocator);
+    try std.testing.expectEqual(JobState.scheduled, standing.state);
+    try std.testing.expectEqual(@as(?i64, 60_000), standing.workflow.wake.?.trigger.every_ms);
+    try std.testing.expectEqual(@as(?i64, 190_000), standing.workflow.wake.?.trigger.run_after_ms);
+
+    const spawned = (try replayed.snapshotTranscript("dlg_4")).?;
+    defer spawned.deinit(allocator);
+    try std.testing.expectEqualStrings("dlg_3", spawned.parent_id.?);
+    try std.testing.expectEqual(JobState.queued, spawned.state);
 }

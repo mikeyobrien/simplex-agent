@@ -1326,6 +1326,7 @@ pub fn entryStatusLabel(entry: store_mod.WorkEntry) []const u8 {
         if (entry.workflow.wake) |wake| {
             if (wake.trigger.watch != null) return "Watching";
             if (wake.trigger.barrier != null) return "Waiting";
+            if (wake.trigger.isRecurring()) return "Recurring";
         }
         return "Scheduled";
     }
@@ -1358,6 +1359,7 @@ fn entryGlyphAndAccent(entry: store_mod.WorkEntry) struct { glyph: []const u8, a
         if (entry.workflow.wake) |wake| {
             if (wake.trigger.watch != null) return .{ .glyph = "◎", .accent = pal.keyword };
             if (wake.trigger.barrier != null) return .{ .glyph = "⫘", .accent = pal.keyword };
+            if (wake.trigger.isRecurring()) return .{ .glyph = "↻", .accent = pal.keyword };
         }
         return .{ .glyph = "◷", .accent = pal.keyword };
     }
@@ -4617,4 +4619,47 @@ test "Work v2 keeps indented diff lines and repo-relative paths literal under Co
         try std.testing.expect(saw_diff_del);
         try std.testing.expect(!saw_bulletized_diff);
     }
+}
+
+test "work lenses display recurring wakes with Recurring status, cycle glyph, and schedule subtitle" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+    store.now_ms_override = 1_773_136_800_000;
+
+    const every_wake = try store.createJob(.{
+        .title = "Health sweep",
+        .goal = "Sweep health",
+        .workflow = .{ .wake = .{ .trigger = .{ .every_ms = 300_000 } } },
+    });
+    defer every_wake.deinit(allocator);
+
+    const cron_wake = try store.createJob(.{
+        .title = "Weekday report",
+        .goal = "Compile report",
+        .workflow = .{ .wake = .{ .trigger = .{ .cron = "0 9 * * 1-5" } } },
+    });
+    defer cron_wake.deinit(allocator);
+
+    var proj = try store.workProjection();
+    defer proj.deinit();
+    var wl = WorkListState{ .tab = .now };
+    defer wl.deinit(allocator);
+    const overlay = try renderWorkLenses(allocator, proj, &wl, &.{}, 30, 110, false, false, .{}, .codeshape);
+    defer overlay.deinit(allocator);
+
+    var saw_recurring = false;
+    var saw_cycle = false;
+    var saw_every = false;
+    for (overlay.rows) |row| {
+        const plain = try codeshape.stripAnsi(allocator, row);
+        defer allocator.free(plain);
+        if (std.mem.indexOf(u8, plain, "Recurring") != null) saw_recurring = true;
+        if (std.mem.indexOf(u8, plain, "↻") != null) saw_cycle = true;
+        if (std.mem.indexOf(u8, plain, "Every 5m 0s") != null) saw_every = true;
+    }
+    try std.testing.expect(saw_recurring);
+    try std.testing.expect(saw_cycle);
+    try std.testing.expect(saw_every);
 }

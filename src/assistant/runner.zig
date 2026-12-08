@@ -62,7 +62,7 @@ pub const foreground_system_prompt =
     "- Pass structured handoff context with `packet: { refs?, stopCondition?, stateFile? }` (pinned file/commit refs, explicit stop condition, and durable state file path).\n" ++
     "- Set `attention: 'ambient' | 'interrupting'` (default `'ambient'`): `'ambient'` settles quietly when done; `'interrupting'` alerts the user when ready or needing attention.\n\n" ++
     "## Controlling, scheduling & reporting\n" ++
-    "- Control work in `codemode`: `delegate.list()`, `delegate.open(id)`, `delegate.steer(id, instruction)`, `delegate.done(id)` (for `contact_lost`, `failed`, or `paused`), `delegate.cancel(id)`, `delegate.status()`, `delegate.wake({ goal, inMs, at, after, when })`, `delegate.wakeNow(id)`, `delegate.snooze(id, inMs)`, `delegate.handoff({ goal, refs, stopCondition, stateFile })`.\n" ++
+    "- Control work in `codemode`: `delegate.list()`, `delegate.open(id)`, `delegate.steer(id, instruction)`, `delegate.done(id)` (for `contact_lost`, `failed`, or `paused`), `delegate.cancel(id)`, `delegate.status()`, `delegate.wake({ goal, inMs, at, everyMs, cron, after, when })`, `delegate.wakeNow(id)`, `delegate.snooze(id, inMs)`, `delegate.handoff({ goal, refs, stopCondition, stateFile })`.\n" ++
     "- Report `delegation_ready` results in your final response with their exact `[[delegation:<id>]]` token (ready items clear only after that report is displayed). Report `delegation_failed` without hiding it. Use `delegate.steer(id, instruction)` for rework; if a user steer is ambiguous across multiple active delegations, ask which one they mean.\n" ++
     "- **Top-N escalation norm:** surface only the top 1–3 decisions, blockers, or risks that need the user's attention (with exact `[[delegation:<id>]]` citations and concrete evidence) instead of verbose intermediate logs or step-by-step worker chatter.\n" ++
     "- Cite delegations in prose with exact `[[delegation:<id>]]` tokens (never inside code spans when linking; never fabricate IDs).\n" ++
@@ -2421,7 +2421,7 @@ fn parseWakeOptions(arena: Allocator, obj: std.json.ObjectMap, handoff: bool, so
     try workflow_options.checkKeys(obj, if (handoff)
         &(common ++ [_][]const u8{ "refs", "stopCondition", "stateFile" })
     else
-        &(common ++ [_][]const u8{ "inMs", "at", "after", "mode", "onDependencyFailed", "when", "fresh", "missedPolicy" }));
+        &(common ++ [_][]const u8{ "inMs", "at", "everyMs", "cron", "after", "mode", "onDependencyFailed", "when", "fresh", "missedPolicy" }));
     const goal = try workflow_options.field([]const u8, arena, obj, "goal") orelse return error.InvalidWorkflowOptions;
     if (!workflow_options.nonempty(goal)) return error.InvalidWorkflowOptions;
     var opts: store_mod.CreateJobOptions = .{
@@ -2457,11 +2457,28 @@ fn parseWakeOptions(arena: Allocator, obj: std.json.ObjectMap, handoff: bool, so
     if (obj.get("when")) |value| wake.trigger.watch = try workflow_options.watch(arena, value);
     const relative = try workflow_options.field(i64, arena, obj, "inMs");
     const absolute = obj.get("at");
-    if (relative != null and absolute != null) return error.ConflictingWakeTimers;
+    const every_ms = try workflow_options.field(i64, arena, obj, "everyMs");
+    const cron_expr = try workflow_options.field([]const u8, arena, obj, "cron");
+    const recurring = every_ms != null or cron_expr != null;
+    if (recurring and source != null) return error.WorkerRecurringWakeForbidden;
+    const schedule_count: usize = @as(usize, @intFromBool(relative != null)) +
+        @as(usize, @intFromBool(absolute != null)) +
+        @as(usize, @intFromBool(every_ms != null)) +
+        @as(usize, @intFromBool(cron_expr != null));
+    if (schedule_count > 1) return error.ConflictingWakeTimers;
+    if (recurring and (wake.trigger.barrier != null or wake.trigger.watch != null)) return error.ConflictingWakeTimers;
     if (handoff or relative != null) {
         wake.trigger.run_after_ms = now_ms +| try workflow_options.delay(relative orelse 0);
     } else if (absolute) |value| {
         wake.trigger.run_after_ms = try workflow_options.absoluteTime(value);
+    } else if (every_ms) |interval| {
+        const valid = try workflow_options.everyInterval(interval);
+        wake.trigger.every_ms = valid;
+        wake.trigger.run_after_ms = now_ms +| valid;
+    } else if (cron_expr) |raw_cron| {
+        const trimmed = std.mem.trim(u8, raw_cron, " \t\r\n");
+        wake.trigger.run_after_ms = try workflow_options.nextCronFireMs(trimmed, now_ms);
+        wake.trigger.cron = trimmed;
     } else if (wake.trigger.barrier == null and wake.trigger.watch == null) {
         return error.MissingWakeTrigger;
     }
@@ -2505,6 +2522,9 @@ fn delegateError(allocator: Allocator, message: []const u8, type_error: bool) Al
 
 fn optionError(allocator: Allocator, method: []const u8, err: anyerror) Allocator.Error!DelegationCallResult {
     if (err == error.OutOfMemory) return error.OutOfMemory;
+    if (err == error.WorkerRecurringWakeForbidden) {
+        return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "delegate.{s}: Recurring wakes (everyMs/cron) can only be created from direct foreground user turns, not background workers", .{method}), .is_type_error = true } };
+    }
     return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "Invalid delegate.{s} options: {s}", .{ method, @errorName(err) }), .is_type_error = true } };
 }
 
@@ -2513,6 +2533,9 @@ fn workflowError(allocator: Allocator, method: []const u8, err: anyerror) Alloca
     const message = AssistantRunner.workerSelectionError(err) orelse switch (err) {
         error.StaleWorkTarget => "Only armed or overdue wakes support this action",
         error.WakeOwnerMismatch => "A worker can only control wakes it scheduled",
+        error.WorkerRecurringWakeForbidden => "Recurring wakes (everyMs/cron) can only be created from direct foreground user turns, not background workers",
+        error.RecurringWakeOverlap => "A prior child delegation for this recurring wake is still active or needs attention",
+        error.InvalidCronExpression => "Invalid 5-field cron expression",
         error.ContainerBaseUnavailable => "container isolation requires a Git repository with at least one commit",
         error.WorktreeBaseUnavailable => "worktree isolation requires a Git repository with at least one commit; omit isolation (or use 'shared') for non-Git directories, or pass place/cwd pointing to a Git repo",
         else => delegationErrorName(err),
@@ -2525,6 +2548,7 @@ fn unavailableBoundaryMessage(allocator: Allocator, spec: store_mod.isolation.Bo
 }
 
 test {
+    std.testing.refAllDecls(workflow_options);
     std.testing.refAllDecls(control_socket_mod);
     std.testing.refAllDecls(daemon_hub_mod);
     std.testing.refAllDecls(worker_context);
@@ -5510,4 +5534,59 @@ test "foreground_system_prompt advertises gates, maxGateRetries, packet, attenti
     try std.testing.expect(std.mem.indexOf(u8, foreground_system_prompt, "attention: 'ambient' | 'interrupting'") != null);
     try std.testing.expect(std.mem.indexOf(u8, foreground_system_prompt, "Top-N escalation norm") != null);
     try std.testing.expect(std.mem.indexOf(u8, foreground_system_prompt, "decisions, blockers, or risks") != null);
+}
+
+test "foreground delegate.wake creates everyMs and cron wakes while background workers are rejected" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .workspace = tmp.dir });
+    defer runner.deinit();
+    runner.store.now_ms_override = 1_773_136_800_000;
+
+    try runWorkflowJs(runner.foregroundBridge(),
+        \\function reject(opts) {
+        \\  try { delegate.wake({goal: 'invalid', ...opts}); } catch (e) { if (e instanceof TypeError) return; throw e; }
+        \\  throw Error('accepted invalid recurring wake: ' + JSON.stringify(opts));
+        \\}
+        \\for (const opts of [
+        \\  {everyMs: 1000},
+        \\  {everyMs: 60000, inMs: 5000},
+        \\  {everyMs: 60000, cron: '* * * * *'},
+        \\  {cron: '0 0 31 2 *'},
+        \\  {cron: 'not a cron'},
+        \\  {everyMs: 60000, after: ['dlg_1']},
+        \\]) reject(opts);
+        \\const ev = delegate.wake({goal: 'Check queues', everyMs: 60000, missedPolicy: 'fire_once'});
+        \\if (ev.state !== 'scheduled' || ev.run_after_ms !== 1773136860000) throw Error('bad everyMs receipt: ' + JSON.stringify(ev));
+        \\const cr = delegate.wake({goal: 'Weekday digest', cron: '0 9 * * 1-5'});
+        \\if (cr.state !== 'scheduled' || !(cr.run_after_ms > 1773136800000)) throw Error('bad cron receipt: ' + JSON.stringify(cr));
+    );
+
+    const worker_ref = try runner.createForegroundJob(.{ .goal = "Background worker" });
+    defer worker_ref.deinit(allocator);
+    const snap = (try runner.store.claimNextQueued()).?;
+    defer snap.deinit(allocator);
+
+    var state = WorkerActionState.init(&runner, snap);
+    defer state.deinit();
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    const res = try codemode_mod.execute(allocator, io,
+        \\let everyRejected = false;
+        \\try { delegate.wake({goal: 'sneak every', everyMs: 60000}); } catch (e) { everyRejected = /foreground user turns/.test(e.message); }
+        \\if (!everyRejected) throw Error('worker everyMs was not rejected');
+        \\let cronRejected = false;
+        \\try { delegate.wake({goal: 'sneak cron', cron: '*/5 * * * *'}); } catch (e) { cronRejected = /foreground user turns/.test(e.message); }
+        \\if (!cronRejected) throw Error('worker cron was not rejected');
+        \\const ok = delegate.wake({goal: 'legit one-shot', inMs: 10000});
+        \\if (ok.state !== 'scheduled') throw Error('worker one-shot wake should still succeed');
+    , .{
+        .cancelled = &cancelled,
+        .delegation = state.bridge(),
+    });
+    defer res.deinit(allocator);
+    try std.testing.expect(!res.failed);
 }
