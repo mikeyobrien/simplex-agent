@@ -51,6 +51,17 @@ const PendingSubmission = struct {
     }
 };
 
+pub const FailedSubmission = struct {
+    text: []u8,
+    reason: []u8,
+    entry_index: ?usize = null,
+
+    pub fn deinit(self: FailedSubmission, allocator: Allocator) void {
+        allocator.free(self.text);
+        allocator.free(self.reason);
+    }
+};
+
 pub const SpawnDaemonOptions = struct {
     executable: []const u8,
     assistant_dir_path: []const u8,
@@ -99,6 +110,7 @@ pub const AttachClient = struct {
     hub_entry_map: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     next_submission_seq: u64 = 1,
     pending_submissions: std.ArrayList(PendingSubmission) = .empty,
+    failed_submissions: std.ArrayList(FailedSubmission) = .empty,
     observer_store: ?*store_mod.Store = null,
 
     fn nowMs(self: *const AttachClient) i64 {
@@ -142,6 +154,8 @@ pub const AttachClient = struct {
             self.hub_entry_map.deinit(allocator);
             for (self.pending_submissions.items) |p| p.deinit(allocator);
             self.pending_submissions.deinit(allocator);
+            for (self.failed_submissions.items) |f| f.deinit(allocator);
+            self.failed_submissions.deinit(allocator);
         }
 
         const first_line = try self.sub.nextEvent(control_socket_mod.client_timeout_ms);
@@ -193,6 +207,8 @@ pub const AttachClient = struct {
         self.hub_entry_map.deinit(self.allocator);
         for (self.pending_submissions.items) |p| p.deinit(self.allocator);
         self.pending_submissions.deinit(self.allocator);
+        for (self.failed_submissions.items) |f| f.deinit(self.allocator);
+        self.failed_submissions.deinit(self.allocator);
     }
 
     pub fn wakeFd(self: *const AttachClient) ?std.posix.fd_t {
@@ -215,6 +231,14 @@ pub const AttachClient = struct {
 
     pub fn pendingSubmissionCount(self: *const AttachClient) usize {
         return self.pending_submissions.items.len;
+    }
+
+    pub fn failedSubmissionCount(self: *const AttachClient) usize {
+        return self.failed_submissions.items.len;
+    }
+
+    pub fn failedSubmissions(self: *const AttachClient) []const FailedSubmission {
+        return self.failed_submissions.items;
     }
 
     pub fn workActionBridge(self: *AttachClient) app_mod.WorkActionBridge {
@@ -300,6 +324,10 @@ pub const AttachClient = struct {
     }
 
     pub fn sendSubmit(self: *AttachClient, app: *App, text: []const u8) !void {
+        return self.sendSubmitInternal(app, text, true);
+    }
+
+    fn sendSubmitInternal(self: *AttachClient, app: *App, text: []const u8, clear_composer: bool) !void {
         try control_socket_mod.validateSubmitText(text);
         if (self.connection_state == .disconnected) return error.AssistantUnavailable;
 
@@ -323,11 +351,13 @@ pub const AttachClient = struct {
         try self.pending_submissions.ensureUnusedCapacity(self.allocator, 1);
 
         self.next_submission_seq += 1;
-        app.clearPending();
-        self.last_synced_composer_rev = app.composer.revision;
-        self.draft_dirty = false;
-        self.last_sent_text.clearRetainingCapacity();
-        self.last_sent_cursor = 0;
+        if (clear_composer) {
+            app.clearPending();
+            self.last_synced_composer_rev = app.composer.revision;
+            self.draft_dirty = false;
+            self.last_sent_text.clearRetainingCapacity();
+            self.last_sent_cursor = 0;
+        }
 
         const entry_idx = try app.appendPendingUserEntry(text);
         self.pending_submissions.appendAssumeCapacity(.{
@@ -352,6 +382,91 @@ pub const AttachClient = struct {
             self.allocator.free(encoded);
             encoded_owned = false;
         }
+    }
+
+    pub fn reconnectNow(self: *AttachClient, app: *App) !void {
+        if (self.connection_state == .connected) return;
+        const now_ms = self.nowMs();
+        self.sub.close();
+        self.connected = false;
+        self.awaiting_reconnect_snapshot = false;
+
+        const new_sub = Subscription.connectNonBlocking(
+            self.allocator,
+            self.io,
+            self.socket_path,
+            self.client_id,
+        ) catch {
+            if (self.max_reconnect_attempts > 0) {
+                self.connection_state = .reconnecting;
+                self.reconnect_attempts = 0;
+                self.next_reconnect_at_ms = now_ms + self.reconnect_initial_backoff_ms;
+                _ = app.setDisconnected(false);
+                _ = app.setReconnecting(true);
+                return;
+            }
+            self.connection_state = .disconnected;
+            _ = app.setReconnecting(false);
+            _ = app.setDisconnected(true);
+            return error.AssistantUnavailable;
+        };
+
+        self.sub = new_sub;
+        self.connection_state = .reconnecting;
+        self.reconnect_attempts = 0;
+        self.awaiting_reconnect_snapshot = true;
+        self.reconnect_handshake_deadline_ms = now_ms + self.reconnect_handshake_timeout_ms;
+        _ = app.setDisconnected(false);
+        _ = app.setReconnecting(true);
+    }
+
+    pub fn retryFailedSubmission(self: *AttachClient, app: *App, failed_idx: usize) !void {
+        if (failed_idx >= self.failed_submissions.items.len) return;
+        if (self.connection_state == .disconnected) {
+            try self.reconnectNow(app);
+        }
+        const failed = self.failed_submissions.orderedRemove(failed_idx);
+        defer failed.deinit(self.allocator);
+        if (failed.entry_index) |entry_idx| {
+            self.removeLocalEntry(app, entry_idx);
+        }
+        const failed_before = self.failed_submissions.items.len;
+        self.sendSubmitInternal(app, failed.text, false) catch |err| {
+            if (self.failed_submissions.items.len == failed_before) {
+                self.retainFailedSubmission(app, null, failed.text, failed.reason) catch {};
+            }
+            return err;
+        };
+    }
+
+    pub fn retryFailedSubmissions(self: *AttachClient, app: *App) !usize {
+        if (self.failed_submissions.items.len == 0) return 0;
+        if (self.connection_state == .disconnected) {
+            try self.reconnectNow(app);
+        }
+        var retried: usize = 0;
+        const count = self.failed_submissions.items.len;
+        while (retried < count and self.failed_submissions.items.len > 0) : (retried += 1) {
+            try self.retryFailedSubmission(app, 0);
+        }
+        return retried;
+    }
+
+    pub fn loadFailedIntoComposer(self: *AttachClient, app: *App, failed_idx: usize) !bool {
+        if (failed_idx >= self.failed_submissions.items.len) return false;
+        if (!app.composer.isEmpty()) return false;
+        const failed = self.failed_submissions.orderedRemove(failed_idx);
+        defer failed.deinit(self.allocator);
+        if (failed.entry_index) |entry_idx| {
+            self.removeLocalEntry(app, entry_idx);
+        }
+        app.setComposerDraftAndCursor(failed.text, failed.text.len);
+        self.last_synced_composer_rev = app.composer.revision;
+        self.draft_dirty = self.connection_state == .connected;
+        if (self.draft_dirty) {
+            self.draft_dirty_since_ms = self.nowMs();
+        }
+        return true;
     }
 
     fn encodeSubmitFrame(
@@ -451,6 +566,7 @@ pub const AttachClient = struct {
             self.connection_state = .disconnected;
             if (app_opt) |app| {
                 _ = app.setReconnecting(false);
+                _ = app.setDisconnected(true);
                 self.recoverPendingOnPermanentDisconnect(app);
             }
             return;
@@ -465,6 +581,7 @@ pub const AttachClient = struct {
                     self.draft_dirty = true;
                     self.draft_dirty_since_ms = now_ms;
                 }
+                _ = app.setDisconnected(false);
                 _ = app.setReconnecting(true);
             }
             return;
@@ -475,6 +592,7 @@ pub const AttachClient = struct {
             self.connection_state = .disconnected;
             if (app_opt) |app| {
                 _ = app.setReconnecting(false);
+                _ = app.setDisconnected(true);
                 self.recoverPendingOnPermanentDisconnect(app);
             }
             return;
@@ -486,16 +604,44 @@ pub const AttachClient = struct {
         self.next_reconnect_at_ms = now_ms + backoff;
     }
 
+    fn retainFailedSubmission(
+        self: *AttachClient,
+        app: *App,
+        existing_entry_idx: ?usize,
+        text: []const u8,
+        reason: []const u8,
+    ) Allocator.Error!void {
+        const text_copy = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(text_copy);
+        const reason_copy = try self.allocator.dupe(u8, reason);
+        errdefer self.allocator.free(reason_copy);
+        try self.failed_submissions.ensureUnusedCapacity(self.allocator, 1);
+
+        const final_idx: usize = if (existing_entry_idx) |idx| blk: {
+            if (idx < app.entries.items.len) {
+                try app.markEntryFailed(idx, reason);
+                break :blk idx;
+            }
+            break :blk try app.appendFailedUserEntry(text, reason);
+        } else try app.appendFailedUserEntry(text, reason);
+
+        self.failed_submissions.appendAssumeCapacity(.{
+            .text = text_copy,
+            .reason = reason_copy,
+            .entry_index = final_idx,
+        });
+    }
+
     fn recoverPendingOnPermanentDisconnect(self: *AttachClient, app: *App) void {
+        const disconnect_reason = "Assistant daemon disconnected.";
         while (self.pending_submissions.items.len > 0) {
             const pending = self.pending_submissions.orderedRemove(0);
             defer pending.deinit(self.allocator);
-            if (pending.entry_index) |idx| {
-                self.removeLocalEntry(app, idx);
-            }
-            if (app.composer.isEmpty()) {
-                app.setComposerDraftAndCursor(pending.text, pending.text.len);
-            }
+            self.retainFailedSubmission(app, pending.entry_index, pending.text, disconnect_reason) catch {
+                if (pending.entry_index) |idx| {
+                    app.setEntryQueued(idx, false);
+                }
+            };
         }
     }
 
@@ -504,6 +650,18 @@ pub const AttachClient = struct {
         _ = app.setReconnecting(true);
 
         if (self.sub.socketFd() != null) {
+            if (self.sub.isConnecting()) {
+                const ready = self.sub.checkConnectNonBlocking() catch {
+                    self.beginReconnect(app, now_ms);
+                    return;
+                };
+                if (!ready) {
+                    if (now_ms >= self.reconnect_handshake_deadline_ms) {
+                        self.beginReconnect(app, now_ms);
+                    }
+                    return;
+                }
+            }
             if (now_ms >= self.reconnect_handshake_deadline_ms) {
                 self.beginReconnect(app, now_ms);
             }
@@ -529,6 +687,12 @@ pub const AttachClient = struct {
     pub fn pollEvents(self: *AttachClient, app: *App) !PollResult {
         var result = PollResult{};
         if (self.connection_state == .disconnected) {
+            _ = app.setReconnecting(false);
+            if (app.setDisconnected(true)) result.dirty = true;
+            if (self.pending_submissions.items.len > 0) {
+                self.recoverPendingOnPermanentDisconnect(app);
+                result.dirty = true;
+            }
             result.disconnected = true;
             return result;
         }
@@ -602,6 +766,7 @@ pub const AttachClient = struct {
             self.connected = true;
             self.reconnect_attempts = 0;
             _ = app.setReconnecting(false);
+            _ = app.setDisconnected(false);
             try self.applySnapshot(app, obj, was_reconnect);
             if (was_reconnect) {
                 try self.resendUnconfirmedSubmissions(app);
@@ -629,6 +794,7 @@ pub const AttachClient = struct {
             self.resetStreamingState();
             self.hub_entry_map.clearRetainingCapacity();
             for (self.pending_submissions.items) |*p| p.entry_index = null;
+            for (self.failed_submissions.items) |*f| f.entry_index = null;
             app.clearTranscript();
             result.dirty = true;
         } else if (std.mem.eql(u8, event_type, "stream_delta")) {
@@ -713,23 +879,29 @@ pub const AttachClient = struct {
             (if (sid == null and self.pending_submissions.items.len > 0) @as(?usize, 0) else null);
 
         var restored = false;
+        var kept_failed_row = false;
         if (match_idx) |idx| {
             const pending = self.pending_submissions.orderedRemove(idx);
             defer pending.deinit(self.allocator);
 
-            if (pending.entry_index) |entry_idx| {
-                self.removeLocalEntry(app, entry_idx);
-            }
             if (app.composer.isEmpty()) {
+                if (pending.entry_index) |entry_idx| {
+                    self.removeLocalEntry(app, entry_idx);
+                }
                 app.setComposerDraftAndCursor(pending.text, pending.text.len);
                 self.last_synced_composer_rev = app.composer.revision;
                 self.draft_dirty = false;
                 restored = true;
+            } else {
+                try self.retainFailedSubmission(app, pending.entry_index, pending.text, reason);
+                kept_failed_row = true;
             }
         }
 
         const notice = if (restored)
             try std.fmt.allocPrint(self.allocator, "Message not sent: {s} Restored to composer.", .{reason})
+        else if (kept_failed_row)
+            try std.fmt.allocPrint(self.allocator, "Message not sent: {s} Kept in transcript (/retry to resend, /retry edit to edit).", .{reason})
         else
             try std.fmt.allocPrint(self.allocator, "Message not sent: {s}", .{reason});
         defer self.allocator.free(notice);
@@ -783,6 +955,15 @@ pub const AttachClient = struct {
                 }
             }
         }
+        for (self.failed_submissions.items) |*f| {
+            if (f.entry_index) |fidx| {
+                if (fidx == idx) {
+                    f.entry_index = null;
+                } else if (fidx > idx) {
+                    f.entry_index = fidx - 1;
+                }
+            }
+        }
         var stale_hub_id: ?u64 = null;
         var it = self.hub_entry_map.iterator();
         while (it.next()) |kv| {
@@ -829,6 +1010,7 @@ pub const AttachClient = struct {
             self.resetStreamingState();
             self.hub_entry_map.clearRetainingCapacity();
             for (self.pending_submissions.items) |*p| p.entry_index = null;
+            for (self.failed_submissions.items) |*f| f.entry_index = null;
             app.clearTranscript();
         }
 
@@ -860,6 +1042,11 @@ pub const AttachClient = struct {
         }
 
         if (!can_merge) {
+            for (self.failed_submissions.items) |*failed| {
+                if (failed.entry_index == null) {
+                    failed.entry_index = try app.appendFailedUserEntry(failed.text, failed.reason);
+                }
+            }
             for (self.pending_submissions.items) |*pending| {
                 if (pending.entry_index == null) {
                     pending.entry_index = try app.appendPendingUserEntry(pending.text);
@@ -2529,4 +2716,171 @@ test "attach client bounds inbound drain per poll and keeps draft updates non-bl
     }
     try std.testing.expect(!client.wantsWrite());
     try std.testing.expect(std.mem.indexOf(u8, received.items, "final coalesced draft") != null);
+}
+
+test "submit nack while composer has a new draft preserves draft B and retains rejected prompt A as a visible retryable row" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ControllableSubmit = struct {
+        accept: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.accept.load(.acquire);
+        }
+    };
+    var cb: ControllableSubmit = .{};
+
+    var runner = (try @import("runner.zig").AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    runner.setDaemonCallbacks(.{
+        .ctx = &cb,
+        .on_submit = ControllableSubmit.onSubmit,
+    });
+    const sock_path = runner.controlSocketPath().?;
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAttachedDaemonMode(true);
+
+    var client = try AttachClient.connectAndApply(allocator, io, sock_path, "pane-nack-draft-b", &app, null);
+    defer client.deinit();
+
+    try client.sendSubmit(&app, "prompt A needs retry");
+    try std.testing.expectEqual(@as(usize, 1), client.pendingSubmissionCount());
+    try std.testing.expectEqualStrings("", app.pendingText());
+
+    app.setComposerDraftAndCursor("draft B in progress", "draft B in progress".len);
+
+    var waited: usize = 0;
+    while (waited < 2000 and client.pendingSubmissionCount() > 0) : (waited += 5) {
+        _ = try client.pollEvents(&app);
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), client.pendingSubmissionCount());
+    try std.testing.expect(client.connected);
+    try std.testing.expectEqualStrings("draft B in progress", app.pendingText());
+
+    try std.testing.expectEqual(@as(usize, 1), client.failedSubmissionCount());
+    try std.testing.expectEqualStrings("prompt A needs retry", client.failedSubmissions()[0].text);
+    try std.testing.expect(client.failedSubmissions()[0].reason.len > 0);
+    const failed_entry_idx = client.failedSubmissions()[0].entry_index.?;
+    try std.testing.expect(app.isEntryFailed(failed_entry_idx));
+    try std.testing.expectEqual(app_mod.EntryKind.user_prose, app.entries.items[failed_entry_idx].kind);
+    try std.testing.expect(!app.entries.items[failed_entry_idx].queued);
+    try std.testing.expectEqualStrings("prompt A needs retry", app.entries.items[failed_entry_idx].text);
+    try std.testing.expect(app.entries.items[failed_entry_idx].failed_reason != null);
+
+    const window: app_mod.Window = .{ .rows = 24, .cols = 100 };
+    var saw_prompt_a = false;
+    var saw_not_sent = false;
+    var saw_retry_hint = false;
+    for (0..window.rows) |row_idx| {
+        const row = app.rowText(window, row_idx);
+        if (std.mem.indexOf(u8, row, "prompt A needs retry") != null) saw_prompt_a = true;
+        if (std.mem.indexOf(u8, row, "Not sent:") != null) saw_not_sent = true;
+        if (std.mem.indexOf(u8, row, "/retry") != null) saw_retry_hint = true;
+    }
+    try std.testing.expect(saw_prompt_a);
+    try std.testing.expect(saw_not_sent);
+    try std.testing.expect(saw_retry_hint);
+
+    cb.accept.store(true, .release);
+    try client.retryFailedSubmission(&app, 0);
+    try std.testing.expectEqual(@as(usize, 0), client.failedSubmissionCount());
+    try std.testing.expectEqual(@as(usize, 1), client.pendingSubmissionCount());
+    try std.testing.expectEqualStrings("draft B in progress", app.pendingText());
+
+    waited = 0;
+    while (waited < 2000 and client.pendingSubmissionCount() > 0) : (waited += 5) {
+        _ = try client.pollEvents(&app);
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(usize, 0), client.pendingSubmissionCount());
+    try std.testing.expectEqualStrings("draft B in progress", app.pendingText());
+
+    var committed_a = false;
+    for (app.entries.items) |entry| {
+        if (entry.kind == .user_prose and std.mem.eql(u8, entry.text, "prompt A needs retry")) {
+            try std.testing.expect(!entry.queued);
+            try std.testing.expect(entry.failed_reason == null);
+            committed_a = true;
+        }
+    }
+    try std.testing.expect(committed_a);
+}
+
+test "attach client stepReconnect polls non-blocking connecting socket and times out stalled connect without blocking" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+
+    const nonblock: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+    for ([_]std.posix.fd_t{ fds[0], fds[1] }) |fd| {
+        const flags = std.c.fcntl(fd, std.posix.F.GETFL);
+        _ = std.c.fcntl(fd, std.posix.F.SETFL, flags | nonblock);
+    }
+
+    var filler: [4096]u8 = undefined;
+    @memset(&filler, 'z');
+    var filled = false;
+    var rounds: usize = 0;
+    while (rounds < 256) : (rounds += 1) {
+        const rc = std.c.send(fds[0], &filler, filler.len, std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT);
+        if (rc < 0 and std.c.errno(rc) == .AGAIN) {
+            filled = true;
+            break;
+        }
+        try std.testing.expect(rc > 0);
+    }
+    try std.testing.expect(filled);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAttachedDaemonMode(true);
+
+    const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+    var client = AttachClient{
+        .allocator = allocator,
+        .io = io,
+        .socket_path = try allocator.dupe(u8, "/tmp/nonexistent-stalled-connect.sock"),
+        .client_id = try allocator.dupe(u8, "pane-connecting"),
+        .sub = .{
+            .allocator = allocator,
+            .io = io,
+            .fd = fds[0],
+            .connecting = true,
+        },
+        .connected = false,
+        .connection_state = .reconnecting,
+        .awaiting_reconnect_snapshot = true,
+        .max_reconnect_attempts = 1,
+        .reconnect_handshake_timeout_ms = 5_000,
+        .reconnect_handshake_deadline_ms = now_ms + 5_000,
+    };
+    defer client.deinit();
+
+    const start_ms = client.nowMs();
+    const poll_waiting = try client.pollEvents(&app);
+    try std.testing.expect((client.nowMs() - start_ms) < 250);
+    try std.testing.expect(!poll_waiting.disconnected);
+    try std.testing.expect(client.isReconnecting());
+    try std.testing.expect(client.sub.isConnecting());
+    try std.testing.expect(client.wantsWrite());
+
+    client.reconnect_handshake_deadline_ms = client.nowMs() - 1;
+    const poll_expired = try client.pollEvents(&app);
+    try std.testing.expect(poll_expired.disconnected);
+    try std.testing.expectEqual(ConnectionState.disconnected, client.connection_state);
+    try std.testing.expect(app.isDisconnected());
+    try std.testing.expect(client.wakeFd() == null);
 }

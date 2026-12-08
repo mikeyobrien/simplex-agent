@@ -3493,6 +3493,10 @@ const AttachedRuntime = struct {
                     try self.startDeepen(draft, outcome);
                     return;
                 },
+                .retry => |arg| {
+                    try self.handleRetryCommand(arg, outcome);
+                    return;
+                },
                 else => {},
             }
         }
@@ -3513,6 +3517,7 @@ const AttachedRuntime = struct {
             return;
         };
 
+        const was_disconnected = self.disconnected;
         self.client.sendSubmit(self.app, payload) catch |err| switch (err) {
             error.EmptySubmit, error.InvalidSubmitNul, error.SubmitTooLong => {
                 try self.reportSubmitValidationError(err, payload.len);
@@ -3520,10 +3525,11 @@ const AttachedRuntime = struct {
                 return;
             },
             else => {
-                self.disconnected = true;
-                try self.app.appendNotice("Assistant daemon disconnected.");
-                outcome.dirty = true;
-                outcome.quit = true;
+                try self.markDisconnected(outcome);
+                if (was_disconnected) {
+                    try self.app.appendNotice("Message not sent: assistant daemon is disconnected. Run /retry to reconnect.");
+                    outcome.dirty = true;
+                }
                 return;
             },
         };
@@ -3535,6 +3541,87 @@ const AttachedRuntime = struct {
             self.persistPromptHistory(trimmed);
         }
         outcome.dirty = true;
+    }
+
+    fn handleRetryCommand(self: *AttachedRuntime, raw_arg: []const u8, outcome: *LoopOutcome) !void {
+        self.app.clearPending();
+        const arg = std.mem.trim(u8, raw_arg, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(arg, "edit")) {
+            const count = self.client.failedSubmissionCount();
+            if (count == 0) {
+                try self.app.appendNotice("No failed messages to edit.");
+            } else if (try self.client.loadFailedIntoComposer(self.app, count - 1)) {
+                try self.app.appendNotice("Loaded failed message into composer for editing.");
+            }
+            outcome.dirty = true;
+            return;
+        }
+        if (arg.len > 0) {
+            try self.app.appendEntry(.literal, "Usage: /retry [edit]");
+            outcome.dirty = true;
+            return;
+        }
+        const failed_count = self.client.failedSubmissionCount();
+        if (failed_count > 0) {
+            const was_disconnected = self.disconnected;
+            const retried = self.client.retryFailedSubmissions(self.app) catch {
+                try self.markDisconnected(outcome);
+                if (was_disconnected) {
+                    try self.app.appendNotice("Reconnect failed: assistant daemon is still unavailable. Failed messages remain in transcript.");
+                    outcome.dirty = true;
+                }
+                return;
+            };
+            self.disconnected = false;
+            const msg = try std.fmt.allocPrint(
+                self.allocator,
+                "Retrying {d} failed {s}…",
+                .{ retried, if (retried == 1) "message" else "messages" },
+            );
+            defer self.allocator.free(msg);
+            try self.app.appendNotice(msg);
+            outcome.dirty = true;
+            return;
+        }
+        if (self.disconnected or self.client.connection_state == .disconnected) {
+            const was_disconnected = self.disconnected;
+            self.client.reconnectNow(self.app) catch {
+                try self.markDisconnected(outcome);
+                if (was_disconnected) {
+                    try self.app.appendNotice("Reconnect failed: assistant daemon is still unavailable.");
+                    outcome.dirty = true;
+                }
+                return;
+            };
+            self.disconnected = false;
+            try self.app.appendNotice("Reconnecting to Assistant daemon…");
+            outcome.dirty = true;
+            return;
+        }
+        try self.app.appendNotice("No failed messages to retry.");
+        outcome.dirty = true;
+    }
+
+    fn markDisconnected(self: *AttachedRuntime, outcome: *LoopOutcome) !void {
+        const newly_disconnected = !self.disconnected;
+        self.disconnected = true;
+        if (self.app.setReconnecting(false)) outcome.dirty = true;
+        if (self.app.setDisconnected(true)) outcome.dirty = true;
+        if (newly_disconnected) {
+            const failed_count = self.client.failedSubmissionCount();
+            if (failed_count > 0) {
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Assistant daemon disconnected. {d} unsent {s} kept in transcript (/retry to reconnect and resend, /retry edit to load into composer).",
+                    .{ failed_count, if (failed_count == 1) "message" else "messages" },
+                );
+                defer self.allocator.free(msg);
+                try self.app.appendNotice(msg);
+            } else {
+                try self.app.appendNotice("Assistant daemon disconnected. Run /retry to reconnect, or press Ctrl+C twice to exit.");
+            }
+            outcome.dirty = true;
+        }
     }
 
     fn reportSubmitValidationError(
@@ -3604,10 +3691,7 @@ const AttachedRuntime = struct {
                 outcome.dirty = true;
                 return;
             }
-            self.disconnected = true;
-            try self.app.appendNotice("Assistant daemon disconnected.");
-            outcome.dirty = true;
-            outcome.quit = true;
+            try self.markDisconnected(outcome);
             return;
         };
         self.last_spinner_ms = self.nowMs();
@@ -3677,10 +3761,10 @@ const AttachedRuntime = struct {
             }
         }
         if (poll.disconnected) {
-            self.disconnected = true;
-            try self.app.appendNotice("Assistant daemon disconnected.");
-            outcome.dirty = true;
-            outcome.quit = true;
+            try self.markDisconnected(outcome);
+        } else if (self.disconnected and self.client.connection_state == .connected) {
+            self.disconnected = false;
+            if (self.app.setDisconnected(false)) outcome.dirty = true;
         }
     }
 
@@ -10714,4 +10798,150 @@ test "attached runtime rejects 65537-byte ASCII prompt with visible editable err
         if (entry.kind == .user_prose) user_rows += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), user_rows);
+}
+
+test "permanent disconnect with two pending sends and active draft keeps both as visible failed rows without quitting or clobbering draft" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = tmp_buf[0..try tmp.dir.realPath(io, &tmp_buf)];
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+
+    var obs = try assistant_store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer obs.deinit();
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds));
+    var peer_open = true;
+    defer if (peer_open) {
+        _ = std.c.close(fds[1]);
+    };
+
+    const nonblock: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+    for ([_]std.posix.fd_t{ fds[0], fds[1] }) |fd| {
+        const flags = std.c.fcntl(fd, std.posix.F.GETFL);
+        _ = std.c.fcntl(fd, std.posix.F.SETFL, flags | nonblock);
+    }
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.setAttachedDaemonMode(true);
+
+    const missing_sock = try std.fs.path.join(allocator, &.{ tmp_path, "gone-daemon.sock" });
+    var client = attach_client_mod.AttachClient{
+        .allocator = allocator,
+        .io = io,
+        .socket_path = missing_sock,
+        .client_id = try allocator.dupe(u8, "pane-perm-disc"),
+        .sub = .{
+            .allocator = allocator,
+            .io = io,
+            .fd = fds[0],
+        },
+        .max_reconnect_attempts = 0,
+    };
+    defer client.deinit();
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    const window: app_mod.Window = .{ .rows = 28, .cols = 100 };
+
+    var runtime = AttachedRuntime{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env,
+        .app = &app,
+        .screen = &screen,
+        .window = window,
+        .client = &client,
+        .observer_store = &obs,
+        .assistant_dir_path = tmp_path,
+        .launch_cwd = tmp_path,
+    };
+
+    try client.sendSubmit(&app, "first unsent message");
+    try client.sendSubmit(&app, "second unsent message");
+    try std.testing.expectEqual(@as(usize, 2), client.pendingSubmissionCount());
+
+    app.setComposerDraftAndCursor("draft C untouched", "draft C untouched".len);
+
+    _ = std.c.close(fds[1]);
+    peer_open = false;
+
+    const wake_outcome = try runtime.handleEvent(.wake);
+    try std.testing.expect(wake_outcome.dirty);
+    try std.testing.expect(!wake_outcome.quit);
+    try std.testing.expect(runtime.disconnected);
+    try std.testing.expect(app.isDisconnected());
+    try std.testing.expectEqual(@as(usize, 0), client.pendingSubmissionCount());
+
+    try std.testing.expectEqualStrings("draft C untouched", app.pendingText());
+    try std.testing.expectEqual(@as(usize, 2), client.failedSubmissionCount());
+    try std.testing.expectEqualStrings("first unsent message", client.failedSubmissions()[0].text);
+    try std.testing.expectEqualStrings("second unsent message", client.failedSubmissions()[1].text);
+    try std.testing.expect(client.failedSubmissions()[0].reason.len > 0);
+    try std.testing.expect(client.failedSubmissions()[1].reason.len > 0);
+
+    const first_idx = client.failedSubmissions()[0].entry_index.?;
+    const second_idx = client.failedSubmissions()[1].entry_index.?;
+    try std.testing.expect(app.isEntryFailed(first_idx));
+    try std.testing.expect(app.isEntryFailed(second_idx));
+    try std.testing.expectEqualStrings("first unsent message", app.entries.items[first_idx].text);
+    try std.testing.expectEqualStrings("second unsent message", app.entries.items[second_idx].text);
+    try std.testing.expect(!app.entries.items[first_idx].queued);
+    try std.testing.expect(!app.entries.items[second_idx].queued);
+
+    var saw_first = false;
+    var saw_second = false;
+    var saw_not_sent = false;
+    var saw_retry_hint = false;
+    var saw_disconnected_sep = false;
+    for (0..window.rows) |row_idx| {
+        const row = app.rowText(window, row_idx);
+        if (std.mem.indexOf(u8, row, "first unsent message") != null) saw_first = true;
+        if (std.mem.indexOf(u8, row, "second unsent message") != null) saw_second = true;
+        if (std.mem.indexOf(u8, row, "Not sent:") != null) saw_not_sent = true;
+        if (std.mem.indexOf(u8, row, "/retry") != null) saw_retry_hint = true;
+        if (std.mem.indexOf(u8, row, "Disconnected") != null and std.mem.indexOf(u8, row, "/retry") != null) {
+            saw_disconnected_sep = true;
+        }
+    }
+    try std.testing.expect(saw_first);
+    try std.testing.expect(saw_second);
+    try std.testing.expect(saw_not_sent);
+    try std.testing.expect(saw_retry_hint);
+    try std.testing.expect(saw_disconnected_sep);
+
+    var disconnect_notices_before: usize = 0;
+    for (app.entries.items) |entry| {
+        if (entry.kind == .literal and std.mem.indexOf(u8, entry.text, "2 unsent messages") != null) {
+            disconnect_notices_before += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), disconnect_notices_before);
+
+    const tick_outcome = try runtime.handleEvent(.tick);
+    try std.testing.expect(!tick_outcome.quit);
+    var disconnect_notices_after: usize = 0;
+    for (app.entries.items) |entry| {
+        if (entry.kind == .literal and std.mem.indexOf(u8, entry.text, "2 unsent messages") != null) {
+            disconnect_notices_after += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), disconnect_notices_after);
+
+    app.setComposerDraftAndCursor("/retry edit", "/retry edit".len);
+    const edit_outcome = try runtime.handleEvent(.submit);
+    try std.testing.expect(edit_outcome.dirty);
+    try std.testing.expect(!edit_outcome.quit);
+    try std.testing.expectEqualStrings("second unsent message", app.pendingText());
+    try std.testing.expectEqual(@as(usize, 1), client.failedSubmissionCount());
+    try std.testing.expectEqualStrings("first unsent message", client.failedSubmissions()[0].text);
 }

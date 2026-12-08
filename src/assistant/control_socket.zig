@@ -102,11 +102,22 @@ fn chmodOwnerOnly(path: []const u8) error{SocketPermissionFailed}!void {
     if (std.c.chmod(path_z, 0o600) != 0) return error.SocketPermissionFailed;
 }
 
-fn setNonBlocking(fd: std.posix.fd_t) void {
+fn setNonBlockingChecked(fd: std.posix.fd_t) bool {
     const flags = std.c.fcntl(fd, std.posix.F.GETFL);
-    if (flags < 0) return;
+    if (flags < 0) return false;
     const nonblock: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
-    _ = std.c.fcntl(fd, std.posix.F.SETFL, flags | nonblock);
+    return std.c.fcntl(fd, std.posix.F.SETFL, flags | nonblock) >= 0;
+}
+
+fn setNonBlocking(fd: std.posix.fd_t) void {
+    _ = setNonBlockingChecked(fd);
+}
+
+fn setCloseOnExec(fd: std.posix.fd_t) void {
+    const fd_flags = std.c.fcntl(fd, std.posix.F.GETFD);
+    if (fd_flags >= 0) {
+        _ = std.c.fcntl(fd, std.posix.F.SETFD, fd_flags | @as(c_int, std.posix.FD_CLOEXEC));
+    }
 }
 
 fn disableSigpipe(fd: std.posix.fd_t) void {
@@ -114,6 +125,32 @@ fn disableSigpipe(fd: std.posix.fd_t) void {
         const enable: c_int = 1;
         _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, &enable, @sizeOf(c_int));
     }
+}
+
+pub fn openNonBlockingUnixSocket() ClientError!std.posix.fd_t {
+    const fd = std.c.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
+    if (fd < 0) return error.AssistantUnavailable;
+    errdefer _ = std.c.close(fd);
+    setCloseOnExec(fd);
+    if (!setNonBlockingChecked(fd)) return error.AssistantUnavailable;
+    disableSigpipe(fd);
+    return fd;
+}
+
+fn buildUnixSockaddr(path: []const u8) error{NameTooLong}!struct {
+    addr: std.posix.sockaddr.un,
+    len: std.posix.socklen_t,
+} {
+    var sun: std.posix.sockaddr.un = std.mem.zeroes(std.posix.sockaddr.un);
+    if (path.len >= sun.path.len) return error.NameTooLong;
+    sun.family = std.posix.AF.UNIX;
+    @memcpy(sun.path[0..path.len], path);
+    sun.path[path.len] = 0;
+    const addr_len: std.posix.socklen_t = @intCast(@offsetOf(std.posix.sockaddr.un, "path") + path.len + 1);
+    if (@hasField(std.posix.sockaddr.un, "len")) {
+        sun.len = @intCast(addr_len);
+    }
+    return .{ .addr = sun, .len = addr_len };
 }
 
 const ReadLineResult = union(enum) {
@@ -1370,6 +1407,7 @@ pub const Subscription = struct {
     allocator: Allocator,
     io: Io,
     fd: std.posix.fd_t,
+    connecting: bool = false,
     buf: std.ArrayList(u8) = .empty,
     outbound: std.ArrayList(OutboundFrame) = .empty,
     outbound_head: usize = 0,
@@ -1414,19 +1452,30 @@ pub const Subscription = struct {
     ) ClientError!Subscription {
         const connect_path = try resolveSocketAddrPath(allocator, io, socket_path);
         defer allocator.free(connect_path);
-        const addr = std.Io.net.UnixAddress.init(connect_path) catch |err| switch (err) {
-            error.NameTooLong => return error.NameTooLong,
-        };
-        const stream = addr.connect(io) catch return error.AssistantUnavailable;
-        const fd = stream.socket.handle;
+        const sun = try buildUnixSockaddr(connect_path);
+
+        const fd = try openNonBlockingUnixSocket();
         errdefer _ = std.c.close(fd);
-        setNonBlocking(fd);
-        disableSigpipe(fd);
+
+        var connecting = false;
+        while (true) {
+            const rc = std.c.connect(fd, @ptrCast(&sun.addr), sun.len);
+            if (rc == 0) break;
+            switch (std.c.errno(rc)) {
+                .INTR => continue,
+                .INPROGRESS => {
+                    connecting = true;
+                    break;
+                },
+                else => return error.AssistantUnavailable,
+            }
+        }
 
         var sub = Subscription{
             .allocator = allocator,
             .io = io,
             .fd = fd,
+            .connecting = connecting,
         };
         errdefer sub.close();
 
@@ -1445,8 +1494,37 @@ pub const Subscription = struct {
         };
     }
 
+    pub fn isConnecting(self: *const Subscription) bool {
+        return self.fd >= 0 and self.connecting;
+    }
+
+    pub fn checkConnectNonBlocking(self: *Subscription) ClientError!bool {
+        if (self.fd < 0) return error.ProtocolError;
+        if (!self.connecting) return true;
+
+        var pfd = [1]std.posix.pollfd{.{
+            .fd = self.fd,
+            .events = std.posix.POLL.OUT,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&pfd, 0) catch return error.ProtocolError;
+        if (ready == 0) return false;
+        if ((pfd[0].revents & std.posix.POLL.NVAL) != 0) return error.ProtocolError;
+        if ((pfd[0].revents & (std.posix.POLL.OUT | std.posix.POLL.ERR | std.posix.POLL.HUP)) == 0) {
+            return false;
+        }
+
+        var so_err: c_int = 0;
+        var opt_len: std.posix.socklen_t = @sizeOf(c_int);
+        const rc = std.c.getsockopt(self.fd, std.posix.SOL.SOCKET, std.posix.SO.ERROR, &so_err, &opt_len);
+        if (rc != 0 or so_err != 0) return error.AssistantUnavailable;
+
+        self.connecting = false;
+        return true;
+    }
+
     pub fn hasPendingWrite(self: *const Subscription) bool {
-        return self.fd >= 0 and self.outbound_head < self.outbound.items.len;
+        return self.fd >= 0 and (self.connecting or self.outbound_head < self.outbound.items.len);
     }
 
     pub fn hasBufferedEvent(self: *const Subscription) bool {
@@ -1544,6 +1622,9 @@ pub const Subscription = struct {
 
     pub fn flushNonBlocking(self: *Subscription) ClientError!void {
         if (self.fd < 0) return error.ProtocolError;
+        if (self.connecting) {
+            if (!try self.checkConnectNonBlocking()) return;
+        }
         while (self.outbound_head < self.outbound.items.len) {
             const frame = &self.outbound.items[self.outbound_head];
             const remaining = frame.bytes[frame.offset..];
@@ -1621,6 +1702,9 @@ pub const Subscription = struct {
                 return line;
             }
             if (self.fd < 0) return error.ProtocolError;
+            if (self.connecting) {
+                if (!try self.checkConnectNonBlocking()) return null;
+            }
             const n = std.posix.read(self.fd, &chunk) catch |err| switch (err) {
                 error.WouldBlock => return null,
                 else => return error.ProtocolError,
@@ -1643,6 +1727,7 @@ pub const Subscription = struct {
             _ = std.c.close(self.fd);
             self.fd = -1;
         }
+        self.connecting = false;
         for (self.outbound.items[self.outbound_head..]) |frame| {
             self.allocator.free(frame.bytes);
         }
@@ -2709,4 +2794,97 @@ test "control socket submit rejection reports accepted=false on RPC, sends submi
     defer parsed_snap_c.deinit();
     try std.testing.expectEqual(@as(usize, 0), parsed_snap_c.value.object.get("entries").?.array.items.len);
     try std.testing.expectEqualStrings("keep recoverable draft", parsed_snap_c.value.object.get("draft").?.object.get("text").?.string);
+}
+
+test "openNonBlockingUnixSocket sets O_NONBLOCK before connect and checkConnectNonBlocking tracks POLLOUT and SO_ERROR" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const nonblock_flag: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+
+    const raw_fd = try openNonBlockingUnixSocket();
+    defer _ = std.c.close(raw_fd);
+    const fl_flags = std.c.fcntl(raw_fd, std.posix.F.GETFL);
+    try std.testing.expect(fl_flags >= 0);
+    try std.testing.expect((fl_flags & nonblock_flag) != 0);
+    const fd_flags = std.c.fcntl(raw_fd, std.posix.F.GETFD);
+    try std.testing.expect(fd_flags >= 0);
+    try std.testing.expect((fd_flags & @as(c_int, std.posix.FD_CLOEXEC)) != 0);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const missing_sock = try std.fs.path.join(allocator, &.{ dir_path, "missing.sock" });
+    defer allocator.free(missing_sock);
+    try std.testing.expectError(
+        error.AssistantUnavailable,
+        Subscription.connectNonBlocking(allocator, io, missing_sock, "pane-missing"),
+    );
+
+    var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const sock_path = runner.controlSocketPath().?;
+
+    var live_sub = try Subscription.connectNonBlocking(allocator, io, sock_path, "pane-nb");
+    defer live_sub.close();
+    const live_fd = live_sub.socketFd().?;
+    const live_fl = std.c.fcntl(live_fd, std.posix.F.GETFL);
+    try std.testing.expect(live_fl >= 0);
+    try std.testing.expect((live_fl & nonblock_flag) != 0);
+    try live_sub.flushNonBlocking();
+    const first_event = try live_sub.nextEvent(2000);
+    defer allocator.free(first_event);
+    try std.testing.expect(std.mem.indexOf(u8, first_event, "\"snapshot\"") != null);
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    setNonBlocking(fds[0]);
+    setNonBlocking(fds[1]);
+
+    var filler: [4096]u8 = undefined;
+    @memset(&filler, 'x');
+    var filled = false;
+    var rounds: usize = 0;
+    while (rounds < 256) : (rounds += 1) {
+        const rc = std.c.send(fds[0], &filler, filler.len, std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT);
+        if (rc < 0 and std.c.errno(rc) == .AGAIN) {
+            filled = true;
+            break;
+        }
+        try std.testing.expect(rc > 0);
+    }
+    try std.testing.expect(filled);
+
+    var pending_sub = Subscription{
+        .allocator = allocator,
+        .io = io,
+        .fd = fds[0],
+        .connecting = true,
+    };
+    defer pending_sub.close();
+
+    try std.testing.expect(pending_sub.isConnecting());
+    try std.testing.expect(pending_sub.hasPendingWrite());
+    try std.testing.expect(!(try pending_sub.checkConnectNonBlocking()));
+    try std.testing.expect(pending_sub.isConnecting());
+    try std.testing.expect((try pending_sub.tryReadEvent()) == null);
+
+    var drain_buf: [8192]u8 = undefined;
+    while (true) {
+        const n = std.posix.read(fds[1], &drain_buf) catch break;
+        if (n == 0) break;
+    }
+    try std.testing.expect(try pending_sub.checkConnectNonBlocking());
+    try std.testing.expect(!pending_sub.isConnecting());
+
+    var bad_sub = Subscription{
+        .allocator = allocator,
+        .io = io,
+        .fd = -1,
+        .connecting = true,
+    };
+    try std.testing.expectError(error.ProtocolError, bad_sub.checkConnectNonBlocking());
 }
