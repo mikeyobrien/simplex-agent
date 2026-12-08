@@ -12,8 +12,6 @@
   const RECENT_RAIL_LIMIT = 10;
   const VALID_DELEGATION_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
   const BACKTICK = String.fromCharCode(96);
-  const TOKEN_MARK = String.fromCharCode(1);
-  const INLINE_CODE_RE = new RegExp(BACKTICK + "([^" + BACKTICK + "]+)" + BACKTICK, "g");
   const FENCE_OPEN_RE = new RegExp("^(" + BACKTICK + "{3,}|~{3,})([^" + BACKTICK + "]*)$");
   const FENCE_LINE_RE = new RegExp("^(" + BACKTICK + "{3,}|~{3,})");
   const DIFF_FENCE_RE = new RegExp(BACKTICK + "{3}(?:diff|patch)\\n([\\s\\S]*?)\\n" + BACKTICK + "{3}");
@@ -143,17 +141,35 @@
   }
 
   /* =====================================================================
-   * SAFE ZERO-XSS MARKDOWN RENDERER
-   * Always escapes HTML before formatting; blocks unsafe URL schemes;
-   * protects [[delegation:...]] inside code spans/blocks & validates IDs.
+   * SAFE ZERO-XSS MARKDOWN RENDERER (TYPED INLINE AST + BLOCK PARSER)
+   * Parses inline Markdown ONCE into typed nodes, protects literal code
+   * spans and link destinations, applies semantic highlighting on raw text
+   * nodes only, and escapes HTML once at serialization.
    * ===================================================================== */
   function sanitizeUrl(rawUrl) {
     const trimmed = String(rawUrl || "").trim();
     if (!trimmed) return null;
-    if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
-    const lower = trimmed.toLowerCase();
-    if (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("mailto:")) {
-      return trimmed;
+    if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+
+    if (trimmed.startsWith("/")) {
+      if (trimmed.startsWith("//") || trimmed.startsWith("/\\")) return null;
+      try {
+        const parsed = new URL(trimmed, "https://simplex.local");
+        if (parsed.origin !== "https://simplex.local") return null;
+        if (!parsed.pathname.startsWith("/")) return null;
+        return trimmed;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:" || parsed.protocol === "mailto:") {
+        return trimmed;
+      }
+    } catch (_) {
+      return null;
     }
     return null;
   }
@@ -320,74 +336,610 @@
     return -1;
   }
 
-  function matchBracketLinkEnd(text, start) {
-    const bracketStart = text[start] === "!" ? start + 1 : start;
-    if (text[bracketStart] !== "[") return -1;
-    if (text.startsWith("[[delegation:", bracketStart)) {
-      const closeChip = text.indexOf("]]", bracketStart + 13);
-      return closeChip >= 0 ? closeChip + 2 : -1;
+  function stripCodeSpanPadding(rawInner) {
+    if (rawInner.length >= 2 && rawInner[0] === " " && rawInner[rawInner.length - 1] === " " && /[^ ]/.test(rawInner)) {
+      return rawInner.slice(1, -1);
     }
-    const closeBracket = text.indexOf("]", bracketStart + 1);
-    if (closeBracket < 0 || text[closeBracket + 1] !== "(") return -1;
-    const closeParen = text.indexOf(")", closeBracket + 2);
-    if (closeParen < 0) return -1;
-    const urlPart = text.slice(closeBracket + 2, closeParen);
-    if (/\s/.test(urlPart)) return -1;
-    return closeParen + 1;
+    return rawInner;
   }
 
-  function tokenizeCodeShapeProse(text) {
-    const tokens = [];
-    let i = 0;
-    const len = text.length;
-    while (i < len) {
-      while (i < len && /\s/.test(text[i])) i++;
-      if (i >= len) break;
-      const start = i;
-      let atomic = false;
-      while (i < len && !/\s/.test(text[i])) {
-        if (text[i] === BACKTICK) {
-          const closeEnd = findClosingBacktickRun(text, i);
-          if (closeEnd > i) {
-            atomic = true;
-            i = closeEnd;
-            continue;
-          }
-        }
-        if (text[i] === "!" && i + 1 < len && text[i + 1] === "[") {
-          const imgEnd = matchBracketLinkEnd(text, i);
-          if (imgEnd > i) {
-            atomic = true;
-            i = imgEnd;
-            continue;
-          }
-        }
-        if (text[i] === "[") {
-          const linkEnd = matchBracketLinkEnd(text, i);
-          if (linkEnd > i) {
-            atomic = true;
-            i = linkEnd;
-            continue;
-          }
-        }
-        i++;
+  function matchMarkdownLinkAt(text, start) {
+    if (text[start] !== "[") return null;
+    let i = start + 1;
+    let bracketDepth = 1;
+    while (i < text.length && bracketDepth > 0) {
+      if (text[i] === "\\" && i + 1 < text.length) {
+        i += 2;
+        continue;
       }
-      tokens.push({ text: text.slice(start, i), isAtomic: atomic });
+      if (text[i] === BACKTICK) {
+        const closeEnd = findClosingBacktickRun(text, i);
+        if (closeEnd > i) {
+          i = closeEnd;
+          continue;
+        }
+      }
+      if (text[i] === "[") bracketDepth++;
+      else if (text[i] === "]") bracketDepth--;
+      i++;
     }
+    if (bracketDepth !== 0) return null;
+    const closeBracket = i - 1;
+    if (text[closeBracket + 1] !== "(") return null;
+
+    const label = text.slice(start + 1, closeBracket);
+    let destStart = closeBracket + 2;
+    let url = "";
+    let end = -1;
+
+    if (text[destStart] === "<") {
+      let j = destStart + 1;
+      while (j < text.length && text[j] !== ">" && text[j] !== "\n") {
+        if (text[j] === "\\" && j + 1 < text.length) j += 2;
+        else j++;
+      }
+      if (j < text.length && text[j] === ">" && text[j + 1] === ")") {
+        url = text.slice(destStart + 1, j);
+        end = j + 2;
+      }
+    } else {
+      let j = destStart;
+      let parenDepth = 1;
+      while (j < text.length && parenDepth > 0) {
+        const ch = text[j];
+        if (ch === "\\" && j + 1 < text.length) {
+          j += 2;
+          continue;
+        }
+        if (/\s/.test(ch)) return null;
+        if (ch === "(") parenDepth++;
+        else if (ch === ")") parenDepth--;
+        j++;
+      }
+      if (parenDepth === 0) {
+        url = text.slice(destStart, j - 1).replace(/\\([()])/g, "$1");
+        end = j;
+      }
+    }
+
+    if (end < 0) return null;
+    return { label: label, url: url, end: end };
+  }
+
+  function findClosingEmphasis(text, start, marker) {
+    const mLen = marker.length;
+    if (start + mLen >= text.length) return -1;
+    if (/\s/.test(text[start + mLen])) return -1;
+    let i = start + mLen;
+    while (i < text.length) {
+      if (text[i] === "\\" && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      if (text[i] === BACKTICK) {
+        const closeEnd = findClosingBacktickRun(text, i);
+        if (closeEnd > i) {
+          i = closeEnd;
+          continue;
+        }
+      }
+      if (text[i] === "[") {
+        if (text.startsWith("[[delegation:", i)) {
+          const closeChip = text.indexOf("]]", i + 13);
+          if (closeChip >= 0) {
+            i = closeChip + 2;
+            continue;
+          }
+        }
+        const linkMatch = matchMarkdownLinkAt(text, i);
+        if (linkMatch) {
+          i = linkMatch.end;
+          continue;
+        }
+      }
+      if (text.startsWith(marker, i)) {
+        const prev = i > 0 ? text[i - 1] : "";
+        const next = i + mLen < text.length ? text[i + mLen] : "";
+        if (!/\s/.test(prev) && i > start + mLen) {
+          if (marker === "*") {
+            // Avoid matching ** as closing single * or mid-word *
+            if (text[i + 1] === "*") {
+              i += 2;
+              continue;
+            }
+            const beforeOpen = start > 0 ? text[start - 1] : "";
+            if (/\w/.test(beforeOpen) && /\w/.test(next)) {
+              i++;
+              continue;
+            }
+          }
+          return i;
+        }
+      }
+      i++;
+    }
+    return -1;
+  }
+
+  function pushTextNode(nodes, chunk, allowBareDelegationIds) {
+    if (!chunk) return;
+    if (!allowBareDelegationIds) {
+      if (nodes.length > 0 && nodes[nodes.length - 1].type === "text") {
+        nodes[nodes.length - 1].text += chunk;
+      } else {
+        nodes.push({ type: "text", text: chunk });
+      }
+      return;
+    }
+
+    // Convert bare dlg_N handles ONLY inside ordinary text nodes (never paths/URLs/identifiers)
+    const bareRe = /(^|[^\w:\/\[\-.])(dlg_\d+)(?![\w-])/g;
+    let last = 0;
+    let match;
+    while ((match = bareRe.exec(chunk)) !== null) {
+      const prefix = match[1] || "";
+      const id = match[2];
+      const textEnd = match.index + prefix.length;
+      if (textEnd > last) {
+        pushTextNode(nodes, chunk.slice(last, textEnd), false);
+      }
+      nodes.push({ type: "pill", id: id });
+      last = match.index + match[0].length;
+    }
+    if (last < chunk.length) {
+      pushTextNode(nodes, chunk.slice(last), false);
+    }
+  }
+
+  function parseInlineNodes(raw, opts) {
+    const text = String(raw == null ? "" : raw);
+    const options = opts || {};
+    const inLink = Boolean(options.inLink);
+    const allowBare = !inLink && options.allowBareDelegationIds !== false;
+    const nodes = [];
+    let buf = "";
+    let i = 0;
+
+    const flushBuf = function () {
+      if (buf) {
+        pushTextNode(nodes, buf, allowBare);
+        buf = "";
+      }
+    };
+
+    while (i < text.length) {
+      const ch = text[i];
+
+      // Backslash escape for Markdown punctuation
+      if (ch === "\\" && i + 1 < text.length && /[\\`*_{}\[\]()#+\-.!|~]/.test(text[i + 1])) {
+        buf += text[i + 1];
+        i += 2;
+        continue;
+      }
+
+      // Run-length-aware inline code span
+      if (ch === BACKTICK) {
+        let run = 0;
+        while (i + run < text.length && text[i + run] === BACKTICK) run++;
+        const closeEnd = findClosingBacktickRun(text, i);
+        if (closeEnd > i) {
+          flushBuf();
+          const rawInner = text.slice(i + run, closeEnd - run);
+          nodes.push({ type: "code", text: stripCodeSpanPadding(rawInner) });
+          i = closeEnd;
+          continue;
+        }
+        buf += text.slice(i, i + run);
+        i += run;
+        continue;
+      }
+
+      // Explicit [[delegation:ID]] chip
+      if (ch === "[" && text.startsWith("[[delegation:", i)) {
+        const closeChip = text.indexOf("]]", i + 13);
+        if (closeChip >= 0) {
+          const cleanId = text.slice(i + 13, closeChip).trim();
+          if (VALID_DELEGATION_ID_RE.test(cleanId) && !inLink) {
+            flushBuf();
+            nodes.push({ type: "pill", id: cleanId });
+            i = closeChip + 2;
+            continue;
+          }
+          // Preserve invalid or nested-in-link chip syntax as literal text (never partial bare pill)
+          flushBuf();
+          pushTextNode(nodes, text.slice(i, closeChip + 2), false);
+          i = closeChip + 2;
+          continue;
+        }
+      }
+
+      // Markdown link [label](url) with balanced parentheses
+      if (ch === "[" && !inLink) {
+        const linkMatch = matchMarkdownLinkAt(text, i);
+        if (linkMatch) {
+          flushBuf();
+          const safe = sanitizeUrl(linkMatch.url);
+          const childOpts = Object.assign({}, options, { inLink: true, allowBareDelegationIds: false });
+          const children = parseInlineNodes(linkMatch.label, childOpts);
+          if (safe) {
+            nodes.push({ type: "link", url: safe, children: children });
+          } else {
+            // Fallback: emit parsed label nodes (single-escaped at serialization, no double-escaping)
+            for (let c = 0; c < children.length; c++) {
+              nodes.push(children[c]);
+            }
+          }
+          i = linkMatch.end;
+          continue;
+        }
+      }
+
+      // Strong emphasis **...**
+      if (ch === "*" && text[i + 1] === "*") {
+        const closePos = findClosingEmphasis(text, i, "**");
+        if (closePos > i + 2) {
+          flushBuf();
+          nodes.push({
+            type: "strong",
+            children: parseInlineNodes(text.slice(i + 2, closePos), options)
+          });
+          i = closePos + 2;
+          continue;
+        }
+      }
+
+      // Strikethrough ~~...~~
+      if (ch === "~" && text[i + 1] === "~") {
+        const closePos = findClosingEmphasis(text, i, "~~");
+        if (closePos > i + 2) {
+          flushBuf();
+          nodes.push({
+            type: "del",
+            children: parseInlineNodes(text.slice(i + 2, closePos), options)
+          });
+          i = closePos + 2;
+          continue;
+        }
+      }
+
+      // Emphasis *...*
+      if (ch === "*" && text[i + 1] !== "*") {
+        const prev = i > 0 ? text[i - 1] : "";
+        if (!/\w/.test(prev)) {
+          const closePos = findClosingEmphasis(text, i, "*");
+          if (closePos > i + 1) {
+            flushBuf();
+            nodes.push({
+              type: "em",
+              children: parseInlineNodes(text.slice(i + 1, closePos), options)
+            });
+            i = closePos + 1;
+            continue;
+          }
+        }
+      }
+
+      buf += ch;
+      i++;
+    }
+
+    flushBuf();
+    return nodes;
+  }
+
+  function resolvePillLabel(id, opts) {
+    if (opts && typeof opts.resolveDelegationLabel === "function") {
+      const label = opts.resolveDelegationLabel(id);
+      if (label) return String(label);
+    }
+    const m = /^dlg_(\d+)$/.exec(id);
+    if (m) return "#" + m[1];
+    return id;
+  }
+
+  function extractVisibleText(nodes, opts) {
+    let out = "";
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n.type === "text" || n.type === "code") {
+        out += n.text;
+      } else if (n.type === "pill") {
+        out += resolvePillLabel(n.id, opts);
+      } else if (n.children) {
+        out += extractVisibleText(n.children, opts);
+      }
+    }
+    return out;
+  }
+
+  // Combined raw-text scanner for identifier-safe CodeShape semantic tokens.
+  // Order matters: URLs, file paths, versions, handles, and hex IDs match whole
+  // before numeric+unit tokens or prose words so path/version segments stay clean.
+  const CS_SEMANTIC_SCAN_RE = new RegExp(
+    [
+      "(https?:\\/\\/[^\\s<>()]+|mailto:[^\\s<>()]+)",
+      "((?:~\\/|\\.{1,2}\\/|[A-Za-z0-9_.-]+\\/)[A-Za-z0-9_./-]+)",
+      "(\\bv\\d+(?:\\.\\d+)+(?:-[A-Za-z0-9.-]+)?\\b|\\b\\d+\\.\\d+\\.\\d+(?:-[A-Za-z0-9.-]+)?\\b)",
+      "((?:@[A-Za-z0-9_.-]+|#[A-Za-z0-9_-]+|\\bdlg_[A-Za-z0-9_-]+\\b))",
+      "(\\b0x[0-9a-fA-F]+\\b|\\b(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*\\d)[0-9a-fA-F]{7,64}\\b)",
+      "((?<![A-Za-z0-9_./-])\\d+(?:[.,_]\\d+)*(?:%|ns|us|µs|ms|s|min|hr|h|px|em|rem|vh|vw|pt|KiB|MiB|GiB|TiB|KB|MB|GB|TB|kb|mb|gb|tb|B|Hz|kHz|MHz|GHz|fps|x)?(?![A-Za-z0-9_]))",
+      "((?<![A-Za-z0-9_])[A-Za-z][A-Za-z'\u2019]*(?![A-Za-z0-9_]))"
+    ].join("|"),
+    "g"
+  );
+
+  function serializeTextWithSemanticTokens(rawText, enableSemanticTokens) {
+    if (!rawText) return "";
+    if (!enableSemanticTokens) return escapeHtml(rawText);
+
+    CS_SEMANTIC_SCAN_RE.lastIndex = 0;
+    let out = "";
+    let last = 0;
+    let match;
+    while ((match = CS_SEMANTIC_SCAN_RE.exec(rawText)) !== null) {
+      if (match.index > last) {
+        out += escapeHtml(rawText.slice(last, match.index));
+      }
+      const full = match[0];
+      const numTok = match[6];
+      const wordTok = match[7];
+      if (numTok) {
+        out += '<span class="cs-tok-num">' + escapeHtml(numTok) + "</span>";
+      } else if (wordTok) {
+        const norm = wordTok.replace(/\u2019/g, "'").toLowerCase();
+        if (CS_NEGATION_WORDS.has(norm)) {
+          out += '<span class="cs-tok-neg">' + escapeHtml(wordTok) + "</span>";
+        } else if (
+          CS_SUBORDINATING_WORDS.has(norm) ||
+          CS_COORDINATING_WORDS.has(norm) ||
+          CS_ADVERBIAL_WORDS.has(norm)
+        ) {
+          out += '<span class="cs-tok-kw">' + escapeHtml(wordTok) + "</span>";
+        } else {
+          out += escapeHtml(wordTok);
+        }
+      } else {
+        // Protected identifier (URL, file path, version, handle, hex ID)
+        out += escapeHtml(full);
+      }
+      last = match.index + full.length;
+    }
+    if (last < rawText.length) {
+      out += escapeHtml(rawText.slice(last));
+    }
+    return out;
+  }
+
+  function renderPillHtml(id, opts) {
+    const resolvedLabel = resolvePillLabel(id, opts);
+    return (
+      '<button type="button" class="delegation-pill" data-action="open-delegation" data-delegation-id="' +
+      escapeHtml(id) + '" title="' + escapeHtml(id) +
+      '"><span class="delegation-pill-glyph" aria-hidden="true">⋔</span>' +
+      escapeHtml(resolvedLabel) +
+      "</button>"
+    );
+  }
+
+  function serializeInlineNodes(nodes, opts) {
+    const options = opts || {};
+    const semantic = Boolean(options.semanticTokens);
+    let out = "";
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n.type === "text") {
+        out += serializeTextWithSemanticTokens(n.text, semantic);
+      } else if (n.type === "code") {
+        out += "<code>" + escapeHtml(n.text) + "</code>";
+      } else if (n.type === "pill") {
+        out += renderPillHtml(n.id, options);
+      } else if (n.type === "link") {
+        const innerOpts = Object.assign({}, options, { semanticTokens: false });
+        out +=
+          '<a href="' + escapeHtml(n.url) + '" target="_blank" rel="noopener noreferrer">' +
+          serializeInlineNodes(n.children, innerOpts) +
+          "</a>";
+      } else if (n.type === "strong") {
+        out += "<strong>" + serializeInlineNodes(n.children, options) + "</strong>";
+      } else if (n.type === "em") {
+        out += "<em>" + serializeInlineNodes(n.children, options) + "</em>";
+      } else if (n.type === "del") {
+        out += "<del>" + serializeInlineNodes(n.children, options) + "</del>";
+      }
+    }
+    return out;
+  }
+
+  function renderInlineMarkdown(raw, opts) {
+    const nodes = parseInlineNodes(raw, opts);
+    return serializeInlineNodes(nodes, opts);
+  }
+
+  /* ---- Typed Inline -> CodeShape Prose Token Pipeline ---- */
+
+  function intersectMarks(a, b) {
+    return {
+      strong: Boolean(a.strong && b.strong),
+      del: Boolean(a.del && b.del),
+      em: Boolean(a.em && b.em)
+    };
+  }
+
+  function flattenNodesToProseTokens(nodes, opts) {
+    const tokens = [];
+    let currentPieces = [];
+
+    const flushToken = function () {
+      if (currentPieces.length === 0) return;
+      tokens.push(makeProseToken(currentPieces, opts));
+      currentPieces = [];
+    };
+
+    const walk = function (list, marks) {
+      for (let i = 0; i < list.length; i++) {
+        const n = list[i];
+        if (n.type === "strong") {
+          walk(n.children, { strong: true, del: marks.del, em: marks.em });
+        } else if (n.type === "del") {
+          walk(n.children, { strong: marks.strong, del: true, em: marks.em });
+        } else if (n.type === "em") {
+          walk(n.children, { strong: marks.strong, del: marks.del, em: true });
+        } else if (n.type === "code") {
+          currentPieces.push({
+            kind: "code",
+            text: n.text,
+            visibleText: n.text,
+            marks: marks
+          });
+        } else if (n.type === "pill") {
+          currentPieces.push({
+            kind: "pill",
+            id: n.id,
+            visibleText: resolvePillLabel(n.id, opts),
+            marks: marks
+          });
+        } else if (n.type === "link") {
+          currentPieces.push({
+            kind: "link",
+            url: n.url,
+            children: n.children,
+            visibleText: extractVisibleText(n.children, opts),
+            marks: marks
+          });
+        } else if (n.type === "text") {
+          // Normalize whitespace ONLY inside raw text nodes; never inside code spans
+          const parts = n.text.split(/(\s+)/);
+          for (let p = 0; p < parts.length; p++) {
+            const part = parts[p];
+            if (!part) continue;
+            if (/^\s+$/.test(part)) {
+              flushToken();
+            } else {
+              currentPieces.push({
+                kind: "text",
+                text: part,
+                visibleText: part,
+                marks: marks
+              });
+            }
+          }
+        }
+      }
+    };
+
+    walk(nodes, { strong: false, del: false, em: false });
+    flushToken();
     return tokens;
+  }
+
+  function makeProseToken(pieces, opts) {
+    let visibleText = "";
+    let isPureText = true;
+    for (let i = 0; i < pieces.length; i++) {
+      const pc = pieces[i];
+      visibleText += pc.visibleText;
+      if (pc.kind !== "text") isPureText = false;
+    }
+    const first = pieces[0];
+    const last = pieces[pieces.length - 1];
+    return {
+      pieces: pieces,
+      visibleText: visibleText,
+      visibleLen: visibleText.length,
+      isPureText: isPureText,
+      leadingText: first && first.kind === "text" ? first.text : "",
+      trailingText: last && last.kind === "text" ? last.text : "",
+      firstMarks: first ? first.marks : { strong: false, del: false, em: false },
+      lastMarks: last ? last.marks : { strong: false, del: false, em: false }
+    };
+  }
+
+  function measureTokensVisibleLen(tokens) {
+    if (!tokens || tokens.length === 0) return 0;
+    let total = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      if (i > 0) total += 1;
+      total += tokens[i].visibleLen;
+    }
+    return total;
+  }
+
+  function tokensVisibleText(tokens) {
+    return tokens.map(function (t) { return t.visibleText; }).join(" ");
+  }
+
+  function serializeProseTokens(tokens, opts) {
+    const options = opts || {};
+    const semantic = Boolean(options.semanticTokens);
+    const openStack = [];
+    let out = "";
+
+    const tagNameFor = function (key) {
+      if (key === "strong") return "strong";
+      if (key === "del") return "del";
+      return "em";
+    };
+
+    const syncMarks = function (targetMarks) {
+      // Find deepest index where current openStack stops matching targetMarks
+      let keep = 0;
+      const desiredOrder = ["strong", "del", "em"].filter(function (k) { return Boolean(targetMarks[k]); });
+      while (keep < openStack.length && keep < desiredOrder.length && openStack[keep] === desiredOrder[keep]) {
+        keep++;
+      }
+      while (openStack.length > keep) {
+        const closed = openStack.pop();
+        out += "</" + tagNameFor(closed) + ">";
+      }
+      while (openStack.length < desiredOrder.length) {
+        const nextKey = desiredOrder[openStack.length];
+        openStack.push(nextKey);
+        out += "<" + tagNameFor(nextKey) + ">";
+      }
+    };
+
+    for (let t = 0; t < tokens.length; t++) {
+      const tok = tokens[t];
+      if (t > 0) {
+        const prevMarks = tokens[t - 1].lastMarks;
+        const shared = intersectMarks(prevMarks, tok.firstMarks);
+        syncMarks(shared);
+        out += " ";
+      }
+      for (let p = 0; p < tok.pieces.length; p++) {
+        const pc = tok.pieces[p];
+        syncMarks(pc.marks);
+        if (pc.kind === "text") {
+          out += serializeTextWithSemanticTokens(pc.text, semantic);
+        } else if (pc.kind === "code") {
+          out += "<code>" + escapeHtml(pc.text) + "</code>";
+        } else if (pc.kind === "pill") {
+          out += renderPillHtml(pc.id, options);
+        } else if (pc.kind === "link") {
+          const innerOpts = Object.assign({}, options, { semanticTokens: false });
+          out +=
+            '<a href="' + escapeHtml(pc.url) + '" target="_blank" rel="noopener noreferrer">' +
+            serializeInlineNodes(pc.children, innerOpts) +
+            "</a>";
+        }
+      }
+    }
+
+    syncMarks({ strong: false, del: false, em: false });
+    return out;
   }
 
   function csNormalizeWord(word) {
     const stripped = String(word || "")
-      .replace(/^[^a-zA-Z0-9']+/, "")
-      .replace(/[^a-zA-Z0-9']+$/, "")
+      .replace(/^[^a-zA-Z0-9'\u2019]+/, "")
+      .replace(/[^a-zA-Z0-9'\u2019]+$/, "")
       .replace(/\u2019/g, "'")
       .toLowerCase();
     return stripped || null;
   }
 
   function csEndsWithSentencePunctuation(word) {
-    let slice = word;
+    let slice = String(word || "");
     while (slice.length > 0) {
       const ch = slice[slice.length - 1];
       if (ch === '"' || ch === "'" || ch === ")" || ch === "]" || ch === "\u201d" || ch === "\u2019") {
@@ -402,14 +954,14 @@
   }
 
   function csIsAbbreviationOrInitial(word) {
-    if (word.length < 2 || word[word.length - 1] !== ".") return false;
+    if (!word || word.length < 2 || word[word.length - 1] !== ".") return false;
     const stem = word.slice(0, -1);
     if (stem.length === 1 && stem >= "A" && stem <= "Z") return true;
     return CS_ABBREVIATIONS.has(stem.toLowerCase());
   }
 
   function csStartsSentenceToken(word) {
-    let slice = word;
+    let slice = String(word || "");
     while (slice.length > 0) {
       const ch = slice[0];
       if (ch === '"' || ch === "'" || ch === "(" || ch === "[" || ch === "\u201c" || ch === "\u2018") {
@@ -423,85 +975,93 @@
     return (c >= "A" && c <= "Z") || (c >= "0" && c <= "9");
   }
 
-  function splitCodeShapeSentences(paragraph) {
-    const tokens = tokenizeCodeShapeProse(paragraph);
+  function splitCodeShapeSentenceTokens(tokens) {
     const sentences = [];
     let current = [];
     for (let i = 0; i < tokens.length; i++) {
       const token = tokens[i];
-      current.push(token.text);
-      if (i + 1 >= tokens.length || token.isAtomic) continue;
+      current.push(token);
+      if (i + 1 >= tokens.length) continue;
+      // Check trailing text piece so atomic links/code followed by "." still split cleanly
+      if (!token.trailingText) continue;
       const next = tokens[i + 1];
       if (
-        csEndsWithSentencePunctuation(token.text) &&
-        !csIsAbbreviationOrInitial(token.text) &&
-        csStartsSentenceToken(next.text)
+        csEndsWithSentencePunctuation(token.trailingText) &&
+        !(token.isPureText && csIsAbbreviationOrInitial(token.visibleText)) &&
+        csStartsSentenceToken(next.visibleText)
       ) {
-        sentences.push(current.join(" "));
+        sentences.push(current);
         current = [];
       }
     }
-    if (current.length > 0) sentences.push(current.join(" "));
+    if (current.length > 0) sentences.push(current);
     return sentences;
   }
 
-  function splitParentheticalChunks(sentence) {
-    const stack = [];
+  function splitParentheticalTokenChunks(sentenceTokens, opts) {
+    // Locate balanced top-level (...) spans using pure-text leading "(" and trailing ")" tokens
+    // while never splitting inside code spans, links, pills, or URLs.
     const pairs = [];
-    let i = 0;
-    while (i < sentence.length) {
-      if (sentence[i] === BACKTICK) {
-        const closeEnd = findClosingBacktickRun(sentence, i);
-        if (closeEnd > i) { i = closeEnd; continue; }
+    const stack = [];
+    for (let i = 0; i < sentenceTokens.length; i++) {
+      const tok = sentenceTokens[i];
+      if (tok.isPureText && tok.visibleText.includes("://")) continue;
+      if (tok.leadingText && tok.leadingText.startsWith("(")) {
+        // Count unmatched opening parens at start of token
+        let openCount = 0;
+        while (openCount < tok.leadingText.length && tok.leadingText[openCount] === "(") openCount++;
+        for (let k = 0; k < openCount; k++) stack.push(i);
       }
-      if (sentence[i] === "[") {
-        const linkEnd = matchBracketLinkEnd(sentence, i);
-        if (linkEnd > i) { i = linkEnd; continue; }
-      }
-      if (i === 0 || /\s/.test(sentence[i - 1])) {
-        let tokenEnd = i;
-        while (tokenEnd < sentence.length && !/\s/.test(sentence[tokenEnd])) tokenEnd++;
-        if (sentence.slice(i, tokenEnd).includes("://")) {
-          i = tokenEnd;
-          continue;
+      if (tok.trailingText && tok.trailingText.includes(")")) {
+        const trimmedTrailing = tok.trailingText.replace(/[.,;:!?]+$/, "");
+        let closeCount = 0;
+        for (let idx = trimmedTrailing.length - 1; idx >= 0 && trimmedTrailing[idx] === ")"; idx--) {
+          closeCount++;
+        }
+        for (let k = 0; k < closeCount && stack.length > 0; k++) {
+          pairs.push({ start: stack.pop(), end: i });
         }
       }
-      if (sentence[i] === "(") {
-        stack.push(i);
-      } else if (sentence[i] === ")" && stack.length > 0) {
-        pairs.push({ start: stack.pop(), end: i + 1 });
-      }
-      i++;
     }
+
+    if (pairs.length === 0) {
+      return [{ tokens: sentenceTokens, isParenthetical: false }];
+    }
+
     pairs.sort(function (a, b) { return a.start - b.start; });
     const outer = [];
     for (let p = 0; p < pairs.length; p++) {
-      if (outer.length === 0 || pairs[p].start >= outer[outer.length - 1].end) {
+      if (outer.length === 0 || pairs[p].start > outer[outer.length - 1].end) {
         outer.push(pairs[p]);
       }
     }
+
     const chunks = [];
     let last = 0;
     for (let p = 0; p < outer.length; p++) {
       const pair = outer[p];
-      const innerLen = pair.end - 1 - (pair.start + 1);
+      const parenTokens = sentenceTokens.slice(pair.start, pair.end + 1);
+      const parenVisibleLen = measureTokensVisibleLen(parenTokens);
+      const innerLen = Math.max(0, parenVisibleLen - 2);
       if (innerLen < CS_MIN_PARENTHETICAL_INNER_COLS) continue;
-      const before = sentence.slice(last, pair.start).trim();
-      if (before) chunks.push({ text: before, isParenthetical: false });
-      let chunkEnd = pair.end;
-      while (chunkEnd < sentence.length && ".,;:!?".includes(sentence[chunkEnd])) chunkEnd++;
-      chunks.push({ text: sentence.slice(pair.start, chunkEnd), isParenthetical: true });
-      last = chunkEnd;
-    }
-    const tail = sentence.slice(last).trim();
-    if (tail) {
-      if (chunks.length > 0 && /^[.,;:!?]+$/.test(tail)) {
-        chunks[chunks.length - 1].text += tail;
-      } else {
-        chunks.push({ text: tail, isParenthetical: false });
+
+      const beforeTokens = sentenceTokens.slice(last, pair.start);
+      const beforeCols = measureTokensVisibleLen(beforeTokens);
+      // Require minimum visible prefix if non-empty so tiny prefixes don't dangle alone
+      if (beforeTokens.length > 0 && beforeCols < CS_MIN_TRAILING_SEGMENT_COLS) continue;
+
+      if (beforeTokens.length > 0) {
+        chunks.push({ tokens: beforeTokens, isParenthetical: false });
       }
+      chunks.push({ tokens: parenTokens, isParenthetical: true });
+      last = pair.end + 1;
     }
-    return chunks.length > 0 ? chunks : [{ text: sentence, isParenthetical: false }];
+
+    const tailTokens = sentenceTokens.slice(last);
+    if (tailTokens.length > 0) {
+      chunks.push({ tokens: tailTokens, isParenthetical: false });
+    }
+    return chunks.length > 0 ? chunks : [{ tokens: sentenceTokens, isParenthetical: false }];
   }
 
   function csClauseDepthAfterConnector(word, depth, prefixCols, remainingCols) {
@@ -518,17 +1078,16 @@
     return trigger === "subord" ? Math.min(depth + 1, CS_MAX_SUBORDINATE_DEPTH) : 1;
   }
 
-  function csEndsWithClausePunctuation(word) {
-    if (!word) return false;
-    const last = word[word.length - 1];
+  function csEndsWithClausePunctuation(text) {
+    if (!text) return false;
+    const last = text[text.length - 1];
     return last === "," || last === ";" || last === ":" || last === "—" || last === "–";
   }
 
-  function splitCodeShapeClauses(text) {
-    const tokens = tokenizeCodeShapeProse(text);
+  function splitCodeShapeClauseTokens(tokens) {
     const segments = [];
     let current = [];
-    const totalCols = text.length;
+    const totalCols = measureTokensVisibleLen(tokens);
     let currentCols = 0;
     let consumedCols = 0;
     let depth = 0;
@@ -536,27 +1095,30 @@
     for (let i = 0; i < tokens.length; i++) {
       const token = tokens[i];
       const remainingCols = Math.max(0, totalCols - consumedCols);
-      if (current.length > 0 && !token.isAtomic) {
-        const nextDepth = csClauseDepthAfterConnector(token.text, depth, currentCols, remainingCols);
+      if (current.length > 0 && token.isPureText) {
+        const nextDepth = csClauseDepthAfterConnector(token.visibleText, depth, currentCols, remainingCols);
         if (nextDepth !== null) {
-          segments.push({ text: current.join(" "), depth: depth });
+          segments.push({ tokens: current, depth: depth });
           current = [];
           depth = nextDepth;
           currentCols = 0;
         }
       }
 
-      const trailingDash = current.length > 0 && (token.text === "—" || token.text === "–");
-      current.push(trailingDash ? "—" : token.text);
-      const tokenCols = token.text.length + 1;
+      current.push(token);
+      const tokenCols = token.visibleLen + (current.length > 1 ? 1 : 0);
       currentCols += tokenCols;
-      consumedCols += tokenCols;
+      consumedCols += token.visibleLen + (i > 0 ? 1 : 0);
 
       const afterCols = Math.max(0, totalCols - consumedCols);
-      const breakAfterPunct = !token.isAtomic && csEndsWithClausePunctuation(token.text) &&
-        currentCols >= CS_MIN_PUNCT_PREFIX_COLS && afterCols >= CS_MIN_PUNCT_REMAINING_COLS;
-      if (trailingDash || breakAfterPunct) {
-        segments.push({ text: current.join(" "), depth: depth });
+      const isStandaloneDash = token.isPureText && (token.visibleText === "—" || token.visibleText === "–");
+      const hasClausePunct = Boolean(token.trailingText && csEndsWithClausePunctuation(token.trailingText));
+      const canBreakAfterPunct = (isStandaloneDash || hasClausePunct) &&
+        currentCols >= CS_MIN_PUNCT_PREFIX_COLS &&
+        afterCols >= CS_MIN_PUNCT_REMAINING_COLS;
+
+      if (canBreakAfterPunct) {
+        segments.push({ tokens: current, depth: depth });
         current = [];
         depth = Math.max(depth, 1);
         currentCols = 0;
@@ -564,48 +1126,74 @@
     }
 
     if (current.length > 0) {
-      segments.push({ text: current.join(" "), depth: depth });
+      segments.push({ tokens: current, depth: depth });
     }
 
     for (let idx = segments.length - 1; idx > 0; idx--) {
-      if (segments[idx].text.length < CS_MIN_TRAILING_SEGMENT_COLS) {
-        segments[idx - 1].text += " " + segments[idx].text;
+      if (measureTokensVisibleLen(segments[idx].tokens) < CS_MIN_TRAILING_SEGMENT_COLS) {
+        segments[idx - 1].tokens = segments[idx - 1].tokens.concat(segments[idx].tokens);
         segments.splice(idx, 1);
       }
     }
     return segments;
   }
 
-  function shapeParagraphClauses(paragraph, layoutMode) {
+  function shapeParagraphClauses(paragraph, layoutMode, opts) {
     const mode = normalizeLayoutMode(layoutMode);
-    const clean = String(paragraph || "").replace(/\s+/g, " ").trim();
-    if (!clean) return [];
+    const raw = String(paragraph == null ? "" : paragraph);
+    if (!raw.trim()) return [];
+    const options = opts || {};
+    const nodes = parseInlineNodes(raw, options);
+    const allTokens = flattenNodesToProseTokens(nodes, options);
+    if (allTokens.length === 0) return [];
+
     const indent = usesCodeShapeIndent(mode);
-    const sentences = splitCodeShapeSentences(clean);
+    const sentences = splitCodeShapeSentenceTokens(allTokens);
     const lines = [];
 
     for (let s = 0; s < sentences.length; s++) {
-      const sentence = sentences[s];
-      if (sentence.length <= CS_DEFAULT_TARGET_WIDTH) {
-        lines.push({ text: sentence, depth: 0, parenthetical: false, sentenceStart: true });
+      const sentenceTokens = sentences[s];
+      const sentenceVisibleLen = measureTokensVisibleLen(sentenceTokens);
+      if (sentenceVisibleLen <= CS_DEFAULT_TARGET_WIDTH) {
+        lines.push({
+          text: tokensVisibleText(sentenceTokens),
+          tokens: sentenceTokens,
+          visibleLen: sentenceVisibleLen,
+          depth: 0,
+          parenthetical: false,
+          sentenceStart: true
+        });
         continue;
       }
-      const chunks = splitParentheticalChunks(sentence);
+
+      const chunks = splitParentheticalTokenChunks(sentenceTokens, options);
+      const sentenceLines = [];
       let firstSegment = true;
       let lastDepth = 0;
+
       for (let c = 0; c < chunks.length; c++) {
         const chunk = chunks[c];
         if (chunk.isParenthetical) {
           const depth = indent ? Math.min(lastDepth + 1, CS_MAX_SUBORDINATE_DEPTH) : 0;
-          lines.push({ text: chunk.text, depth: depth, parenthetical: true, sentenceStart: false });
+          sentenceLines.push({
+            text: tokensVisibleText(chunk.tokens),
+            tokens: chunk.tokens,
+            visibleLen: measureTokensVisibleLen(chunk.tokens),
+            depth: depth,
+            parenthetical: true,
+            sentenceStart: firstSegment
+          });
+          firstSegment = false;
           continue;
         }
-        const segments = splitCodeShapeClauses(chunk.text);
+        const segments = splitCodeShapeClauseTokens(chunk.tokens);
         for (let k = 0; k < segments.length; k++) {
           const seg = segments[k];
           const depth = indent ? (firstSegment ? 0 : Math.max(1, seg.depth)) : 0;
-          lines.push({
-            text: seg.text,
+          sentenceLines.push({
+            text: tokensVisibleText(seg.tokens),
+            tokens: seg.tokens,
+            visibleLen: measureTokensVisibleLen(seg.tokens),
             depth: depth,
             parenthetical: false,
             sentenceStart: firstSegment
@@ -614,115 +1202,33 @@
           firstSegment = false;
         }
       }
+
+      // Cross-chunk trailing orphan merge so short tails (e.g. "OK.") never dangle alone
+      for (let idx = sentenceLines.length - 1; idx > 0; idx--) {
+        if (sentenceLines[idx].visibleLen < CS_MIN_TRAILING_SEGMENT_COLS) {
+          const prev = sentenceLines[idx - 1];
+          prev.tokens = prev.tokens.concat(sentenceLines[idx].tokens);
+          prev.visibleLen = measureTokensVisibleLen(prev.tokens);
+          prev.text = tokensVisibleText(prev.tokens);
+          sentenceLines.splice(idx, 1);
+        }
+      }
+
+      for (let k = 0; k < sentenceLines.length; k++) {
+        lines.push(sentenceLines[k]);
+      }
     }
     return lines;
   }
 
-  function applyCodeShapeSemanticTokens(htmlText) {
-    // Only accent plain-text spans outside HTML tags and placeholder tokens.
-    return htmlText.replace(/(<[^>]+>|\x01[A-Z]+\d+\x01)|([^<\x01]+)/g, function (full, tagOrTok, plain) {
-      if (tagOrTok) return tagOrTok;
-      return plain.replace(/\b([A-Za-z][A-Za-z'’]*|\d+(?:[.,_]\d+)*(?:%|ms|s|px|kb|mb|gb)?)\b/g, function (word) {
-        if (/^\d/.test(word)) {
-          return '<span class="cs-tok-num">' + word + "</span>";
-        }
-        const norm = word.replace(/\u2019/g, "'").toLowerCase();
-        if (CS_NEGATION_WORDS.has(norm)) {
-          return '<span class="cs-tok-neg">' + word + "</span>";
-        }
-        if (CS_SUBORDINATING_WORDS.has(norm) || CS_COORDINATING_WORDS.has(norm) || CS_ADVERBIAL_WORDS.has(norm)) {
-          return '<span class="cs-tok-kw">' + word + "</span>";
-        }
-        return word;
-      });
-    });
-  }
-
-  function renderInlineMarkdown(raw, opts) {
-    const options = opts || {};
-    const codeSpans = [];
-    let work = String(raw || "").replace(INLINE_CODE_RE, function (_, inner) {
-      const idx = codeSpans.length;
-      codeSpans.push("<code>" + escapeHtml(inner) + "</code>");
-      return TOKEN_MARK + "CODE" + idx + TOKEN_MARK;
-    });
-
-    const links = [];
-    work = work.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (_, label, url) {
-      const safe = sanitizeUrl(url);
-      if (!safe) return escapeHtml(label);
-      const idx = links.length;
-      links.push(
-        '<a href="' + escapeHtml(safe) + '" target="_blank" rel="noopener noreferrer">' +
-        escapeHtml(label) +
-        "</a>"
-      );
-      return TOKEN_MARK + "LINK" + idx + TOKEN_MARK;
-    });
-
-    work = escapeHtml(work);
-
-    // Validated [[delegation:ID]] clickable pills (rejects path traversal like ../secret)
-    const pills = [];
-    work = work.replace(/\[\[delegation:([^\]]+)\]\]/g, function (full, rawId) {
-      const cleanId = String(rawId || "").trim();
-      if (!VALID_DELEGATION_ID_RE.test(cleanId)) {
-        return full;
-      }
-      const resolvedLabel = typeof options.resolveDelegationLabel === "function"
-        ? (options.resolveDelegationLabel(cleanId) || cleanId)
-        : cleanId;
-      const idx = pills.length;
-      pills.push(
-        '<button type="button" class="delegation-pill" data-action="open-delegation" data-delegation-id="' +
-        cleanId + '" title="' + escapeHtml(cleanId) +
-        '"><span class="delegation-pill-glyph" aria-hidden="true">⋔</span>' +
-        escapeHtml(resolvedLabel) +
-        "</button>"
-      );
-      return TOKEN_MARK + "PILL" + idx + TOKEN_MARK;
-    });
-
-    work = work.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    work = work.replace(/~~([^~]+)~~/g, "<del>$1</del>");
-    work = work.replace(/(^|[^\w*])\*([^*]+)\*(?=[^\w*]|$)/g, "$1<em>$2</em>");
-
-    if (options.semanticTokens) {
-      work = applyCodeShapeSemanticTokens(work);
-    }
-
-    const pillRe = new RegExp(TOKEN_MARK + "PILL(\\d+)" + TOKEN_MARK, "g");
-    const linkRe = new RegExp(TOKEN_MARK + "LINK(\\d+)" + TOKEN_MARK, "g");
-    const codeRe = new RegExp(TOKEN_MARK + "CODE(\\d+)" + TOKEN_MARK, "g");
-    work = work.replace(pillRe, function (_, idx) {
-      return pills[Number(idx)] || "";
-    });
-    work = work.replace(linkRe, function (_, idx) {
-      return links[Number(idx)] || "";
-    });
-    work = work.replace(codeRe, function (_, idx) {
-      return codeSpans[Number(idx)] || "";
-    });
-
-    return work;
-  }
-
-  function renderShapedParagraphHtml(pLines, layoutMode, inlineOpts) {
-    const mode = normalizeLayoutMode(layoutMode);
-    if (mode === "plain") {
-      return "<p>" + pLines.map(function (ln) {
-        return renderInlineMarkdown(ln, inlineOpts);
-      }).join("<br />") + "</p>";
-    }
-
-    // Group soft-wrapped lines into logical prose runs while honoring hard line breaks (trailing \ or 2+ spaces)
+  function groupParagraphRuns(pLines) {
     const runs = [];
     let current = [];
     for (let idx = 0; idx < pLines.length; idx++) {
       const rawLine = pLines[idx];
       const hasBackslashBreak = /\\$/.test(rawLine);
       const hasTwoSpaceBreak = / {2,}$/.test(rawLine);
-      const cleaned = hasBackslashBreak ? rawLine.slice(0, -1).trimEnd() : rawLine.trim();
+      const cleaned = hasBackslashBreak ? rawLine.slice(0, -1).replace(/[ \t]+$/, "") : rawLine.trim();
       if (cleaned) current.push(cleaned);
       if (hasBackslashBreak || hasTwoSpaceBreak) {
         if (current.length > 0) {
@@ -732,22 +1238,42 @@
       }
     }
     if (current.length > 0) runs.push(current.join(" "));
+    return runs;
+  }
 
+  function renderShapedInlineSegmentsHtml(pLines, layoutMode, inlineOpts) {
+    const mode = normalizeLayoutMode(layoutMode);
+    if (mode === "plain") {
+      return pLines.map(function (ln) {
+        return renderInlineMarkdown(ln, inlineOpts);
+      }).join("<br />");
+    }
+
+    const runs = groupParagraphRuns(pLines);
     const shapedInlineOpts = Object.assign({}, inlineOpts || {}, {
       semanticTokens: mode === "codeshape"
     });
     const lineHtmlParts = [];
     for (let r = 0; r < runs.length; r++) {
-      const shaped = shapeParagraphClauses(runs[r], mode);
+      const shaped = shapeParagraphClauses(runs[r], mode, shapedInlineOpts);
       for (let k = 0; k < shaped.length; k++) {
         const seg = shaped[k];
         const cls = "cs-line cs-d" + seg.depth +
           (seg.parenthetical ? " cs-parenthetical" : "") +
           (seg.sentenceStart ? " cs-sent-start" : "");
-        lineHtmlParts.push('<span class="' + cls + '">' + renderInlineMarkdown(seg.text, shapedInlineOpts) + "</span>");
+        lineHtmlParts.push('<span class="' + cls + '">' + serializeProseTokens(seg.tokens, shapedInlineOpts) + "</span>");
       }
     }
-    return '<p class="cs-para cs-mode-' + escapeHtml(mode) + '">' + lineHtmlParts.join("\n") + "</p>";
+    return lineHtmlParts.join("\n");
+  }
+
+  function renderShapedParagraphHtml(pLines, layoutMode, inlineOpts) {
+    const mode = normalizeLayoutMode(layoutMode);
+    const inner = renderShapedInlineSegmentsHtml(pLines, mode, inlineOpts);
+    if (mode === "plain") {
+      return "<p>" + inner + "</p>";
+    }
+    return '<p class="cs-para cs-mode-' + escapeHtml(mode) + '">' + inner + "</p>";
   }
 
   function renderCodeBlockHtml(lang, codeText) {
@@ -756,6 +1282,7 @@
     let bodyHtml;
     if (isDiff) {
       const lines = codeText.split("\n");
+      // Join with "" so block-level .code-diff-line spans inside <pre> do not double-space
       bodyHtml = lines.map(function (line) {
         const esc = escapeHtml(line);
         if (line.startsWith("+") && !line.startsWith("+++")) {
@@ -768,7 +1295,7 @@
           return '<span class="code-diff-line diff-hunk">' + esc + "</span>";
         }
         return '<span class="code-diff-line">' + esc + "</span>";
-      }).join("\n");
+      }).join("");
     } else {
       bodyHtml = escapeHtml(codeText);
     }
@@ -783,32 +1310,160 @@
     );
   }
 
-  function renderMarkdown(source, opts) {
-    const text = String(source == null ? "" : source).replace(/\r\n/g, "\n");
-    if (!text.trim()) return "";
-    const options = opts || {};
-    const layoutMode = options.layoutMode ? normalizeLayoutMode(options.layoutMode) : "plain";
-    const inlineOpts = {
-      resolveDelegationLabel: options.resolveDelegationLabel
-    };
-    const inlineMd = function (line) {
-      return renderInlineMarkdown(line, inlineOpts);
-    };
+  /* ---- Escape & Code-Span-Aware GFM Pipe Table Scanner ---- */
+  function splitTableRowCells(row) {
+    let s = String(row || "").trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    // Strip trailing unescaped pipe only
+    if (s.endsWith("|")) {
+      let bs = 0;
+      for (let k = s.length - 2; k >= 0 && s[k] === "\\"; k--) bs++;
+      if (bs % 2 === 0) s = s.slice(0, -1);
+    }
+    const cells = [];
+    let cur = "";
+    let i = 0;
+    while (i < s.length) {
+      const ch = s[i];
+      if (ch === BACKTICK) {
+        const closeEnd = findClosingBacktickRun(s, i);
+        if (closeEnd > i) {
+          cur += s.slice(i, closeEnd);
+          i = closeEnd;
+          continue;
+        }
+      }
+      if (ch === "\\" && i + 1 < s.length && s[i + 1] === "|") {
+        cur += "|";
+        i += 2;
+        continue;
+      }
+      if (ch === "|") {
+        cells.push(cur.trim());
+        cur = "";
+        i++;
+        continue;
+      }
+      cur += ch;
+      i++;
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
 
+  function isGfmTableSeparatorRow(line) {
+    if (!line || !line.includes("|") && !/^\s*:?-{3,}:?\s*$/.test(line)) return false;
+    const cells = splitTableRowCells(line);
+    if (cells.length === 0) return false;
+    for (let i = 0; i < cells.length; i++) {
+      if (!/^:?-{3,}:?$/.test(cells[i])) return false;
+    }
+    return true;
+  }
+
+  function hasUnescapedPipe(line) {
+    let i = 0;
+    while (i < line.length) {
+      if (line[i] === BACKTICK) {
+        const closeEnd = findClosingBacktickRun(line, i);
+        if (closeEnd > i) { i = closeEnd; continue; }
+      }
+      if (line[i] === "\\" && i + 1 < line.length) { i += 2; continue; }
+      if (line[i] === "|") return true;
+      i++;
+    }
+    return false;
+  }
+
+  function leadingIndentCols(line) {
+    let cols = 0;
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] === " ") cols += 1;
+      else if (line[i] === "\t") cols += 2;
+      else break;
+    }
+    return cols;
+  }
+
+  function stripIndentCols(line, maxCols) {
+    let cols = 0;
+    let i = 0;
+    while (i < line.length && cols < maxCols) {
+      if (line[i] === " ") {
+        cols += 1;
+        i++;
+      } else if (line[i] === "\t") {
+        cols += 2;
+        i++;
+      } else {
+        break;
+      }
+    }
+    return line.slice(i);
+  }
+
+  function matchListItemStart(line) {
+    const ulMatch = /^([ \t]*)([-*+])([ \t]+)(.*)$/.exec(line);
+    if (ulMatch) {
+      const indent = leadingIndentCols(ulMatch[1]);
+      return {
+        type: "ul",
+        startNum: 1,
+        indent: indent,
+        contentIndent: indent + ulMatch[2].length + leadingIndentCols(ulMatch[3]),
+        content: ulMatch[4]
+      };
+    }
+    const olMatch = /^([ \t]*)(\d+)\.([ \t]+)(.*)$/.exec(line);
+    if (olMatch) {
+      const indent = leadingIndentCols(olMatch[1]);
+      return {
+        type: "ol",
+        startNum: Number(olMatch[2]),
+        indent: indent,
+        contentIndent: indent + olMatch[2].length + 1 + leadingIndentCols(olMatch[3]),
+        content: olMatch[4]
+      };
+    }
+    return null;
+  }
+
+  function isBlockInterrupt(lines, idx) {
+    const line = lines[idx];
+    if (!line || !line.trim()) return true;
+    const trimmed = line.replace(/^ {0,3}/, "");
+    if (FENCE_LINE_RE.test(trimmed)) return true;
+    if (/^#{1,6}\s+/.test(trimmed)) return true;
+    if (/^>/.test(trimmed)) return true;
+    if (/^(?:---+|\*\*\*+|___+)\s*$/.test(trimmed)) return true;
+    if (matchListItemStart(line)) return true;
+    if (hasUnescapedPipe(line) && idx + 1 < lines.length && isGfmTableSeparatorRow(lines[idx + 1])) {
+      return true;
+    }
+    return false;
+  }
+
+  function parseMarkdownBlocks(lines, layoutMode, inlineOpts) {
     const blocks = [];
-    const lines = text.split("\n");
     let i = 0;
 
     while (i < lines.length) {
       const line = lines[i];
+      const trimmedLead = line.replace(/^ {0,3}/, "");
+
+      // Blank line
+      if (!line.trim()) {
+        i++;
+        continue;
+      }
 
       // Fenced code block
-      const fenceMatch = line.match(FENCE_OPEN_RE);
+      const fenceMatch = trimmedLead.match(FENCE_OPEN_RE);
       if (fenceMatch) {
         const fenceChar = fenceMatch[1][0];
         const fenceLen = fenceMatch[1].length;
         const lang = fenceMatch[2].trim();
-        const closeRe = new RegExp("^" + fenceChar + "{" + fenceLen + ",}\\s*$");
+        const closeRe = new RegExp("^ {0,3}" + fenceChar + "{" + fenceLen + ",}\\s*$");
         const codeLines = [];
         i++;
         while (i < lines.length) {
@@ -819,122 +1474,198 @@
           codeLines.push(lines[i]);
           i++;
         }
-        blocks.push(renderCodeBlockHtml(lang, codeLines.join("\n")));
-        continue;
-      }
-
-      // Blank line
-      if (!line.trim()) {
-        i++;
+        blocks.push({ type: "code", html: renderCodeBlockHtml(lang, codeLines.join("\n")) });
         continue;
       }
 
       // Horizontal rule
-      if (/^\s*(?:---|\*\*\*|___)\s*$/.test(line)) {
-        blocks.push("<hr />");
+      if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+        blocks.push({ type: "hr", html: "<hr />" });
         i++;
         continue;
       }
 
-      // Heading
-      const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+      // Heading H1-H6 (unsplit, inline-formatted without semantic word colors)
+      const headingMatch = /^(#{1,6})\s+(.+?)(?:\s+#+\s*)?$/.exec(trimmedLead);
       if (headingMatch) {
         const level = headingMatch[1].length;
-        blocks.push("<h" + level + ">" + inlineMd(headingMatch[2].trim()) + "</h" + level + ">");
+        blocks.push({
+          type: "heading",
+          html: "<h" + level + ">" + renderInlineMarkdown(headingMatch[2].trim(), inlineOpts) + "</h" + level + ">"
+        });
         i++;
         continue;
       }
 
-      // Blockquote
-      if (/^>\s?/.test(line)) {
+      // Recursive blockquote
+      if (/^>/.test(trimmedLead)) {
         const qLines = [];
-        while (i < lines.length && /^>\s?/.test(lines[i])) {
-          qLines.push(lines[i].replace(/^>\s?/, ""));
+        while (i < lines.length && /^ {0,3}>/.test(lines[i])) {
+          qLines.push(lines[i].replace(/^ {0,3}> ?/, ""));
           i++;
         }
-        blocks.push("<blockquote>" + renderShapedParagraphHtml(qLines, layoutMode, inlineOpts) + "</blockquote>");
+        const innerBlocks = parseMarkdownBlocks(qLines, layoutMode, inlineOpts);
+        blocks.push({
+          type: "blockquote",
+          html: "<blockquote>" + innerBlocks.map(function (b) { return b.html; }).join("") + "</blockquote>"
+        });
         continue;
       }
 
-      // GFM pipe table
-      if (
-        line.includes("|") &&
-        i + 1 < lines.length &&
-        /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1])
-      ) {
-        const splitCells = function (row) {
-          return row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(function (c) {
-            return c.trim();
-          });
-        };
-        const headers = splitCells(line);
+      // Escape & code-span-aware GFM pipe table
+      if (hasUnescapedPipe(line) && i + 1 < lines.length && isGfmTableSeparatorRow(lines[i + 1])) {
+        const headers = splitTableRowCells(line);
         i += 2;
         const rows = [];
-        while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
-          rows.push(splitCells(lines[i]));
+        while (i < lines.length && lines[i].trim() !== "" && hasUnescapedPipe(lines[i])) {
+          rows.push(splitTableRowCells(lines[i]));
           i++;
         }
-        const thead = "<thead><tr>" + headers.map(function (h) {
-          return "<th>" + inlineMd(h) + "</th>";
-        }).join("") + "</tr></thead>";
-        const tbody = "<tbody>" + rows.map(function (r) {
-          return "<tr>" + headers.map(function (_, colIdx) {
-            return "<td>" + inlineMd(r[colIdx] || "") + "</td>";
-          }).join("") + "</tr>";
-        }).join("") + "</tbody>";
-        blocks.push('<div class="md-table-wrap"><table class="md-table">' + thead + tbody + "</table></div>");
+        let colCount = headers.length;
+        for (let r = 0; r < rows.length; r++) {
+          if (rows[r].length > colCount) colCount = rows[r].length;
+        }
+        const theadCells = [];
+        for (let c = 0; c < colCount; c++) {
+          theadCells.push("<th>" + renderInlineMarkdown(headers[c] || "", inlineOpts) + "</th>");
+        }
+        const tbodyRows = rows.map(function (r) {
+          const cells = [];
+          for (let c = 0; c < colCount; c++) {
+            cells.push("<td>" + renderInlineMarkdown(r[c] || "", inlineOpts) + "</td>");
+          }
+          return "<tr>" + cells.join("") + "</tr>";
+        });
+        blocks.push({
+          type: "table",
+          html: '<div class="md-table-wrap"><table class="md-table"><thead><tr>' +
+            theadCells.join("") + "</tr></thead><tbody>" + tbodyRows.join("") + "</tbody></table></div>"
+        });
         continue;
       }
 
-      // Unordered list
-      if (/^\s*[-*+]\s+/.test(line)) {
-        const items = [];
-        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-          items.push(lines[i].replace(/^\s*[-*+]\s+/, ""));
-          i++;
-        }
-        blocks.push("<ul>" + items.map(function (it) {
-          return "<li>" + inlineMd(it) + "</li>";
-        }).join("") + "</ul>");
-        continue;
-      }
+      // Nested / ordered / unordered lists with continuation paragraphs & CodeShape inside <li>
+      const listStart = matchListItemStart(line);
+      if (listStart) {
+        const listType = listStart.type;
+        const baseIndent = listStart.indent;
+        const startNum = listStart.startNum;
+        const itemsHtml = [];
 
-      // Ordered list
-      if (/^\s*\d+\.\s+/.test(line)) {
-        const items = [];
-        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-          items.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
+        while (i < lines.length) {
+          const itemStart = matchListItemStart(lines[i]);
+          if (!itemStart || itemStart.type !== listType || itemStart.indent !== baseIndent) {
+            break;
+          }
+          const itemLines = [itemStart.content];
+          const minChildIndent = Math.max(baseIndent + 2, itemStart.contentIndent);
           i++;
+
+          while (i < lines.length) {
+            const cur = lines[i];
+            if (!cur.trim()) {
+              // Look ahead past blank lines to see if indented continuation or next sibling follows
+              let peek = i + 1;
+              while (peek < lines.length && !lines[peek].trim()) peek++;
+              if (peek >= lines.length) break;
+              const nextIndent = leadingIndentCols(lines[peek]);
+              const nextItem = matchListItemStart(lines[peek]);
+              if (nextIndent >= baseIndent + 2) {
+                itemLines.push("");
+                i++;
+                continue;
+              }
+              if (nextItem && nextItem.type === listType && nextItem.indent === baseIndent) {
+                i = peek;
+              }
+              break;
+            }
+
+            const curIndent = leadingIndentCols(cur);
+            const curItem = matchListItemStart(cur);
+            if (curItem && curItem.indent <= baseIndent) {
+              break;
+            }
+            if (curIndent >= baseIndent + 2) {
+              itemLines.push(stripIndentCols(cur, Math.min(curIndent, minChildIndent)));
+              i++;
+              continue;
+            }
+            // Lazy continuation line directly attached to the item paragraph (not a new block)
+            if (itemLines[itemLines.length - 1] !== "" && !isBlockInterrupt(lines, i)) {
+              itemLines.push(cur.trim());
+              i++;
+              continue;
+            }
+            break;
+          }
+
+          const childBlocks = parseMarkdownBlocks(itemLines, layoutMode, inlineOpts);
+          if (childBlocks.length === 1 && childBlocks[0].type === "paragraph") {
+            const mode = normalizeLayoutMode(layoutMode);
+            if (mode === "plain") {
+              itemsHtml.push("<li>" + renderShapedInlineSegmentsHtml(childBlocks[0].pLines, mode, inlineOpts) + "</li>");
+            } else {
+              itemsHtml.push(
+                '<li class="cs-li cs-mode-' + escapeHtml(mode) + '">' +
+                  renderShapedInlineSegmentsHtml(childBlocks[0].pLines, mode, inlineOpts) +
+                "</li>"
+              );
+            }
+          } else {
+            itemsHtml.push(
+              "<li>" + childBlocks.map(function (b) { return b.html; }).join("") + "</li>"
+            );
+          }
         }
-        blocks.push("<ol>" + items.map(function (it) {
-          return "<li>" + inlineMd(it) + "</li>";
-        }).join("") + "</ol>");
+
+        const openTag = listType === "ol"
+          ? (startNum !== 1 ? '<ol start="' + escapeHtml(String(startNum)) + '">' : "<ol>")
+          : "<ul>";
+        blocks.push({
+          type: "list",
+          html: openTag + itemsHtml.join("") + "</" + listType + ">"
+        });
         continue;
       }
 
       // Paragraph
       const pLines = [];
-      while (
-        i < lines.length &&
-        lines[i].trim() !== "" &&
-        !FENCE_LINE_RE.test(lines[i]) &&
-        !/^(#{1,4})\s+/.test(lines[i]) &&
-        !/^>\s?/.test(lines[i]) &&
-        !/^\s*[-*+]\s+/.test(lines[i]) &&
-        !/^\s*\d+\.\s+/.test(lines[i]) &&
-        !/^\s*(?:---|\*\*\*|___)\s*$/.test(lines[i])
-      ) {
+      while (i < lines.length && !isBlockInterrupt(lines, i)) {
         pLines.push(lines[i]);
         i++;
       }
       if (pLines.length > 0) {
-        blocks.push(renderShapedParagraphHtml(pLines, layoutMode, inlineOpts));
+        blocks.push({
+          type: "paragraph",
+          pLines: pLines,
+          html: renderShapedParagraphHtml(pLines, layoutMode, inlineOpts)
+        });
       } else {
+        // Safety advance on unexpected non-consumed line
+        blocks.push({
+          type: "paragraph",
+          pLines: [lines[i]],
+          html: renderShapedParagraphHtml([lines[i]], layoutMode, inlineOpts)
+        });
         i++;
       }
     }
 
-    return blocks.join("");
+    return blocks;
+  }
+
+  function renderMarkdown(source, opts) {
+    const text = String(source == null ? "" : source).replace(/\r\n/g, "\n");
+    if (!text.trim()) return "";
+    const options = opts || {};
+    const layoutMode = options.layoutMode ? normalizeLayoutMode(options.layoutMode) : "plain";
+    const inlineOpts = {
+      resolveDelegationLabel: options.resolveDelegationLabel,
+      allowBareDelegationIds: options.allowBareDelegationIds
+    };
+    const blocks = parseMarkdownBlocks(text.split("\n"), layoutMode, inlineOpts);
+    return blocks.map(function (b) { return b.html; }).join("");
   }
 
   /* =====================================================================
@@ -971,7 +1702,12 @@
   function compareJobsNewestFirst(a, b) {
     const tsA = extractJobRecencyMs(a);
     const tsB = extractJobRecencyMs(b);
-    if (tsA > 0 && tsB > 0 && tsB !== tsA) {
+    const hasTsA = tsA > 0 ? 1 : 0;
+    const hasTsB = tsB > 0 ? 1 : 0;
+    if (hasTsB !== hasTsA) {
+      return hasTsB - hasTsA;
+    }
+    if (tsB !== tsA) {
       return tsB - tsA;
     }
 
@@ -981,11 +1717,10 @@
       return idB - idA;
     }
 
-    if (tsB !== tsA) {
-      return tsB - tsA;
-    }
-
-    return String((b && b.id) || "").localeCompare(String((a && a.id) || ""));
+    const strA = String((a && a.id) || "");
+    const strB = String((b && b.id) || "");
+    if (strA === strB) return 0;
+    return strB < strA ? -1 : 1;
   }
 
   function activeStateSortRank(job) {
@@ -1136,6 +1871,8 @@
       daemon: null,
       model: "",
       effort: "",
+      daemonLayoutMode: "codeshape",
+      layoutOverride: null,
       layoutMode: "codeshape",
       toolReasoningMode: "compact",
       toolReasoningLines: null,
@@ -1158,8 +1895,12 @@
         text: "",
         cursor: 0,
         rev: 0,
+        server_text: "",
+        server_rev: 0,
         origin_client_id: "",
-        dirty: false
+        dirty: false,
+        inflight: null,
+        conflict: false
       },
       deepen: {
         available: false,
@@ -1173,10 +1914,102 @@
       activeThread: { type: "assistant", id: "assistant" },
       delegationDetails: new Map(),
       delegationLoading: new Set(),
+      approvalNotes: new Map(),
       reviewNotes: [],
       pendingAttachments: [],
       openDisclosures: new Set()
     };
+  }
+
+  function normalizeLayoutOverride(raw) {
+    if (raw == null) return null;
+    const val = String(raw).trim().toLowerCase();
+    if (!val || val === "follow" || val === "daemon" || val === "auto") return null;
+    if (val === "plain" || val === "calm" || val === "codeshape") return val;
+    return null;
+  }
+
+  function getEffectiveLayoutMode(store) {
+    if (!store) return "codeshape";
+    return store.layoutOverride || store.daemonLayoutMode || "codeshape";
+  }
+
+  function setLayoutOverride(store, choice) {
+    if (!store) return "codeshape";
+    store.layoutOverride = normalizeLayoutOverride(choice);
+    store.layoutMode = getEffectiveLayoutMode(store);
+    return store.layoutMode;
+  }
+
+  function setLocalDraft(store, text, cursor) {
+    if (!store || !store.draft) return;
+    const nextText = String(text == null ? "" : text);
+    const nextCursor = typeof cursor === "number" && cursor >= 0
+      ? Math.min(cursor, nextText.length)
+      : nextText.length;
+    store.draft.text = nextText;
+    store.draft.cursor = nextCursor;
+    store.draft.dirty = (nextText !== store.draft.server_text) || Boolean(store.draft.conflict);
+  }
+
+  function markDraftSent(store, text, cursor) {
+    if (!store || !store.draft) return null;
+    const sentText = String(text == null ? store.draft.text : text);
+    const sentCursor = typeof cursor === "number" && cursor >= 0
+      ? Math.min(cursor, sentText.length)
+      : Math.min(store.draft.cursor, sentText.length);
+    store.draft.inflight = {
+      text: sentText,
+      cursor: sentCursor,
+      base_rev: store.draft.rev
+    };
+    return store.draft.inflight;
+  }
+
+  function approvalRevisionKey(job) {
+    if (!job || typeof job !== "object") return ":";
+    const effRev = (job.guard && job.guard.rev != null) ? job.guard.rev : job.rev;
+    const effSeq = (job.guard && job.guard.decision_seq != null) ? job.guard.decision_seq : job.decision_seq;
+    return String(effRev != null ? effRev : "") + ":" + String(effSeq != null ? effSeq : "");
+  }
+
+  function setApprovalNoteDraft(store, delegationId, revKey, text) {
+    if (!store || !store.approvalNotes || !delegationId) return;
+    const val = String(text == null ? "" : text);
+    const key = String(revKey == null ? ":" : revKey);
+    if (!val) {
+      store.approvalNotes.delete(delegationId);
+      return;
+    }
+    const existing = store.approvalNotes.get(delegationId);
+    // Preserve original revision key while editing so a mid-typing revision bump keeps warning visible
+    const trackedRevKey = (existing && existing.text && existing.revKey) ? existing.revKey : key;
+    store.approvalNotes.set(delegationId, {
+      text: val,
+      revKey: trackedRevKey
+    });
+  }
+
+  function getApprovalNoteDraft(store, delegationId, currentRevKey) {
+    if (!store || !store.approvalNotes || !delegationId) {
+      return { text: "", revChanged: false, storedRevKey: "" };
+    }
+    const rec = store.approvalNotes.get(delegationId);
+    if (!rec || !rec.text) {
+      return { text: "", revChanged: false, storedRevKey: "" };
+    }
+    const curKey = String(currentRevKey == null ? ":" : currentRevKey);
+    const revChanged = Boolean(rec.revKey && curKey && rec.revKey !== curKey);
+    return {
+      text: rec.text,
+      revChanged: revChanged,
+      storedRevKey: rec.revKey
+    };
+  }
+
+  function clearApprovalNoteDraft(store, delegationId) {
+    if (!store || !store.approvalNotes || !delegationId) return;
+    store.approvalNotes.delete(delegationId);
   }
 
   function isSystemHandoffPayloadText(rawText) {
@@ -1237,19 +2070,34 @@
       return "Scheduled wake";
     }
 
-    // Strip redundant leading TUI prompt/handoff glyphs when rendered inside a system event pill
-    let cleaned = trimmed.replace(/^[⋔↳]\s+/, "");
-    // Linkify bare dlg_N references (when not already wrapped in [[delegation:...]])
-    cleaned = cleaned.replace(/(^|[^\w:\[])(dlg_\d+)\b/g, "$1[[delegation:$2]]");
-    return cleaned;
+    // Strip redundant leading TUI prompt/handoff glyphs when rendered inside a system event pill.
+    // Bare dlg_N linkification is handled safely inside ordinary text nodes by parseInlineNodes().
+    return trimmed.replace(/^[⋔↳]\s+/, "");
   }
 
-  function normalizeEntryRole(role, text, attachments) {
+  function normalizeEntryRole(role, text, attachments, entryMeta) {
+    const meta = entryMeta && typeof entryMeta === "object" ? entryMeta : null;
+    const eventKind = meta ? String(meta.event_kind || meta.kind || "").toLowerCase() : "";
+    const origin = meta ? String(meta.origin || meta.source || "").toLowerCase() : "";
+
+    if (eventKind === "delegation_queued") return "delegation_queued";
+    if (eventKind === "handoff_sent" || eventKind === "scheduled_wake" || eventKind === "worker_handoff") {
+      return "handoff_sent";
+    }
+    if (origin === "system" || origin === "scheduler" || origin === "daemon") {
+      if (role === "delegation_queued") return "delegation_queued";
+      if (role === "turn_summary") return "turn_summary";
+      if (role === "notice") return "notice";
+      return "handoff_sent";
+    }
+
     switch (role) {
       case "user":
       case "user_prose": {
         const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
-        if (!hasAttachments && isSystemHandoffPayloadText(text)) {
+        const isLegacyReplay = Boolean(meta && (meta.legacy === true || meta.legacy_replay === true));
+        const hasSubmissionId = Boolean(meta && meta.submission_id);
+        if (isLegacyReplay && !hasSubmissionId && origin !== "user" && !hasAttachments && isSystemHandoffPayloadText(text)) {
           return "handoff_sent";
         }
         return "user";
@@ -1285,6 +2133,19 @@
 
     const type = msg.type;
 
+    // Handle direct RPC response to draft_update (accepted/rejected optimistic concurrency ack)
+    if (!type && msg.op === "draft_update") {
+      const res = applyDraftAck(store, msg);
+      if (res.applied) changed.push("draft");
+      if (res.conflict) changed.push("draft_conflict");
+      return {
+        changed: changed,
+        draftApplied: res.applied,
+        draftAccepted: Boolean(msg.accepted),
+        draftConflict: res.conflict || null
+      };
+    }
+
     if (type === "daemon_restarting") {
       store.daemonRestarting = true;
       if (store.draft.text && store.draft.text.length > 0) {
@@ -1311,11 +2172,15 @@
       }
       if (daemonChanged) {
         store.draft.rev = 0;
+        store.draft.server_rev = 0;
+        store.draft.server_text = "";
+        store.draft.conflict = false;
       }
       if (typeof msg.model === "string") store.model = msg.model;
       if (typeof msg.effort === "string") store.effort = msg.effort;
       if (typeof msg.layout_mode === "string") {
-        store.layoutMode = normalizeLayoutMode(msg.layout_mode);
+        store.daemonLayoutMode = normalizeLayoutMode(msg.layout_mode);
+        store.layoutMode = getEffectiveLayoutMode(store);
       }
       if (typeof msg.tool_reasoning_mode === "string") {
         store.toolReasoningMode = normalizeToolReasoningMode(msg.tool_reasoning_mode);
@@ -1342,16 +2207,44 @@
 
       for (const raw of serverEntries) {
         if (!raw || typeof raw !== "object") continue;
-        const entry = Object.assign({}, raw, { role: normalizeEntryRole(raw.role, raw.text, raw.attachments) });
+        const entry = Object.assign({}, raw, {
+          role: normalizeEntryRole(raw.role, raw.text, raw.attachments, raw)
+        });
         if (entry.submission_id) seenSubmissionIds.add(entry.submission_id);
         store.entries.push(entry);
         if (entry.id != null) store.entryById.set(entry.id, entry);
       }
 
-      for (const [sid, pending] of store.pendingSubmissions.entries()) {
+      // Also drop any previously unknown/failed submissions that actually arrived in the authoritative snapshot
+      if (seenSubmissionIds.size > 0 && store.failedSubmissions.length > 0) {
+        store.failedSubmissions = store.failedSubmissions.filter(function (f) {
+          return !seenSubmissionIds.has(f.submission_id);
+        });
+      }
+
+      const lostAckSubmissions = [];
+      for (const [sid, pending] of Array.from(store.pendingSubmissions.entries())) {
         if (seenSubmissionIds.has(sid)) {
-          pending.entry_seen = true;
-          if (pending.acked) store.pendingSubmissions.delete(sid);
+          // Authoritative snapshot contains this submission_id -> treat as confirmed even if submit_ack was lost
+          store.pendingSubmissions.delete(sid);
+        } else if (options.isReconnect) {
+          // Unmatched pending send after reconnect -> recoverable "delivery unknown" with idempotent retry ID
+          store.pendingSubmissions.delete(sid);
+          const alreadyListed = store.failedSubmissions.some(function (f) {
+            return f.submission_id === sid;
+          });
+          if (!alreadyListed) {
+            const unknownRec = {
+              submission_id: sid,
+              text: pending.text,
+              attachments: Array.isArray(pending.attachments) ? pending.attachments.slice() : [],
+              code: "delivery_unknown",
+              status: "delivery_unknown",
+              message: "Delivery unknown after reconnect — retry safely"
+            };
+            store.failedSubmissions.push(unknownRec);
+            lostAckSubmissions.push(unknownRec);
+          }
         } else {
           store.entries.push({
             id: pending.local_id,
@@ -1367,30 +2260,45 @@
 
       store.work = normalizeWork(msg.work);
 
+      let draftNeedsFlush = false;
+      let draftConflict = null;
       if (msg.draft && typeof msg.draft === "object") {
-        const res = applyDraftEvent(store, msg.draft, true, Boolean(options.isReconnect));
+        const res = applyDraftEvent(store, msg.draft, true, Boolean(options.isReconnect), daemonChanged);
         if (res.applied) changed.push("draft");
+        if (res.needsFlush) draftNeedsFlush = true;
+        if (res.conflict) {
+          draftConflict = res.conflict;
+          changed.push("draft_conflict");
+        }
+      } else if (options.isReconnect && store.draft.dirty) {
+        draftNeedsFlush = true;
       }
 
       if (msg.deepen && typeof msg.deepen === "object") {
         applyDeepenEvent(store, msg.deepen);
       }
 
-      const draftNeedsFlush = Boolean(options.isReconnect && store.draft.dirty && store.draft.text.length > 0);
-      changed.push("snapshot", "entries", "turn", "work", "deepen", "meta");
-      return { changed: changed, daemonChanged: daemonChanged, draftNeedsFlush: draftNeedsFlush };
+      changed.push("snapshot", "entries", "turn", "work", "deepen", "meta", "layout_meta");
+      return {
+        changed: changed,
+        daemonChanged: daemonChanged,
+        draftNeedsFlush: draftNeedsFlush,
+        draftConflict: draftConflict,
+        lostAckSubmissions: lostAckSubmissions
+      };
     }
 
     if (type === "entry_append") {
       const raw = msg.entry && typeof msg.entry === "object" ? msg.entry : msg;
-      const role = normalizeEntryRole(raw.role, raw.text, raw.attachments);
+      const role = normalizeEntryRole(raw.role, raw.text, raw.attachments, raw);
       const entry = Object.assign({}, raw, { role: role });
 
       if (entry.id != null && store.entryById.has(entry.id)) {
         return { changed: [] };
       }
 
-      if (role === "user" && entry.submission_id && store.pendingSubmissions.has(entry.submission_id)) {
+      // Reconcile pending submissions by submission_id regardless of visual role
+      if (entry.submission_id && store.pendingSubmissions.has(entry.submission_id)) {
         const pending = store.pendingSubmissions.get(entry.submission_id);
         const idx = store.entries.findIndex(function (e) {
           return e.submission_id === entry.submission_id || e.id === pending.local_id;
@@ -1405,7 +2313,18 @@
         pending.hub_entry_id = entry.id;
         if (pending.acked) store.pendingSubmissions.delete(entry.submission_id);
         changed.push("entries");
-        return { changed: changed, reconciledSubmission: entry.submission_id };
+        return { changed: changed, reconciledSubmission: entry.submission_id, entry: entry };
+      }
+
+      // Clear any matching failed/delivery_unknown record if the entry actually landed
+      if (entry.submission_id && store.failedSubmissions.length > 0) {
+        const beforeLen = store.failedSubmissions.length;
+        store.failedSubmissions = store.failedSubmissions.filter(function (f) {
+          return f.submission_id !== entry.submission_id;
+        });
+        if (store.failedSubmissions.length !== beforeLen) {
+          changed.push("entries");
+        }
       }
 
       if (role === "assistant") {
@@ -1426,8 +2345,9 @@
       const raw = msg.entry && typeof msg.entry === "object" ? msg.entry : msg;
       if (raw.id == null) return { changed: [] };
       const existing = store.entryById.get(raw.id);
-      const updated = Object.assign({}, existing || {}, raw, {
-        role: normalizeEntryRole(raw.role || (existing && existing.role), raw.text !== undefined ? raw.text : (existing && existing.text), raw.attachments !== undefined ? raw.attachments : (existing && existing.attachments))
+      const merged = Object.assign({}, existing || {}, raw);
+      const updated = Object.assign({}, merged, {
+        role: normalizeEntryRole(merged.role, merged.text, merged.attachments, merged)
       });
       if (existing) {
         const idx = store.entries.indexOf(existing);
@@ -1445,7 +2365,7 @@
       store.entryById.clear();
       store.turn.streaming_text = "";
       store.turn.streaming_reasoning = "";
-      changed.push("entries", "stream");
+      changed.push("entries", "entries_clear", "stream");
       return { changed: changed };
     }
 
@@ -1476,9 +2396,15 @@
       }
       let displayChanged = false;
       if (typeof msg.layout_mode === "string") {
-        const nextLayout = normalizeLayoutMode(msg.layout_mode);
-        if (nextLayout !== store.layoutMode) {
-          store.layoutMode = nextLayout;
+        const nextDaemonLayout = normalizeLayoutMode(msg.layout_mode);
+        const prevEffective = store.layoutMode;
+        if (nextDaemonLayout !== store.daemonLayoutMode) {
+          store.daemonLayoutMode = nextDaemonLayout;
+          changed.push("layout_meta");
+        }
+        const nextEffective = getEffectiveLayoutMode(store);
+        if (nextEffective !== prevEffective) {
+          store.layoutMode = nextEffective;
           displayChanged = true;
         }
       }
@@ -1521,15 +2447,21 @@
     }
 
     if (type === "draft_update") {
-      const res = applyDraftEvent(store, msg, false, false);
+      const res = applyDraftEvent(store, msg, false, false, false);
       if (res.applied) changed.push("draft");
-      return { changed: changed, draftApplied: res.applied };
+      if (res.conflict) changed.push("draft_conflict");
+      return { changed: changed, draftApplied: res.applied, draftConflict: res.conflict || null };
     }
 
     if (type === "submit_ack") {
       const sid = msg.submission_id;
-      if (typeof msg.draft_rev === "number" && msg.draft_rev > store.draft.rev) {
-        store.draft.rev = msg.draft_rev;
+      if (typeof msg.draft_rev === "number" && msg.draft_rev >= store.draft.rev) {
+        store.draft.server_rev = Math.max(store.draft.server_rev, msg.draft_rev);
+        if (!store.draft.dirty) {
+          store.draft.rev = msg.draft_rev;
+          store.draft.server_text = store.draft.text;
+          store.draft.conflict = false;
+        }
       }
       if (sid && store.pendingSubmissions.has(sid)) {
         const pending = store.pendingSubmissions.get(sid);
@@ -1572,14 +2504,13 @@
         text: failedText,
         attachments: failedAttachments,
         code: msg.code || "rejected",
+        status: "rejected",
         message: msg.message || "Message could not be sent."
       };
       store.failedSubmissions.push(record);
-      // Preserve active composer draft: only restore into composer if empty!
-      if (!store.draft.text && failedText) {
-        store.draft.text = failedText;
-        store.draft.cursor = failedText.length;
-        store.draft.dirty = true;
+      // Preserve active composer draft: only restore into composer if empty and clean!
+      if (!store.draft.text && !store.draft.dirty && failedText) {
+        setLocalDraft(store, failedText, failedText.length);
         changed.push("draft");
       }
       changed.push("entries", "submit_nack");
@@ -1629,43 +2560,139 @@
     return { changed: [] };
   }
 
-  function applyDraftEvent(store, obj, isSnapshot, isReconnect) {
+  function applyDraftAck(store, obj) {
+    const text = typeof obj.text === "string" ? obj.text : "";
+    const rawCursor = typeof obj.cursor === "number" && obj.cursor >= 0 ? obj.cursor : text.length;
+    const cursor = Math.min(rawCursor, text.length);
+    const rev = typeof obj.rev === "number" && obj.rev >= 0 ? obj.rev : store.draft.rev;
+    const origin = typeof obj.origin_client_id === "string" ? obj.origin_client_id : "";
+
+    store.draft.inflight = null;
+    if (rev > store.draft.server_rev) store.draft.server_rev = rev;
+    store.draft.server_text = text;
+
+    if (obj.accepted) {
+      store.draft.rev = rev;
+      store.draft.origin_client_id = origin || store.clientId;
+      store.draft.conflict = false;
+      // Clear dirty ONLY if local editor still matches what server acknowledged
+      store.draft.dirty = store.draft.text !== text;
+      return { applied: false, conflict: null };
+    }
+
+    // Rejected because another client advanced the server revision beyond our base_rev
+    if (!store.draft.dirty || store.draft.text === text) {
+      const changed = store.draft.text !== text || store.draft.cursor !== cursor;
+      store.draft.text = text;
+      store.draft.cursor = cursor;
+      store.draft.rev = rev;
+      store.draft.origin_client_id = origin;
+      store.draft.dirty = false;
+      store.draft.conflict = false;
+      return { applied: changed, conflict: null };
+    }
+
+    // Keep local draft and original base_rev untouched; surface conflict instead of rebasing stale text
+    store.draft.conflict = true;
+    return {
+      applied: false,
+      conflict: {
+        base_rev: store.draft.rev,
+        server_rev: rev,
+        server_text: text,
+        local_text: store.draft.text
+      }
+    };
+  }
+
+  function applyDraftEvent(store, obj, isSnapshot, isReconnect, daemonChanged) {
     const text = typeof obj.text === "string" ? obj.text : "";
     const rawCursor = typeof obj.cursor === "number" && obj.cursor >= 0 ? obj.cursor : text.length;
     const cursor = Math.min(rawCursor, text.length);
     const rev = typeof obj.rev === "number" && obj.rev >= 0 ? obj.rev : 0;
     const origin = typeof obj.origin_client_id === "string" ? obj.origin_client_id : "";
 
-    if (rev > store.draft.rev) {
-      store.draft.rev = rev;
+    if (rev > store.draft.server_rev || isSnapshot) {
+      store.draft.server_rev = rev;
     }
+    store.draft.server_text = text;
 
-    // Never clobber local typing from our own client_id echo
+    // Our own live echo acknowledges our draft_update!
     if (!isSnapshot && origin && origin === store.clientId) {
-      return { applied: false };
+      store.draft.rev = rev;
+      store.draft.origin_client_id = origin;
+      store.draft.inflight = null;
+      store.draft.conflict = false;
+      store.draft.dirty = store.draft.text !== text;
+      return { applied: false, needsFlush: false, conflict: null };
     }
 
     // Never clobber in-flight submissions on reconnect
     if (isReconnect && store.pendingSubmissions.size > 0) {
-      return { applied: false };
+      return { applied: false, needsFlush: false, conflict: null };
     }
 
-    // Never clobber unsent local edits
-    const preserveLocal =
-      (!isSnapshot && store.draft.dirty) ||
-      (isReconnect && (store.draft.dirty || (store.draft.text.length > 0 && store.draft.text !== text)));
+    // Reconcile unsent local edits (including intentional empty-string "" deletion!)
+    if (store.draft.dirty) {
+      if (store.draft.text === text) {
+        // Server already converged to our exact local text (e.g. our update landed before disconnect)
+        store.draft.rev = rev;
+        store.draft.origin_client_id = origin;
+        store.draft.inflight = null;
+        store.draft.dirty = false;
+        store.draft.conflict = false;
+        return { applied: false, needsFlush: false, conflict: null };
+      }
 
-    if (preserveLocal) {
-      store.draft.dirty = true;
-      return { applied: false };
+      if (isSnapshot) {
+        if (daemonChanged || rev === store.draft.rev) {
+          // Server did NOT move past our original base revision -> flush our local edit (even "")
+          store.draft.conflict = false;
+          return { applied: false, needsFlush: true, conflict: null };
+        }
+        // Server moved to a newer revision from another client while we were offline:
+        // NEVER silently rebase stale text onto rev; preserve original base_rev and flag conflict.
+        store.draft.conflict = true;
+        return {
+          applied: false,
+          needsFlush: false,
+          conflict: {
+            base_rev: store.draft.rev,
+            server_rev: rev,
+            server_text: text,
+            local_text: store.draft.text
+          }
+        };
+      }
+
+      // Live update from another client while we have unsent local edits:
+      // keep original base_rev so server concurrency guard detects conflict cleanly.
+      const isConflict = rev > store.draft.rev;
+      store.draft.conflict = isConflict;
+      return {
+        applied: false,
+        needsFlush: false,
+        conflict: isConflict ? {
+          base_rev: store.draft.rev,
+          server_rev: rev,
+          server_text: text,
+          local_text: store.draft.text
+        } : null
+      };
     }
 
+    // Local is clean -> accept server draft verbatim (including empty string from another client)
     const changed = store.draft.text !== text || store.draft.cursor !== cursor;
     store.draft.text = text;
     store.draft.cursor = cursor;
+    store.draft.rev = rev;
+    store.draft.server_rev = rev;
+    store.draft.server_text = text;
     store.draft.origin_client_id = origin;
+    store.draft.inflight = null;
     store.draft.dirty = false;
-    return { applied: changed };
+    store.draft.conflict = false;
+    return { applied: changed, needsFlush: false, conflict: null };
   }
 
   function applyDeepenEvent(store, obj) {
@@ -1676,8 +2703,9 @@
     if (typeof obj.tool_count === "number") store.deepen.tool_count = obj.tool_count;
     if (typeof obj.can_undo === "boolean") store.deepen.can_undo = obj.can_undo;
     if (typeof obj.origin_client_id === "string") store.deepen.origin_client_id = obj.origin_client_id;
-    if (typeof obj.draft_rev === "number" && obj.draft_rev > store.draft.rev) {
-      store.draft.rev = obj.draft_rev;
+    if (typeof obj.draft_rev === "number" && obj.draft_rev > store.draft.server_rev) {
+      store.draft.server_rev = obj.draft_rev;
+      if (!store.draft.dirty) store.draft.rev = obj.draft_rev;
       store.deepen.draft_rev = obj.draft_rev;
     }
   }
@@ -1822,6 +2850,9 @@
     const store = createStore();
     let ws = null;
     let reconnectTimer = null;
+    let authProbeTimer = null;
+    let authProbeAttempt = 0;
+    let authProbeInFlight = false;
     let pingTimer = null;
     let draftDebounceTimer = null;
     let toastTimer = null;
@@ -1841,7 +2872,14 @@
     let mobileBaselineViewportHeight = 0;
     let mobileBaselineViewportWidth = 0;
     let mobileKbWasOpen = false;
+    let mobileViewportRaf = null;
+    let mobileViewportPendingKeepBottom = false;
+    let mobileScrollRaf = null;
+    let mobileScrollTimer = null;
+    let liveStreamRaf = null;
     let streamPinnedToBottom = true;
+    let railTriggerEl = null;
+    const delegationFetchGen = new Map();
 
     const $ = function (id) { return doc.getElementById(id); };
 
@@ -1851,6 +2889,8 @@
       authTokenInput: $("authTokenInput"),
       authError: $("authError"),
       authSubmitBtn: $("authSubmitBtn"),
+      authRecovery: $("authRecovery"),
+      authRetryBtn: $("authRetryBtn"),
       app: $("app"),
       rail: $("rail"),
       railBackdrop: $("railBackdrop"),
@@ -1885,6 +2925,11 @@
       moreMenu: $("moreMenu"),
       themeToggleItem: $("themeToggleItem"),
       themeLabel: $("themeLabel"),
+      layoutFollowItem: $("layoutFollowItem"),
+      layoutFollowLabel: $("layoutFollowLabel"),
+      layoutPlainItem: $("layoutPlainItem"),
+      layoutCalmItem: $("layoutCalmItem"),
+      layoutCodeshapeItem: $("layoutCodeshapeItem"),
       reconnectItem: $("reconnectItem"),
       menuConnMeta: $("menuConnMeta"),
       menuAuthSep: $("menuAuthSep"),
@@ -1910,7 +2955,6 @@
       composerAttachments: $("composerAttachments"),
       composerInput: $("composerInput"),
       modelLabel: $("modelLabel"),
-      phaseLabel: $("phaseLabel"),
       deepenStartBtn: $("deepenStartBtn"),
       stopBtn: $("stopBtn"),
       sendBtn: $("sendBtn"),
@@ -1964,6 +3008,63 @@
       applyTheme(saved);
     }
 
+    function layoutDisplayName(mode) {
+      switch (normalizeLayoutMode(mode)) {
+        case "plain": return "Plain";
+        case "calm": return "Calm";
+        case "clauses": return "Clauses";
+        default: return "CodeShape";
+      }
+    }
+
+    function renderLayoutMenu() {
+      if (els.layoutFollowLabel) {
+        els.layoutFollowLabel.textContent =
+          "Follow daemon (currently " + layoutDisplayName(store.daemonLayoutMode) + ")";
+      }
+      const activeChoice = store.layoutOverride || "follow";
+      const items = [
+        [els.layoutFollowItem, "follow"],
+        [els.layoutPlainItem, "plain"],
+        [els.layoutCalmItem, "calm"],
+        [els.layoutCodeshapeItem, "codeshape"]
+      ];
+      for (let i = 0; i < items.length; i++) {
+        const el = items[i][0];
+        const key = items[i][1];
+        if (el) el.setAttribute("aria-checked", activeChoice === key ? "true" : "false");
+      }
+    }
+
+    function applyLayoutOverride(choice, skipRender) {
+      const prevEffective = store.layoutMode;
+      const nextEffective = setLayoutOverride(store, choice);
+      try {
+        if (store.layoutOverride) {
+          win.localStorage.setItem("simplex_layout_override", store.layoutOverride);
+        } else {
+          win.localStorage.removeItem("simplex_layout_override");
+        }
+      } catch (_) {}
+      renderLayoutMenu();
+      if (!skipRender && nextEffective !== prevEffective) {
+        if (store.activeThread.type === "assistant") {
+          renderAssistantStream(false, { forceRebuild: true });
+        } else if (store.activeThread.type === "delegation") {
+          renderDelegationStream();
+        }
+      }
+    }
+
+    function initLayoutPreference() {
+      let saved = null;
+      try {
+        saved = win.localStorage.getItem("simplex_layout_override");
+      } catch (_) {}
+      setLayoutOverride(store, saved);
+      renderLayoutMenu();
+    }
+
     function setConnectionStatus(status) {
       store.connection = status;
       const label = status === "connected"
@@ -1993,8 +3094,15 @@
       }
     }
 
-    function showAuthGate(errorMsg) {
+    function showAuthGate(errorMsg, opts) {
+      const options = opts || {};
+      const isTailscaleRecovery = Boolean(options.tailscaleRecovery);
       if (els.authGate) els.authGate.classList.remove("hidden");
+      if (els.authForm) els.authForm.classList.toggle("hidden", isTailscaleRecovery);
+      if (els.authRecovery) els.authRecovery.classList.toggle("hidden", !isTailscaleRecovery);
+      if (els.authRetryBtn) {
+        els.authRetryBtn.textContent = isTailscaleRecovery ? "Retry Tailscale sign-in" : "Retry connection";
+      }
       if (els.authError) {
         if (errorMsg) {
           els.authError.textContent = errorMsg;
@@ -2004,13 +3112,15 @@
           els.authError.classList.add("hidden");
         }
       }
-      if (els.authTokenInput) {
+      if (!isTailscaleRecovery && els.authTokenInput) {
         win.setTimeout(function () { els.authTokenInput.focus(); }, 30);
       }
     }
 
     function hideAuthGate() {
       if (els.authGate) els.authGate.classList.add("hidden");
+      if (els.authForm) els.authForm.classList.remove("hidden");
+      if (els.authRecovery) els.authRecovery.classList.add("hidden");
       if (els.authError) {
         els.authError.textContent = "";
         els.authError.classList.add("hidden");
@@ -2045,13 +3155,96 @@
       }
     }
 
+    function clearAuthProbeTimer() {
+      if (authProbeTimer) {
+        win.clearTimeout(authProbeTimer);
+        authProbeTimer = null;
+      }
+    }
+
+    function scheduleAuthProbe(fast) {
+      if (signedOut || authProbeTimer) return;
+      setConnectionStatus("reconnecting");
+      const exp = fast
+        ? 250
+        : Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(1.8, authProbeAttempt));
+      const jitter = fast ? 1 : (0.75 + Math.random() * 0.5);
+      const delay = Math.round(exp * jitter);
+      authProbeAttempt = Math.min(authProbeAttempt + 1, 12);
+      authProbeTimer = win.setTimeout(function () {
+        authProbeTimer = null;
+        probeAuthAndReconnect();
+      }, delay);
+    }
+
+    async function probeAuthAndReconnect() {
+      if (signedOut || authProbeInFlight) return;
+      clearAuthProbeTimer();
+      if (win.navigator && win.navigator.onLine === false) {
+        setConnectionStatus("reconnecting");
+        return;
+      }
+      authProbeInFlight = true;
+      try {
+        const resp = await win.fetch("/api/auth/check", {
+          method: "GET",
+          credentials: "same-origin"
+        });
+        if (resp.ok) {
+          let authInfo = null;
+          try { authInfo = await resp.json(); } catch (_) {}
+          authProbeAttempt = 0;
+          signedOut = false;
+          applyAuthIdentity(authInfo && authInfo.method, authInfo && authInfo.user);
+          hideAuthGate();
+          connectWebSocket();
+          return;
+        }
+        if (resp.status === 401) {
+          authProbeAttempt = 0;
+          closeSocket(false);
+          setConnectionStatus("disconnected");
+          if (authMethod === "tailscale") {
+            showAuthGate(
+              "Tailscale Serve identity check was denied (401). Verify Tailscale Serve access or refresh this page.",
+              { tailscaleRecovery: true }
+            );
+          } else {
+            showAuthGate("Session expired. Paste your token to sign in again.");
+          }
+          return;
+        }
+        // Transient 5xx / proxy error: stay reconnecting with backoff
+        scheduleAuthProbe(false);
+      } catch (_) {
+        // Network unreachable / offline: stay reconnecting with backoff, do not kick to auth gate
+        if (!hasConnectedOnce) {
+          setConnectionStatus("reconnecting");
+          showAuthGate("Unable to reach assistant daemon. Retrying automatically…", {
+            tailscaleRecovery: authMethod === "tailscale"
+          });
+        }
+        scheduleAuthProbe(false);
+      } finally {
+        authProbeInFlight = false;
+      }
+    }
+
     async function apiFetch(path, options) {
       const init = Object.assign({ credentials: "same-origin" }, options || {});
       const resp = await win.fetch(path, init);
       if (resp.status === 401) {
         closeSocket(false);
+        clearAuthProbeTimer();
         setConnectionStatus("disconnected");
-        showAuthGate("Session expired. Paste your token to sign in again.");
+        if (authMethod === "tailscale") {
+          showAuthGate(
+            "Tailscale Serve identity check was denied (401). Verify Tailscale Serve access or retry.",
+            { tailscaleRecovery: true }
+          );
+        } else {
+          showAuthGate("Session expired. Paste your token to sign in again.");
+        }
       }
       return resp;
     }
@@ -2072,6 +3265,7 @@
         });
         if (resp.ok) {
           signedOut = false;
+          authProbeAttempt = 0;
           applyAuthIdentity("cookie", "");
           if (els.authTokenInput) els.authTokenInput.value = "";
           hideAuthGate();
@@ -2117,6 +3311,7 @@
           let authInfo = null;
           try { authInfo = await resp.json(); } catch (_) {}
           signedOut = false;
+          authProbeAttempt = 0;
           applyAuthIdentity(authInfo && authInfo.method, authInfo && authInfo.user);
           hideAuthGate();
           connectWebSocket();
@@ -2124,14 +3319,23 @@
         }
         if (resp.status === 401) {
           setConnectionStatus("disconnected");
-          showAuthGate("");
+          if (authMethod === "tailscale") {
+            showAuthGate(
+              "Tailscale Serve identity check was denied (401). Verify Tailscale Serve access or retry.",
+              { tailscaleRecovery: true }
+            );
+          } else {
+            showAuthGate("");
+          }
           return;
         }
-        setConnectionStatus("disconnected");
-        showAuthGate("Unable to verify session (" + resp.status + ").");
+        setConnectionStatus("reconnecting");
+        showAuthGate("Unable to verify session (" + resp.status + "). Retrying…");
+        scheduleAuthProbe(false);
       } catch (_) {
-        setConnectionStatus("disconnected");
-        showAuthGate("Unable to reach assistant daemon.");
+        setConnectionStatus("reconnecting");
+        showAuthGate("Unable to reach assistant daemon. Retrying…");
+        scheduleAuthProbe(false);
       }
     }
 
@@ -2140,24 +3344,59 @@
         showToast("Authentication is managed by Tailscale Serve.");
         return;
       }
-      signedOut = true;
-      applyAuthIdentity("", "");
-      closeSocket(false);
-      setConnectionStatus("disconnected");
+      let resp;
       try {
-        await win.fetch("/api/logout", {
+        resp = await win.fetch("/api/logout", {
           method: "POST",
           credentials: "same-origin"
         });
-      } catch (_) {}
+      } catch (_) {
+        showToast("Sign out failed — daemon unreachable.");
+        return;
+      }
+      if (!resp || (!resp.ok && resp.status !== 401)) {
+        showToast("Sign out failed (" + (resp ? resp.status : "error") + ").");
+        return;
+      }
+
+      signedOut = true;
+      applyAuthIdentity("", "");
+      clearAuthProbeTimer();
+      closeSocket(false);
+      cancelPendingDraftSync();
+      setConnectionStatus("disconnected");
+
+      // Clear all private in-memory drafts, notes, previews, and transcript state
       store.entries = [];
       store.entryById.clear();
       store.pendingSubmissions.clear();
       store.failedSubmissions = [];
       store.delegationDetails.clear();
+      store.delegationLoading.clear();
+      store.approvalNotes.clear();
+      store.reviewNotes = [];
+      store.openDisclosures.clear();
+      store.draft = {
+        text: "",
+        cursor: 0,
+        rev: 0,
+        server_text: "",
+        server_rev: 0,
+        origin_client_id: "",
+        dirty: false,
+        inflight: null,
+        conflict: false
+      };
       store.work = normalizeWork(null);
       store.activeThread = { type: "assistant", id: "assistant" };
-      renderAll();
+      if (els.composerInput) {
+        els.composerInput.value = "";
+        autoResizeComposer();
+      }
+      clearPendingAttachments();
+      closeImageLightbox();
+      closeReviewSheet();
+      renderAll({ forceRebuild: true });
       showAuthGate("");
       showToast("Signed out");
     }
@@ -2214,6 +3453,7 @@
 
     function connectWebSocket() {
       if (signedOut) return;
+      clearAuthProbeTimer();
       closeSocket(false);
       setConnectionStatus(hasConnectedOnce ? "reconnecting" : "disconnected");
 
@@ -2221,7 +3461,7 @@
       try {
         socket = new win.WebSocket(wsUrl());
       } catch (_) {
-        scheduleReconnect();
+        scheduleAuthProbe(false);
         return;
       }
       ws = socket;
@@ -2232,6 +3472,7 @@
         currentSocketIsReconnect = isReconnect;
         hasConnectedOnce = true;
         store.reconnectAttempt = 0;
+        authProbeAttempt = 0;
         setConnectionStatus("connected");
 
         if (pingTimer) win.clearInterval(pingTimer);
@@ -2269,14 +3510,17 @@
           return;
         }
         if (ev && (ev.code === 1008 || ev.code === 4401 || ev.code === 4001)) {
-          checkAuthAndBoot();
+          probeAuthAndReconnect();
           return;
         }
         const isServiceRestart = Boolean((ev && ev.code === 1012) || store.daemonRestarting);
         if (isServiceRestart) {
           store.reconnectAttempt = 0;
+          scheduleReconnect(true);
+          return;
         }
-        scheduleReconnect(isServiceRestart);
+        // Abnormal close: probe /api/auth/check with backoff to distinguish offline vs 401 vs ok
+        scheduleAuthProbe(false);
       };
     }
 
@@ -2288,16 +3532,21 @@
         setConnectionStatus("reconnecting");
       }
       if (res.draftNeedsFlush) {
+        markDraftSent(store, store.draft.text, store.draft.cursor);
         sendOp({
           op: "draft_update",
           text: store.draft.text,
           cursor: store.draft.cursor,
-          base_rev: store.draft.rev
+          base_rev: store.draft.rev,
+          client_id: store.clientId
         });
-        store.draft.dirty = false;
+      }
+      if (changed.includes("draft_conflict") && res.draftConflict) {
+        showToast("Draft updated on another client — local edits preserved");
       }
 
       if (changed.includes("meta")) renderComposerMeta();
+      if (changed.includes("layout_meta")) renderLayoutMenu();
       if (changed.includes("turn")) {
         renderComposerControls();
         renderConnectionTurnIndicator();
@@ -2317,13 +3566,17 @@
           loadDelegationDetail(store.activeThread.id, true);
         }
       }
-      if (changed.includes("entries") || changed.includes("snapshot")) {
+      if (changed.includes("entries_clear")) {
+        if (store.activeThread.type === "assistant") {
+          renderAssistantStream(false, { forceRebuild: true });
+        }
+      } else if (changed.includes("entries") || changed.includes("snapshot")) {
         if (store.activeThread.type === "assistant") {
           renderAssistantStream(true);
         }
       } else if (changed.includes("display")) {
         if (store.activeThread.type === "assistant") {
-          renderAssistantStream(false);
+          renderAssistantStream(false, { forceRebuild: true });
         } else if (store.activeThread.type === "delegation") {
           renderDelegationStream();
         }
@@ -2333,13 +3586,16 @@
         }
       }
       if (changed.includes("stream") && store.activeThread.type === "assistant") {
-        patchLiveStreamingNodes();
+        scheduleLiveStreamPatch();
       }
       if (changed.includes("notice") && res.noticeText) {
         showToast(res.noticeText);
       }
       if (changed.includes("submit_nack") && res.failed) {
         showToast(res.failed.message || "Message failed to send.");
+      }
+      if (res.lostAckSubmissions && res.lostAckSubmissions.length > 0) {
+        showToast("Connection dropped before send confirmation — retry available.");
       }
       if (changed.includes("error")) {
         if (res.errorCode === "stale_revision") {
@@ -2355,6 +3611,8 @@
 
     async function loadDelegationDetail(id, quiet) {
       if (!id) return;
+      const gen = (delegationFetchGen.get(id) || 0) + 1;
+      delegationFetchGen.set(id, gen);
       store.delegationLoading.add(id);
       if (!quiet && store.activeThread.type === "delegation" && store.activeThread.id === id) {
         renderDelegationStream();
@@ -2365,19 +3623,34 @@
           method: "GET"
         });
         if (resp.status === 401) return;
+        if (delegationFetchGen.get(id) !== gen) return;
         if (resp.ok) {
           const data = await resp.json();
+          if (delegationFetchGen.get(id) !== gen) return;
           const rawDetail = data && data.delegation ? data.delegation : data;
-          store.delegationDetails.set(id, normalizeDelegationDetail(rawDetail));
+          const normalized = normalizeDelegationDetail(rawDetail);
+          const existing = store.delegationDetails.get(id);
+          const existingRev = existing && existing.guard && existing.guard.rev != null
+            ? existing.guard.rev
+            : (existing && existing.rev != null ? existing.rev : null);
+          const nextRev = normalized && normalized.guard && normalized.guard.rev != null
+            ? normalized.guard.rev
+            : (normalized && normalized.rev != null ? normalized.rev : null);
+          if (existingRev != null && nextRev != null && nextRev < existingRev) {
+            return;
+          }
+          store.delegationDetails.set(id, normalized);
         }
       } catch (_) {
         // Fallback to work summary already in store
       } finally {
-        store.delegationLoading.delete(id);
-        if (store.activeThread.type === "delegation" && store.activeThread.id === id) {
-          renderHeader();
-          renderDelegationStream();
-          renderComposerMeta();
+        if (delegationFetchGen.get(id) === gen) {
+          store.delegationLoading.delete(id);
+          if (store.activeThread.type === "delegation" && store.activeThread.id === id) {
+            renderHeader();
+            renderDelegationStream();
+            renderComposerMeta();
+          }
         }
       }
     }
@@ -2404,21 +3677,103 @@
       }
     }
 
-    function renderRailList(container, items) {
+    function reconcileRailChildren(container, desiredNodes) {
       if (!container) return;
-      container.innerHTML = items.map(function (job) {
+      const desiredSet = new Set(desiredNodes);
+      // Remove stale children not in desiredNodes
+      let child = container.firstElementChild;
+      while (child) {
+        const next = child.nextElementSibling;
+        if (!desiredSet.has(child)) child.remove();
+        child = next;
+      }
+      // Position nodes in exact order without detaching already-positioned focused buttons
+      for (let i = 0; i < desiredNodes.length; i++) {
+        const node = desiredNodes[i];
+        const currentAtPos = container.children[i] || null;
+        if (currentAtPos !== node) {
+          container.insertBefore(node, currentAtPos);
+        }
+      }
+    }
+
+    function renderRailList(container, items, extraBtnSpec) {
+      if (!container) return;
+      const existingByKey = new Map();
+      for (let i = 0; i < container.children.length; i++) {
+        const el = container.children[i];
+        const key = el.getAttribute("data-rail-key");
+        if (key) existingByKey.set(key, el);
+      }
+
+      const desiredNodes = [];
+      for (let i = 0; i < items.length; i++) {
+        const job = items[i];
+        const key = "job:" + job.id;
         const active = store.activeThread.type === "delegation" && store.activeThread.id === job.id;
         const needsCls = job.state === "needs_you" ? " needs-you" : "";
         const handle = job.handle || (job.numeric_id ? "#" + job.numeric_id : "");
-        return (
-          '<button type="button" class="rail-row' + (active ? " active" : "") + needsCls +
-          '" data-action="open-delegation" data-delegation-id="' + escapeHtml(job.id) + '">' +
-            '<span class="' + dotClassForState(job.state) + '" aria-hidden="true"></span>' +
-            '<span class="rail-row-title">' + escapeHtml(job.title || job.id) + "</span>" +
-            (handle ? '<span class="rail-row-handle">' + escapeHtml(handle) + "</span>" : "") +
-          "</button>"
-        );
-      }).join("");
+        const title = job.title || job.id;
+        const dotCls = dotClassForState(job.state);
+
+        let btn = existingByKey.get(key);
+        if (!btn) {
+          btn = doc.createElement("button");
+          btn.type = "button";
+          btn.setAttribute("data-rail-key", key);
+          btn.setAttribute("data-action", "open-delegation");
+          btn.setAttribute("data-delegation-id", job.id);
+
+          const dotEl = doc.createElement("span");
+          dotEl.setAttribute("aria-hidden", "true");
+          const titleEl = doc.createElement("span");
+          titleEl.className = "rail-row-title";
+          const handleEl = doc.createElement("span");
+          handleEl.className = "rail-row-handle";
+          btn.appendChild(dotEl);
+          btn.appendChild(titleEl);
+          btn.appendChild(handleEl);
+        }
+
+        const nextClass = "rail-row" + (active ? " active" : "") + needsCls;
+        if (btn.className !== nextClass) btn.className = nextClass;
+        if (btn.getAttribute("data-delegation-id") !== job.id) {
+          btn.setAttribute("data-delegation-id", job.id);
+        }
+        const dotEl = btn.children[0];
+        const titleEl = btn.children[1];
+        const handleEl = btn.children[2];
+        if (dotEl && dotEl.className !== dotCls) dotEl.className = dotCls;
+        if (titleEl && titleEl.textContent !== title) titleEl.textContent = title;
+        if (handleEl) {
+          if (handle) {
+            if (handleEl.textContent !== handle) handleEl.textContent = handle;
+            handleEl.classList.remove("hidden");
+          } else {
+            handleEl.textContent = "";
+            handleEl.classList.add("hidden");
+          }
+        }
+        desiredNodes.push(btn);
+      }
+
+      if (extraBtnSpec) {
+        let moreBtn = existingByKey.get(extraBtnSpec.key);
+        if (!moreBtn) {
+          moreBtn = doc.createElement("button");
+          moreBtn.type = "button";
+          moreBtn.className = "rail-more-btn";
+          moreBtn.setAttribute("data-rail-key", extraBtnSpec.key);
+          moreBtn.setAttribute("data-action", extraBtnSpec.action);
+        }
+        moreBtn.setAttribute("aria-expanded", extraBtnSpec.expanded ? "true" : "false");
+        if (moreBtn.textContent !== extraBtnSpec.label) {
+          moreBtn.textContent = extraBtnSpec.label;
+        }
+        desiredNodes.push(moreBtn);
+      }
+
+      reconcileRailChildren(container, desiredNodes);
     }
 
     function renderRail() {
@@ -2432,7 +3787,7 @@
         const has = items.length > 0;
         sectionEl.classList.toggle("hidden", !has);
         if (countEl) countEl.textContent = String(items.length);
-        renderRailList(listEl, items);
+        renderRailList(listEl, items, null);
       };
 
       toggleSection(els.railNeedsYouSection, els.railNeedsYouCount, els.railNeedsYouList, w.needs_you);
@@ -2448,19 +3803,13 @@
         const visibleRecent = (overflow && !recentRailExpanded)
           ? recentItems.slice(0, RECENT_RAIL_LIMIT)
           : recentItems;
-        renderRailList(els.railRecentList, visibleRecent);
-        if (overflow && els.railRecentList) {
-          const moreLabel = recentRailExpanded
-            ? "Show less"
-            : ("Show all (" + recentItems.length + ")");
-          els.railRecentList.insertAdjacentHTML(
-            "beforeend",
-            '<button type="button" class="rail-more-btn" data-action="toggle-recent-all" aria-expanded="' +
-              (recentRailExpanded ? "true" : "false") + '">' +
-              escapeHtml(moreLabel) +
-            "</button>"
-          );
-        }
+        const moreSpec = overflow ? {
+          key: "toggle-recent-all",
+          action: "toggle-recent-all",
+          expanded: recentRailExpanded,
+          label: recentRailExpanded ? "Show less" : ("Show all (" + recentItems.length + ")")
+        } : null;
+        renderRailList(els.railRecentList, visibleRecent, moreSpec);
       }
 
       if (els.mobileNeedsDot) {
@@ -2503,14 +3852,6 @@
 
     function renderConnectionTurnIndicator() {
       setConnectionStatus(store.connection);
-      if (els.phaseLabel) {
-        if (store.turn.busy && store.activeThread.type === "assistant") {
-          els.phaseLabel.textContent = store.turn.phase === "thinking" ? "Thinking…" : "Working…";
-          els.phaseLabel.classList.remove("hidden");
-        } else {
-          els.phaseLabel.classList.add("hidden");
-        }
-      }
     }
 
     function isNearBottom() {
@@ -2540,7 +3881,7 @@
 
     function renderProseMarkdown(text, layoutOverride) {
       return renderMarkdown(text, {
-        layoutMode: layoutOverride || store.layoutMode,
+        layoutMode: layoutOverride || getEffectiveLayoutMode(store),
         resolveDelegationLabel: resolveDelegationLabel
       });
     }
@@ -2548,7 +3889,10 @@
     function buildToolReasoningBodyHtml(card, fallbackCmd) {
       const rawReasoning = String((card && card.reasoning) || "").trim();
       const depth = Number(card && card.depth) || 0;
-      const inlineOpts = { resolveDelegationLabel: resolveDelegationLabel };
+      const inlineOpts = {
+        resolveDelegationLabel: resolveDelegationLabel,
+        semanticTokens: false
+      };
 
       if (!rawReasoning) {
         return {
@@ -2561,7 +3905,8 @@
       const isCodemode = String((card && card.tool_name) || "") === "codemode";
 
       if (depth === 0 && store.toolReasoningMode === "codeshape") {
-        const lines = shapeParagraphClauses(normalized, "codeshape");
+        // Use the same typed inline + CodeShape pipeline as body prose (colors disabled, truncation preserved)
+        const lines = shapeParagraphClauses(normalized, "codeshape", inlineOpts);
         if (lines.length > 0) {
           const lineCap = (!isCodemode && store.toolReasoningLines > 0) ? store.toolReasoningLines : null;
           const truncated = lineCap != null && lines.length > lineCap;
@@ -2573,7 +3918,7 @@
               (overflow ? " tool-line-overflow" : "");
             return (
               '<span class="' + cls + '">' +
-                renderInlineMarkdown(seg.text, inlineOpts) +
+                serializeProseTokens(seg.tokens, inlineOpts) +
                 (isLastVisible ? '<span class="tool-line-ellipsis" aria-hidden="true">…</span>' : "") +
               "</span>"
             );
@@ -2585,7 +3930,7 @@
         }
       }
 
-      // Compact mode (or nested tool card): render normalized reasoning inline via Markdown.
+      // Compact mode (or nested tool card): render normalized reasoning inline via typed Markdown pipeline.
       const compactLines = normalized.split(/\n+/).map(function (ln) {
         return ln.trim();
       }).filter(Boolean);
@@ -2858,7 +4203,7 @@
       el.setAttribute("data-failed-id", rec.submission_id);
       el.innerHTML =
         '<div class="submit-error-info">' +
-          '<div class="submit-error-title">Failed to send · ' + escapeHtml(rec.message) + "</div>" +
+          '<div class="submit-error-title">' + (rec.status === "delivery_unknown" ? "Delivery unknown · " : "Failed to send · ") + escapeHtml(rec.message) + "</div>" +
           (rec.text ? '<div class="submit-error-preview">' + escapeHtml(rec.text) + "</div>" : "") +
         "</div>" +
         '<div class="submit-error-actions">' +
@@ -2869,9 +4214,7 @@
       return el;
     }
 
-    function buildApprovalCardHtml(job, choices) {
-      const handle = job.handle || (job.numeric_id ? "#" + job.numeric_id : job.id);
-      const prompt = (job.question && job.question.prompt) || job.blocker_text || job.blocker || job.title || "Needs your approval";
+    function buildApprovalActionsHtml(job, choices) {
       const effRev = (job.guard && job.guard.rev != null) ? job.guard.rev : job.rev;
       const effSeq = (job.guard && job.guard.decision_seq != null) ? job.guard.decision_seq : job.decision_seq;
       const revAttr = effRev != null ? ' data-rev="' + escapeHtml(String(effRev)) + '"' : "";
@@ -2881,53 +4224,137 @@
         : (job.question && Array.isArray(job.question.choices) && job.question.choices.length > 0
             ? job.question.choices
             : (Array.isArray(job.question_choices) ? job.question_choices : []));
-      const choiceList = rawChoices;
-
-      let actionsHtml;
-      if (choiceList.length > 0) {
-        actionsHtml =
-          '<div class="b3-choices">' +
-            choiceList.map(function (ch) {
-              return (
-                '<button type="button" class="btn-choice" data-action="approve-decision" data-delegation-id="' +
-                escapeHtml(job.id) + '" data-decision="' + escapeHtml(ch) + '"' + revAttr + seqAttr + ">" +
-                  escapeHtml(ch) +
-                "</button>"
-              );
-            }).join("") +
-          "</div>";
-      } else {
-        actionsHtml =
+      if (rawChoices.length > 0) {
+        return {
+          hasChoices: true,
+          html:
+            '<div class="b3-choices">' +
+              rawChoices.map(function (ch) {
+                return (
+                  '<button type="button" class="btn-choice" data-action="approve-decision" data-delegation-id="' +
+                  escapeHtml(job.id) + '" data-decision="' + escapeHtml(ch) + '"' + revAttr + seqAttr + ">" +
+                    escapeHtml(ch) +
+                  "</button>"
+                );
+              }).join("") +
+            "</div>"
+        };
+      }
+      return {
+        hasChoices: false,
+        html:
           '<div class="b3-actions">' +
             '<button type="button" class="btn-deny" data-action="approve-decision" data-delegation-id="' +
             escapeHtml(job.id) + '" data-decision="deny"' + revAttr + seqAttr + ">Deny</button>" +
             '<button type="button" class="btn-approve" data-action="approve-decision" data-delegation-id="' +
             escapeHtml(job.id) + '" data-decision="approve"' + revAttr + seqAttr + ">Approve</button>" +
-          "</div>";
+          "</div>"
+      };
+    }
+
+    function buildApprovalCardDom(job, choices) {
+      const wrapper = doc.createElement("div");
+      wrapper.className = "approval-entry";
+      wrapper.setAttribute("data-approval-id", job.id);
+      wrapper.innerHTML =
+        '<div class="b3-block">' +
+          '<div class="b3-row">' +
+            '<div class="b3-left">' +
+              '<span class="b3-diamond" aria-hidden="true">◆</span>' +
+              '<div class="b3-copy">' +
+                '<span class="b3-prompt"></span>' +
+                '<button type="button" class="b3-meta" data-action="open-delegation" data-delegation-id="' + escapeHtml(job.id) + '"></button>' +
+              "</div>" +
+            "</div>" +
+            '<div class="b3-inline-actions-slot"></div>' +
+          "</div>" +
+          '<div class="b3-choices-slot"></div>' +
+          '<div class="b3-note-stale hidden">' +
+            '<span>Approval changed since you started typing this note — review before submitting.</span>' +
+            '<button type="button" class="b3-note-discard" data-action="discard-approval-note" data-delegation-id="' + escapeHtml(job.id) + '">Discard note</button>' +
+          "</div>" +
+          '<div class="b3-note-row">' +
+            '<input type="text" class="b3-note-input" data-approval-note="' + escapeHtml(job.id) + '" placeholder="Optional note…" aria-label="Optional approval note" />' +
+          "</div>" +
+        "</div>";
+      patchApprovalCardDom(wrapper, job, choices);
+      return wrapper;
+    }
+
+    function patchApprovalCardDom(cardEl, job, choices) {
+      const handle = job.handle || (job.numeric_id ? "#" + job.numeric_id : job.id);
+      const prompt = (job.question && job.question.prompt) || job.blocker_text || job.blocker || job.title || "Needs your approval";
+      const revKey = approvalRevisionKey(job);
+      cardEl.setAttribute("data-approval-rev", revKey);
+
+      const promptEl = cardEl.querySelector(".b3-prompt");
+      if (promptEl && promptEl.textContent !== prompt) promptEl.textContent = prompt;
+
+      const metaBtn = cardEl.querySelector(".b3-meta");
+      if (metaBtn && metaBtn.textContent !== handle) metaBtn.textContent = handle;
+
+      const actions = buildApprovalActionsHtml(job, choices);
+      const inlineSlot = cardEl.querySelector(".b3-inline-actions-slot");
+      const choicesSlot = cardEl.querySelector(".b3-choices-slot");
+      if (inlineSlot) {
+        const nextInline = actions.hasChoices ? "" : actions.html;
+        if (inlineSlot.innerHTML !== nextInline) inlineSlot.innerHTML = nextInline;
+      }
+      if (choicesSlot) {
+        const nextChoices = actions.hasChoices ? actions.html : "";
+        if (choicesSlot.innerHTML !== nextChoices) choicesSlot.innerHTML = nextChoices;
       }
 
-      return (
-        '<div class="approval-entry" data-approval-id="' + escapeHtml(job.id) + '">' +
-          '<div class="b3-block">' +
-            '<div class="b3-row">' +
-              '<div class="b3-left">' +
-                '<span class="b3-diamond" aria-hidden="true">◆</span>' +
-                '<div class="b3-copy">' +
-                  escapeHtml(prompt) +
-                  '<button type="button" class="b3-meta" data-action="open-delegation" data-delegation-id="' + escapeHtml(job.id) + '">' +
-                    escapeHtml(handle) +
-                  "</button>" +
-                "</div>" +
-              "</div>" +
-              (choiceList.length === 0 ? actionsHtml : "") +
-            "</div>" +
-            (choiceList.length > 0 ? actionsHtml : "") +
-            '<div class="b3-note-row">' +
-              '<input type="text" class="b3-note-input" data-approval-note="' + escapeHtml(job.id) + '" placeholder="Optional note…" aria-label="Optional approval note" />' +
-            "</div>" +
-          "</div>" +
-        "</div>"
-      );
+      const draftInfo = getApprovalNoteDraft(store, job.id, revKey);
+      const staleBanner = cardEl.querySelector(".b3-note-stale");
+      if (staleBanner) {
+        staleBanner.classList.toggle("hidden", !draftInfo.revChanged);
+      }
+
+      const noteInput = cardEl.querySelector(".b3-note-input");
+      if (noteInput) {
+        noteInput.setAttribute("data-approval-rev", revKey);
+        if (doc.activeElement !== noteInput && noteInput.value !== draftInfo.text) {
+          noteInput.value = draftInfo.text;
+        }
+      }
+    }
+
+    function patchApprovalHost(host, items) {
+      if (!host) return;
+      const existingById = new Map();
+      for (let i = 0; i < host.children.length; i++) {
+        const child = host.children[i];
+        const aid = child.getAttribute("data-approval-id");
+        if (aid) existingById.set(aid, child);
+      }
+
+      const desiredNodes = [];
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const job = item.job;
+        const choices = item.choices;
+        let cardEl = existingById.get(job.id);
+        if (cardEl) {
+          patchApprovalCardDom(cardEl, job, choices);
+        } else {
+          cardEl = buildApprovalCardDom(job, choices);
+        }
+        desiredNodes.push(cardEl);
+      }
+
+      const desiredSet = new Set(desiredNodes);
+      let cur = host.firstElementChild;
+      while (cur) {
+        const next = cur.nextElementSibling;
+        if (!desiredSet.has(cur)) cur.remove();
+        cur = next;
+      }
+      for (let i = 0; i < desiredNodes.length; i++) {
+        const node = desiredNodes[i];
+        const atPos = host.children[i] || null;
+        if (atPos !== node) host.insertBefore(node, atPos);
+      }
     }
 
     function renderSurfacedNeedsYou() {
@@ -2941,10 +4368,13 @@
         host = doc.createElement("div");
         host.id = "surfacedNeedsYouHost";
         els.streamInner.appendChild(host);
+      } else if (host.parentNode !== els.streamInner) {
+        els.streamInner.appendChild(host);
       }
-      host.innerHTML = store.work.needs_you.map(function (job) {
-        return buildApprovalCardHtml(job, job.question_choices);
-      }).join("");
+      const items = store.work.needs_you.map(function (job) {
+        return { job: job, choices: job.question_choices };
+      });
+      patchApprovalHost(host, items);
     }
 
     function patchToolCardInPlace(wrapper, entry) {
@@ -2958,7 +4388,6 @@
       const nextCard = temp.firstElementChild;
       if (!nextCard) return;
 
-      // Sync outer card classes (state, depth, open) while preserving DOM node identity
       cardEl.className = nextCard.className;
 
       const curToggle = cardEl.querySelector(".tool-card-toggle");
@@ -2983,7 +4412,6 @@
         }
       }
 
-      // Sync optional failed command preview line
       const curFailed = cardEl.querySelector(".tool-failed-cmd");
       const nextFailed = nextCard.querySelector(".tool-failed-cmd");
       const curBody = cardEl.querySelector(".tool-card-body");
@@ -2999,7 +4427,6 @@
         curFailed.remove();
       }
 
-      // Sync disclosure details body
       const nextBody = nextCard.querySelector(".tool-card-body");
       if (curBody && nextBody && curBody.innerHTML !== nextBody.innerHTML) {
         curBody.innerHTML = nextBody.innerHTML;
@@ -3019,11 +4446,32 @@
       }
       const next = buildEntryDom(entry);
       const liveHost = doc.getElementById("liveStreamHost");
-      if (liveHost) {
-        els.streamInner.insertBefore(next, liveHost);
+      const needsHost = doc.getElementById("surfacedNeedsYouHost");
+      const anchor = liveHost || needsHost;
+      if (anchor && anchor.parentNode === els.streamInner) {
+        els.streamInner.insertBefore(next, anchor);
       } else {
         els.streamInner.appendChild(next);
       }
+    }
+
+    function cancelScheduledLiveStreamPatch() {
+      if (liveStreamRaf != null && typeof win.cancelAnimationFrame === "function") {
+        win.cancelAnimationFrame(liveStreamRaf);
+        liveStreamRaf = null;
+      }
+    }
+
+    function scheduleLiveStreamPatch() {
+      if (typeof win.requestAnimationFrame !== "function") {
+        patchLiveStreamingNodes();
+        return;
+      }
+      if (liveStreamRaf != null) return;
+      liveStreamRaf = win.requestAnimationFrame(function () {
+        liveStreamRaf = null;
+        patchLiveStreamingNodes();
+      });
     }
 
     function patchLiveStreamingNodes() {
@@ -3043,54 +4491,106 @@
         liveHost = doc.createElement("div");
         liveHost.id = "liveStreamHost";
         liveHost.className = "entry-row entry-live msg-assistant";
+        liveHost.innerHTML =
+          '<div class="live-reasoning-slot"></div>' +
+          '<div class="live-prose-slot"></div>' +
+          '<div class="live-busy-slot"></div>';
         const needsHost = doc.getElementById("surfacedNeedsYouHost");
-        if (needsHost) {
+        if (needsHost && needsHost.parentNode === els.streamInner) {
           els.streamInner.insertBefore(liveHost, needsHost);
         } else {
           els.streamInner.appendChild(liveHost);
         }
       }
 
-      let html = "";
-      if (hasReasoning) {
-        const isOpen = store.openDisclosures.has("live_reasoning");
-        const rawR = store.turn.streaming_reasoning;
-        const preview = rawR.replace(/\s+/g, " ").trim();
-        const shortPreview = preview.length > 96 ? (preview.slice(0, 95) + "…") : preview;
-        html +=
-          '<div class="disclosure reasoning-card live-reasoning' + (isOpen ? " open" : "") + '" data-disclosure-key="live_reasoning">' +
-            '<button type="button" class="disclosure-toggle reasoning-toggle" data-action="toggle-disclosure" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
-              '<span class="disclosure-chevron" aria-hidden="true">▸</span>' +
-              '<span class="reasoning-tag">Thinking…</span>' +
-              (shortPreview ? '<span class="reasoning-preview">' + escapeHtml(shortPreview) + "</span>" : "") +
-            "</button>" +
-            '<div class="disclosure-body reasoning-disclosure-body"><div class="reasoning-body prose">' + renderProseMarkdown(rawR) + "</div></div>" +
-          "</div>";
-      }
-      if (hasText) {
-        html += '<div class="prose">' + renderProseMarkdown(store.turn.streaming_text) + "</div>";
-      }
-      if (showBusy) {
-        const phaseTxt = store.turn.phase === "thinking" ? "Thinking…" : "Working…";
-        html += '<div class="stream-indicator"><span class="dot pulse" aria-hidden="true"></span><span>' + escapeHtml(phaseTxt) + "</span></div>";
+      const reasoningSlot = liveHost.querySelector(".live-reasoning-slot");
+      const proseSlot = liveHost.querySelector(".live-prose-slot");
+      const busySlot = liveHost.querySelector(".live-busy-slot");
+
+      if (reasoningSlot) {
+        if (hasReasoning) {
+          const isOpen = store.openDisclosures.has("live_reasoning");
+          const rawR = store.turn.streaming_reasoning;
+          const preview = rawR.replace(/\s+/g, " ").trim();
+          const shortPreview = preview.length > 96 ? (preview.slice(0, 95) + "…") : preview;
+          let card = reasoningSlot.querySelector(".live-reasoning");
+          if (!card) {
+            reasoningSlot.innerHTML =
+              '<div class="disclosure reasoning-card live-reasoning' + (isOpen ? " open" : "") + '" data-disclosure-key="live_reasoning">' +
+                '<button type="button" class="disclosure-toggle reasoning-toggle" data-action="toggle-disclosure" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
+                  '<span class="disclosure-chevron" aria-hidden="true">▸</span>' +
+                  '<span class="reasoning-tag">Thinking…</span>' +
+                  '<span class="reasoning-preview"></span>' +
+                "</button>" +
+                '<div class="disclosure-body reasoning-disclosure-body"><div class="reasoning-body prose"></div></div>' +
+              "</div>";
+            card = reasoningSlot.querySelector(".live-reasoning");
+          }
+          if (card) {
+            card.classList.toggle("open", isOpen);
+            const toggle = card.querySelector(".reasoning-toggle");
+            if (toggle) toggle.setAttribute("aria-expanded", isOpen ? "true" : "false");
+            const prevEl = card.querySelector(".reasoning-preview");
+            if (prevEl && prevEl.textContent !== shortPreview) prevEl.textContent = shortPreview;
+            const bodyEl = card.querySelector(".reasoning-body");
+            const nextBodyHtml = renderProseMarkdown(rawR);
+            if (bodyEl && bodyEl.innerHTML !== nextBodyHtml) bodyEl.innerHTML = nextBodyHtml;
+          }
+        } else if (reasoningSlot.innerHTML) {
+          reasoningSlot.innerHTML = "";
+        }
       }
 
-      liveHost.innerHTML = html;
+      if (proseSlot) {
+        if (hasText) {
+          const nextProse = '<div class="prose">' + renderProseMarkdown(store.turn.streaming_text) + "</div>";
+          if (proseSlot.innerHTML !== nextProse) proseSlot.innerHTML = nextProse;
+        } else if (proseSlot.innerHTML) {
+          proseSlot.innerHTML = "";
+        }
+      }
+
+      if (busySlot) {
+        if (showBusy) {
+          const phaseTxt = store.turn.phase === "thinking" ? "Thinking…" : "Working…";
+          const nextBusy = '<div class="stream-indicator"><span class="dot pulse" aria-hidden="true"></span><span>' + escapeHtml(phaseTxt) + "</span></div>";
+          if (busySlot.innerHTML !== nextBusy) busySlot.innerHTML = nextBusy;
+        } else if (busySlot.innerHTML) {
+          busySlot.innerHTML = "";
+        }
+      }
+
       if (stick) scrollToBottom(false);
     }
 
-    function renderAssistantStream(autoScroll) {
-      if (!els.streamInner) return;
-      const stick = autoScroll && isNearBottom();
-      els.streamInner.classList.add("stream-assistant");
-      els.streamInner.innerHTML = "";
+    function entryRenderSignature(entry) {
+      return [
+        entry.role || "",
+        entry.pending ? "1" : "0",
+        entry.text || "",
+        entry.delegation_id || "",
+        entry.tool_card ? JSON.stringify(entry.tool_card) : "",
+        entry.attachments ? JSON.stringify(entry.attachments) : ""
+      ].join("\u0000");
+    }
 
-      if (
+    function renderAssistantStream(autoScroll, opts) {
+      if (!els.streamInner) return;
+      const options = opts || {};
+      const stick = autoScroll && isNearBottom();
+      const wasAssistant = els.streamInner.classList.contains("stream-assistant");
+      els.streamInner.classList.add("stream-assistant");
+
+      const isEmpty = (
         store.entries.length === 0 &&
         store.failedSubmissions.length === 0 &&
         !store.turn.busy &&
         store.work.needs_you.length === 0
-      ) {
+      );
+
+      if (isEmpty) {
+        cancelScheduledLiveStreamPatch();
+        els.streamInner.innerHTML = "";
         const empty = doc.createElement("div");
         empty.className = "empty-state";
         empty.innerHTML =
@@ -3101,12 +4601,82 @@
         return;
       }
 
-      for (const entry of store.entries) {
-        els.streamInner.appendChild(buildEntryDom(entry));
+      // Preserve existing #surfacedNeedsYouHost across full rebuilds so focused approval inputs survive!
+      const existingNeedsHost = doc.getElementById("surfacedNeedsYouHost");
+      if (!wasAssistant || options.forceRebuild) {
+        cancelScheduledLiveStreamPatch();
+        let child = els.streamInner.firstElementChild;
+        while (child) {
+          const next = child.nextElementSibling;
+          if (child !== existingNeedsHost) child.remove();
+          child = next;
+        }
+      } else {
+        const emptyEl = els.streamInner.querySelector(".empty-state");
+        if (emptyEl) emptyEl.remove();
       }
 
-      for (const failed of store.failedSubmissions) {
-        els.streamInner.appendChild(buildFailedSubmissionDom(failed));
+      // Index existing entry & failed-submission DOM nodes by key so completed blocks aren't rebuilt
+      const existingEntries = new Map();
+      const existingFailed = new Map();
+      for (let i = 0; i < els.streamInner.children.length; i++) {
+        const el = els.streamInner.children[i];
+        const eid = el.getAttribute("data-entry-id");
+        if (eid != null) existingEntries.set(eid, el);
+        const fid = el.getAttribute("data-failed-id");
+        if (fid != null) existingFailed.set(fid, el);
+      }
+
+      const desiredNodes = [];
+      for (let i = 0; i < store.entries.length; i++) {
+        const entry = store.entries[i];
+        const eid = entry.id != null ? String(entry.id) : ("idx_" + i);
+        const sig = entryRenderSignature(entry);
+        let el = existingEntries.get(eid);
+        if (el) {
+          if (el._renderSig !== sig) {
+            if (entry.role === "tool" && el.classList.contains("entry-tool")) {
+              patchToolCardInPlace(el, entry);
+              el._renderSig = sig;
+            } else {
+              const built = buildEntryDom(entry);
+              built._renderSig = sig;
+              el.replaceWith(built);
+              el = built;
+            }
+          }
+        } else {
+          el = buildEntryDom(entry);
+          el._renderSig = sig;
+        }
+        desiredNodes.push(el);
+      }
+
+      for (let i = 0; i < store.failedSubmissions.length; i++) {
+        const failed = store.failedSubmissions[i];
+        let el = existingFailed.get(failed.submission_id);
+        if (!el) {
+          el = buildFailedSubmissionDom(failed);
+        }
+        desiredNodes.push(el);
+      }
+
+      const liveHost = doc.getElementById("liveStreamHost");
+      if (liveHost && liveHost.parentNode === els.streamInner) desiredNodes.push(liveHost);
+      if (existingNeedsHost && existingNeedsHost.parentNode === els.streamInner) desiredNodes.push(existingNeedsHost);
+
+      const desiredSet = new Set(desiredNodes);
+      let child = els.streamInner.firstElementChild;
+      while (child) {
+        const next = child.nextElementSibling;
+        if (!desiredSet.has(child)) child.remove();
+        child = next;
+      }
+
+      for (let i = 0; i < desiredNodes.length; i++) {
+        const node = desiredNodes[i];
+        const atPos = els.streamInner.children[i] || null;
+        if (atPos !== node) els.streamInner.insertBefore(node, atPos);
       }
 
       patchLiveStreamingNodes();
@@ -3117,6 +4687,7 @@
 
     function renderDelegationStream() {
       if (!els.streamInner || store.activeThread.type !== "delegation") return;
+      cancelScheduledLiveStreamPatch();
       els.streamInner.classList.remove("stream-assistant");
       const id = store.activeThread.id;
       const summary = findWorkJob(id);
@@ -3205,10 +4776,6 @@
       }
 
       const detailChoices = (data.question && Array.isArray(data.question.choices)) ? data.question.choices : data.question_choices;
-      const approvalHtml = state === "needs_you"
-        ? buildApprovalCardHtml(data, detailChoices)
-        : "";
-
       const errorHtml = (data.error && data.error !== data.outcome) ? (
         '<div class="delegation-section-heading">Error</div>' +
         '<div class="notice-row">' + escapeHtml(data.error) + "</div>"
@@ -3228,39 +4795,57 @@
             const ts = formatTimestamp(ev.timestamp_ms);
             return (
               '<div class="timeline-event kind-' + escapeHtml(kind) + '">' +
-                '<div class="timeline-event-head">' +
-                  '<span class="timeline-event-kind">' + escapeHtml(eventKindLabel(kind)) + "</span>" +
-                  (ts ? '<span class="timeline-event-time">' + escapeHtml(ts) + "</span>" : "") +
+                '<div class="timeline-head">' +
+                  '<span class="timeline-kind">' + escapeHtml(eventKindLabel(kind)) + "</span>" +
+                  (ts ? '<span class="timeline-time">' + escapeHtml(ts) + "</span>" : "") +
                 "</div>" +
-                '<div class="timeline-event-body prose">' + renderProseMarkdown(ev.text || "") + "</div>" +
+                (ev.text ? '<div class="timeline-body prose">' + renderProseMarkdown(ev.text) + "</div>" : "") +
               "</div>"
             );
           }).join("") +
         "</div>"
-      ) : (
-        loading
-          ? '<div class="stream-indicator"><span class="dot pulse" aria-hidden="true"></span><span>Loading delegation transcript…</span></div>'
-          : (data.progress || data.last_progress
-              ? '<div class="notice-row">' + escapeHtml(data.progress || data.last_progress) + "</div>"
-              : "")
-      );
+      ) : (loading ? '<div class="notice-row">Loading delegation history…</div>' : "");
 
-      els.streamInner.innerHTML =
-        '<section class="delegation-header-card">' +
-          '<div class="delegation-title-line">' +
-            '<h1 class="delegation-title">' + escapeHtml(data.title || id) + "</h1>" +
-          "</div>" +
-          (metaParts.length ? '<div class="delegation-meta-line">' + metaParts.map(function (m) {
-            return "<span>" + escapeHtml(m) + "</span>";
-          }).join("") + "</div>" : "") +
-          (data.goal ? '<p class="delegation-goal">' + escapeHtml(data.goal) + "</p>" : "") +
-          '<div class="delegation-actions-bar">' + actionBtns.join("") + "</div>" +
-        "</section>" +
-        approvalHtml +
-        errorHtml +
-        artifactsHtml +
-        outcomeHtml +
-        timelineHtml;
+      const topHtml =
+        '<div class="delegation-hero">' +
+          '<h1 class="delegation-title">' + escapeHtml(data.title || id) + "</h1>" +
+          (metaParts.length ? '<div class="delegation-meta">' + escapeHtml(metaParts.join(" · ")) + "</div>" : "") +
+          (data.goal && data.goal !== data.title ? '<div class="delegation-goal prose">' + renderProseMarkdown(data.goal) + "</div>" : "") +
+          (data.progress ? '<div class="delegation-progress">' + escapeHtml(data.progress) + "</div>" : "") +
+          '<div class="delegation-actions">' + actionBtns.join("") + "</div>" +
+        "</div>";
+
+      const bottomHtml = errorHtml + artifactsHtml + outcomeHtml + timelineHtml;
+
+      // Preserve #delegationApprovalHost in place so live detail refreshes never wipe a focused approval note
+      let shell = els.streamInner.querySelector('.delegation-shell[data-thread-id="' + escapeSelector(id) + '"]');
+      if (!shell) {
+        els.streamInner.innerHTML = "";
+        shell = doc.createElement("div");
+        shell.className = "delegation-shell";
+        shell.setAttribute("data-thread-id", id);
+        shell.innerHTML =
+          '<div class="delegation-top-slot"></div>' +
+          '<div id="delegationApprovalHost"></div>' +
+          '<div class="delegation-bottom-slot"></div>';
+        els.streamInner.appendChild(shell);
+      }
+
+      const topSlot = shell.querySelector(".delegation-top-slot");
+      const approvalHost = shell.querySelector("#delegationApprovalHost");
+      const bottomSlot = shell.querySelector(".delegation-bottom-slot");
+      if (topSlot && topSlot.innerHTML !== topHtml) topSlot.innerHTML = topHtml;
+      if (approvalHost) {
+        patchApprovalHost(approvalHost, state === "needs_you" ? [{ job: data, choices: detailChoices }] : []);
+      }
+      if (bottomSlot && bottomSlot.innerHTML !== bottomHtml) bottomSlot.innerHTML = bottomHtml;
+    }
+
+    function isEditableElement(el) {
+      if (!el) return false;
+      const tag = String(el.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+      return Boolean(el.isContentEditable);
     }
 
     function composerMaxHeightPx() {
@@ -3283,19 +4868,50 @@
       els.composerInput.style.height = Math.min(els.composerInput.scrollHeight, composerMaxHeightPx()) + "px";
     }
 
+    function cancelPendingMobileScroll() {
+      if (mobileScrollRaf != null && typeof win.cancelAnimationFrame === "function") {
+        win.cancelAnimationFrame(mobileScrollRaf);
+        mobileScrollRaf = null;
+      }
+      if (mobileScrollTimer) {
+        win.clearTimeout(mobileScrollTimer);
+        mobileScrollTimer = null;
+      }
+    }
+
     function keepLatestMessageVisibleOnMobile(smooth) {
+      cancelPendingMobileScroll();
       if (!streamPinnedToBottom || !els.stream) return;
       const runScroll = function () {
+        mobileScrollRaf = null;
         if (streamPinnedToBottom) scrollToBottom(smooth);
       };
       if (typeof win.requestAnimationFrame === "function") {
-        win.requestAnimationFrame(runScroll);
+        mobileScrollRaf = win.requestAnimationFrame(runScroll);
       } else {
         runScroll();
       }
-      win.setTimeout(function () {
+      mobileScrollTimer = win.setTimeout(function () {
+        mobileScrollTimer = null;
         if (streamPinnedToBottom) scrollToBottom(false);
       }, 120);
+    }
+
+    function scheduleMobileViewportSync(opts) {
+      if (opts && opts.keepBottom) mobileViewportPendingKeepBottom = true;
+      if (typeof win.requestAnimationFrame !== "function") {
+        const keep = mobileViewportPendingKeepBottom;
+        mobileViewportPendingKeepBottom = false;
+        syncMobileViewportState({ keepBottom: keep });
+        return;
+      }
+      if (mobileViewportRaf != null) return;
+      mobileViewportRaf = win.requestAnimationFrame(function () {
+        mobileViewportRaf = null;
+        const keep = mobileViewportPendingKeepBottom;
+        mobileViewportPendingKeepBottom = false;
+        syncMobileViewportState({ keepBottom: keep });
+      });
     }
 
     function syncMobileViewportState(opts) {
@@ -3304,17 +4920,21 @@
       const isMobile = win.innerWidth < MOBILE_BREAKPOINT;
 
       if (!isMobile) {
+        cancelPendingMobileScroll();
         mobileComposerFocused = false;
         mobileKbWasOpen = false;
         els.app.classList.remove("mobile-composer-focused", "mobile-kb-open");
         if (doc.documentElement && doc.documentElement.style) {
           doc.documentElement.style.removeProperty("--vvh");
         }
+        syncRailInertState();
         autoResizeComposer();
         return;
       }
 
       const vv = win.visualViewport;
+      const scale = (vv && typeof vv.scale === "number" && vv.scale > 0) ? vv.scale : 1;
+      const isPinchZoomed = Math.abs(scale - 1) > 0.03;
       const currentVh = (vv && typeof vv.height === "number" && vv.height > 0)
         ? vv.height
         : win.innerHeight;
@@ -3322,35 +4942,54 @@
         ? vv.width
         : win.innerWidth;
 
-      if (Math.abs(currentVw - mobileBaselineViewportWidth) > 80 || mobileBaselineViewportHeight === 0) {
-        mobileBaselineViewportWidth = currentVw;
-        mobileBaselineViewportHeight = Math.max(win.innerHeight || 0, currentVh || 0);
-      } else if (!mobileComposerFocused && currentVh > mobileBaselineViewportHeight) {
-        mobileBaselineViewportHeight = currentVh;
-      } else if (win.innerHeight > mobileBaselineViewportHeight) {
-        mobileBaselineViewportHeight = win.innerHeight;
+      if (!isPinchZoomed) {
+        if (Math.abs(currentVw - mobileBaselineViewportWidth) > 80 || mobileBaselineViewportHeight === 0) {
+          mobileBaselineViewportWidth = currentVw;
+          mobileBaselineViewportHeight = Math.max(win.innerHeight || 0, currentVh || 0);
+        } else if (!mobileComposerFocused && currentVh > mobileBaselineViewportHeight) {
+          mobileBaselineViewportHeight = currentVh;
+        } else if (win.innerHeight > mobileBaselineViewportHeight) {
+          mobileBaselineViewportHeight = win.innerHeight;
+        }
+
+        if (doc.documentElement && doc.documentElement.style && currentVh > 0) {
+          doc.documentElement.style.setProperty("--vvh", Math.round(currentVh) + "px");
+        }
       }
 
-      if (doc.documentElement && doc.documentElement.style && currentVh > 0) {
-        doc.documentElement.style.setProperty("--vvh", Math.round(currentVh) + "px");
-      }
-
+      const editableFocused = isEditableElement(doc.activeElement);
       const shrunkFromInner = vv ? (win.innerHeight - vv.height > 110) : false;
       const shrunkFromBaseline = mobileBaselineViewportHeight - currentVh > 110;
-      const kbOpen = Boolean(shrunkFromInner || (mobileComposerFocused && shrunkFromBaseline));
+      // Separate focus, keyboard occlusion, and pinch-zoom:
+      // only treat as soft keyboard open when scale ≈ 1, editable is focused (or composer focused), and height actually occluded.
+      const kbOpen = Boolean(
+        !isPinchZoomed &&
+        (editableFocused || mobileComposerFocused) &&
+        (shrunkFromInner || shrunkFromBaseline)
+      );
 
-      els.app.classList.toggle("mobile-composer-focused", mobileComposerFocused);
+      // Handle Android Back dismissing the soft keyboard while composerInput retains DOM focus
+      const kbJustClosed = mobileKbWasOpen && !kbOpen && !isPinchZoomed;
+      if (kbJustClosed && mobileComposerFocused) {
+        mobileComposerFocused = false;
+        if (els.composerInput && doc.activeElement === els.composerInput && typeof els.composerInput.blur === "function") {
+          els.composerInput.blur();
+        }
+      }
+
+      els.app.classList.toggle("mobile-composer-focused", mobileComposerFocused && !isPinchZoomed);
       els.app.classList.toggle("mobile-kb-open", kbOpen);
+      syncRailInertState();
       autoResizeComposer();
 
-      if (kbOpen && vv && vv.offsetTop > 0 && (!vv.scale || vv.scale <= 1.01) && typeof win.scrollTo === "function") {
+      if (kbOpen && vv && vv.offsetTop > 0 && !isPinchZoomed && typeof win.scrollTo === "function") {
         win.scrollTo(0, 0);
       }
 
       const kbJustOpened = kbOpen && !mobileKbWasOpen;
       mobileKbWasOpen = kbOpen;
 
-      if (kbJustOpened || (options.keepBottom && (mobileComposerFocused || kbOpen))) {
+      if (kbJustOpened || (options.keepBottom && !isPinchZoomed && (mobileComposerFocused || kbOpen))) {
         keepLatestMessageVisibleOnMobile(kbJustOpened);
       }
     }
@@ -3606,22 +5245,21 @@
       if (store.activeThread.type !== "assistant") return;
       const text = els.composerInput ? els.composerInput.value : "";
       const cursor = els.composerInput ? (els.composerInput.selectionStart || text.length) : text.length;
-      store.draft.text = text;
-      store.draft.cursor = cursor;
-      store.draft.dirty = true;
+      setLocalDraft(store, text, cursor);
 
       if (draftDebounceTimer) win.clearTimeout(draftDebounceTimer);
       draftDebounceTimer = win.setTimeout(function () {
         draftDebounceTimer = null;
         if (store.activeThread.type !== "assistant") return;
-        const ok = sendOp({
+        // Track inflight send WITHOUT clearing store.draft.dirty (cleared only on server ack)
+        markDraftSent(store, store.draft.text, store.draft.cursor);
+        sendOp({
           op: "draft_update",
           text: store.draft.text,
           cursor: store.draft.cursor,
           base_rev: store.draft.rev,
           client_id: store.clientId
         });
-        if (ok) store.draft.dirty = false;
       }, DRAFT_DEBOUNCE_MS);
     }
 
@@ -3963,13 +5601,17 @@
       return { ok: false, code: errCode, message: errMsg };
     }
 
-    async function submitComposerMessage() {
-      const rawText = els.composerInput ? els.composerInput.value.trim() : "";
-      const notes = getThreadReviewNotes();
+    async function submitComposerMessage(opts) {
+      const options = opts && typeof opts === "object" ? opts : {};
+      const isDirectRetry = Boolean(options.reuseSubmissionId);
+      const rawText = isDirectRetry
+        ? String(options.overrideText || "").trim()
+        : (els.composerInput ? els.composerInput.value.trim() : "");
+      const notes = isDirectRetry ? [] : getThreadReviewNotes();
       const notesBlock = formatReviewNotesBlock(notes);
       const combined = [rawText, notesBlock].filter(Boolean).join("\n\n");
 
-      if (store.activeThread.type === "delegation") {
+      if (!isDirectRetry && store.activeThread.type === "delegation") {
         if (!combined) return;
         const id = store.activeThread.id;
         const detail = store.delegationDetails.get(id);
@@ -4003,16 +5645,18 @@
         return;
       }
 
-      if (store.pendingAttachments.some(function (a) { return a.status === "uploading"; })) {
+      if (!isDirectRetry && store.pendingAttachments.some(function (a) { return a.status === "uploading"; })) {
         showToast("Waiting for upload to finish…");
         return;
       }
-      const attachments = store.pendingAttachments
-        .filter(function (a) { return a.status === "ready" && a.meta; })
-        .map(function (a) { return a.meta; });
+      const attachments = isDirectRetry
+        ? (Array.isArray(options.overrideAttachments) ? options.overrideAttachments.slice() : [])
+        : store.pendingAttachments
+            .filter(function (a) { return a.status === "ready" && a.meta; })
+            .map(function (a) { return a.meta; });
       if (!combined && attachments.length === 0) return;
 
-      const submissionId = generateId("sub");
+      const submissionId = options.reuseSubmissionId || generateId("sub");
       const localId = "local_" + submissionId;
       const now = Date.now();
 
@@ -4060,23 +5704,29 @@
         pending: true
       });
 
-      if (els.composerInput) {
-        els.composerInput.value = "";
-        autoResizeComposer();
+      if (!isDirectRetry) {
+        if (els.composerInput) {
+          els.composerInput.value = "";
+          autoResizeComposer();
+        }
+        cancelPendingDraftSync();
+        store.draft.text = "";
+        store.draft.cursor = 0;
+        store.draft.server_text = "";
+        store.draft.dirty = false;
+        store.draft.inflight = null;
+        store.draft.conflict = false;
+        clearThreadReviewNotes();
+        clearPendingAttachments();
       }
-      cancelPendingDraftSync();
-      store.draft.text = "";
-      store.draft.cursor = 0;
-      store.draft.dirty = false;
-      clearThreadReviewNotes();
-      clearPendingAttachments();
       renderAssistantStream(true);
       renderComposerControls();
     }
 
     async function sendApprovalDecision(delegationId, decision, rev, decisionSeq, triggerBtn) {
       const noteEl = doc.querySelector('[data-approval-note="' + escapeSelector(delegationId) + '"]');
-      const inlineNote = noteEl ? noteEl.value.trim() : "";
+      const storedDraft = store.approvalNotes.get(delegationId);
+      const inlineNote = noteEl ? noteEl.value.trim() : (storedDraft ? storedDraft.text.trim() : "");
       const attachedNotes = store.reviewNotes.filter(function (n) { return n.threadId === delegationId; });
       const notesBlock = formatReviewNotesBlock(attachedNotes);
       const fullNote = [inlineNote, notesBlock].filter(Boolean).join("\n\n");
@@ -4097,7 +5747,10 @@
         const result = await postDelegationMutation("/api/approve", payload, delegationId);
         if (!result.ok) return;
 
+        clearApprovalNoteDraft(store, delegationId);
         if (noteEl) noteEl.value = "";
+        const staleEl = doc.querySelector('[data-approval-id="' + escapeSelector(delegationId) + '"] .b3-note-stale');
+        if (staleEl) staleEl.classList.add("hidden");
         if (attachedNotes.length > 0) {
           store.reviewNotes = store.reviewNotes.filter(function (n) { return n.threadId !== delegationId; });
           renderReviewNotesTray();
@@ -4134,18 +5787,64 @@
       if (win.innerWidth < MOBILE_BREAKPOINT) toggleRail(true);
     }
 
-    function toggleRail(forceCollapsed) {
+    function syncRailInertState() {
       if (!els.app) return;
-      if (typeof forceCollapsed === "boolean") {
-        els.app.classList.toggle("rail-collapsed", forceCollapsed);
-      } else {
-        els.app.classList.toggle("rail-collapsed");
+      const isMobile = win.innerWidth < MOBILE_BREAKPOINT;
+      const isCollapsed = els.app.classList.contains("rail-collapsed");
+      const isOpen = !isCollapsed;
+
+      if (els.railToggleBtn) {
+        els.railToggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
       }
-      const isOpenOnMobile = win.innerWidth < MOBILE_BREAKPOINT && !els.app.classList.contains("rail-collapsed");
+      if (els.rail) {
+        const railInert = isCollapsed;
+        els.rail.inert = railInert;
+        if (railInert) els.rail.setAttribute("aria-hidden", "true");
+        else els.rail.removeAttribute("aria-hidden");
+      }
+      if (els.mainPane) {
+        const mainInert = isMobile && isOpen;
+        els.mainPane.inert = mainInert;
+        if (mainInert) els.mainPane.setAttribute("aria-hidden", "true");
+        else els.mainPane.removeAttribute("aria-hidden");
+      }
+    }
+
+    function toggleRail(forceCollapsed, opts) {
+      if (!els.app) return;
+      const options = opts || {};
+      const wasCollapsed = els.app.classList.contains("rail-collapsed");
+      const nextCollapsed = typeof forceCollapsed === "boolean" ? forceCollapsed : !wasCollapsed;
+      const isMobile = win.innerWidth < MOBILE_BREAKPOINT;
+
+      if (isMobile && wasCollapsed && !nextCollapsed) {
+        railTriggerEl = (doc.activeElement && els.mainPane && els.mainPane.contains(doc.activeElement))
+          ? doc.activeElement
+          : els.railToggleBtn;
+      }
+
+      els.app.classList.toggle("rail-collapsed", nextCollapsed);
+      syncRailInertState();
+
+      const isOpenOnMobile = isMobile && !nextCollapsed;
       if (isOpenOnMobile) {
         closeMenus();
         if (els.composerInput && doc.activeElement === els.composerInput && typeof els.composerInput.blur === "function") {
           els.composerInput.blur();
+        }
+        if (!options.skipFocus && els.rail) {
+          const focusTarget = els.navAssistant || els.rail.querySelector('button:not([disabled]), [tabindex]:not([tabindex="-1"])');
+          if (focusTarget && typeof focusTarget.focus === "function") {
+            focusTarget.focus();
+          }
+        }
+      } else if (isMobile && !wasCollapsed && nextCollapsed && !options.skipFocus) {
+        const restoreEl = (railTriggerEl && typeof railTriggerEl.focus === "function" && (!els.rail || !els.rail.contains(railTriggerEl)))
+          ? railTriggerEl
+          : els.railToggleBtn;
+        railTriggerEl = null;
+        if (restoreEl && typeof restoreEl.focus === "function") {
+          restoreEl.focus();
         }
       }
     }
@@ -4230,14 +5929,15 @@
       if (els.moreMenuBtn) els.moreMenuBtn.setAttribute("aria-expanded", "false");
     }
 
-    function renderAll() {
+    function renderAll(opts) {
       renderHeader();
       renderRail();
+      renderLayoutMenu();
       renderComposerMeta();
       renderReviewNotesTray();
       renderConnectionTurnIndicator();
       if (store.activeThread.type === "assistant") {
-        renderAssistantStream(false);
+        renderAssistantStream(false, opts);
       } else {
         renderDelegationStream();
       }
@@ -4285,6 +5985,13 @@
         }
       });
 
+      if (els.authRetryBtn) {
+        els.authRetryBtn.addEventListener("click", function () {
+          authProbeAttempt = 0;
+          probeAuthAndReconnect();
+        });
+      }
+
       if (els.themeToggleItem) {
         els.themeToggleItem.addEventListener("click", function () {
           const cur = doc.documentElement.getAttribute("data-theme") || "dark";
@@ -4292,11 +5999,28 @@
           closeMenus();
         });
       }
+
+      const layoutItems = [
+        els.layoutFollowItem,
+        els.layoutPlainItem,
+        els.layoutCalmItem,
+        els.layoutCodeshapeItem
+      ];
+      for (let i = 0; i < layoutItems.length; i++) {
+        const itemEl = layoutItems[i];
+        if (!itemEl) continue;
+        itemEl.addEventListener("click", function () {
+          const choice = itemEl.getAttribute("data-layout-choice") || "follow";
+          applyLayoutOverride(choice);
+          closeMenus();
+        });
+      }
       if (els.reconnectItem) {
         els.reconnectItem.addEventListener("click", function () {
           closeMenus();
           store.reconnectAttempt = 0;
-          connectWebSocket();
+          authProbeAttempt = 0;
+          probeAuthAndReconnect();
           showToast("Reconnecting…");
         });
       }
@@ -4352,6 +6076,15 @@
       }
 
       if (els.streamInner) {
+        els.streamInner.addEventListener("input", function (e) {
+          const noteInput = e.target && e.target.closest ? e.target.closest(".b3-note-input") : null;
+          if (!noteInput) return;
+          const did = noteInput.getAttribute("data-approval-note");
+          const revKey = noteInput.getAttribute("data-approval-rev") || ":";
+          if (did) {
+            setApprovalNoteDraft(store, did, revKey, noteInput.value);
+          }
+        });
         els.streamInner.addEventListener("keydown", function (e) {
           if (e.key !== "Enter" && e.key !== " ") return;
           const toggle = e.target && e.target.closest ? e.target.closest('[role="button"][data-action="toggle-disclosure"]') : null;
@@ -4383,12 +6116,43 @@
           if (action === "copy-code") {
             const block = actionEl.closest(".code-block");
             const codeEl = block ? block.querySelector("pre code") : null;
-            const text = codeEl ? codeEl.textContent : "";
-            if (win.navigator && win.navigator.clipboard && win.navigator.clipboard.writeText) {
-              win.navigator.clipboard.writeText(text).then(function () {
-                actionEl.textContent = "Copied";
-                win.setTimeout(function () { actionEl.textContent = "Copy"; }, 1400);
-              }).catch(function () {});
+            let text = "";
+            if (codeEl) {
+              const diffLines = codeEl.querySelectorAll(".code-diff-line");
+              if (diffLines && diffLines.length > 0) {
+                text = Array.from(diffLines).map(function (ln) { return ln.textContent || ""; }).join("\n");
+              } else {
+                text = codeEl.textContent || "";
+              }
+            }
+            const onCopied = function () {
+              actionEl.textContent = "Copied";
+              win.setTimeout(function () { actionEl.textContent = "Copy"; }, 1400);
+            };
+            const onCopyFailed = function () {
+              actionEl.textContent = "Copy failed";
+              showToast("Could not copy to clipboard.");
+              win.setTimeout(function () { actionEl.textContent = "Copy"; }, 1800);
+            };
+            if (win.navigator && win.navigator.clipboard && typeof win.navigator.clipboard.writeText === "function") {
+              win.navigator.clipboard.writeText(text).then(onCopied).catch(onCopyFailed);
+            } else {
+              onCopyFailed();
+            }
+            return;
+          }
+
+          if (action === "discard-approval-note") {
+            const did = actionEl.getAttribute("data-delegation-id");
+            if (did) {
+              clearApprovalNoteDraft(store, did);
+              const card = actionEl.closest(".approval-entry");
+              if (card) {
+                const input = card.querySelector(".b3-note-input");
+                if (input) input.value = "";
+                const staleBanner = card.querySelector(".b3-note-stale");
+                if (staleBanner) staleBanner.classList.add("hidden");
+              }
             }
             return;
           }
@@ -4476,26 +6240,11 @@
             const idx = store.failedSubmissions.findIndex(function (f) { return f.submission_id === fid; });
             if (idx >= 0) {
               const rec = store.failedSubmissions.splice(idx, 1)[0];
-              if (els.composerInput) {
-                els.composerInput.value = rec.text;
-                autoResizeComposer();
-              }
-              if (Array.isArray(rec.attachments) && rec.attachments.length > 0) {
-                for (const meta of rec.attachments) {
-                  store.pendingAttachments.push({
-                    localId: generateId("att"),
-                    name: meta.name || "file",
-                    mime: meta.mime || "application/octet-stream",
-                    size: meta.size || 0,
-                    status: "ready",
-                    error: null,
-                    previewUrl: "",
-                    meta: meta
-                  });
-                }
-                renderPendingAttachments();
-              }
-              submitComposerMessage();
+              submitComposerMessage({
+                reuseSubmissionId: rec.submission_id,
+                overrideText: rec.text,
+                overrideAttachments: rec.attachments
+              });
             }
             return;
           }
@@ -4609,7 +6358,7 @@
           if (win.innerWidth < MOBILE_BREAKPOINT) {
             streamPinnedToBottom = isNearBottom();
             mobileComposerFocused = true;
-            syncMobileViewportState({ keepBottom: true });
+            scheduleMobileViewportSync({ keepBottom: true });
           }
         });
         els.composerInput.addEventListener("blur", function () {
@@ -4916,25 +6665,43 @@
 
     function boot() {
       initTheme();
+      initLayoutPreference();
       if (win.innerWidth < MOBILE_BREAKPOINT) {
-        toggleRail(true);
+        toggleRail(true, { skipFocus: true });
+      } else {
+        syncRailInertState();
       }
       if (win.visualViewport && typeof win.visualViewport.addEventListener === "function") {
         win.visualViewport.addEventListener("resize", function () {
-          syncMobileViewportState({ keepBottom: true });
+          scheduleMobileViewportSync({ keepBottom: true });
         });
         win.visualViewport.addEventListener("scroll", function () {
-          syncMobileViewportState();
+          scheduleMobileViewportSync();
         });
       }
       if (typeof win.addEventListener === "function") {
         win.addEventListener("resize", function () {
-          syncMobileViewportState({ keepBottom: mobileComposerFocused });
+          scheduleMobileViewportSync({ keepBottom: mobileComposerFocused });
+        });
+        win.addEventListener("online", function () {
+          if (!signedOut && store.connection !== "connected") {
+            authProbeAttempt = 0;
+            store.reconnectAttempt = 0;
+            probeAuthAndReconnect();
+          }
+        });
+      }
+      if (doc && typeof doc.addEventListener === "function") {
+        doc.addEventListener("visibilitychange", function () {
+          if (doc.visibilityState === "visible" && !signedOut && store.connection !== "connected") {
+            authProbeAttempt = 0;
+            probeAuthAndReconnect();
+          }
         });
       }
       bindEvents();
       syncMobileViewportState();
-      renderAll();
+      renderAll({ forceRebuild: true });
       registerServiceWorker();
       checkAuthAndBoot();
     }
@@ -4958,19 +6725,33 @@
       escapeHtml: escapeHtml,
       formatBytes: formatBytes,
       isSafeUploadUrl: isSafeUploadUrl,
+      sanitizeUrl: sanitizeUrl,
       extractAndClearHashToken: extractAndClearHashToken,
       normalizeLayoutMode: normalizeLayoutMode,
+      normalizeLayoutOverride: normalizeLayoutOverride,
+      getEffectiveLayoutMode: getEffectiveLayoutMode,
+      setLayoutOverride: setLayoutOverride,
       normalizeToolReasoningMode: normalizeToolReasoningMode,
       normalizeReasoningLead: normalizeReasoningLead,
       toolCardGlyph: toolCardGlyph,
+      parseInlineNodes: parseInlineNodes,
       shapeParagraphClauses: shapeParagraphClauses,
+      splitTableRowCells: splitTableRowCells,
       renderMarkdown: renderMarkdown,
       renderInlineMarkdown: renderInlineMarkdown,
+      compareJobsNewestFirst: compareJobsNewestFirst,
+      compareActiveJobs: compareActiveJobs,
       normalizeWork: normalizeWork,
       normalizeEntryRole: normalizeEntryRole,
       formatSystemEventText: formatSystemEventText,
       normalizeDelegationDetail: normalizeDelegationDetail,
       createStore: createStore,
+      setLocalDraft: setLocalDraft,
+      markDraftSent: markDraftSent,
+      approvalRevisionKey: approvalRevisionKey,
+      setApprovalNoteDraft: setApprovalNoteDraft,
+      getApprovalNoteDraft: getApprovalNoteDraft,
+      clearApprovalNoteDraft: clearApprovalNoteDraft,
       applyServerEvent: applyServerEvent,
       buildReviewTabsForDelegation: buildReviewTabsForDelegation,
       formatReviewNotesBlock: formatReviewNotesBlock,

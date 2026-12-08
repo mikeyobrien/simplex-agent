@@ -2,7 +2,8 @@
  * Minimal network-first app-shell cache.
  * Strictly NEVER caches /api/*, /ws, or non-GET requests.
  */
-const CACHE_NAME = "simplex-shell-v2";
+const CACHE_PREFIX = "simplex-shell-";
+const CACHE_NAME = CACHE_PREFIX + "v3";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -20,7 +21,6 @@ self.addEventListener("install", (event) => {
     caches.open(CACHE_NAME)
       .then((cache) => cache.addAll(SHELL_ASSETS))
       .then(() => self.skipWaiting())
-      .catch(() => self.skipWaiting())
   );
 });
 
@@ -29,7 +29,7 @@ self.addEventListener("activate", (event) => {
     caches.keys()
       .then((keys) => Promise.all(
         keys
-          .filter((key) => key !== CACHE_NAME)
+          .filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
           .map((key) => caches.delete(key))
       ))
       .then(() => self.clients.claim())
@@ -64,7 +64,10 @@ self.addEventListener("fetch", (event) => {
       .then((response) => {
         if (response && response.ok && response.type === "basic") {
           const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
+          const cacheWrite = caches.open(CACHE_NAME)
+            .then((cache) => cache.put(req, copy))
+            .catch(() => {});
+          event.waitUntil(cacheWrite);
         }
         return response;
       })

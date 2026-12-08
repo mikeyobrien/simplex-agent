@@ -36,7 +36,7 @@ const security_headers =
     "X-Content-Type-Options: nosniff\r\n" ++
     "Referrer-Policy: no-referrer\r\n" ++
     "X-Frame-Options: DENY\r\n" ++
-    "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'\r\n";
+    "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'\r\n";
 
 const asset_index_html = @embedFile("web_assets/index.html");
 const asset_app_css = @embedFile("web_assets/app.css");
