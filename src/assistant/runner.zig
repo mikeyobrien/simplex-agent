@@ -1781,6 +1781,9 @@ pub const AssistantRunner = struct {
         var overflow_compactions: usize = 0;
         var transient_retries: usize = 0;
         var empty_reply_retries: usize = 0;
+        var cut_off_report_retries: usize = 0;
+        var cut_off_report: ?[]u8 = null;
+        defer if (cut_off_report) |text| self.allocator.free(text);
         var retried_idle_timeout = false;
         var tool_execution_started = false;
         var turn_deadline_ms: ?i64 = null;
@@ -1855,7 +1858,19 @@ pub const AssistantRunner = struct {
 
             if (resp.tool_calls.len == 0) {
                 const reply_text = std.mem.trim(u8, resp.text, " \t\r\n");
-                if (reply_text.len > 0) return self.finishWithEvidence(snap, &tool_context, reply_text, &.{}, job_cancel);
+                if (reply_text.len > 0 and resp.stop_reason != .max_tokens) return self.finishWithEvidence(snap, &tool_context, reply_text, &.{}, job_cancel);
+                if (reply_text.len > 0) {
+                    const may_ask_again = cut_off_report_retries < turn_policy.max_cut_off_report_retries and
+                        empty_reply_retries < turn_policy.max_empty_reply_retries;
+                    if (!may_ask_again) return self.finishCutOffReport(snap, &tool_context, reply_text, job_cancel);
+                    if (cut_off_report) |previous| self.allocator.free(previous);
+                    cut_off_report = null;
+                    cut_off_report = try self.allocator.dupe(u8, reply_text);
+                    cut_off_report_retries += 1;
+                    empty_reply_retries += 1;
+                    try self.retryCutOffReport(snap, &messages, resp, cut_off_report_retries);
+                    continue;
+                }
                 if (resp.stop_reason) |reason| {
                     if (reason.isProviderBlock()) return self.failBlockedReply(snap, resp);
                 }
@@ -1864,9 +1879,13 @@ pub const AssistantRunner = struct {
                     try self.retryEmptyReply(snap, &messages, resp, empty_reply_retries);
                     continue;
                 }
+                if (cut_off_report) |text| return self.finishCutOffReport(snap, &tool_context, text, job_cancel);
                 return self.failEmptyReply(snap, resp);
             }
             empty_reply_retries = 0;
+            cut_off_report_retries = 0;
+            if (cut_off_report) |superseded| self.allocator.free(superseded);
+            cut_off_report = null;
 
             const trimmed_prose = std.mem.trim(u8, resp.text, " \t\r\n");
             if (trimmed_prose.len > 0) {
@@ -2296,6 +2315,29 @@ pub const AssistantRunner = struct {
         const nudge_msg = try OwnedMessage.createUser(self.allocator, nudge, &.{});
         errdefer nudge_msg.deinit(self.allocator);
         try messages.append(self.allocator, nudge_msg);
+    }
+
+    fn retryCutOffReport(self: *AssistantRunner, snap: WorkSnapshot, messages: *std.ArrayList(OwnedMessage), resp: provider_mod.ChatResponse, attempt: usize) !void {
+        const stop = try describeReplyStop(self.allocator, resp);
+        defer self.allocator.free(stop);
+        const note = try std.fmt.allocPrint(self.allocator, "Model report was cut off at the output token limit ({s}); asking for a shorter report {d}/{d}.", .{ stop, attempt, turn_policy.max_cut_off_report_retries });
+        defer self.allocator.free(note);
+        _ = self.store.appendEvent(snap.id, .progress, note) catch {};
+        self.signalWake();
+        {
+            const cut_off_msg = try turn_policy.makeAssistantMessage(self.allocator, resp);
+            errdefer cut_off_msg.deinit(self.allocator);
+            try messages.append(self.allocator, cut_off_msg);
+        }
+        const nudge_msg = try OwnedMessage.createUser(self.allocator, turn_policy.cut_off_report_nudge_text, &.{});
+        errdefer nudge_msg.deinit(self.allocator);
+        try messages.append(self.allocator, nudge_msg);
+    }
+
+    fn finishCutOffReport(self: *AssistantRunner, snap: WorkSnapshot, ctx: *const ToolContext, cut_off_text: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
+        const summary = try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ turn_policy.cut_off_report_marker, cut_off_text });
+        defer self.allocator.free(summary);
+        return self.finishWithEvidence(snap, ctx, summary, &.{}, cancelled);
     }
 
     fn failBlockedReply(self: *AssistantRunner, snap: WorkSnapshot, resp: provider_mod.ChatResponse) !void {
@@ -3224,6 +3266,113 @@ test "worker does not retry an empty reply the provider blocked and names the bl
         try std.testing.expectEqual(store_mod.JobState.failed, tr.state);
         try std.testing.expectEqualStrings(case.failure, tr.outcome);
     }
+}
+
+const cut_off_report_step: provider_mod.ScriptedChatProvider.Step = .{ .tool_calls = .{
+    .text = "Ranked report: 1. Retry empty replies. 2. Journal every",
+    .tool_calls = &.{},
+    .stop_reason = .max_tokens,
+    .usage = .{ .prompt_tokens = 150000, .completion_tokens = 8192 },
+} };
+
+test "worker whose final report is cut off at max_tokens asks for a shorter one and hands back the complete report" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &read_source_call } },
+        cut_off_report_step,
+        .{ .reply = "Short ranked report: retry empty replies, journal every reply." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{ .title = "Compare post", .goal = "Write a long ranked report" });
+    defer ref.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+
+    try std.testing.expectEqual(@as(usize, 3), scripted.recordedCount());
+    const retry_request = scripted.recordedMessages(2);
+    const cut_off_reply = retry_request[retry_request.len - 2];
+    try std.testing.expectEqual(provider_mod.Role.assistant, cut_off_reply.role);
+    try std.testing.expectEqualStrings("Ranked report: 1. Retry empty replies. 2. Journal every", cut_off_reply.content);
+    const nudge = retry_request[retry_request.len - 1];
+    try std.testing.expectEqual(provider_mod.Role.user, nudge.role);
+    try std.testing.expectEqualStrings(turn_policy.cut_off_report_nudge_text, nudge.content);
+
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
+    try std.testing.expectEqualStrings("Short ranked report: retry empty replies, journal every reply.", tr.outcome);
+}
+
+test "worker whose report is still cut off after two shorter-report requests hands back the last text marked as cut off" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &read_source_call } },
+        cut_off_report_step,
+        cut_off_report_step,
+        .{ .tool_calls = .{
+            .text = "Short ranked report: retry empty replies, journal",
+            .tool_calls = &.{},
+            .stop_reason = .max_tokens,
+        } },
+        .{ .reply = "A fourth request must not be sent." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{ .title = "Compare post", .goal = "Write a long ranked report" });
+    defer ref.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+
+    try std.testing.expectEqual(@as(usize, 4), scripted.recordedCount());
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
+    try std.testing.expectEqualStrings(
+        "[INCOMPLETE REPORT: cut off at the output token limit. Retrying did not produce a complete report. The text below stops mid-report.]\n\nShort ranked report: retry empty replies, journal",
+        tr.outcome,
+    );
+}
+
+test "worker whose shorter-report retries all come back empty hands back the earlier cut-off text marked as cut off" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &read_source_call } },
+        cut_off_report_step,
+        empty_max_tokens_step,
+        empty_max_tokens_step,
+        empty_max_tokens_step,
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{ .title = "Compare post", .goal = "Write a long ranked report" });
+    defer ref.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+
+    try std.testing.expectEqual(@as(usize, 2 + turn_policy.max_empty_reply_retries), scripted.recordedCount());
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
+    try std.testing.expectEqualStrings(
+        "[INCOMPLETE REPORT: cut off at the output token limit. Retrying did not produce a complete report. The text below stops mid-report.]\n\nRanked report: 1. Retry empty replies. 2. Journal every",
+        tr.outcome,
+    );
 }
 
 test "runner LoopGuard nudges at 3 repeats and aborts a stuck 6-repeat worker cleanly" {

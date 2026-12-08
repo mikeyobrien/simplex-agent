@@ -13,6 +13,11 @@ pub const empty_reply_nudge_text =
     "Your previous response was empty. Continue working on the task and either invoke a tool or provide your final answer.";
 pub const empty_max_tokens_nudge_text =
     "Your previous response reached the output token limit before it produced any text or tool call, so nothing was returned. Do not redo your earlier reasoning: keep your thinking short and reply now with a concise final answer or your next tool call.";
+pub const max_cut_off_report_retries: usize = 2;
+pub const cut_off_report_nudge_text =
+    "Your previous reply was cut off at the output token limit, so the report above is incomplete. Do not continue it. Write the whole final report again, short enough to finish well within the limit: keep the conclusions and the evidence that supports them, and leave out the rest.";
+pub const cut_off_report_marker =
+    "[INCOMPLETE REPORT: cut off at the output token limit. Retrying did not produce a complete report. The text below stops mid-report.]";
 pub const max_leaked_tool_call_retries: usize = 2;
 pub const leaked_tool_call_nudge_text =
     "Your previous reply emitted a raw tool-call tag as plain text instead of a structured tool call, so nothing was executed. Only structured `codemode` tool calls execute (`readFile`, `writeFile`, `bash`, `recall`, and `mcp` are JavaScript helpers inside `codemode`'s `code` argument, not standalone tools). Invoke `codemode` via a structured tool call to perform the action, or reply directly with your final answer.";
