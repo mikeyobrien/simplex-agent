@@ -1079,6 +1079,29 @@ pub const SurfaceHub = struct {
         if (sent) self.wake.notify();
     }
 
+    pub fn sendLineToSubscriber(
+        self: *SurfaceHub,
+        subscriber_id: u64,
+        line: []const u8,
+    ) void {
+        self.mutex.lockUncancelable(self.io);
+        var sent = false;
+        {
+            defer self.mutex.unlock(self.io);
+            const sub = self.findSubscriberLocked(subscriber_id) orelse return;
+            if (sub.evicted) return;
+
+            if (sub.hasPendingWrite()) sub.flushNonBlocking(self.allocator);
+            if (!sub.evicted and sub.enqueue(self.allocator, line)) {
+                sent = true;
+            }
+            if (!sub.evicted and sub.hasPendingWrite()) {
+                sub.flushNonBlocking(self.allocator);
+            }
+        }
+        if (sent) self.wake.notify();
+    }
+
     pub fn appendEntry(self: *SurfaceHub, role: []const u8, text: []const u8) Allocator.Error!u64 {
         return self.appendEntryWithDelegation(role, text, null);
     }

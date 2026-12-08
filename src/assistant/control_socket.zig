@@ -616,27 +616,32 @@ pub const Server = struct {
         }
         if (std.mem.eql(u8, op, "approve")) {
             const resp = self.handleApprove(obj) catch return;
-            self.allocator.free(resp);
+            defer self.allocator.free(resp);
+            if (isErrorJsonLine(resp)) self.hub.sendLineToSubscriber(subscriber_id, resp);
             return;
         }
         if (std.mem.eql(u8, op, "steer")) {
             const resp = self.handleSteer(obj) catch return;
-            self.allocator.free(resp);
+            defer self.allocator.free(resp);
+            if (isErrorJsonLine(resp)) self.hub.sendLineToSubscriber(subscriber_id, resp);
             return;
         }
         if (std.mem.eql(u8, op, "done")) {
             const resp = self.handleDone(obj) catch return;
-            self.allocator.free(resp);
+            defer self.allocator.free(resp);
+            if (isErrorJsonLine(resp)) self.hub.sendLineToSubscriber(subscriber_id, resp);
             return;
         }
         if (std.mem.eql(u8, op, "cancel")) {
             const resp = self.handleCancel(obj) catch return;
-            self.allocator.free(resp);
+            defer self.allocator.free(resp);
+            if (isErrorJsonLine(resp)) self.hub.sendLineToSubscriber(subscriber_id, resp);
             return;
         }
         if (std.mem.eql(u8, op, "wake_control")) {
             const resp = self.handleWakeControl(obj) catch return;
-            self.allocator.free(resp);
+            defer self.allocator.free(resp);
+            if (isErrorJsonLine(resp)) self.hub.sendLineToSubscriber(subscriber_id, resp);
             return;
         }
         if (std.mem.eql(u8, op, "shutdown")) {
@@ -1307,12 +1312,37 @@ pub const Server = struct {
         const id = getRequiredString(obj, "id") orelse {
             return encodeError(self.allocator, "invalid_request", "approve requires a non-empty string 'id'.");
         };
-        const answer_val = obj.get("answer") orelse {
+        var allocated_answer: ?[]u8 = null;
+        defer if (allocated_answer) |buf| self.allocator.free(buf);
+        const answer_text: []const u8 = blk: {
+            if (obj.get("answer")) |answer_val| {
+                if (answer_val != .string or std.mem.indexOfScalar(u8, answer_val.string, 0) != null) {
+                    return encodeError(self.allocator, "invalid_request", "approve 'answer' must be a string without NUL bytes.");
+                }
+                break :blk answer_val.string;
+            }
+            if (obj.get("decision")) |dec_val| {
+                if (dec_val != .string or std.mem.indexOfScalar(u8, dec_val.string, 0) != null) {
+                    return encodeError(self.allocator, "invalid_request", "approve 'decision' must be a string without NUL bytes.");
+                }
+                const dec_trim = std.mem.trim(u8, dec_val.string, " \t\r\n");
+                if (dec_trim.len == 0) {
+                    return encodeError(self.allocator, "invalid_request", "approve 'decision' must not be empty.");
+                }
+                const note_opt = parseOptionalString(obj, "note") catch {
+                    return encodeError(self.allocator, "invalid_request", "approve 'note' must be a string without NUL bytes.");
+                };
+                if (note_opt) |note_raw| {
+                    const note_trim = std.mem.trim(u8, note_raw, " \t\r\n");
+                    if (note_trim.len > 0) {
+                        allocated_answer = try std.fmt.allocPrint(self.allocator, "{s}: {s}", .{ dec_trim, note_trim });
+                        break :blk allocated_answer.?;
+                    }
+                }
+                break :blk dec_trim;
+            }
             return encodeError(self.allocator, "invalid_request", "approve requires a string 'answer'.");
         };
-        if (answer_val != .string or std.mem.indexOfScalar(u8, answer_val.string, 0) != null) {
-            return encodeError(self.allocator, "invalid_request", "approve 'answer' must be a string without NUL bytes.");
-        }
         var expected_rev: ?u64 = null;
         if (obj.get("rev")) |rev_val| {
             if (rev_val != .null) {
@@ -1332,7 +1362,7 @@ pub const Server = struct {
             }
         }
 
-        const receipt = self.runner.approveJobWithGuard(id, answer_val.string, expected_rev, expected_decision_seq) catch |err| switch (err) {
+        const receipt = self.runner.approveJobWithGuard(id, answer_text, expected_rev, expected_decision_seq) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
             error.DelegationUnavailable => return encodeError(self.allocator, "not_found", "Delegation not found."),
@@ -1478,9 +1508,18 @@ pub const Server = struct {
         };
         const action: store_mod.Store.WakeAction = if (std.mem.eql(u8, action_str, "run_now"))
             .run_now
-        else if (std.mem.eql(u8, action_str, "snooze"))
-            .{ .snooze = 30 * 60_000 }
-        else if (std.mem.eql(u8, action_str, "drop"))
+        else if (std.mem.eql(u8, action_str, "snooze")) blk: {
+            var snooze_ms: i64 = 30 * 60_000;
+            if (obj.get("snooze_ms")) |sv| {
+                if (sv != .null) {
+                    if (sv != .integer or sv.integer <= 0 or sv.integer > 7 * 24 * 60 * 60_000) {
+                        return encodeError(self.allocator, "invalid_request", "wake_control 'snooze_ms' must be a positive integer up to 7 days.");
+                    }
+                    snooze_ms = sv.integer;
+                }
+            }
+            break :blk .{ .snooze = snooze_ms };
+        } else if (std.mem.eql(u8, action_str, "drop"))
             .drop
         else
             return encodeError(self.allocator, "invalid_request", "wake_control 'action' must be run_now, snooze, or drop.");
@@ -1881,6 +1920,10 @@ fn parseOptionalString(obj: std.json.ObjectMap, key: []const u8) error{InvalidFi
     if (val == .null) return null;
     if (val != .string or std.mem.indexOfScalar(u8, val.string, 0) != null) return error.InvalidField;
     return val.string;
+}
+
+fn isErrorJsonLine(line: []const u8) bool {
+    return std.mem.indexOf(u8, line, "\"ok\":false") != null;
 }
 
 fn encodeError(allocator: Allocator, code: []const u8, message: []const u8) Allocator.Error![]u8 {

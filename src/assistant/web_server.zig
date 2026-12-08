@@ -454,7 +454,6 @@ pub const WebServer = struct {
                 }) catch break;
             }
 
-            const now = self.nowMs();
             for (self.conns.items, 0..) |conn, idx| {
                 if (conn.closed) continue;
                 var fd_events: i16 = 0;
@@ -544,7 +543,7 @@ pub const WebServer = struct {
                 }
             }
 
-            self.housekeepConnections(now);
+            self.housekeepConnections(self.nowMs());
             self.reapClosedConnections();
         }
     }
@@ -810,7 +809,8 @@ pub const WebServer = struct {
         if (std.mem.eql(u8, req.method, "GET") or std.mem.eql(u8, req.method, "HEAD")) {
             if (matchStaticAsset(req.path)) |asset| {
                 const body = if (std.mem.eql(u8, req.method, "HEAD")) "" else asset.body;
-                self.sendHttpResponse(conn, 200, "OK", asset.content_type, body, asset.body.len, null, false);
+                const extra: ?[]const u8 = if (std.mem.eql(u8, req.path, "/sw.js")) "Cache-Control: no-cache\r\n" else null;
+                self.sendHttpResponse(conn, 200, "OK", asset.content_type, body, asset.body.len, extra, false);
                 return;
             }
         }
@@ -1731,7 +1731,7 @@ const StaticAsset = struct {
 };
 
 fn matchStaticAsset(path: []const u8) ?StaticAsset {
-    if (std.mem.eql(u8, path, "/")) return .{ .content_type = "text/html; charset=utf-8", .body = asset_index_html };
+    if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html")) return .{ .content_type = "text/html; charset=utf-8", .body = asset_index_html };
     if (std.mem.eql(u8, path, "/app.css")) return .{ .content_type = "text/css; charset=utf-8", .body = asset_app_css };
     if (std.mem.eql(u8, path, "/app.js")) return .{ .content_type = "application/javascript; charset=utf-8", .body = asset_app_js };
     if (std.mem.eql(u8, path, "/manifest.webmanifest")) return .{ .content_type = "application/manifest+json", .body = asset_manifest };
@@ -2315,6 +2315,7 @@ test "web server serves public PWA shell assets with strict security headers and
 
     const assets = [_]struct { path: []const u8, mime: []const u8 }{
         .{ .path = "/", .mime = "text/html; charset=utf-8" },
+        .{ .path = "/index.html", .mime = "text/html; charset=utf-8" },
         .{ .path = "/app.css", .mime = "text/css; charset=utf-8" },
         .{ .path = "/app.js", .mime = "application/javascript; charset=utf-8" },
         .{ .path = "/manifest.webmanifest", .mime = "application/manifest+json" },
@@ -2332,6 +2333,9 @@ test "web server serves public PWA shell assets with strict security headers and
         try std.testing.expectEqualStrings("no-referrer", resp.headerValue("Referrer-Policy").?);
         try std.testing.expectEqualStrings("DENY", resp.headerValue("X-Frame-Options").?);
         try std.testing.expect(std.mem.indexOf(u8, resp.headerValue("Content-Security-Policy").?, "default-src 'self'") != null);
+        if (std.mem.eql(u8, asset.path, "/sw.js")) {
+            try std.testing.expectEqualStrings("no-cache", resp.headerValue("Cache-Control").?);
+        }
         try std.testing.expect(resp.body.len > 0);
     }
 
@@ -2687,9 +2691,30 @@ test "web server mirrors SurfaceHub events over WS and enforces approval guards 
         try std.testing.expectEqual(@as(u16, 409), resp.status);
     }
 
+    const stale_ws_approve = try std.fmt.allocPrint(
+        allocator,
+        "{{\"op\":\"approve\",\"id\":\"{s}\",\"decision\":\"Proceed\",\"note\":\"stale check\",\"rev\":{d},\"decision_seq\":{d}}}",
+        .{ job.id, guard_rev + 77, guard_dseq },
+    );
+    defer allocator.free(stale_ws_approve);
+    try ws_cookie.sendText(stale_ws_approve);
+    {
+        var got_stale = false;
+        var tries: usize = 0;
+        while (tries < 6) : (tries += 1) {
+            const frame = try ws_cookie.readFrame(2_000);
+            defer allocator.free(frame.payload);
+            if (frame.opcode == 0x1 and std.mem.indexOf(u8, frame.payload, "\"stale_revision\"") != null) {
+                got_stale = true;
+                break;
+            }
+        }
+        try std.testing.expect(got_stale);
+    }
+
     const approve_ws = try std.fmt.allocPrint(
         allocator,
-        "{{\"op\":\"approve\",\"id\":\"{s}\",\"answer\":\"Proceed\",\"rev\":{d},\"decision_seq\":{d}}}",
+        "{{\"op\":\"approve\",\"id\":\"{s}\",\"decision\":\"Proceed\",\"note\":\"ship it\",\"rev\":{d},\"decision_seq\":{d}}}",
         .{ job.id, guard_rev, guard_dseq },
     );
     defer allocator.free(approve_ws);

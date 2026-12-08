@@ -1,85 +1,3339 @@
 (function () {
-  const statusEl = document.getElementById("status");
-  const authView = document.getElementById("auth-view");
-  const sessionView = document.getElementById("session-view");
-  const authForm = document.getElementById("auth-form");
-  const tokenInput = document.getElementById("token-input");
-  const authError = document.getElementById("auth-error");
-  const transcriptEl = document.getElementById("transcript");
+  "use strict";
 
-  function setStatus(text) {
-    if (statusEl) statusEl.textContent = text;
+  /* =====================================================================
+   * CONSTANTS & UTILITIES
+   * ===================================================================== */
+  const DRAFT_DEBOUNCE_MS = 150;
+  const PING_INTERVAL_MS = 25000;
+  const RECONNECT_BASE_MS = 600;
+  const RECONNECT_MAX_MS = 15000;
+  const MOBILE_BREAKPOINT = 860;
+  const VALID_DELEGATION_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+  const BACKTICK = String.fromCharCode(96);
+  const TOKEN_MARK = String.fromCharCode(1);
+  const INLINE_CODE_RE = new RegExp(BACKTICK + "([^" + BACKTICK + "]+)" + BACKTICK, "g");
+  const FENCE_OPEN_RE = new RegExp("^(" + BACKTICK + "{3,}|~{3,})([^" + BACKTICK + "]*)$");
+  const FENCE_LINE_RE = new RegExp("^(" + BACKTICK + "{3,}|~{3,})");
+  const DIFF_FENCE_RE = new RegExp(BACKTICK + "{3}(?:diff|patch)\\n([\\s\\S]*?)\\n" + BACKTICK + "{3}");
+
+  function generateId(prefix) {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return prefix + "_" + crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+    }
+    return prefix + "_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
   }
 
-  function showError(msg) {
-    if (!authError) return;
-    authError.textContent = msg;
-    authError.hidden = !msg;
+  function escapeHtml(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
-  function connectWs() {
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(proto + "//" + location.host + "/ws");
-    ws.addEventListener("open", function () {
-      setStatus("Connected");
-      if (authView) authView.hidden = true;
-      if (sessionView) sessionView.hidden = false;
+  function escapeSelector(val) {
+    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+      return CSS.escape(String(val));
+    }
+    return String(val).replace(/["\\]/g, "\\$&");
+  }
+
+  function formatDuration(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n < 1000) return Math.round(n) + "ms";
+    if (n < 60000) return (n / 1000).toFixed(1) + "s";
+    const mins = Math.floor(n / 60000);
+    const secs = Math.round((n % 60000) / 1000);
+    return mins + "m " + secs + "s";
+  }
+
+  function formatTimestamp(tsMs) {
+    const n = Number(tsMs);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    try {
+      const d = new Date(n);
+      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function stateLabel(state) {
+    switch (state) {
+      case "needs_you": return "needs you";
+      case "contact_lost": return "contact lost";
+      case "running": return "running";
+      case "queued": return "queued";
+      case "waiting": return "waiting";
+      case "scheduled": return "scheduled";
+      case "paused": return "paused";
+      case "ready": return "ready";
+      case "failed": return "failed";
+      case "handled": return "handled";
+      default: return state || "";
+    }
+  }
+
+  function eventKindLabel(kind) {
+    switch (kind) {
+      case "request": return "Request";
+      case "progress": return "Progress";
+      case "evidence": return "Evidence";
+      case "steer_sent": return "Steer sent";
+      case "steer_ack": return "Steer acknowledged";
+      case "child_delivered": return "Child delivered";
+      case "question": return "Needs you";
+      case "answer": return "Answer";
+      case "outcome": return "Outcome";
+      case "status": return "Status";
+      case "failed": return "Failed";
+      case "accepted": return "Accepted";
+      case "reported": return "Reported";
+      case "handled_by_user": return "Handled";
+      case "handle_undone": return "Restored";
+      case "wake_scheduled": return "Wake scheduled";
+      case "wake_fired": return "Wake fired";
+      case "wake_probe": return "Wake probe";
+      case "wake_disposition": return "Wake disposition";
+      case "wake_snoozed": return "Wake snoozed";
+      case "wake_overdue": return "Wake overdue";
+      case "gate_passed": return "Gate passed";
+      case "gate_failed": return "Gate failed";
+      case "gate_retry": return "Gate retry";
+      default: return kind || "Event";
+    }
+  }
+
+  /* =====================================================================
+   * AUTH HASH TOKEN EXTRACTION (IMMEDIATELY STRIPS #token= FROM URL)
+   * ===================================================================== */
+  function extractAndClearHashToken(win) {
+    if (!win || !win.location) return { found: false, token: "" };
+    const hash = win.location.hash || "";
+    if (!hash || hash.length < 2) return { found: false, token: "" };
+
+    const raw = hash.slice(1);
+    const params = new URLSearchParams(raw);
+    const token = (params.get("token") || "").trim();
+    if (!token) return { found: false, token: "" };
+
+    const cleanUrl = (win.location.pathname || "/") + (win.location.search || "");
+    if (win.history && typeof win.history.replaceState === "function") {
+      win.history.replaceState(null, "", cleanUrl);
+    }
+    return { found: true, token: token };
+  }
+
+  /* =====================================================================
+   * SAFE ZERO-XSS MARKDOWN RENDERER
+   * Always escapes HTML before formatting; blocks unsafe URL schemes;
+   * protects [[delegation:...]] inside code spans/blocks & validates IDs.
+   * ===================================================================== */
+  function sanitizeUrl(rawUrl) {
+    const trimmed = String(rawUrl || "").trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("mailto:")) {
+      return trimmed;
+    }
+    return null;
+  }
+
+  function renderInlineMarkdown(raw) {
+    const codeSpans = [];
+    let work = String(raw || "").replace(INLINE_CODE_RE, function (_, inner) {
+      const idx = codeSpans.length;
+      codeSpans.push("<code>" + escapeHtml(inner) + "</code>");
+      return TOKEN_MARK + "CODE" + idx + TOKEN_MARK;
     });
-    ws.addEventListener("close", function () {
-      setStatus("Disconnected");
+
+    const links = [];
+    work = work.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (_, label, url) {
+      const safe = sanitizeUrl(url);
+      if (!safe) return escapeHtml(label);
+      const idx = links.length;
+      links.push(
+        '<a href="' + escapeHtml(safe) + '" target="_blank" rel="noopener noreferrer">' +
+        escapeHtml(label) +
+        "</a>"
+      );
+      return TOKEN_MARK + "LINK" + idx + TOKEN_MARK;
     });
-    ws.addEventListener("message", function (ev) {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === "snapshot" && transcriptEl) {
-          transcriptEl.textContent = "Session connected (seq " + (msg.seq || 0) + ")";
+
+    work = escapeHtml(work);
+
+    // Validated [[delegation:ID]] clickable pills (rejects path traversal like ../secret)
+    work = work.replace(/\[\[delegation:([^\]]+)\]\]/g, function (full, rawId) {
+      const cleanId = String(rawId || "").trim();
+      if (!VALID_DELEGATION_ID_RE.test(cleanId)) {
+        return full;
+      }
+      return (
+        '<button type="button" class="delegation-pill" data-action="open-delegation" data-delegation-id="' +
+        cleanId +
+        '"><span class="delegation-pill-glyph" aria-hidden="true">⋔</span>' +
+        cleanId +
+        "</button>"
+      );
+    });
+
+    work = work.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    work = work.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+    work = work.replace(/(^|[^\w*])\*([^*]+)\*(?=[^\w*]|$)/g, "$1<em>$2</em>");
+
+    const linkRe = new RegExp(TOKEN_MARK + "LINK(\\d+)" + TOKEN_MARK, "g");
+    const codeRe = new RegExp(TOKEN_MARK + "CODE(\\d+)" + TOKEN_MARK, "g");
+    work = work.replace(linkRe, function (_, idx) {
+      return links[Number(idx)] || "";
+    });
+    work = work.replace(codeRe, function (_, idx) {
+      return codeSpans[Number(idx)] || "";
+    });
+
+    return work;
+  }
+
+  function renderCodeBlockHtml(lang, codeText) {
+    const cleanLang = String(lang || "").trim().toLowerCase();
+    const isDiff = cleanLang === "diff" || cleanLang === "patch";
+    let bodyHtml;
+    if (isDiff) {
+      const lines = codeText.split("\n");
+      bodyHtml = lines.map(function (line) {
+        const esc = escapeHtml(line);
+        if (line.startsWith("+") && !line.startsWith("+++")) {
+          return '<span class="code-diff-line diff-add">' + esc + "</span>";
         }
+        if (line.startsWith("-") && !line.startsWith("---")) {
+          return '<span class="code-diff-line diff-del">' + esc + "</span>";
+        }
+        if (line.startsWith("@@")) {
+          return '<span class="code-diff-line diff-hunk">' + esc + "</span>";
+        }
+        return '<span class="code-diff-line">' + esc + "</span>";
+      }).join("\n");
+    } else {
+      bodyHtml = escapeHtml(codeText);
+    }
+    return (
+      '<div class="code-block">' +
+        '<div class="code-block-header">' +
+          "<span>" + escapeHtml(cleanLang || "text") + "</span>" +
+          '<button type="button" class="code-copy-btn" data-action="copy-code">Copy</button>' +
+        "</div>" +
+        "<pre><code>" + bodyHtml + "</code></pre>" +
+      "</div>"
+    );
+  }
+
+  function renderMarkdown(source) {
+    const text = String(source == null ? "" : source).replace(/\r\n/g, "\n");
+    if (!text.trim()) return "";
+
+    const blocks = [];
+    const lines = text.split("\n");
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+
+      // Fenced code block
+      const fenceMatch = line.match(FENCE_OPEN_RE);
+      if (fenceMatch) {
+        const fenceChar = fenceMatch[1][0];
+        const fenceLen = fenceMatch[1].length;
+        const lang = fenceMatch[2].trim();
+        const closeRe = new RegExp("^" + fenceChar + "{" + fenceLen + ",}\\s*$");
+        const codeLines = [];
+        i++;
+        while (i < lines.length) {
+          if (closeRe.test(lines[i])) {
+            i++;
+            break;
+          }
+          codeLines.push(lines[i]);
+          i++;
+        }
+        blocks.push(renderCodeBlockHtml(lang, codeLines.join("\n")));
+        continue;
+      }
+
+      // Blank line
+      if (!line.trim()) {
+        i++;
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^\s*(?:---|\*\*\*|___)\s*$/.test(line)) {
+        blocks.push("<hr />");
+        i++;
+        continue;
+      }
+
+      // Heading
+      const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+      if (headingMatch) {
+        const level = headingMatch[1].length;
+        blocks.push("<h" + level + ">" + renderInlineMarkdown(headingMatch[2].trim()) + "</h" + level + ">");
+        i++;
+        continue;
+      }
+
+      // Blockquote
+      if (/^>\s?/.test(line)) {
+        const qLines = [];
+        while (i < lines.length && /^>\s?/.test(lines[i])) {
+          qLines.push(lines[i].replace(/^>\s?/, ""));
+          i++;
+        }
+        blocks.push("<blockquote><p>" + qLines.map(renderInlineMarkdown).join("<br />") + "</p></blockquote>");
+        continue;
+      }
+
+      // GFM pipe table
+      if (
+        line.includes("|") &&
+        i + 1 < lines.length &&
+        /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1])
+      ) {
+        const splitCells = function (row) {
+          return row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(function (c) {
+            return c.trim();
+          });
+        };
+        const headers = splitCells(line);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
+          rows.push(splitCells(lines[i]));
+          i++;
+        }
+        const thead = "<thead><tr>" + headers.map(function (h) {
+          return "<th>" + renderInlineMarkdown(h) + "</th>";
+        }).join("") + "</tr></thead>";
+        const tbody = "<tbody>" + rows.map(function (r) {
+          return "<tr>" + headers.map(function (_, colIdx) {
+            return "<td>" + renderInlineMarkdown(r[colIdx] || "") + "</td>";
+          }).join("") + "</tr>";
+        }).join("") + "</tbody>";
+        blocks.push('<div class="md-table-wrap"><table class="md-table">' + thead + tbody + "</table></div>");
+        continue;
+      }
+
+      // Unordered list
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          items.push(lines[i].replace(/^\s*[-*+]\s+/, ""));
+          i++;
+        }
+        blocks.push("<ul>" + items.map(function (it) {
+          return "<li>" + renderInlineMarkdown(it) + "</li>";
+        }).join("") + "</ul>");
+        continue;
+      }
+
+      // Ordered list
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          items.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
+          i++;
+        }
+        blocks.push("<ol>" + items.map(function (it) {
+          return "<li>" + renderInlineMarkdown(it) + "</li>";
+        }).join("") + "</ol>");
+        continue;
+      }
+
+      // Paragraph
+      const pLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() !== "" &&
+        !FENCE_LINE_RE.test(lines[i]) &&
+        !/^(#{1,4})\s+/.test(lines[i]) &&
+        !/^>\s?/.test(lines[i]) &&
+        !/^\s*[-*+]\s+/.test(lines[i]) &&
+        !/^\s*\d+\.\s+/.test(lines[i]) &&
+        !/^\s*(?:---|\*\*\*|___)\s*$/.test(lines[i])
+      ) {
+        pLines.push(lines[i]);
+        i++;
+      }
+      if (pLines.length > 0) {
+        blocks.push("<p>" + pLines.map(renderInlineMarkdown).join("<br />") + "</p>");
+      } else {
+        i++;
+      }
+    }
+
+    return blocks.join("");
+  }
+
+  /* =====================================================================
+   * WORK PROJECTION NORMALIZATION
+   * Supports both native control_socket.zig { counts, jobs } and
+   * pre-bucketed { needs_you, active, waiting, recent, wakes }.
+   * ===================================================================== */
+  function normalizeWork(raw) {
+    const empty = {
+      counts: {
+        outstanding: 0,
+        scheduled: 0,
+        needs_you: 0,
+        ready: 0,
+        running: 0,
+        waiting: 0,
+        queued: 0,
+        paused: 0,
+        contact_lost: 0,
+        failed: 0
+      },
+      jobs: [],
+      needs_you: [],
+      active: [],
+      waiting: [],
+      recent: [],
+      wakes: []
+    };
+    if (!raw || typeof raw !== "object") return empty;
+
+    const src = raw.work && typeof raw.work === "object" ? raw.work : raw;
+    const allJobsMap = new Map();
+
+    const addJob = function (job) {
+      if (!job || typeof job !== "object" || !job.id) return;
+      const existing = allJobsMap.get(job.id);
+      allJobsMap.set(job.id, existing ? Object.assign({}, existing, job) : Object.assign({}, job));
+    };
+
+    if (Array.isArray(src.jobs)) src.jobs.forEach(addJob);
+    if (Array.isArray(src.needs_you)) src.needs_you.forEach(addJob);
+    if (Array.isArray(src.active)) src.active.forEach(addJob);
+    if (Array.isArray(src.waiting)) src.waiting.forEach(addJob);
+    if (Array.isArray(src.recent)) src.recent.forEach(addJob);
+
+    const jobs = Array.from(allJobsMap.values());
+    const wakes = Array.isArray(src.wakes) ? src.wakes.slice() : [];
+
+    const needs_you = [];
+    const active = [];
+    const waiting = [];
+    const recent = [];
+
+    for (const job of jobs) {
+      const st = job.state || job.own_state || "queued";
+      if (st === "needs_you") {
+        needs_you.push(job);
+      } else if (st === "running" || st === "queued" || st === "paused" || st === "contact_lost") {
+        active.push(job);
+      } else if (st === "waiting" || st === "scheduled") {
+        waiting.push(job);
+      } else {
+        recent.push(job);
+      }
+    }
+
+    // Include explicit wakes that aren't already in waiting
+    for (const wake of wakes) {
+      if (wake && wake.id && !allJobsMap.has(wake.id)) {
+        waiting.push(Object.assign({ state: "scheduled", is_wake: true }, wake));
+      }
+    }
+
+    const counts = Object.assign({}, empty.counts, src.counts || {});
+    if (!src.counts) {
+      counts.needs_you = needs_you.length;
+      counts.running = active.filter(function (j) { return j.state === "running"; }).length;
+      counts.queued = active.filter(function (j) { return j.state === "queued"; }).length;
+      counts.waiting = waiting.filter(function (j) { return j.state === "waiting"; }).length;
+      counts.scheduled = waiting.filter(function (j) { return j.state === "scheduled"; }).length;
+      counts.ready = recent.filter(function (j) { return j.state === "ready"; }).length;
+      counts.failed = recent.filter(function (j) { return j.state === "failed"; }).length;
+      counts.outstanding = needs_you.length + active.length + waiting.length + counts.ready + counts.failed;
+    }
+
+    return {
+      counts: counts,
+      jobs: jobs,
+      needs_you: needs_you,
+      active: active,
+      waiting: waiting,
+      recent: recent,
+      wakes: wakes
+    };
+  }
+
+  function normalizeDelegationDetail(raw) {
+    if (!raw || typeof raw !== "object") return raw;
+    const out = Object.assign({}, raw);
+    if (out.guard && typeof out.guard === "object") {
+      if (out.guard.rev != null) out.rev = out.guard.rev;
+      if (out.guard.decision_seq != null) out.decision_seq = out.guard.decision_seq;
+      if (out.guard.disposition_seq != null) out.disposition_seq = out.guard.disposition_seq;
+      if (typeof out.guard.state === "string" && !out.state) out.state = out.guard.state;
+    }
+    if (out.question && typeof out.question === "object") {
+      if (typeof out.question.prompt === "string" && out.question.prompt) {
+        out.blocker = out.question.prompt;
+        out.blocker_text = out.question.prompt;
+      }
+      if (Array.isArray(out.question.choices)) {
+        out.question_choices = out.question.choices;
+      }
+    }
+    if (typeof out.branch === "string" && out.branch && !out.branch_name) {
+      out.branch_name = out.branch;
+    }
+    if (!out.cwd && typeof out.place === "string" && out.place) {
+      out.cwd = out.place;
+    }
+    return out;
+  }
+
+  /* =====================================================================
+   * STATE STORE & PURE RECONCILIATION ENGINE
+   * ===================================================================== */
+  function createStore(clientId) {
+    return {
+      clientId: clientId || generateId("web"),
+      seq: 0,
+      daemon: null,
+      model: "",
+      effort: "",
+      connection: "disconnected",
+      reconnectAttempt: 0,
+      lastPongAt: 0,
+      turn: {
+        busy: false,
+        phase: "idle",
+        streaming_text: "",
+        streaming_reasoning: ""
+      },
+      entries: [],
+      entryById: new Map(),
+      pendingSubmissions: new Map(),
+      failedSubmissions: [],
+      work: normalizeWork(null),
+      draft: {
+        text: "",
+        cursor: 0,
+        rev: 0,
+        origin_client_id: "",
+        dirty: false
+      },
+      deepen: {
+        available: false,
+        running: false,
+        activity: "",
+        tool_count: 0,
+        can_undo: false,
+        draft_rev: 0,
+        origin_client_id: ""
+      },
+      activeThread: { type: "assistant", id: "assistant" },
+      delegationDetails: new Map(),
+      delegationLoading: new Set(),
+      reviewNotes: [],
+      openDisclosures: new Set()
+    };
+  }
+
+  function normalizeEntryRole(role) {
+    switch (role) {
+      case "user":
+      case "user_prose":
+        return "user";
+      case "assistant":
+      case "assistant_prose":
+        return "assistant";
+      case "reasoning":
+      case "assistant_reasoning":
+        return "reasoning";
+      case "tool":
+      case "tool_card":
+        return "tool";
+      case "turn_summary":
+        return "turn_summary";
+      case "handoff_sent":
+        return "handoff_sent";
+      case "delegation_queued":
+        return "delegation_queued";
+      default:
+        return "notice";
+    }
+  }
+
+  function applyServerEvent(store, msg, opts) {
+    if (!msg || typeof msg !== "object") return { changed: [] };
+    const options = opts || {};
+    const changed = [];
+
+    if (typeof msg.seq === "number" && msg.seq > store.seq) {
+      store.seq = msg.seq;
+    }
+
+    const type = msg.type;
+
+    if (type === "snapshot") {
+      store.daemon = msg.daemon || null;
+      if (typeof msg.model === "string") store.model = msg.model;
+      if (typeof msg.effort === "string") store.effort = msg.effort;
+
+      const t = msg.turn || {};
+      store.turn.busy = Boolean(t.busy);
+      store.turn.phase = typeof t.phase === "string" ? t.phase : (store.turn.busy ? "working" : "idle");
+      store.turn.streaming_text = typeof t.streaming_text === "string" ? t.streaming_text : "";
+      store.turn.streaming_reasoning = typeof t.streaming_reasoning === "string" ? t.streaming_reasoning : "";
+
+      const serverEntries = Array.isArray(msg.entries) ? msg.entries : [];
+      const seenSubmissionIds = new Set();
+      store.entries = [];
+      store.entryById.clear();
+
+      for (const raw of serverEntries) {
+        if (!raw || typeof raw !== "object") continue;
+        const entry = Object.assign({}, raw, { role: normalizeEntryRole(raw.role) });
+        if (entry.submission_id) seenSubmissionIds.add(entry.submission_id);
+        store.entries.push(entry);
+        if (entry.id != null) store.entryById.set(entry.id, entry);
+      }
+
+      for (const [sid, pending] of store.pendingSubmissions.entries()) {
+        if (seenSubmissionIds.has(sid)) {
+          pending.entry_seen = true;
+          if (pending.acked) store.pendingSubmissions.delete(sid);
+        } else {
+          store.entries.push({
+            id: pending.local_id,
+            role: "user",
+            text: pending.text,
+            ts_ms: pending.ts_ms,
+            submission_id: sid,
+            pending: true
+          });
+        }
+      }
+
+      store.work = normalizeWork(msg.work);
+
+      if (msg.draft && typeof msg.draft === "object") {
+        const res = applyDraftEvent(store, msg.draft, true, Boolean(options.isReconnect));
+        if (res.applied) changed.push("draft");
+      }
+
+      if (msg.deepen && typeof msg.deepen === "object") {
+        applyDeepenEvent(store, msg.deepen);
+      }
+
+      changed.push("snapshot", "entries", "turn", "work", "deepen", "meta");
+      return { changed: changed };
+    }
+
+    if (type === "entry_append") {
+      const raw = msg.entry && typeof msg.entry === "object" ? msg.entry : msg;
+      const role = normalizeEntryRole(raw.role);
+      const entry = Object.assign({}, raw, { role: role });
+
+      if (entry.id != null && store.entryById.has(entry.id)) {
+        return { changed: [] };
+      }
+
+      if (role === "user" && entry.submission_id && store.pendingSubmissions.has(entry.submission_id)) {
+        const pending = store.pendingSubmissions.get(entry.submission_id);
+        const idx = store.entries.findIndex(function (e) {
+          return e.submission_id === entry.submission_id || e.id === pending.local_id;
+        });
+        if (idx >= 0) {
+          store.entries[idx] = entry;
+        } else {
+          store.entries.push(entry);
+        }
+        if (entry.id != null) store.entryById.set(entry.id, entry);
+        pending.entry_seen = true;
+        pending.hub_entry_id = entry.id;
+        if (pending.acked) store.pendingSubmissions.delete(entry.submission_id);
+        changed.push("entries");
+        return { changed: changed, reconciledSubmission: entry.submission_id };
+      }
+
+      if (role === "assistant") {
+        store.turn.streaming_text = "";
+        changed.push("stream");
+      } else if (role === "reasoning") {
+        store.turn.streaming_reasoning = "";
+        changed.push("stream");
+      }
+
+      store.entries.push(entry);
+      if (entry.id != null) store.entryById.set(entry.id, entry);
+      changed.push("entries", "entry_append");
+      return { changed: changed, entry: entry };
+    }
+
+    if (type === "entry_update") {
+      const raw = msg.entry && typeof msg.entry === "object" ? msg.entry : msg;
+      if (raw.id == null) return { changed: [] };
+      const existing = store.entryById.get(raw.id);
+      const updated = Object.assign({}, existing || {}, raw, {
+        role: normalizeEntryRole(raw.role || (existing && existing.role))
+      });
+      if (existing) {
+        const idx = store.entries.indexOf(existing);
+        if (idx >= 0) store.entries[idx] = updated;
+      } else {
+        store.entries.push(updated);
+      }
+      store.entryById.set(raw.id, updated);
+      changed.push("entry_update");
+      return { changed: changed, entry: updated };
+    }
+
+    if (type === "entries_clear") {
+      store.entries = [];
+      store.entryById.clear();
+      store.turn.streaming_text = "";
+      store.turn.streaming_reasoning = "";
+      changed.push("entries", "stream");
+      return { changed: changed };
+    }
+
+    if (type === "stream_delta") {
+      const channel = msg.channel || (typeof msg.reasoning === "string" ? "reasoning" : "text");
+      const delta = typeof msg.delta === "string"
+        ? msg.delta
+        : (typeof msg.text === "string" ? msg.text : (typeof msg.reasoning === "string" ? msg.reasoning : ""));
+      const reset = Boolean(msg.reset);
+
+      if (channel === "reasoning") {
+        store.turn.streaming_reasoning = reset ? delta : (store.turn.streaming_reasoning + delta);
+      } else {
+        store.turn.streaming_text = reset ? delta : (store.turn.streaming_text + delta);
+      }
+      changed.push("stream");
+      return { changed: changed, channel: channel };
+    }
+
+    if (type === "turn_state") {
+      if (typeof msg.model === "string") {
+        store.model = msg.model;
+        changed.push("meta");
+      }
+      if (typeof msg.effort === "string") {
+        store.effort = msg.effort;
+        changed.push("meta");
+      }
+      store.turn.busy = Boolean(msg.busy);
+      store.turn.phase = typeof msg.phase === "string" ? msg.phase : (store.turn.busy ? "working" : "idle");
+      if (!store.turn.busy) {
+        store.turn.streaming_text = "";
+        store.turn.streaming_reasoning = "";
+        changed.push("stream");
+      }
+      changed.push("turn");
+      return { changed: changed };
+    }
+
+    if (type === "draft_update") {
+      const res = applyDraftEvent(store, msg, false, false);
+      if (res.applied) changed.push("draft");
+      return { changed: changed, draftApplied: res.applied };
+    }
+
+    if (type === "submit_ack") {
+      const sid = msg.submission_id;
+      if (typeof msg.draft_rev === "number" && msg.draft_rev > store.draft.rev) {
+        store.draft.rev = msg.draft_rev;
+      }
+      if (sid && store.pendingSubmissions.has(sid)) {
+        const pending = store.pendingSubmissions.get(sid);
+        pending.acked = true;
+        if (msg.entry_id != null) pending.hub_entry_id = msg.entry_id;
+        const idx = store.entries.findIndex(function (e) {
+          return e.submission_id === sid || e.id === pending.local_id;
+        });
+        if (idx >= 0 && store.entries[idx].pending) {
+          store.entries[idx] = Object.assign({}, store.entries[idx], {
+            id: msg.entry_id != null ? msg.entry_id : store.entries[idx].id,
+            pending: false
+          });
+          if (msg.entry_id != null) store.entryById.set(msg.entry_id, store.entries[idx]);
+          changed.push("entries");
+        }
+        if (pending.entry_seen || msg.entry_id != null) {
+          store.pendingSubmissions.delete(sid);
+        }
+      }
+      changed.push("submit_ack");
+      return { changed: changed, submission_id: sid };
+    }
+
+    if (type === "submit_nack") {
+      const sid = msg.submission_id || "";
+      let failedText = "";
+      if (sid && store.pendingSubmissions.has(sid)) {
+        const pending = store.pendingSubmissions.get(sid);
+        failedText = pending.text;
+        store.pendingSubmissions.delete(sid);
+        store.entries = store.entries.filter(function (e) {
+          return e.id !== pending.local_id && !(e.pending && e.submission_id === sid);
+        });
+      }
+      const record = {
+        submission_id: sid || generateId("nack"),
+        text: failedText,
+        code: msg.code || "rejected",
+        message: msg.message || "Message could not be sent."
+      };
+      store.failedSubmissions.push(record);
+      // Preserve active composer draft: only restore into composer if empty!
+      if (!store.draft.text && failedText) {
+        store.draft.text = failedText;
+        store.draft.cursor = failedText.length;
+        store.draft.dirty = true;
+        changed.push("draft");
+      }
+      changed.push("entries", "submit_nack");
+      return { changed: changed, failed: record };
+    }
+
+    if (type === "work_update") {
+      const prevJobs = new Map(store.work.jobs.map(function (j) { return [j.id, j]; }));
+      store.work = normalizeWork(msg);
+      const updatedDelegationIds = [];
+      for (const job of store.work.jobs) {
+        const old = prevJobs.get(job.id);
+        if (!old || old.rev !== job.rev || old.state !== job.state || old.progress !== job.progress) {
+          updatedDelegationIds.push(job.id);
+        }
+      }
+      changed.push("work");
+      return { changed: changed, updatedDelegationIds: updatedDelegationIds };
+    }
+
+    if (type === "deepen_state") {
+      applyDeepenEvent(store, msg);
+      changed.push("deepen");
+      return { changed: changed };
+    }
+
+    if (type === "notice") {
+      changed.push("notice");
+      return { changed: changed, noticeText: msg.text || "" };
+    }
+
+    if (type === "pong") {
+      store.lastPongAt = Date.now();
+      return { changed: [] };
+    }
+
+    if (msg.ok === false || type === "error") {
+      const code = msg.code || msg.error || "error";
+      changed.push("error");
+      return {
+        changed: changed,
+        errorCode: code,
+        errorMessage: msg.message || msg.error || "Operation failed."
+      };
+    }
+
+    return { changed: [] };
+  }
+
+  function applyDraftEvent(store, obj, isSnapshot, isReconnect) {
+    const text = typeof obj.text === "string" ? obj.text : "";
+    const rawCursor = typeof obj.cursor === "number" && obj.cursor >= 0 ? obj.cursor : text.length;
+    const cursor = Math.min(rawCursor, text.length);
+    const rev = typeof obj.rev === "number" && obj.rev >= 0 ? obj.rev : 0;
+    const origin = typeof obj.origin_client_id === "string" ? obj.origin_client_id : "";
+
+    if (rev > store.draft.rev) {
+      store.draft.rev = rev;
+    }
+
+    // Never clobber local typing from our own client_id echo
+    if (!isSnapshot && origin && origin === store.clientId) {
+      return { applied: false };
+    }
+
+    // Never clobber in-flight submissions on reconnect
+    if (isReconnect && store.pendingSubmissions.size > 0) {
+      return { applied: false };
+    }
+
+    // Never clobber unsent local edits
+    const preserveLocal =
+      (!isSnapshot && store.draft.dirty) ||
+      (isReconnect && (store.draft.dirty || (store.draft.text.length > 0 && store.draft.text !== text)));
+
+    if (preserveLocal) {
+      store.draft.dirty = true;
+      return { applied: false };
+    }
+
+    const changed = store.draft.text !== text || store.draft.cursor !== cursor;
+    store.draft.text = text;
+    store.draft.cursor = cursor;
+    store.draft.origin_client_id = origin;
+    store.draft.dirty = false;
+    return { applied: changed };
+  }
+
+  function applyDeepenEvent(store, obj) {
+    if (typeof obj.available === "boolean") store.deepen.available = obj.available;
+    if (typeof obj.running === "boolean") store.deepen.running = obj.running;
+    if (typeof obj.activity === "string") store.deepen.activity = obj.activity;
+    else if (obj.activity === null) store.deepen.activity = "";
+    if (typeof obj.tool_count === "number") store.deepen.tool_count = obj.tool_count;
+    if (typeof obj.can_undo === "boolean") store.deepen.can_undo = obj.can_undo;
+    if (typeof obj.origin_client_id === "string") store.deepen.origin_client_id = obj.origin_client_id;
+    if (typeof obj.draft_rev === "number" && obj.draft_rev > store.draft.rev) {
+      store.draft.rev = obj.draft_rev;
+      store.deepen.draft_rev = obj.draft_rev;
+    }
+  }
+
+  /* =====================================================================
+   * REVIEW ARTIFACT EXTRACTION & REVIEW-NOTE FORMATTING
+   * ===================================================================== */
+  function extractDiffFromText(text) {
+    const s = String(text || "");
+    if (!s) return "";
+    const fence = s.match(DIFF_FENCE_RE);
+    if (fence && fence[1]) return fence[1];
+    if (/^diff --git /m.test(s) || (/^---\s/m.test(s) && /^\+\+\+\s/m.test(s) && /^@@\s/m.test(s))) {
+      return s;
+    }
+    return "";
+  }
+
+  function buildReviewTabsForDelegation(detail, summary) {
+    const tabs = [];
+    const data = detail || summary || {};
+    const title = data.title || data.id || "Delegation";
+
+    if (Array.isArray(data.artifacts)) {
+      data.artifacts.forEach(function (art, idx) {
+        if (!art) return;
+        if (typeof art === "string") {
+          tabs.push({
+            id: "art_" + idx,
+            title: art.split("/").pop() || ("Artifact " + (idx + 1)),
+            kind: "doc",
+            path: art,
+            content: "Artifact path: " + art
+          });
+          return;
+        }
+        const artContent = String(art.content || art.text || art.diff || art.body || "");
+        const isDiff = art.kind === "diff" || Boolean(extractDiffFromText(artContent));
+        tabs.push({
+          id: art.id || ("art_" + idx),
+          title: art.title || art.name || (art.path ? art.path.split("/").pop() : ("Artifact " + (idx + 1))),
+          kind: isDiff ? "diff" : "doc",
+          path: art.path || art.file || "",
+          content: isDiff ? (extractDiffFromText(artContent) || artContent) : artContent
+        });
+      });
+    }
+
+    let diffText = typeof data.diff === "string" ? data.diff : "";
+    if (!diffText && data.result && typeof data.result.diff === "string") {
+      diffText = data.result.diff;
+    }
+    if (!diffText && data.outcome) {
+      diffText = extractDiffFromText(data.outcome);
+    }
+    if (!diffText && Array.isArray(data.events)) {
+      for (const ev of data.events) {
+        const found = extractDiffFromText(ev && ev.text);
+        if (found) {
+          diffText = found;
+          break;
+        }
+      }
+    }
+    if (diffText && !tabs.some(function (t) { return t.kind === "diff"; })) {
+      tabs.unshift({
+        id: "tab_diff",
+        title: "Code Diff",
+        kind: "diff",
+        path: data.branch || data.branch_name || data.worktree_path || title,
+        content: diffText
+      });
+    }
+
+    const outcomeText = data.outcome || data.error || data.progress || data.last_progress || (data.question && data.question.prompt) || data.blocker_text || data.blocker || "";
+    if (outcomeText) {
+      tabs.push({
+        id: "tab_output",
+        title: data.outcome ? "Outcome" : "Summary",
+        kind: "doc",
+        path: data.handle ? (data.handle + " · " + title) : title,
+        content: outcomeText
+      });
+    }
+
+    if (Array.isArray(data.events) && data.events.length > 0) {
+      const sections = data.events.map(function (ev, idx) {
+        return {
+          id: "ev_" + idx,
+          label: eventKindLabel(ev.kind) + (ev.timestamp_ms ? " · " + formatTimestamp(ev.timestamp_ms) : ""),
+          text: String(ev.text || "")
+        };
+      }).filter(function (s) { return s.text.trim().length > 0; });
+
+      if (sections.length > 0) {
+        tabs.push({
+          id: "tab_transcript",
+          title: "Transcript",
+          kind: "sections",
+          sections: sections
+        });
+      }
+    }
+
+    if (tabs.length === 0) {
+      tabs.push({
+        id: "tab_goal",
+        title: "Details",
+        kind: "doc",
+        path: title,
+        content: data.goal || data.title || "No inspectable output recorded yet."
+      });
+    }
+
+    return tabs;
+  }
+
+  function countDiffStats(diffText) {
+    let added = 0;
+    let removed = 0;
+    for (const line of String(diffText || "").split("\n")) {
+      if (line.startsWith("+") && !line.startsWith("+++")) added++;
+      else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+    }
+    return { added: added, removed: removed };
+  }
+
+  function formatReviewNotesBlock(notes) {
+    if (!notes || notes.length === 0) return "";
+    const lines = ["Review notes:"];
+    notes.forEach(function (n, idx) {
+      const loc = n.tabTitle + (n.anchorLabel ? " (" + n.anchorLabel + ")" : "");
+      lines.push((idx + 1) + ". [" + loc + "] " + n.body);
+    });
+    return lines.join("\n");
+  }
+
+  /* =====================================================================
+   * BROWSER APPLICATION CONTROLLER
+   * ===================================================================== */
+  function createApp(win, doc) {
+    const store = createStore();
+    let ws = null;
+    let reconnectTimer = null;
+    let pingTimer = null;
+    let draftDebounceTimer = null;
+    let toastTimer = null;
+    let signedOut = false;
+    let hasConnectedOnce = false;
+    let currentSocketIsReconnect = false;
+    let reviewTabs = [];
+    let activeReviewTabId = "";
+    let activeNoteId = "";
+    let editingAnchor = null;
+    let workModalSelectedIdx = 0;
+
+    const $ = function (id) { return doc.getElementById(id); };
+
+    const els = {
+      authGate: $("authGate"),
+      authForm: $("authForm"),
+      authTokenInput: $("authTokenInput"),
+      authError: $("authError"),
+      authSubmitBtn: $("authSubmitBtn"),
+      app: $("app"),
+      rail: $("rail"),
+      railBackdrop: $("railBackdrop"),
+      navAssistant: $("navAssistant"),
+      navAssistantDot: $("navAssistantDot"),
+      railNeedsYouSection: $("railNeedsYouSection"),
+      railNeedsYouCount: $("railNeedsYouCount"),
+      railNeedsYouList: $("railNeedsYouList"),
+      railActiveSection: $("railActiveSection"),
+      railActiveCount: $("railActiveCount"),
+      railActiveList: $("railActiveList"),
+      railWaitingSection: $("railWaitingSection"),
+      railWaitingCount: $("railWaitingCount"),
+      railWaitingList: $("railWaitingList"),
+      railRecentSection: $("railRecentSection"),
+      railRecentCount: $("railRecentCount"),
+      railRecentList: $("railRecentList"),
+      railStatusDot: $("railStatusDot"),
+      railStatusLabel: $("railStatusLabel"),
+      railSignOutBtn: $("railSignOutBtn"),
+      railToggleBtn: $("railToggleBtn"),
+      mobileNeedsDot: $("mobileNeedsDot"),
+      backToAssistantBtn: $("backToAssistantBtn"),
+      headerTitle: $("headerTitle"),
+      headerStatePill: $("headerStatePill"),
+      headerStatusWrap: $("headerStatusWrap"),
+      headerStatusDot: $("headerStatusDot"),
+      headerReviewBtn: $("headerReviewBtn"),
+      workModalBtn: $("workModalBtn"),
+      moreMenuBtn: $("moreMenuBtn"),
+      moreMenu: $("moreMenu"),
+      themeToggleItem: $("themeToggleItem"),
+      themeLabel: $("themeLabel"),
+      reconnectItem: $("reconnectItem"),
+      menuConnMeta: $("menuConnMeta"),
+      signOutItem: $("signOutItem"),
+      stream: $("stream"),
+      streamInner: $("streamInner"),
+      jumpLatestBtn: $("jumpLatestBtn"),
+      reviewNotesTray: $("reviewNotesTray"),
+      trayToggleBtn: $("trayToggleBtn"),
+      traySummaryLabel: $("traySummaryLabel"),
+      trayClearBtn: $("trayClearBtn"),
+      trayList: $("trayList"),
+      deepenStrip: $("deepenStrip"),
+      deepenStripDot: $("deepenStripDot"),
+      deepenStripText: $("deepenStripText"),
+      deepenCancelBtn: $("deepenCancelBtn"),
+      deepenUndoBtn: $("deepenUndoBtn"),
+      composerInput: $("composerInput"),
+      modelLabel: $("modelLabel"),
+      phaseLabel: $("phaseLabel"),
+      deepenStartBtn: $("deepenStartBtn"),
+      stopBtn: $("stopBtn"),
+      sendBtn: $("sendBtn"),
+      workBackdrop: $("workBackdrop"),
+      workSearchInput: $("workSearchInput"),
+      workResults: $("workResults"),
+      reviewBackdrop: $("reviewBackdrop"),
+      reviewTabs: $("reviewTabs"),
+      commentCountBtn: $("commentCountBtn"),
+      closeReviewBtn: $("closeReviewBtn"),
+      reviewStage: $("reviewStage"),
+      reviewFooter: $("reviewFooter"),
+      reviewAttachedCount: $("reviewAttachedCount"),
+      returnToThreadBtn: $("returnToThreadBtn"),
+      reviewDraftHint: $("reviewDraftHint"),
+      sendReviewNowBtn: $("sendReviewNowBtn"),
+      toast: $("toast")
+    };
+
+    function showToast(message) {
+      if (!els.toast || !message) return;
+      els.toast.textContent = message;
+      els.toast.classList.add("show");
+      if (toastTimer) win.clearTimeout(toastTimer);
+      toastTimer = win.setTimeout(function () {
+        els.toast.classList.remove("show");
+      }, 2800);
+    }
+
+    function applyTheme(theme) {
+      const next = theme === "light" ? "light" : "dark";
+      doc.documentElement.setAttribute("data-theme", next);
+      if (els.themeLabel) els.themeLabel.textContent = next === "light" ? "Light" : "Dark";
+      const metaTheme = doc.querySelector('meta[name="theme-color"]');
+      if (metaTheme) metaTheme.setAttribute("content", next === "light" ? "#f9f8f6" : "#0e1013");
+      try {
+        win.localStorage.setItem("simplex_theme", next);
       } catch (_) {}
-    });
-  }
-
-  async function authenticate(token) {
-    const resp = await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token: token })
-    });
-    if (!resp.ok) {
-      showError("Invalid token");
-      return false;
     }
-    showError("");
-    connectWs();
-    return true;
-  }
 
-  async function init() {
-    if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(function () {});
+    function initTheme() {
+      let saved = "dark";
+      try {
+        saved = win.localStorage.getItem("simplex_theme") || "dark";
+      } catch (_) {}
+      applyTheme(saved);
     }
-    const hash = location.hash || "";
-    if (hash.startsWith("#token=")) {
-      const token = decodeURIComponent(hash.slice("#token=".length));
-      history.replaceState(null, "", location.pathname + location.search);
-      if (token) {
-        await authenticate(token);
+
+    function setConnectionStatus(status) {
+      store.connection = status;
+      const label = status === "connected"
+        ? "Connected"
+        : (status === "reconnecting" ? "Reconnecting…" : "Disconnected");
+
+      if (els.headerStatusWrap) {
+        els.headerStatusWrap.setAttribute("data-tooltip", label);
+        els.headerStatusWrap.setAttribute("aria-label", label);
+      }
+      if (els.headerStatusDot) {
+        els.headerStatusDot.className = "status-dot " + status;
+      }
+      if (els.railStatusDot) {
+        els.railStatusDot.className = "status-dot " + status;
+      }
+      if (els.railStatusLabel) {
+        els.railStatusLabel.textContent = label;
+      }
+      if (els.menuConnMeta) {
+        els.menuConnMeta.textContent = label;
+      }
+      if (els.navAssistantDot) {
+        els.navAssistantDot.className = status === "connected"
+          ? (store.turn.busy ? "dot pulse" : "dot live")
+          : (status === "reconnecting" ? "dot amber" : "dot");
+      }
+    }
+
+    function showAuthGate(errorMsg) {
+      if (els.authGate) els.authGate.classList.remove("hidden");
+      if (els.authError) {
+        if (errorMsg) {
+          els.authError.textContent = errorMsg;
+          els.authError.classList.remove("hidden");
+        } else {
+          els.authError.textContent = "";
+          els.authError.classList.add("hidden");
+        }
+      }
+      if (els.authTokenInput) {
+        win.setTimeout(function () { els.authTokenInput.focus(); }, 30);
+      }
+    }
+
+    function hideAuthGate() {
+      if (els.authGate) els.authGate.classList.add("hidden");
+      if (els.authError) {
+        els.authError.textContent = "";
+        els.authError.classList.add("hidden");
+      }
+    }
+
+    async function apiFetch(path, options) {
+      const init = Object.assign({ credentials: "same-origin" }, options || {});
+      const resp = await win.fetch(path, init);
+      if (resp.status === 401) {
+        closeSocket(false);
+        setConnectionStatus("disconnected");
+        showAuthGate("Session expired. Paste your token to sign in again.");
+      }
+      return resp;
+    }
+
+    async function submitTokenAuth(token) {
+      const clean = String(token || "").trim();
+      if (!clean) {
+        showAuthGate("Please enter a session token.");
+        return false;
+      }
+      if (els.authSubmitBtn) els.authSubmitBtn.disabled = true;
+      try {
+        const resp = await win.fetch("/api/auth", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: clean })
+        });
+        if (resp.ok) {
+          signedOut = false;
+          if (els.authTokenInput) els.authTokenInput.value = "";
+          hideAuthGate();
+          connectWebSocket();
+          return true;
+        }
+        let errText = "Invalid or expired token.";
+        try {
+          const body = await resp.json();
+          if (body && body.message) {
+            errText = body.message;
+          } else if (body && body.error === "rate_limited") {
+            errText = "Too many attempts — wait a moment and try again.";
+          } else if (body && body.error === "unauthorized") {
+            errText = "Invalid or expired token.";
+          } else if (body && body.error) {
+            errText = body.error;
+          }
+        } catch (_) {}
+        showAuthGate(errText);
+        return false;
+      } catch (_) {
+        showAuthGate("Unable to reach assistant daemon.");
+        return false;
+      } finally {
+        if (els.authSubmitBtn) els.authSubmitBtn.disabled = false;
+      }
+    }
+
+    async function checkAuthAndBoot() {
+      const hashToken = extractAndClearHashToken(win);
+      if (hashToken.found) {
+        await submitTokenAuth(hashToken.token);
         return;
       }
-    }
-    const check = await fetch("/api/auth/check");
-    if (check.ok) {
-      connectWs();
-    }
-  }
 
-  if (authForm) {
-    authForm.addEventListener("submit", function (ev) {
-      ev.preventDefault();
-      if (tokenInput && tokenInput.value) {
-        authenticate(tokenInput.value.trim());
+      try {
+        const resp = await win.fetch("/api/auth/check", {
+          method: "GET",
+          credentials: "same-origin"
+        });
+        if (resp.ok) {
+          signedOut = false;
+          hideAuthGate();
+          connectWebSocket();
+          return;
+        }
+        if (resp.status === 401) {
+          setConnectionStatus("disconnected");
+          showAuthGate("");
+          return;
+        }
+        setConnectionStatus("disconnected");
+        showAuthGate("Unable to verify session (" + resp.status + ").");
+      } catch (_) {
+        setConnectionStatus("disconnected");
+        showAuthGate("Unable to reach assistant daemon.");
       }
-    });
+    }
+
+    async function signOut() {
+      signedOut = true;
+      closeSocket(false);
+      setConnectionStatus("disconnected");
+      try {
+        await win.fetch("/api/logout", {
+          method: "POST",
+          credentials: "same-origin"
+        });
+      } catch (_) {}
+      store.entries = [];
+      store.entryById.clear();
+      store.pendingSubmissions.clear();
+      store.failedSubmissions = [];
+      store.delegationDetails.clear();
+      store.work = normalizeWork(null);
+      store.activeThread = { type: "assistant", id: "assistant" };
+      renderAll();
+      showAuthGate("");
+      showToast("Signed out");
+    }
+
+    function wsUrl() {
+      const proto = win.location.protocol === "https:" ? "wss:" : "ws:";
+      return proto + "//" + win.location.host + "/ws";
+    }
+
+    function sendOp(payload) {
+      if (!ws || ws.readyState !== 1) return false;
+      try {
+        ws.send(JSON.stringify(payload));
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function closeSocket(allowReconnect) {
+      if (reconnectTimer) {
+        win.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (pingTimer) {
+        win.clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (ws) {
+        const old = ws;
+        ws = null;
+        if (!allowReconnect) {
+          old.onclose = null;
+          old.onerror = null;
+        }
+        try { old.close(); } catch (_) {}
+      }
+    }
+
+    function scheduleReconnect() {
+      if (signedOut || reconnectTimer) return;
+      setConnectionStatus("reconnecting");
+      const exp = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(1.8, store.reconnectAttempt));
+      const jitter = 0.75 + Math.random() * 0.5;
+      const delay = Math.round(exp * jitter);
+      store.reconnectAttempt = Math.min(store.reconnectAttempt + 1, 12);
+      reconnectTimer = win.setTimeout(function () {
+        reconnectTimer = null;
+        connectWebSocket();
+      }, delay);
+    }
+
+    function connectWebSocket() {
+      if (signedOut) return;
+      closeSocket(false);
+      setConnectionStatus(hasConnectedOnce ? "reconnecting" : "disconnected");
+
+      let socket;
+      try {
+        socket = new win.WebSocket(wsUrl());
+      } catch (_) {
+        scheduleReconnect();
+        return;
+      }
+      ws = socket;
+
+      socket.onopen = function () {
+        if (ws !== socket) return;
+        const isReconnect = hasConnectedOnce;
+        currentSocketIsReconnect = isReconnect;
+        hasConnectedOnce = true;
+        store.reconnectAttempt = 0;
+        setConnectionStatus("connected");
+
+        if (pingTimer) win.clearInterval(pingTimer);
+        pingTimer = win.setInterval(function () {
+          sendOp({ op: "ping" });
+        }, PING_INTERVAL_MS);
+
+        if (isReconnect && store.activeThread.type === "delegation") {
+          loadDelegationDetail(store.activeThread.id, true);
+        }
+      };
+
+      socket.onmessage = function (ev) {
+        if (ws !== socket) return;
+        let msg;
+        try {
+          msg = JSON.parse(ev.data);
+        } catch (_) {
+          return;
+        }
+        handleIncomingEvent(msg);
+      };
+
+      socket.onerror = function () {};
+
+      socket.onclose = function (ev) {
+        if (ws !== socket) return;
+        ws = null;
+        if (pingTimer) {
+          win.clearInterval(pingTimer);
+          pingTimer = null;
+        }
+        if (signedOut) {
+          setConnectionStatus("disconnected");
+          return;
+        }
+        if (ev && (ev.code === 1008 || ev.code === 4401 || ev.code === 4001)) {
+          checkAuthAndBoot();
+          return;
+        }
+        scheduleReconnect();
+      };
+    }
+
+    function handleIncomingEvent(msg) {
+      const res = applyServerEvent(store, msg, { isReconnect: currentSocketIsReconnect });
+      const changed = res.changed || [];
+
+      if (changed.includes("meta")) renderComposerMeta();
+      if (changed.includes("turn")) {
+        renderComposerControls();
+        renderConnectionTurnIndicator();
+      }
+      if (changed.includes("deepen")) renderDeepenControls();
+      if (changed.includes("draft") && store.activeThread.type === "assistant") {
+        syncComposerFromStore();
+      }
+      if (changed.includes("work")) {
+        renderRail();
+        if (store.activeThread.type === "assistant") {
+          renderSurfacedNeedsYou();
+        } else if (
+          res.updatedDelegationIds &&
+          res.updatedDelegationIds.includes(store.activeThread.id)
+        ) {
+          loadDelegationDetail(store.activeThread.id, true);
+        }
+      }
+      if (changed.includes("entries") || changed.includes("snapshot")) {
+        if (store.activeThread.type === "assistant") {
+          renderAssistantStream(true);
+        }
+      } else if (changed.includes("entry_update") && res.entry) {
+        if (store.activeThread.type === "assistant") {
+          patchEntryDom(res.entry);
+        }
+      }
+      if (changed.includes("stream") && store.activeThread.type === "assistant") {
+        patchLiveStreamingNodes();
+      }
+      if (changed.includes("notice") && res.noticeText) {
+        showToast(res.noticeText);
+      }
+      if (changed.includes("submit_nack") && res.failed) {
+        showToast(res.failed.message || "Message failed to send.");
+      }
+      if (changed.includes("error")) {
+        if (res.errorCode === "stale_revision") {
+          showToast("Delegation changed elsewhere — refreshed");
+          if (store.activeThread.type === "delegation") {
+            loadDelegationDetail(store.activeThread.id, true);
+          }
+        } else if (res.errorMessage) {
+          showToast(res.errorMessage);
+        }
+      }
+    }
+
+    async function loadDelegationDetail(id, quiet) {
+      if (!id) return;
+      store.delegationLoading.add(id);
+      if (!quiet && store.activeThread.type === "delegation" && store.activeThread.id === id) {
+        renderDelegationStream();
+      }
+
+      try {
+        const resp = await apiFetch("/api/delegations/" + encodeURIComponent(id), {
+          method: "GET"
+        });
+        if (resp.status === 401) return;
+        if (resp.ok) {
+          const data = await resp.json();
+          const rawDetail = data && data.delegation ? data.delegation : data;
+          store.delegationDetails.set(id, normalizeDelegationDetail(rawDetail));
+        }
+      } catch (_) {
+        // Fallback to work summary already in store
+      } finally {
+        store.delegationLoading.delete(id);
+        if (store.activeThread.type === "delegation" && store.activeThread.id === id) {
+          renderHeader();
+          renderDelegationStream();
+          renderComposerMeta();
+        }
+      }
+    }
+
+    function findWorkJob(id) {
+      if (!id) return null;
+      return store.work.jobs.find(function (j) {
+        return j.id === id || j.handle === id || ("#" + j.numeric_id) === id;
+      }) || null;
+    }
+
+    function dotClassForState(state) {
+      switch (state) {
+        case "needs_you": return "dot amber";
+        case "running": return "dot pulse";
+        case "queued": return "dot live";
+        case "ready": return "dot live";
+        case "failed":
+        case "contact_lost": return "dot danger";
+        case "waiting":
+        case "scheduled":
+        case "paused": return "dot ring";
+        default: return "dot";
+      }
+    }
+
+    function renderRailList(container, items) {
+      if (!container) return;
+      container.innerHTML = items.map(function (job) {
+        const active = store.activeThread.type === "delegation" && store.activeThread.id === job.id;
+        const needsCls = job.state === "needs_you" ? " needs-you" : "";
+        const handle = job.handle || (job.numeric_id ? "#" + job.numeric_id : "");
+        return (
+          '<button type="button" class="rail-row' + (active ? " active" : "") + needsCls +
+          '" data-action="open-delegation" data-delegation-id="' + escapeHtml(job.id) + '">' +
+            '<span class="' + dotClassForState(job.state) + '" aria-hidden="true"></span>' +
+            '<span class="rail-row-title">' + escapeHtml(job.title || job.id) + "</span>" +
+            (handle ? '<span class="rail-row-handle">' + escapeHtml(handle) + "</span>" : "") +
+          "</button>"
+        );
+      }).join("");
+    }
+
+    function renderRail() {
+      const w = store.work;
+      if (els.navAssistant) {
+        els.navAssistant.classList.toggle("active", store.activeThread.type === "assistant");
+      }
+
+      const toggleSection = function (sectionEl, countEl, listEl, items) {
+        if (!sectionEl) return;
+        const has = items.length > 0;
+        sectionEl.classList.toggle("hidden", !has);
+        if (countEl) countEl.textContent = String(items.length);
+        renderRailList(listEl, items);
+      };
+
+      toggleSection(els.railNeedsYouSection, els.railNeedsYouCount, els.railNeedsYouList, w.needs_you);
+      toggleSection(els.railActiveSection, els.railActiveCount, els.railActiveList, w.active);
+      toggleSection(els.railWaitingSection, els.railWaitingCount, els.railWaitingList, w.waiting);
+      toggleSection(els.railRecentSection, els.railRecentCount, els.railRecentList, w.recent);
+
+      if (els.mobileNeedsDot) {
+        els.mobileNeedsDot.classList.toggle("hidden", w.needs_you.length === 0);
+      }
+    }
+
+    function renderHeader() {
+      const isDelegation = store.activeThread.type === "delegation";
+      if (els.backToAssistantBtn) els.backToAssistantBtn.classList.toggle("hidden", !isDelegation);
+      if (els.headerReviewBtn) els.headerReviewBtn.classList.toggle("hidden", !isDelegation);
+
+      if (!isDelegation) {
+        if (els.headerTitle) els.headerTitle.textContent = "Assistant";
+        if (els.headerStatePill) {
+          els.headerStatePill.classList.add("hidden");
+          els.headerStatePill.textContent = "";
+        }
+        return;
+      }
+
+      const id = store.activeThread.id;
+      const summary = findWorkJob(id);
+      const detail = store.delegationDetails.get(id);
+      const item = detail || summary || { id: id, title: id };
+      const handle = item.handle || (item.numeric_id ? "#" + item.numeric_id : "");
+      const titleText = (handle ? handle + " · " : "") + (item.title || id);
+
+      if (els.headerTitle) els.headerTitle.textContent = titleText;
+      if (els.headerStatePill) {
+        const st = item.state || item.own_state || "";
+        if (st) {
+          els.headerStatePill.textContent = stateLabel(st);
+          els.headerStatePill.className = "header-state-pill state-" + st;
+        } else {
+          els.headerStatePill.classList.add("hidden");
+        }
+      }
+    }
+
+    function renderConnectionTurnIndicator() {
+      setConnectionStatus(store.connection);
+      if (els.phaseLabel) {
+        if (store.turn.busy && store.activeThread.type === "assistant") {
+          els.phaseLabel.textContent = store.turn.phase === "thinking" ? "Thinking…" : "Working…";
+          els.phaseLabel.classList.remove("hidden");
+        } else {
+          els.phaseLabel.classList.add("hidden");
+        }
+      }
+    }
+
+    function isNearBottom() {
+      if (!els.stream) return true;
+      return els.stream.scrollHeight - els.stream.scrollTop - els.stream.clientHeight < 96;
+    }
+
+    function scrollToBottom(smooth) {
+      if (!els.stream || typeof els.stream.scrollTo !== "function") return;
+      els.stream.scrollTo({
+        top: els.stream.scrollHeight,
+        behavior: smooth ? "smooth" : "auto"
+      });
+    }
+
+    function buildToolCardHtml(entry) {
+      const card = entry.tool_card || {};
+      const key = "tool_" + entry.id;
+      const isOpen = store.openDisclosures.has(key);
+      const state = card.state || "done";
+      const cmd = card.command || card.tool_name || entry.text || "tool";
+      const elapsed = formatDuration(card.elapsed_ms);
+      const exitMeta = card.exit_code != null ? "exit " + card.exit_code : "";
+      const metaParts = [state === "running" ? "running…" : "", exitMeta, elapsed].filter(Boolean);
+
+      return (
+        '<div class="disclosure' + (isOpen ? " open" : "") + '" data-disclosure-key="' + escapeHtml(key) + '">' +
+          '<button type="button" class="disclosure-toggle" data-action="toggle-disclosure" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
+            '<span class="disclosure-chevron" aria-hidden="true">▸</span>' +
+            '<span class="tool-glyph state-' + escapeHtml(state) + '" aria-hidden="true">λ</span>' +
+            '<span class="disclosure-label disclosure-label-mono">' + escapeHtml(cmd) + "</span>" +
+            (metaParts.length ? '<span class="disclosure-meta">' + escapeHtml(metaParts.join(" · ")) + "</span>" : "") +
+          "</button>" +
+          '<div class="disclosure-body">' +
+            (card.reasoning ? (
+              '<div class="tool-detail-section">' +
+                '<div class="tool-detail-label">Reasoning</div>' +
+                "<div>" + escapeHtml(card.reasoning) + "</div>" +
+              "</div>"
+            ) : "") +
+            (card.command ? (
+              '<div class="tool-detail-section">' +
+                '<div class="tool-detail-label">' + escapeHtml(card.tool_name || "Command") + "</div>" +
+                '<pre class="tool-detail-pre">' + escapeHtml(card.command) + "</pre>" +
+              "</div>"
+            ) : "") +
+            (card.output ? (
+              '<div class="tool-detail-section">' +
+                '<div class="tool-detail-label">Output</div>' +
+                '<pre class="tool-detail-pre">' + escapeHtml(card.output) + "</pre>" +
+              "</div>"
+            ) : "") +
+          "</div>" +
+        "</div>"
+      );
+    }
+
+    function buildReasoningHtml(entry) {
+      const key = "reason_" + entry.id;
+      const isOpen = store.openDisclosures.has(key);
+      return (
+        '<div class="disclosure' + (isOpen ? " open" : "") + '" data-disclosure-key="' + escapeHtml(key) + '">' +
+          '<button type="button" class="disclosure-toggle" data-action="toggle-disclosure" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
+            '<span class="disclosure-chevron" aria-hidden="true">▸</span>' +
+            '<span class="disclosure-label">Thinking</span>' +
+            '<span class="disclosure-meta">' + escapeHtml(String((entry.text || "").length) + " chars") + "</span>" +
+          "</button>" +
+          '<div class="disclosure-body"><div class="reasoning-body">' + escapeHtml(entry.text || "") + "</div></div>" +
+        "</div>"
+      );
+    }
+
+    function buildEntryDom(entry) {
+      const wrapper = doc.createElement("div");
+      wrapper.setAttribute("data-entry-id", String(entry.id));
+
+      if (entry.role === "user") {
+        wrapper.className = "msg-user-wrap";
+        wrapper.innerHTML =
+          '<div class="msg-user' + (entry.pending ? " pending" : "") + '">' + escapeHtml(entry.text || "") + "</div>" +
+          (entry.pending ? '<div class="msg-user-meta">Sending…</div>' : "");
+        return wrapper;
+      }
+
+      if (entry.role === "assistant") {
+        wrapper.className = "msg-assistant";
+        wrapper.innerHTML = '<div class="prose">' + renderMarkdown(entry.text || "") + "</div>";
+        return wrapper;
+      }
+
+      if (entry.role === "reasoning") {
+        wrapper.className = "msg-assistant";
+        wrapper.innerHTML = buildReasoningHtml(entry);
+        return wrapper;
+      }
+
+      if (entry.role === "tool") {
+        wrapper.className = "msg-assistant";
+        wrapper.innerHTML = buildToolCardHtml(entry);
+        return wrapper;
+      }
+
+      if (entry.role === "delegation_queued") {
+        wrapper.className = "msg-assistant";
+        const did = entry.delegation_id || "";
+        wrapper.innerHTML =
+          '<div class="artifact-list">' +
+            '<button type="button" class="artifact-row" data-action="open-delegation" data-delegation-id="' + escapeHtml(did) + '">' +
+              '<span class="artifact-row-left">' +
+                '<span class="artifact-glyph" aria-hidden="true">⋔</span>' +
+                '<span class="artifact-name">' + escapeHtml(entry.text || did || "Delegation queued") + "</span>" +
+              "</span>" +
+              '<span class="artifact-row-right">' +
+                (did ? '<span class="artifact-meta">' + escapeHtml(did) + "</span>" : "") +
+                '<span class="artifact-chevron" aria-hidden="true">›</span>' +
+              "</span>" +
+            "</button>" +
+          "</div>";
+        return wrapper;
+      }
+
+      if (entry.role === "turn_summary") {
+        wrapper.className = "turn-summary-row";
+        wrapper.textContent = entry.text || "";
+        return wrapper;
+      }
+
+      wrapper.className = "notice-row";
+      wrapper.innerHTML = '<div class="prose">' + renderInlineMarkdown(entry.text || "") + "</div>";
+      return wrapper;
+    }
+
+    function buildFailedSubmissionDom(rec) {
+      const el = doc.createElement("div");
+      el.className = "submit-error-row";
+      el.setAttribute("data-failed-id", rec.submission_id);
+      el.innerHTML =
+        '<div class="submit-error-info">' +
+          '<div class="submit-error-title">Failed to send · ' + escapeHtml(rec.message) + "</div>" +
+          (rec.text ? '<div class="submit-error-preview">' + escapeHtml(rec.text) + "</div>" : "") +
+        "</div>" +
+        '<div class="submit-error-actions">' +
+          '<button type="button" class="btn-deny" data-action="edit-failed" data-failed-id="' + escapeHtml(rec.submission_id) + '">Edit</button>' +
+          '<button type="button" class="btn-approve" data-action="retry-failed" data-failed-id="' + escapeHtml(rec.submission_id) + '">Retry</button>' +
+          '<button type="button" class="ann-del" data-action="dismiss-failed" data-failed-id="' + escapeHtml(rec.submission_id) + '" aria-label="Dismiss">×</button>' +
+        "</div>";
+      return el;
+    }
+
+    function buildApprovalCardHtml(job, choices) {
+      const handle = job.handle || (job.numeric_id ? "#" + job.numeric_id : job.id);
+      const prompt = (job.question && job.question.prompt) || job.blocker_text || job.blocker || job.title || "Needs your approval";
+      const effRev = (job.guard && job.guard.rev != null) ? job.guard.rev : job.rev;
+      const effSeq = (job.guard && job.guard.decision_seq != null) ? job.guard.decision_seq : job.decision_seq;
+      const revAttr = effRev != null ? ' data-rev="' + escapeHtml(String(effRev)) + '"' : "";
+      const seqAttr = effSeq != null ? ' data-decision-seq="' + escapeHtml(String(effSeq)) + '"' : "";
+      const rawChoices = Array.isArray(choices) && choices.length > 0
+        ? choices
+        : (job.question && Array.isArray(job.question.choices) && job.question.choices.length > 0
+            ? job.question.choices
+            : (Array.isArray(job.question_choices) ? job.question_choices : []));
+      const choiceList = rawChoices;
+
+      let actionsHtml;
+      if (choiceList.length > 0) {
+        actionsHtml =
+          '<div class="b3-choices">' +
+            choiceList.map(function (ch) {
+              return (
+                '<button type="button" class="btn-choice" data-action="approve-decision" data-delegation-id="' +
+                escapeHtml(job.id) + '" data-decision="' + escapeHtml(ch) + '"' + revAttr + seqAttr + ">" +
+                  escapeHtml(ch) +
+                "</button>"
+              );
+            }).join("") +
+          "</div>";
+      } else {
+        actionsHtml =
+          '<div class="b3-actions">' +
+            '<button type="button" class="btn-deny" data-action="approve-decision" data-delegation-id="' +
+            escapeHtml(job.id) + '" data-decision="deny"' + revAttr + seqAttr + ">Deny</button>" +
+            '<button type="button" class="btn-approve" data-action="approve-decision" data-delegation-id="' +
+            escapeHtml(job.id) + '" data-decision="approve"' + revAttr + seqAttr + ">Approve</button>" +
+          "</div>";
+      }
+
+      return (
+        '<div class="approval-entry" data-approval-id="' + escapeHtml(job.id) + '">' +
+          '<div class="b3-block">' +
+            '<div class="b3-row">' +
+              '<div class="b3-left">' +
+                '<span class="b3-diamond" aria-hidden="true">◆</span>' +
+                '<div class="b3-copy">' +
+                  escapeHtml(prompt) +
+                  '<button type="button" class="b3-meta" data-action="open-delegation" data-delegation-id="' + escapeHtml(job.id) + '">' +
+                    escapeHtml(handle) +
+                  "</button>" +
+                "</div>" +
+              "</div>" +
+              (choiceList.length === 0 ? actionsHtml : "") +
+            "</div>" +
+            (choiceList.length > 0 ? actionsHtml : "") +
+            '<div class="b3-note-row">' +
+              '<input type="text" class="b3-note-input" data-approval-note="' + escapeHtml(job.id) + '" placeholder="Optional note…" aria-label="Optional approval note" />' +
+            "</div>" +
+          "</div>" +
+        "</div>"
+      );
+    }
+
+    function renderSurfacedNeedsYou() {
+      if (!els.streamInner || store.activeThread.type !== "assistant") return;
+      let host = doc.getElementById("surfacedNeedsYouHost");
+      if (store.work.needs_you.length === 0) {
+        if (host) host.remove();
+        return;
+      }
+      if (!host) {
+        host = doc.createElement("div");
+        host.id = "surfacedNeedsYouHost";
+        els.streamInner.appendChild(host);
+      }
+      host.innerHTML = store.work.needs_you.map(function (job) {
+        return buildApprovalCardHtml(job, job.question_choices);
+      }).join("");
+    }
+
+    function patchEntryDom(entry) {
+      if (!els.streamInner) return;
+      const existing = els.streamInner.querySelector('[data-entry-id="' + escapeSelector(String(entry.id)) + '"]');
+      const next = buildEntryDom(entry);
+      if (existing) {
+        existing.replaceWith(next);
+      } else {
+        const liveHost = doc.getElementById("liveStreamHost");
+        if (liveHost) {
+          els.streamInner.insertBefore(next, liveHost);
+        } else {
+          els.streamInner.appendChild(next);
+        }
+      }
+    }
+
+    function patchLiveStreamingNodes() {
+      if (!els.streamInner || store.activeThread.type !== "assistant") return;
+      const stick = isNearBottom();
+      let liveHost = doc.getElementById("liveStreamHost");
+      const hasReasoning = store.turn.streaming_reasoning.length > 0;
+      const hasText = store.turn.streaming_text.length > 0;
+      const showBusy = store.turn.busy && !hasText && !hasReasoning;
+
+      if (!hasReasoning && !hasText && !showBusy) {
+        if (liveHost) liveHost.remove();
+        return;
+      }
+
+      if (!liveHost) {
+        liveHost = doc.createElement("div");
+        liveHost.id = "liveStreamHost";
+        liveHost.className = "msg-assistant";
+        const needsHost = doc.getElementById("surfacedNeedsYouHost");
+        if (needsHost) {
+          els.streamInner.insertBefore(liveHost, needsHost);
+        } else {
+          els.streamInner.appendChild(liveHost);
+        }
+      }
+
+      let html = "";
+      if (hasReasoning) {
+        const isOpen = store.openDisclosures.has("live_reasoning");
+        html +=
+          '<div class="disclosure' + (isOpen ? " open" : "") + '" data-disclosure-key="live_reasoning">' +
+            '<button type="button" class="disclosure-toggle" data-action="toggle-disclosure" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
+              '<span class="disclosure-chevron" aria-hidden="true">▸</span>' +
+              '<span class="disclosure-label">Thinking…</span>' +
+            "</button>" +
+            '<div class="disclosure-body"><div class="reasoning-body">' + escapeHtml(store.turn.streaming_reasoning) + "</div></div>" +
+          "</div>";
+      }
+      if (hasText) {
+        html += '<div class="prose">' + renderMarkdown(store.turn.streaming_text) + "</div>";
+      }
+      if (showBusy) {
+        const phaseTxt = store.turn.phase === "thinking" ? "Thinking…" : "Working…";
+        html += '<div class="stream-indicator"><span class="dot pulse" aria-hidden="true"></span><span>' + escapeHtml(phaseTxt) + "</span></div>";
+      }
+
+      liveHost.innerHTML = html;
+      if (stick) scrollToBottom(false);
+    }
+
+    function renderAssistantStream(autoScroll) {
+      if (!els.streamInner) return;
+      const stick = autoScroll && isNearBottom();
+      els.streamInner.innerHTML = "";
+
+      if (
+        store.entries.length === 0 &&
+        store.failedSubmissions.length === 0 &&
+        !store.turn.busy &&
+        store.work.needs_you.length === 0
+      ) {
+        const empty = doc.createElement("div");
+        empty.className = "empty-state";
+        empty.innerHTML =
+          '<span class="brand-glyph empty-state-glyph" aria-hidden="true">⋔</span>' +
+          '<p class="empty-state-title">Simplex Assistant</p>' +
+          '<p class="empty-state-sub">Start a conversation or switch to a delegation in the rail.</p>';
+        els.streamInner.appendChild(empty);
+        return;
+      }
+
+      for (const entry of store.entries) {
+        els.streamInner.appendChild(buildEntryDom(entry));
+      }
+
+      for (const failed of store.failedSubmissions) {
+        els.streamInner.appendChild(buildFailedSubmissionDom(failed));
+      }
+
+      patchLiveStreamingNodes();
+      renderSurfacedNeedsYou();
+
+      if (stick) scrollToBottom(false);
+    }
+
+    function renderDelegationStream() {
+      if (!els.streamInner || store.activeThread.type !== "delegation") return;
+      const id = store.activeThread.id;
+      const summary = findWorkJob(id);
+      const detail = store.delegationDetails.get(id);
+      const data = Object.assign({}, summary || {}, detail || { id: id });
+      const loading = store.delegationLoading.has(id) && !detail;
+      const handle = data.handle || (data.numeric_id ? "#" + data.numeric_id : data.id);
+      const state = data.state || data.own_state || "";
+      const isActive = state === "running" || state === "queued" || state === "waiting" || state === "needs_you" || state === "paused" || state === "scheduled";
+
+      const metaParts = [];
+      if (handle) metaParts.push(handle);
+      const effRev = (data.guard && data.guard.rev != null) ? data.guard.rev : data.rev;
+      const branchLabel = data.branch || data.branch_name;
+      const placeLabel = data.cwd || data.place;
+      if (effRev != null) metaParts.push("rev " + effRev);
+      if (data.isolation) metaParts.push(data.isolation);
+      if (branchLabel) metaParts.push(branchLabel);
+      if (placeLabel) metaParts.push(placeLabel);
+      if (data.model_name) {
+        metaParts.push(data.model_name + (data.reasoning_effort ? " · " + data.reasoning_effort : ""));
+      }
+
+      const tabs = buildReviewTabsForDelegation(detail, summary);
+      const artifactsHtml = tabs.length > 0 ? (
+        '<div class="delegation-section-heading">Artifacts &amp; Inspection</div>' +
+        '<div class="artifact-list">' +
+          tabs.map(function (tab) {
+            const diffStat = tab.kind === "diff" ? countDiffStats(tab.content) : null;
+            const noteCount = store.reviewNotes.filter(function (n) {
+              return n.threadId === id && n.tabId === tab.id;
+            }).length;
+            return (
+              '<button type="button" class="artifact-row" data-action="open-review" data-tab-id="' + escapeHtml(tab.id) + '">' +
+                '<span class="artifact-row-left">' +
+                  '<span class="artifact-glyph" aria-hidden="true">' + (tab.kind === "diff" ? "±" : "≡") + "</span>" +
+                  '<span class="artifact-name">' + escapeHtml(tab.title) + "</span>" +
+                "</span>" +
+                '<span class="artifact-row-right">' +
+                  (diffStat ? (
+                    '<span class="artifact-diff-stat">' +
+                      '<span class="diff-plus">+' + diffStat.added + "</span>" +
+                      '<span class="diff-minus">-' + diffStat.removed + "</span>" +
+                    "</span>"
+                  ) : "") +
+                  (noteCount > 0 ? '<span class="artifact-meta">' + noteCount + (noteCount === 1 ? " note" : " notes") + "</span>" : "") +
+                  '<span class="artifact-chevron" aria-hidden="true">›</span>' +
+                "</span>" +
+              "</button>"
+            );
+          }).join("") +
+        "</div>"
+      ) : "";
+
+      const actionBtns = [];
+      actionBtns.push('<button type="button" class="quiet-btn" data-action="open-review">Inspect / Review</button>');
+      const actions = data.actions && typeof data.actions === "object" ? data.actions : null;
+      const canHandle = actions ? Boolean(actions.handle) : state === "ready";
+      const canWake = actions ? Boolean(actions.run_now || actions.snooze || actions.drop) : (state === "scheduled" || Boolean(data.is_wake));
+      const canCancel = actions ? Boolean(actions.cancel) : isActive;
+      const revAttr = effRev != null ? ' data-rev="' + escapeHtml(String(effRev)) + '"' : "";
+
+      if (canHandle) {
+        actionBtns.push(
+          '<button type="button" class="btn-approve" data-action="delegation-done" data-delegation-id="' +
+          escapeHtml(id) + '"' + revAttr +
+          ">Mark done</button>"
+        );
+      }
+      if (canWake) {
+        if (!actions || actions.run_now) {
+          actionBtns.push('<button type="button" class="quiet-btn" data-action="wake-control" data-delegation-id="' + escapeHtml(id) + '" data-wake-action="run_now">Run now</button>');
+        }
+        if (!actions || actions.snooze) {
+          actionBtns.push('<button type="button" class="quiet-btn" data-action="wake-control" data-delegation-id="' + escapeHtml(id) + '" data-wake-action="snooze">Snooze 30m</button>');
+        }
+        if (!actions || actions.drop) {
+          actionBtns.push('<button type="button" class="btn-deny" data-action="wake-control" data-delegation-id="' + escapeHtml(id) + '" data-wake-action="drop">Drop</button>');
+        }
+      } else if (canCancel) {
+        actionBtns.push(
+          '<button type="button" class="btn-deny" data-action="delegation-cancel" data-delegation-id="' +
+          escapeHtml(id) + '"' + revAttr +
+          ">Cancel</button>"
+        );
+      }
+
+      const detailChoices = (data.question && Array.isArray(data.question.choices)) ? data.question.choices : data.question_choices;
+      const approvalHtml = state === "needs_you"
+        ? buildApprovalCardHtml(data, detailChoices)
+        : "";
+
+      const errorHtml = (data.error && data.error !== data.outcome) ? (
+        '<div class="delegation-section-heading">Error</div>' +
+        '<div class="notice-row">' + escapeHtml(data.error) + "</div>"
+      ) : "";
+
+      const outcomeHtml = data.outcome ? (
+        '<div class="delegation-section-heading">Outcome</div>' +
+        '<div class="prose">' + renderMarkdown(data.outcome) + "</div>"
+      ) : "";
+
+      const events = Array.isArray(data.events) ? data.events : [];
+      const timelineHtml = events.length > 0 ? (
+        '<div class="delegation-section-heading">Worker Transcript</div>' +
+        '<div class="delegation-timeline">' +
+          events.map(function (ev) {
+            const kind = ev.kind || "status";
+            const ts = formatTimestamp(ev.timestamp_ms);
+            return (
+              '<div class="timeline-event kind-' + escapeHtml(kind) + '">' +
+                '<div class="timeline-event-head">' +
+                  '<span class="timeline-event-kind">' + escapeHtml(eventKindLabel(kind)) + "</span>" +
+                  (ts ? '<span class="timeline-event-time">' + escapeHtml(ts) + "</span>" : "") +
+                "</div>" +
+                '<div class="timeline-event-body prose">' + renderMarkdown(ev.text || "") + "</div>" +
+              "</div>"
+            );
+          }).join("") +
+        "</div>"
+      ) : (
+        loading
+          ? '<div class="stream-indicator"><span class="dot pulse" aria-hidden="true"></span><span>Loading delegation transcript…</span></div>'
+          : (data.progress || data.last_progress
+              ? '<div class="notice-row">' + escapeHtml(data.progress || data.last_progress) + "</div>"
+              : "")
+      );
+
+      els.streamInner.innerHTML =
+        '<section class="delegation-header-card">' +
+          '<div class="delegation-title-line">' +
+            '<h1 class="delegation-title">' + escapeHtml(data.title || id) + "</h1>" +
+          "</div>" +
+          (metaParts.length ? '<div class="delegation-meta-line">' + metaParts.map(function (m) {
+            return "<span>" + escapeHtml(m) + "</span>";
+          }).join("") + "</div>" : "") +
+          (data.goal ? '<p class="delegation-goal">' + escapeHtml(data.goal) + "</p>" : "") +
+          '<div class="delegation-actions-bar">' + actionBtns.join("") + "</div>" +
+        "</section>" +
+        approvalHtml +
+        errorHtml +
+        artifactsHtml +
+        outcomeHtml +
+        timelineHtml;
+    }
+
+    function autoResizeComposer() {
+      if (!els.composerInput) return;
+      els.composerInput.style.height = "auto";
+      els.composerInput.style.height = Math.min(els.composerInput.scrollHeight, 180) + "px";
+    }
+
+    function syncComposerFromStore() {
+      if (!els.composerInput) return;
+      if (els.composerInput.value !== store.draft.text) {
+        els.composerInput.value = store.draft.text;
+        autoResizeComposer();
+      }
+      renderComposerControls();
+    }
+
+    function renderComposerMeta() {
+      if (!els.modelLabel) return;
+      if (store.activeThread.type === "delegation") {
+        const job = store.delegationDetails.get(store.activeThread.id) || findWorkJob(store.activeThread.id);
+        const handle = (job && (job.handle || (job.numeric_id ? "#" + job.numeric_id : job.id))) || store.activeThread.id;
+        els.modelLabel.textContent = "Steering " + handle;
+        if (els.composerInput) {
+          els.composerInput.placeholder = job && job.state === "needs_you"
+            ? ("Reply or steer " + handle + "…")
+            : ("Steer " + handle + "…");
+        }
+      } else {
+        const parts = [store.model || "Simplex", store.effort].filter(Boolean);
+        els.modelLabel.textContent = parts.join(" · ");
+        if (els.composerInput) {
+          els.composerInput.placeholder = "Message Simplex…";
+        }
+      }
+      renderComposerControls();
+    }
+
+    function renderComposerControls() {
+      const isAssistant = store.activeThread.type === "assistant";
+      const hasInput = Boolean(els.composerInput && els.composerInput.value.trim().length > 0);
+      const hasNotes = getThreadReviewNotes().length > 0;
+
+      if (els.stopBtn) {
+        els.stopBtn.classList.toggle("hidden", !(isAssistant && store.turn.busy));
+      }
+      if (els.sendBtn) {
+        els.sendBtn.disabled = !(hasInput || hasNotes);
+      }
+      renderDeepenControls();
+    }
+
+    function renderDeepenControls() {
+      const isAssistant = store.activeThread.type === "assistant";
+      const d = store.deepen;
+      const hasDraft = Boolean(els.composerInput && els.composerInput.value.trim().length > 0);
+
+      if (els.deepenStartBtn) {
+        const showStart = isAssistant && d.available && !d.running && hasDraft;
+        els.deepenStartBtn.classList.toggle("hidden", !showStart);
+      }
+
+      if (els.deepenStrip) {
+        const showStrip = isAssistant && (d.running || d.can_undo);
+        els.deepenStrip.classList.toggle("hidden", !showStrip);
+        if (els.deepenStripDot) {
+          els.deepenStripDot.className = d.running ? "dot pulse" : "dot live";
+        }
+        if (els.deepenStripText) {
+          if (d.running) {
+            const countSuffix = d.tool_count > 0 ? " (" + d.tool_count + " tools)" : "";
+            els.deepenStripText.textContent = (d.activity || "Deepening prompt…") + countSuffix;
+          } else if (d.can_undo) {
+            els.deepenStripText.textContent = "Prompt deepened";
+          }
+        }
+        if (els.deepenCancelBtn) els.deepenCancelBtn.classList.toggle("hidden", !d.running);
+        if (els.deepenUndoBtn) els.deepenUndoBtn.classList.toggle("hidden", !(!d.running && d.can_undo));
+      }
+    }
+
+    function scheduleDraftSync() {
+      if (store.activeThread.type !== "assistant") return;
+      const text = els.composerInput ? els.composerInput.value : "";
+      const cursor = els.composerInput ? (els.composerInput.selectionStart || text.length) : text.length;
+      store.draft.text = text;
+      store.draft.cursor = cursor;
+      store.draft.dirty = true;
+
+      if (draftDebounceTimer) win.clearTimeout(draftDebounceTimer);
+      draftDebounceTimer = win.setTimeout(function () {
+        draftDebounceTimer = null;
+        if (store.activeThread.type !== "assistant") return;
+        const ok = sendOp({
+          op: "draft_update",
+          text: store.draft.text,
+          cursor: store.draft.cursor,
+          base_rev: store.draft.rev,
+          client_id: store.clientId
+        });
+        if (ok) store.draft.dirty = false;
+      }, DRAFT_DEBOUNCE_MS);
+    }
+
+    function currentThreadId() {
+      return store.activeThread.type === "delegation" ? store.activeThread.id : "assistant";
+    }
+
+    function getThreadReviewNotes() {
+      const tid = currentThreadId();
+      return store.reviewNotes.filter(function (n) { return n.threadId === tid; });
+    }
+
+    function renderReviewNotesTray() {
+      const notes = getThreadReviewNotes();
+      if (!els.reviewNotesTray) return;
+      els.reviewNotesTray.classList.toggle("has-notes", notes.length > 0);
+      if (els.traySummaryLabel) {
+        els.traySummaryLabel.textContent = notes.length + (notes.length === 1 ? " review note attached" : " review notes attached");
+      }
+      if (els.trayList) {
+        els.trayList.innerHTML = notes.map(function (note) {
+          return (
+            '<div class="tray-row">' +
+              '<button type="button" class="tray-note-btn" data-action="jump-note" data-note-id="' + escapeHtml(note.id) + '">' +
+                '<span class="tray-note-glyph" aria-hidden="true">◆</span>' +
+                '<span class="tray-note-anchor">' + escapeHtml(note.tabTitle + (note.anchorLabel ? " · " + note.anchorLabel : "")) + "</span>" +
+                '<span class="tray-note-snippet">' + escapeHtml(note.body) + "</span>" +
+              "</button>" +
+              '<button type="button" class="tray-note-del" data-action="delete-note" data-note-id="' + escapeHtml(note.id) + '" aria-label="Remove note">×</button>' +
+            "</div>"
+          );
+        }).join("");
+      }
+      renderComposerControls();
+      syncReviewFooter();
+    }
+
+    function syncReviewFooter() {
+      const notes = getThreadReviewNotes();
+      if (els.commentCountBtn) {
+        els.commentCountBtn.textContent = notes.length + (notes.length === 1 ? " note" : " notes");
+        els.commentCountBtn.classList.toggle("has-notes", notes.length > 0);
+      }
+      if (els.reviewFooter) {
+        els.reviewFooter.classList.toggle("has-notes", notes.length > 0);
+      }
+      if (els.reviewAttachedCount) {
+        els.reviewAttachedCount.textContent = notes.length + (notes.length === 1 ? " note attached" : " notes attached");
+      }
+      if (els.reviewDraftHint) {
+        const draftLen = els.composerInput ? els.composerInput.value.trim().length : 0;
+        els.reviewDraftHint.textContent = draftLen > 0 ? "+ composer draft" : "";
+      }
+    }
+
+    function openReviewSheet(preferredTabId, focusNoteId) {
+      if (store.activeThread.type === "delegation") {
+        const id = store.activeThread.id;
+        reviewTabs = buildReviewTabsForDelegation(store.delegationDetails.get(id), findWorkJob(id));
+      } else {
+        const latestAssistant = store.entries.slice().reverse().find(function (e) { return e.role === "assistant"; });
+        reviewTabs = [{
+          id: "tab_latest",
+          title: "Latest Output",
+          kind: "doc",
+          path: "Assistant",
+          content: latestAssistant ? latestAssistant.text : "No output to review."
+        }];
+      }
+
+      if (preferredTabId && reviewTabs.some(function (t) { return t.id === preferredTabId; })) {
+        activeReviewTabId = preferredTabId;
+      } else if (!reviewTabs.some(function (t) { return t.id === activeReviewTabId; })) {
+        activeReviewTabId = reviewTabs[0] ? reviewTabs[0].id : "";
+      }
+
+      activeNoteId = focusNoteId || "";
+      editingAnchor = null;
+
+      if (els.reviewBackdrop) {
+        els.reviewBackdrop.classList.add("open");
+        els.reviewBackdrop.setAttribute("aria-hidden", "false");
+      }
+      renderReviewTabs();
+      renderReviewStage();
+      syncReviewFooter();
+    }
+
+    function closeReviewSheet() {
+      editingAnchor = null;
+      if (els.reviewBackdrop) {
+        els.reviewBackdrop.classList.remove("open");
+        els.reviewBackdrop.setAttribute("aria-hidden", "true");
+      }
+      renderReviewNotesTray();
+      if (store.activeThread.type === "delegation") {
+        renderDelegationStream();
+      }
+    }
+
+    function renderReviewTabs() {
+      if (!els.reviewTabs) return;
+      const tid = currentThreadId();
+      els.reviewTabs.innerHTML = reviewTabs.map(function (tab) {
+        const count = store.reviewNotes.filter(function (n) {
+          return n.threadId === tid && n.tabId === tab.id;
+        }).length;
+        const active = tab.id === activeReviewTabId;
+        return (
+          '<button type="button" class="art-tab' + (active ? " active" : "") + '" role="tab" data-action="select-review-tab" data-tab-id="' +
+          escapeHtml(tab.id) + '" aria-selected="' + (active ? "true" : "false") + '">' +
+            "<span>" + escapeHtml(tab.title) + "</span>" +
+            (count > 0 ? '<span class="tab-count">' + count + "</span>" : "") +
+          "</button>"
+        );
+      }).join("");
+    }
+
+    function renderInlineCommentsHtml(tabId, anchorKey, anchorLabel) {
+      const tid = currentThreadId();
+      const matching = store.reviewNotes.filter(function (n) {
+        return n.threadId === tid && n.tabId === tabId && n.anchorKey === anchorKey;
+      });
+      let html = matching.map(function (note) {
+        if (editingAnchor && editingAnchor.noteId === note.id) {
+          return renderInlineEditorHtml(editingAnchor, note.body);
+        }
+        return (
+          '<div class="inline-comment-card' + (activeNoteId === note.id ? " active" : "") +
+          '" data-action="edit-note" data-note-id="' + escapeHtml(note.id) + '">' +
+            '<div class="inline-comment-meta">' +
+              "<span>" + escapeHtml(note.anchorLabel || anchorLabel) + "</span>" +
+              '<span class="inline-comment-actions">' +
+                '<button type="button" class="ann-del" data-action="delete-note" data-note-id="' + escapeHtml(note.id) + '" aria-label="Delete note">×</button>' +
+              "</span>" +
+            "</div>" +
+            "<div>" + escapeHtml(note.body) + "</div>" +
+          "</div>"
+        );
+      }).join("");
+
+      if (editingAnchor && !editingAnchor.noteId && editingAnchor.tabId === tabId && editingAnchor.anchorKey === anchorKey) {
+        html += renderInlineEditorHtml(editingAnchor, "");
+      }
+      return html;
+    }
+
+    function renderInlineEditorHtml(anchor, initialBody) {
+      return (
+        '<div class="inline-editor" data-inline-editor="true">' +
+          '<div class="inline-comment-meta"><span>Note on ' + escapeHtml(anchor.anchorLabel) + "</span></div>" +
+          '<textarea id="inlineNoteTextarea" placeholder="Add review note…">' + escapeHtml(initialBody || "") + "</textarea>" +
+          '<div class="inline-editor-actions">' +
+            (anchor.noteId ? '<button type="button" class="btn-danger-quiet" data-action="delete-note" data-note-id="' + escapeHtml(anchor.noteId) + '">Delete</button>' : "") +
+            '<button type="button" class="btn-secondary" data-action="cancel-inline-note">Cancel</button>' +
+            '<button type="button" class="btn-primary" data-action="save-inline-note">Save note</button>' +
+          "</div>" +
+        "</div>"
+      );
+    }
+
+    function renderReviewStage() {
+      if (!els.reviewStage) return;
+      const tab = reviewTabs.find(function (t) { return t.id === activeReviewTabId; }) || reviewTabs[0];
+      if (!tab) {
+        els.reviewStage.innerHTML = "";
+        return;
+      }
+
+      const tid = currentThreadId();
+
+      if (tab.kind === "diff") {
+        const lines = String(tab.content || "").split("\n");
+        let rowsHtml = "";
+        lines.forEach(function (line, idx) {
+          const ln = idx + 1;
+          const anchorKey = "line_" + ln;
+          const anchorLabel = "L" + ln;
+          const hasAnn = store.reviewNotes.some(function (n) {
+            return n.threadId === tid && n.tabId === tab.id && n.anchorKey === anchorKey;
+          });
+          let cls = "diff-row";
+          if (line.startsWith("+") && !line.startsWith("+++")) cls += " add";
+          else if (line.startsWith("-") && !line.startsWith("---")) cls += " del";
+          else if (line.startsWith("@@")) cls += " hunk";
+          if (hasAnn) cls += " has-ann";
+
+          rowsHtml +=
+            '<div class="' + cls + '">' +
+              '<button type="button" class="diff-gutter-btn" data-action="start-note" data-tab-id="' + escapeHtml(tab.id) +
+              '" data-anchor-key="' + anchorKey + '" data-anchor-label="' + anchorLabel +
+              '" data-quote="' + escapeHtml(line.slice(0, 120)) + '" title="Add note on ' + anchorLabel + '">+</button>' +
+              '<span class="diff-ln">' + ln + "</span>" +
+              '<span class="diff-code">' + escapeHtml(line) + "</span>" +
+            "</div>" +
+            renderInlineCommentsHtml(tab.id, anchorKey, anchorLabel);
+        });
+
+        els.reviewStage.innerHTML =
+          (tab.path ? '<div class="diff-file-name">' + escapeHtml(tab.path) + "</div>" : "") +
+          '<div class="diff-table">' + rowsHtml + "</div>";
+      } else if (tab.kind === "sections") {
+        const sections = tab.sections || [];
+        els.reviewStage.innerHTML =
+          '<article class="doc-article">' +
+            sections.map(function (sec, idx) {
+              const anchorKey = "sec_" + idx;
+              const anchorLabel = sec.label || ("Section " + (idx + 1));
+              const hasAnn = store.reviewNotes.some(function (n) {
+                return n.threadId === tid && n.tabId === tab.id && n.anchorKey === anchorKey;
+              });
+              return (
+                '<div class="doc-block-wrap' + (hasAnn ? " has-ann" : "") + '">' +
+                  '<button type="button" class="doc-gutter-btn" data-action="start-note" data-tab-id="' + escapeHtml(tab.id) +
+                  '" data-anchor-key="' + anchorKey + '" data-anchor-label="' + escapeHtml(anchorLabel) +
+                  '" data-quote="' + escapeHtml(sec.text.slice(0, 120)) + '" title="Add note">+</button>' +
+                  '<div class="doc-block-label">' + escapeHtml(anchorLabel) + "</div>" +
+                  '<div class="prose">' + renderMarkdown(sec.text) + "</div>" +
+                  renderInlineCommentsHtml(tab.id, anchorKey, anchorLabel) +
+                "</div>"
+              );
+            }).join("") +
+          "</article>";
+      } else {
+        const paragraphs = String(tab.content || "").split(/\n\n+/).filter(function (p) { return p.trim().length > 0; });
+        const blocks = paragraphs.length > 0 ? paragraphs : [String(tab.content || "")];
+        els.reviewStage.innerHTML =
+          (tab.path ? '<div class="diff-file-name">' + escapeHtml(tab.path) + "</div>" : "") +
+          '<article class="doc-article">' +
+            blocks.map(function (blk, idx) {
+              const anchorKey = "blk_" + idx;
+              const anchorLabel = "§" + (idx + 1);
+              const hasAnn = store.reviewNotes.some(function (n) {
+                return n.threadId === tid && n.tabId === tab.id && n.anchorKey === anchorKey;
+              });
+              return (
+                '<div class="doc-block-wrap' + (hasAnn ? " has-ann" : "") + '">' +
+                  '<button type="button" class="doc-gutter-btn" data-action="start-note" data-tab-id="' + escapeHtml(tab.id) +
+                  '" data-anchor-key="' + anchorKey + '" data-anchor-label="' + anchorLabel +
+                  '" data-quote="' + escapeHtml(blk.slice(0, 120)) + '" title="Add note on ' + anchorLabel + '">+</button>' +
+                  '<div class="prose">' + renderMarkdown(blk) + "</div>" +
+                  renderInlineCommentsHtml(tab.id, anchorKey, anchorLabel) +
+                "</div>"
+              );
+            }).join("") +
+          "</article>";
+      }
+
+      const ta = doc.getElementById("inlineNoteTextarea");
+      if (ta) {
+        ta.focus();
+        if (typeof ta.setSelectionRange === "function") {
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+        }
+      }
+    }
+
+    function saveInlineNote() {
+      if (!editingAnchor) return;
+      const ta = doc.getElementById("inlineNoteTextarea");
+      const body = ta ? ta.value.trim() : "";
+      if (!body) {
+        editingAnchor = null;
+        renderReviewStage();
+        return;
+      }
+
+      const tab = reviewTabs.find(function (t) { return t.id === editingAnchor.tabId; });
+      if (editingAnchor.noteId) {
+        const existing = store.reviewNotes.find(function (n) { return n.id === editingAnchor.noteId; });
+        if (existing) existing.body = body;
+      } else {
+        const note = {
+          id: generateId("note"),
+          threadId: currentThreadId(),
+          tabId: editingAnchor.tabId,
+          tabTitle: tab ? tab.title : "Review",
+          anchorKey: editingAnchor.anchorKey,
+          anchorLabel: editingAnchor.anchorLabel,
+          quote: editingAnchor.quote || "",
+          body: body
+        };
+        store.reviewNotes.push(note);
+        activeNoteId = note.id;
+      }
+      editingAnchor = null;
+      renderReviewTabs();
+      renderReviewStage();
+      renderReviewNotesTray();
+    }
+
+    function deleteReviewNote(noteId) {
+      store.reviewNotes = store.reviewNotes.filter(function (n) { return n.id !== noteId; });
+      if (editingAnchor && editingAnchor.noteId === noteId) editingAnchor = null;
+      if (activeNoteId === noteId) activeNoteId = "";
+      renderReviewTabs();
+      renderReviewStage();
+      renderReviewNotesTray();
+      if (store.activeThread.type === "delegation") renderDelegationStream();
+    }
+
+    function clearThreadReviewNotes() {
+      const tid = currentThreadId();
+      store.reviewNotes = store.reviewNotes.filter(function (n) { return n.threadId !== tid; });
+      editingAnchor = null;
+      activeNoteId = "";
+      renderReviewTabs();
+      renderReviewStage();
+      renderReviewNotesTray();
+    }
+
+    function cancelPendingDraftSync() {
+      if (draftDebounceTimer) {
+        win.clearTimeout(draftDebounceTimer);
+        draftDebounceTimer = null;
+      }
+    }
+
+    async function postDelegationMutation(path, payload, delegationId) {
+      const resp = await apiFetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload || {})
+      });
+      if (resp.status === 401) return { ok: false, authExpired: true };
+      let body = null;
+      try { body = await resp.json(); } catch (_) {}
+      if (resp.ok && (!body || body.ok !== false)) {
+        return { ok: true, body: body };
+      }
+      const errCode = body && (body.error || body.code) ? String(body.error || body.code) : "";
+      const errMsg = body && body.message ? String(body.message) : (errCode || "Request failed (" + resp.status + ").");
+      if (resp.status === 409 || errCode === "stale_revision" || errCode === "no_pending_decision") {
+        showToast("Delegation changed elsewhere — refreshed");
+        if (delegationId) loadDelegationDetail(delegationId, true);
+        return { ok: false, conflict: true, code: errCode, message: errMsg };
+      }
+      showToast(errMsg);
+      return { ok: false, code: errCode, message: errMsg };
+    }
+
+    async function submitComposerMessage() {
+      const rawText = els.composerInput ? els.composerInput.value.trim() : "";
+      const notes = getThreadReviewNotes();
+      const notesBlock = formatReviewNotesBlock(notes);
+      const combined = [rawText, notesBlock].filter(Boolean).join("\n\n");
+      if (!combined) return;
+
+      if (store.activeThread.type === "delegation") {
+        const id = store.activeThread.id;
+        const detail = store.delegationDetails.get(id);
+        const summary = findWorkJob(id);
+        const effRev = (detail && detail.guard && detail.guard.rev != null)
+          ? detail.guard.rev
+          : (detail && detail.rev != null ? detail.rev : (summary && summary.rev != null ? summary.rev : null));
+        const payload = {
+          id: id,
+          instruction: combined,
+          client_id: store.clientId
+        };
+        if (effRev != null) payload.rev = effRev;
+
+        if (els.sendBtn) els.sendBtn.disabled = true;
+        try {
+          const result = await postDelegationMutation("/api/steer", payload, id);
+          if (!result.ok) return;
+          if (els.composerInput) {
+            els.composerInput.value = "";
+            autoResizeComposer();
+          }
+          clearThreadReviewNotes();
+          showToast("Steer sent");
+          loadDelegationDetail(id, true);
+        } catch (_) {
+          showToast("Disconnected — could not send steer instruction.");
+        } finally {
+          renderComposerControls();
+        }
+        return;
+      }
+
+      const submissionId = generateId("sub");
+      const localId = "local_" + submissionId;
+      const now = Date.now();
+
+      if (!sendOp({
+        op: "submit",
+        text: combined,
+        submission_id: submissionId,
+        client_id: store.clientId
+      })) {
+        store.failedSubmissions.push({
+          submission_id: submissionId,
+          text: combined,
+          code: "disconnected",
+          message: "Not connected to daemon."
+        });
+        renderAssistantStream(true);
+        showToast("Not connected to daemon.");
+        return;
+      }
+
+      store.pendingSubmissions.set(submissionId, {
+        submission_id: submissionId,
+        text: combined,
+        local_id: localId,
+        ts_ms: now,
+        acked: false,
+        entry_seen: false,
+        hub_entry_id: null
+      });
+
+      store.entries.push({
+        id: localId,
+        role: "user",
+        text: combined,
+        ts_ms: now,
+        submission_id: submissionId,
+        pending: true
+      });
+
+      if (els.composerInput) {
+        els.composerInput.value = "";
+        autoResizeComposer();
+      }
+      cancelPendingDraftSync();
+      store.draft.text = "";
+      store.draft.cursor = 0;
+      store.draft.dirty = false;
+      clearThreadReviewNotes();
+      renderAssistantStream(true);
+      renderComposerControls();
+    }
+
+    async function sendApprovalDecision(delegationId, decision, rev, decisionSeq, triggerBtn) {
+      const noteEl = doc.querySelector('[data-approval-note="' + escapeSelector(delegationId) + '"]');
+      const inlineNote = noteEl ? noteEl.value.trim() : "";
+      const attachedNotes = store.reviewNotes.filter(function (n) { return n.threadId === delegationId; });
+      const notesBlock = formatReviewNotesBlock(attachedNotes);
+      const fullNote = [inlineNote, notesBlock].filter(Boolean).join("\n\n");
+
+      const answer = fullNote ? (decision + ": " + fullNote) : decision;
+      const payload = {
+        id: delegationId,
+        answer: answer,
+        decision: decision,
+        client_id: store.clientId
+      };
+      if (fullNote) payload.note = fullNote;
+      if (rev != null && rev !== "" && !Number.isNaN(Number(rev))) payload.rev = Number(rev);
+      if (decisionSeq != null && decisionSeq !== "" && !Number.isNaN(Number(decisionSeq))) payload.decision_seq = Number(decisionSeq);
+
+      if (triggerBtn) triggerBtn.disabled = true;
+      try {
+        const result = await postDelegationMutation("/api/approve", payload, delegationId);
+        if (!result.ok) return;
+
+        if (noteEl) noteEl.value = "";
+        if (attachedNotes.length > 0) {
+          store.reviewNotes = store.reviewNotes.filter(function (n) { return n.threadId !== delegationId; });
+          renderReviewNotesTray();
+        }
+        showToast("Decision submitted (" + decision + ")");
+        if (store.activeThread.type === "delegation" && store.activeThread.id === delegationId) {
+          loadDelegationDetail(delegationId, true);
+        }
+      } catch (_) {
+        showToast("Disconnected — could not submit decision.");
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+      }
+    }
+
+    function selectAssistantThread() {
+      store.activeThread = { type: "assistant", id: "assistant" };
+      renderAll();
+      syncComposerFromStore();
+      if (win.innerWidth < MOBILE_BREAKPOINT) toggleRail(true);
+    }
+
+    function openDelegationThread(rawId) {
+      if (!rawId) return;
+      const match = findWorkJob(rawId);
+      const id = match ? match.id : rawId;
+      store.activeThread = { type: "delegation", id: id };
+      renderHeader();
+      renderRail();
+      renderDelegationStream();
+      renderReviewNotesTray();
+      renderComposerMeta();
+      loadDelegationDetail(id, false);
+      if (win.innerWidth < MOBILE_BREAKPOINT) toggleRail(true);
+    }
+
+    function toggleRail(forceCollapsed) {
+      if (!els.app) return;
+      if (typeof forceCollapsed === "boolean") {
+        els.app.classList.toggle("rail-collapsed", forceCollapsed);
+      } else {
+        els.app.classList.toggle("rail-collapsed");
+      }
+    }
+
+    function getSwitcherItems(query) {
+      const q = String(query || "").trim().toLowerCase();
+      const items = [
+        { kind: "assistant", id: "assistant", title: "Assistant", meta: "Main chat", group: "Threads" }
+      ];
+      const pushGroup = function (list, groupName) {
+        list.forEach(function (j) {
+          items.push({
+            kind: "delegation",
+            id: j.id,
+            title: j.title || j.id,
+            meta: (j.handle || j.id) + " · " + stateLabel(j.state),
+            state: j.state,
+            group: groupName
+          });
+        });
+      };
+      pushGroup(store.work.needs_you, "Needs you");
+      pushGroup(store.work.active, "Active");
+      pushGroup(store.work.waiting, "Waiting");
+      pushGroup(store.work.recent, "Recent");
+
+      if (!q) return items;
+      return items.filter(function (it) {
+        return (it.title + " " + it.id + " " + it.meta).toLowerCase().includes(q);
+      });
+    }
+
+    function renderWorkModal() {
+      if (!els.workResults) return;
+      const items = getSwitcherItems(els.workSearchInput ? els.workSearchInput.value : "");
+      if (workModalSelectedIdx >= items.length) workModalSelectedIdx = Math.max(0, items.length - 1);
+
+      let html = "";
+      let lastGroup = "";
+      items.forEach(function (it, idx) {
+        if (it.group !== lastGroup) {
+          html += '<div class="work-group-label">' + escapeHtml(it.group) + "</div>";
+          lastGroup = it.group;
+        }
+        const dotHtml = it.kind === "assistant"
+          ? '<span class="brand-glyph" aria-hidden="true">⋔</span>'
+          : '<span class="' + dotClassForState(it.state) + '" aria-hidden="true"></span>';
+        html +=
+          '<button type="button" class="work-item' + (idx === workModalSelectedIdx ? " selected" : "") +
+          '" data-action="switcher-pick" data-kind="' + it.kind + '" data-id="' + escapeHtml(it.id) + '">' +
+            '<span class="work-item-left">' +
+              dotHtml +
+              '<span class="work-item-title">' + escapeHtml(it.title) + "</span>" +
+            "</span>" +
+            '<span class="work-item-meta">' + escapeHtml(it.meta) + "</span>" +
+          "</button>";
+      });
+      if (!items.length) {
+        html = '<div class="work-group-label">No matching threads</div>';
+      }
+      els.workResults.innerHTML = html;
+    }
+
+    function openWorkModal() {
+      if (!els.workBackdrop) return;
+      workModalSelectedIdx = 0;
+      if (els.workSearchInput) els.workSearchInput.value = "";
+      els.workBackdrop.classList.add("open");
+      els.workBackdrop.setAttribute("aria-hidden", "false");
+      renderWorkModal();
+      if (els.workSearchInput) els.workSearchInput.focus();
+    }
+
+    function closeWorkModal() {
+      if (!els.workBackdrop) return;
+      els.workBackdrop.classList.remove("open");
+      els.workBackdrop.setAttribute("aria-hidden", "true");
+    }
+
+    function closeMenus() {
+      if (els.moreMenu) els.moreMenu.classList.remove("open");
+      if (els.moreMenuBtn) els.moreMenuBtn.setAttribute("aria-expanded", "false");
+    }
+
+    function renderAll() {
+      renderHeader();
+      renderRail();
+      renderComposerMeta();
+      renderReviewNotesTray();
+      renderConnectionTurnIndicator();
+      if (store.activeThread.type === "assistant") {
+        renderAssistantStream(false);
+      } else {
+        renderDelegationStream();
+      }
+    }
+
+    function bindEvents() {
+      if (els.authForm) {
+        els.authForm.addEventListener("submit", function (e) {
+          e.preventDefault();
+          submitTokenAuth(els.authTokenInput ? els.authTokenInput.value : "");
+        });
+      }
+
+      if (els.railToggleBtn) {
+        els.railToggleBtn.addEventListener("click", function () { toggleRail(); });
+      }
+      if (els.railBackdrop) {
+        els.railBackdrop.addEventListener("click", function () { toggleRail(true); });
+      }
+      if (els.navAssistant) {
+        els.navAssistant.addEventListener("click", selectAssistantThread);
+      }
+      if (els.backToAssistantBtn) {
+        els.backToAssistantBtn.addEventListener("click", selectAssistantThread);
+      }
+      if (els.headerReviewBtn) {
+        els.headerReviewBtn.addEventListener("click", function () { openReviewSheet(); });
+      }
+      if (els.workModalBtn) {
+        els.workModalBtn.addEventListener("click", openWorkModal);
+      }
+
+      if (els.moreMenuBtn && els.moreMenu) {
+        els.moreMenuBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          const open = els.moreMenu.classList.toggle("open");
+          els.moreMenuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+        });
+      }
+      doc.addEventListener("click", function (e) {
+        if (els.moreMenu && els.moreMenu.classList.contains("open")) {
+          if (!els.moreMenu.contains(e.target) && e.target !== els.moreMenuBtn) {
+            closeMenus();
+          }
+        }
+      });
+
+      if (els.themeToggleItem) {
+        els.themeToggleItem.addEventListener("click", function () {
+          const cur = doc.documentElement.getAttribute("data-theme") || "dark";
+          applyTheme(cur === "dark" ? "light" : "dark");
+          closeMenus();
+        });
+      }
+      if (els.reconnectItem) {
+        els.reconnectItem.addEventListener("click", function () {
+          closeMenus();
+          store.reconnectAttempt = 0;
+          connectWebSocket();
+          showToast("Reconnecting…");
+        });
+      }
+      if (els.signOutItem) {
+        els.signOutItem.addEventListener("click", function () {
+          closeMenus();
+          signOut();
+        });
+      }
+      if (els.railSignOutBtn) {
+        els.railSignOutBtn.addEventListener("click", signOut);
+      }
+
+      if (els.rail) {
+        els.rail.addEventListener("click", function (e) {
+          const btn = e.target.closest('[data-action="open-delegation"]');
+          if (btn) {
+            openDelegationThread(btn.getAttribute("data-delegation-id"));
+          }
+        });
+      }
+
+      if (els.stream) {
+        els.stream.addEventListener("scroll", function () {
+          if (els.jumpLatestBtn) {
+            els.jumpLatestBtn.classList.toggle("visible", !isNearBottom());
+          }
+        });
+      }
+      if (els.jumpLatestBtn) {
+        els.jumpLatestBtn.addEventListener("click", function () { scrollToBottom(true); });
+      }
+
+      if (els.streamInner) {
+        els.streamInner.addEventListener("click", function (e) {
+          const actionEl = e.target.closest("[data-action]");
+          if (!actionEl) return;
+          const action = actionEl.getAttribute("data-action");
+
+          if (action === "toggle-disclosure") {
+            const disc = actionEl.closest(".disclosure");
+            if (!disc) return;
+            const key = disc.getAttribute("data-disclosure-key");
+            const isOpen = disc.classList.toggle("open");
+            actionEl.setAttribute("aria-expanded", isOpen ? "true" : "false");
+            if (key) {
+              if (isOpen) store.openDisclosures.add(key);
+              else store.openDisclosures.delete(key);
+            }
+            return;
+          }
+
+          if (action === "copy-code") {
+            const block = actionEl.closest(".code-block");
+            const codeEl = block ? block.querySelector("pre code") : null;
+            const text = codeEl ? codeEl.textContent : "";
+            if (win.navigator && win.navigator.clipboard && win.navigator.clipboard.writeText) {
+              win.navigator.clipboard.writeText(text).then(function () {
+                actionEl.textContent = "Copied";
+                win.setTimeout(function () { actionEl.textContent = "Copy"; }, 1400);
+              }).catch(function () {});
+            }
+            return;
+          }
+
+          if (action === "open-delegation") {
+            openDelegationThread(actionEl.getAttribute("data-delegation-id"));
+            return;
+          }
+
+          if (action === "open-review") {
+            openReviewSheet(actionEl.getAttribute("data-tab-id") || "");
+            return;
+          }
+
+          if (action === "approve-decision") {
+            const did = actionEl.getAttribute("data-delegation-id");
+            const decision = actionEl.getAttribute("data-decision");
+            const rev = actionEl.getAttribute("data-rev");
+            const seq = actionEl.getAttribute("data-decision-seq");
+            sendApprovalDecision(did, decision, rev, seq, actionEl);
+            return;
+          }
+
+          if (action === "delegation-done") {
+            const did = actionEl.getAttribute("data-delegation-id");
+            const rev = actionEl.getAttribute("data-rev");
+            const payload = { id: did, client_id: store.clientId };
+            if (rev != null && rev !== "" && !Number.isNaN(Number(rev))) payload.rev = Number(rev);
+            actionEl.disabled = true;
+            postDelegationMutation("/api/done", payload, did).then(function (result) {
+              if (result.ok) {
+                showToast("Marked done");
+                loadDelegationDetail(did, true);
+              }
+            }).catch(function () {
+              showToast("Disconnected — could not mark done.");
+            }).finally(function () {
+              actionEl.disabled = false;
+            });
+            return;
+          }
+
+          if (action === "delegation-cancel") {
+            const did = actionEl.getAttribute("data-delegation-id");
+            actionEl.disabled = true;
+            postDelegationMutation("/api/delegations/" + encodeURIComponent(did) + "/cancel", {}, did).then(function (result) {
+              if (result.ok) {
+                showToast("Cancel requested");
+                loadDelegationDetail(did, true);
+              }
+            }).catch(function () {
+              showToast("Disconnected — could not cancel delegation.");
+            }).finally(function () {
+              actionEl.disabled = false;
+            });
+            return;
+          }
+
+          if (action === "wake-control") {
+            const did = actionEl.getAttribute("data-delegation-id");
+            const wakeAction = actionEl.getAttribute("data-wake-action");
+            const payload = { id: did, action: wakeAction, client_id: store.clientId };
+            if (wakeAction === "snooze") payload.snooze_ms = 30 * 60 * 1000;
+            actionEl.disabled = true;
+            postDelegationMutation("/api/wake", payload, did).then(function (result) {
+              if (result.ok) {
+                showToast("Wake " + wakeAction.replace("_", " "));
+                loadDelegationDetail(did, true);
+              }
+            }).catch(function () {
+              showToast("Disconnected — could not update wake.");
+            }).finally(function () {
+              actionEl.disabled = false;
+            });
+            return;
+          }
+
+          if (action === "retry-failed") {
+            const fid = actionEl.getAttribute("data-failed-id");
+            const idx = store.failedSubmissions.findIndex(function (f) { return f.submission_id === fid; });
+            if (idx >= 0) {
+              const rec = store.failedSubmissions.splice(idx, 1)[0];
+              if (els.composerInput) {
+                els.composerInput.value = rec.text;
+                autoResizeComposer();
+              }
+              submitComposerMessage();
+            }
+            return;
+          }
+
+          if (action === "edit-failed") {
+            const fid = actionEl.getAttribute("data-failed-id");
+            const idx = store.failedSubmissions.findIndex(function (f) { return f.submission_id === fid; });
+            if (idx >= 0) {
+              const rec = store.failedSubmissions.splice(idx, 1)[0];
+              if (els.composerInput) {
+                els.composerInput.value = rec.text;
+                autoResizeComposer();
+                els.composerInput.focus();
+                scheduleDraftSync();
+              }
+              renderAssistantStream(false);
+              renderComposerControls();
+            }
+            return;
+          }
+
+          if (action === "dismiss-failed") {
+            const fid = actionEl.getAttribute("data-failed-id");
+            store.failedSubmissions = store.failedSubmissions.filter(function (f) { return f.submission_id !== fid; });
+            renderAssistantStream(false);
+            return;
+          }
+        });
+      }
+
+      if (els.composerInput) {
+        els.composerInput.addEventListener("input", function () {
+          autoResizeComposer();
+          renderComposerControls();
+          scheduleDraftSync();
+        });
+        els.composerInput.addEventListener("keydown", function (e) {
+          if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+            e.preventDefault();
+            submitComposerMessage();
+          }
+        });
+      }
+      if (els.sendBtn) {
+        els.sendBtn.addEventListener("click", submitComposerMessage);
+      }
+      if (els.stopBtn) {
+        els.stopBtn.addEventListener("click", function () {
+          if (sendOp({ op: "cancel_turn", client_id: store.clientId })) {
+            showToast("Stopping turn…");
+          }
+        });
+      }
+      if (els.deepenStartBtn) {
+        els.deepenStartBtn.addEventListener("click", function () {
+          const text = els.composerInput ? els.composerInput.value : "";
+          if (!text.trim()) return;
+          cancelPendingDraftSync();
+          store.draft.dirty = false;
+          sendOp({
+            op: "deepen_start",
+            text: text,
+            base_rev: store.draft.rev,
+            client_id: store.clientId
+          });
+        });
+      }
+      if (els.deepenCancelBtn) {
+        els.deepenCancelBtn.addEventListener("click", function () {
+          sendOp({ op: "deepen_cancel", client_id: store.clientId });
+        });
+      }
+      if (els.deepenUndoBtn) {
+        els.deepenUndoBtn.addEventListener("click", function () {
+          cancelPendingDraftSync();
+          store.draft.dirty = false;
+          sendOp({ op: "deepen_undo", base_rev: store.draft.rev, client_id: store.clientId });
+        });
+      }
+
+      if (els.trayToggleBtn && els.reviewNotesTray) {
+        els.trayToggleBtn.addEventListener("click", function () {
+          const collapsed = els.reviewNotesTray.classList.toggle("collapsed");
+          els.trayToggleBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+        });
+      }
+      if (els.trayClearBtn) {
+        els.trayClearBtn.addEventListener("click", clearThreadReviewNotes);
+      }
+      if (els.trayList) {
+        els.trayList.addEventListener("click", function (e) {
+          const el = e.target.closest("[data-action]");
+          if (!el) return;
+          const action = el.getAttribute("data-action");
+          const noteId = el.getAttribute("data-note-id");
+          if (action === "delete-note") {
+            deleteReviewNote(noteId);
+          } else if (action === "jump-note") {
+            const note = store.reviewNotes.find(function (n) { return n.id === noteId; });
+            if (note) openReviewSheet(note.tabId, note.id);
+          }
+        });
+      }
+
+      if (els.workBackdrop) {
+        els.workBackdrop.addEventListener("click", function (e) {
+          if (e.target === els.workBackdrop) closeWorkModal();
+        });
+      }
+      if (els.workSearchInput) {
+        els.workSearchInput.addEventListener("input", function () {
+          workModalSelectedIdx = 0;
+          renderWorkModal();
+        });
+        els.workSearchInput.addEventListener("keydown", function (e) {
+          const items = getSwitcherItems(els.workSearchInput.value);
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            workModalSelectedIdx = Math.min(items.length - 1, workModalSelectedIdx + 1);
+            renderWorkModal();
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            workModalSelectedIdx = Math.max(0, workModalSelectedIdx - 1);
+            renderWorkModal();
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            const pick = items[workModalSelectedIdx];
+            closeWorkModal();
+            if (pick) {
+              if (pick.kind === "assistant") selectAssistantThread();
+              else openDelegationThread(pick.id);
+            }
+          }
+        });
+      }
+      if (els.workResults) {
+        els.workResults.addEventListener("click", function (e) {
+          const btn = e.target.closest('[data-action="switcher-pick"]');
+          if (!btn) return;
+          const kind = btn.getAttribute("data-kind");
+          const id = btn.getAttribute("data-id");
+          closeWorkModal();
+          if (kind === "assistant") selectAssistantThread();
+          else openDelegationThread(id);
+        });
+      }
+
+      if (els.reviewBackdrop) {
+        els.reviewBackdrop.addEventListener("click", function (e) {
+          if (e.target === els.reviewBackdrop) closeReviewSheet();
+        });
+      }
+      if (els.closeReviewBtn) {
+        els.closeReviewBtn.addEventListener("click", closeReviewSheet);
+      }
+      if (els.returnToThreadBtn) {
+        els.returnToThreadBtn.addEventListener("click", closeReviewSheet);
+      }
+      if (els.sendReviewNowBtn) {
+        els.sendReviewNowBtn.addEventListener("click", function () {
+          closeReviewSheet();
+          submitComposerMessage();
+        });
+      }
+      if (els.commentCountBtn) {
+        els.commentCountBtn.addEventListener("click", function () {
+          const notes = getThreadReviewNotes();
+          if (!notes.length) return;
+          const curIdx = notes.findIndex(function (n) { return n.id === activeNoteId; });
+          const next = notes[(curIdx + 1) % notes.length];
+          activeNoteId = next.id;
+          activeReviewTabId = next.tabId;
+          renderReviewTabs();
+          renderReviewStage();
+        });
+      }
+      if (els.reviewTabs) {
+        els.reviewTabs.addEventListener("click", function (e) {
+          const btn = e.target.closest('[data-action="select-review-tab"]');
+          if (!btn) return;
+          activeReviewTabId = btn.getAttribute("data-tab-id");
+          editingAnchor = null;
+          renderReviewTabs();
+          renderReviewStage();
+        });
+      }
+      if (els.reviewStage) {
+        els.reviewStage.addEventListener("click", function (e) {
+          const actionEl = e.target.closest("[data-action]");
+          if (!actionEl) return;
+          const action = actionEl.getAttribute("data-action");
+
+          if (action === "start-note") {
+            editingAnchor = {
+              tabId: actionEl.getAttribute("data-tab-id"),
+              anchorKey: actionEl.getAttribute("data-anchor-key"),
+              anchorLabel: actionEl.getAttribute("data-anchor-label"),
+              quote: actionEl.getAttribute("data-quote") || ""
+            };
+            renderReviewStage();
+            return;
+          }
+          if (action === "edit-note") {
+            if (e.target.closest('[data-action="delete-note"]')) return;
+            const noteId = actionEl.getAttribute("data-note-id");
+            const note = store.reviewNotes.find(function (n) { return n.id === noteId; });
+            if (note) {
+              editingAnchor = {
+                noteId: note.id,
+                tabId: note.tabId,
+                anchorKey: note.anchorKey,
+                anchorLabel: note.anchorLabel,
+                quote: note.quote
+              };
+              renderReviewStage();
+            }
+            return;
+          }
+          if (action === "delete-note") {
+            e.stopPropagation();
+            deleteReviewNote(actionEl.getAttribute("data-note-id"));
+            return;
+          }
+          if (action === "cancel-inline-note") {
+            editingAnchor = null;
+            renderReviewStage();
+            return;
+          }
+          if (action === "save-inline-note") {
+            saveInlineNote();
+            return;
+          }
+        });
+        els.reviewStage.addEventListener("keydown", function (e) {
+          if (e.target && e.target.id === "inlineNoteTextarea") {
+            if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+              e.preventDefault();
+              saveInlineNote();
+            }
+          }
+        });
+      }
+
+      doc.addEventListener("keydown", function (e) {
+        const mod = e.metaKey || e.ctrlKey;
+        if (mod && e.key.toLowerCase() === "b") {
+          e.preventDefault();
+          toggleRail();
+          return;
+        }
+        if ((mod && e.key.toLowerCase() === "k") || (e.ctrlKey && e.key.toLowerCase() === "t")) {
+          e.preventDefault();
+          if (els.workBackdrop && els.workBackdrop.classList.contains("open")) {
+            closeWorkModal();
+          } else {
+            openWorkModal();
+          }
+          return;
+        }
+        if (e.key === "Escape") {
+          if (els.workBackdrop && els.workBackdrop.classList.contains("open")) {
+            e.preventDefault();
+            closeWorkModal();
+            return;
+          }
+          if (els.reviewBackdrop && els.reviewBackdrop.classList.contains("open")) {
+            e.preventDefault();
+            if (editingAnchor) {
+              editingAnchor = null;
+              renderReviewStage();
+            } else {
+              closeReviewSheet();
+            }
+            return;
+          }
+          if (els.moreMenu && els.moreMenu.classList.contains("open")) {
+            closeMenus();
+            return;
+          }
+          if (win.innerWidth < MOBILE_BREAKPOINT && els.app && !els.app.classList.contains("rail-collapsed")) {
+            toggleRail(true);
+            return;
+          }
+          if (store.activeThread.type === "assistant" && store.turn.busy && doc.activeElement !== els.composerInput) {
+            sendOp({ op: "cancel_turn", client_id: store.clientId });
+            showToast("Stopping turn…");
+          }
+        }
+      });
+    }
+
+    function registerServiceWorker() {
+      if (win.navigator && "serviceWorker" in win.navigator) {
+        win.navigator.serviceWorker.register("/sw.js").catch(function () {});
+      }
+    }
+
+    function boot() {
+      initTheme();
+      if (win.innerWidth < MOBILE_BREAKPOINT) {
+        toggleRail(true);
+      }
+      bindEvents();
+      renderAll();
+      registerServiceWorker();
+      checkAuthAndBoot();
+    }
+
+    return {
+      store: store,
+      boot: boot,
+      handleIncomingEvent: handleIncomingEvent,
+      selectAssistantThread: selectAssistantThread,
+      openDelegationThread: openDelegationThread,
+      openReviewSheet: openReviewSheet,
+      closeReviewSheet: closeReviewSheet
+    };
   }
 
-  init();
+  /* =====================================================================
+   * MODULE EXPORTS (FOR NODE TEST HARNESS) OR BROWSER AUTO-BOOT
+   * ===================================================================== */
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = {
+      escapeHtml: escapeHtml,
+      extractAndClearHashToken: extractAndClearHashToken,
+      renderMarkdown: renderMarkdown,
+      renderInlineMarkdown: renderInlineMarkdown,
+      normalizeWork: normalizeWork,
+      normalizeDelegationDetail: normalizeDelegationDetail,
+      createStore: createStore,
+      applyServerEvent: applyServerEvent,
+      buildReviewTabsForDelegation: buildReviewTabsForDelegation,
+      formatReviewNotesBlock: formatReviewNotesBlock,
+      createApp: createApp
+    };
+  } else if (typeof window !== "undefined" && typeof document !== "undefined") {
+    const app = createApp(window, document);
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", app.boot);
+    } else {
+      app.boot();
+    }
+  }
 })();
