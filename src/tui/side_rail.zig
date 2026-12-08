@@ -291,6 +291,7 @@ pub fn glyph(entry: WorkEntry) []const u8 {
         if (entry.workflow.wake) |wake| {
             if (wake.trigger.watch != null) return "◎";
             if (wake.trigger.barrier != null) return "◷";
+            if (wake.trigger.isRecurring()) return "↻";
         }
     }
     return switch (entry.guard.state) {
@@ -339,10 +340,24 @@ pub fn subtitle(allocator: Allocator, entry: WorkEntry, now_ms: i64) Allocator.E
         return try std.fmt.allocPrint(allocator, "{d} probe{s} · next {f}", .{ entry.probe_count, if (entry.probe_count == 1) "" else "s", store.wakeDuration(next -| now_ms) });
     }
     if (trigger.barrier) |barrier| return try std.fmt.allocPrint(allocator, "Waiting · {d}/{d} done", .{ entry.barrier_done, barrier.after.len });
-    if (trigger.run_after_ms) |due| {
-        return if (due <= now_ms) "Due" else try std.fmt.allocPrint(allocator, "In {f}", .{store.wakeDuration(due -| now_ms)});
+    if (trigger.every_ms) |every_ms| {
+        if (trigger.run_after_ms) |due| {
+            if (due <= now_ms) return try std.fmt.allocPrint(allocator, "Every {f} · due", .{store.wakeDuration(every_ms)});
+            return try std.fmt.allocPrint(allocator, "Every {f} · next {f}", .{ store.wakeDuration(every_ms), store.wakeDuration(due -| now_ms) });
+        }
+        return try std.fmt.allocPrint(allocator, "Every {f}", .{store.wakeDuration(every_ms)});
     }
-    return "Armed";
+    if (trigger.cron) |expr| {
+        if (trigger.run_after_ms) |due| {
+            if (due <= now_ms) return try std.fmt.allocPrint(allocator, "Cron {s} · due", .{expr});
+            return try std.fmt.allocPrint(allocator, "Cron {s} · next {f}", .{ expr, store.wakeDuration(due -| now_ms) });
+        }
+        return try std.fmt.allocPrint(allocator, "Cron {s}", .{expr});
+    }
+    if (trigger.run_after_ms) |due| {
+        return if (due <= now_ms) try allocator.dupe(u8, "Due") else try std.fmt.allocPrint(allocator, "In {f}", .{store.wakeDuration(due -| now_ms)});
+    }
+    return try allocator.dupe(u8, "Armed");
 }
 
 fn isRawShellNoise(text: []const u8) bool {

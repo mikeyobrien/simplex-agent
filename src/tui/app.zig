@@ -6932,6 +6932,12 @@ pub const App = struct {
                 const safe_ids = try assistant_store_mod.sanitizePublicText(allocator, joined);
                 defer allocator.free(safe_ids);
                 try buf.print(allocator, "**Waiting** ({s}): {s}", .{ @tagName(wait_spec.mode), safe_ids });
+            } else if (trigger.every_ms) |every_ms| {
+                try buf.print(allocator, "**Recurring** (`every {f}`)", .{assistant_store_mod.wakeDuration(every_ms)});
+            } else if (trigger.cron) |expr| {
+                const safe_expr = try assistant_store_mod.sanitizePublicText(allocator, expr);
+                defer allocator.free(safe_expr);
+                try buf.print(allocator, "**Recurring** (`cron {s}`)", .{safe_expr});
             } else if (trigger.run_after_ms != null) {
                 try buf.appendSlice(allocator, "**Scheduled**");
             }
@@ -7442,6 +7448,8 @@ pub const App = struct {
                         "Watching"
                     else if (wake.trigger.barrier != null)
                         "Waiting"
+                    else if (wake.trigger.isRecurring())
+                        "Recurring"
                     else
                         "Scheduled";
                     if (try side_rail.subtitle(allocator, entry, self.work_wall_ms)) |sub| {

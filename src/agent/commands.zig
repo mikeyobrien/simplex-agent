@@ -331,7 +331,7 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .space, .args = "new <slug> [summary] | add <path> [slug] | rm <slug> | list", .description = "Manage Assistant spaces", .aliases = &.{ "area", "project" }, .assistant_only = true },
     .{ .name = .spaces, .description = "List registered Assistant spaces", .aliases = &.{"areas"}, .assistant_only = true },
     .{ .name = .recap, .args = "[space | global]", .description = "Summarize where you left off for an area, project, or globally" },
-    .{ .name = .wake, .args = "<duration|time> <goal> | list | now | snooze | watch | drop", .description = "Schedule or manage wakes", .assistant_only = true },
+    .{ .name = .wake, .args = "<duration|time> <goal> | list | now | snooze | watch | drop | every | cron", .description = "Schedule or manage wakes", .assistant_only = true },
     .{ .name = .handoff, .args = "<goal>", .description = "Schedule an immediate fresh-context handoff", .assistant_only = true },
     .{ .name = .work, .description = "Open the grouped delegation work list (Ctrl+T)", .assistant_only = true },
     .{ .name = .open, .args = "<#N|id>", .description = "Inspect a delegation or wake packet", .assistant_only = true },
@@ -1712,6 +1712,8 @@ fn executeDelegateCommand(ctx: Context, goal: []const u8) error{OutOfMemory}!voi
 }
 
 const wake_usage = "Usage: /wake <duration|HH:MM|ISO-time> <goal>\n" ++
+    "       /wake every <duration> [--missed ask|fire_once|drop] <goal>\n" ++
+    "       /wake cron \"<min> <hour> <dom> <month> <dow>\" [--missed ask|fire_once|drop] <goal>\n" ++
     "       /wake list | now <#N|id> | snooze <#N|id> <duration> | drop <#N|id>\n" ++
     "       /wake watch <interval> \"<cmd>\" -- <goal> or /wake watch --cmd \"<cmd>\" <goal>";
 
@@ -1755,6 +1757,9 @@ fn workflowCommandError(ctx: Context, operation: []const u8, err: anyerror) erro
         error.AssistantReadOnly => "This Assistant does not own the scheduler; its work list is read-only.",
         error.StaleWorkTarget => "Only armed or overdue wakes support this action.",
         error.DelegationUnavailable => "Delegation unavailable.",
+        error.InvalidCronExpression => "Invalid 5-field cron expression.",
+        error.RecurringWakeOverlap => "A prior run for this recurring wake is still active or needs your attention.",
+        error.WorkerRecurringWakeForbidden => "Recurring wakes can only be created from direct foreground user turns.",
         else => assistant_runner_mod.AssistantRunner.workerSelectionError(err) orelse @errorName(err),
     };
     try appendFormatted(ctx, "{s}: {s}", .{ operation, message });
@@ -1769,6 +1774,8 @@ fn appendCreated(ctx: Context, label: []const u8, created: assistant_store_mod.A
 const WakeCommand = union(enum) {
     usage,
     watch_interval_too_short,
+    every_interval_too_short,
+    invalid_cron,
     list,
     control: struct {
         id: []const u8,
@@ -1776,6 +1783,63 @@ const WakeCommand = union(enum) {
     },
     schedule: assistant_store_mod.CreateJobOptions,
 };
+
+fn parseOptionalMissedPolicy(rest: *[]const u8) ?assistant_store_mod.MissedPolicy {
+    if (!std.mem.startsWith(u8, rest.*, "--missed")) return .ask;
+    var probe = rest.*;
+    const flag = takeWord(&probe);
+    const raw_policy: []const u8 = if (std.mem.eql(u8, flag, "--missed"))
+        takeWord(&probe)
+    else if (std.mem.startsWith(u8, flag, "--missed="))
+        flag["--missed=".len..]
+    else
+        return null;
+    const parsed = std.meta.stringToEnum(assistant_store_mod.MissedPolicy, raw_policy) orelse return null;
+    rest.* = probe;
+    return parsed;
+}
+
+fn parseWakeEvery(arg: []const u8, now_ms: i64) WakeCommand {
+    var rest = arg;
+    const interval_word = takeWord(&rest);
+    const ms = workflow_options.duration(interval_word) orelse return .usage;
+    if (ms < assistant_store_mod.WakeTrigger.min_every_ms) return .every_interval_too_short;
+    const missed_policy = parseOptionalMissedPolicy(&rest) orelse return .usage;
+    if (!workflow_options.nonempty(rest)) return .usage;
+    return .{ .schedule = .{
+        .goal = rest,
+        .workflow = .{
+            .wake = .{
+                .missed_policy = missed_policy,
+                .trigger = .{
+                    .every_ms = ms,
+                    .run_after_ms = now_ms +| ms,
+                },
+            },
+        },
+    } };
+}
+
+fn parseWakeCron(arg: []const u8, now_ms: i64) WakeCommand {
+    var rest = arg;
+    const raw_expr = takeQuoted(&rest) orelse return .usage;
+    const missed_policy = parseOptionalMissedPolicy(&rest) orelse return .usage;
+    if (!workflow_options.nonempty(rest)) return .usage;
+    const trimmed_expr = std.mem.trim(u8, raw_expr, " \t\r\n");
+    const next_ms = workflow_options.nextCronFireMs(trimmed_expr, now_ms) catch return .invalid_cron;
+    return .{ .schedule = .{
+        .goal = rest,
+        .workflow = .{
+            .wake = .{
+                .missed_policy = missed_policy,
+                .trigger = .{
+                    .cron = trimmed_expr,
+                    .run_after_ms = next_ms,
+                },
+            },
+        },
+    } };
+}
 
 fn parseWakeCommand(arg: []const u8, now_ms: i64) WakeCommand {
     var rest = arg;
@@ -1785,6 +1849,8 @@ fn parseWakeCommand(arg: []const u8, now_ms: i64) WakeCommand {
         return parseWakeControl(sub, rest);
     }
     if (std.mem.eql(u8, sub, "watch")) return parseWakeWatch(rest);
+    if (std.mem.eql(u8, sub, "every")) return parseWakeEvery(rest, now_ms);
+    if (std.mem.eql(u8, sub, "cron")) return parseWakeCron(rest, now_ms);
 
     if (!workflow_options.nonempty(rest)) return .usage;
     return .{ .schedule = .{
@@ -1864,6 +1930,8 @@ fn executeWakeCommand(ctx: Context, arg: []const u8) error{OutOfMemory}!void {
     switch (parseWakeCommand(arg, runner.store.nowMs())) {
         .usage => try ctx.app.appendEntry(.literal, wake_usage),
         .watch_interval_too_short => try ctx.app.appendEntry(.literal, "Watch interval must be at least 5s."),
+        .every_interval_too_short => try ctx.app.appendEntry(.literal, "Recurring interval must be at least 5s."),
+        .invalid_cron => try ctx.app.appendEntry(.literal, "Invalid 5-field cron expression. Expected: \"<min> <hour> <dom> <month> <dow>\"."),
         .list => try listWakes(ctx, runner),
         .control => |cmd| try executeWakeControl(ctx, runner, cmd.id, cmd.action),
         .schedule => |options| {
@@ -1892,6 +1960,8 @@ fn executeWakeControl(
 fn wakeKindLabel(trigger: assistant_store_mod.WakeTrigger) []const u8 {
     if (trigger.watch != null) return "watch";
     if (trigger.barrier != null) return "barrier";
+    if (trigger.cron != null) return "cron";
+    if (trigger.every_ms != null) return "every";
     return "wake";
 }
 
@@ -2039,6 +2109,8 @@ fn formatOpenTranscript(allocator: std.mem.Allocator, tr: assistant_store_mod.Tr
     if (tr.lineage_root_id) |root| try out.print(allocator, "\nLineage: {s}", .{root});
     if (tr.workflow.wake) |wake| {
         const trigger = wake.trigger;
+        if (trigger.every_ms) |every_ms| try out.print(allocator, "\nSchedule: every {f} (missed: {s})", .{ assistant_store_mod.wakeDuration(every_ms), @tagName(wake.missed_policy) });
+        if (trigger.cron) |expr| try out.print(allocator, "\nSchedule: cron \"{s}\" (missed: {s})", .{ expr, @tagName(wake.missed_policy) });
         if (trigger.run_after_ms) |ms| try out.print(allocator, "\nRun after: {d} ms (UTC epoch)", .{ms});
         if (trigger.barrier) |barrier| try out.print(allocator, "\nBarrier: {s} of {d} dependencies", .{ @tagName(barrier.mode), barrier.after.len });
         if (trigger.watch) |probe| try out.print(allocator, "\nWatch: {s}", .{probe.cmd});
@@ -2047,6 +2119,7 @@ fn formatOpenTranscript(allocator: std.mem.Allocator, tr: assistant_store_mod.Tr
         try out.print(allocator, "\n  [{s}] {s}", .{ ev.kind.label(), ev.text });
         if (ev.workflow) |workflow| switch (workflow) {
             .wake_probe => |probe| try out.print(allocator, " (probe {d}, exit {?d})", .{ probe.probe_count, probe.exit_code }),
+            .wake_fired => |fired| if (fired.child_id) |child_id| try out.print(allocator, " (spawned {s})", .{child_id}),
             else => {},
         };
     }
@@ -3758,4 +3831,39 @@ test "/hooks slash command is safe while busy and displays effective hooks plus 
     try std.testing.expect(std.mem.indexOf(u8, last, "before_write") != null);
     try std.testing.expect(std.mem.indexOf(u8, last, "protect-secrets") != null);
     try std.testing.expect(std.mem.indexOf(u8, last, "path_glob=**/.env*") != null);
+}
+
+test "Assistant slash /wake every and /wake cron schedule, list, inspect, validate, and drop recurring wakes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var runner = assistant_runner_mod.AssistantRunner.initInMemory(allocator, io, .{ .workspace = tmp.dir });
+    defer runner.deinit();
+    runner.store.now_ms_override = 1_773_136_800_000;
+    const ctx: Context = .{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "test",
+        .model_name = "test",
+        .assistant_runner = &runner,
+    };
+
+    try expectCommandOutput(ctx, "/wake every 1s Too fast", "at least 5s");
+    try expectCommandOutput(ctx, "/wake cron \"0 0 31 2 *\" Impossible date", "Invalid 5-field cron");
+    try expectCommandOutput(ctx, "/wake every 15m Poll metrics", "[[delegation:dlg_1]]");
+    try expectCommandOutput(ctx, "/wake cron \"*/5 * * * *\" --missed fire_once Check CI", "[[delegation:dlg_2]]");
+    try expectCommandOutput(ctx, "/wake list", "Poll metrics · every · Every 15m 0s");
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Check CI · cron · Cron */5 * * * *") != null);
+    try expectCommandOutput(ctx, "/open #1", "Schedule: every 15m 0s (missed: ask)");
+    try expectCommandOutput(ctx, "/open #2", "Schedule: cron \"*/5 * * * *\" (missed: fire_once)");
+
+    try expectCommandOutput(ctx, "/wake drop #1", "Dropped #1");
+    try expectCommandOutput(ctx, "/wake drop #2", "Dropped #2");
+    try expectCommandOutput(ctx, "/wake list", "No armed or overdue wakes");
 }

@@ -62,6 +62,8 @@ pub fn validateGates(specs: []const GateSpec) !void {
 
 pub const MissedPolicy = enum { ask, fire_once, drop };
 pub const WakeTrigger = struct {
+    pub const min_every_ms: i64 = 5_000;
+
     pub const Timer = union(enum) {
         in_ms: i64,
         at_ms: i64,
@@ -75,9 +77,15 @@ pub const WakeTrigger = struct {
     };
 
     run_after_ms: ?i64 = null,
+    every_ms: ?i64 = null,
+    cron: ?[]const u8 = null,
     barrier: ?BarrierSpec = null,
     watch: ?WatchProbeSpec = null,
     fresh_context: bool = false,
+
+    pub fn isRecurring(self: WakeTrigger) bool {
+        return self.every_ms != null or self.cron != null;
+    }
 };
 
 pub const WakeSpec = struct {
@@ -124,7 +132,7 @@ pub const WorkflowSpec = struct {
     }
 };
 
-pub const WakeDisposition = enum { run_now, snooze, drop, cap_tripped, expired };
+pub const WakeDisposition = enum { run_now, snooze, drop, cap_tripped, expired, skip_overlap, skip_missed };
 pub const CapKind = enum { reschedules, iterations, runtime, expiry };
 
 pub const WatchMatch = enum { watch_expect_exit, watch_exit_changed, watch_output_changed };
@@ -135,6 +143,8 @@ pub const WorkflowEvent = union(enum) {
         dependency_id: ?[]const u8 = null,
         dependency_outcomes: []const []const u8 = &.{},
         watch_evidence: ?[]const u8 = null,
+        child_id: ?[]const u8 = null,
+        next_run_after_ms: ?i64 = null,
     },
     wake_probe: struct {
         exit_code: ?i32 = null,
