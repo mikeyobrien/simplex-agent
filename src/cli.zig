@@ -1582,11 +1582,11 @@ pub fn runConfigCommand(
 pub const hooks_usage =
     \\Usage:
     \\  simplex-agent hooks list [--json] [--cwd <dir>]
-    \\  simplex-agent hooks test <event> [--command <cmd>] [--path <path>] [--content <text>] [--server <name>] [--tool <name>] [--args <json>] [--cwd <dir>] [--status <status>] [--json]
+    \\  simplex-agent hooks test <event> [--command <cmd>] [--path <path>] [--content <text>] [--server <name>] [--tool <name>] [--args <json>] [--prompt <text>] [--response <text>] [--continuation <N>] [--cwd <dir>] [--status <status>] [--json]
     \\  simplex-agent hooks log [--session <id>] [--limit <N>] [--cwd <dir>] [--json]
     \\
     \\Events:
-    \\  before_bash, before_write, before_mcp, turn_done, delegation_ready, delegation_failed, needs_you
+    \\  before_turn, before_bash, before_write, before_mcp, before_turn_end, turn_done, delegation_ready, delegation_failed, needs_you
     \\
 ;
 
@@ -1604,6 +1604,9 @@ pub const HooksAction = union(enum) {
         server: []const u8 = "demo",
         tool: []const u8 = "ping",
         arguments_json: []const u8 = "{}",
+        prompt: ?[]const u8 = null,
+        response: []const u8 = "Synthetic assistant response.",
+        continuation_count: u32 = 0,
         cwd: ?[]const u8 = null,
         status: event_log_mod.TurnOutcome = .completed,
         json: bool = false,
@@ -1658,6 +1661,9 @@ pub fn parseHooksFlags(sub_args: []const [:0]const u8) ?HooksAction {
         var server: []const u8 = "demo";
         var tool: []const u8 = "ping";
         var arguments_json: []const u8 = "{}";
+        var prompt: ?[]const u8 = null;
+        var response: []const u8 = "Synthetic assistant response.";
+        var continuation_count: u32 = 0;
         var cwd: ?[]const u8 = null;
         var status: event_log_mod.TurnOutcome = .completed;
         var json = false;
@@ -1682,6 +1688,13 @@ pub fn parseHooksFlags(sub_args: []const [:0]const u8) ?HooksAction {
                 tool = val;
             } else if (consumeFlagValue(sub_args, &i, "--args")) |val| {
                 arguments_json = val;
+            } else if (consumeFlagValue(sub_args, &i, "--prompt")) |val| {
+                prompt = val;
+            } else if (consumeFlagValue(sub_args, &i, "--response")) |val| {
+                response = val;
+            } else if (consumeFlagValue(sub_args, &i, "--continuation")) |val| {
+                const parsed = parseTrimmedUsize(val) orelse return null;
+                continuation_count = std.math.cast(u32, parsed) orelse return null;
             } else if (consumeFlagValue(sub_args, &i, "--cwd")) |val| {
                 if (!validDirectoryFlag(val)) return null;
                 cwd = val;
@@ -1699,6 +1712,9 @@ pub fn parseHooksFlags(sub_args: []const [:0]const u8) ?HooksAction {
             .server = server,
             .tool = tool,
             .arguments_json = arguments_json,
+            .prompt = prompt,
+            .response = response,
+            .continuation_count = continuation_count,
             .cwd = cwd,
             .status = status,
             .json = json,
@@ -1798,6 +1814,10 @@ pub fn executeHooksCommandAlloc(
                 .server = opts.server,
                 .tool = opts.tool,
                 .arguments_json = opts.arguments_json,
+                .prompt = opts.prompt orelse "Approve synthetic action?",
+                .user_prompt = opts.prompt orelse "Summarize workspace status",
+                .response_text = opts.response,
+                .continuation_count = opts.continuation_count,
                 .status = opts.status,
             }, environ_map);
             defer report.deinit(allocator);
@@ -2585,4 +2605,176 @@ test "assistant upgrade, reload, and restart flags parse and reject invalid boun
     try std.testing.expect(parseAssistantControlFlags(&.{ "upgrade", "--wait-idle-ms", "-1" }) == null);
     try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--bin", "/bin/sh" }) == null);
     try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--force" }) == null);
+}
+
+test "hooks CLI list and test support before_turn, before_turn_end retry cap, and redacted webhook targets" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const WebhookOnce = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        listener: *std.Io.net.Server,
+        auth_header: ?[]u8 = null,
+        body: ?[]u8 = null,
+
+        fn deinit(self: *@This()) void {
+            if (self.auth_header) |a| self.allocator.free(a);
+            if (self.body) |b| self.allocator.free(b);
+        }
+
+        fn serve(self: *@This()) anyerror!void {
+            const stream = try self.listener.accept(self.io);
+            defer stream.close(self.io);
+
+            var read_buf: [4096]u8 = undefined;
+            var write_buf: [4096]u8 = undefined;
+            var input = stream.reader(self.io, &read_buf);
+            var output = stream.writer(self.io, &write_buf);
+            var server = std.http.Server.init(&input.interface, &output.interface);
+
+            var request = try server.receiveHead();
+            var it = request.iterateHeaders();
+            while (it.next()) |hdr| {
+                if (std.ascii.eqlIgnoreCase(hdr.name, "authorization")) {
+                    self.auth_header = try self.allocator.dupe(u8, hdr.value);
+                }
+            }
+            var body_buf: [4096]u8 = undefined;
+            const body_reader = request.readerExpectNone(&body_buf);
+            self.body = try body_reader.allocRemaining(self.allocator, .limited(64 * 1024));
+            try request.respond("ok", .{ .status = .ok, .keep_alive = false });
+        }
+    };
+
+    var listener = try (try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{});
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    var webhook_state: WebhookOnce = .{
+        .allocator = allocator,
+        .io = io,
+        .listener = &listener,
+    };
+    defer webhook_state.deinit();
+
+    var server_task = try io.concurrent(WebhookOnce.serve, .{&webhook_state});
+    defer server_task.cancel(io) catch {};
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root_path, "global" });
+    defer allocator.free(global_dir);
+    const ws_dir = try std.fs.path.join(allocator, &.{ root_path, "workspace" });
+    defer allocator.free(ws_dir);
+    const ws_dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{ws_dir}, 0);
+    defer allocator.free(ws_dir_z);
+
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "workspace");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/enrich.sh",
+        .data =
+        \\#!/bin/sh
+        \\cat >/dev/null
+        \\printf '{"additional_context":"cli before_turn context"}\n'
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/end_gate.sh",
+        .data =
+        \\#!/bin/sh
+        \\cat >/dev/null
+        \\printf '{"decision":"deny","reason":"tests not run yet"}\n'
+        \\
+        ,
+    });
+    for ([_][]const u8{ "global/enrich.sh", "global/end_gate.sh" }) |sub| {
+        const f = try tmp.dir.openFile(io, sub, .{});
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o755));
+    }
+
+    const enrich_path = try std.fs.path.join(allocator, &.{ global_dir, "enrich.sh" });
+    defer allocator.free(enrich_path);
+    const end_gate_path = try std.fs.path.join(allocator, &.{ global_dir, "end_gate.sh" });
+    defer allocator.free(end_gate_path);
+
+    const cfg_json = try std.fmt.allocPrint(allocator,
+        \\{{
+        \\  "hooks": {{
+        \\    "before_turn": [
+        \\      {{ "name": "ctx-enrich", "argv": ["{s}"] }}
+        \\    ],
+        \\    "before_turn_end": [
+        \\      {{ "name": "verify-tests", "argv": ["{s}"] }}
+        \\    ],
+        \\    "before_turn_end_max_retries": 2,
+        \\    "turn_done": [
+        \\      {{
+        \\        "name": "cli-webhook",
+        \\        "url": "http://127.0.0.1:{d}/hook?token=cli-query-secret-111",
+        \\        "headers": {{
+        \\          "Authorization": "Bearer ${{CLI_HOOK_SECRET}}",
+        \\          "X-Api-Key": "cli-literal-secret-222"
+        \\        }}
+        \\      }}
+        \\    ]
+        \\  }}
+        \\}}
+        \\
+    , .{ enrich_path, end_gate_path, port });
+    defer allocator.free(cfg_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "global/config.json", .data = cfg_json });
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", global_dir);
+    try env.put("CLI_HOOK_SECRET", "cli-env-secret-333");
+
+    const list_text = try executeHooksCommandAlloc(allocator, io, &env, &.{ "list", "--cwd", ws_dir_z });
+    defer allocator.free(list_text);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "before_turn (1):") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "before_turn_end (1, max_retries=2):") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "(redacted; env: " ++ "$" ++ "{CLI_HOOK_SECRET})") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "X-Api-Key=(redacted)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "/hook?...") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "cli-env-secret-333") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "cli-literal-secret-222") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "cli-query-secret-111") == null);
+
+    const list_json = try executeHooksCommandAlloc(allocator, io, &env, &.{ "list", "--json", "--cwd", ws_dir_z });
+    defer allocator.free(list_json);
+    try std.testing.expect(std.mem.indexOf(u8, list_json, "cli-env-secret-333") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_json, "cli-literal-secret-222") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_json, "cli-query-secret-111") == null);
+
+    const bt_text = try executeHooksCommandAlloc(allocator, io, &env, &.{ "test", "before_turn", "--prompt", "check status", "--cwd", ws_dir_z });
+    defer allocator.free(bt_text);
+    try std.testing.expect(std.mem.indexOf(u8, bt_text, "cli before_turn context") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bt_text, "Overall decision: allow") != null);
+
+    const bte_deny_text = try executeHooksCommandAlloc(allocator, io, &env, &.{ "test", "before_turn_end", "--prompt", "run tests", "--response", "done", "--continuation", "0", "--cwd", ws_dir_z });
+    defer allocator.free(bte_deny_text);
+    try std.testing.expect(std.mem.indexOf(u8, bte_deny_text, "Overall decision: deny") != null);
+
+    const bte_cap_text = try executeHooksCommandAlloc(allocator, io, &env, &.{ "test", "before_turn_end", "--prompt", "run tests", "--response", "done", "--continuation", "2", "--cwd", ws_dir_z });
+    defer allocator.free(bte_cap_text);
+    try std.testing.expect(std.mem.indexOf(u8, bte_cap_text, "-> capped") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bte_cap_text, "Overall decision: allow") != null);
+
+    const wh_text = try executeHooksCommandAlloc(allocator, io, &env, &.{ "test", "turn_done", "--cwd", ws_dir_z });
+    defer allocator.free(wh_text);
+    try server_task.await(io);
+
+    try std.testing.expect(std.mem.indexOf(u8, wh_text, "-> notified (http=200") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wh_text, "cli-env-secret-333") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wh_text, "cli-literal-secret-222") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wh_text, "cli-query-secret-111") == null);
+    try std.testing.expectEqualStrings("Bearer cli-env-secret-333", webhook_state.auth_header.?);
 }
