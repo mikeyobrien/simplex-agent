@@ -1,0 +1,2721 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const builtin = @import("builtin");
+
+const control_socket = @import("control_socket.zig");
+const daemon_hub = @import("daemon_hub.zig");
+const runner_mod = @import("runner.zig");
+const store_mod = @import("store.zig");
+const stdio_rpc = @import("../stdio_rpc.zig");
+const WakePipe = @import("../tui/wake_pipe.zig").WakePipe;
+
+pub const token_file_name = "web.token";
+pub const daemon_json_file_name = "daemon.json";
+
+pub const max_http_header_bytes: usize = 16 * 1024;
+pub const max_http_body_bytes: usize = 256 * 1024;
+pub const max_ws_message_bytes: usize = 256 * 1024;
+pub const max_ws_write_bytes: usize = 2 * 1024 * 1024;
+pub const max_hub_write_bytes: usize = 512 * 1024;
+pub const max_connections: usize = 128;
+pub const max_headers: usize = 64;
+pub const http_idle_timeout_ms: i64 = 15_000;
+pub const ws_ping_interval_ms: i64 = 25_000;
+pub const ws_pong_timeout_ms: i64 = 60_000;
+pub const ws_close_drain_timeout_ms: i64 = 1_000;
+pub const rate_limit_max_entries: usize = 64;
+pub const rate_limit_threshold: u32 = 5;
+pub const max_delegation_events: usize = 200;
+
+const ws_magic_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+const security_headers =
+    "X-Content-Type-Options: nosniff\r\n" ++
+    "Referrer-Policy: no-referrer\r\n" ++
+    "X-Frame-Options: DENY\r\n" ++
+    "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'\r\n";
+
+const asset_index_html = @embedFile("web_assets/index.html");
+const asset_app_css = @embedFile("web_assets/app.css");
+const asset_app_js = @embedFile("web_assets/app.js");
+const asset_manifest = @embedFile("web_assets/manifest.webmanifest");
+const asset_sw_js = @embedFile("web_assets/sw.js");
+const asset_icon_svg = @embedFile("web_assets/icon.svg");
+
+pub const Options = struct {
+    bind: []const u8 = "127.0.0.1",
+    port: u16 = 8420,
+    token: []const u8,
+};
+
+pub fn webTokenPathForDir(allocator: Allocator, assistant_dir_path: []const u8) Allocator.Error![]u8 {
+    return std.fs.path.join(allocator, &.{ assistant_dir_path, token_file_name });
+}
+
+pub fn daemonJsonPathForDir(allocator: Allocator, assistant_dir_path: []const u8) Allocator.Error![]u8 {
+    return std.fs.path.join(allocator, &.{ assistant_dir_path, daemon_json_file_name });
+}
+
+pub fn formatPairingUrl(allocator: Allocator, base_web_url: []const u8, token: []const u8) Allocator.Error![]u8 {
+    const trimmed = std.mem.trimEnd(u8, base_web_url, "/");
+    return std.fmt.allocPrint(allocator, "{s}/#token={s}", .{ trimmed, token });
+}
+
+pub fn resolveExistingToken(
+    allocator: Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    config_token: ?[]const u8,
+    assistant_dir_path: []const u8,
+) !?[]u8 {
+    if (environ_map.get("SIMPLEX_WEB_TOKEN")) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) return try allocator.dupe(u8, trimmed);
+    }
+    if (config_token) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) return try allocator.dupe(u8, trimmed);
+    }
+    const token_path = try webTokenPathForDir(allocator, assistant_dir_path);
+    defer allocator.free(token_path);
+    const content = readFileAbsoluteAlloc(allocator, io, token_path, 4096) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer allocator.free(content);
+    const trimmed = std.mem.trim(u8, content, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return try allocator.dupe(u8, trimmed);
+}
+
+pub fn resolveOrCreateToken(
+    allocator: Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    config_token: ?[]const u8,
+    assistant_dir_path: []const u8,
+) ![]u8 {
+    if (try resolveExistingToken(allocator, io, environ_map, config_token, assistant_dir_path)) |existing| {
+        return existing;
+    }
+
+    var raw_bytes: [32]u8 = undefined;
+    io.randomSecure(&raw_bytes) catch io.random(&raw_bytes);
+    const hex = std.fmt.bytesToHex(raw_bytes, .lower);
+
+    const token_path = try webTokenPathForDir(allocator, assistant_dir_path);
+    defer allocator.free(token_path);
+
+    const line = try std.fmt.allocPrint(allocator, "{s}\n", .{hex[0..]});
+    defer allocator.free(line);
+    try writeFileAbsoluteOwnerOnly(io, token_path, line);
+    return allocator.dupe(u8, hex[0..]);
+}
+
+pub fn writeDaemonJson(
+    allocator: Allocator,
+    io: Io,
+    assistant_dir_path: []const u8,
+    pid: i64,
+    epoch: u64,
+    socket_path: []const u8,
+    web_url: ?[]const u8,
+) !void {
+    const path = try daemonJsonPathForDir(allocator, assistant_dir_path);
+    defer allocator.free(path);
+
+    const payload = try stdio_rpc.encodeJsonLine(allocator, .{
+        .pid = pid,
+        .epoch = epoch,
+        .socket = socket_path,
+        .web_url = web_url,
+    });
+    defer allocator.free(payload);
+    try writeFileAbsoluteOwnerOnly(io, path, payload);
+}
+
+pub fn removeDaemonJson(allocator: Allocator, io: Io, assistant_dir_path: []const u8) void {
+    const path = daemonJsonPathForDir(allocator, assistant_dir_path) catch return;
+    defer allocator.free(path);
+    std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+}
+
+pub fn readDaemonWebUrl(allocator: Allocator, io: Io, assistant_dir_path: []const u8) !?[]u8 {
+    const path = try daemonJsonPathForDir(allocator, assistant_dir_path);
+    defer allocator.free(path);
+
+    const content = readFileAbsoluteAlloc(allocator, io, path, 64 * 1024) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer allocator.free(content);
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const val = parsed.value.object.get("web_url") orelse return null;
+    if (val != .string or val.string.len == 0) return null;
+    return try allocator.dupe(u8, val.string);
+}
+
+fn readFileAbsoluteAlloc(allocator: Allocator, io: Io, path: []const u8, max_bytes: usize) ![]u8 {
+    const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    defer file.close(io);
+    var read_buf: [1024]u8 = undefined;
+    var reader = file.reader(io, &read_buf);
+    return reader.interface.allocRemaining(allocator, .limited(max_bytes)) catch |err| switch (err) {
+        error.StreamTooLong => error.StreamTooLong,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ReadFailed,
+    };
+}
+
+fn writeFileAbsoluteOwnerOnly(io: Io, path: []const u8, data: []const u8) !void {
+    const file = try std.Io.Dir.createFileAbsolute(io, path, .{
+        .truncate = true,
+        .permissions = std.Io.File.Permissions.fromMode(0o600),
+    });
+    defer file.close(io);
+
+    var write_buf: [1024]u8 = undefined;
+    var writer = file.writer(io, &write_buf);
+    try writer.interface.writeAll(data);
+    try writer.interface.flush();
+
+    var path_z: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len < path_z.len) {
+        @memcpy(path_z[0..path.len], path);
+        path_z[path.len] = 0;
+        _ = std.c.chmod(@ptrCast(&path_z), 0o600);
+    }
+}
+
+const AuthState = enum {
+    none,
+    bearer,
+    cookie,
+};
+
+const Header = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+const HttpRequest = struct {
+    method: []const u8,
+    target: []const u8,
+    path: []const u8,
+    headers: [max_headers]Header,
+    header_count: usize,
+    body: []const u8,
+    total_consumed: usize,
+
+    fn getHeader(self: *const HttpRequest, name: []const u8) ?[]const u8 {
+        for (self.headers[0..self.header_count]) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+        }
+        return null;
+    }
+};
+
+const IpRateLimit = struct {
+    ip: [16]u8,
+    failures: u32 = 0,
+    blocked_until_ms: i64 = 0,
+    last_seen_ms: i64 = 0,
+};
+
+const ConnPhase = enum {
+    http_reading,
+    http_writing_close,
+    ws_open,
+    ws_closing,
+};
+
+const ClientConn = struct {
+    fd: std.posix.fd_t,
+    peer_ip: [16]u8,
+    phase: ConnPhase = .http_reading,
+    closed: bool = false,
+    read_buf: std.ArrayList(u8) = .empty,
+    write_buf: std.ArrayList(u8) = .empty,
+    write_offset: usize = 0,
+    hub_fd: std.posix.fd_t = -1,
+    hub_sub_id: ?u64 = null,
+    hub_read_buf: std.ArrayList(u8) = .empty,
+    hub_write_buf: std.ArrayList(u8) = .empty,
+    hub_write_offset: usize = 0,
+    ws_frag_active: bool = false,
+    ws_frag_buf: std.ArrayList(u8) = .empty,
+    last_activity_ms: i64,
+    last_ping_ms: i64,
+    close_deadline_ms: i64 = 0,
+
+    fn hasPendingWrite(self: *const ClientConn) bool {
+        return self.write_offset < self.write_buf.items.len;
+    }
+
+    fn hasPendingHubWrite(self: *const ClientConn) bool {
+        return self.hub_fd >= 0 and self.hub_write_offset < self.hub_write_buf.items.len;
+    }
+
+    fn compactWriteBuf(self: *ClientConn) void {
+        if (self.write_offset == 0) return;
+        if (self.write_offset >= self.write_buf.items.len) {
+            self.write_buf.clearRetainingCapacity();
+            self.write_offset = 0;
+            return;
+        }
+        if (self.write_offset >= 4096 and self.write_offset * 2 >= self.write_buf.items.len) {
+            const rem = self.write_buf.items.len - self.write_offset;
+            std.mem.copyForwards(u8, self.write_buf.items[0..rem], self.write_buf.items[self.write_offset..]);
+            self.write_buf.items.len = rem;
+            self.write_offset = 0;
+        }
+    }
+
+    fn compactHubWriteBuf(self: *ClientConn) void {
+        if (self.hub_write_offset == 0) return;
+        if (self.hub_write_offset >= self.hub_write_buf.items.len) {
+            self.hub_write_buf.clearRetainingCapacity();
+            self.hub_write_offset = 0;
+            return;
+        }
+        if (self.hub_write_offset >= 4096 and self.hub_write_offset * 2 >= self.hub_write_buf.items.len) {
+            const rem = self.hub_write_buf.items.len - self.hub_write_offset;
+            std.mem.copyForwards(u8, self.hub_write_buf.items[0..rem], self.hub_write_buf.items[self.hub_write_offset..]);
+            self.hub_write_buf.items.len = rem;
+            self.hub_write_offset = 0;
+        }
+    }
+
+    fn deinit(self: *ClientConn, allocator: Allocator, hub: *daemon_hub.SurfaceHub) void {
+        if (self.hub_sub_id) |sub_id| {
+            hub.evictSubscriber(sub_id);
+            self.hub_sub_id = null;
+        }
+        if (self.hub_fd >= 0) {
+            _ = std.c.close(self.hub_fd);
+            self.hub_fd = -1;
+        }
+        if (self.fd >= 0) {
+            _ = std.c.close(self.fd);
+            self.fd = -1;
+        }
+        self.read_buf.deinit(allocator);
+        self.write_buf.deinit(allocator);
+        self.hub_read_buf.deinit(allocator);
+        self.hub_write_buf.deinit(allocator);
+        self.ws_frag_buf.deinit(allocator);
+        allocator.destroy(self);
+    }
+};
+
+const PollTrack = struct {
+    conn_idx: usize,
+    fd_pfd: usize,
+    hub_pfd: ?usize,
+};
+
+pub const WebServer = struct {
+    allocator: Allocator,
+    io: Io,
+    control: *control_socket.Server,
+    listen_fd: std.posix.fd_t,
+    bound_port: u16,
+    bound_url: []u8,
+    token: []u8,
+    token_hash: [32]u8,
+    wake: WakePipe,
+    stopping: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    conns: std.ArrayList(*ClientConn) = .empty,
+    rate_limits: std.ArrayList(IpRateLimit) = .empty,
+    next_ws_client_seq: u64 = 1,
+
+    pub fn start(
+        allocator: Allocator,
+        io: Io,
+        control: *control_socket.Server,
+        opts: Options,
+    ) !*WebServer {
+        const trimmed_token = std.mem.trim(u8, opts.token, " \t\r\n");
+        if (trimmed_token.len == 0) return error.InvalidToken;
+
+        const address = try std.Io.net.IpAddress.parse(opts.bind, opts.port);
+        var listener = try address.listen(io, .{ .reuse_address = true });
+        errdefer _ = std.c.close(listener.socket.handle);
+
+        const actual_port = listener.socket.address.getPort();
+        setNonBlocking(listener.socket.handle);
+        setCloseOnExec(listener.socket.handle);
+
+        const is_ipv6 = std.mem.indexOfScalar(u8, opts.bind, ':') != null;
+        const bound_url = if (is_ipv6)
+            try std.fmt.allocPrint(allocator, "http://[{s}]:{d}", .{ opts.bind, actual_port })
+        else
+            try std.fmt.allocPrint(allocator, "http://{s}:{d}", .{ opts.bind, actual_port });
+        errdefer allocator.free(bound_url);
+
+        const token_copy = try allocator.dupe(u8, trimmed_token);
+        errdefer {
+            std.crypto.secureZero(u8, token_copy);
+            allocator.free(token_copy);
+        }
+
+        var token_hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(token_copy, &token_hash, .{});
+
+        const self = try allocator.create(WebServer);
+        errdefer allocator.destroy(self);
+
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .control = control,
+            .listen_fd = listener.socket.handle,
+            .bound_port = actual_port,
+            .bound_url = bound_url,
+            .token = token_copy,
+            .token_hash = token_hash,
+            .wake = WakePipe.init(),
+        };
+        errdefer self.wake.deinit();
+
+        try control.setWebUrl(bound_url);
+        errdefer control.setWebUrl(null) catch {};
+
+        self.thread = try std.Thread.spawn(.{}, serveLoop, .{self});
+        return self;
+    }
+
+    pub fn boundPort(self: *const WebServer) u16 {
+        return self.bound_port;
+    }
+
+    pub fn webUrl(self: *const WebServer) []const u8 {
+        return self.bound_url;
+    }
+
+    pub fn stop(self: *WebServer) void {
+        self.stopping.store(true, .release);
+        self.wake.notify();
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+        self.control.setWebUrl(null) catch {};
+        const allocator = self.allocator;
+        const hub = self.control.surfaceHub();
+        for (self.conns.items) |conn| {
+            conn.deinit(allocator, hub);
+        }
+        self.conns.deinit(allocator);
+        self.rate_limits.deinit(allocator);
+        self.wake.deinit();
+        _ = std.c.close(self.listen_fd);
+        std.crypto.secureZero(u8, self.token);
+        allocator.free(self.token);
+        allocator.free(self.bound_url);
+        allocator.destroy(self);
+    }
+
+    fn nowMs(self: *const WebServer) i64 {
+        return std.Io.Clock.awake.now(self.io).toMilliseconds();
+    }
+
+    fn serveLoop(self: *WebServer) void {
+        var pfds: std.ArrayList(std.posix.pollfd) = .empty;
+        defer pfds.deinit(self.allocator);
+        var tracks: std.ArrayList(PollTrack) = .empty;
+        defer tracks.deinit(self.allocator);
+
+        while (!self.stopping.load(.acquire)) {
+            pfds.clearRetainingCapacity();
+            tracks.clearRetainingCapacity();
+
+            pfds.append(self.allocator, .{
+                .fd = self.listen_fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }) catch break;
+
+            var wake_pfd_idx: ?usize = null;
+            if (self.wake.readFd()) |wfd| {
+                wake_pfd_idx = pfds.items.len;
+                pfds.append(self.allocator, .{
+                    .fd = wfd,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }) catch break;
+            }
+
+            const now = self.nowMs();
+            for (self.conns.items, 0..) |conn, idx| {
+                if (conn.closed) continue;
+                var fd_events: i16 = 0;
+                switch (conn.phase) {
+                    .http_reading => fd_events = std.posix.POLL.IN,
+                    .http_writing_close => fd_events = std.posix.POLL.OUT,
+                    .ws_open => {
+                        fd_events = std.posix.POLL.IN;
+                        if (conn.hasPendingWrite()) fd_events |= std.posix.POLL.OUT;
+                    },
+                    .ws_closing => {
+                        if (conn.hasPendingWrite()) fd_events |= std.posix.POLL.OUT;
+                    },
+                }
+                const fd_pfd = pfds.items.len;
+                pfds.append(self.allocator, .{
+                    .fd = conn.fd,
+                    .events = fd_events,
+                    .revents = 0,
+                }) catch break;
+
+                var hub_pfd: ?usize = null;
+                if (conn.phase == .ws_open and conn.hub_fd >= 0) {
+                    var hub_events: i16 = std.posix.POLL.IN;
+                    if (conn.hasPendingHubWrite()) hub_events |= std.posix.POLL.OUT;
+                    hub_pfd = pfds.items.len;
+                    pfds.append(self.allocator, .{
+                        .fd = conn.hub_fd,
+                        .events = hub_events,
+                        .revents = 0,
+                    }) catch break;
+                }
+
+                tracks.append(self.allocator, .{
+                    .conn_idx = idx,
+                    .fd_pfd = fd_pfd,
+                    .hub_pfd = hub_pfd,
+                }) catch break;
+            }
+
+            const ready = std.posix.poll(pfds.items, 50) catch 0;
+            if (wake_pfd_idx) |widx| {
+                if ((pfds.items[widx].revents & std.posix.POLL.IN) != 0) {
+                    self.wake.drain();
+                    if (self.stopping.load(.acquire)) break;
+                }
+            }
+
+            if (ready > 0) {
+                if ((pfds.items[0].revents & std.posix.POLL.IN) != 0) {
+                    self.acceptPending();
+                }
+
+                const tick_now = self.nowMs();
+                for (tracks.items) |track| {
+                    if (track.conn_idx >= self.conns.items.len) continue;
+                    const conn = self.conns.items[track.conn_idx];
+                    if (conn.closed) continue;
+
+                    const revents = pfds.items[track.fd_pfd].revents;
+                    if ((revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                        conn.closed = true;
+                        continue;
+                    }
+                    if ((revents & std.posix.POLL.OUT) != 0) {
+                        self.flushClientWrite(conn);
+                    }
+                    if (!conn.closed and (revents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0) {
+                        self.handleClientReadable(conn, tick_now);
+                    }
+
+                    if (!conn.closed) {
+                        if (track.hub_pfd) |hpfd| {
+                            const hrevents = pfds.items[hpfd].revents;
+                            if ((hrevents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                                self.initiateWsClose(conn, 1001, tick_now);
+                            } else {
+                                if ((hrevents & std.posix.POLL.OUT) != 0) {
+                                    self.flushHubWrite(conn);
+                                }
+                                if ((hrevents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0) {
+                                    self.handleHubReadable(conn, tick_now);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            self.housekeepConnections(now);
+            self.reapClosedConnections();
+        }
+    }
+
+    fn acceptPending(self: *WebServer) void {
+        const now = self.nowMs();
+        while (!self.stopping.load(.acquire)) {
+            var storage: std.posix.sockaddr.storage = std.mem.zeroes(std.posix.sockaddr.storage);
+            var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+            const rc = std.c.accept(self.listen_fd, @ptrCast(&storage), &addr_len);
+            if (rc < 0) break;
+
+            const client_fd: std.posix.fd_t = @intCast(rc);
+            if (self.conns.items.len >= max_connections) {
+                _ = std.c.close(client_fd);
+                continue;
+            }
+            setNonBlocking(client_fd);
+            setCloseOnExec(client_fd);
+            disableSigpipe(client_fd);
+
+            const conn = self.allocator.create(ClientConn) catch {
+                _ = std.c.close(client_fd);
+                continue;
+            };
+            conn.* = .{
+                .fd = client_fd,
+                .peer_ip = extractPeerIp(&storage),
+                .last_activity_ms = now,
+                .last_ping_ms = now,
+            };
+            self.conns.append(self.allocator, conn) catch {
+                conn.deinit(self.allocator, self.control.surfaceHub());
+                continue;
+            };
+        }
+    }
+
+    fn housekeepConnections(self: *WebServer, now: i64) void {
+        for (self.conns.items) |conn| {
+            if (conn.closed) continue;
+            switch (conn.phase) {
+                .http_reading, .http_writing_close => {
+                    if (now - conn.last_activity_ms >= http_idle_timeout_ms) {
+                        conn.closed = true;
+                    }
+                },
+                .ws_open => {
+                    if (now - conn.last_activity_ms >= ws_pong_timeout_ms) {
+                        conn.closed = true;
+                        continue;
+                    }
+                    if (now - conn.last_ping_ms >= ws_ping_interval_ms) {
+                        conn.last_ping_ms = now;
+                        self.enqueueWsFrame(conn, 0x9, "") catch {
+                            conn.closed = true;
+                        };
+                        self.flushClientWrite(conn);
+                    }
+                },
+                .ws_closing => {
+                    if (!conn.hasPendingWrite() or now >= conn.close_deadline_ms) {
+                        conn.closed = true;
+                    }
+                },
+            }
+        }
+    }
+
+    fn reapClosedConnections(self: *WebServer) void {
+        const hub = self.control.surfaceHub();
+        var i: usize = 0;
+        while (i < self.conns.items.len) {
+            if (self.conns.items[i].closed) {
+                const removed = self.conns.swapRemove(i);
+                removed.deinit(self.allocator, hub);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn flushClientWrite(self: *WebServer, conn: *ClientConn) void {
+        while (!conn.closed and conn.hasPendingWrite()) {
+            const remaining = conn.write_buf.items[conn.write_offset..];
+            const flags = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
+            const rc = std.c.send(conn.fd, remaining.ptr, remaining.len, flags);
+            if (rc > 0) {
+                conn.write_offset += @intCast(rc);
+                conn.compactWriteBuf();
+                continue;
+            }
+            if (rc == 0) {
+                conn.closed = true;
+                return;
+            }
+            switch (std.c.errno(rc)) {
+                .INTR => continue,
+                .AGAIN => return,
+                else => {
+                    conn.closed = true;
+                    return;
+                },
+            }
+        }
+        if (!conn.hasPendingWrite()) {
+            if (conn.phase == .http_writing_close or conn.phase == .ws_closing) {
+                conn.closed = true;
+            }
+        }
+        _ = self;
+    }
+
+    fn flushHubWrite(self: *WebServer, conn: *ClientConn) void {
+        while (!conn.closed and conn.hasPendingHubWrite()) {
+            const remaining = conn.hub_write_buf.items[conn.hub_write_offset..];
+            const flags = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
+            const rc = std.c.send(conn.hub_fd, remaining.ptr, remaining.len, flags);
+            if (rc > 0) {
+                conn.hub_write_offset += @intCast(rc);
+                conn.compactHubWriteBuf();
+                continue;
+            }
+            if (rc == 0) {
+                self.initiateWsClose(conn, 1001, self.nowMs());
+                return;
+            }
+            switch (std.c.errno(rc)) {
+                .INTR => continue,
+                .AGAIN => return,
+                else => {
+                    self.initiateWsClose(conn, 1001, self.nowMs());
+                    return;
+                },
+            }
+        }
+    }
+
+    fn handleClientReadable(self: *WebServer, conn: *ClientConn, now: i64) void {
+        var tmp: [8192]u8 = undefined;
+        while (!conn.closed) {
+            const flags = std.posix.MSG.DONTWAIT;
+            const rc = std.c.recv(conn.fd, &tmp, tmp.len, flags);
+            if (rc > 0) {
+                conn.last_activity_ms = now;
+                const n: usize = @intCast(rc);
+                const max_read = if (conn.phase == .http_reading)
+                    max_http_header_bytes + max_http_body_bytes + 64
+                else
+                    max_ws_message_bytes + 4096;
+                if (conn.read_buf.items.len + n > max_read) {
+                    if (conn.phase == .http_reading) {
+                        self.sendSimpleJson(conn, 413, "Payload Too Large", "{\"error\":\"payload_too_large\"}", null);
+                    } else {
+                        self.initiateWsClose(conn, 1009, now);
+                    }
+                    return;
+                }
+                conn.read_buf.appendSlice(self.allocator, tmp[0..n]) catch {
+                    conn.closed = true;
+                    return;
+                };
+                if (conn.phase == .http_reading) {
+                    self.tryProcessHttp(conn, now);
+                    if (conn.phase == .ws_open and conn.read_buf.items.len > 0) {
+                        self.processWsFrames(conn, now);
+                    }
+                    if (conn.phase != .http_reading) break;
+                } else if (conn.phase == .ws_open) {
+                    self.processWsFrames(conn, now);
+                }
+                continue;
+            }
+            if (rc == 0) {
+                conn.closed = true;
+                return;
+            }
+            switch (std.c.errno(rc)) {
+                .INTR => continue,
+                .AGAIN => return,
+                else => {
+                    conn.closed = true;
+                    return;
+                },
+            }
+        }
+    }
+
+    fn handleHubReadable(self: *WebServer, conn: *ClientConn, now: i64) void {
+        var tmp: [8192]u8 = undefined;
+        while (!conn.closed and conn.phase == .ws_open and conn.hub_fd >= 0) {
+            const rc = std.c.recv(conn.hub_fd, &tmp, tmp.len, std.posix.MSG.DONTWAIT);
+            if (rc > 0) {
+                const n: usize = @intCast(rc);
+                if (conn.hub_read_buf.items.len + n > max_ws_write_bytes) {
+                    self.initiateWsClose(conn, 1009, now);
+                    return;
+                }
+                conn.hub_read_buf.appendSlice(self.allocator, tmp[0..n]) catch {
+                    conn.closed = true;
+                    return;
+                };
+                self.drainHubLinesToWs(conn, now);
+                continue;
+            }
+            if (rc == 0) {
+                self.initiateWsClose(conn, 1001, now);
+                return;
+            }
+            switch (std.c.errno(rc)) {
+                .INTR => continue,
+                .AGAIN => return,
+                else => {
+                    self.initiateWsClose(conn, 1001, now);
+                    return;
+                },
+            }
+        }
+    }
+
+    fn drainHubLinesToWs(self: *WebServer, conn: *ClientConn, now: i64) void {
+        while (std.mem.indexOfScalar(u8, conn.hub_read_buf.items, '\n')) |nl| {
+            const trimmed = std.mem.trimEnd(u8, conn.hub_read_buf.items[0..nl], "\r");
+            if (trimmed.len > 0) {
+                self.enqueueWsFrame(conn, 0x1, trimmed) catch {
+                    self.initiateWsClose(conn, 1011, now);
+                    return;
+                };
+            }
+            const rem = conn.hub_read_buf.items.len - (nl + 1);
+            if (rem > 0) {
+                std.mem.copyForwards(u8, conn.hub_read_buf.items[0..rem], conn.hub_read_buf.items[nl + 1 ..]);
+            }
+            conn.hub_read_buf.items.len = rem;
+        }
+        self.flushClientWrite(conn);
+    }
+
+    fn tryProcessHttp(self: *WebServer, conn: *ClientConn, now: i64) void {
+        const parse_outcome = parseHttpRequest(conn.read_buf.items);
+        switch (parse_outcome) {
+            .incomplete => {
+                if (conn.read_buf.items.len > max_http_header_bytes and std.mem.indexOf(u8, conn.read_buf.items, "\r\n\r\n") == null) {
+                    self.sendSimpleJson(conn, 431, "Request Header Fields Too Large", "{\"error\":\"headers_too_large\"}", null);
+                }
+                return;
+            },
+            .too_large => {
+                self.sendSimpleJson(conn, 413, "Payload Too Large", "{\"error\":\"payload_too_large\"}", null);
+                return;
+            },
+            .bad_request => {
+                self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"bad_request\"}", null);
+                return;
+            },
+            .ready => |req| {
+                self.dispatchHttp(conn, &req, now);
+            },
+        }
+    }
+
+    fn dispatchHttp(self: *WebServer, conn: *ClientConn, req: *const HttpRequest, now: i64) void {
+        if (std.mem.eql(u8, req.method, "GET") or std.mem.eql(u8, req.method, "HEAD")) {
+            if (matchStaticAsset(req.path)) |asset| {
+                const body = if (std.mem.eql(u8, req.method, "HEAD")) "" else asset.body;
+                self.sendHttpResponse(conn, 200, "OK", asset.content_type, body, asset.body.len, null, false);
+                return;
+            }
+        }
+
+        if (std.mem.eql(u8, req.path, "/api/auth")) {
+            if (!std.mem.eql(u8, req.method, "POST")) {
+                self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
+                return;
+            }
+            self.handleAuthLogin(conn, req, now);
+            return;
+        }
+
+        if (std.mem.eql(u8, req.path, "/api/logout")) {
+            if (!std.mem.eql(u8, req.method, "POST")) {
+                self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
+                return;
+            }
+            const auth = self.authenticateRequest(req);
+            if (auth == .cookie and !checkCookieOrigin(req)) {
+                self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
+                return;
+            }
+            const secure_attr = if (isForwardedHttps(req)) "; Secure" else "";
+            var cookie_buf: [192]u8 = undefined;
+            const extra = std.fmt.bufPrint(
+                &cookie_buf,
+                "Set-Cookie: simplex_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{s}\r\n",
+                .{secure_attr},
+            ) catch {
+                self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                return;
+            };
+            self.sendSimpleJson(conn, 200, "OK", "{\"ok\":true}", extra);
+            return;
+        }
+
+        if (std.mem.eql(u8, req.path, "/api/auth/check")) {
+            if (!std.mem.eql(u8, req.method, "GET")) {
+                self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
+                return;
+            }
+            const auth = self.authenticateRequest(req);
+            if (auth != .none) {
+                self.sendSimpleJson(conn, 200, "OK", "{\"authenticated\":true}", null);
+            } else {
+                self.sendSimpleJson(conn, 401, "Unauthorized", "{\"authenticated\":false}", null);
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, req.path, "/ws")) {
+            if (!std.mem.eql(u8, req.method, "GET")) {
+                self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
+                return;
+            }
+            const auth = self.authenticateRequest(req);
+            if (auth == .none) {
+                self.sendSimpleJson(conn, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", null);
+                return;
+            }
+            if (auth == .cookie and !checkCookieOrigin(req)) {
+                self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
+                return;
+            }
+            self.handleWsUpgrade(conn, req, now);
+            return;
+        }
+
+        if (std.mem.startsWith(u8, req.path, "/api/")) {
+            const auth = self.authenticateRequest(req);
+            if (auth == .none) {
+                self.sendSimpleJson(conn, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", null);
+                return;
+            }
+            if (std.mem.eql(u8, req.method, "POST") and auth == .cookie and !checkCookieOrigin(req)) {
+                self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
+                return;
+            }
+            self.dispatchAuthenticatedApi(conn, req);
+            return;
+        }
+
+        self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+    }
+
+    fn handleAuthLogin(self: *WebServer, conn: *ClientConn, req: *const HttpRequest, now: i64) void {
+        if (self.checkRateLimited(conn.peer_ip, now)) |retry_after_s| {
+            var hdr_buf: [64]u8 = undefined;
+            const extra = std.fmt.bufPrint(&hdr_buf, "Retry-After: {d}\r\n", .{retry_after_s}) catch null;
+            self.sendSimpleJson(conn, 429, "Too Many Requests", "{\"error\":\"rate_limited\"}", extra);
+            return;
+        }
+
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, req.body, .{}) catch {
+            self.recordAuthFailure(conn.peer_ip, now);
+            self.sendSimpleJson(conn, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", null);
+            return;
+        };
+        defer parsed.deinit();
+
+        const candidate = blk: {
+            if (parsed.value != .object) break :blk "";
+            const val = parsed.value.object.get("token") orelse break :blk "";
+            if (val != .string) break :blk "";
+            break :blk val.string;
+        };
+
+        if (!self.tokenMatches(candidate)) {
+            self.recordAuthFailure(conn.peer_ip, now);
+            self.sendSimpleJson(conn, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", null);
+            return;
+        }
+
+        self.clearAuthFailures(conn.peer_ip);
+
+        const secure_attr = if (isForwardedHttps(req)) "; Secure" else "";
+        const extra = std.fmt.allocPrint(
+            self.allocator,
+            "Set-Cookie: simplex_session={s}; HttpOnly; SameSite=Strict; Path=/{s}\r\n",
+            .{ self.token, secure_attr },
+        ) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(extra);
+        self.sendSimpleJson(conn, 200, "OK", "{\"ok\":true}", extra);
+    }
+
+    fn dispatchAuthenticatedApi(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        if (std.mem.eql(u8, req.method, "GET")) {
+            if (std.mem.eql(u8, req.path, "/api/status")) {
+                const json = self.encodeApiStatusJson() catch {
+                    self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                    return;
+                };
+                defer self.allocator.free(json);
+                self.sendSimpleJson(conn, 200, "OK", json, null);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/snapshot")) {
+                const json = self.control.encodeSnapshotJson(self.allocator) catch {
+                    self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                    return;
+                };
+                defer self.allocator.free(json);
+                self.sendSimpleJson(conn, 200, "OK", json, null);
+                return;
+            }
+            if (std.mem.startsWith(u8, req.path, "/api/delegations/")) {
+                const raw_id = req.path["/api/delegations/".len..];
+                if (raw_id.len == 0 or std.mem.indexOfScalar(u8, raw_id, '/') != null) {
+                    self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+                    return;
+                }
+                const decoded_id = urlDecodeAlloc(self.allocator, raw_id) catch {
+                    self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_request\"}", null);
+                    return;
+                };
+                defer self.allocator.free(decoded_id);
+                const json_opt = self.encodeDelegationDetailJson(decoded_id) catch {
+                    self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                    return;
+                };
+                if (json_opt) |json| {
+                    defer self.allocator.free(json);
+                    self.sendSimpleJson(conn, 200, "OK", json, null);
+                } else {
+                    self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+                }
+                return;
+            }
+            self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+            return;
+        }
+
+        if (std.mem.eql(u8, req.method, "POST")) {
+            if (std.mem.startsWith(u8, req.path, "/api/delegations/") and std.mem.endsWith(u8, req.path, "/cancel")) {
+                const prefix_len = "/api/delegations/".len;
+                const suffix_len = "/cancel".len;
+                if (req.path.len <= prefix_len + suffix_len) {
+                    self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+                    return;
+                }
+                const raw_id = req.path[prefix_len .. req.path.len - suffix_len];
+                if (raw_id.len == 0 or std.mem.indexOfScalar(u8, raw_id, '/') != null) {
+                    self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+                    return;
+                }
+                const decoded_id = urlDecodeAlloc(self.allocator, raw_id) catch {
+                    self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_request\"}", null);
+                    return;
+                };
+                defer self.allocator.free(decoded_id);
+                const resp_line = self.control.executeCancelByIdJson(decoded_id) catch {
+                    self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                    return;
+                };
+                defer self.control.allocator.free(resp_line);
+                self.sendControlJsonResponse(conn, resp_line);
+                return;
+            }
+
+            const body_trim = std.mem.trim(u8, req.body, " \t\r\n");
+            const effective_body = if (body_trim.len == 0) "{}" else body_trim;
+            const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, effective_body, .{}) catch {
+                self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\",\"message\":\"Request body must be valid JSON.\"}", null);
+                return;
+            };
+            defer parsed.deinit();
+            if (parsed.value != .object) {
+                self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_request\",\"message\":\"Request body must be a JSON object.\"}", null);
+                return;
+            }
+            const obj = parsed.value.object;
+
+            const resp_line: []u8 = blk: {
+                if (std.mem.eql(u8, req.path, "/api/submit")) {
+                    break :blk self.control.executeSubmitJson(obj, "web-rest") catch {
+                        self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                        return;
+                    };
+                }
+                if (std.mem.eql(u8, req.path, "/api/cancel")) {
+                    if (obj.get("id") != null) {
+                        break :blk self.control.executeCancelJson(obj) catch {
+                            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                            return;
+                        };
+                    }
+                    break :blk self.control.executeCancelTurnJson(obj, "web-rest") catch {
+                        self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                        return;
+                    };
+                }
+                if (std.mem.eql(u8, req.path, "/api/approve")) {
+                    break :blk self.control.executeApproveJson(obj) catch {
+                        self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                        return;
+                    };
+                }
+                if (std.mem.eql(u8, req.path, "/api/steer")) {
+                    break :blk self.control.executeSteerJson(obj) catch {
+                        self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                        return;
+                    };
+                }
+                if (std.mem.eql(u8, req.path, "/api/done")) {
+                    break :blk self.control.executeDoneJson(obj) catch {
+                        self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                        return;
+                    };
+                }
+                if (std.mem.eql(u8, req.path, "/api/wake")) {
+                    break :blk self.control.executeWakeControlJson(obj) catch {
+                        self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                        return;
+                    };
+                }
+                self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+                return;
+            };
+            defer self.control.allocator.free(resp_line);
+            self.sendControlJsonResponse(conn, resp_line);
+            return;
+        }
+
+        self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
+    }
+
+    fn sendControlJsonResponse(self: *WebServer, conn: *ClientConn, resp_line: []const u8) void {
+        const trimmed = std.mem.trimEnd(u8, resp_line, "\r\n");
+        var status: u16 = 200;
+        var reason: []const u8 = "OK";
+
+        if (std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{})) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                const obj = parsed.value.object;
+                const ok = if (obj.get("ok")) |v| (v == .bool and v.bool) else true;
+                if (!ok) {
+                    const err_code = if (obj.get("error")) |v| (if (v == .string) v.string else "") else "";
+                    if (std.mem.eql(u8, err_code, "not_found")) {
+                        status = 404;
+                        reason = "Not Found";
+                    } else if (std.mem.eql(u8, err_code, "stale_revision") or
+                        std.mem.eql(u8, err_code, "no_pending_decision") or
+                        std.mem.eql(u8, err_code, "already_closed") or
+                        std.mem.eql(u8, err_code, "not_ready") or
+                        std.mem.eql(u8, err_code, "already_delivered") or
+                        std.mem.eql(u8, err_code, "turn_busy") or
+                        std.mem.eql(u8, err_code, "lineage_cap"))
+                    {
+                        status = 409;
+                        reason = "Conflict";
+                    } else if (std.mem.eql(u8, err_code, "read_only") or std.mem.eql(u8, err_code, "not_user_facing")) {
+                        status = 403;
+                        reason = "Forbidden";
+                    } else {
+                        status = 400;
+                        reason = "Bad Request";
+                    }
+                }
+            }
+        } else |_| {}
+
+        self.sendSimpleJson(conn, status, reason, trimmed, null);
+    }
+
+    fn encodeApiStatusJson(self: *WebServer) Allocator.Error![]u8 {
+        const hub_status = try self.control.surfaceHub().statusSnapshot(self.allocator);
+        defer hub_status.deinit(self.allocator);
+        const work_raw = try self.control.encodeWorkJson(self.allocator);
+        defer self.allocator.free(work_raw);
+        const web_url = try self.control.webUrlAlloc(self.allocator);
+        defer if (web_url) |u| self.allocator.free(u);
+
+        return stdio_rpc.encodeJson(self.allocator, .{
+            .ok = true,
+            .daemon = .{
+                .pid = hub_status.pid,
+                .epoch = hub_status.epoch,
+                .scheduler_owner = self.control.assistantRunner().isSchedulerOwner(),
+                .assistant_dir = hub_status.assistant_dir,
+                .web_url = web_url,
+            },
+            .hub = .{
+                .model = hub_status.model,
+                .effort = hub_status.effort,
+                .seq = hub_status.seq,
+                .turn_busy = hub_status.turn_busy,
+                .turn_phase = hub_status.turn_phase,
+                .subscribers = hub_status.subscribers,
+            },
+            .work = stdio_rpc.RawJson{ .raw = work_raw },
+        });
+    }
+
+    fn encodeDelegationDetailJson(self: *WebServer, id_or_handle: []const u8) Allocator.Error!?[]u8 {
+        const runner = self.control.assistantRunner();
+        const tr = (try runner.store.snapshotTranscript(id_or_handle)) orelse return null;
+        defer tr.deinit(runner.allocator);
+
+        var proj = try runner.store.workProjection();
+        defer proj.deinit();
+        const entry = proj.find(tr.id);
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        const EventView = struct {
+            kind: []const u8,
+            timestamp_ms: i64,
+            rev: u64,
+            text: []const u8,
+        };
+
+        const start_idx = if (tr.events.len > max_delegation_events) tr.events.len - max_delegation_events else 0;
+        const visible_events = tr.events[start_idx..];
+        const event_views = try aa.alloc(EventView, visible_events.len);
+        var last_error_text: ?[]const u8 = null;
+        for (visible_events, 0..) |ev, i| {
+            const clean_text = try store_mod.sanitizePublicText(aa, ev.text);
+            event_views[i] = .{
+                .kind = @tagName(ev.kind),
+                .timestamp_ms = ev.timestamp_ms,
+                .rev = ev.rev,
+                .text = clean_text,
+            };
+            if (ev.kind == .failed and clean_text.len > 0) {
+                last_error_text = clean_text;
+            }
+        }
+
+        const handle = try std.fmt.allocPrint(aa, "#{d}", .{tr.numeric_id});
+        const clean_title = try store_mod.sanitizePublicText(aa, tr.title);
+        const clean_goal = try store_mod.sanitizePublicText(aa, tr.goal);
+        const clean_outcome = try store_mod.sanitizePublicText(aa, tr.outcome);
+        const clean_blocker = try store_mod.sanitizePublicText(aa, tr.blocker_text);
+        const clean_next_action = try store_mod.sanitizePublicText(aa, tr.next_action);
+        const clean_waiting = try store_mod.sanitizePublicText(aa, tr.waiting_reason);
+        const clean_progress = try store_mod.sanitizePublicText(aa, tr.last_progress);
+        const clean_cwd: ?[]const u8 = if (tr.cwd) |c| try store_mod.sanitizePublicText(aa, c) else null;
+        const clean_repo: ?[]const u8 = if (tr.repo_root) |r| try store_mod.sanitizePublicText(aa, r) else null;
+        const clean_branch: ?[]const u8 = if (tr.branch_name.len > 0) try store_mod.sanitizePublicText(aa, tr.branch_name) else null;
+        const clean_worktree: ?[]const u8 = if (tr.worktree_path.len > 0) try store_mod.sanitizePublicText(aa, tr.worktree_path) else null;
+        const place: ?[]const u8 = if (entry) |e|
+            (if (e.target_root.len > 0) try store_mod.sanitizePublicText(aa, e.target_root) else clean_repo orelse clean_cwd)
+        else
+            clean_repo orelse clean_cwd;
+
+        const err_text: ?[]const u8 = if (tr.state == .failed)
+            (if (clean_outcome.len > 0) clean_outcome else last_error_text)
+        else
+            null;
+
+        const has_question = clean_blocker.len > 0 or tr.question_choices.len > 0 or (entry != null and entry.?.obligation != null);
+        const obligation_name: ?[]const u8 = if (entry) |e|
+            (if (e.obligation) |ob| @tagName(ob) else null)
+        else
+            null;
+
+        const choices = try aa.alloc([]const u8, tr.question_choices.len);
+        for (tr.question_choices, 0..) |ch, i| {
+            choices[i] = try store_mod.sanitizePublicText(aa, ch);
+        }
+
+        const guard_decision_seq: usize = if (entry) |e| e.guard.decision_seq else 0;
+        const guard_disposition_seq: usize = if (entry) |e| e.guard.disposition_seq else 0;
+        const actions: store_mod.WorkActions = if (entry) |e| e.actions else .{};
+
+        return try stdio_rpc.encodeJson(self.allocator, .{
+            .id = tr.id,
+            .numeric_id = tr.numeric_id,
+            .handle = handle,
+            .parent_id = tr.parent_id,
+            .lineage_root_id = tr.lineage_root_id,
+            .title = clean_title,
+            .goal = clean_goal,
+            .state = @tagName(tr.state),
+            .place = place,
+            .cwd = clean_cwd,
+            .repo_root = clean_repo,
+            .branch = clean_branch,
+            .worktree_path = clean_worktree,
+            .isolation = @tagName(tr.isolation),
+            .location = @tagName(tr.location),
+            .model_name = tr.model_name,
+            .reasoning_effort = tr.reasoning_effort,
+            .next_action = clean_next_action,
+            .waiting_reason = clean_waiting,
+            .last_progress = clean_progress,
+            .outcome = clean_outcome,
+            .@"error" = err_text,
+            .question = if (has_question) .{
+                .prompt = clean_blocker,
+                .choices = choices,
+                .obligation = obligation_name,
+            } else null,
+            .guard = .{
+                .rev = tr.rev,
+                .decision_seq = guard_decision_seq,
+                .disposition_seq = guard_disposition_seq,
+                .state = @tagName(tr.state),
+            },
+            .actions = .{
+                .run_now = actions.run_now,
+                .snooze = actions.snooze,
+                .cancel = actions.cancel,
+                .drop = actions.drop,
+                .answer = actions.answer,
+                .steer = actions.steer,
+                .handle = actions.handle,
+            },
+            .timestamps = .{
+                .created_at_ms = if (entry) |e| e.created_at_ms else 0,
+                .opened_ms = if (entry) |e| e.opened_ms else 0,
+                .started_at_ms = tr.started_at_ms,
+                .last_contact_ms = tr.last_contact_ms,
+                .seen_at_ms = tr.seen_at_ms,
+            },
+            .events = event_views,
+        });
+    }
+
+    fn handleWsUpgrade(self: *WebServer, conn: *ClientConn, req: *const HttpRequest, now: i64) void {
+        const upgrade_hdr = req.getHeader("Upgrade") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_upgrade\"}", null);
+            return;
+        };
+        const conn_hdr = req.getHeader("Connection") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_connection\"}", null);
+            return;
+        };
+        const ws_version = req.getHeader("Sec-WebSocket-Version") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_ws_version\"}", null);
+            return;
+        };
+        const ws_key = req.getHeader("Sec-WebSocket-Key") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_ws_key\"}", null);
+            return;
+        };
+
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, upgrade_hdr, " \t"), "websocket") or
+            !headerContainsToken(conn_hdr, "upgrade") or
+            !std.mem.eql(u8, std.mem.trim(u8, ws_version, " \t"), "13"))
+        {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_ws_upgrade\"}", null);
+            return;
+        }
+
+        const key_trim = std.mem.trim(u8, ws_key, " \t");
+        if (key_trim.len == 0 or key_trim.len > 128) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_ws_key\"}", null);
+            return;
+        }
+
+        var accept_buf: [28]u8 = undefined;
+        computeWsAcceptKey(key_trim, &accept_buf);
+
+        var pair: [2]std.posix.fd_t = undefined;
+        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) {
+            self.sendSimpleJson(conn, 503, "Service Unavailable", "{\"error\":\"socketpair_failed\"}", null);
+            return;
+        }
+        setNonBlocking(pair[0]);
+        setNonBlocking(pair[1]);
+        setCloseOnExec(pair[0]);
+        setCloseOnExec(pair[1]);
+        disableSigpipe(pair[0]);
+        disableSigpipe(pair[1]);
+
+        var client_id_buf: [48]u8 = undefined;
+        const client_id = std.fmt.bufPrint(&client_id_buf, "web-{d}", .{self.next_ws_client_seq}) catch "web";
+        self.next_ws_client_seq += 1;
+
+        const sub_id = self.control.attachWebSubscriber(pair[0], client_id) catch |err| {
+            _ = std.c.close(pair[0]);
+            _ = std.c.close(pair[1]);
+            switch (err) {
+                error.TooManySubscribers => {
+                    self.sendSimpleJson(conn, 503, "Service Unavailable", "{\"error\":\"too_many_subscribers\"}", null);
+                },
+                error.OutOfMemory => {
+                    self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                },
+            }
+            return;
+        };
+
+        conn.hub_fd = pair[1];
+        conn.hub_sub_id = sub_id;
+
+        const consumed = req.total_consumed;
+        const rem = conn.read_buf.items.len - consumed;
+        if (rem > 0) {
+            std.mem.copyForwards(u8, conn.read_buf.items[0..rem], conn.read_buf.items[consumed..]);
+        }
+        conn.read_buf.items.len = rem;
+
+        var resp_buf: [512]u8 = undefined;
+        const resp = std.fmt.bufPrint(
+            &resp_buf,
+            "HTTP/1.1 101 Switching Protocols\r\n" ++
+                "Upgrade: websocket\r\n" ++
+                "Connection: Upgrade\r\n" ++
+                "Sec-WebSocket-Accept: {s}\r\n" ++
+                security_headers ++
+                "\r\n",
+            .{accept_buf[0..]},
+        ) catch {
+            conn.closed = true;
+            return;
+        };
+
+        conn.write_buf.appendSlice(self.allocator, resp) catch {
+            conn.closed = true;
+            return;
+        };
+        conn.phase = .ws_open;
+        conn.last_activity_ms = now;
+        conn.last_ping_ms = now;
+        self.flushClientWrite(conn);
+        self.handleHubReadable(conn, now);
+    }
+
+    fn processWsFrames(self: *WebServer, conn: *ClientConn, now: i64) void {
+        while (!conn.closed and conn.phase == .ws_open) {
+            const buf = conn.read_buf.items;
+            if (buf.len < 2) return;
+
+            const b0 = buf[0];
+            const b1 = buf[1];
+            const fin = (b0 & 0x80) != 0;
+            const rsv = b0 & 0x70;
+            const opcode = b0 & 0x0f;
+            const masked = (b1 & 0x80) != 0;
+            const len7: u64 = b1 & 0x7f;
+
+            if (rsv != 0 or !masked) {
+                self.initiateWsClose(conn, 1002, now);
+                return;
+            }
+            if (opcode >= 0x8 and (!fin or len7 > 125)) {
+                self.initiateWsClose(conn, 1002, now);
+                return;
+            }
+
+            var header_len: usize = 2;
+            var payload_len: u64 = len7;
+            if (len7 == 126) {
+                if (buf.len < 4) return;
+                payload_len = std.mem.readInt(u16, buf[2..4], .big);
+                header_len = 4;
+            } else if (len7 == 127) {
+                if (buf.len < 10) return;
+                payload_len = std.mem.readInt(u64, buf[2..10], .big);
+                if ((payload_len & (@as(u64, 1) << 63)) != 0) {
+                    self.initiateWsClose(conn, 1002, now);
+                    return;
+                }
+                header_len = 10;
+            }
+
+            if (payload_len > max_ws_message_bytes) {
+                self.initiateWsClose(conn, 1009, now);
+                return;
+            }
+
+            const frame_len = header_len + 4 + @as(usize, @intCast(payload_len));
+            if (buf.len < frame_len) return;
+
+            const mask_key = buf[header_len .. header_len + 4];
+            const payload = buf[header_len + 4 .. frame_len];
+            for (payload, 0..) |*byte, idx| {
+                byte.* ^= mask_key[idx & 3];
+            }
+
+            switch (opcode) {
+                0x8 => {
+                    self.initiateWsClose(conn, 1000, now);
+                    return;
+                },
+                0x9 => {
+                    self.enqueueWsFrame(conn, 0xA, payload) catch {
+                        conn.closed = true;
+                        return;
+                    };
+                    self.flushClientWrite(conn);
+                },
+                0xA => {
+                    conn.last_activity_ms = now;
+                },
+                0x1 => {
+                    if (conn.ws_frag_active) {
+                        self.initiateWsClose(conn, 1002, now);
+                        return;
+                    }
+                    if (fin) {
+                        if (!self.handleCompleteWsText(conn, payload, now)) return;
+                    } else {
+                        conn.ws_frag_buf.clearRetainingCapacity();
+                        conn.ws_frag_buf.appendSlice(self.allocator, payload) catch {
+                            conn.closed = true;
+                            return;
+                        };
+                        conn.ws_frag_active = true;
+                    }
+                },
+                0x0 => {
+                    if (!conn.ws_frag_active) {
+                        self.initiateWsClose(conn, 1002, now);
+                        return;
+                    }
+                    if (conn.ws_frag_buf.items.len + payload.len > max_ws_message_bytes) {
+                        self.initiateWsClose(conn, 1009, now);
+                        return;
+                    }
+                    conn.ws_frag_buf.appendSlice(self.allocator, payload) catch {
+                        conn.closed = true;
+                        return;
+                    };
+                    if (fin) {
+                        conn.ws_frag_active = false;
+                        const ok = self.handleCompleteWsText(conn, conn.ws_frag_buf.items, now);
+                        conn.ws_frag_buf.clearRetainingCapacity();
+                        if (!ok) return;
+                    }
+                },
+                0x2 => {
+                    self.initiateWsClose(conn, 1003, now);
+                    return;
+                },
+                else => {
+                    self.initiateWsClose(conn, 1002, now);
+                    return;
+                },
+            }
+
+            const rem = conn.read_buf.items.len - frame_len;
+            if (rem > 0) {
+                std.mem.copyForwards(u8, conn.read_buf.items[0..rem], conn.read_buf.items[frame_len..]);
+            }
+            conn.read_buf.items.len = rem;
+        }
+    }
+
+    fn handleCompleteWsText(self: *WebServer, conn: *ClientConn, payload: []const u8, now: i64) bool {
+        if (!std.unicode.utf8ValidateSlice(payload)) {
+            self.initiateWsClose(conn, 1007, now);
+            return false;
+        }
+        const trimmed = std.mem.trim(u8, payload, " \t\r\n");
+        if (trimmed.len == 0) return true;
+
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{}) catch {
+            return true;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return true;
+        const obj = parsed.value.object;
+
+        if (isPingMessage(obj)) {
+            self.enqueueWsFrame(conn, 0x1, "{\"type\":\"pong\"}") catch {
+                conn.closed = true;
+                return false;
+            };
+            self.flushClientWrite(conn);
+            return true;
+        }
+
+        const line_to_send: []const u8 = if (std.mem.indexOfAny(u8, trimmed, "\r\n") == null)
+            trimmed
+        else blk: {
+            const compacted = stdio_rpc.encodeJson(self.allocator, parsed.value) catch {
+                conn.closed = true;
+                return false;
+            };
+            break :blk compacted;
+        };
+        const owns_compacted = line_to_send.ptr != trimmed.ptr;
+        defer if (owns_compacted) self.allocator.free(line_to_send);
+
+        const pending = conn.hub_write_buf.items.len - conn.hub_write_offset;
+        if (pending + line_to_send.len + 1 > max_hub_write_bytes) {
+            self.initiateWsClose(conn, 1008, now);
+            return false;
+        }
+        conn.hub_write_buf.appendSlice(self.allocator, line_to_send) catch {
+            conn.closed = true;
+            return false;
+        };
+        conn.hub_write_buf.append(self.allocator, '\n') catch {
+            conn.closed = true;
+            return false;
+        };
+        self.flushHubWrite(conn);
+        return true;
+    }
+
+    fn enqueueWsFrame(self: *WebServer, conn: *ClientConn, opcode: u8, payload: []const u8) !void {
+        const pending = conn.write_buf.items.len - conn.write_offset;
+        if (pending + payload.len + 10 > max_ws_write_bytes) {
+            return error.WriteBufferFull;
+        }
+        var hdr: [10]u8 = undefined;
+        hdr[0] = 0x80 | (opcode & 0x0f);
+        var hdr_len: usize = 2;
+        if (payload.len < 126) {
+            hdr[1] = @intCast(payload.len);
+        } else if (payload.len <= 65535) {
+            hdr[1] = 126;
+            std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .big);
+            hdr_len = 4;
+        } else {
+            hdr[1] = 127;
+            std.mem.writeInt(u64, hdr[2..10], payload.len, .big);
+            hdr_len = 10;
+        }
+        try conn.write_buf.appendSlice(self.allocator, hdr[0..hdr_len]);
+        if (payload.len > 0) {
+            try conn.write_buf.appendSlice(self.allocator, payload);
+        }
+    }
+
+    fn initiateWsClose(self: *WebServer, conn: *ClientConn, code: u16, now: i64) void {
+        if (conn.phase == .ws_closing or conn.closed) return;
+        var close_payload: [2]u8 = undefined;
+        std.mem.writeInt(u16, &close_payload, code, .big);
+        self.enqueueWsFrame(conn, 0x8, &close_payload) catch {
+            conn.closed = true;
+            return;
+        };
+        conn.phase = .ws_closing;
+        conn.close_deadline_ms = now + ws_close_drain_timeout_ms;
+        self.flushClientWrite(conn);
+    }
+
+    fn sendSimpleJson(
+        self: *WebServer,
+        conn: *ClientConn,
+        status: u16,
+        reason: []const u8,
+        body: []const u8,
+        extra_headers: ?[]const u8,
+    ) void {
+        self.sendHttpResponse(conn, status, reason, "application/json; charset=utf-8", body, body.len, extra_headers, true);
+    }
+
+    fn sendHttpResponse(
+        self: *WebServer,
+        conn: *ClientConn,
+        status: u16,
+        reason: []const u8,
+        content_type: []const u8,
+        body: []const u8,
+        content_length: usize,
+        extra_headers: ?[]const u8,
+        no_store: bool,
+    ) void {
+        const cache_hdr = if (no_store) "Cache-Control: no-store\r\n" else "";
+        const extra = extra_headers orelse "";
+        var hdr_buf: [1536]u8 = undefined;
+        const header = std.fmt.bufPrint(
+            &hdr_buf,
+            "HTTP/1.1 {d} {s}\r\n" ++
+                "Content-Type: {s}\r\n" ++
+                "Content-Length: {d}\r\n" ++
+                "Connection: close\r\n" ++
+                security_headers ++
+                "{s}{s}\r\n",
+            .{ status, reason, content_type, content_length, cache_hdr, extra },
+        ) catch {
+            conn.closed = true;
+            return;
+        };
+        conn.write_buf.appendSlice(self.allocator, header) catch {
+            conn.closed = true;
+            return;
+        };
+        if (body.len > 0) {
+            conn.write_buf.appendSlice(self.allocator, body) catch {
+                conn.closed = true;
+                return;
+            };
+        }
+        conn.phase = .http_writing_close;
+        self.flushClientWrite(conn);
+    }
+
+    fn tokenMatches(self: *const WebServer, candidate: []const u8) bool {
+        if (candidate.len == 0) return false;
+        var cand_hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(candidate, &cand_hash, .{});
+        return std.crypto.timing_safe.eql([32]u8, self.token_hash, cand_hash);
+    }
+
+    fn authenticateRequest(self: *const WebServer, req: *const HttpRequest) AuthState {
+        if (req.getHeader("Authorization")) |auth_hdr| {
+            const trimmed = std.mem.trim(u8, auth_hdr, " \t");
+            if (trimmed.len > 7 and std.ascii.eqlIgnoreCase(trimmed[0..7], "Bearer ")) {
+                const token = std.mem.trim(u8, trimmed[7..], " \t");
+                if (self.tokenMatches(token)) return .bearer;
+            }
+        }
+        if (req.getHeader("Cookie")) |cookie_hdr| {
+            if (extractCookieValue(cookie_hdr, "simplex_session")) |cookie_tok| {
+                if (self.tokenMatches(cookie_tok)) return .cookie;
+            }
+        }
+        return .none;
+    }
+
+    fn checkRateLimited(self: *WebServer, ip: [16]u8, now: i64) ?u64 {
+        for (self.rate_limits.items) |*entry| {
+            if (std.mem.eql(u8, &entry.ip, &ip)) {
+                entry.last_seen_ms = now;
+                if (now < entry.blocked_until_ms) {
+                    const rem_ms = entry.blocked_until_ms - now;
+                    return @intCast(@max(@divTrunc(rem_ms + 999, 1000), 1));
+                }
+                return null;
+            }
+        }
+        return null;
+    }
+
+    fn recordAuthFailure(self: *WebServer, ip: [16]u8, now: i64) void {
+        for (self.rate_limits.items) |*entry| {
+            if (std.mem.eql(u8, &entry.ip, &ip)) {
+                entry.failures +|= 1;
+                entry.last_seen_ms = now;
+                if (entry.failures >= rate_limit_threshold) {
+                    const shift: u6 = @intCast(@min(entry.failures - rate_limit_threshold, 6));
+                    const backoff_ms: i64 = @min(@as(i64, 60_000), @as(i64, 1_000) << shift);
+                    entry.blocked_until_ms = now + backoff_ms;
+                }
+                return;
+            }
+        }
+        if (self.rate_limits.items.len >= rate_limit_max_entries) {
+            var oldest_idx: usize = 0;
+            for (self.rate_limits.items, 0..) |entry, idx| {
+                if (entry.last_seen_ms < self.rate_limits.items[oldest_idx].last_seen_ms) {
+                    oldest_idx = idx;
+                }
+            }
+            self.rate_limits.items[oldest_idx] = .{
+                .ip = ip,
+                .failures = 1,
+                .blocked_until_ms = 0,
+                .last_seen_ms = now,
+            };
+            return;
+        }
+        self.rate_limits.append(self.allocator, .{
+            .ip = ip,
+            .failures = 1,
+            .blocked_until_ms = 0,
+            .last_seen_ms = now,
+        }) catch {};
+    }
+
+    fn clearAuthFailures(self: *WebServer, ip: [16]u8) void {
+        for (self.rate_limits.items, 0..) |entry, idx| {
+            if (std.mem.eql(u8, &entry.ip, &ip)) {
+                _ = self.rate_limits.swapRemove(idx);
+                return;
+            }
+        }
+    }
+};
+
+const StaticAsset = struct {
+    content_type: []const u8,
+    body: []const u8,
+};
+
+fn matchStaticAsset(path: []const u8) ?StaticAsset {
+    if (std.mem.eql(u8, path, "/")) return .{ .content_type = "text/html; charset=utf-8", .body = asset_index_html };
+    if (std.mem.eql(u8, path, "/app.css")) return .{ .content_type = "text/css; charset=utf-8", .body = asset_app_css };
+    if (std.mem.eql(u8, path, "/app.js")) return .{ .content_type = "application/javascript; charset=utf-8", .body = asset_app_js };
+    if (std.mem.eql(u8, path, "/manifest.webmanifest")) return .{ .content_type = "application/manifest+json", .body = asset_manifest };
+    if (std.mem.eql(u8, path, "/sw.js")) return .{ .content_type = "application/javascript; charset=utf-8", .body = asset_sw_js };
+    if (std.mem.eql(u8, path, "/icon.svg")) return .{ .content_type = "image/svg+xml", .body = asset_icon_svg };
+    return null;
+}
+
+const ParseOutcome = union(enum) {
+    incomplete,
+    bad_request,
+    too_large,
+    ready: HttpRequest,
+};
+
+fn parseHttpRequest(buf: []const u8) ParseOutcome {
+    const header_end = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse return .incomplete;
+    if (header_end > max_http_header_bytes) return .too_large;
+
+    const header_block = buf[0..header_end];
+    const first_crlf = std.mem.indexOf(u8, header_block, "\r\n") orelse header_block.len;
+    const req_line = header_block[0..first_crlf];
+
+    var line_it = std.mem.splitScalar(u8, req_line, ' ');
+    const method = line_it.next() orelse return .bad_request;
+    const target = line_it.next() orelse return .bad_request;
+    const version = line_it.next() orelse return .bad_request;
+    if (line_it.next() != null) return .bad_request;
+    if (method.len == 0 or target.len == 0 or target[0] != '/') return .bad_request;
+    if (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) return .bad_request;
+
+    const q_pos = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
+    const path = target[0..q_pos];
+
+    var req = HttpRequest{
+        .method = method,
+        .target = target,
+        .path = path,
+        .headers = undefined,
+        .header_count = 0,
+        .body = "",
+        .total_consumed = 0,
+    };
+
+    var content_length: usize = 0;
+    var has_content_length = false;
+
+    if (first_crlf < header_block.len) {
+        var hdr_it = std.mem.splitSequence(u8, header_block[first_crlf + 2 ..], "\r\n");
+        while (hdr_it.next()) |line| {
+            if (line.len == 0) continue;
+            if (req.header_count >= max_headers) return .bad_request;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return .bad_request;
+            const name = std.mem.trim(u8, line[0..colon], " \t");
+            const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (name.len == 0) return .bad_request;
+            req.headers[req.header_count] = .{ .name = name, .value = value };
+            req.header_count += 1;
+
+            if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) {
+                return .bad_request;
+            }
+            if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
+                if (has_content_length) return .bad_request;
+                has_content_length = true;
+                content_length = std.fmt.parseInt(usize, value, 10) catch return .bad_request;
+                if (content_length > max_http_body_bytes) return .too_large;
+            }
+        }
+    }
+
+    const body_start = header_end + 4;
+    if (buf.len < body_start + content_length) return .incomplete;
+
+    req.body = buf[body_start .. body_start + content_length];
+    req.total_consumed = body_start + content_length;
+    return .{ .ready = req };
+}
+
+fn extractCookieValue(cookie_header: []const u8, wanted_name: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, cookie_header, ';');
+    while (it.next()) |part| {
+        const trimmed = std.mem.trim(u8, part, " \t");
+        const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+        const name = std.mem.trim(u8, trimmed[0..eq], " \t");
+        const value = std.mem.trim(u8, trimmed[eq + 1 ..], " \t");
+        if (std.mem.eql(u8, name, wanted_name)) return value;
+    }
+    return null;
+}
+
+fn isForwardedHttps(req: *const HttpRequest) bool {
+    const val = req.getHeader("X-Forwarded-Proto") orelse return false;
+    var it = std.mem.splitScalar(u8, val, ',');
+    const first = std.mem.trim(u8, it.next() orelse "", " \t");
+    return std.ascii.eqlIgnoreCase(first, "https");
+}
+
+const Authority = struct {
+    host: []const u8,
+    port: ?u16,
+};
+
+fn parseAuthority(raw: []const u8) ?Authority {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len == 0) return null;
+    if (trimmed[0] == '[') {
+        const close_bracket = std.mem.indexOfScalar(u8, trimmed, ']') orelse return null;
+        const host = trimmed[0 .. close_bracket + 1];
+        const rest = trimmed[close_bracket + 1 ..];
+        if (rest.len == 0) return .{ .host = host, .port = null };
+        if (rest[0] != ':') return null;
+        const port = std.fmt.parseInt(u16, rest[1..], 10) catch return null;
+        return .{ .host = host, .port = port };
+    }
+    if (std.mem.indexOfScalar(u8, trimmed, ':')) |colon| {
+        const host = trimmed[0..colon];
+        if (host.len == 0) return null;
+        const port = std.fmt.parseInt(u16, trimmed[colon + 1 ..], 10) catch return null;
+        return .{ .host = host, .port = port };
+    }
+    return .{ .host = trimmed, .port = null };
+}
+
+fn checkCookieOrigin(req: *const HttpRequest) bool {
+    const origin_hdr = req.getHeader("Origin") orelse return true;
+    const host_hdr = req.getHeader("Host") orelse return false;
+
+    const origin = std.mem.trim(u8, origin_hdr, " \t");
+    var origin_default_port: u16 = 80;
+    var after_scheme: []const u8 = undefined;
+    if (std.ascii.startsWithIgnoreCase(origin, "http://")) {
+        origin_default_port = 80;
+        after_scheme = origin["http://".len..];
+    } else if (std.ascii.startsWithIgnoreCase(origin, "https://")) {
+        origin_default_port = 443;
+        after_scheme = origin["https://".len..];
+    } else {
+        return false;
+    }
+
+    const slash = std.mem.indexOfScalar(u8, after_scheme, '/') orelse after_scheme.len;
+    const origin_auth = parseAuthority(after_scheme[0..slash]) orelse return false;
+    const host_auth = parseAuthority(host_hdr) orelse return false;
+
+    if (!std.ascii.eqlIgnoreCase(origin_auth.host, host_auth.host)) return false;
+
+    const req_default_port: u16 = if (isForwardedHttps(req)) 443 else 80;
+    const origin_port = origin_auth.port orelse origin_default_port;
+    const host_port = host_auth.port orelse req_default_port;
+    return origin_port == host_port;
+}
+
+fn headerContainsToken(header_val: []const u8, token: []const u8) bool {
+    var it = std.mem.splitScalar(u8, header_val, ',');
+    while (it.next()) |part| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, part, " \t"), token)) return true;
+    }
+    return false;
+}
+
+fn computeWsAcceptKey(client_key: []const u8, out: *[28]u8) void {
+    var hasher = std.crypto.hash.Sha1.init(.{});
+    hasher.update(client_key);
+    hasher.update(ws_magic_guid);
+    var digest: [20]u8 = undefined;
+    hasher.final(&digest);
+    _ = std.base64.standard.Encoder.encode(out, &digest);
+}
+
+fn isPingMessage(obj: std.json.ObjectMap) bool {
+    if (obj.get("type")) |v| {
+        if (v == .string and std.mem.eql(u8, v.string, "ping")) return true;
+    }
+    if (obj.get("op")) |v| {
+        if (v == .string and std.mem.eql(u8, v.string, "ping")) return true;
+    }
+    return false;
+}
+
+fn urlDecodeAlloc(allocator: Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < input.len) {
+        if (input[i] == '%') {
+            if (i + 2 >= input.len) return error.InvalidEncoding;
+            const hi = hexNibble(input[i + 1]) orelse return error.InvalidEncoding;
+            const lo = hexNibble(input[i + 2]) orelse return error.InvalidEncoding;
+            const b = (hi << 4) | lo;
+            if (b == 0) return error.InvalidEncoding;
+            try out.append(allocator, b);
+            i += 3;
+        } else {
+            if (input[i] == 0) return error.InvalidEncoding;
+            try out.append(allocator, input[i]);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn hexNibble(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+fn extractPeerIp(storage: *const std.posix.sockaddr.storage) [16]u8 {
+    var ip: [16]u8 = std.mem.zeroes([16]u8);
+    if (storage.family == std.posix.AF.INET) {
+        const sin: *const std.posix.sockaddr.in = @ptrCast(@alignCast(storage));
+        ip[10] = 0xff;
+        ip[11] = 0xff;
+        @memcpy(ip[12..16], std.mem.asBytes(&sin.addr));
+    } else if (storage.family == std.posix.AF.INET6) {
+        const sin6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(storage));
+        ip = sin6.addr;
+    }
+    return ip;
+}
+
+fn setNonBlocking(fd: std.posix.fd_t) void {
+    const flags = std.c.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
+    if (flags >= 0) {
+        _ = std.c.fcntl(fd, std.posix.F.SETFL, flags | @as(c_int, @bitCast(std.posix.O{ .NONBLOCK = true })));
+    }
+}
+
+fn setCloseOnExec(fd: std.posix.fd_t) void {
+    const flags = std.c.fcntl(fd, std.posix.F.GETFD, @as(c_int, 0));
+    if (flags >= 0) {
+        _ = std.c.fcntl(fd, std.posix.F.SETFD, flags | std.posix.FD_CLOEXEC);
+    }
+}
+
+fn disableSigpipe(fd: std.posix.fd_t) void {
+    if (builtin.os.tag.isDarwin()) {
+        const enable: c_int = 1;
+        _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, &enable, @sizeOf(c_int));
+    }
+}
+
+const TestHttpResponse = struct {
+    status: u16,
+    headers_raw: []u8,
+    body: []u8,
+
+    fn deinit(self: TestHttpResponse, allocator: Allocator) void {
+        allocator.free(self.headers_raw);
+        allocator.free(self.body);
+    }
+
+    fn headerValue(self: *const TestHttpResponse, name: []const u8) ?[]const u8 {
+        var it = std.mem.splitSequence(u8, self.headers_raw, "\r\n");
+        _ = it.next();
+        while (it.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const k = std.mem.trim(u8, line[0..colon], " \t");
+            const v = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(k, name)) return v;
+        }
+        return null;
+    }
+};
+
+fn testConnectTcp(io: Io, port: u16) !std.Io.net.Stream {
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port);
+    return addr.connect(io, .{ .mode = .stream });
+}
+
+fn testWriteAllFd(fd: std.posix.fd_t, data: []const u8) !void {
+    var written: usize = 0;
+    while (written < data.len) {
+        const rc = std.c.send(fd, data[written..].ptr, data.len - written, std.posix.MSG.NOSIGNAL);
+        if (rc > 0) {
+            written += @intCast(rc);
+        } else if (rc < 0 and std.c.errno(rc) == .INTR) {
+            continue;
+        } else {
+            return error.WriteFailed;
+        }
+    }
+}
+
+fn testReadSomeFd(fd: std.posix.fd_t, out: []u8, timeout_ms: i32) !usize {
+    var pfd = [1]std.posix.pollfd{.{
+        .fd = fd,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    const ready = try std.posix.poll(&pfd, timeout_ms);
+    if (ready == 0) return error.TimedOut;
+    while (true) {
+        const rc = std.c.recv(fd, out.ptr, out.len, 0);
+        if (rc >= 0) return @intCast(rc);
+        if (std.c.errno(rc) == .INTR) continue;
+        return error.ReadFailed;
+    }
+}
+
+fn testHttpRequest(allocator: Allocator, io: Io, port: u16, raw_req: []const u8) !TestHttpResponse {
+    var stream = try testConnectTcp(io, port);
+    defer stream.close(io);
+    const fd = stream.socket.handle;
+    try testWriteAllFd(fd, raw_req);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    var tmp: [4096]u8 = undefined;
+    while (true) {
+        const n = testReadSomeFd(fd, &tmp, 5_000) catch |err| {
+            if (buf.items.len > 0) break;
+            return err;
+        };
+        if (n == 0) break;
+        try buf.appendSlice(allocator, tmp[0..n]);
+    }
+
+    const sep = std.mem.indexOf(u8, buf.items, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+    const headers_raw = try allocator.dupe(u8, buf.items[0..sep]);
+    errdefer allocator.free(headers_raw);
+    const body = try allocator.dupe(u8, buf.items[sep + 4 ..]);
+    errdefer allocator.free(body);
+
+    const first_crlf = std.mem.indexOf(u8, headers_raw, "\r\n") orelse headers_raw.len;
+    const status_line = headers_raw[0..first_crlf];
+    var parts = std.mem.splitScalar(u8, status_line, ' ');
+    _ = parts.next() orelse return error.InvalidHttpResponse;
+    const status_str = parts.next() orelse return error.InvalidHttpResponse;
+    const status = try std.fmt.parseInt(u16, status_str, 10);
+
+    return .{
+        .status = status,
+        .headers_raw = headers_raw,
+        .body = body,
+    };
+}
+
+const TestWsClient = struct {
+    allocator: Allocator,
+    io: Io,
+    stream: std.Io.net.Stream,
+    read_buf: std.ArrayList(u8) = .empty,
+
+    fn connect(allocator: Allocator, io: Io, port: u16, extra_headers: []const u8) !TestWsClient {
+        var stream = try testConnectTcp(io, port);
+        errdefer stream.close(io);
+
+        const key = "dGhlIHNhbXBsZSBub25jZQ==";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /ws HTTP/1.1\r\n" ++
+                "Host: 127.0.0.1:{d}\r\n" ++
+                "Upgrade: websocket\r\n" ++
+                "Connection: Upgrade\r\n" ++
+                "Sec-WebSocket-Key: {s}\r\n" ++
+                "Sec-WebSocket-Version: 13\r\n" ++
+                "{s}\r\n",
+            .{ port, key, extra_headers },
+        );
+        defer allocator.free(req);
+        try testWriteAllFd(stream.socket.handle, req);
+
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(allocator);
+        var tmp: [4096]u8 = undefined;
+        var sep_opt: ?usize = null;
+        while (sep_opt == null) {
+            const n = try testReadSomeFd(stream.socket.handle, &tmp, 5_000);
+            if (n == 0) return error.UnexpectedEof;
+            try buf.appendSlice(allocator, tmp[0..n]);
+            sep_opt = std.mem.indexOf(u8, buf.items, "\r\n\r\n");
+        }
+        const sep = sep_opt.?;
+        const hdrs = buf.items[0..sep];
+        if (!std.mem.startsWith(u8, hdrs, "HTTP/1.1 101 ")) return error.HandshakeRejected;
+        if (std.mem.indexOf(u8, hdrs, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == null) {
+            return error.InvalidWsAccept;
+        }
+
+        const rem = buf.items.len - (sep + 4);
+        if (rem > 0) {
+            std.mem.copyForwards(u8, buf.items[0..rem], buf.items[sep + 4 ..]);
+        }
+        buf.items.len = rem;
+
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .stream = stream,
+            .read_buf = buf,
+        };
+    }
+
+    fn close(self: *TestWsClient) void {
+        self.stream.close(self.io);
+        self.read_buf.deinit(self.allocator);
+    }
+
+    fn sendMaskedFrame(self: *TestWsClient, fin: bool, opcode: u8, payload: []const u8) !void {
+        var frame: std.ArrayList(u8) = .empty;
+        defer frame.deinit(self.allocator);
+        const mask = [4]u8{ 0x37, 0xfa, 0x21, 0x3d };
+        try frame.append(self.allocator, (if (fin) @as(u8, 0x80) else 0) | (opcode & 0x0f));
+        if (payload.len < 126) {
+            try frame.append(self.allocator, 0x80 | @as(u8, @intCast(payload.len)));
+        } else {
+            try frame.append(self.allocator, 0x80 | 126);
+            var len_bytes: [2]u8 = undefined;
+            std.mem.writeInt(u16, &len_bytes, @intCast(payload.len), .big);
+            try frame.appendSlice(self.allocator, &len_bytes);
+        }
+        try frame.appendSlice(self.allocator, &mask);
+        for (payload, 0..) |b, idx| {
+            try frame.append(self.allocator, b ^ mask[idx & 3]);
+        }
+        try testWriteAllFd(self.stream.socket.handle, frame.items);
+    }
+
+    fn sendText(self: *TestWsClient, text: []const u8) !void {
+        try self.sendMaskedFrame(true, 0x1, text);
+    }
+
+    const Frame = struct {
+        opcode: u8,
+        payload: []u8,
+
+        fn deinit(self: Frame, allocator: Allocator) void {
+            allocator.free(self.payload);
+        }
+    };
+
+    fn readFrame(self: *TestWsClient, timeout_ms: i32) !Frame {
+        var tmp: [4096]u8 = undefined;
+        while (true) {
+            if (self.read_buf.items.len >= 2) {
+                const b0 = self.read_buf.items[0];
+                const b1 = self.read_buf.items[1];
+                const opcode = b0 & 0x0f;
+                const len7: u64 = b1 & 0x7f;
+                var hdr_len: usize = 2;
+                var plen: u64 = len7;
+                var ready = true;
+                if (len7 == 126) {
+                    if (self.read_buf.items.len < 4) {
+                        ready = false;
+                    } else {
+                        plen = std.mem.readInt(u16, self.read_buf.items[2..4], .big);
+                        hdr_len = 4;
+                    }
+                } else if (len7 == 127) {
+                    if (self.read_buf.items.len < 10) {
+                        ready = false;
+                    } else {
+                        plen = std.mem.readInt(u64, self.read_buf.items[2..10], .big);
+                        hdr_len = 10;
+                    }
+                }
+                const total = hdr_len + @as(usize, @intCast(plen));
+                if (ready and self.read_buf.items.len >= total) {
+                    const copy = try self.allocator.dupe(u8, self.read_buf.items[hdr_len..total]);
+                    const rem = self.read_buf.items.len - total;
+                    if (rem > 0) {
+                        std.mem.copyForwards(u8, self.read_buf.items[0..rem], self.read_buf.items[total..]);
+                    }
+                    self.read_buf.items.len = rem;
+                    return .{ .opcode = opcode, .payload = copy };
+                }
+            }
+            const n = try testReadSomeFd(self.stream.socket.handle, &tmp, timeout_ms);
+            if (n == 0) return error.UnexpectedEof;
+            try self.read_buf.appendSlice(self.allocator, tmp[0..n]);
+        }
+    }
+
+    fn readUntilEventType(self: *TestWsClient, wanted_type: []const u8, max_frames: usize) ![]u8 {
+        var count: usize = 0;
+        while (count < max_frames) : (count += 1) {
+            const frame = try self.readFrame(5_000);
+            if (frame.opcode != 0x1) {
+                frame.deinit(self.allocator);
+                continue;
+            }
+            const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, frame.payload, .{}) catch {
+                frame.deinit(self.allocator);
+                continue;
+            };
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                if (parsed.value.object.get("type")) |tv| {
+                    if (tv == .string and std.mem.eql(u8, tv.string, wanted_type)) {
+                        return frame.payload;
+                    }
+                }
+            }
+            frame.deinit(self.allocator);
+        }
+        return error.EventNotReceived;
+    }
+};
+
+test "web token resolution persists 0600 hex token and daemon.json excludes token" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+
+    const tok1 = try resolveOrCreateToken(allocator, io, &env_map, null, dir_path);
+    defer allocator.free(tok1);
+    try std.testing.expectEqual(@as(usize, 64), tok1.len);
+
+    const token_path = try webTokenPathForDir(allocator, dir_path);
+    defer allocator.free(token_path);
+    const stat = try std.Io.Dir.statFile(tmp.dir, io, token_file_name, .{});
+    try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+
+    const tok2 = try resolveOrCreateToken(allocator, io, &env_map, null, dir_path);
+    defer allocator.free(tok2);
+    try std.testing.expectEqualStrings(tok1, tok2);
+
+    const cfg_tok = try resolveOrCreateToken(allocator, io, &env_map, "config-secret", dir_path);
+    defer allocator.free(cfg_tok);
+    try std.testing.expectEqualStrings("config-secret", cfg_tok);
+
+    try env_map.put("SIMPLEX_WEB_TOKEN", "env-secret");
+    const env_tok = try resolveOrCreateToken(allocator, io, &env_map, "config-secret", dir_path);
+    defer allocator.free(env_tok);
+    try std.testing.expectEqualStrings("env-secret", env_tok);
+
+    try writeDaemonJson(allocator, io, dir_path, 1234, 5678, "/tmp/control.sock", "http://127.0.0.1:8420");
+    const daemon_path = try daemonJsonPathForDir(allocator, dir_path);
+    defer allocator.free(daemon_path);
+    const raw_daemon = try readFileAbsoluteAlloc(allocator, io, daemon_path, 4096);
+    defer allocator.free(raw_daemon);
+    try std.testing.expect(std.mem.indexOf(u8, raw_daemon, "http://127.0.0.1:8420") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw_daemon, tok1) == null);
+
+    const read_url = (try readDaemonWebUrl(allocator, io, dir_path)).?;
+    defer allocator.free(read_url);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8420", read_url);
+
+    const pairing = try formatPairingUrl(allocator, read_url, tok1);
+    defer allocator.free(pairing);
+    const expected_prefix = "http://127.0.0.1:8420/#token=";
+    try std.testing.expect(std.mem.startsWith(u8, pairing, expected_prefix));
+    try std.testing.expectEqualStrings(tok1, pairing[expected_prefix.len..]);
+}
+
+test "web server serves public PWA shell assets with strict security headers and enforces auth and CSWSH" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    const ctrl = runner.controlServer().?;
+    const token = "test-secret-token-0123456789abcdef";
+    const web = try WebServer.start(allocator, io, ctrl, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer web.stop();
+    const port = web.boundPort();
+    try std.testing.expect(port > 0);
+
+    const assets = [_]struct { path: []const u8, mime: []const u8 }{
+        .{ .path = "/", .mime = "text/html; charset=utf-8" },
+        .{ .path = "/app.css", .mime = "text/css; charset=utf-8" },
+        .{ .path = "/app.js", .mime = "application/javascript; charset=utf-8" },
+        .{ .path = "/manifest.webmanifest", .mime = "application/manifest+json" },
+        .{ .path = "/sw.js", .mime = "application/javascript; charset=utf-8" },
+        .{ .path = "/icon.svg", .mime = "image/svg+xml" },
+    };
+    for (assets) |asset| {
+        const req = try std.fmt.allocPrint(allocator, "GET {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{ asset.path, port });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings(asset.mime, resp.headerValue("Content-Type").?);
+        try std.testing.expectEqualStrings("nosniff", resp.headerValue("X-Content-Type-Options").?);
+        try std.testing.expectEqualStrings("no-referrer", resp.headerValue("Referrer-Policy").?);
+        try std.testing.expectEqualStrings("DENY", resp.headerValue("X-Frame-Options").?);
+        try std.testing.expect(std.mem.indexOf(u8, resp.headerValue("Content-Security-Policy").?, "default-src 'self'") != null);
+        try std.testing.expect(resp.body.len > 0);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port});
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /api/snapshot?token={s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{ token, port });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+    {
+        const body = "{\"id\":\"dlg_1\",\"answer\":\"yes\"}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/approve HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, body.len, body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            .{port},
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer wrong-token\r\n\r\n",
+            .{port},
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+    {
+        const wrong_body = "{\"token\":\"wrong-token\"}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/auth HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, wrong_body.len, wrong_body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+
+    {
+        const login_body = try std.fmt.allocPrint(allocator, "{{\"token\":\"{s}\"}}", .{token});
+        defer allocator.free(login_body);
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/auth HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, login_body.len, login_body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const set_cookie = resp.headerValue("Set-Cookie").?;
+        try std.testing.expect(std.mem.indexOf(u8, set_cookie, "simplex_session=") != null);
+        try std.testing.expect(std.mem.indexOf(u8, set_cookie, "HttpOnly") != null);
+        try std.testing.expect(std.mem.indexOf(u8, set_cookie, "SameSite=Strict") != null);
+        try std.testing.expect(std.mem.indexOf(u8, set_cookie, "Secure") != null);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nCookie: simplex_session={s}\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), resp.status);
+    }
+
+    {
+        const body = "{\"id\":\"dlg_1\",\"answer\":\"yes\"}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/approve HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nCookie: simplex_session={s}\r\nOrigin: http://evil.example:9999\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, body.len, body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), resp.status);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/logout HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nCookie: simplex_session={s}\r\nOrigin: http://127.0.0.1:{d}\r\nContent-Length: 0\r\n\r\n",
+            .{ port, token, port },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.headerValue("Set-Cookie").?, "Max-Age=0") != null);
+    }
+
+    {
+        const bad_body = "{\"token\":\"wrong-brute\"}";
+        var hit_rate_limit = false;
+        var attempt: usize = 0;
+        while (attempt < 8) : (attempt += 1) {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "POST /api/auth HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+                .{ port, bad_body.len, bad_body },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            if (resp.status == 429) {
+                hit_rate_limit = true;
+                try std.testing.expect(resp.headerValue("Retry-After") != null);
+                break;
+            }
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+        }
+        try std.testing.expect(hit_rate_limit);
+    }
+}
+
+test "web server mirrors SurfaceHub events over WS and enforces approval guards end-to-end" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    const SubmitRecorder = struct {
+        called: std.atomic.Value(bool) = .init(false),
+        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.called.store(true, .release);
+            return true;
+        }
+    };
+    var recorder = SubmitRecorder{};
+    const ctrl = runner.controlServer().?;
+    ctrl.setCallbacks(.{
+        .ctx = &recorder,
+        .on_submit = SubmitRecorder.onSubmit,
+    });
+
+    const job = try runner.store.createJob(.{
+        .title = "Deploy staging",
+        .goal = "Check staging migration",
+        .next_action = "Confirm rollout",
+        .isolation = .readonly,
+    });
+    defer job.deinit(allocator);
+    const claimed = (try runner.store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    try std.testing.expectEqual(store_mod.StepApplyResult.applied, try runner.store.applyStepOutcome(claimed.id, claimed.rev, .{
+        .question_with_choices = .{
+            .text = "Approve staging rollout?",
+            .choices = &.{ "Proceed", "Hold" },
+        },
+    }));
+
+    const cancel_job = try runner.store.createJob(.{
+        .title = "Background scan",
+        .goal = "Scan logs",
+        .next_action = "Summarize",
+        .isolation = .readonly,
+    });
+    defer cancel_job.deinit(allocator);
+
+    const token = "e2e-bridge-token-fedcba9876543210";
+    const web = try WebServer.start(allocator, io, ctrl, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer web.stop();
+    const port = web.boundPort();
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, web.webUrl()) != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, token) == null);
+    }
+
+    var guard_rev: u64 = 0;
+    var guard_dseq: usize = 0;
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/delegations/{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ job.id, port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings(job.id, obj.get("id").?.string);
+        try std.testing.expectEqualStrings("needs_you", obj.get("state").?.string);
+        const guard = obj.get("guard").?.object;
+        guard_rev = @intCast(guard.get("rev").?.integer);
+        guard_dseq = @intCast(guard.get("decision_seq").?.integer);
+        try std.testing.expect(guard_dseq > 0);
+        const question = obj.get("question").?.object;
+        try std.testing.expectEqualStrings("Approve staging rollout?", question.get("prompt").?.string);
+        try std.testing.expectEqual(@as(usize, 2), question.get("choices").?.array.items.len);
+    }
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/delegations/dlg_999999 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 404), resp.status);
+    }
+
+    const bearer_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}\r\n", .{token});
+    defer allocator.free(bearer_hdr);
+    var ws_bearer = try TestWsClient.connect(allocator, io, port, bearer_hdr);
+    defer ws_bearer.close();
+
+    const snap1 = try ws_bearer.readUntilEventType("snapshot", 4);
+    defer allocator.free(snap1);
+    try std.testing.expect(std.mem.indexOf(u8, snap1, "\"Deploy staging\"") != null);
+
+    const login_body = try std.fmt.allocPrint(allocator, "{{\"token\":\"{s}\"}}", .{token});
+    defer allocator.free(login_body);
+    const login_req = try std.fmt.allocPrint(
+        allocator,
+        "POST /api/auth HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ port, login_body.len, login_body },
+    );
+    defer allocator.free(login_req);
+    const login_resp = try testHttpRequest(allocator, io, port, login_req);
+    defer login_resp.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 200), login_resp.status);
+    const cookie_hdr_val = login_resp.headerValue("Set-Cookie").?;
+    const semi = std.mem.indexOfScalar(u8, cookie_hdr_val, ';') orelse cookie_hdr_val.len;
+    const cookie_pair = cookie_hdr_val[0..semi];
+
+    const cookie_ws_hdr = try std.fmt.allocPrint(
+        allocator,
+        "Cookie: {s}\r\nOrigin: http://127.0.0.1:{d}\r\n",
+        .{ cookie_pair, port },
+    );
+    defer allocator.free(cookie_ws_hdr);
+    var ws_cookie = try TestWsClient.connect(allocator, io, port, cookie_ws_hdr);
+    defer ws_cookie.close();
+
+    const snap2 = try ws_cookie.readUntilEventType("snapshot", 4);
+    defer allocator.free(snap2);
+    try std.testing.expect(std.mem.indexOf(u8, snap2, "\"Deploy staging\"") != null);
+
+    try ws_bearer.sendMaskedFrame(false, 0x1, "{\"type\":");
+    try ws_bearer.sendMaskedFrame(true, 0x0, "\"ping\"}");
+    const pong_msg = try ws_bearer.readUntilEventType("pong", 4);
+    defer allocator.free(pong_msg);
+
+    const hub = ctrl.surfaceHub();
+    _ = try hub.appendEntry("assistant", "Hello over WebSocket");
+    const entry_ev = try ws_cookie.readUntilEventType("entry_append", 6);
+    defer allocator.free(entry_ev);
+    try std.testing.expect(std.mem.indexOf(u8, entry_ev, "Hello over WebSocket") != null);
+
+    try hub.publishStreamDelta(.text, "live delta chunk", false);
+    const delta_ev = try ws_cookie.readUntilEventType("stream_delta", 6);
+    defer allocator.free(delta_ev);
+    try std.testing.expect(std.mem.indexOf(u8, delta_ev, "live delta chunk") != null);
+
+    try ws_bearer.sendText("{\"op\":\"draft_update\",\"text\":\"remote draft\",\"cursor\":12,\"base_rev\":0}");
+    const draft_ev = try ws_cookie.readUntilEventType("draft_update", 6);
+    defer allocator.free(draft_ev);
+    try std.testing.expect(std.mem.indexOf(u8, draft_ev, "remote draft") != null);
+
+    try ws_bearer.sendText("{\"op\":\"submit\",\"text\":\"Check build status\",\"submission_id\":\"sub-web-42\"}");
+    const ack_ev = try ws_bearer.readUntilEventType("submit_ack", 8);
+    defer allocator.free(ack_ev);
+    try std.testing.expect(std.mem.indexOf(u8, ack_ev, "sub-web-42") != null);
+    try std.testing.expect(recorder.called.load(.acquire));
+
+    {
+        const bad_rev_body = try std.fmt.allocPrint(
+            allocator,
+            "{{\"id\":\"{s}\",\"answer\":\"Proceed\",\"rev\":{d},\"decision_seq\":{d}}}",
+            .{ job.id, guard_rev + 99, guard_dseq },
+        );
+        defer allocator.free(bad_rev_body);
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/approve HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, bad_rev_body.len, bad_rev_body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 409), resp.status);
+    }
+    {
+        const bad_dseq_body = try std.fmt.allocPrint(
+            allocator,
+            "{{\"id\":\"{s}\",\"answer\":\"Proceed\",\"rev\":{d},\"decision_seq\":{d}}}",
+            .{ job.id, guard_rev, guard_dseq + 5 },
+        );
+        defer allocator.free(bad_dseq_body);
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/approve HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, bad_dseq_body.len, bad_dseq_body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 409), resp.status);
+    }
+
+    const approve_ws = try std.fmt.allocPrint(
+        allocator,
+        "{{\"op\":\"approve\",\"id\":\"{s}\",\"answer\":\"Proceed\",\"rev\":{d},\"decision_seq\":{d}}}",
+        .{ job.id, guard_rev, guard_dseq },
+    );
+    defer allocator.free(approve_ws);
+    try ws_cookie.sendText(approve_ws);
+
+    const work_ev = try ws_bearer.readUntilEventType("work_update", 10);
+    defer allocator.free(work_ev);
+    try std.testing.expect(std.mem.indexOf(u8, work_ev, "\"needs_you\":0") != null);
+
+    const updated_tr = (try runner.store.snapshotTranscript(job.id)).?;
+    defer updated_tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.queued, updated_tr.state);
+    try std.testing.expectEqual(guard_rev + 1, updated_tr.rev);
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/delegations/{s}/cancel HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Length: 0\r\n\r\n",
+            .{ cancel_job.id, port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const canceled_tr = (try runner.store.snapshotTranscript(cancel_job.id)).?;
+        defer canceled_tr.deinit(allocator);
+        try std.testing.expectEqual(store_mod.JobState.failed, canceled_tr.state);
+    }
+}

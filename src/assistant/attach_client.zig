@@ -70,6 +70,9 @@ pub const SpawnDaemonOptions = struct {
     model_arg: ?[]const u8 = null,
     effort_arg: ?[]const u8 = null,
     region_arg: ?[]const u8 = null,
+    web: bool = false,
+    web_bind: ?[]const u8 = null,
+    web_port: ?u16 = null,
     wait_timeout_ms: i64 = default_spawn_wait_ms,
 };
 
@@ -1463,6 +1466,7 @@ pub fn spawnDetachedDaemon(allocator: Allocator, io: Io, opts: SpawnDaemonOption
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
     var max_workers_buf: [32]u8 = undefined;
+    var web_port_buf: [16]u8 = undefined;
 
     try argv.appendSlice(allocator, &.{ opts.executable, "assistant", "daemon", "--assistant-dir", opts.assistant_dir_path });
     if (opts.max_workers) |mw| {
@@ -1477,6 +1481,16 @@ pub fn spawnDetachedDaemon(allocator: Allocator, io: Io, opts: SpawnDaemonOption
     }
     if (opts.region_arg) |region| {
         try argv.appendSlice(allocator, &.{ "--region", region });
+    }
+    if (opts.web) {
+        try argv.append(allocator, "--web");
+    }
+    if (opts.web_bind) |bind| {
+        try argv.appendSlice(allocator, &.{ "--web-bind", bind });
+    }
+    if (opts.web_port) |port| {
+        const port_str = std.fmt.bufPrint(&web_port_buf, "{d}", .{port}) catch unreachable;
+        try argv.appendSlice(allocator, &.{ "--web-port", port_str });
     }
 
     _ = try std.process.spawn(io, .{

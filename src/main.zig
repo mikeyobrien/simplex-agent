@@ -44,6 +44,7 @@ const assistant_control_socket_mod = @import("assistant/control_socket.zig");
 const assistant_runner_mod = @import("assistant/runner.zig");
 const daemon_engine_mod = @import("assistant/daemon_engine.zig");
 const daemon_hub_mod = @import("assistant/daemon_hub.zig");
+const web_server_mod = @import("assistant/web_server.zig");
 const assistant_store_mod = @import("assistant/store.zig");
 const places_mod = @import("assistant/places.zig");
 const provider_mod = @import("providers/provider.zig");
@@ -2479,6 +2480,97 @@ fn writeAssistantControlClientError(
     return 1;
 }
 
+fn runAssistantWebUrlCommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    global_dir: ?[]const u8,
+    assistant_dir_path: []const u8,
+    socket_path: []const u8,
+    json_output: bool,
+) !u8 {
+    var web_url = web_server_mod.readDaemonWebUrl(allocator, io, assistant_dir_path) catch null;
+    if (web_url == null) {
+        if (assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{ .op = "status" })) |status_resp| {
+            defer allocator.free(status_resp);
+            if (std.json.parseFromSlice(std.json.Value, allocator, status_resp, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    if (parsed.value.object.get("web_url")) |v| {
+                        if (v == .string and v.string.len > 0) {
+                            web_url = try allocator.dupe(u8, v.string);
+                        }
+                    }
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+    defer if (web_url) |u| allocator.free(u);
+
+    const bound_url = web_url orelse {
+        return writeAssistantControlClientError(
+            allocator,
+            io,
+            json_output,
+            "web_disabled",
+            "Assistant web bridge is not enabled or daemon is not running. Start with --web or enable assistant.web in global config.",
+        );
+    };
+
+    const loaded_config = config_mod.load(allocator, io, .{ .global_dir = global_dir }) catch config_mod.LoadedConfig{};
+    defer loaded_config.deinit(allocator);
+    const config_token = loaded_config.assistantWeb().token;
+
+    const token_opt = try web_server_mod.resolveExistingToken(
+        allocator,
+        io,
+        environ_map,
+        config_token,
+        assistant_dir_path,
+    );
+    defer if (token_opt) |t| {
+        std.crypto.secureZero(u8, t);
+        allocator.free(t);
+    };
+    const token = token_opt orelse {
+        return writeAssistantControlClientError(
+            allocator,
+            io,
+            json_output,
+            "missing_token",
+            "Assistant web token was not found in SIMPLEX_WEB_TOKEN, global config, or web.token.",
+        );
+    };
+
+    const pairing_url = try web_server_mod.formatPairingUrl(allocator, bound_url, token);
+    defer {
+        std.crypto.secureZero(u8, pairing_url);
+        allocator.free(pairing_url);
+    }
+
+    if (json_output) {
+        const line = try stdio_rpc_mod.encodeJsonLine(allocator, .{
+            .ok = true,
+            .op = "web-url",
+            .web_url = bound_url,
+            .pairing_url = pairing_url,
+        });
+        defer {
+            std.crypto.secureZero(u8, line);
+            allocator.free(line);
+        }
+        try cli_mod.writeStdout(io, line);
+    } else {
+        const line = try std.fmt.allocPrint(allocator, "{s}\n", .{pairing_url});
+        defer {
+            std.crypto.secureZero(u8, line);
+            allocator.free(line);
+        }
+        try cli_mod.writeStdout(io, line);
+    }
+    return 0;
+}
+
 fn runAssistantControlCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2513,6 +2605,10 @@ fn runAssistantControlCommand(
     const socket_path = try assistant_control_socket_mod.socketPathForDir(allocator, assistant_dir_path);
     defer allocator.free(socket_path);
 
+    if (flags.action == .web_url) {
+        return runAssistantWebUrlCommand(allocator, io, environ_map, global_dir, assistant_dir_path, socket_path, flags.json);
+    }
+
     const response = (switch (flags.action) {
         .status => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
             .op = "status",
@@ -2540,7 +2636,7 @@ fn runAssistantControlCommand(
         .stop => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
             .op = "shutdown",
         }),
-        .help => unreachable,
+        .web_url, .help => unreachable,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.AssistantUnavailable => {
@@ -3062,10 +3158,67 @@ fn runAssistantDaemonCommand(
     defer signals.restore();
 
     const sock_path = runner.controlSocketPath() orelse "";
+    const configured_web = loaded_config.assistantWeb();
+    const web_enabled = flags.web or configured_web.enabled;
+    const web_bind = flags.web_bind orelse configured_web.bind;
+    const web_port = flags.web_port orelse configured_web.port;
+
+    var web_server: ?*web_server_mod.WebServer = null;
+    defer {
+        if (web_server) |ws| {
+            web_server = null;
+            ws.stop();
+        }
+        web_server_mod.removeDaemonJson(allocator, io, assistant_dir_path);
+    }
+
+    if (web_enabled) {
+        const ctrl_srv = runner.controlServer() orelse return error.AssistantUnavailable;
+        const resolved_token = try web_server_mod.resolveOrCreateToken(
+            allocator,
+            io,
+            environ_map,
+            configured_web.token,
+            assistant_dir_path,
+        );
+        defer {
+            std.crypto.secureZero(u8, resolved_token);
+            allocator.free(resolved_token);
+        }
+        web_server = try web_server_mod.WebServer.start(allocator, io, ctrl_srv, .{
+            .bind = web_bind,
+            .port = web_port,
+            .token = resolved_token,
+        });
+    }
+
+    const daemon_info = if (runner.surfaceHub()) |hub| hub.daemonInfo() else daemon_hub_mod.DaemonInfo{
+        .pid = @intCast(std.c.getpid()),
+        .epoch = 0,
+    };
+    const bound_web_url: ?[]const u8 = if (web_server) |ws| ws.webUrl() else null;
+    web_server_mod.writeDaemonJson(
+        allocator,
+        io,
+        assistant_dir_path,
+        daemon_info.pid,
+        daemon_info.epoch,
+        sock_path,
+        bound_web_url,
+    ) catch {};
+
     try printStderr(io, "Simplex Assistant daemon listening on {s} (pid {d})\n", .{ sock_path, std.c.getpid() });
+    if (bound_web_url) |url| {
+        try printStderr(io, "Simplex Assistant web bridge listening on {s}\n", .{url});
+    }
 
     try engine.run();
 
+    if (web_server) |ws| {
+        web_server = null;
+        ws.stop();
+    }
+    web_server_mod.removeDaemonJson(allocator, io, assistant_dir_path);
     runner.stopControlSocket();
     if (runner.shutdownForExit(1500)) {
         runner.store.closeCleanly();
@@ -4181,6 +4334,9 @@ fn runAttachedAssistantTui(
                 .level => |lvl| lvl.name(),
             } else null,
             .region_arg = chat_flags.region,
+            .web = chat_flags.web,
+            .web_bind = chat_flags.web_bind,
+            .web_port = chat_flags.web_port,
         }) catch |err| {
             try printStderr(io, "Could not connect to or start Assistant daemon at {s}: {s}\n", .{ sock_path, @errorName(err) });
             return 1;
@@ -6524,6 +6680,7 @@ test {
     std.testing.refAllDecls(assistant_e2e_mod);
     std.testing.refAllDecls(assistant_runner_mod);
     std.testing.refAllDecls(daemon_engine_mod);
+    std.testing.refAllDecls(web_server_mod);
     std.testing.refAllDecls(attach_client_mod);
     std.testing.refAllDecls(assistant_store_mod);
     std.testing.refAllDecls(provider_mod);

@@ -2885,14 +2885,18 @@ pub const Store = struct {
     }
 
     pub fn answerAtRevision(self: *Store, id_or_handle: []const u8, expected_rev: ?u64, raw_answer: []const u8) !SteerReceipt {
-        return self.answerLockedPath(id_or_handle, expected_rev, null, raw_answer);
+        return self.answerLockedPath(id_or_handle, expected_rev, null, null, raw_answer);
+    }
+
+    pub fn answerAtGuard(self: *Store, id_or_handle: []const u8, expected_rev: ?u64, expected_decision_seq: ?usize, raw_answer: []const u8) !SteerReceipt {
+        return self.answerLockedPath(id_or_handle, expected_rev, expected_decision_seq, null, raw_answer);
     }
 
     pub fn answerDecision(self: *Store, id: []const u8, guard: WorkGuard, raw_answer: []const u8) !SteerReceipt {
-        return self.answerLockedPath(id, guard.rev, guard, raw_answer);
+        return self.answerLockedPath(id, guard.rev, null, guard, raw_answer);
     }
 
-    fn answerLockedPath(self: *Store, id_or_handle: []const u8, expected_rev: ?u64, guard: ?WorkGuard, raw_answer: []const u8) !SteerReceipt {
+    fn answerLockedPath(self: *Store, id_or_handle: []const u8, expected_rev: ?u64, expected_decision_seq: ?usize, guard: ?WorkGuard, raw_answer: []const u8) !SteerReceipt {
         if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -2905,6 +2909,7 @@ pub const Store = struct {
         }
         if (j.state != .needs_you or j.cap_blocker != null or j.overdue_ms != null) return error.NoPendingDecision;
         if (expected_rev) |rev| if (j.rev != rev) return error.NoPendingDecision;
+        if (expected_decision_seq) |dseq| if (workGuard(j).decision_seq != dseq) return error.StaleRevision;
 
         const clean = try sanitizePublicText(self.allocator, raw_answer);
         defer self.allocator.free(clean);

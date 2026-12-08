@@ -30,7 +30,8 @@ const cli_help_text =
     \\  simplex-agent assistant trigger --goal <text> [--title <t>] [--space <slug>] [--source <name>] [--payload <text>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
-    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>]
+    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [--web] [--web-bind <addr>] [--web-port <port>]
+    \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant stop [--assistant-dir <dir>] [--json]
     \\  simplex-agent wake --due [--assistant-dir <dir>]
     \\  simplex-agent wake install-timer [--assistant-dir <dir>] [--interval <seconds>] [--unit-dir <dir>]
@@ -278,6 +279,9 @@ pub const ChatFlags = struct {
     max_steps: ?usize = null,
     max_workers: ?usize = null,
     assistant_dir: ?[]const u8 = null,
+    web: bool = false,
+    web_bind: ?[]const u8 = null,
+    web_port: ?u16 = null,
 };
 
 pub const EffectiveOptions = struct {
@@ -336,7 +340,7 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
         if (parseAuthSubcommand(args[2], args[3..])) |auth_cmd| return auth_cmd;
     }
     if (parseChatFlags(args[1..])) |flags| {
-        if (flags.assistant_dir == null) return .chat;
+        if (flags.assistant_dir == null and !flags.web and flags.web_bind == null and flags.web_port == null) return .chat;
     }
     return if (hasInvalidMaxWorkersFlag(args[1..])) .invalid_max_workers else .help;
 }
@@ -370,12 +374,13 @@ fn isAssistantControlSubcommand(sub: []const u8) bool {
         std.mem.eql(u8, sub, "trigger") or
         std.mem.eql(u8, sub, "approve") or
         std.mem.eql(u8, sub, "cancel") or
-        std.mem.eql(u8, sub, "stop");
+        std.mem.eql(u8, sub, "stop") or
+        std.mem.eql(u8, sub, "web-url");
 }
 
 pub const assistant_daemon_usage =
     \\Usage:
-    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [-m|--model <provider/model>] [--effort <level>] [--region <region>]
+    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [-m|--model <provider/model>] [--effort <level>] [--region <region>] [--web] [--web-bind <addr>] [--web-port <port>]
     \\
 ;
 
@@ -386,6 +391,9 @@ pub const AssistantDaemonFlags = struct {
     model: ?[]const u8 = null,
     effort: ?EffortFlag = null,
     region: ?[]const u8 = null,
+    web: bool = false,
+    web_bind: ?[]const u8 = null,
+    web_port: ?u16 = null,
 };
 
 pub fn parseAssistantDaemonFlags(args: []const [:0]const u8) ?AssistantDaemonFlags {
@@ -416,6 +424,15 @@ pub fn parseAssistantDaemonFlags(args: []const [:0]const u8) ?AssistantDaemonFla
         } else if (consumeFlagValue(args, &i, "--region")) |raw| {
             if (flags.region != null or std.mem.trim(u8, raw, " \t\r\n").len == 0) return null;
             flags.region = raw;
+        } else if (std.mem.eql(u8, arg, "--web")) {
+            flags.web = true;
+        } else if (consumeFlagValue(args, &i, "--web-bind")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (flags.web_bind != null or trimmed.len == 0) return null;
+            flags.web_bind = trimmed;
+        } else if (consumeFlagValue(args, &i, "--web-port")) |raw| {
+            if (flags.web_port != null) return null;
+            flags.web_port = std.fmt.parseInt(u16, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return null;
         } else {
             return null;
         }
@@ -429,12 +446,13 @@ pub const assistant_control_usage =
     \\  simplex-agent assistant trigger --goal <text> [--title <t>] [--space <slug>] [--place <slug>] [--cwd <path>] [--source <name>] [--payload <text>] [--isolation <readonly|worktree>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant stop [--assistant-dir <dir>] [--json]
     \\
 ;
 
 pub const AssistantControlFlags = struct {
-    action: enum { status, trigger, approve, cancel, stop, help },
+    action: enum { status, trigger, approve, cancel, stop, web_url, help },
     assistant_dir: ?[]const u8 = null,
     json: bool = false,
     goal: ?[]const u8 = null,
@@ -460,6 +478,7 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         .{ "approve", .approve },
         .{ "cancel", .cancel },
         .{ "stop", .stop },
+        .{ "web-url", .web_url },
     }).get(args[0]) orelse return null;
 
     var flags: AssistantControlFlags = .{ .action = action };
@@ -520,7 +539,7 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
     }
 
     switch (flags.action) {
-        .status, .stop, .help => {},
+        .status, .stop, .web_url, .help => {},
         .trigger => if (flags.goal == null) return null,
         .approve => if (flags.id == null or flags.answer == null) return null,
         .cancel => if (flags.id == null) return null,
@@ -718,6 +737,20 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
         if (consumeFlagValue(args, &i, "--assistant-dir")) |raw| {
             if (!validDirectoryFlag(raw)) return null;
             flags.assistant_dir = raw;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--web")) {
+            flags.web = true;
+            continue;
+        }
+        if (consumeFlagValue(args, &i, "--web-bind")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0) return null;
+            flags.web_bind = trimmed;
+            continue;
+        }
+        if (consumeFlagValue(args, &i, "--web-port")) |raw| {
+            flags.web_port = std.fmt.parseInt(u16, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return null;
             continue;
         }
         switch (parseThinkingFlag(args[i])) {
@@ -2474,4 +2507,30 @@ test "hooks CLI list, test, and log inspect configured hooks, warn on ignored wo
         try std.testing.expectEqual(@as(usize, 1), events.len);
         try std.testing.expectEqualStrings("before_mcp", events[0].object.get("trigger").?.string);
     }
+}
+
+test "assistant web flags parse on assistant and daemon commands and assistant web-url routes to control" {
+    const asst_args = [_][:0]const u8{ "simplex-agent", "assistant", "--web", "--web-bind", "100.64.0.5", "--web-port", "0" };
+    try std.testing.expectEqual(CliCommand.assistant, parseCliCommand(&asst_args));
+    const chat_flags = parseChatFlags(asst_args[2..]).?;
+    try std.testing.expect(chat_flags.web);
+    try std.testing.expectEqualStrings("100.64.0.5", chat_flags.web_bind.?);
+    try std.testing.expectEqual(@as(u16, 0), chat_flags.web_port.?);
+
+    const daemon_args = [_][:0]const u8{ "simplex-agent", "assistant", "daemon", "--web", "--web-bind=0.0.0.0", "--web-port=8420" };
+    try std.testing.expectEqual(CliCommand.assistant_daemon, parseCliCommand(&daemon_args));
+    const daemon_flags = parseAssistantDaemonFlags(daemon_args[3..]).?;
+    try std.testing.expect(daemon_flags.web);
+    try std.testing.expectEqualStrings("0.0.0.0", daemon_flags.web_bind.?);
+    try std.testing.expectEqual(@as(u16, 8420), daemon_flags.web_port.?);
+
+    const web_url_args = [_][:0]const u8{ "simplex-agent", "assistant", "web-url", "--assistant-dir", "/tmp/a", "--json" };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&web_url_args));
+    const ctrl_flags = parseAssistantControlFlags(web_url_args[2..]).?;
+    try std.testing.expectEqual(@as(@FieldType(AssistantControlFlags, "action"), .web_url), ctrl_flags.action);
+    try std.testing.expect(ctrl_flags.json);
+    try std.testing.expectEqualStrings("/tmp/a", ctrl_flags.assistant_dir.?);
+
+    const plain_web = [_][:0]const u8{ "simplex-agent", "--web" };
+    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&plain_web));
 }

@@ -1239,6 +1239,12 @@ pub const RawConfig = struct {
         workspace: ?[]const u8 = null,
         container_profiles: ?[]const ContainerProfile = null,
         remote_profiles: ?[]const RemoteProfile = null,
+        web: ?struct {
+            enabled: ?bool = null,
+            bind: ?[]const u8 = null,
+            port: ?u16 = null,
+            token: ?[]const u8 = null,
+        } = null,
     } = null,
     rex: ?struct {
         enabled: ?bool = null,
@@ -1247,6 +1253,13 @@ pub const RawConfig = struct {
             line_style: ?[]const u8 = null,
         } = null,
     } = null,
+};
+
+pub const AssistantWebConfig = struct {
+    enabled: bool = false,
+    bind: []const u8 = "127.0.0.1",
+    port: u16 = 8420,
+    token: ?[]const u8 = null,
 };
 
 pub const LoadedConfig = struct {
@@ -1261,6 +1274,10 @@ pub const LoadedConfig = struct {
     region: ?[]u8 = null,
     api_key: ?[]u8 = null,
     assistant_workspace: ?[]u8 = null,
+    assistant_web_enabled: ?bool = null,
+    assistant_web_bind: ?[]u8 = null,
+    assistant_web_port: ?u16 = null,
+    assistant_web_token: ?[]u8 = null,
     max_workers: ?usize = null,
     provider_profiles: []const ProviderProfile = &.{},
     provider_storage: ?std.heap.ArenaAllocator = null,
@@ -1290,12 +1307,23 @@ pub const LoadedConfig = struct {
         return null;
     }
 
+    pub fn assistantWeb(self: *const LoadedConfig) AssistantWebConfig {
+        return .{
+            .enabled = self.assistant_web_enabled orelse false,
+            .bind = self.assistant_web_bind orelse "127.0.0.1",
+            .port = self.assistant_web_port orelse 8420,
+            .token = self.assistant_web_token,
+        };
+    }
+
     pub fn deinit(self: LoadedConfig, allocator: std.mem.Allocator) void {
         if (self.model) |v| allocator.free(v);
         if (self.base_url) |v| allocator.free(v);
         if (self.region) |v| allocator.free(v);
         if (self.api_key) |v| allocator.free(v);
         if (self.assistant_workspace) |v| allocator.free(v);
+        if (self.assistant_web_bind) |v| allocator.free(v);
+        if (self.assistant_web_token) |v| allocator.free(v);
         if (self.rex_editor_line_style) |v| allocator.free(v);
         if (self.provider_storage) |storage| {
             var owned = storage;
@@ -1652,10 +1680,16 @@ fn writeConfigFile(
         .remotes = if (cfg.remotes.len != 0) .{ .entries = cfg.remotes } else null,
         .hooks = if (!cfg.hooks.isEmpty()) cfg.hooks else null,
         .max_workers = if (cfg.max_workers) |count| .{ .count = count } else null,
-        .assistant = if (cfg.assistant_workspace != null or cfg.container_profiles.len != 0 or cfg.remote_profiles.len != 0) .{
+        .assistant = if (cfg.assistant_workspace != null or cfg.container_profiles.len != 0 or cfg.remote_profiles.len != 0 or cfg.assistant_web_enabled != null or cfg.assistant_web_bind != null or cfg.assistant_web_port != null or cfg.assistant_web_token != null) .{
             .workspace = cfg.assistant_workspace,
             .container_profiles = if (cfg.container_profiles.len != 0) cfg.container_profiles else null,
             .remote_profiles = if (cfg.remote_profiles.len != 0) cfg.remote_profiles else null,
+            .web = if (cfg.assistant_web_enabled != null or cfg.assistant_web_bind != null or cfg.assistant_web_port != null or cfg.assistant_web_token != null) .{
+                .enabled = cfg.assistant_web_enabled,
+                .bind = cfg.assistant_web_bind,
+                .port = cfg.assistant_web_port,
+                .token = cfg.assistant_web_token,
+            } else null,
         } else null,
         .rex = if (cfg.rex_enabled != null or cfg.rex_editor_argv.len != 0 or cfg.rex_editor_line_style != null) .{
             .enabled = cfg.rex_enabled,
@@ -1701,25 +1735,39 @@ fn mergeLayer(
     }
     if (src.assistant) |assistant| {
         if (assistant.workspace) |path| try replaceOwned(allocator, &dst.assistant_workspace, path);
-        var storage = std.heap.ArenaAllocator.init(allocator);
-        errdefer storage.deinit();
-        const arena = storage.allocator();
-        const containers = try arena.dupe(ContainerProfile, assistant.container_profiles orelse &.{});
-        for (containers) |*profile| {
-            if (profile.max_workers) |limit| if (limit.count == 0 and validate_worker_limits) return error.InvalidMaxWorkers;
-            profile.name = try arena.dupe(u8, profile.name);
-            profile.runtime = try arena.dupe(u8, profile.runtime);
-            profile.image = try arena.dupe(u8, profile.image);
+        if (assistant.container_profiles != null or assistant.remote_profiles != null) {
+            var storage = std.heap.ArenaAllocator.init(allocator);
+            errdefer storage.deinit();
+            const arena = storage.allocator();
+            const containers = try arena.dupe(ContainerProfile, assistant.container_profiles orelse dst.container_profiles);
+            for (containers) |*profile| {
+                if (profile.max_workers) |limit| if (limit.count == 0 and validate_worker_limits) return error.InvalidMaxWorkers;
+                profile.name = try arena.dupe(u8, profile.name);
+                profile.runtime = try arena.dupe(u8, profile.runtime);
+                profile.image = try arena.dupe(u8, profile.image);
+            }
+            const remotes = try arena.dupe(RemoteProfile, assistant.remote_profiles orelse dst.remote_profiles);
+            for (remotes) |*profile| {
+                if (profile.max_workers) |limit| if (limit.count == 0 and validate_worker_limits) return error.InvalidMaxWorkers;
+                profile.name = try arena.dupe(u8, profile.name);
+            }
+            if (dst.profile_storage) |*previous| previous.deinit();
+            dst.profile_storage = storage;
+            dst.container_profiles = containers;
+            dst.remote_profiles = remotes;
         }
-        const remotes = try arena.dupe(RemoteProfile, assistant.remote_profiles orelse &.{});
-        for (remotes) |*profile| {
-            if (profile.max_workers) |limit| if (limit.count == 0 and validate_worker_limits) return error.InvalidMaxWorkers;
-            profile.name = try arena.dupe(u8, profile.name);
+        if (assistant.web) |web| {
+            if (web.enabled) |enabled| dst.assistant_web_enabled = enabled;
+            if (web.bind) |bind| {
+                const trimmed = std.mem.trim(u8, bind, " \t\r\n");
+                if (trimmed.len > 0) try replaceOwned(allocator, &dst.assistant_web_bind, trimmed);
+            }
+            if (web.port) |port| dst.assistant_web_port = port;
+            if (web.token) |token| {
+                const trimmed = std.mem.trim(u8, token, " \t\r\n");
+                if (trimmed.len > 0) try replaceOwned(allocator, &dst.assistant_web_token, trimmed);
+            }
         }
-        if (dst.profile_storage) |*previous| previous.deinit();
-        dst.profile_storage = storage;
-        dst.container_profiles = containers;
-        dst.remote_profiles = remotes;
     }
     if (src.rex) |rex| {
         if (rex.enabled) |enabled| dst.rex_enabled = enabled;
@@ -2046,6 +2094,50 @@ test "qualified model references split only at the first slash" {
     for ([_][]const u8{ "gpt-5", "openai/", "/gpt-5", "auto/gpt-5", "unknown/gpt-5" }) |invalid| {
         try std.testing.expect(ModelRef.parse(invalid) == null);
     }
+}
+
+test "assistant.web is global-only and repo-local config cannot enable or alter it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "repo/.simplex");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.simplex/config.json",
+        .data = "{\"assistant\":{\"web\":{\"enabled\":true,\"bind\":\"0.0.0.0\",\"port\":9999,\"token\":\"repo-token\"}}}",
+    });
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const global = try std.fs.path.join(allocator, &.{ root, "global" });
+    defer allocator.free(global);
+    const repo = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo);
+
+    const repo_only = try load(allocator, io, .{ .cwd = repo, .global_dir = global });
+    defer repo_only.deinit(allocator);
+    const default_web = repo_only.assistantWeb();
+    try std.testing.expect(!default_web.enabled);
+    try std.testing.expectEqualStrings("127.0.0.1", default_web.bind);
+    try std.testing.expectEqual(@as(u16, 8420), default_web.port);
+    try std.testing.expect(default_web.token == null);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/config.json",
+        .data = "{\"assistant\":{\"web\":{\"enabled\":true,\"bind\":\"100.64.0.10\",\"port\":8555,\"token\":\"global-secret\"}}}",
+    });
+    const global_cfg = try std.fs.path.join(allocator, &.{ global, "config.json" });
+    defer allocator.free(global_cfg);
+    try setKeyInFile(allocator, io, global_cfg, "thinking", "true");
+
+    const merged = try load(allocator, io, .{ .cwd = repo, .global_dir = global });
+    defer merged.deinit(allocator);
+    const merged_web = merged.assistantWeb();
+    try std.testing.expect(merged_web.enabled);
+    try std.testing.expectEqualStrings("100.64.0.10", merged_web.bind);
+    try std.testing.expectEqual(@as(u16, 8555), merged_web.port);
+    try std.testing.expectEqualStrings("global-secret", merged_web.token.?);
 }
 
 test "container profiles are loaded only from global settings and survive a config update" {

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1115">
+  <title>Simplex Assistant</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <main id="app" class="shell">
+    <header class="topbar">
+      <h1>Simplex Assistant</h1>
+      <span id="status" class="status">Disconnected</span>
+    </header>
+    <section id="auth-view" class="card">
+      <h2>Sign In</h2>
+      <form id="auth-form">
+        <label for="token-input">Access Token</label>
+        <input id="token-input" type="password" autocomplete="off" required placeholder="Paste pairing token">
+        <button type="submit">Connect</button>
+      </form>
+      <p id="auth-error" class="error" hidden></p>
+    </section>
+    <section id="session-view" class="card" hidden>
+      <div id="transcript" class="transcript"></div>
+    </section>
+  </main>
+  <script src="/app.js" defer></script>
+</body>
+</html>

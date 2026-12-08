@@ -650,7 +650,17 @@ pub const AssistantRunner = struct {
     }
 
     pub fn approveJob(self: *AssistantRunner, id_or_handle: []const u8, raw_answer: []const u8, expected_rev: ?u64) !store_mod.SteerReceipt {
-        const receipt = self.store.answerAtRevision(id_or_handle, expected_rev, raw_answer) catch |err| {
+        return self.approveJobWithGuard(id_or_handle, raw_answer, expected_rev, null);
+    }
+
+    pub fn approveJobWithGuard(
+        self: *AssistantRunner,
+        id_or_handle: []const u8,
+        raw_answer: []const u8,
+        expected_rev: ?u64,
+        expected_decision_seq: ?usize,
+    ) !store_mod.SteerReceipt {
+        const receipt = self.store.answerAtGuard(id_or_handle, expected_rev, expected_decision_seq, raw_answer) catch |err| {
             if (err == error.NoPendingDecision and expected_rev != null) {
                 if (try self.store.snapshotTranscript(id_or_handle)) |tr| {
                     defer tr.deinit(self.allocator);
@@ -881,6 +891,12 @@ pub const AssistantRunner = struct {
 
     pub fn controlSocketPath(self: *const AssistantRunner) ?[]const u8 {
         return if (self.control_socket) |server| server.socketPath() else null;
+    }
+
+    pub fn controlServer(self: *AssistantRunner) ?*control_socket_mod.Server {
+        self.control_socket_mutex.lockUncancelable(self.io);
+        defer self.control_socket_mutex.unlock(self.io);
+        return self.control_socket;
     }
 
     pub fn surfaceHub(self: *AssistantRunner) ?*daemon_hub_mod.SurfaceHub {

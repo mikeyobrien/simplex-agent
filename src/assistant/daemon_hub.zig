@@ -26,6 +26,25 @@ pub const DaemonInfo = struct {
     epoch: u64,
 };
 
+pub const HubStatusSnapshot = struct {
+    pid: i64,
+    epoch: u64,
+    assistant_dir: []u8,
+    model: []u8,
+    effort: []u8,
+    seq: u64,
+    turn_busy: bool,
+    turn_phase: []u8,
+    subscribers: usize,
+
+    pub fn deinit(self: HubStatusSnapshot, allocator: Allocator) void {
+        allocator.free(self.assistant_dir);
+        allocator.free(self.model);
+        allocator.free(self.effort);
+        allocator.free(self.turn_phase);
+    }
+};
+
 pub const Callbacks = struct {
     ctx: ?*anyopaque = null,
     on_submit: ?*const fn (ctx: *anyopaque, prompt: []const u8, client_id: []const u8) bool = null,
@@ -551,6 +570,48 @@ pub const SurfaceHub = struct {
             .pid = self.daemon_pid,
             .epoch = self.daemon_epoch,
         };
+    }
+
+    pub fn statusSnapshot(self: *SurfaceHub, allocator: Allocator) Allocator.Error!HubStatusSnapshot {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var active_subs: usize = 0;
+        for (self.subscribers.items) |sub| {
+            if (!sub.evicted) active_subs += 1;
+        }
+        const dir_copy = try allocator.dupe(u8, self.assistant_dir_path);
+        errdefer allocator.free(dir_copy);
+        const model_copy = try allocator.dupe(u8, self.model_label);
+        errdefer allocator.free(model_copy);
+        const effort_copy = try allocator.dupe(u8, self.effort_label);
+        errdefer allocator.free(effort_copy);
+        const phase_copy = try allocator.dupe(u8, self.turn_phase);
+        errdefer allocator.free(phase_copy);
+        return .{
+            .pid = self.daemon_pid,
+            .epoch = self.daemon_epoch,
+            .assistant_dir = dir_copy,
+            .model = model_copy,
+            .effort = effort_copy,
+            .seq = self.seq,
+            .turn_busy = self.turn_busy,
+            .turn_phase = phase_copy,
+            .subscribers = active_subs,
+        };
+    }
+
+    pub fn encodeSnapshotJson(
+        self: *SurfaceHub,
+        allocator: Allocator,
+        work_raw_json: []const u8,
+        scheduler_owner: bool,
+    ) Allocator.Error![]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const line = try self.encodeSnapshotLocked(work_raw_json, scheduler_owner);
+        defer self.allocator.free(line);
+        const trimmed = std.mem.trimEnd(u8, line, "\r\n");
+        return allocator.dupe(u8, trimmed);
     }
 
     pub fn setCallbacks(self: *SurfaceHub, callbacks: Callbacks) void {

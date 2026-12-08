@@ -311,6 +311,8 @@ pub const Server = struct {
     wake: WakePipe,
     stopping: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
+    web_url_mutex: Io.Mutex = .init,
+    web_url: ?[]u8 = null,
 
     pub fn start(allocator: Allocator, io: Io, runner: *AssistantRunner, assistant_dir: std.Io.Dir) !*Server {
         if (!runner.isSchedulerOwner()) return error.AssistantReadOnly;
@@ -376,8 +378,104 @@ pub const Server = struct {
         return self.hub;
     }
 
+    pub fn assistantRunner(self: *Server) *AssistantRunner {
+        return self.runner;
+    }
+
+    pub fn setWebUrl(self: *Server, url: ?[]const u8) Allocator.Error!void {
+        const copy = if (url) |u| try self.allocator.dupe(u8, u) else null;
+        self.web_url_mutex.lockUncancelable(self.io);
+        const prev = self.web_url;
+        self.web_url = copy;
+        self.web_url_mutex.unlock(self.io);
+        if (prev) |p| self.allocator.free(p);
+    }
+
+    pub fn webUrlAlloc(self: *Server, allocator: Allocator) Allocator.Error!?[]u8 {
+        self.web_url_mutex.lockUncancelable(self.io);
+        defer self.web_url_mutex.unlock(self.io);
+        return if (self.web_url) |u| try allocator.dupe(u8, u) else null;
+    }
+
     pub fn setCallbacks(self: *Server, callbacks: daemon_hub.Callbacks) void {
         self.hub.setCallbacks(callbacks);
+    }
+
+    pub fn encodeWorkJson(self: *Server, allocator: Allocator) Allocator.Error![]u8 {
+        const work_parts = try self.encodeWorkParts();
+        defer work_parts.deinit(self.allocator);
+        return stdio_rpc.encodeJson(allocator, .{
+            .counts = stdio_rpc.RawJson{ .raw = work_parts.counts_json },
+            .jobs = stdio_rpc.RawJson{ .raw = work_parts.jobs_json },
+        });
+    }
+
+    pub fn encodeSnapshotJson(self: *Server, allocator: Allocator) Allocator.Error![]u8 {
+        const work_raw = try self.encodeWorkJson(allocator);
+        defer allocator.free(work_raw);
+        return self.hub.encodeSnapshotJson(allocator, work_raw, self.runner.isSchedulerOwner());
+    }
+
+    pub fn attachWebSubscriber(
+        self: *Server,
+        fd: std.posix.fd_t,
+        client_id: ?[]const u8,
+    ) (Allocator.Error || error{TooManySubscribers})!u64 {
+        const work_raw = try self.encodeWorkJson(self.allocator);
+        defer self.allocator.free(work_raw);
+        return self.hub.addSubscriber(fd, client_id, work_raw, self.runner.isSchedulerOwner(), "");
+    }
+
+    pub fn executeStatusJson(self: *Server) Allocator.Error![]u8 {
+        return self.handleStatus();
+    }
+
+    pub fn executeSubmitJson(self: *Server, obj: std.json.ObjectMap, default_client_id: []const u8) Allocator.Error![]u8 {
+        return self.handleSubmit(obj, default_client_id);
+    }
+
+    pub fn executeCancelTurnJson(self: *Server, obj: std.json.ObjectMap, default_client_id: []const u8) Allocator.Error![]u8 {
+        return self.handleCancelTurn(obj, default_client_id);
+    }
+
+    pub fn executeApproveJson(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        return self.handleApprove(obj);
+    }
+
+    pub fn executeSteerJson(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        return self.handleSteer(obj);
+    }
+
+    pub fn executeDoneJson(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        return self.handleDone(obj);
+    }
+
+    pub fn executeCancelJson(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        return self.handleCancel(obj);
+    }
+
+    pub fn executeCancelByIdJson(self: *Server, id: []const u8) Allocator.Error![]u8 {
+        const update = self.runner.cancelJobUpdate(id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
+            error.DelegationUnavailable => return encodeError(self.allocator, "not_found", "Delegation not found."),
+            error.JobClosed => return encodeError(self.allocator, "already_closed", "Delegation is already closed."),
+            else => return encodeError(self.allocator, "cancel_failed", runner_mod.delegationErrorName(err)),
+        };
+        defer self.runner.allocator.free(update.id);
+
+        self.notifyWorkUpdate();
+
+        return stdio_rpc.encodeJsonLine(self.allocator, .{
+            .ok = true,
+            .op = "cancel",
+            .id = update.id,
+            .state = @tagName(update.state),
+        });
+    }
+
+    pub fn executeWakeControlJson(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        return self.handleWakeControl(obj);
     }
 
     pub fn notifyWorkUpdate(self: *Server) void {
@@ -400,6 +498,7 @@ pub const Server = struct {
         _ = std.c.close(self.listen_fd);
         unlinkPath(self.abs_path);
         const allocator = self.allocator;
+        if (self.web_url) |u| allocator.free(u);
         allocator.free(self.abs_path);
         allocator.destroy(self);
     }
@@ -1015,10 +1114,12 @@ pub const Server = struct {
             state: []const u8,
             own_state: []const u8,
             rev: u64,
+            decision_seq: usize,
             cwd: ?[]const u8,
             isolation: []const u8,
             authority: []const u8,
             blocker: []const u8,
+            question_choices: []const []const u8,
             progress: []const u8,
             outcome: []const u8,
             next_action: []const u8,
@@ -1039,10 +1140,12 @@ pub const Server = struct {
                 .state = @tagName(req.effective_state),
                 .own_state = @tagName(req.own_state),
                 .rev = req.rev,
+                .decision_seq = if (entry) |e| e.guard.decision_seq else 0,
                 .cwd = if (req.cwd) |cwd| try store_mod.sanitizePublicText(aa, cwd) else null,
                 .isolation = if (entry) |e| @tagName(e.isolation) else "shared",
                 .authority = if (entry) |e| @tagName(e.workflow.authority) else "advisory",
                 .blocker = try store_mod.sanitizePublicText(aa, req.blocker_text),
+                .question_choices = if (entry) |e| e.question_choices else &.{},
                 .progress = try store_mod.sanitizePublicText(aa, raw_progress),
                 .outcome = try store_mod.sanitizePublicText(aa, req.outcome),
                 .next_action = try store_mod.sanitizePublicText(aa, req.next_action),
@@ -1075,11 +1178,14 @@ pub const Server = struct {
     fn handleStatus(self: *Server) Allocator.Error![]u8 {
         const parts = try self.encodeWorkParts();
         defer parts.deinit(self.allocator);
+        const web_url = try self.webUrlAlloc(self.allocator);
+        defer if (web_url) |u| self.allocator.free(u);
 
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
             .op = "status",
             .scheduler_owner = self.runner.isSchedulerOwner(),
+            .web_url = web_url,
             .counts = stdio_rpc.RawJson{ .raw = parts.counts_json },
             .jobs = stdio_rpc.RawJson{ .raw = parts.jobs_json },
         });
@@ -1216,8 +1322,17 @@ pub const Server = struct {
                 expected_rev = @intCast(rev_val.integer);
             }
         }
+        var expected_decision_seq: ?usize = null;
+        if (obj.get("decision_seq")) |dseq_val| {
+            if (dseq_val != .null) {
+                if (dseq_val != .integer or dseq_val.integer < 0) {
+                    return encodeError(self.allocator, "invalid_request", "approve 'decision_seq' must be a non-negative integer.");
+                }
+                expected_decision_seq = @intCast(dseq_val.integer);
+            }
+        }
 
-        const receipt = self.runner.approveJob(id, answer_val.string, expected_rev) catch |err| switch (err) {
+        const receipt = self.runner.approveJobWithGuard(id, answer_val.string, expected_rev, expected_decision_seq) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
             error.DelegationUnavailable => return encodeError(self.allocator, "not_found", "Delegation not found."),
@@ -1919,6 +2034,11 @@ fn formatStatusText(allocator: Allocator, obj: std.json.ObjectMap) Allocator.Err
         );
     } else {
         try out.appendSlice(allocator, "Assistant status:\n");
+    }
+    if (obj.get("web_url")) |v| {
+        if (v == .string and v.string.len > 0) {
+            try out.print(allocator, "Web bridge: {s}\n", .{v.string});
+        }
     }
     const jobs = if (obj.get("jobs")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
     if (jobs.len == 0) {
